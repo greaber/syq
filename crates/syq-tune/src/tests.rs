@@ -325,6 +325,105 @@ fn faster_ssh_growth_requires_a_strong_gain_on_a_full_doubling() {
 }
 
 #[test]
+fn shared_ssh_slowdown_delays_only_the_next_reduction() {
+    let mut policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
+    measure(&mut policy, 400.0);
+    assert_eq!(policy.active(), 16);
+    measure(&mut policy, 125.0);
+    assert_eq!(policy.active(), 8);
+    let [down, up] = policy.due;
+    assert_eq!([down, up], [8, 14]);
+
+    policy.advance_time(SAMPLE * 8, SAMPLE);
+    for (rate, pure) in [(0.0, true), (99.0, true), (157.0, true), (125.0, false)] {
+        let mut unchanged = policy.clone();
+        unchanged.defer_ssh_reduction(rate, SAMPLE, |_, _| pure);
+        measure(&mut unchanged, rate);
+        assert_eq!(unchanged.active(), 6);
+    }
+
+    // At either end of the agreement range the lower reading is 80%
+    // of the higher one. A later reduction must never be brought forward.
+    let mut upper = policy.clone();
+    upper.defer_ssh_reduction(156.25, SAMPLE, |_, _| true);
+    assert_eq!(upper.due, [up, up]);
+    let mut later = policy.clone();
+    later.due = [up + 1, up];
+    later.defer_ssh_reduction(100.0, SAMPLE, |_, _| unreachable!());
+    assert_eq!(later.due, [up + 1, up]);
+
+    // Six intervals to the upward retry and three for the probe, at
+    // 100 units per second over 2.5 seconds per interval.
+    let mut short = policy.clone();
+    short.defer_ssh_reduction(100.0, SAMPLE, |_, needed| 2249 >= needed);
+    measure(&mut short, 100.0);
+    assert_eq!(short.active(), 6);
+
+    policy.defer_ssh_reduction(100.0, SAMPLE, |workers, needed| {
+        assert_eq!((workers, needed), (16, 2250));
+        2250 >= needed
+    });
+    measure(&mut policy, 100.0);
+    assert_eq!(policy.due, [up, up]);
+    assert_eq!(policy.active(), 8);
+    for rate in [100.0, 400.0] {
+        let mut copy = policy.clone();
+        for tick in 9..=14 {
+            copy.advance_time(SAMPLE * tick, SAMPLE);
+            copy.defer_ssh_reduction(rate, SAMPLE, |_, _| unreachable!());
+            measure(&mut copy, rate);
+            if tick < 14 {
+                assert_eq!(copy.active(), 8);
+            }
+        }
+        assert!(copy.active() > 8);
+    }
+}
+
+#[test]
+fn only_a_recent_first_ssh_doubling_can_delay_a_reduction() {
+    let ssh = TransportProfile::Ssh;
+    for mut policy in [
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Local),
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Tcp),
+        Policy::refine(8, MIN, MAX).with_transport(ssh),
+        Policy::new(1, MIN, MAX).with_transport(ssh),
+        Policy::new(8, MIN, 15).with_transport(ssh),
+        Policy::new(17, MIN, MAX).with_transport(ssh),
+    ] {
+        measure(&mut policy, 400.0);
+        measure(&mut policy, 100.0);
+        let before = policy.due;
+        policy.defer_ssh_reduction(100.0, SAMPLE, |_, _| unreachable!());
+        assert_eq!(policy.due, before);
+    }
+
+    let mut policy = Policy::new(8, MIN, MAX).with_transport(ssh);
+    measure(&mut policy, 400.0);
+    for (failures, rate) in [(1, 200.0), (2, 100.0)] {
+        let mut copy = policy.clone();
+        copy.fails[Direction::Up.index()] = failures - 1;
+        measure(&mut copy, rate);
+        let before = copy.due;
+        copy.defer_ssh_reduction(rate, SAMPLE, |_, _| unreachable!());
+        assert_eq!(copy.due, before);
+    }
+
+    // The failed probe can leave a baseline that expires before the first
+    // complete measurement back at eight workers.
+    policy.advance_time(SAMPLE * EVIDENCE_MAX_AGE as u32, SAMPLE);
+    measure(&mut policy, 100.0);
+    let [down, up] = policy.due;
+    for (age, expected) in [(EVIDENCE_MAX_AGE, up), (EVIDENCE_MAX_AGE + 1, down)] {
+        let mut copy = policy.clone();
+        let first = copy.points[&8].measured_at;
+        copy.advance_time(SAMPLE * (first + age) as u32, SAMPLE);
+        copy.defer_ssh_reduction(100.0, SAMPLE, |_, _| true);
+        assert_eq!(copy.due, [expected, up]);
+    }
+}
+
+#[test]
 fn first_ssh_doubling_needs_ready_workers_and_two_steady_readings() {
     let policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
     let gate = Gate::new(8);
@@ -513,6 +612,217 @@ fn local_discovery_can_find_a_much_smaller_optimum() {
     assert_eq!((p.settled(), p.n), (4, 3));
     measure(&mut p, 215.);
     assert_eq!((p.settled(), p.n), (4, 4));
+}
+
+/// What a copy taught that moved 1,000 files of 4 KiB a second.
+fn taught(workers: usize) -> history::Hint {
+    history::Hint {
+        run: 1,
+        workers,
+        matched: "filesystems".into(),
+        refine: false,
+        speed: Some(files_a_second(1000., 4096)),
+    }
+}
+
+fn files_a_second(files: f64, size: u64) -> history::Speed {
+    history::Speed {
+        bytes: files * size as f64,
+        files,
+    }
+}
+
+/// A local copy that starts from 128 workers because of that copy. Without it,
+/// it would start from 32.
+fn remembering(start: Policy) -> Policy {
+    start
+        .with_transport(TransportProfile::Local)
+        .remembering(&taught(128), 32)
+}
+
+/// Pass on a score as the driver does, for so many files of 4 KiB a second.
+fn score(p: &mut Policy, files: f64) {
+    p.activated();
+    if let Some(score) = p.check_remembered(files, files_a_second(files, 4096)) {
+        p.observe(score);
+    }
+}
+
+#[test]
+fn a_count_remembered_from_much_faster_storage_is_dropped() {
+    for start in [
+        Policy::new(128, MIN, 256),
+        Policy::refine(128, MIN, 256),
+        Policy::new(128, MIN, 128),
+    ] {
+        let mut p = remembering(start);
+        // Nothing arrived yet, which says nothing. Nor is one measurement
+        // enough, but it puts off trying even more workers.
+        for rate in [0., 200.] {
+            score(&mut p, rate);
+            assert_eq!(p.n, 128);
+        }
+        // Nor is it time to connect them.
+        assert_eq!(p.connection_forecast(), (128, None));
+        score(&mut p, 249.);
+        assert_eq!((p.active(), p.n, p.peak, p.settled()), (128, 32, 128, 32));
+        // The first files can still arrive, and must not count for 32 workers.
+        assert!(p.empty_start);
+        // From here on it searches as a copy without a history does.
+        for (rate, next) in [(500., 64), (300., 16), (700., 8)] {
+            score(&mut p, rate);
+            assert_eq!(p.n, next);
+        }
+        assert_eq!(p.history, [128, 32, 64, 16]);
+    }
+}
+
+#[test]
+fn a_remembered_count_is_kept_unless_it_is_clearly_outdated() {
+    // The first files can take long, however well the count fits.
+    for slow_start in [false, true] {
+        let mut p = remembering(Policy::new(128, MIN, 256));
+        if slow_start {
+            score(&mut p, 100.);
+            assert_eq!(p.n, 128);
+        }
+        score(&mut p, 251.);
+        assert_eq!(p.n, 256);
+        // More workers have to beat what arrived on average, not a burst of
+        // files that were mostly read before.
+        score(&mut p, 200.);
+        assert_eq!(p.settled(), if slow_start { 256 } else { 128 });
+    }
+    // Half as many workers can be half as fast.
+    for (rate, next) in [(126., 128), (124., 64)] {
+        let mut p = remembering(Policy::new(64, MIN, 256));
+        score(&mut p, rate);
+        assert_eq!(p.n, next);
+    }
+    // There is nothing to gain from starting over with more of them.
+    let mut p = Policy::new(16, MIN, 256).remembering(&taught(16), 32);
+    score(&mut p, 100.);
+    assert_eq!((p.n, p.settled()), (32, 16));
+}
+
+#[test]
+fn files_of_another_size_do_not_make_a_remembered_count_look_outdated() {
+    let [none, small, large] = [0, 4 << 10, 2 << 20];
+    // After 400 files a second of one size, so many of another.
+    for (then, now, files, dropped) in [
+        (large, small, 101., false),
+        (large, small, 99., true),
+        (small, large, 0.2, false),
+        (small, large, 0.1, true),
+        (small, none, 101., false),
+        (small, none, 99., true),
+        // Empty files do not tell how fast bytes arrive.
+        (none, small, 1., false),
+    ] {
+        let hint = history::Hint {
+            speed: Some(files_a_second(400., then)),
+            ..taught(128)
+        };
+        let mut p = Policy::new(128, MIN, 256).remembering(&hint, 32);
+        for _ in 0..2 {
+            p.activated();
+            if let Some(score) = p.check_remembered(1., files_a_second(files, now)) {
+                p.observe(score);
+            }
+        }
+        assert_eq!(p.settled() == 32, dropped, "{then}, then {files} of {now}");
+    }
+    // Large files can go on for long before the first is complete.
+    let unfinished = history::Speed {
+        bytes: 1000. * 4096.,
+        files: 0.,
+    };
+    let mut p = remembering(Policy::new(128, MIN, 256));
+    assert_eq!(p.check_remembered(1., unfinished), Some(1.));
+}
+
+#[test]
+fn a_score_comes_with_what_arrived_in_its_own_window() {
+    struct Counters(Mutex<(u64, u64)>);
+    impl Meter for Counters {
+        fn bytes(&self) -> u64 {
+            self.0.lock().unwrap().0
+        }
+        fn files(&self) -> u64 {
+            self.0.lock().unwrap().1
+        }
+        fn set_active(&self, _: usize) {}
+    }
+    #[derive(Default)]
+    struct Busy(TestSched);
+    impl WorkSource for Busy {
+        fn tuning_work(&self, workers: usize, minimum: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: true,
+                ..self.0.tuning_work(workers, minimum, credit)
+            }
+        }
+        fn work_left_for(&self, workers: usize, minimum: u64, credit: u64) -> bool {
+            self.0.work_left_for(workers, minimum, credit)
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            self.0.wait_for_tuning(timeout)
+        }
+        fn is_aborted(&self) -> bool {
+            self.0.is_aborted()
+        }
+        fn finished(&self) -> bool {
+            self.0.finished()
+        }
+        fn take_worker_count_request(&self) -> usize {
+            self.0.take_worker_count_request()
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            self.0.needs_worker_capacity()
+        }
+        fn abort(&self) {
+            self.0.abort()
+        }
+    }
+    let (start, meter, sched) = (Instant::now(), Counters(Mutex::default()), Busy::default());
+    let gate = Gate::new(1);
+    gate.mark_ready(0);
+    *gate.simulated_now.lock().unwrap() = Some(start);
+    let policy = Policy::new(1, 1, 8);
+    let mut trace = trace::Trace::new(None, &policy, SAMPLE);
+    let mut observations = Observations::new(&meter, &gate, &sched, 1);
+    let mut scores = Vec::new();
+    // Two large files, then many small ones, and later ever fewer. The last
+    // look comes late, so the first half second is left out.
+    for (milliseconds, bytes, files) in [
+        (2000, 1 << 30, 1),
+        (4000, 2 << 30, 2),
+        (6000, (2 << 30) + 1000 * 4096, 1002),
+        (8000, (2 << 30) + 2000 * 4096, 2002),
+        (8500, (2 << 30) + 3000 * 4096, 3002),
+        (9000, (2 << 30) + 3100 * 4096, 3102),
+        (9500, (2 << 30) + 3200 * 4096, 3202),
+        (10000, (2 << 30) + 3250 * 4096, 3252),
+        (11000, (2 << 30) + 3250 * 4096, 3252),
+    ] {
+        *gate.simulated_now.lock().unwrap() = Some(start + Duration::from_millis(milliseconds));
+        *meter.0.lock().unwrap() = (bytes, files);
+        if observations
+            .measure(&meter, &sched, &gate, &policy, &mut trace, SAMPLE)
+            .is_some()
+        {
+            scores.push((observations.scored.bytes, observations.scored.files));
+        }
+    }
+    let half_a_gigabyte = (1 << 29) as f64;
+    assert_eq!(
+        scores,
+        [
+            (half_a_gigabyte, 0.5),
+            (500. * 4096., 500.),
+            (100. * 4096., 100.)
+        ]
+    );
 }
 
 #[test]

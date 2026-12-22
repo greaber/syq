@@ -166,6 +166,15 @@ pub struct Hint {
     pub workers: usize,
     pub matched: String,
     pub refine: bool,
+    /// For copies on one machine, how fast one was with this count.
+    pub speed: Option<Speed>,
+}
+
+/// What arrived in a second.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Speed {
+    pub bytes: f64,
+    pub files: f64,
 }
 
 fn day() -> i64 {

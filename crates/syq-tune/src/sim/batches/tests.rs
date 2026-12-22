@@ -252,3 +252,100 @@ fn history_crosses_copies_only_with_the_same_database() {
     assert!(stale.learned.is_some());
     assert!(stale.peak_read_queue > 0);
 }
+
+#[test]
+fn a_history_helps_while_it_fits_and_costs_little_once_it_does_not() {
+    let fast = Spec {
+        files: 8192,
+        sizes: vec![4096],
+        read_us: 115_000,
+        write_us: 120,
+        ..Spec::default()
+    };
+    let crowded = Spec {
+        files: 2048,
+        read_us: 85_000,
+        read_slots: 16,
+        contention_pct: 85,
+        ..fast.clone()
+    };
+    // How long the last of several copies takes, compared to one without a
+    // history, and the count that the history suggests.
+    let after = |earlier: &[&Spec], last: &Spec| {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let db = tmp.path().join("history.sqlite");
+        for spec in earlier {
+            run(spec, 1, 0, 256, Some(&db));
+        }
+        let copy = run(last, 1, 0, 256, Some(&db));
+        let alone = run(last, 1, 0, 256, None);
+        let time = copy.elapsed_us as f64 / alone.elapsed_us as f64;
+        (time, copy.learned.unwrap())
+    };
+    let (time, workers) = after(&[&fast], &fast);
+    assert!(time < 0.8 && workers == 128, "{time} with {workers}");
+    // 1,000 files are too few for all the workers that the history suggests.
+    for files in [2048, 1000] {
+        let crowded = Spec {
+            files,
+            ..crowded.clone()
+        };
+        let (time, workers) = after(&[&fast], &crowded);
+        assert!(time < 2. && workers == 128, "{time} with {workers}");
+    }
+    // The next one knows better, and a return to fast storage costs little.
+    let (time, workers) = after(&[&fast, &crowded], &crowded);
+    assert!(time < 1. && workers <= 32, "{time} with {workers}");
+    let (time, workers) = after(&[&fast, &crowded], &fast);
+    assert!(time < 1.5, "{time} with {workers}");
+    // Files of another size are not slower storage.
+    let [large, small] = [2 << 20, 32 << 10].map(|size| Spec {
+        sizes: vec![size],
+        read_slots: 128,
+        read_bps: 2 << 30,
+        ..fast.clone()
+    });
+    let (time, workers) = after(&[&large], &small);
+    assert!(time < 0.8 && workers == 128, "{time} with {workers}");
+}
+
+#[test]
+fn the_history_shows_why_a_remembered_count_was_dropped() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("history.sqlite");
+    let fast = Spec {
+        files: 8192,
+        sizes: vec![4096],
+        read_us: 115_000,
+        ..Spec::default()
+    };
+    let crowded = Spec {
+        files: 2048,
+        read_slots: 16,
+        contention_pct: 85,
+        ..fast.clone()
+    };
+    for spec in [&fast, &crowded] {
+        run(spec, 1, 0, 256, Some(&path));
+    }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let list = |query: &str| -> Vec<String> {
+        let mut rows = db.prepare(query).unwrap();
+        let rows = rows.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let reasons = list(
+        "SELECT json_extract(data,'$.data.reason') FROM events
+         WHERE run=2 AND json_extract(data,'$.kind')='decision' ORDER BY sequence LIMIT 2",
+    );
+    assert_eq!(
+        reasons,
+        ["remembered_count_doubted", "remembered_count_dropped"]
+    );
+    // The doubt does not end the measurement of the count.
+    let segments = list(
+        "SELECT CAST(COUNT(DISTINCT segment) AS TEXT) FROM measurements
+         WHERE run=2 AND workers=128 AND usable",
+    );
+    assert_eq!(segments, ["1"]);
+}
