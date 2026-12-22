@@ -3635,6 +3635,8 @@ fn lookup_with_parent(
 
 const PAR_THREADS: usize = 32;
 const PAR_MIN: usize = 32;
+/// Largest registered stat request that stays on the calling thread.
+pub(crate) const SERIAL_STAT_LIMIT: usize = PAR_MIN - 1;
 /// Destination entries remembered as on or off a network filesystem before
 /// the record starts over.
 const NETWORK_ENTRIES_MAX: usize = 4096;

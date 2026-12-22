@@ -265,6 +265,34 @@ struct SshChannels {
 }
 
 impl SshChannels {
+    fn can_share_update(
+        &self,
+        workers: usize,
+        files: usize,
+        bytes: u64,
+        remote_roots: usize,
+        metadata: crate::inode_metadata::Selection,
+    ) -> bool {
+        // The first two workers already share. Opening more logins can
+        // take longer than a small update, but shared channels compete
+        // for one TCP receive window. Bound both data and path counts,
+        // even for multiple sources whose plans never start streaming.
+        // ACLs and xattrs can outweigh the file contents.
+        workers > 2
+            && files >= workers
+            && files < STREAMING_START_FILES
+            // Each download worker receives every registered source root,
+            // even for unchanged files. Keep that list to one startup batch.
+            && remote_roots <= STARTUP_BATCH_FILES
+            && bytes <= 512 << 10
+            && !metadata.acls
+            && !metadata.xattrs
+            && self
+                .setup
+                .get()
+                .is_some_and(|&time| time >= std::time::Duration::from_millis(30))
+    }
+
     fn delayed(&self) -> bool {
         self.setup
             .get()
@@ -498,8 +526,8 @@ fn fast_file_size_limit(opts: &Opts, bwlimit: Option<&BandwidthLimit>) -> u64 {
     }
 }
 
-/// Outside the automatic plan for fresh trees, share the SSH login
-/// while every file seen so far fits in a small-file batch.
+/// Per-file sharing works while every file seen so far fits in a
+/// small-file batch. A completed plan can also qualify as a whole.
 fn shares_ssh_login(opts: &Opts, jobs: &crate::sched::Jobs, idx: usize) -> bool {
     let job = &jobs[idx];
     job.entry.size <= fast_file_size_limit(opts, None)
@@ -535,7 +563,7 @@ pub struct Opts {
     pub tuning: crate::transfer_tuning::TransferTuning,
     /// Available once the controls have replied, before workers start.
     capacity: std::sync::OnceLock<crate::resources::Capacity>,
-    /// Without a fresh SSH plan, retain per-file login selection.
+    /// Without an SSH channel plan, retain per-file login selection.
     ssh_channels: SshChannels,
     pub transfer_strategy: crate::cli::TransferStrategy,
     benchmark: Option<Mutex<crate::transfer_tuning::BenchmarkStats>>,
@@ -4688,11 +4716,12 @@ fn run_transfer(
         // authoritative here, so its operator path is not resolved again.
         // Named symlinks are reported together, as a glob can name several.
         let mut links = Vec::new();
-        stat_registered_sources(
+        stat_native_selectors(
             &mut *src_ctl,
             srcs,
             source_roots.get().expect("source roots registered"),
             &args,
+            &opts,
             |source, entry| {
                 match entry? {
                     Some(entry) if refuses_named_symlink(source.selection, entry.kind) => {
@@ -5739,9 +5768,8 @@ fn run_transfer(
     let streaming_checked_jobs = std::cell::Cell::new(0);
     let streaming_all_batched = std::cell::Cell::new(true);
     let streaming_replacement = std::cell::Cell::new(false);
-    // For ordinary fresh SSH trees the total size matters more than
-    // whether one file exceeds the small-file batch threshold. Keep
-    // per-file sharing for other copies.
+    // Fresh SSH trees can use a running size estimate. For updates,
+    // wait for the full plan before sharing beyond small-file batches.
     let ssh_sharing_possible = !opts.dry_run
         && !opts.tuning.force_ranges()
         && (bwlimit.is_none() || transport_budget.is_some());
@@ -5766,9 +5794,9 @@ fn run_transfer(
         && !opts.block_explicit
         && opts.tuning == Default::default()
         && opts.src_remote != opts.dst_remote;
-    let plan_ssh_logins = automatic_ssh && fresh_destination;
-    let plan_channels = |initial, files, bytes, all_tcp: bool| {
-        if plan_ssh_logins && files > 1 && !all_tcp {
+    let fresh_ssh = automatic_ssh && fresh_destination;
+    let plan_channels = |initial, files, bytes, eligible: bool| {
+        if eligible && files > 1 {
             opts.ssh_channels
                 .plan(initial, files, bytes, || endpoints.ssh_login_step());
             true
@@ -5846,7 +5874,7 @@ fn run_transfer(
                 initial,
                 files,
                 bytes,
-                matches!(streaming_profile, tune::TransportProfile::Tcp),
+                fresh_ssh && !matches!(streaming_profile, tune::TransportProfile::Tcp),
             ) {
                 if streaming_all_shareable.replace(false) {
                     share_ssh_logins(false);
@@ -6325,7 +6353,7 @@ fn run_transfer(
                         streaming_worker_hint.get(),
                         file_jobs,
                         file_bytes,
-                        all_remote_endpoints_use_tcp,
+                        fresh_ssh && !all_remote_endpoints_use_tcp,
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                 } else {
@@ -6362,7 +6390,7 @@ fn run_transfer(
                             sched.min_split,
                         );
                         let upload = opts.capacity.get().copied().filter(|_| {
-                            plan_ssh_logins
+                            fresh_ssh
                                 && opts.dst_remote
                                 && opts.reuses_blocks()
                                 && bwlimit.is_none()
@@ -6406,17 +6434,16 @@ fn run_transfer(
                             );
                         }
                     }
-                    if automatic_ssh
+                    let automatic_ssh_update = automatic_ssh
                         && !fresh_destination
                         && !all_remote_endpoints_use_tcp
-                        && file_jobs == 1
                         && bwlimit.is_none()
                         && opts.reuses_blocks()
                         && opts.trusts_size_and_time()
                         && !opts.protects_existing_contents()
                         && !opts.snapshots.enabled()
-                        && !opts.hash_policy.transfer_integrity
-                    {
+                        && !opts.hash_policy.transfer_integrity;
+                    if automatic_ssh_update && file_jobs == 1 {
                         let jobs = sched.jobs.lock().unwrap();
                         let job = &jobs[0];
                         if job.target_condition == TargetCondition::Any
@@ -6430,8 +6457,30 @@ fn run_transfer(
                             steady_ssh_download.set(steady);
                         }
                     }
-                    let planned =
-                        plan_channels(initial, file_jobs, file_bytes, all_remote_endpoints_use_tcp);
+                    // Keep the usual comparison workers. Only change how
+                    // they connect for the updates we measured. We haven't
+                    // measured removals, hard links or caller-supplied hashes.
+                    let share_update = automatic_ssh_update
+                        && !multiplex_small_files
+                        && opts.ssh_channels.can_share_update(
+                            initial,
+                            file_jobs,
+                            file_bytes,
+                            if opts.src_remote { srcs.len() } else { 0 },
+                            opts.inode_preservation,
+                        )
+                        && !opts.delete
+                        && !opts.hardlinks
+                        && opts.source_removals.is_none()
+                        && opts.mapping_expected_hashes.is_empty()
+                        && (src_ep.private_ssh_login().is_some()
+                            || dst_ep.private_ssh_login().is_some());
+                    let planned = plan_channels(
+                        initial,
+                        file_jobs,
+                        file_bytes,
+                        (fresh_ssh && !all_remote_endpoints_use_tcp) || share_update,
+                    );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {
                         sched.arm_direct_fallback(args.transfer.connections);
@@ -7109,6 +7158,64 @@ fn inspect_placement_target(conn: &mut dyn Conn, path: &[u8]) -> Result<Option<E
             .pop()
             .flatten(),
     )
+}
+
+/// A held regular file cannot fail its selector type check. Its stat
+/// either verifies that same leaf or returns an endpoint error, and the
+/// helper reports the first such error in argument order. Other selectors
+/// can fail validation on the client before a later endpoint error, so
+/// keep their separate replies.
+fn stat_native_selectors<'a>(
+    conn: &mut dyn Conn,
+    sources: &'a [Location],
+    roots: &[RegisteredSourceRoot],
+    args: &Args,
+    opts: &Opts,
+    mut visit: impl FnMut(&'a Location, Result<Option<Entry>>) -> Result<()>,
+) -> Result<()> {
+    // Keep the control helper's thread budget available for transfer
+    // workers. Larger requests start a persistent metadata pool.
+    const FILES: usize = crate::fsops::SERIAL_STAT_LIMIT;
+    let batch = args.native.interface == Interface::NativeCp
+        && opts.src_remote
+        && !opts.dst_remote
+        && !opts.restricted_source
+        && !opts.inode_preservation.any()
+        && !args.follows_native_source_paths()
+        && sources.len() > crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH
+        && sources.len() == roots.len()
+        && sources.iter().zip(roots).all(|(source, root)| {
+            matches!(
+                source.selection,
+                SourceSelection::Named | SourceSelection::NamedNoFollow | SourceSelection::File
+            ) && root
+                .expected_leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
+                && source_request_bytes(&source.path, Some(&root.selection))
+                    <= SOURCE_BATCH_PATH_BYTES / FILES
+        });
+    if !batch {
+        return stat_registered_sources(conn, sources, roots, args, visit);
+    }
+    for (group, roots) in sources.chunks(FILES).zip(roots.chunks(FILES)) {
+        let entries = stat_many_registered(
+            conn,
+            group.iter().map(|source| source.path.clone()).collect(),
+            Some(roots.iter().map(|root| root.selection.clone()).collect()),
+            false,
+        )?;
+        anyhow::ensure!(
+            entries.len() == group.len(),
+            "stat reply count {} does not match request count {}",
+            entries.len(),
+            group.len()
+        );
+        for (source, entry) in group.iter().zip(entries) {
+            visit(source, Ok(entry))?;
+        }
+    }
+    Ok(())
 }
 
 /// Pipeline a bounded number of lookups, one request per argument. Each
