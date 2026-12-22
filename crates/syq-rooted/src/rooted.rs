@@ -30,9 +30,10 @@
 #[cfg(target_os = "macos")]
 use crate::sys::read_directory_bulk;
 use crate::sys::{
-    absent_or_nondirectory, directory_entries, directory_is_empty, directory_names, get_errno,
-    open_at, retry_zero, set_errno, stat_dev, stat_mode, DirectoryEntry, COMMON_NAME_MAX,
-    MODE_DIRECTORY, MODE_FIFO, MODE_REGULAR, MODE_SYMLINK, MODE_TYPE_MASK, NAME_MAX_CACHE_CAP,
+    absent_or_nondirectory, add_directory_entries, directory_entries, directory_is_empty,
+    directory_names, get_errno, open_at, retry_zero, set_errno, stat_dev, stat_mode,
+    DirectoryEntry, COMMON_NAME_MAX, MODE_DIRECTORY, MODE_FIFO, MODE_REGULAR, MODE_SYMLINK,
+    MODE_TYPE_MASK, NAME_MAX_CACHE_CAP,
 };
 #[cfg(all(target_os = "macos", any(test, feature = "test-hooks")))]
 use crate::CopyLocalOutcome;
@@ -137,6 +138,24 @@ pub struct RootDirectoryEntry {
     pub file_type: Option<u32>,
     #[cfg(target_os = "macos")]
     metadata: Option<RootMetadata>,
+}
+
+/// What [`Root::start_listing`] has read of a directory.
+pub struct Listing {
+    entries: Vec<RootDirectoryEntry>,
+    /// Where to read on, unless that was all.
+    rest: Option<File>,
+}
+
+impl Listing {
+    pub fn is_finished(&self) -> bool {
+        self.rest.is_none()
+    }
+
+    /// How many entries it holds.
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 impl RootDirectoryEntry {
@@ -1847,6 +1866,48 @@ impl Root {
             .into_iter()
             .map(RootDirectoryEntry::from_sys)
             .collect())
+    }
+
+    /// Start what `read_open_directory_entries` does, and stop after about
+    /// `most` entries, for `finish_listing` to read the rest.
+    pub fn start_listing(&self, directory: &File, most: usize) -> Result<Listing> {
+        let readable = open_readable_directory_at(directory, b".")
+            .context("open readable confined directory")?;
+        let mut entries = Vec::new();
+        let more = add_directory_entries(&readable, most, &mut entries)
+            .context("read confined directory")?;
+        let Some(more) = more else {
+            return Ok(Listing {
+                entries: self.read_open_directory_entries(directory)?,
+                rest: None,
+            });
+        };
+        Ok(Listing {
+            entries: entries
+                .into_iter()
+                .map(RootDirectoryEntry::from_sys)
+                .collect(),
+            rest: more.then_some(readable),
+        })
+    }
+
+    /// Every entry of the `directory` that `listing` was started for.
+    pub fn finish_listing(
+        &self,
+        directory: &File,
+        listing: Listing,
+    ) -> Result<Vec<RootDirectoryEntry>> {
+        let mut entries = listing.entries;
+        if let Some(readable) = listing.rest {
+            let mut rest = Vec::new();
+            let read = add_directory_entries(&readable, usize::MAX, &mut rest)
+                .context("read confined directory")?;
+            if read.is_none() {
+                return self.read_open_directory_entries(directory);
+            }
+            entries.extend(rest.into_iter().map(RootDirectoryEntry::from_sys));
+        }
+        Ok(entries)
     }
 
     /// Whether a retained directory has no entries, reading only as far as

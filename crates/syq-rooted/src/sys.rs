@@ -292,6 +292,40 @@ pub(crate) fn directory_entries(directory: File) -> io::Result<Vec<DirectoryEntr
     Ok(entries)
 }
 
+/// Add entries of a directory to `entries` until there are about `most`.
+/// Returns whether there may be more, which another call for the same
+/// `directory` adds, or `None` if it can only be read as a whole.
+#[cfg(target_os = "linux")]
+pub(crate) fn add_directory_entries(
+    directory: &File,
+    most: usize,
+    entries: &mut Vec<DirectoryEntry>,
+) -> io::Result<Option<bool>> {
+    let mut buffer = vec![0u8; DIRECTORY_READ_BUFFER];
+    while entries.len() < most {
+        let more = read_directory_step(directory, &mut buffer, &mut |name, file_type| {
+            entries.push(DirectoryEntry {
+                name: name.to_vec(),
+                file_type,
+            });
+            true
+        })?;
+        if !more {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(true))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn add_directory_entries(
+    _directory: &File,
+    _most: usize,
+    _entries: &mut Vec<DirectoryEntry>,
+) -> io::Result<Option<bool>> {
+    Ok(None)
+}
+
 /// Read directory entries and non-directory metadata in bulk via macOS
 /// `getattrlistbulk(2)`. Returns `Ok(None)` when the filesystem does not
 /// support bulk attribute reads or returns an incomplete/malformed record; the
@@ -304,6 +338,20 @@ pub(crate) fn directory_entries(directory: File) -> io::Result<Vec<DirectoryEntr
 /// mount-point roots and APFS firmlink targets.
 #[cfg(target_os = "macos")]
 pub(crate) fn read_directory_bulk(directory: &File) -> io::Result<Option<Vec<DirectoryEntry>>> {
+    let mut entries = Vec::new();
+    let read = add_directory_entries(directory, usize::MAX, &mut entries)?;
+    Ok(read.map(|_| entries))
+}
+
+/// Add what `read_directory_bulk` gives to `entries` until there are about
+/// `most`. Returns whether there may be more, which another call for the same
+/// `directory` adds.
+#[cfg(target_os = "macos")]
+pub(crate) fn add_directory_entries(
+    directory: &File,
+    most: usize,
+    entries: &mut Vec<DirectoryEntry>,
+) -> io::Result<Option<bool>> {
     let mut attr_list = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -317,8 +365,7 @@ pub(crate) fn read_directory_bulk(directory: &File) -> io::Result<Option<Vec<Dir
     let mut storage = vec![0u64; DIRECTORY_READ_BUFFER / std::mem::size_of::<u64>()];
     let byte_len = storage.len() * std::mem::size_of::<u64>();
     debug_assert_eq!(storage.as_ptr() as usize % 8, 0);
-    let mut entries = Vec::new();
-    loop {
+    while entries.len() < most {
         let count = loop {
             // SAFETY: `attr_list` is fully initialized with `ATTR_BIT_MAP_COUNT`
             // and `storage` is an 8-byte-aligned writable buffer of `byte_len` bytes.
@@ -355,15 +402,16 @@ pub(crate) fn read_directory_bulk(directory: &File) -> io::Result<Option<Vec<Dir
             return Err(error);
         };
         if count == 0 {
-            return Ok(Some(entries));
+            return Ok(Some(false));
         }
         // SAFETY: `storage` is initialized `u64` memory of `byte_len` bytes and
         // no mutable reference aliases it while `bytes` is borrowed.
         let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), byte_len) };
-        if parse_getattrlistbulk_buffer(bytes, count, &mut entries).is_none() {
+        if parse_getattrlistbulk_buffer(bytes, count, entries).is_none() {
             return Ok(None);
         }
     }
+    Ok(Some(true))
 }
 
 // Not exposed by `libc` on macOS: from <sys/attr.h>, <sys/stat.h>, and <sys/vnode.h>.

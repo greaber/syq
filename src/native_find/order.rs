@@ -18,6 +18,13 @@ pub(crate) struct Sort {
     descending: bool,
 }
 
+impl Sort {
+    /// Whether entries are compared by more than their paths.
+    pub(super) fn reads_metadata(self) -> bool {
+        matches!(self.field, Field::Size | Field::Mtime)
+    }
+}
+
 impl FromStr for Sort {
     type Err = anyhow::Error;
     fn from_str(text: &str) -> Result<Self> {

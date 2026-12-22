@@ -135,16 +135,7 @@ pub(crate) fn rooted_entry_in_directory(
     metadata: RootMetadata,
     read_symlink_target: bool,
 ) -> Result<Entry> {
-    let kind = match metadata.file_type() {
-        MODE_DIRECTORY => Kind::Dir,
-        MODE_REGULAR => Kind::File,
-        MODE_SYMLINK => Kind::Symlink,
-        MODE_FIFO => Kind::Fifo,
-        MODE_SOCKET => Kind::Socket,
-        MODE_CHAR => Kind::CharDev,
-        MODE_BLOCK => Kind::BlockDev,
-        _ => Kind::Other,
-    };
+    let kind = kind_of_type(metadata.file_type());
     let link = if read_symlink_target && kind == Kind::Symlink {
         let target = root.read_link_in_directory(directory, name)?;
         let after = root.metadata_in_directory(directory, name)?;
@@ -158,6 +149,40 @@ pub(crate) fn rooted_entry_in_directory(
         None
     };
     Ok(entry_from_root_metadata(path, metadata, kind, link))
+}
+
+fn kind_of_type(file_type: u32) -> Kind {
+    match file_type {
+        MODE_DIRECTORY => Kind::Dir,
+        MODE_REGULAR => Kind::File,
+        MODE_SYMLINK => Kind::Symlink,
+        MODE_FIFO => Kind::Fifo,
+        MODE_SOCKET => Kind::Socket,
+        MODE_CHAR => Kind::CharDev,
+        MODE_BLOCK => Kind::BlockDev,
+        _ => Kind::Other,
+    }
+}
+
+/// An entry of which only its directory's listing has been read: every field
+/// but its path and kind is empty.
+pub(crate) fn named_entry(path: PathBytes, file_type: u32) -> Entry {
+    let metadata = RootMetadata {
+        dev: 0,
+        ino: 0,
+        mode: 0,
+        nlink: 0,
+        len: 0,
+        mtime: 0,
+        mtime_nsec: 0,
+        atime: Default::default(),
+        ctime: 0,
+        ctime_nsec: 0,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+    };
+    entry_from_root_metadata(path, metadata, kind_of_type(file_type), None)
 }
 
 pub(super) fn entry_from_root_metadata(

@@ -1,5 +1,6 @@
 //! Parallel directory walk producing `Entry` batches in parent-before-child order.
 
+pub(crate) mod ahead;
 pub(crate) mod ordered;
 
 use crate::fsops::{

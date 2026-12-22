@@ -3766,3 +3766,29 @@ fn a_profile_is_kept_only_under_the_device_it_was_read_from() {
     assert_eq!(read, crate::fs_caps::profile(&directory));
     assert_eq!(root.known_profile(foreign), None);
 }
+
+#[test]
+fn a_listing_stops_after_about_as_many_entries_as_asked_and_goes_on() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = Root::open(temporary.path()).unwrap();
+    let directory = root.open_directory(&relative(b"")).unwrap();
+    assert!(root.start_listing(&directory, 1).unwrap().is_finished());
+    // Names long enough to need several reads.
+    let names: Vec<_> = (0..3000).map(|index| format!("{index:0100}")).collect();
+    for name in &names {
+        File::create(temporary.path().join(name)).unwrap();
+    }
+    for most in [1, 700, usize::MAX] {
+        let listing = root.start_listing(&directory, most).unwrap();
+        assert_eq!(listing.is_finished(), most == usize::MAX);
+        assert!(listing.count() >= most.min(names.len()));
+        assert!(listing.count() < most.saturating_add(names.len() / 2));
+        let mut entries = root.finish_listing(&directory, listing).unwrap();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        assert!(entries
+            .iter()
+            .map(|e| &e.name)
+            .eq(names.iter().map(String::as_bytes)));
+        assert!(entries.iter().all(|e| e.file_type == Some(MODE_REGULAR)));
+    }
+}
