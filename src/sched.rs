@@ -5,7 +5,7 @@ use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1076,7 +1076,7 @@ pub struct Sched {
     direct_fallback_workers: AtomicUsize,
     batch_start: AtomicUsize,
     batch_readers: AtomicUsize,
-    slow_batch_reads: AtomicBool,
+    slow_batch_reads: OnceLock<Instant>,
     uploading: AtomicUsize,
     initial_range_workers: AtomicUsize,
     tune_request: AtomicUsize,
@@ -1301,7 +1301,7 @@ impl Sched {
             direct_fallback_workers: AtomicUsize::new(0),
             batch_start: AtomicUsize::new(0),
             batch_readers: AtomicUsize::new(0),
-            slow_batch_reads: AtomicBool::new(false),
+            slow_batch_reads: OnceLock::new(),
             uploading: AtomicUsize::new(0),
             initial_range_workers: AtomicUsize::new(0),
             tune_request: AtomicUsize::new(0),
@@ -1554,7 +1554,7 @@ impl Sched {
         if target == 0 || self.batch_readers.load(Relaxed) <= active / 2 {
             return 0;
         }
-        self.slow_batch_reads.store(true, Relaxed);
+        self.slow_batch_reads.get_or_init(Instant::now);
         if target <= active {
             return 0;
         }
@@ -1562,7 +1562,13 @@ impl Sched {
     }
 
     pub fn slow_batch_reads(&self) -> bool {
-        self.slow_batch_reads.load(Relaxed)
+        self.slow_batch_reads.get().is_some()
+    }
+
+    pub fn initial_batch(&self, started: Instant) -> bool {
+        self.slow_batch_reads
+            .get()
+            .is_some_and(|&detected| started <= detected)
     }
 
     pub fn reserve_initial_ranges(&self, workers: usize) {

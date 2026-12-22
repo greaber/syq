@@ -61,6 +61,7 @@ pub struct Progress {
     // acknowledgments are rolled back on failure, independently of files_done.
     tuning_files: AtomicU64,
     tuning_files_high_water: AtomicU64,
+    initial_batch_published: Mutex<bool>,
     pub files_unchanged: AtomicU64,
     /// Source files deliberately not transferred (-u, size limits, --existing,
     /// symlinks without -l, ...), excluding ignore rules; neither "transferred"
@@ -269,6 +270,7 @@ impl Progress {
             files_done: AtomicU64::new(0),
             tuning_files: AtomicU64::new(0),
             tuning_files_high_water: AtomicU64::new(0),
+            initial_batch_published: Mutex::new(false),
             files_unchanged: AtomicU64::new(0),
             files_excluded: AtomicU64::new(0),
             paths_ignored: AtomicU64::new(0),
@@ -447,6 +449,18 @@ impl Progress {
     pub fn add_files(&self, n: u64) {
         self.files_done.fetch_add(n, Relaxed);
         self.add_tuning_files(n);
+    }
+
+    pub(crate) fn credit_small_batch(&self, bytes: u64, files: u64, initial: bool) {
+        // Only a group spanning slow-read detection needs to serialize its
+        // credit with sampling. Ordinary batches use the existing atomics.
+        let publication =
+            (initial && files > 0).then(|| self.initial_batch_published.lock().unwrap());
+        self.add_bytes(bytes);
+        self.add_tuning_files(files);
+        if let Some(mut published) = publication {
+            *published = true;
+        }
     }
 
     /// Give the tuner timely file activity without claiming source validation
@@ -863,6 +877,14 @@ pub fn commas(n: u64) -> String {
 }
 
 impl crate::tune::Meter for Progress {
+    fn take_tuning_sample(&self) -> ((u64, u64), bool) {
+        let mut published = self.initial_batch_published.lock().unwrap();
+        (
+            (self.bytes(), self.files()),
+            std::mem::take(&mut *published),
+        )
+    }
+
     fn history(&self) -> Option<crate::tune::history::Recorder> {
         self.tuning_history.get().cloned()
     }

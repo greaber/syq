@@ -251,6 +251,104 @@ mod integration_tests {
     }
 
     #[test]
+    fn late_startup_receipts_cannot_win_a_probe_after_an_empty_start() {
+        struct Publications {
+            history: history::Recorder,
+            sched: Arc<Sched>,
+            reads: AtomicUsize,
+            receipts: bool,
+            empty: bool,
+        }
+        impl Meter for Publications {
+            fn history(&self) -> Option<history::Recorder> {
+                Some(self.history.clone())
+            }
+            fn set_active(&self, _: usize) {}
+            fn bytes(&self) -> u64 {
+                0
+            }
+            fn files(&self) -> u64 {
+                194
+            }
+            fn take_tuning_sample(&self) -> ((u64, u64), bool) {
+                let reading = self.reads.fetch_add(1, Relaxed);
+                if reading >= 10 {
+                    self.sched.abort();
+                }
+                let files = match reading {
+                    0 => 0,
+                    1 | 2 => u64::from(!self.empty),
+                    3 => 32,
+                    4 | 5 => 64,
+                    6 | 7 => 66,
+                    _ => 194,
+                };
+                ((0, files), self.receipts && matches!(reading, 3 | 4 | 8))
+            }
+        }
+
+        for (receipts, max, empty) in [
+            (true, 2, true),
+            (false, 2, true),
+            (true, 1, true),
+            (true, 2, false),
+        ] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let path = temp.path().join("history.sqlite");
+            let history = history::Recorder::open_for_test(&path);
+            let sched = Arc::new(Sched::new(64, 128));
+            for index in 0..512 {
+                sched.push_file(crate::sched::tests::test_job(
+                    format!("file{index}").as_bytes(),
+                    4096,
+                ));
+            }
+            sched.scan_done();
+            let gate = Gate::new(1);
+            gate.mark_ready(0);
+            let meter = Arc::new(Publications {
+                history: history.clone(),
+                sched: sched.clone(),
+                reads: Default::default(),
+                receipts,
+                empty,
+            });
+            let policy = run_with_interval(
+                Policy::new(1, 1, max).with_transport(TransportProfile::Local),
+                gate.clone(),
+                sched,
+                meter,
+                |id| gate.mark_ready(id),
+                Duration::from_millis(10),
+            );
+            history.complete(true, json!({}));
+            let db = Connection::open(path).unwrap();
+            let events = history::read_events(&db, 1).unwrap();
+            let skipped = events
+                .iter()
+                .filter(|event| event["data"]["disposition"] == "initial_batch_published")
+                .count();
+            if receipts && max > 1 && empty {
+                assert_eq!(skipped, 3);
+                let scores: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["kind"] == "sequential_evidence")
+                    .map(|event| &event["data"]["score"])
+                    .collect();
+                assert_eq!(scores.len(), 3);
+                let activity =
+                    scores[1]["rate"].as_f64().unwrap() * scores[1]["seconds"].as_f64().unwrap();
+                assert!((activity - 2.0 * FILE_CREDIT as f64).abs() < 0.01);
+                assert_eq!(scores[2]["rate"], 0.0);
+                assert_eq!(policy.history, [1, 2]);
+                assert_eq!(policy.n, 1);
+            } else {
+                assert_eq!(skipped, 0);
+            }
+        }
+    }
+
+    #[test]
     fn rejected_tail_probe_does_not_open_another_connection() {
         struct StopAfterDecision(Arc<Sched>, AtomicUsize);
         impl Meter for StopAfterDecision {

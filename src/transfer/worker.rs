@@ -1041,8 +1041,8 @@ impl Worker {
                     (bytes + jobs[idx].entry.size, files + 1)
                 });
             if files > 0 {
-                self.progress.add_bytes(bytes);
-                self.progress.add_tuning_files(files);
+                self.progress
+                    .credit_small_batch(bytes, files, self.sched.initial_batch(started));
             }
         }
         Ok(valid)
@@ -1255,6 +1255,11 @@ impl Worker {
                     sent.push(idx);
                 }
                 if !puts.is_empty() {
+                    if let Some(scope) =
+                        early.as_ref().filter(|_| self.sched.initial_batch(started))
+                    {
+                        scope.mark_next_initial();
+                    }
                     if let Err(error) = self.dst.send(Request::PutSmallBatch(puts)) {
                         Self::fail_small_batch(results, sent, &error);
                         return Err(error);
