@@ -386,11 +386,13 @@ syq cp --from s3://data -C logs --mapping part-0.ndjson --to r2://backup --into 
 ```
 
 The parts share nothing, so they can run at the same time or one after
-another. Give each part its own file name: copies between services that run
-on one machine with the same `--mapping` name, such as `-`, share one record
-of [unfinished large objects](#resume-a-copy-between-buckets), and only one
-of them at a time can use it. Mapping lines made from any other list with
-sizes, such as an S3 Inventory report, work the same way.
+another. Give each part its own mapping file. Otherwise identical copies
+between services on one machine share a record of
+[unfinished large objects](#resume-a-copy-between-buckets) when they use
+the same `--mapping` filename or both use `--mapping-fd`, even with different
+descriptor numbers. Only one copy at a time can use that record.
+Mapping lines made from any other list with sizes, such as an S3 Inventory
+report, work the same way.
 
 Syq reads a mapping file through once before it copies anything, so a
 malformed line refuses the run, and it checks a mapping of up to 65,536

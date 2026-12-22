@@ -15,7 +15,10 @@ static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
 // redirection to /dev/null or changing ordinary commands' stdio handling.
 #[used]
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
-#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(
+    target_os = "macos",
+    unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")
+)]
 static CHECK_STDIO: extern "C" fn() = {
     // SAFETY: this initializer has the platform's C constructor ABI. It runs
     // before Rust startup and uses only fcntl and statically initialized atomics.

@@ -2037,6 +2037,13 @@ fn native_descriptor_inputs_reject_invalid_numbers_and_conflicting_uses() {
         &["--src-fd=4", "--ignore-from-fd=4", "--as", "out"],
         &["tree", "--ignore-from-fd=4", "--as-fd=4"],
         &["--delegated-operands-b64", "--mapping=-", "--into", "b3V0"],
+        &[
+            "--delegated-operands-b64",
+            "--ignore-from=file",
+            "c3Jj",
+            "--into",
+            "b3V0",
+        ],
     ] {
         assert!(parse_native_copy(&argv(words)).is_err(), "{words:?}");
     }

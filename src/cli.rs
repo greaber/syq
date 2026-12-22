@@ -1289,12 +1289,28 @@ fn ordered_ignore_inputs(
     Ok(items.into_iter().map(|(_, item)| item).collect())
 }
 
-fn protect_ignore_fds(fds: &[InputFd]) -> Result<()> {
+/// Listing and comparison commands call this only after validating their
+/// options and paths. Even a failed command could otherwise drain a pipe.
+fn native_ignore_lines(
+    patterns: &[String],
+    files: &[OsString],
+    fds: &[InputFd],
+    matches: &clap::ArgMatches,
+    follow: bool,
+) -> Result<Vec<String>> {
+    let inputs = ordered_ignore_inputs(patterns, files, fds, matches)?;
     for &fd in fds {
         fd.protect()
             .with_context(|| format!("--ignore-from-fd {}", fd.0))?;
     }
-    Ok(())
+    let policy = if follow {
+        OperatorSymlinkPolicy::FollowAll
+    } else {
+        OperatorSymlinkPolicy::Refuse
+    };
+    let lines = read_ignore_inputs(inputs, policy, "--ignore-from")?;
+    crate::scan::build_ignore(&lines)?;
+    Ok(lines)
 }
 
 fn read_ignore_inputs(
@@ -2985,6 +3001,7 @@ fn parse_native_copy_with_env(
         anyhow::ensure!(
             parsed.copy.mapping.is_none()
                 && parsed.copy.mapping_fd.is_none_or(|fd| fd.0 == 0)
+                && parsed.copy.operational.ignore_from.is_empty()
                 && parsed.copy.operational.ignore_from_fd.is_empty(),
             "a delegated copy takes mapping input only on --mapping-fd 0 and ignore rules as --ignore"
         );
@@ -3620,22 +3637,6 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
         crate::native_find::Format::Plain
     };
     let follow = parsed.follow || parsed.follow_src;
-    protect_ignore_fds(&parsed.ignore_from_fd)?;
-    let ignore = read_ignore_inputs(
-        ordered_ignore_inputs(
-            &parsed.ignore,
-            &parsed.ignore_from,
-            &parsed.ignore_from_fd,
-            &matches,
-        )?,
-        if follow {
-            OperatorSymlinkPolicy::FollowAll
-        } else {
-            OperatorSymlinkPolicy::Refuse
-        },
-        "--ignore-from",
-    )?;
-    crate::scan::build_ignore(&ignore)?;
     // Compile now to report a mistake before any listing; the walk, on
     // whichever machine runs it, compiles it again.
     let expressions =
@@ -3650,7 +3651,7 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
     for path in &paths {
         validate_native_source_selector(path, confined)?;
     }
-    let options = crate::native_find::Options {
+    let mut options = crate::native_find::Options {
         cwd: parsed.cwd.map(OsStringExt::into_vec),
         root: parsed.root.map(OsStringExt::into_vec),
         paths,
@@ -3658,13 +3659,20 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
         depth: parsed.depth.or(ls.then_some(1)),
         sort: parsed.sort,
         limit: parsed.limit,
-        ignore,
+        ignore: Vec::new(),
         where_expression: parsed.where_expression,
         expression_now: expressions.now,
         format: format.for_stdout(),
         include: (!parsed.include.is_empty()).then_some(parsed.include),
     };
     options.check_fields(s3.is_some())?;
+    options.ignore = native_ignore_lines(
+        &parsed.ignore,
+        &parsed.ignore_from,
+        &parsed.ignore_from_fd,
+        &matches,
+        follow,
+    )?;
     let mut args = native_engine_defaults();
     args.native.interface = Interface::NativeFind;
     args.pscope = parsed.pscope;

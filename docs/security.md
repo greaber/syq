@@ -431,10 +431,11 @@ derives what it enforces from that command and rejects a request that does not
 match it, but it cannot prove who typed the command. Approving a copy does not
 approve a later command.
 
-The server also supplies the contents of the ignore files (`--ignore-from`)
-and mapping file (`--mapping`) that the command names, and your laptop does
-not check them. Ignore rules can only narrow a copy. A mapping file can only
-name destinations inside the approved destination, but it can set the
+The server also supplies any ignore rules and mapping entries read from files
+or descriptors (`--ignore-from`, `--ignore-from-fd`, `--mapping`, `--mapping-fd`).
+Your laptop does not check their contents. Ignore rules can only narrow a copy.
+A mapping can only name destinations inside the approved destination, but
+it can set the
 permissions, including set-ID bits, the modification times, and the group of
 the files it lists, even when the command copies no metadata.
 

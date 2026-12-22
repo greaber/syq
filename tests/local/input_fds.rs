@@ -126,6 +126,54 @@ fn ignore_from_fd_filters_listings_comparisons_and_manifests() {
     filtered(&["manifest", "verify", "manifest", "src"]);
 }
 
+#[test]
+fn invalid_listing_and_comparison_options_leave_ignore_inputs_unread() {
+    let t = copy_inputs();
+    let mut rules = File::open(t.path("rules")).unwrap();
+    for args in [
+        &["ls", "src", "--json", "--include", "etag"][..],
+        &["find", "src", "--where", "("],
+        &["diff", "src", "dst", "--no-bootstrap"],
+        &["manifest", "create", "out", "src", "--where", "("],
+        &["manifest", "verify", "out", "src", "--where", "("],
+    ] {
+        let mut command = syq_in(&t, args);
+        let fd = inherit::file(&mut command, &rules);
+        let out = command.args(["--ignore-from-fd", &fd]).run().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{command:?}: {out:?}");
+        assert_eq!(rules.stream_position().unwrap(), 0, "{command:?}");
+    }
+    assert!(!t.path("out").exists());
+    for args in [&["find", "src"][..], &["diff", "src", "src"]] {
+        let mut command = syq_in(&t, args);
+        let closed = i32::MAX.to_string();
+        let out = command
+            .args(["--ignore-from-fd", &closed, "--ignore-from-fd", &closed])
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            stderr_of(&out).contains("given more than once"),
+            "{command:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn move_refuses_partial_selections_without_reading_descriptors() {
+    let t = copy_inputs();
+    for (flag, _, path) in INPUTS {
+        let mut input = File::open(t.path(path)).unwrap();
+        let mut command = syq_in(&t, &["mv", "src", flag]);
+        let fd = inherit::file(&mut command, &input);
+        let out = command.args([&fd, "--into", "dst"]).run().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{command:?}: {out:?}");
+        assert_eq!(input.stream_position().unwrap(), 0);
+        assert!(t.path("src/file").exists());
+        assert!(!t.path("dst").exists());
+    }
+}
+
 const INPUTS: [(&str, &str, &str); 2] = [
     ("--mapping-fd", "-C", "mapping"),
     ("--ignore-from-fd", "--srcs-in", "rules"),
@@ -198,7 +246,14 @@ fn rejects_closed_write_only_and_reserved_descriptors() {
         let write_only = OpenOptions::new().write(true).open(t.path(path)).unwrap();
         let mut command = copy();
         let fd = inherit::file(&mut command, &write_only);
-        for (mut command, fd) in [(command, fd), (copy(), i32::MAX.to_string())] {
+        let dir = File::open(t.path("src")).unwrap();
+        let mut directory = copy();
+        let directory_fd = inherit::file(&mut directory, &dir);
+        for (mut command, fd) in [
+            (command, fd),
+            (directory, directory_fd),
+            (copy(), i32::MAX.to_string()),
+        ] {
             let out = command.args([&fd, "--into", "dst"]).run().unwrap();
             assert!(
                 matches!(out.status.code(), Some(1 | 2)),
