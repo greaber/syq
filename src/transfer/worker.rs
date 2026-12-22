@@ -4507,7 +4507,11 @@ impl Worker {
                 None,
             )
         };
-        if let Some(results) = self.progress.results_writer() {
+        if let Some(results) = self
+            .progress
+            .results_writer()
+            .filter(|_| metadata.is_none_or(MetadataReport::may_change))
+        {
             results.emit_trace(&crate::results::TraceRecord {
                 ownership_conditional: metadata.is_some_and(|report| report.unconfirmed),
                 action: "transfer_file",

@@ -64,6 +64,12 @@ impl MetadataChanges {
 }
 
 impl MetadataReport {
+    /// A known ownership refusal is useful to explain, but is not a
+    /// planned change unless the receiver could apply another field.
+    pub(super) fn may_change(self) -> bool {
+        self.updated || self.unconfirmed
+    }
+
     pub(super) fn confirmed(outcome: MetadataOutcome, inode_changed: bool) -> Self {
         Self {
             updated: inode_changed || outcome.changed != 0,

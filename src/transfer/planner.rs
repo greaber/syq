@@ -3451,9 +3451,7 @@ impl Planner<'_> {
             }
             .preview(self.opts);
             report.count(self.progress);
-            if atime_differs || report.unconfirmed {
-                self.emit_metadata_trace("create_symlink", rel, "symlink", report);
-            }
+            self.emit_metadata_trace("create_symlink", rel, "symlink", report);
             if self.opts.itemize {
                 self.progress.println(&self.opts.itemized(
                     Update::Attributes,
@@ -5373,6 +5371,9 @@ impl Planner<'_> {
         kind: &'static str,
         report: MetadataReport,
     ) {
+        if !report.may_change() {
+            return;
+        }
         if let Some(results) = self.progress.results_writer() {
             results.emit_trace(&crate::results::TraceRecord {
                 action,
