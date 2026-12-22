@@ -1034,6 +1034,13 @@ impl Worker {
                 self.progress.add_tuning_files(files);
             }
         }
+        if self.sched.initial_batch(started, completed)
+            && sent
+                .iter()
+                .any(|&idx| matches!(results[idx], Some(Ok(SmallPutResult::Published(_)))))
+        {
+            self.sched.note_initial_batch_publication();
+        }
         Ok(valid)
     }
 

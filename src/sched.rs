@@ -1074,7 +1074,8 @@ pub struct Sched {
     direct_fallback_workers: AtomicUsize,
     batch_start: AtomicUsize,
     batch_readers: AtomicUsize,
-    slow_batch_reads: AtomicBool,
+    slow_batch_reads: OnceLock<Instant>,
+    initial_batch_published: AtomicBool,
     uploading: AtomicUsize,
     initial_range_workers: AtomicUsize,
     tune_request: AtomicUsize,
@@ -1298,7 +1299,8 @@ impl Sched {
             direct_fallback_workers: AtomicUsize::new(0),
             batch_start: AtomicUsize::new(0),
             batch_readers: AtomicUsize::new(0),
-            slow_batch_reads: AtomicBool::new(false),
+            slow_batch_reads: OnceLock::new(),
+            initial_batch_published: AtomicBool::new(false),
             uploading: AtomicUsize::new(0),
             initial_range_workers: AtomicUsize::new(0),
             tune_request: AtomicUsize::new(0),
@@ -1551,7 +1553,7 @@ impl Sched {
         if target == 0 || self.batch_readers.load(Relaxed) <= active / 2 {
             return 0;
         }
-        self.slow_batch_reads.store(true, Relaxed);
+        self.slow_batch_reads.get_or_init(Instant::now);
         if target <= active {
             return 0;
         }
@@ -1559,7 +1561,23 @@ impl Sched {
     }
 
     pub fn slow_batch_reads(&self) -> bool {
-        self.slow_batch_reads.load(Relaxed)
+        self.slow_batch_reads.get().is_some()
+    }
+
+    pub fn initial_batch(&self, started: Instant, completed: Instant) -> bool {
+        self.slow_batch_reads
+            .get()
+            .is_some_and(|&detected| started <= detected && detected <= completed)
+    }
+
+    pub fn note_initial_batch_publication(&self) {
+        self.initial_batch_published
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn take_initial_batch_publication(&self) -> bool {
+        self.initial_batch_published
+            .swap(false, std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn reserve_initial_ranges(&self, workers: usize) {

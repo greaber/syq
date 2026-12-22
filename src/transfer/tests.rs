@@ -2704,6 +2704,59 @@ fn small_batch_reports_acknowledged_bytes_and_rolls_back_uncertain_credit() {
 }
 
 #[test]
+fn only_successful_initial_batch_receipts_signal_the_tuner() {
+    for rejected in [false, true] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        sched.scan_done();
+        sched.set_batch_start(1);
+        let source_sched = sched.clone();
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            answer: Some(Box::new(move |request| {
+                let Request::ReadSmallBatch(reads) = request else {
+                    panic!("expected a batch read");
+                };
+                assert_eq!(source_sched.take_batch_start(1), 0);
+                assert!(source_sched.slow_batch_reads());
+                assert!(!source_sched.take_initial_batch_publication());
+                Response::SmallBlocks(
+                    reads
+                        .iter()
+                        .map(|read| {
+                            let data = vec![42; read.len as usize];
+                            Ok(SmallBlock {
+                                source: Some(pipeline_job(&read.path, 8).data.entry.to_entry()),
+                                hash: content_digest(&data),
+                                data,
+                            })
+                        })
+                        .collect(),
+                )
+            })),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            auto_small_size: Some(8),
+            immediate_batch_receipts: Some(Arc::new(crate::conn::BatchReceipts::default())),
+            reject_small_puts: rejected,
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let jobs = [pipeline_snapshot(pipeline_job(b"file", 8))];
+        for initial in [true, false] {
+            let mut group = Some(0..1);
+            let mut results = [None];
+            worker
+                .transfer_small_batches(&jobs, |_| group.take(), &mut results)
+                .unwrap();
+            assert_eq!(results[0].as_ref().unwrap().is_ok(), !rejected);
+            assert_eq!(sched.take_initial_batch_publication(), initial && !rejected);
+            assert!(!sched.take_initial_batch_publication());
+        }
+    }
+}
+
+#[test]
 fn small_batch_tuning_counts_empty_files_but_not_failed_publications() {
     use crate::tune::Meter;
     let sched = Arc::new(Sched::new(512, 8192));

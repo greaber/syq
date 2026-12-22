@@ -54,6 +54,10 @@ impl WorkSource for Sched {
         Sched::take_batch_start(self, active)
     }
 
+    fn take_initial_batch_publication(&self) -> bool {
+        Sched::take_initial_batch_publication(self)
+    }
+
     fn needs_worker_capacity(&self) -> bool {
         Sched::needs_worker_capacity(self)
     }
@@ -248,6 +252,93 @@ mod integration_tests {
         });
         assert_eq!(policy.history, [1, 6]);
         assert_eq!(gate.active(), 6);
+    }
+
+    #[test]
+    fn initial_receipts_restart_only_an_empty_growth_baseline() {
+        struct Publications {
+            history: history::Recorder,
+            sched: Arc<Sched>,
+            reads: AtomicUsize,
+            receipts: bool,
+        }
+        impl Meter for Publications {
+            fn history(&self) -> Option<history::Recorder> {
+                Some(self.history.clone())
+            }
+            fn set_active(&self, _: usize) {}
+            fn bytes(&self) -> u64 {
+                0
+            }
+            fn files(&self) -> u64 {
+                let reading = self.reads.fetch_add(1, Relaxed);
+                if self.receipts && matches!(reading, 2 | 3 | 7) {
+                    self.sched.note_initial_batch_publication();
+                }
+                if reading >= 9 {
+                    self.sched.abort();
+                }
+                match reading {
+                    0..=2 => 0,
+                    3 => 32,
+                    4 | 5 => 64,
+                    _ => 66,
+                }
+            }
+        }
+
+        for (receipts, max) in [(true, 2), (false, 2), (true, 1)] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let path = temp.path().join("history.sqlite");
+            let history = history::Recorder::open_for_test(&path);
+            let sched = Arc::new(Sched::new(64, 128));
+            for index in 0..512 {
+                sched.push_file(crate::sched::tests::test_job(
+                    format!("file{index}").as_bytes(),
+                    4096,
+                ));
+            }
+            sched.scan_done();
+            let gate = Gate::new(1);
+            gate.mark_ready(0);
+            let meter = Arc::new(Publications {
+                history: history.clone(),
+                sched: sched.clone(),
+                reads: Default::default(),
+                receipts,
+            });
+            let policy = run_with_interval(
+                Policy::new(1, 1, max).with_transport(TransportProfile::Local),
+                gate.clone(),
+                sched,
+                meter,
+                |id| gate.mark_ready(id),
+                Duration::from_millis(10),
+            );
+            history.complete(true, json!({}));
+            let db = Connection::open(path).unwrap();
+            let events = history::read_events(&db, 1).unwrap();
+            let skipped = events
+                .iter()
+                .filter(|event| event["data"]["disposition"] == "initial_batch_published")
+                .count();
+            if receipts && max > 1 {
+                assert_eq!(skipped, 2);
+                let scores: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["kind"] == "sequential_evidence")
+                    .map(|event| &event["data"]["score"])
+                    .collect();
+                assert_eq!(scores.len(), 3);
+                let activity =
+                    scores[1]["rate"].as_f64().unwrap() * scores[1]["seconds"].as_f64().unwrap();
+                assert!((activity - 2.0 * FILE_CREDIT as f64).abs() < 0.01);
+                assert_eq!(policy.history, [1, 2]);
+                assert_eq!(policy.n, 1);
+            } else {
+                assert_eq!(skipped, 0);
+            }
+        }
     }
 
     #[test]
