@@ -1175,6 +1175,9 @@ pub(crate) fn expand_sparse(len: u32, extents: Vec<SparseExtent>) -> Vec<u8> {
 
 pub type Request = WireRequest<Payload>;
 
+/// Maximum number of exact regular files in one scan request.
+pub(crate) const MAX_FILE_SCANS: usize = 64;
+
 // The writer and borrowed receiver view share one enum and field order.
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1770,6 +1773,9 @@ pub enum WireRequest<Data> {
     /// Control setup for an automatic transfer. As `ConfigureHashing`,
     /// but a successful peer may include its estimated worker budget.
     ConfigureTransferHashing(crate::hashing::HashPolicy),
+    /// Scan exact registered regular files in order. Each has the usual
+    /// ScanBatch and ScanDone replies. The first error ends the request.
+    ScanFiles(Vec<RegisteredPath>),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2027,6 +2033,7 @@ impl Request {
         matches!(
             self,
             Request::ConfigureTransferHashing(_)
+                | Request::ScanFiles(_)
                 | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)

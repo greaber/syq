@@ -6062,34 +6062,58 @@ fn run_transfer(
             Err(e) => scan_err = Some(e),
         }
     }
-    // Read ahead only among named siblings. They cannot cover one
-    // another, and duplicate destination names were rejected up front.
-    let queue_scans = srcs.len() > 1 && read_ahead && {
-        let parent = parent_path(&srcs[0].path);
-        srcs.iter().all(|src| {
+    let roots = source_roots.get().expect("source roots registered");
+    let named = srcs.len() > 1
+        && read_ahead
+        && srcs.iter().all(|src| {
             src.is_ssh_server()
                 && !src.follows_root(args.follows_native_source_paths())
                 && !src.copies_contents()
                 // A bare ~ expands to the parent of other relative names.
                 && src.path != b"~"
                 && !matches!(src.basename().as_slice(), b"" | b"." | b".." | b"/")
-                && parent_path(&src.path) == parent
-        })
+        });
+    // Exact files cannot cover another selection, even across parents.
+    // Scan them afresh here: native validation was before destination
+    // setup and its observations can already be stale.
+    let file_scans = named
+        && !opts.inode_preservation.any()
+        && srcs.iter().zip(roots).all(|(src, root)| {
+            root.expected_leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
+                && source_request_bytes(&src.path, Some(&root.selection))
+                    <= SOURCE_BATCH_PATH_BYTES / MAX_FILE_SCANS
+        });
+    let window = if file_scans {
+        MAX_FILE_SCANS
+    } else if named && {
+        // Trees must still be siblings, so no scan can cover another.
+        let parent = parent_path(&srcs[0].path);
+        srcs.iter().all(|src| parent_path(&src.path) == parent)
+    } {
+        crate::server::REQUEST_QUEUE
+    } else {
+        1
     };
     for (source_index, src) in srcs
         .iter()
         .filter(|_| args.files_from.is_none() && args.mapping.path.is_none())
         .enumerate()
     {
-        let roots = source_roots.get().expect("source roots registered");
-        if queue_scans && source_index.is_multiple_of(crate::server::REQUEST_QUEUE) {
+        if window > 1 && source_index.is_multiple_of(window) {
             let scans = srcs[source_index..]
                 .iter()
                 .zip(&roots[source_index..])
-                .take(crate::server::REQUEST_QUEUE)
+                .take(window)
                 .map(|(src, registered)| (src.path.clone(), registered.selection.clone()))
                 .collect();
-            if let Err(error) = src_ctl.queue_scans(scans) {
+            let queued = if file_scans {
+                src_ctl.queue_file_scans(scans)
+            } else {
+                src_ctl.queue_scans(scans)
+            };
+            if let Err(error) = queued {
                 scan_err = Some(error);
                 break;
             }
