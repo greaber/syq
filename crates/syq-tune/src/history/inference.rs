@@ -22,8 +22,9 @@ struct Edge {
 #[derive(Default)]
 struct PooledInference {
     runs: Vec<(i64, f64, Vec<Edge>)>,
-    /// The run that says most about a count, the most it reached with it, and
-    /// whether it found no better one.
+    newest_for_count: BTreeMap<usize, i64>,
+    /// The run whose speed says most about a count, that speed, and whether
+    /// the count was a good one in that run.
     speeds: BTreeMap<usize, (i64, f64, bool)>,
 }
 
@@ -66,24 +67,34 @@ fn above_floor_penalty(nf: f64, floor: f64, profile: crate::TransportProfile) ->
     }
 }
 
+/// A count is a good one for a run if it reached at least this share of the
+/// run's best speed. More workers have to be faster by about 7% for every
+/// doubling to be recommended instead.
+const GOOD_SHARE: f64 = 0.85;
+
 impl PooledInference {
     fn push_run(&mut self, run: i64, decay: f64, evidence: RunEvidence) {
         let edges = evidence.edges();
         if edges.is_empty() {
             return;
         }
+        for edge in &edges {
+            self.newest_for_count.entry(edge.a).or_insert(run);
+            self.newest_for_count.entry(edge.b).or_insert(run);
+        }
         let mut speeds = BTreeMap::<usize, f64>::new();
         for &(workers, _, rate) in &evidence.segments {
             let speed = speeds.entry(workers).or_default();
             *speed = speed.max(rate);
         }
-        // Runs come newest first. But one that found another count better, on
-        // storage that has become slow, says little about the speed that made
-        // this count the best.
+        // Runs come newest first. But one that found another count much better,
+        // on storage that has become slow, says little about the speed that
+        // speaks for this count.
         let best = speeds.values().copied().fold(0.0, f64::max);
         for (workers, speed) in speeds {
-            let known = self.speeds.entry(workers).or_insert((run, speed, false));
-            if speed == best && !known.2 {
+            let good = speed >= best * GOOD_SHARE;
+            let known = self.speeds.entry(workers).or_insert((run, speed, good));
+            if good && !known.2 {
                 *known = (run, speed, true);
             }
         }
@@ -158,14 +169,16 @@ impl PooledInference {
             && verts.iter().enumerate().any(|(k, &n)| {
                 n != workers && (f[k] - f[best_idx]).exp() >= 1.0 - crate::NEAR_BEST_TOLERANCE
             });
-        let (run, rate, _) = *self.speeds.get(&workers)?;
+        let run = *self
+            .newest_for_count
+            .get(&workers)
+            .or_else(|| self.runs.first().map(|(r, _, _)| r))?;
         Some(Hint {
             run,
             workers,
             matched: if specific { "filesystems" } else { "route" }.into(),
             refine,
-            rate,
-            file_size: None,
+            speed: None,
         })
     }
 }
@@ -406,8 +419,16 @@ pub(super) fn starting_count(
                 }
             }
         }
+        let speeds = std::mem::take(&mut pooled.speeds);
         if let Some(mut hint) = pooled.solve(specific, default_start, profile) {
-            hint.file_size = file_size(db, hint.run);
+            // Over a network, speed changes for reasons that say nothing about
+            // the count.
+            if profile == crate::TransportProfile::Local {
+                hint.speed = speeds.get(&hint.workers).and_then(|&(run, rate, _)| {
+                    let file_size = file_size(db, run)?;
+                    Some(super::Speed { rate, file_size })
+                });
+            }
             return Ok(Some(hint));
         }
     }
@@ -1350,32 +1371,36 @@ mod tests {
             let hint = writer
                 .starting_count(&key, false, 1, crate::TransportProfile::Local)
                 .unwrap();
-            (hint.run, hint.workers, hint.rate, hint.file_size)
+            let speed = hint.speed.map(|speed| (speed.rate, speed.file_size));
+            (hint.run, hint.workers, speed)
         };
-        let mut speeds = vec![(8, 50.0), (16, 100.0), (8, 45.0), (16, 90.0)];
+        let db = |summary: Value| {
+            Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE runs SET summary=?1", [summary.to_string()])
+                .unwrap()
+        };
+        // Twice as many workers are too little faster to be recommended.
+        let points = [(8, 50.0), (16, 98.0), (32, 104.0), (16, 100.0)];
         for run in 1..=3 {
-            let writer = record(&path, &key, None, true, &speeds);
-            assert_eq!(hint(&writer), (run, 16, 100.0 * run as f64, None));
-            for (_, rate) in &mut speeds {
-                *rate *= (run + 1) as f64 / run as f64;
-            }
+            let faster = points.map(|(n, rate)| (n, rate * run as f64));
+            let writer = record(&path, &key, None, true, &faster);
+            db(json!({"bytes":6000,"files":3}));
+            let speed = Some((100.0 * run as f64, 2000.0));
+            assert_eq!(hint(&writer), (run, 16, speed));
         }
         // Storage has become slow, and 8 workers are better now. One such copy
         // does not outweigh the others, and is no measure for 16 workers.
         let slow = record(&path, &key, None, true, &[(16, 10.0), (8, 12.0)]);
-        assert_eq!(hint(&slow), (3, 16, 300.0, None));
-        let db = Connection::open(&path).unwrap();
-        for (summary, size) in [
-            (json!({"bytes":6000,"files":3}), Some(2000.0)),
-            (json!({"bytes":6000,"files":0}), None),
-            (json!({"files":3}), None),
-        ] {
-            db.execute(
-                "UPDATE runs SET summary=?1 WHERE id=3",
-                [summary.to_string()],
-            )
-            .unwrap();
-            assert_eq!(hint(&slow), (3, 16, 300.0, size));
+        db(json!({"bytes":6000,"files":3}));
+        assert_eq!(hint(&slow), (4, 16, Some((300.0, 2000.0))));
+        // Over a network it is not looked up.
+        assert!(slow
+            .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
+            .is_some_and(|hint| hint.speed.is_none()));
+        for summary in [json!({"bytes":6000,"files":0}), json!({"files":3})] {
+            db(summary);
+            assert_eq!(hint(&slow), (4, 16, None));
         }
     }
 

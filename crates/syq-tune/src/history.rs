@@ -166,10 +166,16 @@ pub struct Hint {
     pub workers: usize,
     pub matched: String,
     pub refine: bool,
-    /// The speed that this run reached with this count, and the average size of
-    /// its files.
+    /// For copies on one machine, unless it is unknown.
+    pub speed: Option<Speed>,
+}
+
+/// How fast a copy was with the count it recommends.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Speed {
     pub rate: f64,
-    pub file_size: Option<f64>,
+    /// The average over the whole copy.
+    pub file_size: f64,
 }
 
 fn day() -> i64 {

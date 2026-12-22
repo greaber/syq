@@ -522,8 +522,10 @@ fn taught(workers: usize) -> history::Hint {
         workers,
         matched: "filesystems".into(),
         refine: false,
-        rate: 1000.,
-        file_size: Some(4096.),
+        speed: Some(history::Speed {
+            rate: 1000.,
+            file_size: 4096.,
+        }),
     }
 }
 
@@ -538,7 +540,7 @@ fn remembering(start: Policy) -> Policy {
 /// Pass on a score as the driver does, reached with files of some size.
 fn score(p: &mut Policy, rate: f64, file_size: u64) {
     p.activated();
-    if !p.doubts_remembered(rate, (100 * file_size, 100)) {
+    if let Some(rate) = p.check_remembered(rate, (100 * file_size, 100)) {
         p.observe(rate);
     }
 }
@@ -577,9 +579,10 @@ fn a_remembered_count_is_kept_unless_it_is_clearly_outdated() {
         }
         score(&mut p, 251., 4096);
         assert_eq!(p.n, 256);
-        // Later speeds are the policy's business.
-        score(&mut p, 100., 4096);
-        assert_eq!(p.settled(), 128);
+        // More workers have to beat what arrived on average, not a burst of
+        // files that were mostly read before.
+        score(&mut p, 200., 4096);
+        assert_eq!(p.settled(), if slow_start { 256 } else { 128 });
     }
     // Half as many workers can be half as fast.
     for (rate, next) in [(126., 128), (124., 64)] {
@@ -600,8 +603,10 @@ fn files_of_another_size_do_not_make_a_remembered_count_look_outdated() {
     // 400 files a second then, and as many files or bytes a second now.
     for (then, now) in [(2 << 20, 32 << 10), (32 << 10, 2 << 20), (4096, 1 << 30)] {
         let hint = history::Hint {
-            rate: score_of(400., then),
-            file_size: Some(then as f64),
+            speed: Some(history::Speed {
+                rate: score_of(400., then),
+                file_size: then as f64,
+            }),
             ..taught(128)
         };
         let equally_fast = 400. * (then as f64 / now as f64).min(1.);
@@ -616,7 +621,7 @@ fn files_of_another_size_do_not_make_a_remembered_count_look_outdated() {
     // Large files can go on for long before the first is complete.
     let mut p = remembering(Policy::new(128, MIN, 256));
     let rate = 1000. * 4096. / (4096. + credit);
-    assert!(!p.doubts_remembered(rate, (1 << 30, 0)));
+    assert_eq!(p.check_remembered(rate, (1 << 30, 0)), Some(rate));
 }
 
 #[test]

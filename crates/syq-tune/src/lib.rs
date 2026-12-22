@@ -662,11 +662,11 @@ pub struct Policy {
 #[derive(Debug, Clone)]
 struct Remembered {
     workers: usize,
-    rate: f64,
-    file_size: f64,
+    speed: history::Speed,
     /// Where a copy starts without a history.
     usual: usize,
-    doubted: bool,
+    /// A first score that was far too low.
+    doubt: Option<f64>,
 }
 
 impl Remembered {
@@ -675,9 +675,10 @@ impl Remembered {
     /// Such storage still manages as many files a second, or as many bytes.
     fn expected(&self, file_size: f64) -> f64 {
         let credit = FILE_CREDIT as f64;
-        let as_many_files = (file_size + credit) / (self.file_size + credit);
-        let as_many_bytes = (1.0 + credit / file_size) / (1.0 + credit / self.file_size);
-        self.rate * as_many_files.min(as_many_bytes)
+        let before = self.speed.file_size;
+        let as_many_files = (file_size + credit) / (before + credit);
+        let as_many_bytes = (1.0 + credit / file_size) / (1.0 + credit / before);
+        self.speed.rate * as_many_files.min(as_many_bytes)
     }
 }
 
@@ -721,38 +722,42 @@ impl Policy {
         }
     }
 
-    /// The start of this local copy comes from an earlier one. If this one is
-    /// far slower, start over from the usual count.
+    /// The start of this copy comes from an earlier one. If this one is far
+    /// slower, and the earlier speed is known, start over from the usual count.
     pub fn remembering(mut self, hint: &history::Hint, usual: usize) -> Self {
-        self.remembered = hint.file_size.map(|file_size| Remembered {
+        self.remembered = hint.speed.map(|speed| Remembered {
             workers: hint.workers,
-            rate: hint.rate,
-            file_size,
+            speed,
             usual,
-            doubted: false,
+            doubt: None,
         });
         self
     }
 
-    /// Whether the first scores at a remembered count are too low to go on
-    /// from there. The second such score starts the search over, because trials
-    /// would begin far above the right count for slower storage, where each has
-    /// to wait for the requests of the one before.
-    fn doubts_remembered(&mut self, score: f64, (bytes, files): (u64, u64)) -> bool {
+    /// The score to go on with, unless the first ones at a remembered count are
+    /// far too low. The second such score starts the search over. Trials would
+    /// begin far above the right count for slower storage, where each has to
+    /// wait for the requests of the one before.
+    fn check_remembered(&mut self, score: f64, (bytes, files): (u64, u64)) -> Option<f64> {
         let initial = matches!(self.state, State::Initial) && score > 0.0;
         let Some(mut remembered) = self
             .remembered
             .take_if(|known| initial && self.active > known.usual)
         else {
-            return false;
+            return Some(score);
         };
         // Fewer workers than remembered can be slower, but only in proportion.
         let share = (self.active as f64 / remembered.workers as f64).min(1.0);
         let expected = remembered.expected(bytes as f64 / files as f64) * share;
         if score >= expected * OUTDATED {
-            return false;
+            // Some of what arrived since the doubt was read before it.
+            return Some(
+                remembered
+                    .doubt
+                    .map_or(score, |first| 0.5 * (first + score)),
+            );
         }
-        if remembered.doubted {
+        if remembered.doubt.is_some() {
             *self = Self {
                 active: self.active,
                 peak: self.peak,
@@ -766,10 +771,10 @@ impl Policy {
             };
         } else {
             // Many workers may still be busy with their first files.
-            remembered.doubted = true;
+            remembered.doubt = Some(score);
             self.remembered = Some(remembered);
         }
-        true
+        None
     }
 
     pub fn refine(start: usize, min: usize, max: usize) -> Self {
@@ -1873,6 +1878,10 @@ fn activity_rate(last: (u64, u64), now: (u64, u64), seconds: f64) -> Option<f64>
 struct Observations {
     start: Instant,
     last: (u64, u64),
+    /// The counters where the evidence for the next score begins, and the bytes
+    /// and files behind the last one.
+    from: (u64, u64),
+    scored: (u64, u64),
     supplied: bool,
     last_rate: Option<f64>,
     evidence: evidence::Evidence,
@@ -1881,9 +1890,12 @@ struct Observations {
 impl Observations {
     fn new(meter: &dyn Meter, gate: &Gate, sched: &dyn WorkSource, active: usize) -> Self {
         meter.reset_congestion();
+        let last = meter.take_tuning_sample().0;
         Self {
             start: gate.now(),
-            last: meter.take_tuning_sample().0,
+            last,
+            from: last,
+            scored: (0, 0),
             supplied: gate.measurement_ready(active)
                 && sched.tuning_work(active, 0, FILE_CREDIT).parallel,
             last_rate: None,
@@ -1970,7 +1982,14 @@ impl Observations {
         self.supplied = supplied;
         if let Some(score) = &score {
             self.last_rate = Some(score.rate);
+            self.scored = (
+                now.0.saturating_sub(self.from.0),
+                now.1.saturating_sub(self.from.1),
+            );
             self.evidence.clear();
+        }
+        if self.evidence.is_empty() {
+            self.from = now;
         }
         score.map(|score| (score, congestion))
     }
@@ -2202,16 +2221,19 @@ pub fn run_with_interval<S: WorkSource>(
             &mut trace,
             sample,
         ) {
-            if active == policy.n && policy.doubts_remembered(score.rate, observations.last) {
-                trace.transition(
-                    &policy,
-                    if policy.n == active {
-                        "remembered_count_doubted"
-                    } else {
-                        "remembered_count_dropped"
-                    },
-                );
-            } else if active == policy.n {
+            if active == policy.n {
+                let Some(rate) = policy.check_remembered(score.rate, observations.scored) else {
+                    trace.transition(
+                        &policy,
+                        if policy.n == active {
+                            "remembered_count_doubted"
+                        } else {
+                            "remembered_count_dropped"
+                        },
+                    );
+                    continue;
+                };
+                let score = evidence::Score { rate, ..score };
                 short_ssh_probe = policy.ssh_discovery
                     && matches!(policy.state, State::Initial)
                     && score.seconds < sample.as_secs_f64();

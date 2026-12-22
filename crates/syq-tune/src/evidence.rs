@@ -19,6 +19,10 @@ impl Evidence {
         self.intervals.clear();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.intervals.is_empty()
+    }
+
     pub fn remaining(&self, window: Duration, partial: Duration) -> Duration {
         let collected: f64 = self.intervals.iter().map(|p| p.1).sum();
         window
