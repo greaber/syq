@@ -35,7 +35,8 @@ elif args[:2] == ["run", "list"]:
     runs = json.loads((data / "runs.json").read_text()).get(option("--workflow"), [])
     print(json.dumps([run for run in runs if run["headBranch"] == option("--branch")]))
 elif args[0] == "api" and "/actions/runs/" in args[1]:
-    run, _, attempt = args[1].split("/runs/")[1].split("/")[:3]
+    run, attempts, attempt, jobs = args[1].split("/runs/")[1].split("/")
+    assert attempts == "attempts" and jobs == "jobs?per_page=100"
     path = data / f"jobs-{run}-{attempt}.json"
     if not path.exists():
         sys.exit(f"simulated failure reading run {run}")
@@ -141,6 +142,7 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         self.dispatch(18, "2026-02-04T00:00:00Z", {name: "success"}, workflow="macos.yml")
         self.dispatch(19, "2026-02-05T00:00:00Z", {name: None}, status="in_progress",
                       workflow="focused-check.yml")
+        self.dispatch(20, "2026-02-06T00:00:00Z", {name: "skipped"}, workflow="focused-check.yml")
         [posted] = self.post("7")
         self.assertEqual(posted["state"], "failure")
         self.assertEqual(posted["description"], f"1 failed: focused-check.yml {name}")
