@@ -3818,11 +3818,11 @@ impl FsOps {
                 match file.read_at(&mut contents[read..], read as u64) {
                     Ok(0) => break,
                     Ok(count) => read += count,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error.into()),
                 }
-                // An ordinary short read is the end of the file. The next one
-                // would only confirm it.
+                // A read that stops at the size has found the end of the file.
+                // Another would only confirm it.
                 if read == size as usize {
                     break;
                 }
