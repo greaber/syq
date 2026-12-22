@@ -1255,6 +1255,7 @@ fn a_hash_comparison_can_supply_the_changed_download() {
                 "--as",
                 "local",
                 "--compare=hash",
+                "--integrity-checking=transfer=blake3",
                 "--resource-limits=s3-requests=1",
             ],
         );
@@ -1288,6 +1289,7 @@ fn a_compared_download_still_checks_the_mapping_digest_before_replacement() {
                 ".",
                 "--if-exists=update",
                 "--compare=hash",
+                "--integrity-checking=transfer=blake3",
             ],
         );
         assert_eq!(output.status.success(), correct, "{}", output_text(&output));

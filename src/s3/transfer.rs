@@ -348,6 +348,7 @@ struct PreparedMultipart {
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
 }
+
 /// Single-request downloads up to this size are checked in memory
 /// before staging. A hash comparison can use the same allowance.
 const INLINE_DOWNLOAD: u64 = 128 * 1024;
@@ -4334,41 +4335,29 @@ impl Engine {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
-        let algorithm = stored.map_or(
-            ComparisonAlgorithm::Hash(self.args.hashing.algorithm),
-            |(algorithm, _)| algorithm,
-        );
+        let requested = self.args.hashing.algorithm;
+        let algorithm = stored.map_or(ComparisonAlgorithm::Hash(requested), |(algorithm, _)| {
+            algorithm
+        });
         let expected =
             tokio::task::spawn_blocking(move || local::hash_file_as(file, algorithm)).await??;
-        let actual = match stored {
-            Some((_, hash)) => hash.to_owned(),
-            None => match algorithm {
-                // For likely updates, keep the pinned body to avoid another
-                // GET on a mismatch. Matching times only tell us to stream
-                // the comparison without saving a buffer. Always hash.
-                ComparisonAlgorithm::Hash(algorithm)
-                    if !same_time
-                        && object.size <= INLINE_DOWNLOAD
-                        && !self.args.dry_run
-                        && !self.args.protects_existing_contents() =>
-                {
-                    let bytes = self.get_small(object, None, None).await?;
-                    let digest = Digest::hash_bytes(algorithm, &bytes).value;
-                    if !digest.eq_ignore_ascii_case(&expected) {
-                        return Ok(DownloadCheck::Different(Some(bytes)));
-                    }
-                    digest
-                }
-                ComparisonAlgorithm::Hash(algorithm) => {
-                    self.remote_hash_as(object, algorithm).await?
-                }
-                ComparisonAlgorithm::Crc64Nvme => {
-                    unreachable!("CRC64NVME is only chosen from a provider checksum")
-                }
-            },
+        let (actual, body) = match stored {
+            Some((_, hash)) => (hash.to_owned(), None),
+            // For likely updates, keep the pinned body to avoid another
+            // GET on a mismatch. Matching times only tell us to stream
+            // the comparison without saving a buffer. Always hash.
+            None if !same_time
+                && object.size <= INLINE_DOWNLOAD
+                && !self.args.dry_run
+                && !self.args.protects_existing_contents() =>
+            {
+                let bytes = self.get_small(object, None, None).await?;
+                (Digest::hash_bytes(requested, &bytes).value, Some(bytes))
+            }
+            None => (self.remote_hash_as(object, requested).await?, None),
         };
         if !actual.eq_ignore_ascii_case(&expected) {
-            return Ok(DownloadCheck::Different(None));
+            return Ok(DownloadCheck::Different(body));
         }
         let hashed = Hashed {
             state,
