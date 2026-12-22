@@ -29,9 +29,9 @@ import json
 import os
 import sys
 
-from dispatched_checks import (acknowledgement_reason, apply_resolutions, branch_dispatched_runs,
-                               failed_checks, fetch_jobs, fetch_resolutions, post_acknowledgement,
-                               resolution_context, result_lines, running, undecided, unresolved)
+from dispatched_checks import (apply_resolutions, branch_dispatched_runs, failed_checks, fetch_jobs,
+                               fetch_resolutions, post_resolution, resolution_lines, running,
+                               undecided, unresolved)
 from tooling import ToolError, json_output, output, report_errors
 
 CONTEXT = "dispatched-checks"
@@ -93,8 +93,7 @@ def post(repository, pr, *, job_id=None, reason=None, replacement=None):
         if entry is None:
             raise ToolError(f"job {job_id} is not a current failed dispatched check of PR "
                             f"#{pr['number']}", 2)
-        post_acknowledgement(repository, entry["head"], resolution_context(pr["number"], job_id),
-                             reason, replacement)
+        post_resolution(repository, entry, pr["number"], reason, replacement)
         print(f"Resolved job {job_id} at {entry['head'][:7]}: {reason}")
     lookup_error = None
     try:
@@ -116,7 +115,7 @@ def post(repository, pr, *, job_id=None, reason=None, replacement=None):
            *(["-f", f"target_url={url}"] if url else []), status=2)
     print(f"#{pr.get('number')} {pr.get('headRefOid', '')[:7]}: {state}: {description}")
     if resolved:
-        print("\n".join(result_lines(resolved, [])))
+        print("\n".join(resolution_lines(resolved)))
     if lookup_error is not None:
         raise ToolError(f"resolution lookup failed; posted status with known failures unresolved: "
                         f"{lookup_error}", 2)
@@ -136,8 +135,12 @@ def main():
     if job_id is not None:
         if len(args.pull_requests) != 1 or job_id <= 0:
             parser.error("resolving requires one pull request and a positive job ID")
-        args.reason = acknowledgement_reason(parser, args.reason, args.replacement,
-                                             "--replacement", link_required=False)
+        args.reason = (args.reason or "").strip()
+        if not 1 <= len(args.reason) <= 140 or any(c in args.reason for c in "\r\n"):
+            parser.error("--reason must be one line of 1–140 characters")
+        if args.replacement and (not args.replacement.startswith("https://")
+                                 or any(c.isspace() for c in args.replacement)):
+            parser.error("--replacement requires an HTTPS URL")
     elif args.reason is not None or args.replacement is not None:
         parser.error("--reason and --replacement require --resolve-job")
     repository = os.environ.get("GITHUB_REPOSITORY", "")
