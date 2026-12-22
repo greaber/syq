@@ -1315,6 +1315,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fearless_simd"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4beca3cb2444e3304ac30843cc091f44ed58932353cd492ce740067bfce6b12"
+
+[[package]]
 name = "ff"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2055,6 +2061,15 @@ checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "md5-many"
+version = "0.1.0-alpha.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a7875b6bd3d372d8092c43ebf9f22ec29d8ce2831e0c73bcb13d1df81aa7642"
+dependencies = [
+ "fearless_simd",
 ]
 
 [[package]]
@@ -3183,8 +3198,10 @@ dependencies = [
  "ignore",
  "jsonschema",
  "libc",
+ "linux-raw-sys",
  "lz4",
  "md-5",
+ "md5-many",
  "percent-encoding",
  "postcard",
  "rayon",

@@ -1875,22 +1875,14 @@ impl Engine {
                     Some(Payload::Held(held)),
                 ));
             }
-            let hashes = upload_hashes::ranges(
-                size,
+            let hashes = upload_hashes::file(
+                &source_clone,
+                &file,
                 part_size,
+                algorithm,
                 part_checksums,
                 whole_algorithm,
                 comparison_algorithm,
-                |end| {
-                    let (file, source) = (&file, &source_clone);
-                    Ok(move |buffer: &mut [u8], offset| {
-                        file.read_exact_at(buffer, offset)?;
-                        if offset + buffer.len() as u64 == end {
-                            source.check(file)?;
-                        }
-                        Ok(())
-                    })
-                },
             )?;
             if hashes.concurrent {
                 source_clone.open()?;
