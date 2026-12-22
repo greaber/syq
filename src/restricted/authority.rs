@@ -4095,7 +4095,7 @@ impl RestrictedAuthority {
                     bail!("destination results run only on the signed control connection");
                 }
             }
-            Request::NewFileOwner { path, probe } => {
+            Request::NewFileOwner { path, probe, .. } => {
                 // A probe the receiver creates to learn whom its files show
                 // stays inside the destination and is removed at once, and
                 // is made only while the grant allows changes.

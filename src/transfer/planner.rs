@@ -6623,7 +6623,18 @@ impl Planner<'_> {
         let Ok(uid) = self.receiver_uid() else {
             return false;
         };
-        let Some(new_file) = self.new_file_owner(dst) else {
+        let new_file = self.new_file_owner(dst);
+        // An exact-file preview may know the file has to be replaced
+        // even when its grant excludes the parent ownership query.
+        if changes
+            && (new_file.is_some() || (self.opts.dry_run && dst == self.dst_root))
+            && (destination.nlink != 1
+                || !self.opts.destination_link_counts_trusted.load(Relaxed)
+                || self.preview_untrusted_links(dst, destination.dev, new_file))
+        {
+            return true;
+        }
+        let Some(new_file) = new_file else {
             return false;
         };
         let meta = self.opts.metadata_for(rel, source);
@@ -6666,9 +6677,7 @@ impl Planner<'_> {
             !owned
         };
         changes
-            && (destination.nlink != 1
-                || refused_owner
-                || !self.opts.destination_link_counts_trusted.load(Relaxed)
+            && (refused_owner
                 || (flags & flags::MODE != 0 && meta.mode & 0o6000 & !destination.mode != 0)
                 || meta.inode_metadata.as_deref().is_some_and(|inode| {
                     inode.privileged_attributes_differ(destination.inode_metadata.as_deref())
@@ -6754,6 +6763,9 @@ impl Planner<'_> {
         if let Some(uid) = receiver {
             let dry_run = self.opts.dry_run;
             let new_file = self.new_file_owner(dst);
+            if self.preview_untrusted_links(dst, destination.dev, new_file) {
+                return Some(UntrustedFilesystem);
+            }
             let created = new_file.and_then(|new_file| new_file.owner.or(dry_run.then_some(uid)));
             let owner = match (created, new_file) {
                 (Some(created), Some(new_file)) if uid == 0 => {
@@ -6808,16 +6820,55 @@ impl Planner<'_> {
         None
     }
 
+    /// An existing exact file skips the directory capacity check. A preview
+    /// still needs to know if one link means the file has no other names.
+    /// Reuse the ownership query, and only its answer for this device.
+    fn preview_untrusted_links(
+        &mut self,
+        dst: &[u8],
+        dev: u64,
+        new_file: Option<crate::proto::NewFileOwner>,
+    ) -> bool {
+        if !self.opts.dry_run || dst != self.dst_root {
+            return false;
+        }
+        if !self.opts.restricted_receiver {
+            return new_file.is_some_and(|file| file.untrusted_links_on == Some(dev));
+        }
+        // A signed receiver selects the directory itself. It already
+        // reported its filesystem at setup except with --only-existing.
+        if !self.opts.existing {
+            return false;
+        }
+        self.announce_before_asking(true);
+        let untrusted = destination_filesystem_info(&mut *self.dst, false, None)
+            .ok()
+            .flatten()
+            .is_some_and(|info| info.device == dev && !info.link_counts_trusted);
+        if untrusted {
+            // Enqueuing the replacement checks this same file again.
+            self.opts
+                .destination_link_counts_trusted
+                .store(false, Relaxed);
+        }
+        untrusted
+    }
+
     /// Who a file the receiver creates in the destination belongs to,
     /// asked once, of the directory `dst` is in. A preview asks without
     /// letting the receiver create anything anyone could see.
     fn new_file_owner(&mut self, dst: &[u8]) -> Option<crate::proto::NewFileOwner> {
+        if self.opts.dry_run && self.opts.restricted_receiver && dst == self.dst_root {
+            // The grant for an exact file excludes observations of its parent.
+            return None;
+        }
         if self.new_file_owner.is_none() {
             self.announce_before_asking(true);
             let request = Request::NewFileOwner {
                 // Exact placement retains the parent, including "." for a bare name.
                 path: parent_path(dst),
                 probe: !self.opts.dry_run,
+                check_link_counts: self.opts.dry_run && dst == self.dst_root,
             };
             self.new_file_owner = match ok(self.dst.call(request).ok()?, "new file owner").ok()? {
                 Response::NewFileOwner(owner) => Some(owner),

@@ -1724,6 +1724,9 @@ pub enum WireRequest<Data> {
         /// The destination directory, where a probe goes.
         path: PathBytes,
         probe: bool,
+        /// Check the directory's filesystem for an exact-file preview,
+        /// which has no directory capacity check to learn this from.
+        check_link_counts: bool,
     },
     /// Write a logical `len`-byte range at `off` from non-hole `extents`,
     /// punching or zeroing the implicit hole gaps. `hash` is the payload digest
@@ -2287,6 +2290,8 @@ pub struct NewFileOwner {
     pub directory_group: bool,
     /// Group and mode of the directory inspected for this reply, if known.
     pub parent_group: Option<(u32, u32)>,
+    /// The directory's device if checked and its link counts cannot be trusted.
+    pub untrusted_links_on: Option<u64>,
 }
 
 /// Hashes of the exact bytes copied (or existing retry bytes read).

@@ -4582,6 +4582,46 @@ fn exact_destination_observation_scope_excludes_its_parent() {
 }
 
 #[test]
+fn an_exact_file_preview_gets_link_count_trust_without_access_to_the_parent() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path();
+    let target = root.join("target");
+    fs::write(&target, b"old").unwrap();
+    let mut authority = existence_authority(
+        root,
+        ExistingDestinationPolicy::MustExist,
+        DestinationPlacement::ExactPath,
+        RootExistence::Any,
+    )
+    .unwrap();
+    authority.rules.copy.options.dry_run = true;
+    let mut parent = Request::NewFileOwner {
+        path: path_bytes(root),
+        probe: false,
+        check_link_counts: true,
+    };
+    assert!(authority.authorize(&mut parent, false).is_err());
+
+    let _profiles = crate::fsops::override_profiles_for_test(|_, profile| crate::fsops::Profile {
+        link_counts_trusted: false,
+        ..profile
+    });
+    let mut request = Request::DestinationFilesystemInfo {
+        check_empty: false,
+        target: None,
+    };
+    let settlement = authority.authorize(&mut request, false).unwrap();
+    let response = authority.test_ops().handle(&request);
+    authority.settle(settlement, &response);
+    let proto::Response::DestinationFilesystemInfo(info) = response else {
+        panic!("unexpected response {response:?}");
+    };
+    assert_eq!(info.device, fs::metadata(target).unwrap().dev());
+    assert!(!info.link_counts_trusted);
+    assert_eq!(info.empty, None);
+}
+
+#[test]
 fn signed_filters_bind_scans_mutations_and_prune_protection() {
     let temporary = crate::test_support::tempdir().unwrap();
     let root = temporary.path().join("root");
@@ -8773,6 +8813,7 @@ fn grants_that_allow_no_changes_create_no_owner_probe() {
         let mut request = Request::NewFileOwner {
             path: path_bytes(&target),
             probe: true,
+            check_link_counts: true,
         };
         let authorized = authority.authorize(&mut request, false);
         if case == "after results ended" {

@@ -3920,8 +3920,13 @@ impl FsOps {
                 .check_operator_directory_ancestry(checks, shared_suffixes, *access)
                 .map(Response::DirectoryRelations),
             Request::ReceiverUser => Ok(Response::ReceiverUser(crate::rooted::own_uid())),
-            Request::NewFileOwner { path, probe } => {
+            Request::NewFileOwner {
+                path,
+                probe,
+                check_link_counts,
+            } => {
                 let mut parent_group = None;
+                let mut untrusted_links_on = None;
                 let owner = self
                     .rooted_destination_target(path)
                     .ok()
@@ -3931,6 +3936,11 @@ impl FsOps {
                         let metadata = directory.metadata().ok()?;
                         parent_group = Some((metadata.gid(), metadata.mode()));
                         let dev = metadata.dev();
+                        if *check_link_counts
+                            && !target.root.link_counts_trusted_on(dev, &directory)
+                        {
+                            untrusted_links_on = Some(dev);
+                        }
                         if *probe {
                             target.root.created_owner_in(&target.relative, dev)
                         } else {
@@ -3942,6 +3952,7 @@ impl FsOps {
                     group: unsafe { libc::getegid() },
                     directory_group: !cfg!(target_os = "linux"),
                     parent_group,
+                    untrusted_links_on,
                 }))
             }
             Request::PrepareDestinationPath {

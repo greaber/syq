@@ -63,6 +63,14 @@ fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o7777
 }
 
+fn files_with_different_permissions(t: &Tmp, dst: &str, contents: &[u8]) {
+    for (name, data, mode) in [("a", b"same".as_slice(), 0o644), (dst, contents, 0o600)] {
+        write(&t.path(name), data);
+        fs::set_permissions(t.path(name), fs::Permissions::from_mode(mode)).unwrap();
+        set_mtime(&t.path(name), 1_700_000_000);
+    }
+}
+
 /// An exact destination with no slash lives in the receiver's current
 /// directory. A permission change keeps the file unless it has other names
 /// or the filesystem cannot be trusted to report them.
@@ -70,11 +78,7 @@ fn mode(path: &Path) -> u32 {
 fn bare_destination_permission_change_matches_preview() {
     for linked in [false, true] {
         let t = Tmp::new();
-        for (name, permissions) in [("a", 0o644), ("b", 0o600)] {
-            write(&t.path(name), b"same");
-            fs::set_permissions(t.path(name), fs::Permissions::from_mode(permissions)).unwrap();
-            set_mtime(&t.path(name), 1_700_000_000);
-        }
+        files_with_different_permissions(&t, "b", b"same");
         let dst = t.path("b");
         let before = inode(&dst);
         if linked {
@@ -117,6 +121,57 @@ fn bare_destination_permission_change_matches_preview() {
         if linked {
             assert_eq!(inode(&t.path("outside")), before);
             assert_eq!(mode(&t.path("outside")), 0o600);
+        }
+    }
+}
+
+/// When the receiver cannot rely on link counts, a preview must plan the
+/// replacement even for an exact file. That also means comparing contents
+/// before a protected replacement, despite the matching size and time.
+#[cfg(debug_assertions)]
+#[test]
+fn exact_file_preview_accounts_for_untrusted_link_counts() {
+    for (dst, option) in [
+        ("b", None),
+        ("b", Some("--in-place=update")),
+        ("sub/b", Some("--only-existing")),
+        ("sub/b", Some("--if-exists=error-if-different")),
+    ] {
+        let t = Tmp::new();
+        let protected = option == Some("--if-exists=error-if-different");
+        let contents = if protected { b"diff" } else { b"same" };
+        files_with_different_permissions(&t, dst, contents);
+        let before = inode(&t.path(dst));
+        for (flag, results) in [("-nv", "preview.jsonl"), ("-v", "copy.jsonl")] {
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .current_dir(&t.0)
+                .args(["cp", flag, "--copy-metadata=permissions"])
+                .args(option)
+                .args(["a", "--as", dst, "--results", results])
+                .env("SYQ_TEST_UNTRUSTED_LINK_COUNTS", "1")
+                .run()
+                .unwrap();
+            let records = fs::read_to_string(t.path(results)).unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(records.lines().last().unwrap()).unwrap();
+            if protected {
+                assert_eq!(out.status.code(), Some(23), "{records}");
+                assert_eq!(result["errors"], 1, "{records}");
+            } else {
+                assert_output_ok(&out);
+                assert_eq!(result["files_transferred"], 1, "{records}");
+                assert_eq!(result["bytes_transferred"], 4, "{records}");
+            }
+            if option == Some("--in-place=update") {
+                assert_eq!(
+                    result["replaced_not_in_place"]["untrusted_filesystem"], 1,
+                    "{records}"
+                );
+            }
+            let kept = protected || flag == "-nv";
+            assert_eq!(mode(&t.path(dst)), if kept { 0o600 } else { 0o644 });
+            assert_eq!(inode(&t.path(dst)) == before, kept);
+            assert_eq!(read(&t.path(dst)), contents);
         }
     }
 }
