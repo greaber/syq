@@ -20,8 +20,9 @@
 //! - A large part or a copy inside the service can take minutes to be
 //!   accepted, while most services refuse at once. So a second without a
 //!   refusal ends a round as well, and what is in flight then counts as
-//!   accepted. A service that keeps requests in a queue refuses them only
-//!   after many seconds. Rounds then last as long as refusals take.
+//!   accepted. If most requests sent in that round were refused, that is all
+//!   the service takes. A service that keeps requests in a queue refuses them
+//!   only after many seconds. Rounds then last as long as refusals take.
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -106,9 +107,10 @@ pub(super) struct Pressure {
 }
 
 /// The answers so far to requests sent since the round began.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Round {
     size: usize,
+    sent: usize,
     answered: usize,
     refused: usize,
     /// The most slots in use, with those that refusals have taken since.
@@ -132,9 +134,7 @@ impl Pressure {
             limit,
             round: Round {
                 size: limit,
-                answered: 0,
-                refused: 0,
-                used: 0,
+                ..Round::default()
             },
             began: now,
             tried: false,
@@ -172,13 +172,16 @@ impl Pressure {
     pub fn next(&self, in_flight: usize, now: Instant) -> Next {
         if in_flight < self.limit && self.until.is_none_or(|until| now >= until) {
             Next::Anyone
-        } else if self
-            .accepted
-            .is_none_or(|at| now >= at + DOWN.max(self.slowest * 3))
+        } else if self.limit == 1
+            && self
+                .accepted
+                .is_none_or(|at| now >= at + DOWN.max(self.slowest * 3))
         {
             // While the service is down, nothing shows how many requests it
             // would accept. They keep to their own backoffs, and run out of
-            // retries, which ends the copy, no later than they would alone.
+            // retries, which ends the copy, no later than they would alone. As
+            // long as more slots are left, the service may yet accept what is
+            // in flight, which can take it minutes.
             Next::Due
         } else {
             Next::Nobody
@@ -206,6 +209,7 @@ impl Pressure {
             self.quiet_from(now);
         }
         self.round.used = self.round.used.max(used);
+        self.round.sent += 1;
     }
     /// What is in flight has been so without a refusal only from `now` on.
     pub fn quiet_from(&mut self, now: Instant) {
@@ -293,9 +297,9 @@ impl Pressure {
             LONGEST_WAIT
         };
         let longer = (2 * self.wait).min(longest);
-        // While nothing else is answered, even one refusal shows that what is
-        // in flight is all that the service takes.
-        let full = quiet && round.refused > 0;
+        // While nothing else is answered, what is in flight is all that the
+        // service takes if it refused most of those sent since the round began.
+        let full = quiet && round.refused as f64 > MOST_REFUSED * round.sent as f64;
         if let Some(before) = self.before.take() {
             if !full && share <= MOST_REFUSED && 2.0 * share > before.share() {
                 // Fewer slots did not help.
@@ -358,9 +362,7 @@ impl Pressure {
         self.limit = size;
         self.round = Round {
             size,
-            answered: 0,
-            refused: 0,
-            used: 0,
+            ..Round::default()
         };
         (self.began, self.quiet) = (now, now);
         Change::Round
@@ -630,6 +632,43 @@ mod tests {
             client.pressure.tick(left, client.now);
             assert_eq!(client.pressure.limit(), left);
         }
+    }
+
+    #[test]
+    fn long_requests_refused_by_chance_cost_no_slots() {
+        for one_in in [20, 5, 3] {
+            let mut client = Client::new(256, 64);
+            let mut sizes = Vec::new();
+            for _ in 0..40 {
+                let size = client.pressure.limit();
+                sizes.push(size);
+                // Half of the requests end. Of those that follow, the service
+                // refuses some at once, and accepts the others later.
+                for request in 1..=size.div_ceil(2) {
+                    client.pressure.sent(size - 1, client.now);
+                    if request % one_in == 0 {
+                        client.answer(true, size - 1);
+                    }
+                }
+                client.now += QUIET;
+                client.pressure.tick(size, client.now);
+            }
+            assert!(sizes.iter().all(|size| *size > 40), "{sizes:?}");
+            assert!(sizes[39] > 64, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn refused_requests_wait_while_others_may_yet_be_accepted() {
+        let mut client = Client::new(256, 150);
+        for left in (100..150).rev() {
+            client.answer(true, left);
+        }
+        // The service may be working on a hundred, though it has not accepted
+        // any so far.
+        assert_eq!(client.pressure.limit(), 100);
+        assert_eq!(client.pressure.next(100, client.now), Next::Nobody);
+        assert_eq!(client.pressure.next(99, client.now), Next::Anyone);
     }
 
     #[test]

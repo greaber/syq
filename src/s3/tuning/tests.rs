@@ -641,8 +641,12 @@ enum Limit {
     Rate(f64, f64),
     /// All while there were more in the last second, refused ones included.
     Counted(f64),
+    /// At once, and then others from a time in seconds.
+    AtOnceUntil(usize, f64, usize),
     /// One in so many, whatever the client does.
     OneIn(usize),
+    /// One in so many, and so many at once.
+    OneInAndAtOnce(usize, usize),
     /// One in so many, and one file until a time in seconds.
     OneInAndFile(usize, f64),
     /// So many at once of one file in so many. The others are free.
@@ -689,7 +693,14 @@ impl Limiter {
                 }
                 self.recent.len() as f64 <= most
             }
+            Limit::AtOnceUntil(most, seconds, then) => {
+                let before = (now - self.start).as_secs_f64() < seconds;
+                self.busy < if before { most } else { then }
+            }
             Limit::OneIn(count) => !self.seen.is_multiple_of(count),
+            Limit::OneInAndAtOnce(count, most) => {
+                !self.seen.is_multiple_of(count) && self.busy < most
+            }
             Limit::OneInAndFile(count, seconds) => {
                 let down = file == 1000 && (now - self.start).as_secs_f64() < seconds;
                 !down && !self.seen.is_multiple_of(count)
@@ -866,6 +877,41 @@ async fn scattered_refusals_do_not_slow_a_copy_down() {
         let copied = copy(12_000, 32, ROUND_TRIP, Limit::OneIn(count)).await;
         let best = 12_000.0 / 32.0 * 0.025 * count as f64 / (count - 1) as f64;
         assert!(copied.most < 2.0 * best, "{copied:?}, best {best}");
+    }
+}
+
+/// Large parts take long to be accepted, while refusals come at once. That made
+/// each refusal by chance look as if the service took no more than what was in
+/// flight.
+#[tokio::test(start_paused = true)]
+async fn long_requests_outlast_scattered_refusals() {
+    let took = Duration::from_secs(2);
+    for count in [50, 20, 10, 5, 3] {
+        let copied = copy_varied(1000, 64, took, 0.2, Limit::OneIn(count)).await;
+        assert_eq!(copied.failed, 0);
+        // The best is 34 s, and half as long again if every third is refused.
+        assert!(copied.seconds < 60.0, "{copied:?}");
+    }
+    // The first requests show a limit before any of them is accepted.
+    for count in [50, 20, 10] {
+        let service = Limit::OneInAndAtOnce(count, 100);
+        let copied = copy_varied(1500, 256, took, 0.2, service).await;
+        assert_eq!(copied.failed, 0);
+        // The best is 33 s.
+        assert!(copied.seconds < 50.0, "{copied:?}");
+        assert!(copied.refused < 156 + 1500 / 4, "{copied:?}");
+    }
+}
+
+/// While old requests end, the service may refuse all new ones, but these are
+/// few beside those still in flight.
+#[tokio::test(start_paused = true)]
+async fn long_requests_keep_their_retries_when_the_service_takes_fewer() {
+    for (took, files, most, then) in [(60, 400, 100, 40), (30, 400, 100, 25), (10, 1000, 200, 60)] {
+        let service = Limit::AtOnceUntil(most, took as f64 + 10.0, then);
+        let copied = copy_varied(files, 256, Duration::from_secs(took), 0.2, service).await;
+        assert_eq!(copied.failed, 0);
+        assert!(copied.most_attempts <= 8, "{copied:?}");
     }
 }
 
