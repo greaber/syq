@@ -210,9 +210,16 @@ def main():
     if options.action != describe and (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         raise ToolError("copies run on x86-64 Linux only")
     # Being asked to stop has to stop the machines too. `nohup` still works.
-    for number in (signal.SIGTERM, signal.SIGHUP):
-        if signal.getsignal(number) != signal.SIG_IGN:
-            signal.signal(number, lambda received, _: sys.exit(128 + received))
+    signals = [number for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+               if signal.getsignal(number) != signal.SIG_IGN]
+
+    def stop(received, _):
+        # Asking twice must not interrupt that.
+        for number in signals:
+            signal.signal(number, signal.SIG_IGN)
+        sys.exit(128 + received)
+    for number in signals:
+        signal.signal(number, stop)
     options.action(options)
 
 
