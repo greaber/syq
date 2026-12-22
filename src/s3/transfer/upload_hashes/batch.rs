@@ -208,6 +208,10 @@ mod tests {
                 let checked = &checked;
                 Ok(move |buffer: &mut [u8], offset| {
                     assert_eq!(offset, next);
+                    // Each leftover part fits in one unsplit scratch buffer.
+                    if offset >= (size / group * group) as u64 {
+                        assert_eq!(offset + buffer.len() as u64, end);
+                    }
                     next += buffer.len() as u64;
                     assert!(next <= end);
                     buffer.copy_from_slice(&bytes[offset as usize..next as usize]);
@@ -236,16 +240,20 @@ mod tests {
 
     #[test]
     fn failure_checking_the_last_lane_fails_the_whole_read() {
-        let result = hash(1024 * 3 + 1, 1024, Md5Many::new(), |end| {
-            Ok(move |buffer: &mut [u8], offset| {
-                buffer.fill(0);
-                anyhow::ensure!(
-                    offset + buffer.len() as u64 != end || end != 3073,
-                    "changed"
-                );
-                Ok(())
-            })
-        });
-        assert_eq!(result.err().unwrap().to_string(), "changed");
+        let engine = Md5Many::new();
+        let full = engine.lanes() as u64 * 1024;
+        for size in [full, full + 1] {
+            let result = hash(size, 1024, engine, |end| {
+                Ok(move |buffer: &mut [u8], offset| {
+                    buffer.fill(0);
+                    anyhow::ensure!(
+                        offset + buffer.len() as u64 != end || end != size,
+                        "changed"
+                    );
+                    Ok(())
+                })
+            });
+            assert_eq!(result.err().unwrap().to_string(), "changed");
+        }
     }
 }
