@@ -201,6 +201,22 @@ class Judging(unittest.TestCase):
             change = judge.compare([result(10)] * 9, [result(time) for time in after])
             self.assertEqual(report.in_words(change), said)
 
+    def test_situations_that_do_not_reach_a_change_say_nothing_about_it(self):
+        situation = situations.Situation("one", "One", {"files": 10})
+
+        def copy(*steps, at=1.0):
+            trace = {"start": "default", "transports": [], "workers": [[0, 8]],
+                     "decisions": [[at * place, *step] for place, step in enumerate(steps, 1)]}
+            return result(10) | {"trace": trace}
+        runs = {count: [result(5)] for count in judge.FIXED} | {
+            "base": [copy(("probe_proposed", 16), ("probe_accepted", 16))]}
+        for after, said in (
+                # The same decisions a little later are no others.
+                (copy(("probe_proposed", 16), ("probe_accepted", 16), at=1.01), "decided alike in all"),
+                (copy(("probe_proposed", 16), ("probe_rejected", 16)), "decided differently in 1 of")):
+            runs["new"] = [after]
+            self.assertIn(said, report.exercised([judge.judge(situation, runs, "base", "new")]))
+
     def test_copies_that_never_end_are_never_called_no_difference(self):
         done = result(10)
         for before, after, verdict in (([STOPPED], [STOPPED], "unfinished"),
@@ -642,9 +658,14 @@ class Simulator(unittest.TestCase):
                          ("sim:stale-high/2", "Stale high, copy 2 (simulator's)"))
         self.assertEqual(second.copies, whole.copies[:2])
         self.assertTrue(second.sentence().startswith("2 copies, the last of which counts. Copy 1: "))
+        # Back on the storage that the history was first learned from.
+        back = simulator.find("stale-high/2,independent")
+        self.assertEqual(back.copies, whole.copies[:2] + whole.copies[:1])
+        self.assertEqual(back.title, "Stale high, copy 2, then independent (simulator's)")
         for name in ("stale-high/4", "stale-high/0", "stale-high/x", "random-1/2"):
-            with self.assertRaisesRegex(ToolError, "no case " + name):
-                simulator.find(name)
+            for whole in (name, "independent," + name):
+                with self.assertRaisesRegex(ToolError, "no case " + name):
+                    simulator.find(whole)
 
     def test_sizes_come_in_turn(self):
         files = simulator.find("mixed").cases(1, 8)[0]["files"]
@@ -762,42 +783,61 @@ class Simulator(unittest.TestCase):
                     slow = build.name == "new" and situation.name == "sim:random-5015"
                     self.of(situation, build).extend([result(20 if slow else 10)] * draws)
         runs = Runs(rule)
-        chosen = [simulator.find("random-5015"), simulator.find("random-42")]
-        changes = evaluate.changes(runs, chosen, 3)
-        self.assertEqual(len(runs.of(chosen[0], runs.new)), 9)
-        tried = {name: judge.compare([result(10)] * 3, [result(time) for time in after])
-                 for name, after in (("sim:random-5015", [17] * 3), ("sim:random-42", [10, 10, 13]),
-                                     ("sim:random-43", [5] * 3))}
-        text = report.scouted(tried, True, chosen, changes, runs)
+        slow, fine, quiet = map(simulator.find, ("random-5015", "random-42", "random-43"))
+        changes = evaluate.changes(runs, [slow, fine, quiet], 3)
+        self.assertEqual(len(runs.of(slow, runs.new)), 9)
+        tried = {situation.name: judge.compare([result(10)] * 3, [result(time) for time in after])
+                 for situation, after in ((slow, [17] * 3), (fine, [10, 10, 13]), (quiet, [5] * 3))}
+        text = report.scouted(tried, True, [slow, fine], [quiet], changes, runs)
         self.assertIn("The simulator tried 3 of the simulator's situations. Faster in 1 situations, "
                       "slower in 1, slower in some draws of 1, no real difference in 0.", text)
         self.assertRegex(text, r"sim:random-5015 +10\.0 s +→ +20\.0 s +2\.0× as long +"
                                r"simulator: 1\.70× as long")
         self.assertRegex(text, r"sim:random-42 +10\.0 s +→ +10\.0 s +no real difference +"
                                r"simulator: 1\.30× as long at worst, over 10% slower in 1 of 3 draws")
+        self.assertIn("of 1 others, one of each kind, in which it saw no loss: slower in none.", text)
         # Only the one that is really slower is described.
         self.assertEqual(text.count("Update "), 1)
+        # What the simulator missed is shown beside what it said.
+        text = report.scouted(tried, True, [], [slow], changes, runs)
+        self.assertRegex(text, r"(?s)saw no loss: slower in 1\.\n +sim:random-5015 .*simulator: ")
 
-
-    def test_the_wind_tunnel_scouts_when_the_simulator_cannot(self):
+    def scouting(self, slow, **scout):
+        """What a scout says, and which situations it ran real copies of. The
+        new build takes the times in `slow`, and 10 s wherever that ends."""
         class Runs(FakeRuns):
             def add(self, wanted, _label):
                 for situation, build, draws in wanted:
-                    # One draw of one case is much slower, and another case a little.
-                    slow = {"sim:random-4": [10, 10, 25], "sim:random-2": [13] * 9}.get(
-                        situation.name if build.name == "new" else "", [])
+                    times = slow.get(situation.name, []) if build.name == "new" else []
                     runs = self.of(situation, build)
-                    runs += [result(time) for time in (slow + [10] * draws)[len(runs):draws]]
-        options = argparse.Namespace(scout=1000, width=4, finds=5)
-        with (mock.patch.object(simulator, "scout", side_effect=ToolError("no such thing")),
+                    runs += [result(time) for time in (times + [10] * draws)[len(runs):draws]]
+        runs = Runs(None)
+        with (mock.patch.object(simulator, "scout", **scout),
               contextlib.redirect_stdout(io.StringIO()) as said):
-            command_line().scout(Runs(None), options)
-        text = said.getvalue()
+            command_line().scout(runs, argparse.Namespace(scout=1000, width=4, finds=2))
+        return said.getvalue(), list(runs.results)
+
+    def test_the_wind_tunnel_scouts_when_the_simulator_cannot(self):
+        # One draw of one case is much slower, and another case a little.
+        text, _ = self.scouting({"sim:random-4": [10, 10, 25], "sim:random-2": [13] * 9},
+                                side_effect=ToolError("no such thing"))
         self.assertIn("The simulator cannot scout this change: no such thing", text)
         self.assertIn("The wind tunnel tried 4 of the simulator's situations. Faster in 0", text)
         found = [line.split()[0] for line in text.splitlines() if "→" in line]
         self.assertEqual(found, ["sim:random-4", "sim:random-2"])
         self.assertNotIn("simulator:", text)
+
+    def test_what_the_simulator_does_not_flag_is_checked_too(self):
+        tried = {f"sim:random-{number}": judge.compare([result(10)] * 3, [result(
+            20 if number in (1, 2) else 10)] * 3) for number in range(1, 40)}
+        flagged = simulator.different(map(simulator.find, ("random-1", "random-2")))
+        others = simulator.different(simulator.find(f"random-{number}") for number in range(3, 40))
+        text, ran = self.scouting({others[1].name: [15] * 9}, return_value=tried)
+        # The first of each kind by number, whatever comes of them.
+        self.assertEqual(ran, [one.name for one in [*flagged, *others[:4]]])
+        self.assertIn("Real copies of 4 others, one of each kind, in which it saw no loss: slower in "
+                      "1.", text)
+        self.assertRegex(text, others[1].name + r" .*1\.50× as long  simulator: no real difference")
 
 
 class Builds(unittest.TestCase):

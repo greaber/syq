@@ -75,6 +75,12 @@ def stopped(result):
     return bool(result.get("failure", {}).get("timed_out"))
 
 
+def decisions(result):
+    """What the tuner did, in order, and why, whenever that was."""
+    trace = result.get("trace")
+    return trace and [trace["start"], *(step[1:] for step in trace["decisions"])]
+
+
 def compare(base, new):
     """How the new build's times relate to the base's, draw by draw."""
     before, after = seconds(base), seconds(new)
@@ -106,7 +112,7 @@ def compare(base, new):
     else:
         verdict = "same"
     return {"verdict": verdict, "ratio": ratio, "worst": max(ratios), "ratios": ratios,
-            "lost": lost}
+            "lost": lost, "acted": any(decisions(a) != decisions(b) for a, b in zip(base, new))}
 
 
 def arrived_by(result, at):

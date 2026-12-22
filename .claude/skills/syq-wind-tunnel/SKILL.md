@@ -38,6 +38,16 @@ with the real program. What a case charges for syq's own work is left out,
 since the real program does that itself: setting up workers, less than half a
 millisecond a file, and the simulator's usual bandwidth.
 
+Names joined by commas run one after another, and the last copy counts. That
+shows what remembered worker counts do, beside the same copy without a history:
+
+| History | Without | With |
+| --- | --- | --- |
+| fits | `sim:independent` | `sim:repeat` |
+| was learned on faster storage | `sim:contention` | `sim:stale-high/2`, then `/3` |
+| was learned on slower storage | `sim:independent` | `sim:stale-low/2`, then `/3` |
+| fits again after a bad patch | `sim:independent` | `sim:stale-high/2,independent` |
+
 The first run builds a kernel, which needs `flex` and `bison`, or `nix` to
 fetch them. It runs on x86-64 Linux without root, at idle priority.
 
@@ -47,17 +57,23 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
    `target/wind-tunnel/results`, so later runs only repeat the build that
    changed. Delete that directory to run everything again.
 2. After each change run `compare`, and `search` before calling it done.
-   `search` first has the simulator try a thousand situations and gives the
-   worst of each kind a closer look with the real program. Then it hunts in
-   the wind tunnel's own.
-3. Explain every situation that got slower. Its chart shows the worker count
-   and the files arriving, before and after. The results directory also has
-   the requests that the storage saw and every decision the tuner recorded.
-4. Repeat the ones that matter with `real` before claiming a speedup or a
-   regression. That also gives the coordinator's and the receiver's CPU time
-   and peak memory. It cannot run NFS, SSH or TCP situations. Those need a
-   real second machine.
-5. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`,
+   `search` first has the simulator try a thousand situations. The real
+   program then runs the worst of each kind, and some in which the simulator
+   saw no loss. After that `search` hunts in the wind tunnel's own.
+3. Check that the tuner decided differently somewhere. If it never did, no
+   situation reached the change, and "no real difference" says nothing about
+   it. Find one that does first.
+4. Explain every situation that got slower. Its chart shows the worker count
+   and the files arriving, before and after. An early start proves little: a
+   copy can be ahead for seconds and end minutes later. The results directory
+   also has the requests that the storage saw and every decision the tuner
+   recorded.
+5. Repeat with `real` the ones that matter before claiming a speedup or a
+   regression, and a few that looked harmless. What both the simulator and the
+   wind tunnel miss shows only there. Leave the machine to it meanwhile. It
+   also gives the coordinator's and the receiver's CPU time and peak memory.
+   It cannot run NFS, SSH or TCP situations. Those need a real second machine.
+6. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`,
    or in `simulator.py` if it is one of the simulator's. Leave out the
    simulator's `holdout` suite, which is for independent checks.
 

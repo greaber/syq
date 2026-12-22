@@ -88,6 +88,13 @@ def changes(judged, base, new):
     return "\n\n".join(parts)
 
 
+def exercised(judged):
+    """Whether the situations put the change to the test at all."""
+    acted = sum(entry["change"]["acted"] for entry in judged)
+    return (f"The tuner decided differently in {acted} of them." if acted else
+            "The tuner decided alike in all of them, so they say nothing about this change.")
+
+
 def standings(judged, builds):
     """How close each build comes to the best fixed count."""
     found = [judge.standing(judged, build) for build in builds]
@@ -152,25 +159,36 @@ def page(judged, builds, about):
     return template.replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
 
 
-def scouted(tried, simulated, chosen, changes, runs):
-    """What the simulator made of its situations, or the wind tunnel if it had
-    to try them itself, and real copies of the worst of them."""
-    text = (f"{'The simulator' if simulated else 'The wind tunnel'} tried {number(len(tried))} of "
-            f"the simulator's situations. {headline([{'change': one} for one in tried.values()])}.")
-    if not chosen:
-        return text + " None needs a closer look."
+def closer(chosen, changes, runs, tried=None):
+    """Real copies of the simulator's situations, beside what it said."""
     rows = []
-    for situation, change in zip(chosen, changes):
+    for situation in chosen:
         before, after = (judge.summary(runs.of(situation, build))
                          for build in (runs.base, runs.new))
         row = (situation.name, lasted(before), "→", lasted(after),
-               in_words(change, before["stopped"], after["stopped"]))
-        rows.append(row + ((f"simulator: {in_words(tried[situation.name])}",) if simulated else ()))
-    text += "\nReal copies of the worst of each kind:\n" + table(rows)
-    lost = [situation for situation, change in zip(chosen, changes)
-            if change["verdict"] in judge.LOSSES]
-    return "\n".join([text] + [f"\n{situation.name}\n  {situation.sentence()}"
-                               for situation in lost])
+               in_words(changes[situation.name], before["stopped"], after["stopped"]))
+        rows.append(row + ((f"simulator: {in_words(tried[situation.name])}",) if tried else ()))
+    return "\n".join([table(rows)] + [f"\n{situation.name}\n  {situation.sentence()}"
+                                      for situation in chosen
+                                      if changes[situation.name]["verdict"] in judge.LOSSES])
+
+
+def scouted(tried, simulated, worst, quiet, changes, runs):
+    """What the simulator made of its situations, or the wind tunnel if it had
+    to try them itself. Then what real copies say of the `worst`, and of some
+    in which the simulator saw no loss."""
+    parts = [f"{'The simulator' if simulated else 'The wind tunnel'} tried {number(len(tried))} of "
+             f"the simulator's situations. {headline([{'change': one} for one in tried.values()])}."]
+    if worst:
+        parts.append("Real copies of the worst of each kind:\n"
+                     + closer(worst, changes, runs, tried if simulated else None))
+    if quiet:
+        missed = [situation for situation in quiet
+                  if changes[situation.name]["verdict"] in judge.LOSSES]
+        parts.append(f"Real copies of {len(quiet)} others, one of each kind, in which it saw no "
+                     f"loss: slower in {len(missed) or 'none'}."
+                     + ("\n" + closer(missed, changes, runs, tried) if missed else ""))
+    return "\n\n".join(parts)
 
 
 def finds(found, new):

@@ -87,6 +87,8 @@ def compare(options):
               "midway, at slightly different times. The best fixed count is the one that did best "
               f"in the first draw, out of {situations.listed([str(count) for count in judge.FIXED])} "
               "and up to four in between.")
+    if new:
+        about += f" {report.exercised(judged)}"
     print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")
@@ -131,21 +133,23 @@ def real(options):
 def scout(runs, options):
     """Have the simulator look at many of its situations, or, if it cannot
     judge these builds, the wind tunnel at a few of them. Then give the worst
-    a closer look with real copies."""
-    simulated = True
+    a closer look with real copies, and some where the simulator saw nothing."""
+    def cases(names):
+        found = (simulator.find(name.removeprefix(simulator.PREFIX)) for name in names)
+        return simulator.different(found)[:2 * options.finds]
+    quiet, simulated = [], True
     try:
         tried = simulator.scout((runs.base, runs.new), options.scout)
+        quiet = cases(name for name in tried if tried[name]["verdict"] not in judge.LOSSES)
     except ToolError as error:
         print(f"The simulator cannot scout this change: {error}\n")
         simulated = False
         some = [simulator.find(f"random-{number}") for number in range(1, options.width + 1)]
-        tried = dict(zip([situation.name for situation in some], evaluate.changes(runs, some, 1)))
-    worst = sorted((name for name in tried if tried[name]["verdict"] in judge.LOSSES),
-                   key=lambda name: -tried[name]["worst"])
-    chosen = simulator.different(simulator.find(name.removeprefix(simulator.PREFIX))
-                                 for name in worst)[:2 * options.finds]
-    print(report.scouted(tried, simulated, chosen, evaluate.changes(runs, chosen, 3), runs) + "\n",
-          flush=True)
+        tried = evaluate.changes(runs, some, 1)
+    worst = cases(sorted((name for name in tried if tried[name]["verdict"] in judge.LOSSES),
+                         key=lambda name: -tried[name]["worst"]))
+    print(report.scouted(tried, simulated, worst, quiet, evaluate.changes(runs, worst + quiet, 3),
+                         runs) + "\n", flush=True)
 
 
 def search(options):

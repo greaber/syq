@@ -34,11 +34,13 @@ MODEL_ONLY = {"ssh", "scan_us", "scan_gap_us", "setup_us"}
 # and setting up a worker takes the real program as long as it takes.
 OWN = tuner_cases.simulated({})
 SMALL, SETUP = 500, 250_000
-# Cases that belong with the known situations: remembered counts that no longer
-# fit, a slow destination, and capacity that opens up or stops late. None is
-# from the suite that `tuner_cases` holds out for independent checks.
-KNOWN = ("stale-high/2", "stale-high/3", "stale-low/2", "stale-low/3", "both-slow", "random-4375",
-         "random-4617", "random-5015")
+# Cases that belong with the known situations. In order: remembered counts that
+# no longer fit, the copy after that, and one back on the storage they were
+# learned from; slow writes; capacity that opens up or stops late, or that goes
+# away for good. None is from the suite that `tuner_cases` holds out for
+# independent checks.
+KNOWN = ("stale-high/2", "stale-high/3", "stale-high/2,independent", "stale-low/2", "stale-low/3",
+         "balanced-short", "both-slow", "random-4375", "random-4617", "random-5015", "random-4840")
 
 
 class Simulated(NamedTuple):
@@ -182,24 +184,27 @@ def words(spec):
 def find(name):
     """The situation for a case, by its name in `tuner_cases`. As in the
     simulator's reports, `/2` after it stands for the second copy of a case
-    with several. Without a number the last one counts."""
-    case, _, copy = name.partition("/")
-    if case.startswith("random-") and case.removeprefix("random-").isdecimal():
-        cases = tuner_cases.suite("random", 1, int(case.removeprefix("random-")))
-    else:
-        cases = tuner_cases.suite("matrix", 0, 0) | tuner_cases.suite("holdout", 0, 0)
-    copies = cases.get(case, [])
-    if copy and copy.isdecimal() and int(copy) <= len(copies):
-        copies = copies[:int(copy)]
-    elif copy:
-        copies = []
-    if not copies:
-        raise ToolError(f"the simulator has no case {name}")
-    strange = sorted({part for spec in copies for part in given(spec)} & MODEL_ONLY)
+    with several. Names with commas between them run one after another. The
+    last copy counts."""
+    copies, titles = [], []
+    for part in name.split(","):
+        case, _, copy = part.partition("/")
+        if case.startswith("random-") and case.removeprefix("random-").isdecimal():
+            cases = tuner_cases.suite("random", 1, int(case.removeprefix("random-")))
+        else:
+            cases = tuner_cases.suite("matrix", 0, 0) | tuner_cases.suite("holdout", 0, 0)
+        found = cases.get(case, [])
+        if copy:
+            found = found[:int(copy)] if copy.isdecimal() and int(copy) <= len(found) else []
+        if not found:
+            raise ToolError(f"the simulator has no case {part}")
+        copies += found
+        titles.append(case.replace("-", " ") + (f", copy {copy}" if copy else ""))
+    strange = sorted({cost for spec in copies for cost in given(spec)} & MODEL_ONLY)
     if strange:
         raise ToolError(f"{PREFIX}{name} needs {listed(strange)}, which only the simulator has")
-    title = case.replace("-", " ").capitalize() + (f", copy {copy}" if copy else "")
-    return Simulated(PREFIX + name, f"{title} (simulator's)", copies)
+    title = ", then ".join(titles)
+    return Simulated(PREFIX + name, f"{title[0].upper()}{title[1:]} (simulator's)", copies)
 
 
 def known():
