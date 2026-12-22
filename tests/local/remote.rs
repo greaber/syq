@@ -1575,6 +1575,216 @@ fn short_planned_ssh_copies_share_the_login_only_with_automatic_workers() {
 }
 
 #[test]
+fn single_ssh_download_shares_whole_files_but_keeps_matching_blocks() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let contents = prng(48 << 20, 3243);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("src/other"), b"unchanged");
+    set_mtime(&t.path("src/file"), 1_700_000_000);
+    set_mtime(&t.path("src/other"), 1_700_000_000);
+    for (name, reused, workers, ranges, patches) in [
+        ("added", None, None, 2, 0),
+        ("replaced", Some(0), None, 2, 0),
+        ("edited", Some(16 << 20), None, 0, 1),
+        (
+            "limited",
+            Some(0),
+            Some("--resource-limits=workers=1"),
+            0,
+            1,
+        ),
+        (
+            "fixed",
+            Some(0),
+            Some("--performance-tuning=workers=2"),
+            0,
+            1,
+        ),
+    ] {
+        let dst = t.path(name);
+        write(&dst.join("other"), b"unchanged");
+        set_mtime(&dst.join("other"), 1_700_000_000);
+        if let Some(reused) = reused {
+            let mut old = contents.clone();
+            for byte in &mut old[reused..] {
+                *byte ^= 1;
+            }
+            write(&dst.join("file"), &old);
+            set_mtime(&dst.join("file"), 1_600_000_000);
+        }
+        let out = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .arg("--rsync-path")
+            .arg(env!("CARGO_BIN_EXE_syq"))
+            .args(["-rt", "--syq-no-tcp", "--no-progress", "--stats"])
+            .args(workers)
+            .arg(format!("host:{}/", t.s("src")))
+            .arg(&dst)
+            .env("SYQ_DEBUG", "1")
+            .env("SYQ_TUNING_CACHE", "")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&dst.join("file")) == contents, "{name}");
+        let observed = tuning_observed(&out);
+        assert_eq!(observed["streaming_ranges"], ranges, "{name}: {out:?}");
+        assert_eq!(observed["streamed_patches"], patches, "{name}: {out:?}");
+        assert_eq!(
+            observed["compared_files"],
+            u64::from(reused.is_some()),
+            "{name}: {out:?}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn single_ssh_download_does_not_probe_away_a_share() {
+    // A failed copy always keeps its diagnostic timeline, even if it is too
+    // short for a rate measurement. Check the real driver's probe bounds.
+    for size in [48, 80] {
+        let t = Tmp::new();
+        let data = vec![7; size << 20];
+        write(&t.path("src/file"), &data);
+        write(&t.path("dst/other"), b"keep");
+        let out = compat_command()
+            .arg("-e")
+            .arg(fake_rsh(&t))
+            .arg("--rsync-path")
+            .arg(env!("CARGO_BIN_EXE_syq"))
+            .args(["-rt", "--syq-no-tcp", "--no-progress"])
+            .arg(format!("host:{}/", t.s("src")))
+            .arg(t.path("dst"))
+            .env("SYQ_TUNING_CACHE", t.path("tuning.json"))
+            .env("SYQ_TUNING_HISTORY", t.path("history.sqlite"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("SYQ_TEST_FAIL_READ_RANGE_NAME", "file")
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(23), "{out:?}");
+        assert!(stderr_of(&out).contains("test read-range failure"));
+        let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
+        let bounds: (u32, u32) = db.query_row(
+            "SELECT json_extract(data,'$.data.policy.min'), json_extract(data,'$.data.policy.max')
+             FROM events WHERE json_extract(data,'$.kind')='policy_start'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(bounds, (2, 2), "{size} MiB");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn single_ssh_download_rechecks_before_publishing_or_retrying() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use Target::*;
+
+    enum Target {
+        Regular,
+        Link,
+        Missing,
+    }
+    for (target, shrink, fail_read) in [
+        (Regular, false, false),
+        (Regular, true, false),
+        (Missing, true, false),
+        (Regular, false, true),
+        (Link, false, false),
+    ] {
+        let t = Tmp::new();
+        let src = t.path("src/file");
+        let dst = t.path("dst/file");
+        let data = vec![7; 48 << 20];
+        write(&src, &data);
+        set_mtime(&src, 1_700_000_000);
+        write(&t.path("dst/other"), b"keep");
+        if matches!(target, Link) {
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+            symlink("other", &dst).unwrap();
+        } else if matches!(target, Regular) {
+            write(&dst, &vec![3; data.len()]);
+            set_mtime(&dst, 1_600_000_000);
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let ready = t.path("ready");
+        let resume = t.path("continue");
+        let mut command = compat_command();
+        command
+            .arg("-e")
+            .arg(fake_rsh(&t))
+            .arg("--rsync-path")
+            .arg(env!("CARGO_BIN_EXE_syq"))
+            .args(["-rt", "--syq-no-tcp", "--no-progress"])
+            .arg(format!("host:{}", src.display()))
+            .arg(if matches!(target, Regular) {
+                dst.clone()
+            } else {
+                t.path("dst")
+            })
+            .env("SYQ_TUNING_CACHE", "")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("SYQ_TEST_PARTIAL_READY_FILE", &ready)
+            .env("SYQ_TEST_PARTIAL_CONTINUE_FILE", &resume)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if fail_read {
+            command.env("SYQ_TEST_FAIL_READ_RANGE_NAME", "file");
+        }
+        let mut child = command.start().unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "download staging");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let partials = partial_files(&t.path("dst"));
+        assert_eq!(partials.len(), 1);
+        assert_eq!(mode(&partials[0]), 0o600);
+        if matches!(target, Link) {
+            // A regular file appearing after the scan must not grant
+            // other users access to the private replacement.
+            write(&t.path("new"), b"public");
+            fs::set_permissions(t.path("new"), fs::Permissions::from_mode(0o644)).unwrap();
+            fs::rename(t.path("new"), &dst).unwrap();
+        } else if matches!(target, Regular) {
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if shrink {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_len(4 << 20)
+                .unwrap();
+        }
+        release_confinement_barrier(&resume);
+        let out = child.wait_with_output().unwrap();
+        if fail_read {
+            assert_eq!(out.status.code(), Some(23), "{out:?}");
+            assert!(
+                stderr_of(&out).contains("test read-range failure"),
+                "{out:?}"
+            );
+            assert!(read(&dst) == vec![3; data.len()]);
+        } else {
+            assert_output_ok(&out);
+            assert!(read(&dst) == read(&src));
+            assert!(partial_files(&t.path("dst")).is_empty());
+        }
+        if !matches!(target, Missing) {
+            assert_eq!(mode(&dst), 0o600);
+        }
+        assert_eq!(read(&t.path("dst/other")), b"keep");
+    }
+}
+
+#[test]
 fn automatic_ssh_starts_only_workers_that_can_help_the_file() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);

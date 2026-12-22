@@ -967,6 +967,8 @@ struct Inner {
     /// Count small refill pieces as at most this many initial workers.
     /// Remaining bytes and measured slow requests can still justify growth.
     upload_workers: Option<usize>,
+    /// One unsplittable file. A partial can still expose several ranges.
+    defer_spare_until_ranges: bool,
     outstanding: HashMap<usize, u32>,
     failed: HashSet<usize>,
     probing: usize,
@@ -1271,6 +1273,7 @@ impl Sched {
                 patching: 0,
                 inflight: Vec::new(),
                 upload_workers: None,
+                defer_spare_until_ranges: false,
                 outstanding: HashMap::new(),
                 failed: HashSet::new(),
                 probing: 0,
@@ -1735,10 +1738,19 @@ impl Sched {
         self.inner.lock().unwrap().finished()
     }
 
+    /// Avoid the tuner's speculative second connection while a single
+    /// worker compares or streams a file too small to split.
+    pub fn defer_spare_until_ranges(&self) {
+        self.inner.lock().unwrap().defer_spare_until_ranges = true;
+    }
+
     /// Whether queued work, unread file groups, or an ordinary file probe can
     /// use another worker. Already-issued small-file requests cannot be stolen.
     pub fn needs_worker_capacity(&self) -> bool {
         let g = self.inner.lock().unwrap();
+        if g.defer_spare_until_ranges {
+            return false;
+        }
         !g.files.is_empty()
             || !g.ranges.is_empty()
             || !g.finishes.is_empty()
@@ -2370,6 +2382,7 @@ impl Sched {
         let mut g = self.inner.lock().unwrap();
         g.probing -= 1;
         let workers = self.initial_range_workers.swap(0, Relaxed) as u64;
+        g.defer_spare_until_ranges = false;
         g.upload_workers = None;
         // Expose the initial parallelism before any worker's progress
         // makes balanced stealing impossible.
