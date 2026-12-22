@@ -1,6 +1,9 @@
 //! Whole-object identities, and any provider part checksums, from one file read.
 use super::{Algorithm, ComparisonAlgorithm, Digest, HashAlgorithm, Result};
-use rayon::prelude::*;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering::Relaxed},
+    Mutex,
+};
 
 pub(super) struct Hashes {
     pub whole: String,
@@ -84,6 +87,42 @@ pub(super) fn bytes<'a>(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod batch;
+
+/// Do `count` pieces of work on the hashing threads. They serve callers in the
+/// order these came: a later file gets only the threads that earlier ones have
+/// no more pieces for. An upload starts once its file is hashed, so the first
+/// files can be sent while later ones are still read. Without the lock, files
+/// that come together would share the threads.
+///
+/// A parallel iterator does not do this. A thread in it waits for the pieces
+/// that others took, and rayon has it work on another file meanwhile, so the
+/// first file would be done only after the last. Here only the caller waits. It
+/// is one of these threads just for a file whose other hash cannot be divided.
+fn in_order<T: Send>(count: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    static QUEUE: Mutex<()> = Mutex::new(());
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(count));
+    rayon::in_place_scope_fifo(|scope| {
+        let _queue = QUEUE.lock().unwrap();
+        for _ in 0..rayon::current_num_threads().min(count) {
+            scope.spawn_fifo(|_| loop {
+                let index = next.fetch_add(1, Relaxed);
+                if index >= count {
+                    return;
+                }
+                let result = work(index);
+                if result.is_err() {
+                    // Leave the rest: the file cannot be hashed.
+                    next.store(count, Relaxed);
+                }
+                done.lock().unwrap().push((index, result));
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
 
 fn read_part(
     source: &super::Source,
@@ -185,21 +224,21 @@ where
             }
             hashes
         });
-    let PartHashes { checksums, blake3 } = if parallel {
+    let PartHashes { checksums, blake3 } = if parallel && whole_hashes.is_empty() {
+        parallel_parts(size, part_size, native, tree, &open)?
+    } else if parallel {
         let (whole_result, parts) = rayon::join(
             || -> Result<()> {
-                if !whole_hashes.is_empty() {
-                    let mut read = open(size)?;
-                    let mut buffer = crate::s3::file_body::scratch();
-                    let mut offset = 0;
-                    while offset < size {
-                        let length = (size - offset).min(buffer.len() as u64) as usize;
-                        read(&mut buffer[..length], offset)?;
-                        for (_, hash) in &mut whole_hashes {
-                            hash.update(&buffer[..length]);
-                        }
-                        offset += length as u64;
+                let mut read = open(size)?;
+                let mut buffer = crate::s3::file_body::scratch();
+                let mut offset = 0;
+                while offset < size {
+                    let length = (size - offset).min(buffer.len() as u64) as usize;
+                    read(&mut buffer[..length], offset)?;
+                    for (_, hash) in &mut whole_hashes {
+                        hash.update(&buffer[..length]);
                     }
+                    offset += length as u64;
                 }
                 Ok(())
             },
@@ -283,52 +322,49 @@ where
     use super::subtrees::{self, Subtree};
     use blake3::hazmat::HasherExt;
     anyhow::ensure!(!tree || (size > part_size && part_size > 0 && part_size.is_multiple_of(1024)));
-    let parts = (0..size.div_ceil(part_size))
-        .into_par_iter()
-        .map(|index| -> Result<_> {
-            let start = index * part_size;
-            let end = (start + part_size).min(size);
-            let mut read = open(end)?;
-            let mut native = native.hasher();
-            let mut subtrees = Vec::new();
-            let mut buffer = crate::s3::file_body::scratch();
-            let length = buffer.len().min(part_size as usize);
-            let buffer = &mut buffer[..length];
-            let mut offset = start;
-            while offset < end {
-                let subtree_start = offset;
-                let length = if tree {
-                    subtrees::length(offset, end)
-                } else {
-                    end - offset
-                };
-                let subtree_end = offset + length;
-                let mut subtree = tree.then(|| {
-                    let mut hash = blake3::Hasher::new();
-                    hash.set_input_offset(offset);
-                    hash
-                });
-                while offset < subtree_end {
-                    let length = (subtree_end - offset).min(buffer.len() as u64) as usize;
-                    read(&mut buffer[..length], offset)?;
-                    if let Some(native) = &mut native {
-                        native.update(&buffer[..length]);
-                    }
-                    if let Some(subtree) = &mut subtree {
-                        subtree.update(&buffer[..length]);
-                    }
-                    offset += length as u64;
+    let parts = in_order(size.div_ceil(part_size) as usize, |index| -> Result<_> {
+        let start = index as u64 * part_size;
+        let end = (start + part_size).min(size);
+        let mut read = open(end)?;
+        let mut native = native.hasher();
+        let mut subtrees = Vec::new();
+        let mut buffer = crate::s3::file_body::scratch();
+        let length = buffer.len().min(part_size as usize);
+        let buffer = &mut buffer[..length];
+        let mut offset = start;
+        while offset < end {
+            let subtree_start = offset;
+            let length = if tree {
+                subtrees::length(offset, end)
+            } else {
+                end - offset
+            };
+            let subtree_end = offset + length;
+            let mut subtree = tree.then(|| {
+                let mut hash = blake3::Hasher::new();
+                hash.set_input_offset(offset);
+                hash
+            });
+            while offset < subtree_end {
+                let length = (subtree_end - offset).min(buffer.len() as u64) as usize;
+                read(&mut buffer[..length], offset)?;
+                if let Some(native) = &mut native {
+                    native.update(&buffer[..length]);
                 }
-                if let Some(subtree) = subtree {
-                    subtrees.push(Subtree {
-                        offset: subtree_start,
-                        hash: subtree.finalize_non_root(),
-                    });
+                if let Some(subtree) = &mut subtree {
+                    subtree.update(&buffer[..length]);
                 }
+                offset += length as u64;
             }
-            Ok((native.map(|hash| hash.finish()), subtrees))
-        })
-        .collect::<Result<Vec<_>>>()?;
+            if let Some(subtree) = subtree {
+                subtrees.push(Subtree {
+                    offset: subtree_start,
+                    hash: subtree.finalize_non_root(),
+                });
+            }
+        }
+        Ok((native.map(|hash| hash.finish()), subtrees))
+    })?;
     let mut checksums = Vec::with_capacity(parts.len());
     let mut subtrees = Vec::new();
     for (checksum, pieces) in parts {
@@ -346,6 +382,70 @@ mod tests {
     use super::bytes as bytes_hashes;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Two threads share the first file. Its last piece waits for the second
+    /// file to start, which then goes on only once the first is done.
+    #[test]
+    fn a_file_is_done_while_later_ones_are_still_hashed() {
+        use std::sync::mpsc;
+        struct Event(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+        impl Event {
+            fn new() -> Self {
+                let (happened, wait) = mpsc::channel();
+                Self(happened, Mutex::new(wait))
+            }
+            fn happened(&self) -> Result<()> {
+                Ok(self.0.send(())?)
+            }
+            fn wait(&self) -> Result<()> {
+                let limit = std::time::Duration::from_secs(5);
+                Ok(self.1.lock().unwrap().recv_timeout(limit)?)
+            }
+        }
+        // With more threads the first file might be done by chance.
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build_global();
+        let [first_started, shared, second_started, first_done] =
+            std::array::from_fn(|_| Event::new());
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| {
+                let pieces = in_order(3, |index| {
+                    match index {
+                        0 => first_started.happened().and_then(|()| shared.wait())?,
+                        1 => shared.happened()?,
+                        _ => second_started.wait()?,
+                    }
+                    Ok(index)
+                });
+                first_done.happened().unwrap();
+                pieces
+            });
+            first_started.wait().unwrap();
+            // A file in one piece would not need the hashing threads.
+            let second = in_order(2, |index| {
+                if index == 0 {
+                    second_started.happened()?;
+                    first_done.wait()?;
+                }
+                Ok(())
+            });
+            assert_eq!(first.join().unwrap().unwrap(), [0, 1, 2]);
+            second.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_failed_piece_fails_the_file_and_leaves_the_rest() {
+        let tried = AtomicUsize::new(0);
+        let result = in_order(1 << 20, |index| {
+            tried.fetch_add(1, Relaxed);
+            anyhow::ensure!(index != 3, "piece {index}");
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "piece 3");
+        assert!(tried.into_inner() < 1 << 20);
+    }
 
     #[test]
     fn comparisons_can_omit_only_the_unused_content_md5() {

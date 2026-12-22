@@ -10,7 +10,6 @@ use super::super::{
 use super::{Algorithm, ComparisonAlgorithm, Digest, HashAlgorithm, Hashes, Result};
 use base64::Engine as _;
 use md5_many::{Md5Many, Md5State};
-use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
@@ -494,129 +493,125 @@ where
     let Plan { md5, layout, reads } = plan;
     let count = size.div_ceil(part_size) as usize;
     let jobs = layout.jobs((size / part_size) as usize, count, md5.is_some());
-    let groups = jobs
-        .into_par_iter()
-        .map(|indices| -> Result<_> {
-            let length = part_size.min(size - indices.start as u64 * part_size);
-            let mut parts = Vec::with_capacity(indices.len());
-            for index in indices {
-                let start = index as u64 * part_size;
-                parts.push((start, open(start + length)?, Part::new(start, length)));
+    let groups = super::in_order(jobs.len(), |job| -> Result<_> {
+        let indices = jobs[job].clone();
+        let length = part_size.min(size - indices.start as u64 * part_size);
+        let mut parts = Vec::with_capacity(indices.len());
+        for index in indices {
+            let start = index as u64 * part_size;
+            parts.push((start, open(start + length)?, Part::new(start, length)));
+        }
+        let mut states = vec![Md5State::new(); parts.len()];
+        let mut scratch = crate::s3::file_body::scratch();
+        let lanes = parts.len();
+        let chunk_size = scratch.len();
+        let mut step = match layout {
+            Layout::Balanced { .. } if lanes > 1 => chunk_size / BLAKE3_STREAMS,
+            _ => chunk_size / lanes,
+        };
+        let (prefetch, reopen) = match reads {
+            Reads::Advise(file) if parts.len() > 1 && step as u64 <= WINDOW && can_probe() => {
+                (Some(file), None)
             }
-            let mut states = vec![Md5State::new(); parts.len()];
-            let mut scratch = crate::s3::file_body::scratch();
-            let lanes = parts.len();
-            let chunk_size = scratch.len();
-            let mut step = match layout {
-                Layout::Balanced { .. } if lanes > 1 => chunk_size / BLAKE3_STREAMS,
-                _ => chunk_size / lanes,
-            };
-            let (prefetch, reopen) = match reads {
-                Reads::Advise(file) if parts.len() > 1 && step as u64 <= WINDOW && can_probe() => {
-                    (Some(file), None)
-                }
-                Reads::OnDemand(reopen) if lanes > 1 => (None, reopen),
-                _ => (None, None),
-            };
-            let mut next = 0;
-            let mut round = |indices: std::ops::Range<usize>,
-                             offset: u64,
-                             step: usize,
-                             streams: Option<&Streams>|
-             -> Result<u64> {
-                if let Some(file) = prefetch {
-                    while let Some((at, len)) = next_window(&mut next, offset, step, length) {
-                        for (start, _, _) in &parts {
-                            advise(file, start + at, len);
-                        }
+            Reads::OnDemand(reopen) if lanes > 1 => (None, reopen),
+            _ => (None, None),
+        };
+        let mut next = 0;
+        let mut round = |indices: std::ops::Range<usize>,
+                         offset: u64,
+                         step: usize,
+                         streams: Option<&Streams>|
+         -> Result<u64> {
+            if let Some(file) = prefetch {
+                while let Some((at, len)) = next_window(&mut next, offset, step, length) {
+                    for (start, _, _) in &parts {
+                        advise(file, start + at, len);
                     }
                 }
-                let n = (length - offset).min(step as u64) as usize;
-                let mut slices = Vec::with_capacity(if md5.is_some() { indices.len() } else { 0 });
-                for (lane, ((start, read, tree), chunk)) in parts[indices.clone()]
-                    .iter_mut()
-                    .zip(scratch.chunks_exact_mut(step))
-                    .enumerate()
-                {
-                    if let Some((source, input)) = streams.and_then(|s| s.lane(lane)) {
-                        super::read_part(
-                            source,
-                            input,
-                            *start + length,
-                            &mut chunk[..n],
-                            *start + offset,
-                        )?;
-                    } else {
-                        read(&mut chunk[..n], *start + offset)?;
-                    }
-                    tree.update(&chunk[..n]);
-                    if md5.is_some() {
-                        slices.push(&chunk[..n]);
-                    }
-                }
-                if let Some(engine) = md5 {
-                    engine.update_many(&mut states[indices], &slices);
-                }
-                Ok(offset + n as u64)
-            };
-            // Only pay for independent read-ahead when the first round
-            // needed disk I/O.
-            let mut first = 0;
-            let mut streams = None;
-            let before = if prefetch.is_none()
-                && !matches!(reads, Reads::Cached)
-                && (lanes == 8 || reopen.is_some())
+            }
+            let n = (length - offset).min(step as u64) as usize;
+            let mut slices = Vec::with_capacity(if md5.is_some() { indices.len() } else { 0 });
+            for (lane, ((start, read, tree), chunk)) in parts[indices.clone()]
+                .iter_mut()
+                .zip(scratch.chunks_exact_mut(step))
+                .enumerate()
             {
-                read_bytes()
-            } else {
-                None
-            };
-            if let Some(start) = before {
-                first = round(0..lanes, 0, step, None)?;
-                if first < length && read_bytes().is_some_and(|end| end > start) {
-                    if let Some(reopen) = reopen {
-                        streams = Reopen {
-                            width: reopen.width.min(lanes),
-                            ..reopen
-                        }
-                        .streams()?;
-                    }
-                    // Shorter reads can overlap the next pages of a shared
-                    // file with hashing on other lanes.
-                    if streams.is_none() && lanes == 8 {
-                        step = step.min(32 * 1024);
-                    }
+                if let Some((source, input)) = streams.and_then(|s| s.lane(lane)) {
+                    super::read_part(
+                        source,
+                        input,
+                        *start + length,
+                        &mut chunk[..n],
+                        *start + offset,
+                    )?;
+                } else {
+                    read(&mut chunk[..n], *start + offset)?;
+                }
+                tree.update(&chunk[..n]);
+                if md5.is_some() {
+                    slices.push(&chunk[..n]);
                 }
             }
-            let group = if matches!(layout, Layout::Balanced { .. }) && streams.is_none() {
-                // Cached bytes or no spare descriptors. Finish each part
-                // with the ordinary reader's full buffer, without rereading
-                // the prefix that supplied the I/O sample.
-                step = chunk_size;
-                1
-            } else {
-                streams.as_ref().map_or(lanes, |s| s.width)
-            };
-            for start in (0..lanes).step_by(group) {
-                let mut offset = first;
-                while offset < length {
-                    offset = round(start..start + group, offset, step, streams.as_ref())?;
+            if let Some(engine) = md5 {
+                engine.update_many(&mut states[indices], &slices);
+            }
+            Ok(offset + n as u64)
+        };
+        // Only pay for independent read-ahead when the first round
+        // needed disk I/O.
+        let mut first = 0;
+        let mut streams = None;
+        let before = if prefetch.is_none()
+            && !matches!(reads, Reads::Cached)
+            && (lanes == 8 || reopen.is_some())
+        {
+            read_bytes()
+        } else {
+            None
+        };
+        if let Some(start) = before {
+            first = round(0..lanes, 0, step, None)?;
+            if first < length && read_bytes().is_some_and(|end| end > start) {
+                if let Some(reopen) = reopen {
+                    streams = Reopen {
+                        width: reopen.width.min(lanes),
+                        ..reopen
+                    }
+                    .streams()?;
+                }
+                // Shorter reads can overlap the next pages of a shared
+                // file with hashing on other lanes.
+                if streams.is_none() && lanes == 8 {
+                    step = step.min(32 * 1024);
                 }
             }
-            Ok(states
-                .into_iter()
-                .zip(parts)
-                .map(|(state, (_, _, tree))| {
-                    (
-                        md5.map(|_| {
-                            base64::engine::general_purpose::STANDARD.encode(state.finalize())
-                        }),
-                        tree.finish(),
-                    )
-                })
-                .collect::<Vec<_>>())
-        })
-        .collect::<Result<Vec<_>>>()?;
+        }
+        let group = if matches!(layout, Layout::Balanced { .. }) && streams.is_none() {
+            // Cached bytes or no spare descriptors. Finish each part
+            // with the ordinary reader's full buffer, without rereading
+            // the prefix that supplied the I/O sample.
+            step = chunk_size;
+            1
+        } else {
+            streams.as_ref().map_or(lanes, |s| s.width)
+        };
+        for start in (0..lanes).step_by(group) {
+            let mut offset = first;
+            while offset < length {
+                offset = round(start..start + group, offset, step, streams.as_ref())?;
+            }
+        }
+        Ok(states
+            .into_iter()
+            .zip(parts)
+            .map(|(state, (_, _, tree))| {
+                (
+                    md5.map(|_| base64::engine::general_purpose::STANDARD.encode(state.finalize())),
+                    tree.finish(),
+                )
+            })
+            .collect::<Vec<_>>())
+    })?;
     let mut checksums = Vec::with_capacity(if md5.is_some() { count } else { 0 });
     let mut pieces = Vec::new();
     for (checksum, subtrees) in groups.into_iter().flatten() {
