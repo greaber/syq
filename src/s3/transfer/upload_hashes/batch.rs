@@ -1,6 +1,8 @@
 //! Use independent Content-MD5 streams to fill SIMD lanes. A worker still
 //! uses one scratch buffer, so it makes smaller reads at scattered offsets.
-//! Keep the sequential 1 MiB reads within each part for uncached sources.
+//! For uncached sources, keep 1 MiB reads within each part unless the
+//! device reports local PCIe NVMe. Scattered reads can cost much more on
+//! rotating or network storage, even under a local filesystem.
 use super::super::subtrees::{self, Part};
 use super::{Algorithm, ComparisonAlgorithm, Digest, HashAlgorithm, Hashes, Result};
 use base64::Engine as _;
@@ -9,6 +11,22 @@ use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub(super) struct Plan<'a> {
+    engine: Md5Many,
+    read_ahead: Option<&'a File>,
+}
+
+impl Plan<'_> {
+    fn cached(engine: Md5Many) -> Self {
+        Self {
+            engine,
+            read_ahead: None,
+        }
+    }
+}
 
 pub(super) fn matches_request(
     request: Algorithm,
@@ -30,7 +48,7 @@ fn enough_groups(parts: u64, lanes: usize, workers: usize) -> bool {
     lanes >= 8 && parts / lanes as u64 >= workers.div_ceil(2) as u64
 }
 
-pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Md5Many> {
+pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_>> {
     if part_size != 16 << 20 || size / part_size < 32 {
         return None;
     }
@@ -42,16 +60,85 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Md5Many
     ) {
         return None;
     }
-    // A syscall filter could kill the process on an unfamiliar syscall.
-    // Check this worker's mode, and skip the hint if it is unknown.
-    let status = std::fs::read("/proc/thread-self/status").ok()?;
-    if !unfiltered(&status) {
-        return None;
-    }
     // fstatfs itself can cost a server round trip on a network mount.
     let id = syq_rooted::btrfs::fdinfo_mount_id(file)?;
     let mounts = BufReader::new(File::open("/proc/self/mountinfo").ok()?);
-    (local_mount(mounts, id) && cached(file, size)).then_some(engine)
+    let mount = local_mount(mounts, id)?;
+    let probe = can_probe();
+    if probe && cached(file, size) {
+        return Some(Plan::cached(engine));
+    }
+    // A guest can see a network volume as a PCIe device. Decline this
+    // optimization when CPUID reports a hypervisor. As with the queue
+    // attributes below, this is a performance hint, not a guarantee.
+    if mount == LocalMount::CacheOnly || std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 {
+        return None;
+    }
+    let dev = file.metadata().ok()?.dev();
+    let device = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
+    allows_scattered_reads(Path::new(&device)).then_some(Plan {
+        engine,
+        read_ahead: probe.then_some(file),
+    })
+}
+
+fn disk(device: &Path) -> PathBuf {
+    // Use the partition's containing disk, following any sysfs link first.
+    if device.join("partition").is_file() {
+        device.join("..")
+    } else {
+        device.to_owned()
+    }
+}
+
+fn nonrotational(disk: &Path) -> bool {
+    std::fs::read(disk.join("queue/rotational")).is_ok_and(|value| value == b"0\n")
+}
+
+fn pcie_nvme(disk: &Path) -> bool {
+    let controller = disk.join("device");
+    // Read ordinary attributes without introducing readlink on filtered
+    // uploads. Even bare-metal hosts can expose EBS as a PCIe namespace.
+    controller.join("subsysnqn").is_file()
+        && std::fs::read(controller.join("transport")).is_ok_and(|value| value == b"pcie\n")
+        && std::fs::read(controller.join("model")).is_ok_and(|value| {
+            let model = value.trim_ascii();
+            !model.is_empty() && model != b"Amazon Elastic Block Store"
+        })
+}
+
+// Network block devices can report a nonrotational queue too. Accept only
+// PCIe NVMe namespaces or a Linux software RAID directly over such disks.
+fn allows_scattered_reads(device: &Path) -> bool {
+    let drive = disk(device);
+    if !nonrotational(&drive) {
+        return false;
+    }
+    if pcie_nvme(&drive) {
+        return true;
+    }
+    if !drive.join("md").is_dir() {
+        return false;
+    }
+    let Ok(members) = std::fs::read_dir(drive.join("slaves")) else {
+        return false;
+    };
+    let mut found = false;
+    for member in members {
+        let Ok(member) = member else { return false };
+        let drive = disk(&member.path());
+        if !nonrotational(&drive) || !pcie_nvme(&drive) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+fn can_probe() -> bool {
+    // A syscall filter can kill a thread on an unfamiliar syscall. Check
+    // on the thread making the call, including each advising Rayon worker.
+    std::fs::read("/proc/thread-self/status").is_ok_and(|s| unfiltered(&s))
 }
 
 fn unfiltered(status: &[u8]) -> bool {
@@ -60,20 +147,39 @@ fn unfiltered(status: &[u8]) -> bool {
         .any(|line| line == b"Seccomp:\t0")
 }
 
-fn local_mount(mounts: impl BufRead, id: u64) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum LocalMount {
+    Block,
+    CacheOnly,
+}
+
+fn local_mount(mounts: impl BufRead, id: u64) -> Option<LocalMount> {
     let want = id.to_string();
     for line in mounts.split(b'\n') {
-        let Ok(line) = line else { return false };
+        let line = line.ok()?;
         let mut fields = line.split(|b| *b == b' ');
         if fields.next() == Some(want.as_bytes()) {
-            return fields.any(|f| f == b"-")
-                && matches!(
-                    fields.next(),
-                    Some(b"ext2" | b"ext3" | b"ext4" | b"xfs" | b"tmpfs")
-                );
+            fields.find(|f| *f == b"-")?;
+            return match fields.next()? {
+                b"ext2" | b"ext3" | b"ext4" => Some(LocalMount::Block),
+                b"tmpfs" => Some(LocalMount::CacheOnly),
+                b"xfs" => {
+                    // Realtime files may live on a different device.
+                    let options = fields.nth(1)?;
+                    if options
+                        .split(|b| *b == b',')
+                        .any(|o| o.starts_with(b"rtdev="))
+                    {
+                        Some(LocalMount::CacheOnly)
+                    } else {
+                        Some(LocalMount::Block)
+                    }
+                }
+                _ => None,
+            };
         }
     }
-    false
+    None
 }
 
 fn cached(file: &File, size: u64) -> bool {
@@ -95,16 +201,44 @@ fn cached(file: &File, size: u64) -> bool {
     }
 }
 
+// Request at most one window per lane in each round. At 64 KiB per
+// read this overlaps the next window with the second half of this one.
+const WINDOW: u64 = 128 << 10;
+
+fn next_window(next: &mut u64, offset: u64, length: u64) -> Option<(u64, u64)> {
+    if *next >= length || *next >= offset + WINDOW {
+        return None;
+    }
+    let start = *next;
+    let count = WINDOW.min(length - start);
+    *next += count;
+    Some((start, count))
+}
+
+fn advise(file: &File, offset: u64, len: u64) {
+    // SAFETY: the open file outlives this call and the range lies within
+    // one part. Reads still check their results if advice is ignored.
+    unsafe {
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            offset as libc::off_t,
+            len as libc::off_t,
+            libc::POSIX_FADV_WILLNEED,
+        );
+    }
+}
+
 pub(super) fn hash<R>(
     size: u64,
     part_size: u64,
-    engine: Md5Many,
+    plan: Plan<'_>,
     compare_blake3: bool,
     open: impl Fn(u64) -> Result<R> + Sync,
 ) -> Result<Hashes>
 where
     R: FnMut(&mut [u8], u64) -> Result<()>,
 {
+    let Plan { engine, read_ahead } = plan;
     let width = engine.lanes();
     let count = size.div_ceil(part_size) as usize;
     // Only equal, full lanes use the library's fast kernel. A short group
@@ -128,7 +262,17 @@ where
             let mut states = vec![Md5State::new(); parts.len()];
             let mut scratch = crate::s3::file_body::scratch();
             let step = scratch.len() / parts.len();
+            let prefetch =
+                read_ahead.filter(|_| parts.len() > 1 && step as u64 <= WINDOW && can_probe());
+            let mut next = 0;
             for offset in (0..length).step_by(step) {
+                if let Some(file) = prefetch {
+                    if let Some((at, len)) = next_window(&mut next, offset, length) {
+                        for (start, _, _) in &parts {
+                            advise(file, start + at, len);
+                        }
+                    }
+                }
                 let n = (length - offset).min(step as u64) as usize;
                 let mut slices = Vec::with_capacity(parts.len());
                 for ((start, read, tree), chunk) in
@@ -223,7 +367,8 @@ mod tests {
         let data: Vec<_> = (0..engine.lanes() * part + 37)
             .map(|n| (n % 251) as u8)
             .collect();
-        let hashes = hash(data.len() as u64, part as u64, engine, true, |_| {
+        let plan = Plan::cached(engine);
+        let hashes = hash(data.len() as u64, part as u64, plan, true, |_| {
             Ok(|buffer: &mut [u8], offset| {
                 let start = offset as usize;
                 buffer.copy_from_slice(&data[start..start + buffer.len()]);
@@ -245,9 +390,141 @@ mod tests {
         let mounts =
             &b"12 1 0:1 / / rw - nfs4 host:/ rw\n13 1 8:3 / /src rw shared:3 - xfs /dev/disk rw\n"
                 [..];
-        assert!(!local_mount(mounts, 12));
-        assert!(local_mount(mounts, 13));
-        assert!(!local_mount(mounts, 14));
+        assert_eq!(local_mount(mounts, 12), None);
+        assert_eq!(local_mount(mounts, 13), Some(LocalMount::Block));
+        assert_eq!(local_mount(mounts, 14), None);
+    }
+
+    #[test]
+    fn xfs_with_separate_realtime_storage_only_batches_cached_files() {
+        let mounts = &b"5 1 8:3 / / rw - xfs /dev/disk rw,rtdev=/dev/other,attr2\n\
+                        6 1 8:4 / /rtdev=foo rw - xfs /dev/disk rw,attr2\n\
+                        7 1 0:7 / /ram rw - tmpfs tmpfs rw\n"[..];
+        assert_eq!(local_mount(mounts, 5), Some(LocalMount::CacheOnly));
+        assert_eq!(local_mount(mounts, 6), Some(LocalMount::Block));
+        assert_eq!(local_mount(mounts, 7), Some(LocalMount::CacheOnly));
+    }
+
+    #[test]
+    fn scattered_reads_require_a_nonrotational_pcie_nvme_disk_or_partition() {
+        use std::fs;
+        let tmp = crate::test_support::tempdir().unwrap();
+        let disk = tmp.path().join("disk");
+        let queue = disk.join("queue");
+        fs::create_dir_all(&queue).unwrap();
+        let partition = disk.join("p1");
+        fs::create_dir(&partition).unwrap();
+        let device = tmp.path().join("device");
+        std::os::unix::fs::symlink(&partition, &device).unwrap();
+        fs::create_dir(disk.join("device")).unwrap();
+        fs::write(disk.join("device/subsysnqn"), "test").unwrap();
+        let model = disk.join("device/model");
+        fs::write(&model, "test disk\n").unwrap();
+        let transport = disk.join("device/transport");
+        fs::write(&transport, b"pcie\n").unwrap();
+        assert!(!allows_scattered_reads(&disk));
+        fs::write(queue.join("rotational"), b"0\n").unwrap();
+        assert!(allows_scattered_reads(&disk));
+        assert!(!allows_scattered_reads(&device));
+        fs::write(partition.join("partition"), b"1\n").unwrap();
+        assert!(allows_scattered_reads(&device));
+        for kind in ["tcp\n", "rdma\n", "fc\n", ""] {
+            fs::write(&transport, kind).unwrap();
+            assert!(!allows_scattered_reads(&device));
+        }
+        fs::write(&transport, "pcie\n").unwrap();
+        for value in ["", "Amazon Elastic Block Store       \n"] {
+            fs::write(&model, value).unwrap();
+            assert!(!allows_scattered_reads(&device));
+        }
+        fs::write(&model, "test disk\n").unwrap();
+        for value in ["1\n", "", "00\n", "?\n"] {
+            fs::write(queue.join("rotational"), value).unwrap();
+            assert!(!allows_scattered_reads(&disk));
+            assert!(!allows_scattered_reads(&device));
+        }
+    }
+
+    #[test]
+    fn reject_network_disks_and_mixed_or_unknown_raid_members() {
+        use std::{fs, os::unix::fs::symlink};
+        let tmp = crate::test_support::tempdir().unwrap();
+        let make = |name| {
+            let path = tmp.path().join(name);
+            fs::create_dir_all(path.join("queue")).unwrap();
+            fs::write(path.join("queue/rotational"), b"0\n").unwrap();
+            path
+        };
+        let nbd = make("nbd0");
+        let rbd = make("rbd0");
+        assert!(!allows_scattered_reads(&nbd));
+        assert!(!allows_scattered_reads(&rbd));
+        let array = make("md0");
+        fs::create_dir(array.join("md")).unwrap();
+        let members = array.join("slaves");
+        fs::create_dir(&members).unwrap();
+        assert!(!allows_scattered_reads(&array));
+        for name in ["nvme0n1", "nvme1n1"] {
+            let drive = make(name);
+            fs::create_dir(drive.join("device")).unwrap();
+            fs::write(drive.join("device/subsysnqn"), "test").unwrap();
+            fs::write(drive.join("device/model"), "test disk\n").unwrap();
+            fs::write(drive.join("device/transport"), b"pcie\n").unwrap();
+            let part = drive.join("p1");
+            fs::create_dir(&part).unwrap();
+            fs::write(part.join("partition"), b"1\n").unwrap();
+            symlink(part, members.join(name)).unwrap();
+        }
+        assert!(allows_scattered_reads(&array));
+        symlink(rbd, members.join("rbd0")).unwrap();
+        assert!(!allows_scattered_reads(&array));
+    }
+
+    #[test]
+    fn advisory_windows_stay_ahead_of_reads_and_inside_one_part() {
+        for step in [64 << 10, 128 << 10] {
+            for length in [16 << 20, 3 * WINDOW + 17] {
+                let mut next = 0;
+                let mut covered = 0;
+                for offset in (0..length).step_by(step) {
+                    if let Some((at, len)) = next_window(&mut next, offset, length) {
+                        assert_eq!(covered, at);
+                        assert!(at >= offset && at < offset + WINDOW);
+                        assert!((1..=WINDOW).contains(&len));
+                        covered += len;
+                        assert!(covered <= length);
+                    }
+                    assert!(covered >= (offset + step as u64).min(length));
+                }
+                assert_eq!(covered, length);
+            }
+        }
+    }
+
+    #[test]
+    fn advised_file_ranges_produce_the_same_hashes_as_cached_ranges() {
+        use std::os::unix::fs::FileExt;
+        let engine = Md5Many::new();
+        let part = 3 * WINDOW;
+        let size = part * engine.lanes() as u64 + 37;
+        let root = crate::test_support::tempdir().unwrap();
+        let file = File::create_new(root.path().join("input")).unwrap();
+        let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        file.write_all_at(&data, 0).unwrap();
+        let read = |_| {
+            Ok(|buffer: &mut [u8], offset| {
+                file.read_exact_at(buffer, offset)?;
+                Ok(())
+            })
+        };
+        let ordinary = hash(size, part, Plan::cached(engine), false, read).unwrap();
+        let plan = Plan {
+            engine,
+            read_ahead: Some(&file),
+        };
+        let advised = hash(size, part, plan, false, read).unwrap();
+        assert_eq!(ordinary.whole, advised.whole);
+        assert_eq!(ordinary.checksums, advised.checksums);
     }
 
     #[test]
@@ -259,7 +536,8 @@ mod tests {
         for size in [group + 1, group + part + 65_591, 2 * group - 1, 2 * group] {
             let bytes = &data[..size];
             let checked = Mutex::new(Vec::new());
-            let hashes = hash(size as u64, part as u64, engine, false, |end| {
+            let plan = Plan::cached(engine);
+            let hashes = hash(size as u64, part as u64, plan, false, |end| {
                 let mut next = (end - 1) / part as u64 * part as u64;
                 let checked = &checked;
                 Ok(move |buffer: &mut [u8], offset| {
@@ -299,7 +577,7 @@ mod tests {
         let engine = Md5Many::new();
         let full = engine.lanes() as u64 * 1024;
         for size in [full, full + 1] {
-            let result = hash(size, 1024, engine, false, |end| {
+            let result = hash(size, 1024, Plan::cached(engine), false, |end| {
                 Ok(move |buffer: &mut [u8], offset| {
                     buffer.fill(0);
                     anyhow::ensure!(
