@@ -72,18 +72,24 @@ def full(dials):
     if unknown:
         raise ValueError(f"no such dial: {', '.join(sorted(unknown))}")
     s = CALM | dials
+    if s["place"] not in PLACES or s["slow"] not in ("source", "destination", "both"):
+        raise ValueError(f"no such place: {s['place']}, slow {s['slow']}")
     for dial in COUNTS:
         if s[dial] is not None and s[dial] != int(s[dial]):
             raise ValueError(f"{dial} has to be a whole number")
-        s[dial] = s[dial] and int(s[dial])
+        s[dial] = None if s[dial] is None else int(s[dial])
+    if not s["files"] and not s["large_files"]:
+        raise ValueError("there is nothing to copy")
     if s["place"] not in ("mount", "disk"):
-        idle = [dial for dial in SERVED_ONLY if s[dial] != CALM[dial]]
-        if s["place"] == "memory":
-            idle += [dial for dial in ("link_mb_s", "change") if s[dial]]
+        ignored = SERVED_ONLY + (("request_ms", "link_mb_s", "change", "slow")
+                                 if s["place"] == "memory" else ())
+        idle = [dial for dial in ignored if s[dial] != CALM[dial]]
         if idle:
             raise ValueError(f"{s['place']} has no {' or '.join(idle)}")
         if s["place"] != "nfs" and s["slow"] == "both":
             raise ValueError(f"{s['place']} can be slow on one side only")
+    if s["change"] and not {"at_s", "by"} <= set(s["change"]) <= {"at_s", "by", "for_s", "of"}:
+        raise ValueError("a change says at_s, by, and perhaps for_s and of")
     if s["change"] and s["change"]["by"] == 0:
         if not s["change"].get("for_s"):
             raise ValueError("a pause has to end")
@@ -91,6 +97,8 @@ def full(dials):
         s["change"] = s["change"] | {"of": "all"}
     if s["change"] and not does_something(s):
         raise ValueError("the change would not change anything")
+    if s["change"] and s["change"].get("of") == "capacity" and unlimited_crowd(s):
+        raise ValueError("a change of capacity needs requests_per_s where storage crowds")
     if s["earlier"] and any(dial not in LIMITS or value for dial, value in lifted(s).items()):
         raise ValueError("earlier copies can differ only in lacking a limit")
     return s
@@ -103,6 +111,12 @@ def does_something(s):
         return change["by"] != 1
     return (any(s[dial] for dial in LIMITS if dial != "at_once")
             or bool(s["at_once"]) and at_once(s, change["by"]) != s["at_once"])
+
+
+def unlimited_crowd(s):
+    """Whether storage slows down when crowded without having a rate of its
+    own. No sentence says what other capacity than its own it could have."""
+    return bool(s.get("crowd")) and not s.get("requests_per_s")
 
 
 def at_once(s, by):
@@ -122,7 +136,7 @@ def number(value):
     return f"{value:.3g}"
 
 
-def times(factor):
+def factor_words(factor):
     """How many times more, or less."""
     return f"{number(tidy(max(factor, 1 / factor)))} times"
 
@@ -157,13 +171,9 @@ def change_words(s):
     if by == 0:
         effect = "it stops responding"
     elif change.get("of", "all") == "all":
-        effect = f"it is {times(by)} {'slower' if by < 1 else 'faster'}"
+        effect = f"it is {factor_words(by)} {'slower' if by < 1 else 'faster'}"
     else:
-        effects = limit_words(s, by)
-        effects = [f"it {listed(effects)}"] if effects else []
-        if s["crowd"] and not s["requests_per_s"]:
-            effects.append(f"its best speed is {times(by)} {'lower' if by < 1 else 'higher'}")
-        effect = listed(effects)
+        effect = f"it {listed(limit_words(s, by))}"
     lasting = f" for {number(change['for_s'])} s" if change.get("for_s") else ""
     if not change["at_s"]:
         return f"at first {effect}{lasting}"
@@ -199,8 +209,8 @@ def words(dials):
     more = []
     if s["stragglers"]:
         more.append(f"{s['stragglers']:.1%} of the files take 20 times as long")
-    if s["jitter"] > 2 * CALM["jitter"]:
-        more.append("request times vary widely")
+    if s["jitter"] != CALM["jitter"]:
+        more.append(f"request times vary by about {s['jitter']:.0%}")
     if s["change"]:
         more.append(change_words(s))
     if s["per_directory"] != CALM["per_directory"]:
@@ -403,6 +413,10 @@ def _between(rng, low, high):
     return tidy(math.exp(rng.uniform(math.log(low), math.log(high))))
 
 
+def _near(rng, value, low, high):
+    return tidy(min(high, max(low, value * math.exp(rng.gauss(0, 0.5)))))
+
+
 def tidy(value, digits=2):
     if value == 0:
         return 0
@@ -417,15 +431,19 @@ RANGES = {"files": (200, 10_000), "file_kb": (1, 2048), "request_ms": (0.3, 300)
           "requests_per_s": (30, 10_000), "link_mb_s": (2, 2000)}
 
 
+# And of the parts of a change.
+CHANGES = {"at_s": (0.3, 20), "for_s": (0.3, 15), "by": (1 / 15, 15)}
+
+
 def _change(rng):
     kind = rng.choice(["pause", "slower", "faster", "busy"])
-    change = {"at_s": _between(rng, 0.3, 20)}
+    change = {"at_s": _between(rng, *CHANGES["at_s"])}
     if kind == "pause":
-        return change | {"by": 0, "for_s": _between(rng, 0.3, 8)}
+        return change | {"by": 0, "for_s": _between(rng, *CHANGES["for_s"])}
     change["by"] = tidy(_between(rng, 2, 15) ** (1 if kind == "faster" else -1))
     change["of"] = rng.choice(["all", "capacity"])
     if kind == "busy":
-        change["for_s"] = _between(rng, 1, 15)
+        change["for_s"] = _between(rng, *CHANGES["for_s"])
     return change
 
 
@@ -471,11 +489,10 @@ def nudge(dials, rng):
     for dial in rng.sample(sorted(changed), min(len(changed), rng.choice([1, 1, 2, 3]))):
         value = changed[dial]
         if dial in RANGES and value:
-            low, high = RANGES[dial]
-            changed[dial] = tidy(min(high, max(low, value * math.exp(rng.gauss(0, 0.5)))))
+            changed[dial] = _near(rng, value, *RANGES[dial])
         elif dial == "change":
-            changed[dial] = value | {part: tidy(value[part] * math.exp(rng.gauss(0, 0.4)))
-                                     for part in ("at_s", "for_s", "by") if value.get(part)}
+            changed[dial] = value | {part: _near(rng, value[part], *bounds)
+                                     for part, bounds in CHANGES.items() if value.get(part)}
         elif dial == "crowd":
             changed[dial] = [tidy(max(2, value[0] * math.exp(rng.gauss(0, 0.5)))),
                              tidy(min(0.7, max(0.05, value[1] + rng.gauss(0, 0.1))))]
@@ -524,7 +541,7 @@ def repair(dials):
         s["files"] = int(tidy(max(1, room / each)))
     if s.get("at_once"):
         s["at_once"] = max(1, round(s["at_once"]))
-    if s.get("change") and not any(s.get(dial) for dial in LIMITS):
+    if s.get("change") and (unlimited_crowd(s) or not any(s.get(dial) for dial in LIMITS)):
         s["change"] = s["change"] | {"of": "all"}
     if s.get("change") and s["change"]["by"] == 0:
         # A pause has to end, and stops everything alike.

@@ -51,7 +51,7 @@ def choose(names, real=False):
             try:
                 dials = ast.literal_eval(name)
                 chosen.append(situations.Situation(name, situations.words(dials), dials))
-            except (SyntaxError, ValueError) as error:
+            except (SyntaxError, TypeError, ValueError) as error:
                 raise ToolError(f"cannot run {name}: {error}") from error
         elif name in known:
             chosen.append(known[name])
@@ -75,7 +75,7 @@ def compare(options):
     draws = "1 draw" if options.draws == 1 else f"{options.draws} draws"
     about += (f" {len(judged)} situations, {draws} each, run as real copies in "
               "virtual time. The best fixed count is out of "
-              f"{', '.join(map(str, judge.FIXED[:-1]))} and {judge.FIXED[-1]}.")
+              f"{situations.listed([str(count) for count in judge.FIXED])}.")
     print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")
@@ -97,12 +97,16 @@ def real(options):
         runs.sweep(both, options.draws)
         virtual = runs.results
         best = {name: judge.best_fixed(found) for name, found in virtual.items()}
-    runs = evaluate.Runs(machine.Tunnel(options.jobs and max(1, options.jobs // 4), real=True),
-                         *builds(judged, release=True))
+    runs = evaluate.Runs(None, *builds(judged, release=True))
     automatic = [build for build in (runs.base, runs.new) if build]
-    runs.add([(situation, build, options.draws) for situation in chosen for build in automatic]
-             + [(situation, best[situation.name], options.draws) for situation in both],
-             "copies in real time")
+    # Copies that wait for storage can share the machine. Those that only
+    # compute would slow each other down, so they run alone.
+    alone = [situation for situation in chosen if situation not in both]
+    for group, jobs in ((both, options.jobs and max(1, options.jobs // 4)), (alone, 1)):
+        runs.tunnel = machine.Tunnel(jobs, real=True)
+        runs.add([(situation, arm, options.draws) for situation in group
+                  for arm in [*automatic, best.get(situation.name)] if arm],
+                 "copies in real time")
     print(report.reality(chosen, virtual, runs.results, [build.name for build in automatic], best,
                          (machine.KERNEL, os.uname().release)))
     if not options.only:

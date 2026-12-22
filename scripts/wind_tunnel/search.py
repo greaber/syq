@@ -66,12 +66,13 @@ class Hunt:
             ratios.append(ratio if more > SECONDS and not strayed else 0.0)
         return ratios
 
-    def worst(self, count, each=3):
-        """The worst candidates so far, no more than `each` of one kind."""
+    def worst(self, count, each=3, least=0.0):
+        """The worst candidates so far that are worse than `least`, no more
+        than `each` of one kind."""
         kinds, chosen = {}, []
         for ratio, dials in sorted(self.seen.values(), key=lambda seen: -seen[0]):
             kind = shape(dials)
-            if ratio and kinds.get(kind, 0) < each:
+            if ratio > least and kinds.get(kind, 0) < each:
                 kinds[kind] = kinds.get(kind, 0) + 1
                 chosen.append(dials)
         return chosen[:count]
@@ -121,16 +122,18 @@ class Hunt:
                 if dial in option:
                     together[dial] = option[dial]
             together = situations.repair(together)
-            found, = yield [together]
-            if found >= floor and together != dials:
-                dials, ratio = together, found
-            else:
-                dials, ratio = max(good.values(), key=lambda option: option[1])
+            if key(together) not in tried:
+                tried.add(key(together))
+                found, = yield [together]
+                if found >= floor:
+                    dials, ratio = together, found
+                    continue
+            dials, ratio = max(good.values(), key=lambda option: option[1])
         return Find(dials, ratio)
 
     def finds(self, count, draws=3):
         """The worst few, simplified, each of a different kind."""
-        working = [self.simplify(dials) for dials in self.worst(2 * count, each=1)]
+        working = [self.simplify(dials) for dials in self.worst(2 * count, 1, TIMES)]
         asked = [(work, next(work)) for work in working]
         found = {}
         while asked:

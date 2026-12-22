@@ -38,7 +38,7 @@ This repo is public: keep account IDs, credential paths, private infrastructure 
 
 ## Performance evidence
 
-Record CPU time (user + sys) and exact peak memory per process alongside elapsed time vs baseline. Follow `.claude/skills/syq-benchmark/SKILL.md` for benchmarks, performance claims and copy/I/O path replacements. Judge changes to automatic worker counts with `scripts/wind-tunnel.py`, following `.claude/skills/syq-wind-tunnel/SKILL.md`. Split long campaigns into bounded questions with brief handoffs while jobs continue.
+Record CPU time (user + sys) and exact peak memory per process alongside elapsed time vs baseline. Follow `.claude/skills/syq-benchmark/SKILL.md` for benchmarks, performance claims and copy/I/O path replacements. Judge changes to automatic worker counts as `.claude/skills/syq-wind-tunnel/SKILL.md` describes. Split long campaigns into bounded questions with brief handoffs while jobs continue.
 
 ## Verification
 

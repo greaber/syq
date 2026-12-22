@@ -1,6 +1,7 @@
 """Says what the judge found, in the terminal and as a page of charts."""
 import json
 from pathlib import Path
+import statistics
 
 from wind_tunnel import judge, search, situations
 
@@ -36,9 +37,9 @@ def in_words(entry, base, new):
         return "stopped at the time limit both before and after"
     if change["verdict"] == "mixed":
         return f"{times(change['worst'])} as long at worst"
-    if after > before:
+    if change["verdict"] == "worse" and after:
         return "stopped at the time limit"
-    if after < before:
+    if change["verdict"] == "better" and before:
         return "no longer stopped at the time limit"
     if change["verdict"] == "better":
         return f"{times(1 / change['ratio'])} as fast"
@@ -92,7 +93,7 @@ def standings(judged, builds):
     for cause, text in judge.CAUSES.items():
         lost.append((text, *(f"{one['lost'][cause]:+.0%}" for one in found)))
     memory = [("", *rows[0][1:])]
-    for text, pick in (("in the middle", judge.middle), ("at most", max)):
+    for text, pick in (("in the middle", statistics.median), ("at most", max)):
         memory.append((text, *(f"{pick([entry['builds'][build]['peak_mb'] for entry in judged]):.0f} MB"
                                for build in builds)))
     return ("Time taken, against the best fixed worker count\n" + table(rows)
@@ -131,6 +132,9 @@ def page(judged, builds, about):
     else:
         title = (f"Within a quarter of the best fixed count in {found[0]['within'][0.25]} "
                  f"of {len(judged)} situations")
+    for entry in judged:
+        for build in builds:
+            entry["builds"][build]["took"] = lasted(entry["builds"][build])
     data = {"headline": title, "about": about, "builds": builds, "limit": situations.LIMIT_S,
             "situations": [entry | {"words": situations.words(entry["dials"]),
                                     "verdict": in_words(entry, *builds) if "change" in entry
@@ -182,19 +186,20 @@ def reality(chosen, virtual, real, builds, best, kernels):
     ratios.sort()
     text = f"Seconds in virtual time and on this machine\n{table(rows)}\n\n"
     if ratios:
-        text += (f"Real copies took {ratios[len(ratios) // 2]:.2f} times as long as virtual ones "
+        text += (f"Real copies took {statistics.median(ratios):.2f} times as long as virtual ones "
                  f"in the middle, from {ratios[0]:.2f} to {ratios[-1]:.2f}.\n")
-        if len({tuple(kernel.split(".")[:2]) for kernel in kernels}) > 1:
-            text += (f"The virtual machine runs Linux {kernels[0]} and this one {kernels[1]}. They "
-                     "can treat a slow destination\ndifferently: 6.18 asks a FUSE mount for a "
-                     "file's attributes again after writing it, and 7.2 does not.\n")
+        if (any(situation.dials.get("slow", "source") != "source" for situation in chosen)
+                and len({tuple(kernel.split(".")[:2]) for kernel in kernels}) > 1):
+            text += (f"The virtual machine runs Linux {kernels[0]} and this one {kernels[1]}. "
+                     "Versions differ in what they ask\na slow destination after writing to it, "
+                     "so copies to one can differ too.\n")
         text += "\n"
     return (text + "What real copies cost: CPU seconds and peak memory, coordinator + receiver\n"
             + table(costs))
 
 
 def cost_words(results):
-    cpu, memory = ([judge.middle([judge.cost(result, role, what) for result in results])
+    cpu, memory = ([statistics.median(judge.cost(result, role, what) for result in results)
                     for role in judge.ROLES] for what in ("cpu_s", "peak_kb"))
     return (f"{cpu[0]:.1f}+{cpu[1]:.1f} s, "
             f"{memory[0] / 1024:.0f}+{memory[1] / 1024:.0f} MB")

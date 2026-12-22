@@ -20,6 +20,9 @@ scripts/wind-tunnel.py real --only crowded far # repeat situations in real time
 scripts/wind-tunnel.py list                    # the known situations, in words
 ```
 
+A build is a Git revision or an executable. Judge only what you would run
+anyway: compiling a revision runs its build scripts on this machine.
+
 The first run builds a kernel, which needs `flex` and `bison`, or `nix` to
 fetch them. It runs on x86-64 Linux without root, at idle priority.
 

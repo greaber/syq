@@ -6,6 +6,7 @@ was the time lost to.
 """
 import bisect
 import math
+import statistics
 
 FIXED = (2, 4, 8, 16, 32, 64, 128, 256)
 # A difference has to pass both to count. Virtual time charges nothing for
@@ -23,10 +24,6 @@ CAUSES = {
 }
 
 ROLES = ("coordinator", "receiver")
-
-
-def middle(values):
-    return sorted(values)[len(values) // 2]
 
 
 def typical(values):
@@ -148,9 +145,9 @@ def losses(automatic, fixed, best, dials):
     work at the end, is `rest`. It can be negative."""
     lost = dict.fromkeys(CAUSES, 0.0)
     trace, end = automatic.get("trace"), automatic["elapsed_s"]
-    behind = end - fixed[best]["elapsed_s"]
+    extra = end - fixed[best]["elapsed_s"]
     if not trace or not trace["workers"]:
-        return lost | {"rest": behind}
+        return lost | {"rest": extra}
     periods = periods_of(dials)
     table = standings_of(fixed, best, periods)
     steps = trace["workers"]
@@ -172,7 +169,7 @@ def losses(automatic, fixed, best, dials):
                 lost["dropped"] += (right - left) * (1 - share)
             else:
                 lost["climbing" if left < last_climb else "stuck"] += (right - left) * (1 - share)
-    lost["rest"] = behind - sum(lost.values())
+    lost["rest"] = extra - sum(lost.values())
     return lost
 
 
@@ -203,7 +200,7 @@ def judge(situation, runs, base, new=None):
                          situation.dials) for draw, result in enumerate(results)]
         out["builds"][build] = summary(results) | {
             "behind": typical(ratios),
-            "first_s": middle([result["arrived_s"][0] for result in results])
+            "first_s": statistics.median(result["arrived_s"][0] for result in results)
                        if all(result["arrived_s"] for result in results) else None,
             "peak_mb": max(sum(cost(result, role, "peak_kb") for role in ROLES)
                            for result in results) / 1024,
@@ -218,8 +215,9 @@ def judge(situation, runs, base, new=None):
         out["change"] = compare(runs[base], runs[new])
         ratios = out["change"]["ratios"]
     # The draw to show: the worst when only some went wrong, or a typical one.
-    order = sorted(range(draws), key=lambda draw: ratios[draw])
-    some = new and (out["change"]["verdict"] == "mixed" or any(map(stopped, runs[new])))
+    judged = runs[new or base]
+    order = sorted(range(draws), key=lambda draw: (stopped(judged[draw]), ratios[draw]))
+    some = any(map(stopped, judged)) or new and out["change"]["verdict"] == "mixed"
     out["shown"] = order[-1 if some else draws // 2]
     return out
 
@@ -236,7 +234,7 @@ def standing(judged, build):
     return {
         "within": {limit: sum(ratio <= 1 + limit for ratio in finished)
                    for limit in (0.1, 0.25, 1.0)},
-        "middle": middle(behind), "worst": max(behind),
+        "middle": statistics.median(behind), "worst": max(behind),
         "lost": {cause: sum(entry["builds"][build]["lost"][cause] for entry in judged)
                  / len(judged) for cause in CAUSES},
     }

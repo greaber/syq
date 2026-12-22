@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Checks how the wind tunnel judges, searches and describes, without running copies."""
+import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -175,6 +178,11 @@ class Judging(unittest.TestCase):
         self.assertIn("Stopped at the time limit both before and after in 1\n  Steady",
                       report.changes(judged, "other", "same"))
         self.assertIn("stopped at the time limit in 1", report.headline(judged))
+        # A draw that ends now does not make up for one that no longer does.
+        runs |= {"one": [STOPPED, result(9)], "two": [result(4), STOPPED]}
+        judged = [judge.judge(situation, runs, "one", "two")]
+        self.assertIn("Slower in 1", report.changes(judged, "one", "two"))
+        self.assertEqual(report.in_words(judged[0], "one", "two"), "stopped at the time limit")
 
     def test_judging_and_reporting_cover_a_whole_comparison(self):
         situation = situations.Situation("steady", "Steady", {"files": 1000})
@@ -200,24 +208,27 @@ class Judging(unittest.TestCase):
             runs["new"] = [result(time) for time in after]
             self.assertEqual(judge.judge(situation, runs, "base", "new")["shown"], shown)
         self.assertEqual(judge.judge(situation, runs, "new")["shown"], 2)
+        runs |= {"base": [STOPPED, result(9), result(9)], "new": [STOPPED, result(9), result(9)]}
+        self.assertEqual(judge.judge(situation, runs, "base", "new")["shown"], 0)
+        self.assertEqual(judge.judge(situation, runs, "new")["shown"], 0)
 
     def test_real_times_are_set_beside_virtual_ones_where_there_are_any(self):
-        chosen = [situations.Situation(name, name.title(), {"files": 10})
-                  for name in ("steady", "memory")]
+        chosen = [situations.Situation("steady", "Steady", {"files": 10, "slow": "destination"}),
+                  situations.Situation("memory", "Memory", {"files": 10, "place": "memory"})]
         costs = {"coordinator": {"cpu_s": 2, "peak_kb": 2048},
                  "receiver": {"cpu_s": 1, "peak_kb": 1024}}
         real = {name: {"build": [result(11) | {"costs": costs}],
                        8: [result(9) | {"costs": costs}]} for name in ("steady", "memory")}
         virtual = {"steady": {"build": [result(10)], 8: [result(9)]}}
         text = report.reality(chosen, virtual, real, ["build"], {"steady": 8}, ("6.18.70", "6.18.2"))
-        self.assertIn("1.10 times as long as virtual ones", text)
+        self.assertIn("1.05 times as long as virtual ones in the middle, from 1.00 to 1.10", text)
         self.assertIn("2.0+1.0 s, 2+1 MB", text)
-        self.assertNotIn("differently", text)
+        self.assertNotIn("Versions differ", text)
         real["steady"]["build"] = [STOPPED]
         text = report.reality(chosen, virtual, real, ["build"], {"steady": 8}, ("6.18.70", "7.2.7"))
         self.assertIn("10.0 s, over 3000 s", text)
         self.assertIn("1.00 times as long as virtual ones", text)
-        self.assertIn("differently", text)
+        self.assertIn("Versions differ", text)
 
 
 class Situations(unittest.TestCase):
@@ -237,6 +248,12 @@ class Situations(unittest.TestCase):
                       {"place": "ssh", "at_once": 4},
                       {"place": "ssh", "slow": "both"},
                       {"place": "memory", "link_mb_s": 10},
+                      {"place": "memory", "slow": "destination"},
+                      {"place": "nowhere"},
+                      {"slow": "neither"},
+                      {"files": 0},
+                      {"change": {"at_s": 1}},
+                      {"crowd": [8, 0.5], "change": {"at_s": 1, "by": 0.5, "of": "capacity"}},
                       {"change": {"at_s": 1, "by": 0}},
                       {"change": {"at_s": 1, "by": 0.5, "of": "capacity"}},
                       {"change": {"at_s": 1, "by": 1}},
@@ -274,11 +291,11 @@ class Situations(unittest.TestCase):
                   "change": {"at_s": 4, "by": 0.25, "of": "capacity"}},
                  "Update 1,500 files of 4 KB from a network mount. It takes 20 ms a request and "
                  "serves 8 at once. After 4 s it serves 2 at once."),
-                ({"files": 1500, "crowd": [8, 0.5], "link_mb_s": 40,
+                ({"files": 1500, "at_once": 8, "link_mb_s": 40, "jitter": 0.7,
                   "change": {"at_s": 0, "by": 0.5, "for_s": 3, "of": "capacity"}},
-                 "Update 1,500 files of 4 KB from a network mount. It takes 10 ms a request, sends "
-                 "40 MB/s and is fastest with 8 at once, losing 50% of its speed with every "
-                 "doubling. At first it sends 20 MB/s and its best speed is 2 times lower for 3 s."),
+                 "Update 1,500 files of 4 KB from a network mount. It takes 10 ms a request, "
+                 "serves 8 at once and sends 40 MB/s. Request times vary by about 70%. At first it "
+                 "serves 4 at once and sends 20 MB/s for 3 s."),
                 ({"files": 100, "place": "nfs", "slow": "both", "link_mb_s": 100},
                  "Update 100 files of 4 KB from one NFS directory to another. The server is 10 ms "
                  "away and sends 100 MB/s."),
@@ -504,11 +521,37 @@ class CommandLine(unittest.TestCase):
                                        (["nfs-far"], True, "second machine"),
                                        (["nowhere"], False, "no situation named"),
                                        (["{'flies': 3}"], False, "no such dial"),
-                                       (["{'files'"], False, "cannot run")):
+                                       (["{'files'"], False, "cannot run"),
+                                       (["{1, 2}"], False, "cannot run")):
             with self.assertRaisesRegex(ToolError, complaint):
                 choose(names, real)
         names = {one.name for real in (False, True) for one in choose([], real)}
         self.assertEqual(names, {one.name for one in situations.KNOWN})
+
+
+    def test_copies_that_only_compute_run_alone(self):
+        ran = []
+
+        class Tunnel:
+            def __init__(self, jobs=None, real=False):
+                self.jobs, self.real = jobs, real
+
+            def run(self, copies, _label):
+                ran.extend((self.real, self.jobs, copy.cases[-1]["source"] is None)
+                           for copy in copies)
+                return [result(3)] * len(copies)
+
+        def build(name, _source, release=False):
+            return machine.Build(name, "", Path(f"{name}-{release}"))
+        options = argparse.Namespace(only=["far", "fast-small"], build="new", base="old", draws=1,
+                                     jobs=8)
+        with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str),
+              contextlib.redirect_stdout(io.StringIO()) as said):
+            command_line().real(options)
+        # Real copies: two builds and the best fixed count, then two builds.
+        self.assertEqual([one for one in ran if one[0]],
+                         [(True, 2, False)] * 3 + [(True, 1, True)] * 2)
+        self.assertIn("Fast storage, small files", said.getvalue())
 
 
 class Traces(unittest.TestCase):

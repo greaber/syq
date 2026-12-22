@@ -115,8 +115,8 @@ function overview() {
   const behind = row => builds.map(build => row.builds[build].behind);
   const rows = data.situations.map((row, index) => ({...row, id: "s" + index}))
     .sort((a, b) => behind(b).at(-1) - behind(a).at(-1));
-  const most = 1.1 * Math.max(2, ...rows.flatMap(behind));
-  const place = ratio => 100 * Math.log(Math.max(1, ratio)) / Math.log(most);
+  const least = Math.min(1, ...rows.flatMap(behind)), most = 1.1 * Math.max(2, ...rows.flatMap(behind));
+  const place = ratio => 100 * Math.log(ratio / least) / Math.log(most / least);
   const ticks = [];
   for (let tick = 1; tick <= most; tick *= 2) ticks.push(tick);
   document.getElementById("scale").append(element("span", {class: "name"}), element("span", {class: "track"},
@@ -132,7 +132,7 @@ function overview() {
       element("span", {class: "times"}, [...new Set(ratios.map(times))].join(" → ")));
     link.addEventListener("pointermove", event => show(event, [[null, row.words],
       [secs(row.best_s), `with ${row.best} workers, the best fixed count`],
-      ...builds.map((build, which) => [secs(row.builds[build].s), labels[which].toLowerCase()])]));
+      ...builds.map((build, which) => [row.builds[build].took, labels[which].toLowerCase()])]));
     link.addEventListener("pointerleave", hide);
     document.getElementById("overview").append(element("li", {}, link));
   }
@@ -167,7 +167,8 @@ function overTime(name, series, end, {top, format, ticks, scale, reference}) {
     hair.setAttribute("x1", x(at)); hair.setAttribute("x2", x(at)); hair.setAttribute("visibility", "visible");
     show(event, [[null, secs(at) + " in"], ...series.map(({label, points}) => {
       const last = points.filter(point => point[0] <= at).at(-1);
-      return [at > points.at(-1)[0] ? "done" : last ? format(last[1]) : "–", label.toLowerCase()];
+      const [ended] = points.at(-1);
+      return [at > ended ? (ended >= data.limit ? "stopped" : "done") : last ? format(last[1]) : "–", label.toLowerCase()];
     }), ...(reference ? [[format(reference), "best fixed count"]] : [])]);
   });
   chart.addEventListener("pointerleave", () => { hide(); hair.setAttribute("visibility", "hidden"); });
@@ -192,7 +193,7 @@ function details() {
       points.push([row.builds[build].elapsed_s[draw], points.at(-1)[1]]);
       return [{label: labels[which], hue: hues[which], points, stepped: true}];
     });
-    const progress = [{label: "best fixed count", hue: "var(--best)", curve: best},
+    const progress = [{label: "Best fixed count", hue: "var(--best)", curve: best},
       ...builds.map((build, which) => ({label: labels[which], hue: hues[which], curve: row.builds[build].arrived_s[draw]}))]
       .filter(line => line.curve).map(line => ({...line, points: line.curve.map((at, percent) => [at, percent])}));
     const most = Math.max(row.best, 8, ...counts.flatMap(line => line.points.map(point => point[1])));
