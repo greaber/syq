@@ -612,13 +612,18 @@ impl Engine {
                 self.known(i, &plan[i].key)
             })?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
-            self.progress.bytes_total.store(
-                plan.iter()
-                    .filter(|s| s.kind() == ObjectKind::File)
-                    .map(|s| s.meta.len)
-                    .sum(),
-                Relaxed,
-            );
+            // Only multipart sources can retain a file. Count them while
+            // totaling bytes so small neighbors need no reserved slots.
+            let mut multipart_files = 0;
+            let mut bytes = 0;
+            for source in &plan {
+                if source.kind() == ObjectKind::File {
+                    let size = source.meta.len;
+                    bytes += size;
+                    multipart_files += usize::from(size > self.part_size(size));
+                }
+            }
+            self.progress.bytes_total.store(bytes, Relaxed);
             self.progress.scan_done.store(true, Relaxed);
             if self.authorization.is_some() {
                 // Preparation checks and hashes each file without asking the
@@ -640,7 +645,10 @@ impl Engine {
                         let label = source.label.clone();
                         let kind = source.kind();
                         let expected = source.expected_hash.clone();
-                        match engine.prepare_upload(source, listed.await).await {
+                        match engine
+                            .prepare_upload(source, listed.await, multipart_files, None)
+                            .await
+                        {
                             Ok(work) => prepared
                                 .lock()
                                 .await
@@ -701,7 +709,8 @@ impl Engine {
                 }
                 let mut position = 0..;
                 parallel(plan, workers, |source| {
-                    let listed = self.listed(position.next().unwrap(), &source.key);
+                    let index = position.next().unwrap();
+                    let listed = self.listed(index, &source.key);
                     let engine = self.clone();
                     async move {
                         let key = source.key.clone();
@@ -712,7 +721,7 @@ impl Engine {
                         let listed = listed.await;
                         engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed).await;
+                        let result = engine.upload(source, listed, multipart_files, index).await;
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -1626,7 +1635,9 @@ impl Engine {
         &self,
         key: &str,
         ask_checksums: bool,
+        unresolved: Option<usize>,
     ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+        let permit = self.tuning.requests.acquire().await;
         let head = || {
             client::head_output(
                 &self.client,
@@ -1647,6 +1658,13 @@ impl Engine {
             if let Some(result) = first {
                 return result;
             }
+        }
+        // The listing may have established absence while this file waited
+        // for its request slot or the first checksum probe. Apply the same
+        // decision as at admission without waiting for the listing.
+        if unresolved.is_some_and(|index| self.known(index, key) == Some(Listed::Absent)) {
+            permit.unused();
+            return Ok(None);
         }
         head().await
     }
@@ -1671,6 +1689,8 @@ impl Engine {
         self: &Arc<Self>,
         source: Source,
         listed: Listed,
+        multipart_files: usize,
+        position: Option<usize>,
     ) -> Result<UploadPreparation> {
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
             || (self.args.existing && listed == Listed::Absent)
@@ -1695,8 +1715,14 @@ impl Engine {
                     Listed::Absent => false,
                     Listed::Present(listed_size) => listed_size == source.meta.len,
                 };
-            let _permit = self.tuning.requests.acquire().await;
-            self.upload_head(&source.key, ask_checksums).await?
+            let unresolved = position.filter(|_| {
+                ask_checksums
+                    && listed == Listed::Unknown
+                    && self.args.native.target_existence == Existence::Any
+                    && discovery::trusts_absence(&self.args)
+            });
+            self.upload_head(&source.key, ask_checksums, unresolved)
+                .await?
         };
         let existing = head
             .as_ref()
@@ -1821,14 +1847,14 @@ impl Engine {
             self.options.endpoint.as_deref(),
             self.authorization.is_some(),
         );
-        // Once the destination has required Content-MD5, compute it in the
-        // hashing read rather than reading each file again to send it.
-        let part_checksums = if algorithm == Algorithm::None && self.content_md5.load(Relaxed) {
-            Algorithm::Md5
-        } else {
-            algorithm
-        };
         let whole_algorithm = requested_algorithm.unwrap_or(HashAlgorithm::Blake3);
+        // A protected existing object can only match, conflict or need a
+        // metadata update. None of those sends a file body.
+        let checksums = upload_hashes::PartChecksums {
+            request: algorithm,
+            content_md5: self.content_md5.load(Relaxed),
+            may_send_body: !self.args.dry_run && !protected_existing,
+        };
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
         let reservation = if self.authorization.is_none()
@@ -1842,9 +1868,14 @@ impl Engine {
         };
         // A streamed single PUT opens the pathname for each attempt anyway.
         // Only multipart files benefit from keeping the hashing descriptor.
-        let retain_file = (size > part_size && self.authorization.is_none())
-            .then(|| self.tuning.retain_upload_file())
-            .flatten();
+        let (retain_file, readers) = if size > part_size
+            && self.authorization.is_none()
+            && source.kind() == ObjectKind::File
+        {
+            self.tuning.multipart_files(multipart_files)
+        } else {
+            (None, None)
+        };
         self.check_cancelled()?;
         let source_clone = source.clone();
         let (hashes, payload) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1853,7 +1884,7 @@ impl Engine {
                 return Ok((
                     upload_hashes::bytes(
                         held.chunks(),
-                        part_checksums,
+                        checksums.needed(whole_algorithm, part_size),
                         whole_algorithm,
                         comparison_algorithm,
                     ),
@@ -1868,7 +1899,7 @@ impl Engine {
                 return Ok((
                     upload_hashes::bytes(
                         held.chunks(),
-                        part_checksums,
+                        checksums.needed(whole_algorithm, part_size),
                         whole_algorithm,
                         comparison_algorithm,
                     ),
@@ -1878,9 +1909,9 @@ impl Engine {
             let hashes = upload_hashes::file(
                 &source_clone,
                 &file,
+                readers.as_deref(),
                 part_size,
-                algorithm,
-                part_checksums,
+                checksums,
                 whole_algorithm,
                 comparison_algorithm,
             )?;
@@ -1992,8 +2023,16 @@ impl Engine {
         Ok(UploadPreparation::Ready(Box::new(prepared)))
     }
 
-    async fn upload(self: &Arc<Self>, source: Source, listed: Listed) -> Result<Outcome> {
-        let prepared = self.prepare_upload(source, listed).await?;
+    async fn upload(
+        self: &Arc<Self>,
+        source: Source,
+        listed: Listed,
+        multipart_files: usize,
+        index: usize,
+    ) -> Result<Outcome> {
+        let prepared = self
+            .prepare_upload(source, listed, multipart_files, Some(index))
+            .await?;
         self.execute_upload(prepared).await
     }
 

@@ -21,7 +21,10 @@ The manifest records every input. Simulation uses the checkout's syq-tune
 driver, real evidence windows and SQLite learning. Files move in groups. The model omits
 range splitting, OS caches, CPU, the full scheduler and actual SSH or TCP.
 A shared byte server follows separate read/write queues. Slot changes affect
-new requests. Read stalls leave queued bytes and writes in flight.
+admission and future queue samples. Existing reads keep their slots. For
+contention, sample the waiting queue halfway through each ordinary read and
+add the modeled delay once. Rapid changes inside a read can still be missed.
+Read stalls leave queued bytes and writes in flight.
 
 For local calibration on Linux, build the same profile at both revisions.
 

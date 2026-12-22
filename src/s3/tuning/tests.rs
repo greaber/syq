@@ -1,6 +1,24 @@
 use super::*;
 use std::{future::Future, task::Context};
 
+#[test]
+fn temporary_checksum_readers_cannot_displace_retained_sources() {
+    for (slots, objects, readers) in [(32, 1, 31), (32, 2, 30), (8, 1, 7), (8, 12, 0), (0, 1, 0)] {
+        let files = UploadFiles::new(slots, objects);
+        let spare = files.readers.as_ref().map(|pool| {
+            assert_eq!(pool.available_permits(), readers);
+            pool.try_acquire_many(readers as u32).unwrap()
+        });
+        assert_eq!(spare.is_some(), readers > 0);
+        let retained = files
+            .retained
+            .try_acquire_many(objects.min(slots) as u32)
+            .unwrap();
+        assert_eq!(retained.num_permits() + readers, slots);
+        assert!(files.retained.try_acquire().is_err());
+    }
+}
+
 fn new_budget(fixed: Option<usize>, ceiling: Option<usize>) -> (Arc<Budget>, Arc<Outage>) {
     let outage = Arc::new(Outage::default());
     let budget = Arc::new(Budget::new(fixed, ceiling));
@@ -16,6 +34,35 @@ fn sample(in_flight: f64, time: f64) -> Sample {
         time,
         rate: in_flight / time,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unused_slots_do_not_count_as_requests_or_delay_the_first_increase() {
+    let (budget, _) = new_budget(None, None);
+    budget.configure(32, 64, false);
+    let mut slots = Vec::new();
+    for _ in 0..32 {
+        slots.push(budget.acquire().await);
+    }
+    // One HEAD answers. A listing spared the other 31 while they waited.
+    tokio::time::advance(Duration::from_millis(40)).await;
+    drop(slots.pop().unwrap());
+    for slot in slots.drain(..) {
+        slot.unused();
+    }
+    {
+        let state = budget.state.lock().unwrap();
+        let window = &state.control.as_ref().unwrap().window;
+        assert_eq!((window.completed, window.work), (1, REQUEST_CREDIT));
+    }
+    // The next wave fills the limit and completes the first 50 ms window.
+    // Waiting for the 31 unused slots again would keep it open.
+    for _ in 0..32 {
+        slots.push(budget.acquire().await);
+    }
+    tokio::time::advance(Duration::from_millis(15)).await;
+    drop(slots);
+    assert_eq!(budget.limit(), 64);
 }
 
 #[test]
