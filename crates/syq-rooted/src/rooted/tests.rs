@@ -3767,6 +3767,8 @@ fn a_profile_is_kept_only_under_the_device_it_was_read_from() {
     assert_eq!(root.known_profile(foreign), None);
 }
 
+/// A listing can stop and go on, or where a filesystem does not allow that,
+/// gives up a directory with too many entries and starts over.
 #[test]
 fn a_listing_stops_after_about_as_many_entries_as_asked_and_goes_on() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -3778,17 +3780,26 @@ fn a_listing_stops_after_about_as_many_entries_as_asked_and_goes_on() {
     for name in &names {
         File::create(temporary.path().join(name)).unwrap();
     }
-    for most in [1, 700, usize::MAX] {
-        let listing = root.start_listing(&directory, most).unwrap();
-        assert_eq!(listing.is_finished(), most == usize::MAX);
-        assert!(listing.count() >= most.min(names.len()));
-        assert!(listing.count() < most.saturating_add(names.len() / 2));
-        let mut entries = root.finish_listing(&directory, listing).unwrap();
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        assert!(entries
-            .iter()
-            .map(|e| &e.name)
-            .eq(names.iter().map(String::as_bytes)));
-        assert!(entries.iter().all(|e| e.file_type == Some(MODE_REGULAR)));
+    for whole in [false, true] {
+        crate::sys::REFUSE_PARTS.set(whole);
+        for most in [1, 700, 2999, 3000, usize::MAX] {
+            let listing = root.start_listing(&directory, most).unwrap();
+            let count = listing.count();
+            if listing.is_finished() {
+                assert_eq!(count, names.len());
+                assert!(!whole || most >= names.len());
+            } else if whole {
+                assert_eq!(count, 0);
+            } else {
+                assert!((most..names.len()).contains(&count) || count == names.len());
+            }
+            let mut entries = root.finish_listing(listing).unwrap();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let found = entries.iter().map(|entry| entry.name.as_slice());
+            assert!(found.eq(names.iter().map(String::as_bytes)));
+        }
+        let small = root.start_listing(&directory, 1).unwrap();
+        assert!(!small.is_finished());
     }
+    crate::sys::REFUSE_PARTS.set(false);
 }

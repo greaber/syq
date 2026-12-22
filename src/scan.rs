@@ -156,6 +156,13 @@ fn send_scan_chunk(
         .is_ok()
 }
 
+/// Whether `inspect_descriptor_entries` makes system calls for `entry`.
+fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool) -> bool {
+    entry
+        .metadata()
+        .is_none_or(|metadata| read_symlink_target && metadata.is_symlink())
+}
+
 /// Inspect `entries` in an open directory, in order, each with its path beneath
 /// `parent`. Entries carrying macOS `getattrlistbulk` metadata skip `fstatat`;
 /// symlinks still read and confirm their targets when `read_symlink_target` is
@@ -191,10 +198,7 @@ pub(crate) fn inspect_descriptor_entries(
     let needs_syscall = parallel
         && entries
             .iter()
-            .filter(|entry| match entry.metadata() {
-                None => true,
-                Some(metadata) => read_symlink_target && metadata.is_symlink(),
-            })
+            .filter(|entry| inspection_takes_calls(entry, read_symlink_target))
             .take(DESCRIPTOR_STAT_PAR_MIN)
             .count()
             >= DESCRIPTOR_STAT_PAR_MIN;

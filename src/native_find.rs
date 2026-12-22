@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::fsops::{PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, PathBytes, SourceRootBase};
 use crate::rooted::{RelativePath, Root, RootMetadata};
-use crate::scan::ahead::{with_reader, Contents, Reader, Reading, Wide};
+use crate::scan::ahead::{Contents, Reader, Reading, Wide};
 
 /// A field `--include` adds to `--json` output.
 #[derive(
@@ -468,8 +468,8 @@ struct Walk<'a, W> {
 
 enum Work {
     Entry(Pending),
-    /// A directory to read, and its metadata if the walk reads any.
-    Directory(PathBytes, Option<Box<RootMetadata>>, u32),
+    /// A directory to read, its metadata and its depth.
+    Directory(PathBytes, Box<RootMetadata>, u32),
     /// What is left of a wide directory, and its depth.
     Wide(Wide, u32),
     Children(Children),
@@ -480,7 +480,7 @@ enum Work {
 struct Children {
     /// The directory, while it stays open (`RETAINED_DIRECTORIES`).
     directory: Option<std::fs::File>,
-    metadata: Option<Box<RootMetadata>>,
+    metadata: Box<RootMetadata>,
     path: PathBytes,
     entries: std::vec::IntoIter<crate::rooted::RootDirectoryEntry>,
     depth: u32,
@@ -488,6 +488,7 @@ struct Children {
 
 struct Pending {
     entry: Entry,
+    /// That of a directory to enter.
     metadata: Option<Box<RootMetadata>>,
     depth: u32,
 }
@@ -636,35 +637,19 @@ impl<W: Sink> Walk<'_, W> {
                 1,
             );
         }
-        let ignore = self.ignore.clone();
         let reading = Reading {
-            root: &selection.root,
-            base: &selection.relative,
-            ignore: ignore.as_deref(),
+            root: selection.root.clone(),
+            base: selection.relative.clone(),
+            ignore: self.ignore.clone(),
             metadata: self.metadata,
             link_targets: self.read_link_targets,
             depth: self.depth,
             place,
         };
         // A walk that may stop early reads only what it comes to.
-        if self.matches.streaming_limit().is_some() {
-            self.walk(&selection, &reading, metadata, None)
-        } else {
-            with_reader(reading.clone(), |reader| {
-                self.walk(&selection, &reading, metadata, Some(reader))
-            })
-        }
-    }
-
-    /// List what the selected directory holds. `metadata` is its own.
-    fn walk(
-        &mut self,
-        selection: &Selection,
-        reading: &Reading<'_>,
-        metadata: RootMetadata,
-        mut reader: Option<&mut Reader<'_, '_, '_>>,
-    ) -> Result<()> {
-        let mut pending = vec![Work::Directory(Vec::new(), Some(Box::new(metadata)), 0)];
+        let limited = self.matches.streaming_limit().is_some();
+        let mut reader = (!limited).then(|| Reader::new(reading.clone()));
+        let mut pending = vec![Work::Directory(Vec::new(), Box::new(metadata), 0)];
         self.retained = 0;
         while let Some(work) = pending.pop() {
             let Pending {
@@ -678,25 +663,21 @@ impl<W: Sink> Walk<'_, W> {
                     continue;
                 }
                 Work::Directory(path, metadata, depth) => {
-                    if let Some(reader) = reader.as_deref_mut() {
-                        let contents = reader.take(&path, metadata.as_deref(), depth);
-                        self.push_contents(selection, &path, contents, depth, &mut pending)?;
+                    if let Some(reader) = &mut reader {
+                        let contents = reader.take(&path, &metadata, depth);
+                        self.push_contents(&selection, &path, contents, depth, &mut pending)?;
                     } else {
-                        self.push_children(
-                            selection,
-                            reading,
-                            (path, metadata, depth),
-                            &mut pending,
-                        )?;
+                        let directory = (path, metadata, depth);
+                        self.push_children(&selection, &reading, directory, &mut pending)?;
                     }
                     continue;
                 }
                 Work::Wide(mut wide, depth) => {
-                    let reader = reader.as_deref_mut().expect("a reader found it");
+                    let reader = reader.as_mut().expect("a reader found it");
                     if let Some(contents) = reader.take_part(&mut wide) {
                         let path = wide.path().to_vec();
                         pending.push(Work::Wide(wide, depth));
-                        self.push_contents(selection, &path, contents, depth, &mut pending)?;
+                        self.push_contents(&selection, &path, contents, depth, &mut pending)?;
                     }
                     continue;
                 }
@@ -706,7 +687,7 @@ impl<W: Sink> Walk<'_, W> {
                             self.retained -= 1;
                             directory
                         }
-                        None => match reading.open(&children.path, children.metadata.as_deref()) {
+                        None => match reading.open(&children.path, &children.metadata) {
                             Ok(directory) => directory,
                             Err(error) => {
                                 self.report_unreadable(format!(
@@ -717,7 +698,7 @@ impl<W: Sink> Walk<'_, W> {
                             }
                         },
                     };
-                    self.inspect_children(selection, reading, directory, children, &mut pending)?;
+                    self.inspect_children(&selection, &reading, directory, children, &mut pending)?;
                     continue;
                 }
             };
@@ -732,7 +713,7 @@ impl<W: Sink> Walk<'_, W> {
                 break;
             }
             self.pace()?;
-            if entry.kind == Kind::Dir && self.depth.is_none_or(|max| depth < max) {
+            if let Some(metadata) = metadata {
                 pending.push(Work::Directory(entry.path, metadata, depth));
             }
         }
@@ -802,16 +783,14 @@ impl<W: Sink> Walk<'_, W> {
     fn push_children(
         &mut self,
         selection: &Selection,
-        reading: &Reading<'_>,
-        (path, metadata, depth): (PathBytes, Option<Box<RootMetadata>>, u32),
+        reading: &Reading,
+        (path, metadata, depth): (PathBytes, Box<RootMetadata>, u32),
         pending: &mut Vec<Work>,
     ) -> Result<()> {
-        let listed = reading
-            .open(&path, metadata.as_deref())
-            .and_then(|directory| {
-                let entries = reading.root.read_open_directory_entries(&directory)?;
-                Ok((directory, entries))
-            });
+        let listed = reading.open(&path, &metadata).and_then(|directory| {
+            let entries = reading.root.read_open_directory_entries(&directory)?;
+            Ok((directory, entries))
+        });
         let (directory, mut entries) = match listed {
             Ok(listed) => listed,
             Err(error) => return self.skip_directory(selection, &path, depth, error),
@@ -833,7 +812,7 @@ impl<W: Sink> Walk<'_, W> {
     fn inspect_children(
         &mut self,
         selection: &Selection,
-        reading: &Reading<'_>,
+        reading: &Reading,
         directory: std::fs::File,
         mut children: Children,
         pending: &mut Vec<Work>,
@@ -850,7 +829,8 @@ impl<W: Sink> Walk<'_, W> {
         // Inspect a bounded chunk at a time, so a wide directory holds one
         // chunk's results beside its pending entries rather than a second copy.
         for chunk in entries.chunks(crate::scan::FIRST_BATCH) {
-            let inspected = reading.entries(&directory, &children.path, chunk, true);
+            let place = (&*children.path, children.depth);
+            let inspected = reading.entries(&directory, place, chunk, true);
             for (name, inspected) in chunk.iter().zip(inspected) {
                 let (entry, metadata) = match inspected {
                     Ok(inspected) => inspected,

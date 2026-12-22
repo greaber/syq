@@ -326,3 +326,61 @@ fn a_limit_finds_a_deep_match_with_few_descriptors() {
     set_child_nofile_limit(&mut command, 16);
     assert_eq!(lines(&command.run().unwrap()), unlimited);
 }
+
+/// Reading ahead takes descriptors where there are some, and does without
+/// where the limit is low or other files are open.
+#[test]
+fn listings_and_comparisons_get_by_with_few_descriptors() {
+    use std::os::unix::process::CommandExt as _;
+    let t = Tmp::new();
+    let mut expected = Vec::new();
+    for tree in ["one", "two"] {
+        for directory in 0..150 {
+            for file in ["a", "b/c"] {
+                let path = t.path(&format!("{tree}/{directory:03}/{file}"));
+                write(&path, b"file");
+                set_mtime(&path, 5);
+            }
+            if tree == "one" {
+                let names = ["", "/a", "/b", "/b/c"];
+                expected.extend(names.map(|name| format!("one/{directory:03}{name}")));
+            }
+        }
+    }
+    let find: &[&str] = &["find", "one"];
+    let diff: &[&str] = &["diff", "one", "two"];
+    for (arguments, limit, others) in [
+        (find, 24, 0),
+        (find, 256, 0),
+        (find, 256, 240),
+        (diff, 64, 0),
+        (diff, 256, 0),
+    ] {
+        for network in [false, true] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+            command.args(arguments).current_dir(&t.0);
+            if network {
+                command.env("SYQ_TEST_NETWORK_FILESYSTEM", "1");
+            }
+            set_child_nofile_limit(&mut command, limit);
+            // SAFETY: dup is async-signal-safe.
+            unsafe {
+                command.pre_exec(move || {
+                    for _ in 0..others {
+                        if libc::dup(0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let output = lines(&command.run().unwrap());
+            let what = format!("{arguments:?}, limit {limit}, {others} open, network {network}");
+            if arguments == find {
+                assert_eq!(output, expected, "{what}");
+            } else {
+                assert!(output.is_empty(), "{what}: {output:?}");
+            }
+        }
+    }
+}

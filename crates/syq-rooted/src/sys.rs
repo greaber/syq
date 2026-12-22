@@ -270,26 +270,35 @@ pub(crate) fn visit_directory_names(
 /// Entry names and optional `d_type` file types of a directory, without `.`
 /// and `..`. Takes over `directory`'s open file description and read offset.
 pub(crate) fn directory_entries(directory: File) -> io::Result<Vec<DirectoryEntry>> {
+    Ok(directory_entries_up_to(directory, usize::MAX)?.unwrap_or_default())
+}
+
+/// `directory_entries`, or `None` when there are more than `most`.
+pub(crate) fn directory_entries_up_to(
+    directory: File,
+    most: usize,
+) -> io::Result<Option<Vec<DirectoryEntry>>> {
     let mut entries = Vec::new();
-    #[cfg(target_os = "linux")]
-    read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, |name, file_type| {
-        entries.push(DirectoryEntry {
-            name: name.to_vec(),
-            file_type,
-        });
-        true
-    })?;
-    #[cfg(not(target_os = "linux"))]
-    read_directory_entries_until(directory, |name, file_type| {
+    let each = |name: &[u8], file_type| {
         entries.push(DirectoryEntry {
             name: name.to_vec(),
             file_type,
             #[cfg(target_os = "macos")]
             metadata: None,
         });
-        true
-    })?;
-    Ok(entries)
+        entries.len() <= most
+    };
+    #[cfg(target_os = "linux")]
+    read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, each)?;
+    #[cfg(not(target_os = "linux"))]
+    read_directory_entries_until(directory, each)?;
+    Ok((entries.len() <= most).then_some(entries))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Behave as on a filesystem that `add_directory_entries` cannot read.
+    pub(crate) static REFUSE_PARTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Add entries of a directory to `entries` until there are about `most`.
@@ -301,6 +310,10 @@ pub(crate) fn add_directory_entries(
     most: usize,
     entries: &mut Vec<DirectoryEntry>,
 ) -> io::Result<Option<bool>> {
+    #[cfg(test)]
+    if REFUSE_PARTS.get() {
+        return Ok(None);
+    }
     let mut buffer = vec![0u8; DIRECTORY_READ_BUFFER];
     while entries.len() < most {
         let more = read_directory_step(directory, &mut buffer, &mut |name, file_type| {
@@ -352,6 +365,10 @@ pub(crate) fn add_directory_entries(
     most: usize,
     entries: &mut Vec<DirectoryEntry>,
 ) -> io::Result<Option<bool>> {
+    #[cfg(test)]
+    if REFUSE_PARTS.get() {
+        return Ok(None);
+    }
     let mut attr_list = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
