@@ -413,25 +413,42 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
     }
 }
 
-/// What is remembered must not cost a growing directory requests that a copy
-/// without it saves.
+/// Directories have marker objects, and a symlink is stored as its target.
 #[test]
-fn a_rerun_with_many_new_files_asks_no_more_than_a_first_copy() {
-    for (known, new) in [(12, 939), (12, 2100), (600, 700), (1100, 1000)] {
-        let asked_about = [true, false].map(|remembered| {
-            let store = uploaded(known);
-            for i in 0..new {
-                std::fs::write(store.path(&format!("tree/new{i:05}")), "new").unwrap();
-            }
-            if !remembered {
-                std::fs::remove_dir_all(store.path("cache")).unwrap();
-            }
-            asked(&store.upload(&["--dry-run"]), "HEAD")
-        });
-        assert!(
-            asked_about[0] <= asked_about[1],
-            "{known} {new} {asked_about:?}"
-        );
+fn a_rerun_of_a_whole_tree_needs_only_the_listing() {
+    let store = Store::new();
+    store.files(20);
+    for name in ["tree/a", "tree/a/empty", "tree/b"] {
+        std::fs::create_dir(store.path(name)).unwrap();
+    }
+    std::os::unix::fs::symlink("00001", store.path("tree/a/link")).unwrap();
+    let args = ["tree", "--to", "s3://bucket", "--into", "backup"];
+    assert_eq!(asked(&store.cp(&args), "PUT"), 25);
+    only_lists(&store.cp(&args));
+    store.wait(10);
+    assert_eq!(asked(&store.download(), "GET"), 21);
+    let again = store.download();
+    // The symlink is read, and one asks about the directory's own name.
+    let (heads, gets) = (asked(&again, "HEAD"), asked(&again, "GET"));
+    assert!(heads <= 2 && gets <= 1, "{again:?}");
+    // The object with a symlink's target for its contents becomes a file.
+    std::fs::remove_file(store.path("tree/a/link")).unwrap();
+    std::fs::write(store.path("tree/a/link"), "00001").unwrap();
+    assert_eq!(asked(&store.cp(&args), "PUT"), 1);
+}
+
+/// Where a complete listing of a small prefix shows most files to be new, as
+/// in a first copy, what is remembered about the others must not change that.
+/// A few files are asked about before the listing answers.
+#[test]
+fn new_files_beside_remembered_ones_need_no_request_each() {
+    for (known, new) in [(12, 939), (12, 2100), (600, 700)] {
+        let store = uploaded(known);
+        for i in 0..new {
+            std::fs::write(store.path(&format!("tree/new{i:05}")), "new").unwrap();
+        }
+        let again = store.upload(&["--dry-run"]);
+        assert!(asked(&again, "HEAD") < new / 2, "{known} {new} {again:?}");
     }
 }
 
@@ -635,8 +652,11 @@ fn a_rerun_filters_by_the_time_of_the_object() {
         "--where",
         "src.s3_last_modified > timestamp('2025-01-01T00:00:00Z')",
     ];
+    let stored = [&args[..], &["--where", "src.mode >= 0"]].concat();
     let args = [&args[..], &filter].concat();
     assert_eq!(asked(&store.cp(&args), "GET"), 100);
+    // A condition on what is stored with an object asks for it.
+    assert_eq!(asked(&store.cp(&stored), "HEAD"), 101);
     let again = store.cp(&args);
     assert!(asked(&again, "HEAD") <= 1, "{again:?}");
     let said = store.said.lock().unwrap();

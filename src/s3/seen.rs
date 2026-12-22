@@ -139,6 +139,10 @@ impl Record {
             mtime: self.modified,
         }
     }
+    /// Whether its last use is long enough ago to note another.
+    fn fading(&self, today: u16) -> bool {
+        self.day.saturating_add(KEEP_DAYS / 2) < today
+    }
     fn encode(&self) -> [u8; RECORD] {
         let mut out = [0; RECORD];
         let mut rest = &mut out[..];
@@ -217,10 +221,6 @@ impl Place {
         if found.len() > most as u64 {
             return Err(Large.into());
         }
-        // A copy that learns nothing new does not write the file.
-        if age(&found) > KEEP_DAYS / 2 {
-            let _ = file.set_modified(SystemTime::now());
-        }
         let mut bytes = Vec::with_capacity(found.len() as usize + 1);
         file.read_to_end(&mut bytes)?;
         // A crash can leave a file cut short or filled with zeros.
@@ -234,7 +234,6 @@ impl Place {
             "damaged record"
         );
         bytes.truncate(bytes.len() - 32);
-        bytes.drain(..MAGIC.len());
         Ok(bytes)
     }
     fn write(&self, records: impl Iterator<Item = Record>) -> Result<()> {
@@ -295,7 +294,8 @@ fn age(found: &std::fs::Metadata) -> u16 {
 /// The records of one prefix.
 pub(super) struct Seen {
     place: Option<Place>,
-    /// Encoded, in the order of their keys' hashes.
+    /// [`MAGIC`] and the encoded records, in the order of their keys'
+    /// hashes, or nothing.
     old: Vec<u8>,
     /// What listings have shown of the object of each record: nothing,
     /// [`SAME`] or [`CHANGED`].
@@ -333,20 +333,22 @@ impl Seen {
             _ => Vec::new(),
         };
         Self {
-            current: (0..old.len() / RECORD).map(|_| AtomicU8::new(0)).collect(),
+            current: (0..old.len().saturating_sub(MAGIC.len()) / RECORD)
+                .map(|_| AtomicU8::new(0))
+                .collect(),
             place,
             old,
             learned: Mutex::default(),
         }
     }
     pub fn is_empty(&self) -> bool {
-        self.old.is_empty()
+        self.len() == 0
     }
     fn len(&self) -> usize {
         self.current.len()
     }
     fn at(&self, index: usize) -> &[u8] {
-        &self.old[index * RECORD..][..RECORD]
+        &self.old[MAGIC.len() + index * RECORD..][..RECORD]
     }
     /// The position of the record about `key`.
     fn find(&self, key: &str) -> Option<usize> {
@@ -431,10 +433,8 @@ impl Seen {
             .find_id(record.key)
             .map(|index| Record::decode(self.at(index)));
         let same = known.is_some_and(|known| {
-            Record {
-                day: record.day,
-                ..known
-            } == record
+            let day = record.day;
+            !known.fading(day) && Record { day, ..known } == record
         });
         if !same {
             self.learned.lock().unwrap().push(record);
@@ -443,8 +443,13 @@ impl Seen {
     /// Save what this copy learned. A failure costs only the next copy's time.
     pub fn save(&self) {
         let mut learned = std::mem::take(&mut *self.learned.lock().unwrap());
+        let today = today();
+        let used = |index: usize| self.current[index].load(Relaxed) == SAME;
+        let fading = (0..self.len())
+            .any(|index| used(index) && Record::decode(self.at(index)).fading(today));
         // A copy this small asks about each object anyway.
-        let nothing = learned.is_empty() || (self.is_empty() && learned.len() < FEW);
+        let few = self.is_empty() && learned.len() < FEW;
+        let nothing = few || (learned.is_empty() && !fading);
         let Some(place) = self.place.as_ref().filter(|_| !nothing) else {
             return;
         };
@@ -452,16 +457,15 @@ impl Seen {
         learned.reverse();
         learned.sort_by_key(|record| record.key);
         learned.dedup_by_key(|record| record.key);
-        let today = today();
         let mut old = (0..self.len())
             .map(|index| {
                 let record = Record::decode(self.at(index));
-                match self.current[index].load(Relaxed) {
-                    SAME => Record {
+                match used(index) {
+                    true => Record {
                         day: today,
                         ..record
                     },
-                    _ => record,
+                    false => record,
                 }
             })
             .filter(|record| record.day.saturating_add(KEEP_DAYS) >= today)
@@ -645,6 +649,33 @@ mod tests {
         save(&seen);
         assert!(!small(1000).is_empty());
         assert!(open(temp.path()).object("a", 4, true).is_none());
+    }
+
+    /// Copies that learn nothing still keep what they use.
+    #[test]
+    fn records_in_use_are_renewed() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = open(temp.path());
+        seen.learn(&object("a", "1", NOW), NOW + SETTLED);
+        seen.learn(&object("b", "1", NOW), NOW + SETTLED);
+        for record in seen.learned.lock().unwrap().iter_mut() {
+            record.day -= KEEP_DAYS / 2 + 1;
+        }
+        save(&seen);
+        let day = |key: &str| {
+            let seen = open(temp.path());
+            Record::decode(seen.at(seen.find(key).unwrap())).day
+        };
+        let seen = open(temp.path());
+        assert!(seen.listed(&entry("a", "1", NOW)));
+        seen.save();
+        assert_eq!(day("a"), today());
+        assert!(day("b") < today());
+        // Asking about one renews it too.
+        let seen = open(temp.path());
+        seen.learn(&object("b", "1", NOW), NOW + SETTLED);
+        seen.save();
+        assert_eq!(day("b"), today());
     }
 
     #[test]

@@ -3551,6 +3551,18 @@ impl Engine {
         } else {
             None
         };
+        // A condition on stored metadata is judged by the object itself.
+        let unchanged = (selected == Some(true) && permitted == Some(true))
+            .then(|| self.unchanged_download(job, existing))
+            .flatten();
+        if unchanged
+            .as_ref()
+            .is_some_and(|object| object.kind() == ObjectKind::File)
+        {
+            self.progress.bytes_unchanged.fetch_add(job.size, Relaxed);
+            let basis = MatchBasis::quick(ObjectKind::File, self.args.copy_policy.compare);
+            return Ok(Outcome::Matched(basis));
+        }
         let mut initial_slot = None;
         let clock = self.tuning.service_clock();
         let initial = if get_first {
@@ -3589,8 +3601,8 @@ impl Engine {
             object
         } else if let Some(object) = job.source_object.as_deref() {
             object.clone()
-        } else if let Some(object) = self.unchanged_download(job, existing) {
-            object
+        } else if let Some(marker) = unchanged {
+            marker
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.

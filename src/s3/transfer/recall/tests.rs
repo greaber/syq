@@ -98,6 +98,8 @@ async fn pages_are_read_where_the_expected_keys_are() {
     };
     assert_eq!(found(&mut service, &expected).await, (3000, 4));
     assert_eq!(found(&mut service, &expected[..20]).await, (20, 1));
+    // A few more than fit with room for others still take one page.
+    assert_eq!(found(&mut service, &expected[..990]).await, (990, 1));
 }
 
 #[tokio::test]

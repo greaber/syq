@@ -25,9 +25,11 @@ use anyhow::Result;
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 
-/// Expected keys between the starts of two pages read at once: fewer than a
-/// page holds, so that some other keys among them do not cost another page.
-const PAGE: usize = 950;
+/// The most keys on a page.
+const PAGE: usize = 1000;
+/// Keys to leave room for on each page, so that some others among those
+/// expected do not cost another one.
+const ROOM: usize = 50;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
@@ -164,16 +166,18 @@ impl Engine {
     pub(super) fn recall_downloads(&self, base: &str, locations: &[Location]) {
         if self.remembers() && self.options.route == Route::Download {
             self.seen.get_or_init(|| {
-                let names = locations
+                let names: Vec<_> = locations
                     .iter()
-                    .map(|location| String::from_utf8_lossy(&location.path));
-                let names: Vec<_> = std::iter::once(base.into()).chain(names).collect();
+                    .filter_map(|location| local::key_path(&location.path).ok())
+                    .map(|path| local::join(base, &path))
+                    .collect();
                 self.open_seen(&names.join("\n"), None)
             });
         }
     }
-    /// The listed object of `job`, from what is remembered about it, if that
-    /// shows that the existing file or directory needs nothing from it.
+    /// The listed object of `job`, from what is remembered about it, if the
+    /// existing file or directory at its path needs nothing from it. It
+    /// shows that and nothing else ([`Seen::object`]).
     pub(super) fn unchanged_download(
         &self,
         job: &Download,
@@ -190,8 +194,6 @@ impl Engine {
             ObjectKind::Symlink => false,
             ObjectKind::File => {
                 let (stored, kept) = match &object.metadata {
-                    // A file whose metadata must change can need its object's
-                    // contents, which takes what only a request reports.
                     Some(metadata) => (
                         (metadata.mtime, metadata.nsec),
                         local::metadata_change(
@@ -224,7 +226,8 @@ async fn read(store: &impl Store, prefix: &str, keys: &[&str], seen: &Seen) -> R
     if store.slash_only() {
         return walk(store, prefix, None, keys, seen).await;
     }
-    stream::iter(keys.chunks(PAGE))
+    let pages = keys.len().saturating_sub(ROOM).div_ceil(PAGE - ROOM);
+    stream::iter(keys.chunks(keys.len().div_ceil(pages.max(1))))
         .map(|keys| walk(store, prefix, Some(predecessor(keys[0])), keys, seen))
         .buffer_unordered(client::LISTING_REQUESTS)
         .try_collect()

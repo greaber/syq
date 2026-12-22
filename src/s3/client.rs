@@ -269,8 +269,11 @@ impl Intercept for ControlLatency {
     ) -> std::result::Result<(), BoxError> {
         let response = context.response();
         let status = response.status().as_u16();
-        if let Some(date) = response.headers().get("date") {
-            self.samples.observe_date(date);
+        // Another machine on the way can answer with an error of its own.
+        if (200..300).contains(&status) || status == 404 {
+            if let Some(date) = response.headers().get("date") {
+                self.samples.observe_date(date);
+            }
         }
         if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
             if (200..300).contains(&status) || status == 404 {
