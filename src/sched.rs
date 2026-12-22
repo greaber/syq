@@ -291,7 +291,8 @@ pub struct FileJobData {
     /// whole instead of comparing it again.
     pub compared: bool,
     /// Compare this file individually to resume an earlier partial or to
-    /// write an in-place edit too large for the grouped reply.
+    /// write an in-place edit too large for the grouped reply. Also used to
+    /// continue a snapshot miss without selecting another donor on retry.
     pub compare_per_file: bool,
     /// The existing destination must be replaced even if its contents
     /// match: the receiver will not change its metadata in place
@@ -976,7 +977,17 @@ impl FileQueue {
     }
 }
 
+pub struct DonorReservation(Arc<Sched>, (u64, u64));
+
+impl Drop for DonorReservation {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().snapshot_donors.remove(&self.1);
+        self.0.donor_cv.notify_all();
+    }
+}
+
 struct Inner {
+    snapshot_donors: HashSet<(u64, u64)>,
     /// Workers that can still use a job index between queue operations.
     users: usize,
     files: FileQueue,
@@ -1091,6 +1102,7 @@ pub struct Sched {
     /// (`wait_for_anticipated_file_work`). Their own condition variable keeps
     /// `cv`'s waiters all of one kind.
     file_work_cv: Condvar,
+    donor_cv: Condvar,
     job_limit: OnceLock<usize>,
     drained: Condvar,
     tune_cv: Condvar,
@@ -1293,6 +1305,7 @@ impl Sched {
     pub fn new(block: u64, min_split: u64) -> Self {
         Sched {
             inner: Mutex::new(Inner {
+                snapshot_donors: HashSet::new(),
                 users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
@@ -1323,6 +1336,7 @@ impl Sched {
             }),
             cv: Condvar::new(),
             file_work_cv: Condvar::new(),
+            donor_cv: Condvar::new(),
             job_limit: OnceLock::new(),
             drained: Condvar::new(),
             tune_cv: Condvar::new(),
@@ -1735,8 +1749,30 @@ impl Sched {
         self.end_unneeded_worker_setups();
     }
 
+    /// Linking changes ctime and the link count under every name of a
+    /// donor. Serialize only those names, without holding the scheduler
+    /// lock across I/O. Only a worker holding no reservation may wait.
+    pub fn reserve_donor(
+        self: &Arc<Self>,
+        key: (u64, u64),
+        wait: bool,
+    ) -> Option<DonorReservation> {
+        let mut inner = self.inner.lock().unwrap();
+        while !inner.abort {
+            if inner.snapshot_donors.insert(key) {
+                return Some(DonorReservation(self.clone(), key));
+            }
+            if !wait {
+                break;
+            }
+            inner = self.donor_cv.wait(inner).unwrap();
+        }
+        None
+    }
+
     pub fn abort(&self) {
         self.inner.lock().unwrap().abort = true;
+        self.donor_cv.notify_all();
         self.drained.notify_one();
         self.cv.notify_all();
         self.file_work_cv.notify_all();
@@ -2339,9 +2375,9 @@ impl Sched {
         Self::take_small_group(&mut g, Some(first), max_size, max_n, max_bytes, 1)
     }
 
-    /// Take additional files for this worker to hash. Bound both the
+    /// Take additional files for this worker to probe. Bound both the
     /// number of replies and the amount of source work sent ahead.
-    pub fn take_hash_peers(
+    pub fn take_probe_peers(
         &self,
         first: usize,
         active: usize,
@@ -2361,7 +2397,7 @@ impl Sched {
         active: usize,
     ) -> Vec<usize> {
         let files = &mut g.files;
-        // For hash look-ahead, leave each active worker an equal share.
+        // For probe look-ahead, leave each active worker an equal share.
         // Count the file already claimed and choose under the queue lock.
         let max_n = if active > 1 {
             max_n.min(((files.len() + 1) / active).saturating_sub(1))
