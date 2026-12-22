@@ -348,15 +348,21 @@ fn listings_and_comparisons_get_by_with_few_descriptors() {
         }
     }
     let find: &[&str] = &["find", "one"];
+    // This opens each file besides.
+    let filter: &[&str] = &["find", "one", "--where", "not has_xattr(\"user.none\")"];
     let diff: &[&str] = &["diff", "one", "two"];
+    // The numbers of the files that are open can leave gaps.
     for (arguments, limit, others) in [
-        (find, 24, 0),
-        (find, 256, 0),
-        (find, 256, 240),
-        (find, 2048, 0),
-        (diff, 64, 0),
-        (diff, 256, 0),
-        (diff, 2048, 0),
+        (find, 24, 0..0),
+        (find, 256, 0..0),
+        (find, 256, 3..243),
+        (find, 2048, 0..0),
+        (filter, 256, 0..0),
+        (filter, 256, 3..243),
+        (filter, 256, 14..254),
+        (diff, 64, 0..0),
+        (diff, 256, 0..0),
+        (diff, 2048, 0..0),
     ] {
         for network in [false, true] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
@@ -365,11 +371,13 @@ fn listings_and_comparisons_get_by_with_few_descriptors() {
                 command.env("SYQ_TEST_NETWORK_FILESYSTEM", "1");
             }
             set_child_nofile_limit(&mut command, limit);
-            // SAFETY: dup is async-signal-safe.
+            let what = format!("{arguments:?}, limit {limit}, open {others:?}, network {network}");
+            let others = others.clone();
+            // SAFETY: dup2 is async-signal-safe.
             unsafe {
                 command.pre_exec(move || {
-                    for _ in 0..others {
-                        if libc::dup(0) < 0 {
+                    for other in others.clone() {
+                        if libc::dup2(0, other) < 0 {
                             return Err(std::io::Error::last_os_error());
                         }
                     }
@@ -377,11 +385,10 @@ fn listings_and_comparisons_get_by_with_few_descriptors() {
                 });
             }
             let output = lines(&command.run().unwrap());
-            let what = format!("{arguments:?}, limit {limit}, {others} open, network {network}");
-            if arguments == find {
-                assert_eq!(output, expected, "{what}");
-            } else {
+            if arguments == diff {
                 assert!(output.is_empty(), "{what}: {output:?}");
+            } else {
+                assert_eq!(output, expected, "{what}");
             }
         }
     }

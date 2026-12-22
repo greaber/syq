@@ -299,11 +299,16 @@ impl Drop for Reader {
 
 impl Reader {
     pub fn new(reading: Reading) -> Self {
-        // Leave most descriptors to others, as to a second walk. The lowest
-        // free one tells about how many are open.
+        // Leave most descriptors to others, as to a second walk or to the
+        // reading of attributes.
         let limit = crate::fsops::nofile_limits().map_or(u64::MAX, |limits| limits.rlim_cur);
-        let start = RelativePath::new(b"").and_then(|start| reading.root.open_directory(&start));
-        let free = start.map_or(0, |next| limit.saturating_sub(next.as_raw_fd() as u64));
+        let open = crate::fsops::listed_open_descriptor_count(limit).or_else(|| {
+            // Without a list, take the lowest free one as their number.
+            let start = RelativePath::new(b"").ok()?;
+            let next = reading.root.open_directory(&start).ok()?;
+            usize::try_from(next.as_raw_fd()).ok()
+        });
+        let free = open.map_or(0, |open| limit.saturating_sub(open as u64));
         let threads = if free < 200 { 0 } else { LOCAL_THREADS };
         let reader = Self::with(reading, threads, PATIENCE, EXTENT);
         reader.ahead.unasked.store(free >= 1000, Relaxed);

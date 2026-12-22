@@ -180,19 +180,8 @@ pub fn source_descriptor_requirement(
 /// The portable fallback scans the same range and treats unexpected `fcntl`
 /// errors as open.
 pub fn current_open_descriptor_count(soft_limit: libc::rlim_t) -> Result<usize> {
-    for fd_directory in ["/proc/self/fd", "/dev/fd"] {
-        if let Ok(entries) = fs::read_dir(fd_directory) {
-            return Ok(entries
-                .filter(|entry| {
-                    // A name that is not a number is counted, conservatively.
-                    entry
-                        .as_ref()
-                        .ok()
-                        .and_then(|entry| entry.file_name().to_str()?.parse::<libc::rlim_t>().ok())
-                        .is_none_or(|fd| fd < soft_limit)
-                })
-                .count());
-        }
+    if let Some(open) = listed_open_descriptor_count(soft_limit) {
+        return Ok(open);
     }
 
     let limit = usize::try_from(soft_limit).context("open-file limit does not fit usize")?;
@@ -219,6 +208,26 @@ pub fn current_open_descriptor_count(soft_limit: libc::rlim_t) -> Result<usize> 
         }
     }
     Ok(open)
+}
+
+/// `current_open_descriptor_count`, or `None` where the system does not list
+/// open descriptors and counting them could take a call for each possible one.
+pub fn listed_open_descriptor_count(soft_limit: libc::rlim_t) -> Option<usize> {
+    let counted = |name: std::ffi::OsString| {
+        // A name that is not a number is counted, conservatively.
+        let fd = name.to_str().and_then(|name| name.parse().ok());
+        fd.is_none_or(|fd: libc::rlim_t| fd < soft_limit)
+    };
+    ["/proc/self/fd", "/dev/fd"]
+        .into_iter()
+        .find_map(|directory| {
+            let entries = fs::read_dir(directory).ok()?;
+            let open = entries.filter(|entry| {
+                let name = entry.as_ref().ok().map(fs::DirEntry::file_name);
+                name.is_none_or(counted)
+            });
+            Some(open.count())
+        })
 }
 
 /// `held_for_registry` descriptors are already open for selections that
