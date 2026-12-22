@@ -184,8 +184,7 @@ pub(super) fn run(
         );
         if let Some(writer) = &copy.recorder {
             writer.finish_learning(&key, &local, &local, true);
-            let (bytes, files) = (copy.bytes(), copy.files());
-            writer.complete(true, serde_json::json!({"bytes": bytes, "files": files}));
+            writer.complete(true, serde_json::json!({}));
         }
     } else {
         copy.set_active(initial);

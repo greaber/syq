@@ -270,7 +270,7 @@ fn a_history_helps_while_it_fits_and_costs_little_once_it_does_not() {
         ..fast.clone()
     };
     // How long the last of several copies takes, compared to one without a
-    // history, and the count it starts with.
+    // history, and the count that the history suggests.
     let after = |earlier: &[&Spec], last: &Spec| {
         let tmp = crate::test_support::tempdir().unwrap();
         let db = tmp.path().join("history.sqlite");
@@ -279,10 +279,8 @@ fn a_history_helps_while_it_fits_and_costs_little_once_it_does_not() {
         }
         let copy = run(last, 1, 0, 256, Some(&db));
         let alone = run(last, 1, 0, 256, None);
-        (
-            copy.elapsed_us as f64 / alone.elapsed_us as f64,
-            copy.learned.unwrap(),
-        )
+        let time = copy.elapsed_us as f64 / alone.elapsed_us as f64;
+        (time, copy.learned.unwrap())
     };
     let (time, workers) = after(&[&fast], &fast);
     assert!(time < 0.8 && workers == 128, "{time} with {workers}");
@@ -300,7 +298,7 @@ fn a_history_helps_while_it_fits_and_costs_little_once_it_does_not() {
     assert!(time < 1. && workers <= 32, "{time} with {workers}");
     let (time, workers) = after(&[&fast, &crowded], &fast);
     assert!(time < 1.5, "{time} with {workers}");
-    // A score counts bytes too, but smaller files are not slower storage.
+    // Files of another size are not slower storage.
     let [large, small] = [2 << 20, 32 << 10].map(|size| Spec {
         sizes: vec![size],
         read_slots: 128,

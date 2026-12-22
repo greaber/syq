@@ -23,9 +23,9 @@ struct Edge {
 struct PooledInference {
     runs: Vec<(i64, f64, Vec<Edge>)>,
     newest_for_count: BTreeMap<usize, i64>,
-    /// The run whose speed says most about a count, that speed, and whether
-    /// the count was a good one in that run.
-    speeds: BTreeMap<usize, (i64, f64, bool)>,
+    /// The newest run for which a count was a good one, or else the newest one
+    /// that measured it, and which of both it is.
+    examples: BTreeMap<usize, (i64, bool)>,
 }
 
 struct PreparedSystem {
@@ -93,9 +93,9 @@ impl PooledInference {
         let best = speeds.values().copied().fold(0.0, f64::max);
         for (workers, speed) in speeds {
             let good = speed >= best * GOOD_SHARE;
-            let known = self.speeds.entry(workers).or_insert((run, speed, good));
-            if good && !known.2 {
-                *known = (run, speed, true);
+            let example = self.examples.entry(workers).or_insert((run, good));
+            if good && !example.1 {
+                *example = (run, true);
             }
         }
         self.runs.push((run, decay, edges));
@@ -419,15 +419,13 @@ pub(super) fn starting_count(
                 }
             }
         }
-        let speeds = std::mem::take(&mut pooled.speeds);
+        let examples = std::mem::take(&mut pooled.examples);
         if let Some(mut hint) = pooled.solve(specific, default_start, profile) {
             // Over a network, speed changes for reasons that say nothing about
             // the count.
             if profile == crate::TransportProfile::Local {
-                hint.speed = speeds.get(&hint.workers).and_then(|&(run, rate, _)| {
-                    let file_size = file_size(db, run)?;
-                    Some(super::Speed { rate, file_size })
-                });
+                hint.speed = (examples.get(&hint.workers))
+                    .and_then(|&(run, _)| last_speed(db, run, hint.workers));
             }
             return Ok(Some(hint));
         }
@@ -435,16 +433,32 @@ pub(super) fn starting_count(
     Ok(None)
 }
 
-/// The average size of the files a run copied, if its summary says so.
-fn file_size(db: &Connection, run: i64) -> Option<f64> {
-    let summary: String = db
-        .query_row("SELECT summary FROM runs WHERE id=?1", [run], |row| {
-            row.get(0)
-        })
+/// How fast a run last was with a count, over about ten seconds. Only the full
+/// records of its measurements tell bytes and files apart.
+fn last_speed(db: &Connection, run: i64, workers: usize) -> Option<super::Speed> {
+    let mut records = db
+        .prepare(&format!(
+            "SELECT data FROM measurements JOIN events USING (run,sequence)
+             WHERE run=?1 AND workers=?2 AND usable
+             AND sequence>=COALESCE((SELECT sequence FROM measurements
+                 WHERE run=?1 ORDER BY sequence DESC LIMIT 1 OFFSET {}),0)
+             ORDER BY sequence DESC LIMIT 20",
+            OBSERVATION_LIMIT - 1
+        ))
         .ok()?;
-    let summary: Value = serde_json::from_str(&summary).ok()?;
-    let files = summary["files"].as_f64().filter(|files| *files > 0.0)?;
-    Some(summary["bytes"].as_f64()? / files)
+    let mut records = records.query(params![run, workers as i64]).ok()?;
+    let mut sums = [0.0; 3];
+    while let Some(record) = records.next().ok()? {
+        let record: Value = serde_json::from_str(record.get_ref(0).ok()?.as_str().ok()?).ok()?;
+        for (sum, name) in sums.iter_mut().zip(["bytes", "files", "seconds"]) {
+            *sum += record["data"][name].as_f64()?;
+        }
+    }
+    let [bytes, files, seconds] = sums;
+    (seconds > 0.0).then(|| super::Speed {
+        bytes: bytes / seconds,
+        files: files / seconds,
+    })
 }
 
 /// Run facts for diagnostics, plus the same bounded tail that startup
@@ -1363,45 +1377,49 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_has_the_speed_that_made_its_count_the_best() {
+    fn a_hint_has_the_speed_of_a_run_for_which_its_count_was_good() {
         let temp = crate::test_support::tempdir().unwrap();
         let path = temp.path().join("history.sqlite");
         let key = super::super::tests::key("a");
-        let hint = |writer: &Recorder| {
-            let hint = writer
-                .starting_count(&key, false, 1, crate::TransportProfile::Local)
-                .unwrap();
-            let speed = hint.speed.map(|speed| (speed.rate, speed.file_size));
+        // Runs whose files are of 10 bytes, as many a second as given.
+        let copy = |speeds: &[(usize, f64)]| {
+            let writer = super::super::tests::recorder(&path);
+            writer.context(&key);
+            writer.event("start", json!({"automatic":true}));
+            writer.event("learning_context", context()["data"].clone());
+            for &(n, files) in speeds {
+                for _ in 0..2 {
+                    let mut data = observation(n, files, true)["data"].clone();
+                    data["files"] = json!(2.5 * files);
+                    data["bytes"] = json!(25.0 * files);
+                    writer.event("observation", data);
+                }
+            }
+            writer.complete(true, json!({}));
+            writer
+        };
+        let hint = |writer: &Recorder, profile| {
+            let hint = writer.starting_count(&key, false, 1, profile).unwrap();
+            let speed = hint.speed.map(|speed| (speed.files, speed.bytes));
             (hint.run, hint.workers, speed)
         };
-        let db = |summary: Value| {
-            Connection::open(&path)
-                .unwrap()
-                .execute("UPDATE runs SET summary=?1", [summary.to_string()])
-                .unwrap()
-        };
+        use crate::TransportProfile::{Local, Ssh};
         // Twice as many workers are too little faster to be recommended.
-        let points = [(8, 50.0), (16, 98.0), (32, 104.0), (16, 100.0)];
-        for run in 1..=3 {
-            let faster = points.map(|(n, rate)| (n, rate * run as f64));
-            let writer = record(&path, &key, None, true, &faster);
-            db(json!({"bytes":6000,"files":3}));
-            let speed = Some((100.0 * run as f64, 2000.0));
-            assert_eq!(hint(&writer), (run, 16, speed));
+        for (run, fast) in [(1, 100.0), (2, 200.0), (3, 300.0)] {
+            let writer = copy(&[(8, 0.5 * fast), (16, fast), (32, 1.04 * fast)]);
+            let speed = Some((fast, 10.0 * fast));
+            assert_eq!(hint(&writer, Local), (run, 16, speed));
         }
         // Storage has become slow, and 8 workers are better now. One such copy
         // does not outweigh the others, and is no measure for 16 workers.
-        let slow = record(&path, &key, None, true, &[(16, 10.0), (8, 12.0)]);
-        db(json!({"bytes":6000,"files":3}));
-        assert_eq!(hint(&slow), (4, 16, Some((300.0, 2000.0))));
-        // Over a network it is not looked up.
-        assert!(slow
-            .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
-            .is_some_and(|hint| hint.speed.is_none()));
-        for summary in [json!({"bytes":6000,"files":0}), json!({"files":3})] {
-            db(summary);
-            assert_eq!(hint(&slow), (4, 16, None));
-        }
+        let slow = copy(&[(16, 10.0), (8, 12.0)]);
+        assert_eq!(hint(&slow, Local), (4, 16, Some((300.0, 3000.0))));
+        // Over a network, speed is not looked up.
+        assert_eq!(hint(&slow, Ssh), (4, 16, None));
+        // Without the full records there is only the count.
+        let db = Connection::open(&path).unwrap();
+        db.execute("DROP TABLE events", []).unwrap();
+        assert_eq!(hint(&slow, Local), (4, 16, None));
     }
 
     #[test]

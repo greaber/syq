@@ -515,17 +515,21 @@ fn local_discovery_can_find_a_much_smaller_optimum() {
     assert_eq!((p.settled(), p.n), (4, 4));
 }
 
-/// What a copy of 4 KiB files taught, which reached a speed of 1000.
+/// What a copy taught that moved 1,000 files of 4 KiB a second.
 fn taught(workers: usize) -> history::Hint {
     history::Hint {
         run: 1,
         workers,
         matched: "filesystems".into(),
         refine: false,
-        speed: Some(history::Speed {
-            rate: 1000.,
-            file_size: 4096.,
-        }),
+        speed: Some(files_a_second(1000., 4096)),
+    }
+}
+
+fn files_a_second(files: f64, size: u64) -> history::Speed {
+    history::Speed {
+        bytes: files * size as f64,
+        files,
     }
 }
 
@@ -537,11 +541,11 @@ fn remembering(start: Policy) -> Policy {
         .remembering(&taught(128), 32)
 }
 
-/// Pass on a score as the driver does, reached with files of some size.
-fn score(p: &mut Policy, rate: f64, file_size: u64) {
+/// Pass on a score as the driver does, for so many files of 4 KiB a second.
+fn score(p: &mut Policy, files: f64) {
     p.activated();
-    if let Some(rate) = p.check_remembered(rate, (100 * file_size, 100)) {
-        p.observe(rate);
+    if let Some(score) = p.check_remembered(files, files_a_second(files, 4096)) {
+        p.observe(score);
     }
 }
 
@@ -552,16 +556,16 @@ fn a_count_remembered_from_much_faster_storage_is_dropped() {
         // Nothing arrived yet, which says nothing. Nor is one measurement
         // enough, but it puts off trying even more workers.
         for rate in [0., 200.] {
-            score(&mut p, rate, 4096);
+            score(&mut p, rate);
             assert_eq!(p.n, 128);
         }
-        score(&mut p, 249., 4096);
+        score(&mut p, 249.);
         assert_eq!((p.active(), p.n, p.peak, p.settled()), (128, 32, 128, 32));
         // The first files can still arrive, and must not count for 32 workers.
         assert!(p.empty_start);
         // From here on it searches as a copy without a history does.
         for (rate, next) in [(500., 64), (300., 16), (700., 8)] {
-            score(&mut p, rate, 4096);
+            score(&mut p, rate);
             assert_eq!(p.n, next);
         }
         assert_eq!(p.history, [128, 32, 64, 16]);
@@ -574,54 +578,133 @@ fn a_remembered_count_is_kept_unless_it_is_clearly_outdated() {
     for slow_start in [false, true] {
         let mut p = remembering(Policy::new(128, MIN, 256));
         if slow_start {
-            score(&mut p, 100., 4096);
+            score(&mut p, 100.);
             assert_eq!(p.n, 128);
         }
-        score(&mut p, 251., 4096);
+        score(&mut p, 251.);
         assert_eq!(p.n, 256);
         // More workers have to beat what arrived on average, not a burst of
         // files that were mostly read before.
-        score(&mut p, 200., 4096);
+        score(&mut p, 200.);
         assert_eq!(p.settled(), if slow_start { 256 } else { 128 });
     }
     // Half as many workers can be half as fast.
     for (rate, next) in [(126., 128), (124., 64)] {
         let mut p = remembering(Policy::new(64, MIN, 256));
-        score(&mut p, rate, 4096);
+        score(&mut p, rate);
         assert_eq!(p.n, next);
     }
     // There is nothing to gain from starting over with more of them.
     let mut p = Policy::new(16, MIN, 256).remembering(&taught(16), 32);
-    score(&mut p, 100., 4096);
+    score(&mut p, 100.);
     assert_eq!((p.n, p.settled()), (32, 16));
 }
 
 #[test]
 fn files_of_another_size_do_not_make_a_remembered_count_look_outdated() {
-    let credit = FILE_CREDIT as f64;
-    let score_of = |per_second: f64, size: u64| per_second * (size as f64 + credit);
-    // 400 files a second then, and as many files or bytes a second now.
-    for (then, now) in [(2 << 20, 32 << 10), (32 << 10, 2 << 20), (4096, 1 << 30)] {
+    let [none, small, large] = [0, 4 << 10, 2 << 20];
+    // After 400 files a second of one size, so many of another.
+    for (then, now, files, dropped) in [
+        (large, small, 101., false),
+        (large, small, 99., true),
+        (small, large, 0.2, false),
+        (small, large, 0.1, true),
+        (small, none, 101., false),
+        (small, none, 99., true),
+        // Empty files do not tell how fast bytes arrive.
+        (none, small, 1., false),
+    ] {
         let hint = history::Hint {
-            speed: Some(history::Speed {
-                rate: score_of(400., then),
-                file_size: then as f64,
-            }),
+            speed: Some(files_a_second(400., then)),
             ..taught(128)
         };
-        let equally_fast = 400. * (then as f64 / now as f64).min(1.);
-        for (files_a_second, kept) in [(equally_fast, true), (equally_fast * 0.2, false)] {
-            let mut p = Policy::new(128, MIN, 256).remembering(&hint, 32);
-            for _ in 0..2 {
-                score(&mut p, score_of(files_a_second, now), now);
+        let mut p = Policy::new(128, MIN, 256).remembering(&hint, 32);
+        for _ in 0..2 {
+            p.activated();
+            if let Some(score) = p.check_remembered(1., files_a_second(files, now)) {
+                p.observe(score);
             }
-            assert_eq!(p.settled() == 32, !kept, "{then} then, {now} now");
         }
+        assert_eq!(p.settled() == 32, dropped, "{then}, then {files} of {now}");
     }
     // Large files can go on for long before the first is complete.
+    let unfinished = history::Speed {
+        bytes: 1000. * 4096.,
+        files: 0.,
+    };
     let mut p = remembering(Policy::new(128, MIN, 256));
-    let rate = 1000. * 4096. / (4096. + credit);
-    assert_eq!(p.check_remembered(rate, (1 << 30, 0)), Some(rate));
+    assert_eq!(p.check_remembered(1., unfinished), Some(1.));
+}
+
+#[test]
+fn a_score_comes_with_what_arrived_in_its_own_window() {
+    struct Counters(Mutex<(u64, u64)>);
+    impl Meter for Counters {
+        fn bytes(&self) -> u64 {
+            self.0.lock().unwrap().0
+        }
+        fn files(&self) -> u64 {
+            self.0.lock().unwrap().1
+        }
+        fn set_active(&self, _: usize) {}
+    }
+    #[derive(Default)]
+    struct Busy(TestSched);
+    impl WorkSource for Busy {
+        fn tuning_work(&self, workers: usize, minimum: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: true,
+                ..self.0.tuning_work(workers, minimum, credit)
+            }
+        }
+        fn work_left_for(&self, workers: usize, minimum: u64, credit: u64) -> bool {
+            self.0.work_left_for(workers, minimum, credit)
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            self.0.wait_for_tuning(timeout)
+        }
+        fn is_aborted(&self) -> bool {
+            self.0.is_aborted()
+        }
+        fn finished(&self) -> bool {
+            self.0.finished()
+        }
+        fn take_worker_count_request(&self) -> usize {
+            self.0.take_worker_count_request()
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            self.0.needs_worker_capacity()
+        }
+        fn abort(&self) {
+            self.0.abort()
+        }
+    }
+    let (start, meter, sched) = (Instant::now(), Counters(Mutex::default()), Busy::default());
+    let gate = Gate::new(1);
+    gate.mark_ready(0);
+    *gate.simulated_now.lock().unwrap() = Some(start);
+    let policy = Policy::new(1, 1, 8);
+    let mut trace = trace::Trace::new(None, &policy, SAMPLE);
+    let mut observations = Observations::new(&meter, &gate, &sched, 1);
+    let mut scores = Vec::new();
+    // Two large files, then many small ones.
+    for (seconds, bytes, files) in [
+        (2, 1 << 30, 1),
+        (4, 2 << 30, 2),
+        (6, (2 << 30) + 1000 * 4096, 1002),
+        (8, (2 << 30) + 2000 * 4096, 2002),
+    ] {
+        *gate.simulated_now.lock().unwrap() = Some(start + Duration::from_secs(seconds));
+        *meter.0.lock().unwrap() = (bytes, files);
+        if observations
+            .measure(&meter, &sched, &gate, &policy, &mut trace, SAMPLE)
+            .is_some()
+        {
+            scores.push((observations.scored.bytes, observations.scored.files));
+        }
+    }
+    let half_a_gigabyte = (1 << 29) as f64;
+    assert_eq!(scores, [(half_a_gigabyte, 0.5), (500. * 4096., 500.)]);
 }
 
 #[test]

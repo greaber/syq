@@ -669,19 +669,6 @@ struct Remembered {
     doubt: Option<f64>,
 }
 
-impl Remembered {
-    /// The score to expect from storage as fast as it was. A score counts
-    /// bytes and a credit for every file, so files of another size change it.
-    /// Such storage still manages as many files a second, or as many bytes.
-    fn expected(&self, file_size: f64) -> f64 {
-        let credit = FILE_CREDIT as f64;
-        let before = self.speed.file_size;
-        let as_many_files = (file_size + credit) / (before + credit);
-        let as_many_bytes = (1.0 + credit / file_size) / (1.0 + credit / before);
-        self.speed.rate * as_many_files.min(as_many_bytes)
-    }
-}
-
 impl Policy {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_explore_down_for_test(&mut self, from: usize, base: f64) {
@@ -738,7 +725,7 @@ impl Policy {
     /// far too low. The second such score starts the search over. Trials would
     /// begin far above the right count for slower storage, where each has to
     /// wait for the requests of the one before.
-    fn check_remembered(&mut self, score: f64, (bytes, files): (u64, u64)) -> Option<f64> {
+    fn check_remembered(&mut self, score: f64, speed: history::Speed) -> Option<f64> {
         let initial = matches!(self.state, State::Initial) && score > 0.0;
         let Some(mut remembered) = self
             .remembered
@@ -747,9 +734,11 @@ impl Policy {
             return Some(score);
         };
         // Fewer workers than remembered can be slower, but only in proportion.
-        let share = (self.active as f64 / remembered.workers as f64).min(1.0);
-        let expected = remembered.expected(bytes as f64 / files as f64) * share;
-        if score >= expected * OUTDATED {
+        // Files of another size make one of both speeds lower, not both.
+        let share = OUTDATED * (self.active as f64 / remembered.workers as f64).min(1.0);
+        if speed.bytes > remembered.speed.bytes * share
+            || speed.files > remembered.speed.files * share
+        {
             // Some of what arrived since the doubt was read before it.
             return Some(
                 remembered
@@ -1878,10 +1867,10 @@ fn activity_rate(last: (u64, u64), now: (u64, u64), seconds: f64) -> Option<f64>
 struct Observations {
     start: Instant,
     last: (u64, u64),
-    /// The counters where the evidence for the next score begins, and the bytes
-    /// and files behind the last one.
-    from: (u64, u64),
-    scored: (u64, u64),
+    /// Where the evidence for the next score begins, and what the last one
+    /// was made of.
+    from: (Instant, (u64, u64)),
+    scored: history::Speed,
     supplied: bool,
     last_rate: Option<f64>,
     evidence: evidence::Evidence,
@@ -1890,12 +1879,16 @@ struct Observations {
 impl Observations {
     fn new(meter: &dyn Meter, gate: &Gate, sched: &dyn WorkSource, active: usize) -> Self {
         meter.reset_congestion();
+        let start = gate.now();
         let last = meter.take_tuning_sample().0;
         Self {
-            start: gate.now(),
+            start,
             last,
-            from: last,
-            scored: (0, 0),
+            from: (start, last),
+            scored: history::Speed {
+                bytes: 0.0,
+                files: 0.0,
+            },
             supplied: gate.measurement_ready(active)
                 && sched.tuning_work(active, 0, FILE_CREDIT).parallel,
             last_rate: None,
@@ -1982,14 +1975,16 @@ impl Observations {
         self.supplied = supplied;
         if let Some(score) = &score {
             self.last_rate = Some(score.rate);
-            self.scored = (
-                now.0.saturating_sub(self.from.0),
-                now.1.saturating_sub(self.from.1),
-            );
+            let (start, before) = self.from;
+            let seconds = end.duration_since(start).as_secs_f64();
+            self.scored = history::Speed {
+                bytes: now.0.saturating_sub(before.0) as f64 / seconds,
+                files: now.1.saturating_sub(before.1) as f64 / seconds,
+            };
             self.evidence.clear();
         }
         if self.evidence.is_empty() {
-            self.from = now;
+            self.from = (end, now);
         }
         score.map(|score| (score, congestion))
     }
