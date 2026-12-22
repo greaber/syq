@@ -662,11 +662,13 @@ it open. If checking the stream, the process, or a callback fails,
 the final record is left out, so the saved stream shows an incomplete run. If
 writing fails, the operation is aborted and the error raised.
 
-To retry a failed mapping entry, call `retry_entry()` on an `OperationResult`
-whose `is_retryable` is true. It returns a `MappingEntry` with the same
-`expected_hash` and `metadata`, or `None` if the event does not identify the
-whole entry. Use these entries only once the call has returned `success` or
-`partial`; the client never retries by itself.
+For a failed pathname mapping, `OperationResult.retry_entry()` can recover
+one `MappingEntry` with its `expected_hash` and `metadata`. It returns
+`None` if the entry cannot be reconstructed or is marked non-retryable.
+`is_retryable` includes unknown retryability. Before retrying a subset,
+require a final `partial` result and account for every error. The
+[recovery example](https://greaber.github.io/syq/automation.html#retry-failed-mapping-entries)
+checks saved results against the original manifest and the process exit code.
 
 ## Event types
 

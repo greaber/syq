@@ -1255,20 +1255,6 @@ const DOC_JQ_DATE_PARTITION: &str = r#"select(.kind == "file")
 
 const DOC_JQ_MIN_SIZE: &str = r#"select(.kind != "file" or .size >= 1048576)"#;
 
-const DOC_JQ_RETRY_GATE: &str = r#"if any(.[]; .schema != "syq.automation" or .schema_version != 4)
-        then "unsupported results schema for pathname retry" | halt_error
-        elif (.[-1].type? // "") != "result"
-        then "incomplete results stream (no terminal record)" | halt_error
-        elif (.[-1].status != "success" and .[-1].status != "partial")
-        then "run stopped early (status \(.[-1].status)); rerun it instead of retrying" | halt_error
-        else .[] | select(.type == "operation_result"
-                          and .disposition == "failed"
-                          and .retryable != "no")
-             | {src, dst, kind}
-               + (if has("expected_hash") then {expected_hash} else {} end)
-               + (if has("metadata") then {metadata} else {} end)
-        end"#;
-
 /// Assert the doc contains the complete invocation — flags included — that
 /// the test executes, so an undocumented flag can never make a broken
 /// example pass.
@@ -1380,17 +1366,43 @@ fn map_reference_md_min_size_example_works_verbatim() {
     assert!(!t.path("big/sub/also-small.txt").exists());
 }
 
+const DOC_RETRY: &str =
+    r#"python3 retry_mapping.py --exit-code "$syq_status" big.ndjson r.ndjson retry.ndjson"#;
+const DOC_PREVIEW: &str =
+    "syq cp --mapping retry.ndjson -C src --into backup --dry-run -v --results preview.ndjson";
+
+// The SDK tests exercise the retry script. Here check that syq reports
+// precisely the identity and constraints a retry needs, including ownership.
+fn assert_mapping_failure(results: &[u8], entry: &serde_json::Value) {
+    let failures = std::str::from_utf8(results)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["type"] == "operation_result" && record["disposition"] == "failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let failed = &failures[0];
+    assert!(
+        matches!(failed["retryable"].as_str(), Some("yes" | "unknown")),
+        "{failed}"
+    );
+    for key in ["src", "dst", "kind", "expected_hash", "metadata"] {
+        assert_eq!(failed.get(key), entry.get(key), "{key} in {failed}");
+    }
+}
+
 #[test]
-fn automation_md_retry_gate_example_works_verbatim() {
+fn automation_md_retry_preview_example_works_verbatim() {
+    let doc = include_str!("../../docs/automation.md");
+    assert!(doc.contains(&format!("{DOC_RETRY} &&\n  {DOC_PREVIEW}")));
     let t = Tmp::new();
     write(&t.path("src/ok.txt"), b"ok");
-    let expected = serde_json::json!({
+    let mut missing: serde_json::Value =
+        serde_json::from_str(&entry_line("gone.txt", "g.txt", None)).unwrap();
+    missing["expected_hash"] = serde_json::json!({
         "algorithm": "md5",
         "value": "f2c67381db28fa11c59fe7a6df0f2587",
     });
-    let mut missing: serde_json::Value =
-        serde_json::from_str(&entry_line("gone.txt", "g.txt", None)).unwrap();
-    missing["expected_hash"] = expected.clone();
     missing["metadata"] = serde_json::json!({"mode": 0o640, "mtime": 123});
     let manifest = format!("{missing}\n{}", entry_line("ok.txt", "ok.txt", None));
     let cp = syq_cp_in(
@@ -1401,7 +1413,7 @@ fn automation_md_retry_gate_example_works_verbatim() {
             "-C",
             "src",
             "--into",
-            "dst",
+            "backup",
             "--results",
             "r1.ndjson",
             "-q",
@@ -1410,47 +1422,34 @@ fn automation_md_retry_gate_example_works_verbatim() {
     );
     assert_eq!(cp.status.code(), Some(23));
     let results = read(&t.path("r1.ndjson"));
-    assert_documented("automation.md", &["-cs"], DOC_JQ_RETRY_GATE);
-    // Complete partial stream: the gate passes and emits the retry entry.
-    let out = jq(DOC_JQ_RETRY_GATE, &["-cs"], &results);
-    assert!(out.status.success());
-    let retry: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one retry entry");
-    assert_eq!(retry["dst"]["value"], "g.txt");
-    assert_eq!(retry["expected_hash"], expected);
-    assert_eq!(retry["metadata"], missing["metadata"]);
-    // The emitted entry executes as a mapping after the source appears.
+    missing["kind"] = "file".into();
+    assert_mapping_failure(&results, &missing);
     write(&t.path("src/gone.txt"), b"late");
-    let cp = syq_cp_in(
-        &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
-        Some(&out.stdout),
-    );
-    assert!(cp.status.success());
-    assert_eq!(read(&t.path("dst/g.txt")), b"late");
-    let meta = fs::metadata(t.path("dst/g.txt")).unwrap();
-    assert_eq!((meta.mode() & 0o7777, meta.mtime()), (0o640, 123));
-    // A callback cannot be reconstructed from pathname retry records.
-    let callbacks = String::from_utf8(results.clone())
+    write(&t.path("retry.ndjson"), missing.to_string().as_bytes());
+    let preview = DOC_PREVIEW
+        .strip_prefix("syq cp ")
         .unwrap()
-        .replace("\"schema_version\":4", "\"schema_version\":5");
-    let out = jq(DOC_JQ_RETRY_GATE, &["-cs"], callbacks.as_bytes());
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported results schema"));
-    // Truncated stream: refused.
-    let truncated: Vec<u8> = results
-        .split(|&b| b == b'\n')
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(&b'\n');
-    let out = jq(DOC_JQ_RETRY_GATE, &["-cs"], &truncated);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("incomplete results stream"));
-    // Aborted terminal record: refused with advice to rerun.
-    let mut aborted = truncated.clone();
-    aborted.extend_from_slice(b"\n{\"schema\":\"syq.automation\",\"schema_version\":4,\"type\":\"result\",\"status\":\"aborted\"}\n");
-    let out = jq(DOC_JQ_RETRY_GATE, &["-cs"], &aborted);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("run stopped early (status aborted)"));
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    assert_output_ok(&syq_cp_in(&t.path(""), &preview, None));
+    assert!(!t.path("backup/g.txt").exists());
+    // A separate, deliberate copy can use the reviewed manifest.
+    assert_output_ok(&syq_cp_in(
+        &t.path(""),
+        &[
+            "--mapping",
+            "retry.ndjson",
+            "-C",
+            "src",
+            "--into",
+            "backup",
+            "-q",
+        ],
+        None,
+    ));
+    assert_eq!(read(&t.path("backup/g.txt")), b"late");
+    let meta = fs::metadata(t.path("backup/g.txt")).unwrap();
+    assert_eq!((meta.mode() & 0o7777, meta.mtime()), (0o640, 123));
 }
 
 const DOC_JQ_DROP_SPECIALS: &str = r#"select(.kind != "special")"#;
@@ -1898,7 +1897,7 @@ fn native_mapping_metadata_rejects_unapplied_ownership() {
         eprintln!("ownership denial requires a non-root test process");
         return;
     }
-    // Metadata-only failures must survive the documented retry filter, including
+    // Metadata-only failures must identify the complete mapping entry, including
     // renamed mappings and deferred directory metadata. Keep staged denial coverage.
     write(&t.path("dst/renamed-file"), b"content");
     set_mtime(&t.path("src/file"), 100);
@@ -1931,18 +1930,7 @@ fn native_mapping_metadata_rejects_unapplied_ownership() {
                 "{field} on {dst}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let retry = jq(DOC_JQ_RETRY_GATE, &["-cs"], &results);
-            assert_output_ok(&retry);
-            let entries: Vec<serde_json::Value> = String::from_utf8(retry.stdout)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            assert_eq!(
-                entries,
-                [entry],
-                "missing retry intent for {field} on {dst}"
-            );
+            assert_mapping_failure(&results, &entry);
         }
     }
 }

@@ -439,30 +439,41 @@ permission doesn't close a connection that already authenticated. See
 
 ## Retry failed mapping entries
 
-To retry the failed entries of a mapping copy, turn their records into a new
-manifest, keeping `src`, `dst`, `kind`, and any `expected_hash` and `metadata`.
-Do this only after a terminal `success` or `partial`; otherwise some entries may
-have no record, so rerun the original copy.
+Keep the original manifest, the fresh results file and the **actual exit
+code** together. In a shell, save `syq_status=$?` immediately after `syq cp`.
+If the shell exits on failure, start with `syq_status=0` and append
+`|| syq_status=$?` to the copy command. A missing terminal record, a mismatch
+with the exit code or a stopped or refused run leaves no reliable subset
+to retry.
 
-```bash
-set -o pipefail
-syq cp --mapping big.ndjson -C src --to nas --into /data --results r.ndjson
-jq -cs 'if any(.[]; .schema != "syq.automation" or .schema_version != 4)
-        then "unsupported results schema for pathname retry" | halt_error
-        elif (.[-1].type? // "") != "result"
-        then "incomplete results stream (no terminal record)" | halt_error
-        elif (.[-1].status != "success" and .[-1].status != "partial")
-        then "run stopped early (status \(.[-1].status)); rerun it instead of retrying" | halt_error
-        else .[] | select(.type == "operation_result"
-                          and .disposition == "failed"
-                          and .retryable != "no")
-             | {src, dst, kind}
-               + (if has("expected_hash") then {expected_hash} else {} end)
-               + (if has("metadata") then {metadata} else {} end)
-        end' r.ndjson \
-  | syq cp --mapping - -C src --to nas --into /data
+For a partial pathname copy (exit 23), install the [Python SDK](python.md)
+and save [retry_mapping.py](https://github.com/greaber/syq/blob/master/sdk/python/examples/retry_mapping.py).
+It prepares a new manifest without running syq. It checks every failure
+against the original source and destination paths, kind, expected hash and
+destination metadata. It keeps the original order and optional fields,
+adding the recorded kind if omitted.
+
+For example, suppose the original copy used `--mapping big.ndjson -C src
+--into backup --results r.ndjson`. After investigating the errors and
+fixing their causes, prepare the retry and preview it. Use fresh filenames
+in a private directory outside the copy trees. The script uses temporary
+space there to check for repeated destinations and needs hard link support
+to publish the finished file without overwriting an existing one.
+
+```sh
+python3 retry_mapping.py --exit-code "$syq_status" big.ndjson r.ndjson retry.ndjson &&
+  syq cp --mapping retry.ndjson -C src --into backup --dry-run -v --results preview.ndjson
 ```
 
-The filter skips non-retryable entries; fix the underlying errors before
-retrying. Records from a restricted receiver carry no source paths, so
-retry the original mapping instead.
+The script stops if a failure is marked `retryable: "no"`, lacks a source
+(for example a restricted receiver's report), has conflicting outcomes or
+leaves any error unaccounted for. `unknown` means you must judge whether
+another attempt makes sense. If the script stops, inspect the whole run
+and preview the original mapping again. Never pipe a partial list into a
+live copy.
+
+Check the preview's exit code and final result. A successful preview
+still leaves the failed entries to copy. Before a live retry, review the
+entries and reuse the original endpoints, source base, destination and
+copy options. Results alone cannot reconstruct these. Never prune from
+a subset. Use a fresh results file for each attempt.
