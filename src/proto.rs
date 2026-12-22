@@ -689,7 +689,7 @@ pub struct TcpSocketStats {
     pub ecn_ce_delivered: Option<u64>,
 }
 
-/// Exact-build helper telemetry; never read before Hello identity acceptance.
+/// Helper telemetry decoded after the preamble's build identity check.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TransportStatsReply {
     pub tcp: Option<TcpSocketStats>,
@@ -1728,8 +1728,7 @@ pub enum WireRequest<Data> {
     },
     /// Add entries to the listing that the next `NativeRemoveListed` is
     /// limited to, each by the `listed_key` of a dry run's outcome. A
-    /// listing larger than one request takes several. Last, with the next
-    /// one, so that adding them moved no other request's tag.
+    /// large listing can span multiple requests.
     NativeRemoveListing(Vec<[u8; 16]>),
     /// `NativeRemove` without a dry run, limited to the entries that the
     /// `NativeRemoveListing` requests before it named, as they were then,
@@ -3187,7 +3186,7 @@ impl<R: Read> FrameReader<R> {
     /// several frames in one body, bounding the output by this reader's limit.
     fn decode_zstd_stream(&self, body: &[u8], first: Option<usize>) -> io::Result<Vec<u8>> {
         // Bound zstd's advertised window as well as its output. Level-1
-        // frames from the released writer use windows below this ceiling.
+        // frames from our writer use windows below this ceiling.
         let mut decoder = zstd::stream::read::Decoder::new(body)?;
         decoder.window_log_max(23)?;
         let mut output = Vec::new();
