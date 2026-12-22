@@ -29,7 +29,7 @@ use std::{
     task::{Context, Poll},
 };
 
-const CHUNK: usize = 1024 * 1024;
+pub(super) const CHUNK: usize = 1024 * 1024;
 
 /// Idle buffers kept for reuse: two per request at the default ceiling of 256
 /// requests in flight. Idle buffers were all in use at once at some point,
@@ -165,10 +165,10 @@ impl Opened {
         }
         self.source.check(&self.file)
     }
-    /// Read the first chunk of a range, so that the body that sends the range
-    /// finds it in memory. That body reads it again, and reports any failure.
-    pub fn read_ahead(&self, offset: u64, length: u64) {
-        let _ = self.scan(offset, length.min(CHUNK as u64), || Ok(()), |_| ());
+    /// Read a range into memory, where the body that sends it then finds it.
+    /// Any failure is left for that body to report, which reads it again.
+    pub fn read_ahead(&self, offset: u64, length: u64, go_on: impl Fn() -> anyhow::Result<()>) {
+        let _ = self.scan(offset, length, go_on, |_| ());
     }
     /// The Content-MD5 of `length` bytes from `offset`.
     pub fn md5(

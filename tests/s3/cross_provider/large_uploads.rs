@@ -15,7 +15,15 @@ fn contents(seed: u8) -> Vec<u8> {
 
 /// Upload with parts of 5 MiB, one at a time for each file.
 fn upload(temp: &Path, store: &Store, args: &[&str]) -> Output {
+    upload_from(false, temp, store, args)
+}
+
+fn upload_from(slow_storage: bool, temp: &Path, store: &Store, args: &[&str]) -> Output {
     syq(temp)
+        .env(
+            "SYQ_TEST_S3_SLOW_STORAGE",
+            if slow_storage { "1" } else { "" },
+        )
         .env("AWS_ACCESS_KEY_ID", "key")
         .env("AWS_SECRET_ACCESS_KEY", "secret")
         .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
@@ -247,5 +255,35 @@ fn a_new_time_alone_resends_only_an_object_without_a_hash() {
         // An object with the same contents is left as it is.
         let time = &object.headers["x-amz-meta-syq-mtime"];
         assert_eq!(time == "1600000000", resent, "{options:?}");
+    }
+}
+
+/// Parts from slow storage give their requests' slots back and are read ahead,
+/// a few at a time. All of them still get their turn, even to use one slot.
+#[test]
+fn parts_from_slow_storage_are_all_sent() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let files: Vec<_> = (0..10u8)
+        .map(|seed| {
+            (
+                format!("file{seed}"),
+                contents(seed)[..PART + 1000].to_vec(),
+            )
+        })
+        .collect();
+    for (name, data) in &files {
+        std::fs::write(temp.path().join(name), data).unwrap();
+    }
+    for limit in [&[][..], &["--resource-limits", "s3-requests=1"]] {
+        let store = Store::start("key", &[]);
+        // One part is refused at first, and read ahead again.
+        store.faults.lock().unwrap().fail_part_once = Some(2);
+        let mut args = limit.to_vec();
+        args.extend(files.iter().map(|(name, _)| name.as_str()));
+        succeeds(upload_from(true, temp.path(), &store, &args));
+        assert_eq!(parts_sent(&store).len(), 2 * files.len() + 1, "{limit:?}");
+        for (name, data) in &files {
+            assert_stored(&store, name, data);
+        }
     }
 }

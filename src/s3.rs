@@ -30,7 +30,6 @@ pub(crate) use report::CopyDisplay;
 mod retry;
 mod state;
 pub(crate) mod stream;
-mod supply;
 mod transfer;
 mod tuning;
 mod upload_send;

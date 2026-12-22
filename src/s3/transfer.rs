@@ -214,8 +214,6 @@ pub(super) struct Engine {
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
     tuning: super::tuning::Tuning,
-    /// Turns for the parts of uploads to read their files.
-    supply: super::supply::Supply,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     cancel_wake: tokio::sync::Notify,
     uploads: Arc<super::cancel::Cancellation>,
@@ -359,6 +357,23 @@ struct PreparedMultipart {
 /// files together. That keeps fast storage busy, and leaves threads to read
 /// what is sent meanwhile.
 const PART_CHECKS: usize = 16;
+
+/// Turns to read parts ahead from slow storage, for all files together.
+static PARTS_AHEAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+/// Whether storage that took this long for a chunk is slow. A request that
+/// waits for it brings nothing as long, and services close such connections,
+/// some of them after 20 seconds.
+fn slow_storage(took: Duration) -> bool {
+    // The storage that tests run on is not.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_S3_SLOW_STORAGE").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    took > Duration::from_secs(2)
+}
+
+/// Whether a part of an upload has failed, so that the others can stop.
+type Failed = Arc<tokio::sync::watch::Sender<bool>>;
 
 /// Single-request downloads up to this size are checked in memory
 /// before staging. A hash comparison can use the same allowance.
@@ -558,7 +573,6 @@ impl Engine {
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Arc::new(Self {
             tuning,
-            supply: Default::default(),
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_wake: tokio::sync::Notify::new(),
             uploads,
@@ -1253,6 +1267,22 @@ impl Engine {
         };
         self.check_cancelled()?;
         Ok(done)
+    }
+    /// As [`Self::unless_cancelled`], for a part of an upload that may have
+    /// `failed`.
+    async fn unless_failed<T>(
+        &self,
+        failed: &Failed,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T> {
+        let mut failure = failed.subscribe();
+        self.unless_cancelled(async {
+            tokio::select! {
+                _ = failure.wait_for(|failed| *failed) => bail!("another part of this S3 upload failed"),
+                done = work => Ok(done),
+            }
+        })
+        .await?
     }
     fn identity(&self, key: &str, extra: &str) -> Vec<u8> {
         let mut hash = blake3::Hasher::new();
@@ -2276,7 +2306,7 @@ impl Engine {
                     state.save(&record)
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
-                let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let failed = Failed::default();
                 let parts = super::outage::Parts::default();
                 // The recovery record keeps a hash of each part of an unread
                 // file. A part that an earlier run has sent is read again, to
@@ -2352,17 +2382,11 @@ impl Engine {
                                     .build());
                             }
                         }
-                        let _sending = sending.acquire().await?;
-                        let _turn = self
-                            .supply(payload.as_ref(), source, (offset, length), failed)
+                        let _turn = sending.acquire().await?;
+                        let range = (offset, length);
+                        let (mut slot, payload) = self
+                            .part_slot(payload.as_ref(), source, range, failed)
                             .await?;
-                        let mut slot = self.tuning.requests.acquire().await;
-                        if failed.load(Relaxed) {
-                            // The failure is already among the results.
-                            slot.unused();
-                            bail!("another part of this S3 upload failed");
-                        }
-                        let payload = request_payload(payload.as_ref(), source).await?;
                         let payload = &payload;
                         let request = super::upload_send::Upload {
                             parts: Some(parts),
@@ -2374,11 +2398,17 @@ impl Engine {
                                 &slot,
                             )
                         };
+                        let tried = &std::sync::atomic::AtomicBool::new(false);
                         let (output, sent) = request
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5| async move {
                                     self.check_cancelled()?;
+                                    if tried.swap(true, Relaxed) {
+                                        // The service may have waited too long for the
+                                        // storage. This time it has to wait for nothing.
+                                        self.read_ahead(payload, range, failed).await?;
+                                    }
                                     let sent = unread.then(super::file_body::SentHash::default);
                                     let body = upload_body(payload, offset, length, sent.clone());
                                     self.pace(length).await?;
@@ -2445,7 +2475,7 @@ impl Engine {
                 };
                 let run = |indices: Vec<u64>, at_once| {
                     stream::iter(indices)
-                        .take_while(|_| std::future::ready(!failed.load(Relaxed)))
+                        .take_while(|_| std::future::ready(!*failed.borrow()))
                         .map(&part)
                         .buffer_unordered(at_once)
                 };
@@ -2456,7 +2486,7 @@ impl Engine {
                     stream::select(run(send, self.part_workers()), run(check, PART_CHECKS))
                         .inspect(|result| {
                             if result.is_err() {
-                                failed.store(true, Relaxed);
+                                failed.send_replace(true);
                             }
                         })
                         .collect::<Vec<Result<_>>>()
@@ -2509,15 +2539,12 @@ impl Engine {
     }
     /// Tells a long read of what this copy would send, for an upload of which
     /// a part may have `failed`, whether it is still wanted.
-    fn go_on(
-        &self,
-        failed: Option<&Arc<std::sync::atomic::AtomicBool>>,
-    ) -> impl Fn() -> Result<()> + Send + 'static {
+    fn go_on(&self, failed: Option<&Failed>) -> impl Fn() -> Result<()> + Send + 'static {
         let (cancelled, failed) = (self.cancelled.clone(), failed.cloned());
         move || {
             anyhow::ensure!(!cancelled.load(Relaxed), "S3 copy cancelled");
             anyhow::ensure!(
-                !failed.as_ref().is_some_and(|failed| failed.load(Relaxed)),
+                !failed.as_ref().is_some_and(|failed| *failed.borrow()),
                 "another part of this S3 upload failed"
             );
             Ok(())
@@ -2529,43 +2556,72 @@ impl Engine {
         payload: Option<&Payload>,
         source: &Source,
         (offset, length): (u64, u64),
-        failed: &Arc<std::sync::atomic::AtomicBool>,
+        failed: &Failed,
     ) -> Result<String> {
         static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PART_CHECKS);
-        let check = CHECKS.acquire().await?;
-        let _turn = self
-            .supply(payload, source, (offset, length), failed)
-            .await?;
+        let turn = CHECKS.acquire().await?;
         let go_on = self.go_on(Some(failed));
+        go_on()?;
         let Payload::File(opened) = request_payload(payload, source).await? else {
             bail!("a file sent in parts is not held in memory");
         };
         tokio::task::spawn_blocking(move || {
             // The read goes on if the copy no longer waits for it.
-            let _check = check;
+            let _turn = turn;
             opened.blake3(offset, length, go_on)
         })
         .await?
     }
-    /// Wait for a turn to read a part of a file for an upload, unless that has
-    /// `failed` or the copy is cancelled meanwhile.
-    async fn supply(
+    /// A slot for the request that sends a part, and the opened file. Slow
+    /// storage does not keep the request waiting: its parts give their slots
+    /// back, and are read ahead first.
+    async fn part_slot(
         &self,
         payload: Option<&Payload>,
         source: &Source,
         (offset, length): (u64, u64),
-        failed: &Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let go_on = self.go_on(Some(failed));
-        let read = async {
-            go_on()?;
-            if let Payload::File(opened) = request_payload(payload, source).await? {
-                tokio::task::spawn_blocking(move || opened.read_ahead(offset, length)).await?;
+        failed: &Failed,
+    ) -> Result<(super::tuning::Permit, Payload)> {
+        let mut ahead = None;
+        loop {
+            let slot = self.tuning.requests.acquire().await;
+            if *failed.borrow() {
+                // The failure is already among the results.
+                slot.unused();
+                bail!("another part of this S3 upload failed");
             }
-            Ok(())
-        };
-        let turn = self.supply.turn(read, || self.tuning.request_limit());
-        self.unless_cancelled(turn).await?
+            let opened = request_payload(payload, source).await?;
+            if ahead.is_some() {
+                return Ok((slot, opened));
+            }
+            // The body would start with this chunk anyway.
+            let first = length.min(super::file_body::CHUNK as u64);
+            let started = std::time::Instant::now();
+            self.read_ahead(&opened, (offset, first), failed).await?;
+            if !slow_storage(started.elapsed()) {
+                return Ok((slot, opened));
+            }
+            slot.unused();
+            drop(opened);
+            ahead = Some(self.unless_failed(failed, PARTS_AHEAD.acquire()).await??);
+            let opened = request_payload(payload, source).await?;
+            self.read_ahead(&opened, (offset, length), failed).await?;
+        }
+    }
+    /// Read a range of a part into memory, where its body then finds it.
+    async fn read_ahead(
+        &self,
+        payload: &Payload,
+        (offset, length): (u64, u64),
+        failed: &Failed,
+    ) -> Result<()> {
+        if let Payload::File(opened) = payload {
+            let (opened, go_on) = (opened.clone(), self.go_on(Some(failed)));
+            let read = move || opened.read_ahead(offset, length, go_on);
+            self.unless_failed(failed, tokio::task::spawn_blocking(read))
+                .await??;
+        }
+        Ok(())
     }
     async fn abort_unrecorded_preparation(&self, prepared: &PreparedUpload) {
         if let Some(update) = &prepared.metadata_update {
@@ -5074,8 +5130,8 @@ async fn open_source(
     })
     .await?
 }
-/// An unretained file is open only while its request holds a slot, one of
-/// `PART_CHECKS` reads it, or a part takes its turn in [`super::supply`].
+/// An unretained file is open only while its request holds a slot, or while
+/// one of `PART_CHECKS` or `PARTS_AHEAD` reads it.
 async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<Payload> {
     match payload {
         Some(payload) => Ok(payload.clone()),
@@ -5495,7 +5551,6 @@ mod tests {
             destination_unordered: Default::default(),
             checkpoints: Default::default(),
             checkpoints_left: Default::default(),
-            supply: Default::default(),
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),
@@ -5645,6 +5700,21 @@ mod tests {
         assert!(engine.tuning.retain_upload_file().is_some());
     }
 
+    /// Parts of other files may be ahead of it for as long as their storage
+    /// takes.
+    #[tokio::test]
+    async fn a_part_waits_no_longer_once_its_upload_has_failed() {
+        let engine = engine(&["cp", "source", "--to", "s3://bucket"]);
+        let failed = Failed::default();
+        let wait = || engine.unless_failed(&failed, std::future::pending::<()>());
+        let mut waiting = std::pin::pin!(wait());
+        assert!(waiting.as_mut().now_or_never().is_none());
+        failed.send_replace(true);
+        let error = "another part of this S3 upload failed";
+        assert_eq!(waiting.await.unwrap_err().to_string(), error);
+        assert_eq!(wait().await.unwrap_err().to_string(), error);
+    }
+
     /// Its storage may be slow, so a file is not opened for an upload that has
     /// ended.
     #[tokio::test]
@@ -5666,14 +5736,14 @@ mod tests {
             .pop()
             .unwrap();
         std::fs::remove_file(&path).unwrap();
-        let failed = Arc::default();
+        let failed = Failed::default();
         let check = || async {
             let hash = engine.part_hash(None, &source, (0, 8), &failed).await;
             hash.unwrap_err().to_string()
         };
         let missing = check().await;
         assert!(missing.contains("source"), "{missing}");
-        failed.store(true, Relaxed);
+        failed.send_replace(true);
         assert_eq!(check().await, "another part of this S3 upload failed");
         engine.cancelled.store(true, Relaxed);
         assert_eq!(check().await, "S3 copy cancelled");
