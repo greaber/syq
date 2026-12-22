@@ -13,7 +13,6 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.request
 
 
 def run(*argv, timeout=40):
@@ -143,25 +142,12 @@ with tempfile.TemporaryDirectory(prefix='syq-storage-authorization-') as directo
         credentials.chmod(0o600)
         checks = None
         try:
-            deadline = time.monotonic() + 30
-            last = 'not checked'
-            while time.monotonic() < deadline:
-                try:
-                    with urllib.request.urlopen(endpoint+'/minio/health/ready', timeout=1) as response:
-                        if response.status == 200:
-                            break
-                        last = f'HTTP {response.status}'
-                except OSError as error:
-                    last = type(error).__name__
-                print('Waiting for storage fixture:', last, flush=True)
-                time.sleep(1)
-            else:
-                raise AssertionError('S3 server readiness deadline: '+last)
             sys.argv = [sys.argv[0], '/usr/local/bin/syq']
             spec = importlib.util.spec_from_file_location('storage_checks', '/usr/local/libexec/syq-storage-check.py')
-            checks = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(checks)
-            checks.request('PUT')
+            storage = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(storage)
+            storage.create_fixture_bucket(30)
+            checks = storage
             prefix = checks.PREFIX
             remote_root = '/tmp/syq-storage-authorization'
             script = "from pathlib import Path; p=Path(%r); p.mkdir(); (p/'source').write_bytes(b'storage-fixture!'*(1024*1024))" % remote_root
