@@ -106,8 +106,8 @@ pub(super) enum DownloadSink<'a> {
 }
 
 impl DownloadSink<'_> {
-    fn direct(&self) -> bool {
-        matches!(self, Self::Writer(writer) if writer.direct())
+    fn direct(&self, left: u64) -> bool {
+        matches!(self, Self::Writer(writer) if writer.direct(left))
     }
     async fn write(&mut self, bytes: bytes::Bytes, offset: u64) -> Result<()> {
         match self {
@@ -615,6 +615,9 @@ impl Engine {
             DownloadSink::Memory(_) => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
+        // Settled for all attempts. Direct writes need an alignment that an
+        // interrupted buffered attempt can leave.
+        let direct = output.direct(self.progress.bytes_left());
         loop {
             self.check_cancelled()?;
             let unsent = attempt == 0 && initial.is_none();
@@ -720,7 +723,7 @@ impl Engine {
                         }
                     }
                 };
-                if !output.direct() {
+                if !direct {
                     let mut body = body;
                     loop {
                         let bytes =
@@ -824,7 +827,9 @@ impl Engine {
                     // padding so stale data is never written before finish() truncates.
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
-                    buffer = writer.write_direct(buffer, offset + done, padded).await?;
+                    buffer = writer
+                        .write_block(buffer, offset + done, padded, self.progress.bytes_left())
+                        .await?;
                     done += want as u64;
                     observe(done, waited);
                     anyhow::ensure!(!recover(done, waited), SlowRead);

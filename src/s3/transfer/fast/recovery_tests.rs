@@ -714,7 +714,9 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
             .unwrap(),
     );
     file.set_len(size).unwrap();
-    let output = writer::Writer::with_readback(file.clone(), size, false).unwrap();
+    let output = writer::Writer::with_readback(file.clone(), size, false)
+        .unwrap()
+        .with_cache_room(0);
     // macOS uses the buffered path. Linux exercises the production direct-I/O
     // path when the temporary filesystem supports it.
     let bytes = data();
@@ -729,6 +731,7 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
         mtime: 0,
     };
     let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
+    engine.progress.bytes_total.store(size, Relaxed);
     // 64 chunks of 1 KiB, 30s apart = 1920s inside one DIRECT_CHUNK read.
     let mut steady = Body::slow(&bytes, false);
     steady.delay = Duration::from_secs(30);
@@ -759,7 +762,9 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     );
 
     // A stalled direct-I/O read with no peers times out at BODY_IDLE_TIMEOUT.
-    let output = writer::Writer::with_readback(file.clone(), size, false).unwrap();
+    let output = writer::Writer::with_readback(file.clone(), size, false)
+        .unwrap()
+        .with_cache_room(0);
     let mut stalled = Body::slow(&bytes, true);
     stalled.delay = Duration::from_secs(120);
     stalled.ready = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
@@ -781,6 +786,130 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     assert!(format!("{err:#}").contains("stalled"), "{err:#}");
     assert_eq!(started.elapsed(), client::BODY_IDLE_TIMEOUT);
     output.finish().await.unwrap();
+}
+
+/// Other ranges finish while this one is under way, and it is retried before
+/// that. No block may be lost or written twice in different ways.
+#[tokio::test(start_paused = true)]
+async fn a_range_moves_to_the_page_cache_between_blocks_and_after_a_retry() {
+    const MIB: usize = 1 << 20;
+    enum Step {
+        Data(bytes::Bytes),
+        Fail,
+        Others(Arc<crate::progress::Progress>),
+    }
+    struct Steps(VecDeque<Step>);
+    impl http_body::Body for Steps {
+        type Data = bytes::Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            loop {
+                return Poll::Ready(match self.0.pop_front() {
+                    Some(Step::Data(data)) => Some(Ok(http_body::Frame::data(data))),
+                    Some(Step::Fail) => Some(Err(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionReset,
+                    ))),
+                    Some(Step::Others(progress)) => {
+                        progress.add_bytes(10 * MIB as u64);
+                        continue;
+                    }
+                    None => None,
+                });
+            }
+        }
+    }
+    let bytes: Vec<u8> = (0..4 * MIB).map(|i| (i / 1024 % 251) as u8 + 1).collect();
+    let block = |i: usize| {
+        Step::Data(bytes::Bytes::copy_from_slice(
+            &bytes[i * MIB..(i + 1) * MIB],
+        ))
+    };
+    let dir = crate::test_support::tempdir().unwrap();
+    let create = |name| Arc::new(std::fs::File::create_new(dir.path().join(name)).unwrap());
+    let size = bytes.len() as u64;
+    let output = writer::Writer::with_readback(create("cached"), size, false)
+        .unwrap()
+        .with_direct(create("direct"))
+        .with_cache_room(8 * MIB as u64);
+    let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "1"]);
+    engine
+        .progress
+        .bytes_total
+        .store(size + 10 * MIB as u64, Relaxed);
+    let retried = Arc::new(Mutex::new(Some(Steps(VecDeque::from([
+        block(0),
+        block(1),
+        Step::Others(engine.progress.clone()),
+        block(2),
+        block(3),
+    ])))));
+    #[derive(Clone)]
+    struct Retried(Arc<Mutex<Option<Steps>>>);
+    impl std::fmt::Debug for Retried {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Retried")
+        }
+    }
+    impl HttpConnector for Retried {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let body = self.0.lock().unwrap().take().expect("one retry");
+            let mut response =
+                HttpResponse::new(206.try_into().unwrap(), SdkBody::from_body_1_x(body));
+            let headers = response.headers_mut();
+            headers.insert("etag", "fixture");
+            headers.insert("content-length", "4194304");
+            headers.insert("content-range", "bytes 0-4194303/4194304");
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+    let connector = Retried(retried);
+    engine.client = Client::from_conf(
+        aws_sdk_s3::config::Builder::new()
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "fixture",
+            ))
+            .http_client(http_client_fn(move |_, _| {
+                SharedHttpConnector::new(connector.clone())
+            }))
+            .build(),
+    );
+    let object = Object {
+        key: "object".into(),
+        size,
+        etag: "fixture".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    let first = Steps(VecDeque::from([block(0), Step::Fail]));
+    let hash = engine
+        .download_fast_range(
+            &object,
+            &output,
+            0,
+            size,
+            Some(ByteStream::new(SdkBody::from_body_1_x(first))),
+            None,
+            Some(HashAlgorithm::Blake3),
+            None,
+        )
+        .await
+        .unwrap();
+    output.finish().await.unwrap();
+    assert_eq!(
+        hash,
+        Digest::hash_bytes(HashAlgorithm::Blake3, &bytes).value
+    );
+    let read = |name| std::fs::read(dir.path().join(name)).unwrap();
+    let (direct, cached) = (read("direct"), read("cached"));
+    assert!(direct == bytes[..2 * MIB]);
+    assert!(cached[..2 * MIB].iter().all(|&b| b == 0) && cached[2 * MIB..] == bytes[2 * MIB..]);
 }
 
 #[tokio::test]

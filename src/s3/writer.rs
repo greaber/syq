@@ -20,6 +20,10 @@ enum Message {
 pub(super) struct Writer {
     send: Arc<OnceLock<mpsc::Sender<Message>>>,
     direct: Option<Arc<File>>,
+    /// How much of a copy may wait in the page cache for the disk.
+    cache_room: u64,
+    #[cfg(target_os = "linux")]
+    writeback: Arc<Writeback>,
     file: Arc<File>,
     size: u64,
     parallel_ranges: bool,
@@ -33,14 +37,32 @@ impl Writer {
         };
         Ok(Self {
             send: Arc::new(OnceLock::new()),
+            cache_room: if direct.is_some() {
+                cache_room()
+            } else {
+                u64::MAX
+            },
+            #[cfg(target_os = "linux")]
+            writeback: Arc::default(),
             direct,
             file,
             size,
             parallel_ranges: false,
         })
     }
+    #[cfg(test)]
+    pub fn with_cache_room(mut self, bytes: u64) -> Self {
+        self.cache_room = bytes;
+        self
+    }
+    /// Send direct writes to a file of their own, to tell them apart.
+    #[cfg(test)]
+    pub fn with_direct(mut self, direct: Arc<File>) -> Self {
+        self.direct = Some(direct);
+        self
+    }
     pub fn with_parallel_ranges(mut self, enabled: bool) -> Self {
-        self.parallel_ranges = enabled && !self.direct();
+        self.parallel_ranges = enabled;
         self
     }
     pub fn batch_size(&self) -> usize {
@@ -109,19 +131,29 @@ impl Writer {
             send
         })
     }
-    pub fn direct(&self) -> bool {
-        self.direct.is_some()
+    /// Whether to write directly while `left` bytes of the copy are not
+    /// finished. Once those fit in the page cache, nothing has to wait for
+    /// the disk any more: the network alone sets the pace, and a program that
+    /// opens the file next finds the data in memory. Until then, direct
+    /// writes keep a long copy from filling memory with unwritten data.
+    pub fn direct(&self, left: u64) -> bool {
+        self.direct.is_some() && left > self.cache_room
     }
-    pub async fn write_direct(
+    /// Write a block of a range that started out with direct writes. It goes
+    /// through the page cache as soon as other ranges do, since each kind of
+    /// write to a file makes the other kind wait.
+    pub async fn write_block(
         &self,
         buffer: Aligned,
         offset: u64,
         length: usize,
+        left: u64,
     ) -> Result<Aligned> {
         let file = self
             .direct
             .as_ref()
-            .context("direct writer unavailable")?
+            .filter(|_| self.direct(left))
+            .unwrap_or(&self.file)
             .clone();
         tokio::task::spawn_blocking(move || {
             let started = super::diagnostics::start();
@@ -146,6 +178,16 @@ impl Writer {
             .await
             .context("S3 destination writer stopped")
     }
+    /// Have the disk start on a finished range in the page cache of a file
+    /// that could have been written directly.
+    pub fn write_back(&self, offset: u64, length: u64, left: u64) {
+        #[cfg(target_os = "linux")]
+        if self.direct.is_some() && !self.direct(left) {
+            self.writeback.start(&self.file, offset, length);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, length, left);
+    }
     /// Drain buffered writes already submitted to this writer without
     /// truncating a direct-I/O file to its final length.
     pub async fn flush(&self) -> Result<()> {
@@ -164,10 +206,72 @@ impl Writer {
     }
     pub async fn finish(&self) -> Result<()> {
         self.flush().await?;
+        #[cfg(target_os = "linux")]
+        self.writeback.stop()?;
         if self.direct.is_some() {
             self.file.set_len(self.size)?;
         }
         Ok(())
+    }
+}
+
+/// Writes finished ranges to the disk behind a download, which would
+/// otherwise idle until Linux decides to start. Nothing waits for it, and what
+/// the disk has not taken when the download ends is left to Linux.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Writeback {
+    ranges: OnceLock<(mpsc::UnboundedSender<(u64, u64)>, tokio::task::AbortHandle)>,
+    error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+}
+#[cfg(target_os = "linux")]
+impl Writeback {
+    /// A piece in progress can delay the end of the process, so all downloads
+    /// together have only two short ones, enough to keep a disk busy.
+    const PIECE: u64 = 8 * 1024 * 1024;
+
+    fn start(&self, file: &Arc<File>, offset: u64, length: u64) {
+        static PIECES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let (send, _) = self.ranges.get_or_init(|| {
+            let (file, error) = (file.clone(), self.error.clone());
+            let (send, mut ranges) = mpsc::unbounded_channel::<(u64, u64)>();
+            let task = tokio::spawn(async move {
+                while let Some((offset, length)) = ranges.recv().await {
+                    let end = offset + length;
+                    for start in (offset..end).step_by(Self::PIECE as usize) {
+                        let _piece = PIECES.acquire().await.expect("never closed");
+                        let file = file.clone();
+                        let written = tokio::task::spawn_blocking(move || {
+                            let length = Self::PIECE.min(end - start);
+                            crate::fsops::write_out(&file, start, length)
+                        });
+                        if let Ok(Err(e)) = written.await {
+                            *error.lock().unwrap() = Some(e);
+                            return;
+                        }
+                    }
+                }
+            });
+            (send, task.abort_handle())
+        });
+        // The task has ended only after an error, which `stop` reports.
+        let _ = send.send((offset, length));
+    }
+    /// Leave the rest to Linux, but fail if the disk already has.
+    fn stop(&self) -> Result<()> {
+        if let Some((_, task)) = self.ranges.get() {
+            task.abort();
+        }
+        match self.error.lock().unwrap().take() {
+            Some(e) => Err(e).context("write S3 destination to disk"),
+            None => Ok(()),
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for Writeback {
+    fn drop(&mut self) {
+        let _ = self.stop();
     }
 }
 
@@ -275,6 +379,16 @@ pub(super) fn allocate(file: &File, size: u64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A quarter of the available memory. By default Linux slows writers down once
+/// 15 to 20% is unwritten, which a quarter hardly reaches with the disk at
+/// work on it.
+fn cache_room() -> u64 {
+    #[cfg(target_os = "linux")]
+    return crate::resources::Capacity::available_memory().unwrap_or(0) / 4;
+    #[cfg(not(target_os = "linux"))]
+    u64::MAX
 }
 
 // Direct writes are used only when the filesystem explicitly advertises an
@@ -602,6 +716,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn blocks_use_the_page_cache_once_the_rest_of_the_copy_fits() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let create = |name| Arc::new(File::create_new(dir.path().join(name)).unwrap());
+        let writer = Writer::with_readback(create("cached"), 8192, false)
+            .unwrap()
+            .with_direct(create("direct"))
+            .with_cache_room(100);
+        let mut block = Aligned::new(4096).unwrap();
+        for (index, left) in [101, 100].into_iter().enumerate() {
+            block.bytes_mut().fill(index as u8 + 1);
+            let offset = 4096 * index as u64;
+            assert_eq!(writer.direct(left), index == 0);
+            block = writer.write_block(block, offset, 4096, left).await.unwrap();
+            writer.write_back(offset, 4096, left);
+            // Only what the page cache holds is written to the disk behind.
+            #[cfg(target_os = "linux")]
+            assert_eq!(writer.writeback.ranges.get().is_some(), index == 1);
+        }
+        writer.finish().await.unwrap();
+        let read = |name| std::fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(read("direct"), [1; 4096]);
+        assert_eq!(read("cached"), [[0; 4096], [2; 4096]].concat());
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_disk_error_behind_a_download_fails_it() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create_new(dir.path().join("output")).unwrap());
+        let writer = Writer::with_readback(file, 4, false).unwrap();
+        *writer.writeback.error.lock().unwrap() =
+            Some(std::io::Error::from_raw_os_error(libc::EIO));
+        let error = writer.finish().await.unwrap_err();
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.raw_os_error(), Some(libc::EIO), "{error:#}");
+    }
     #[tokio::test]
     async fn write_failure_crosses_completion_barrier() {
         for batched in [false, true] {

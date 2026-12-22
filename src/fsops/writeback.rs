@@ -532,6 +532,17 @@ fn optional(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// Write part of a file to the disk and wait for that part. A system that
+/// cannot is no error, but a disk that fails is.
+pub(crate) fn write_out(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    let flags = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    // SAFETY: the file stays open for the whole call.
+    if unsafe { libc::sync_file_range(file.as_raw_fd(), offset as _, len as _, flags) } != 0 {
+        return optional(Err(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 fn release_pages(file: &File, offset: u64, len: u64) {
     // SAFETY: the descriptor stays open. Use this only on our own
     // unpublished stages. The kernel can ignore this advice.
