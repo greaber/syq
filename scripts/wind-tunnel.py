@@ -4,42 +4,51 @@
 compare  Run the known situations. Say where a change helps and hurts, and how
          close automatic counts come to the best fixed one.
 search   Hunt for the situations that treat a build worst, and simplify them.
+real     Repeat situations in real time on this machine, with the builds users
+         run. Say how well virtual time predicted them, and what they cost.
 list     Describe the known situations.
 
 A build is a Git revision, a syq executable, or `worktree` for this checkout
 as it is. It is compared with the commit its branch started from.
 """
 import argparse
-import json
+import ast
+from pathlib import Path
 import random
 import sys
 
 from tooling import ToolError, output, report_errors
-from wind_tunnel import evaluate, machine, report, situations
+from wind_tunnel import evaluate, judge, machine, report, situations
 from wind_tunnel.search import Hunt
 
 
-def builds(options):
+def builds(options, release=False):
     """The build to judge and, if it has one, the build it changes."""
-    new = machine.build(options.build)
+    new = machine.build(options.build, release)
     base = options.base
     if base is None:
         if new.program.parent != machine.WORK / "builds":
             return new, None
         base = output("git", "-C", str(machine.ROOT), "merge-base", "origin/master",
                       machine.revision_of(options.build)).strip()
-    base = machine.build(base)
+    base = machine.build(base, release)
     # A revision that is already on master changes nothing to compare with.
     return (new, None) if base.program == new.program else (base, new)
 
 
 def choose(names):
+    """Known situations by name, or ones written out as the search does."""
     known = {situation.name: situation for situation in situations.KNOWN}
-    unknown = [name for name in names if name not in known]
-    if unknown:
-        raise ToolError(f"no situation named {', '.join(unknown)}; "
-                        "see `scripts/wind-tunnel.py list`")
-    return [known[name] for name in names] or situations.KNOWN
+    chosen = []
+    for name in names:
+        if name.startswith("{"):
+            dials = ast.literal_eval(name)
+            chosen.append(situations.Situation(name, situations.words(dials), dials))
+        elif name in known:
+            chosen.append(known[name])
+        else:
+            raise ToolError(f"no situation named {name}; see `scripts/wind-tunnel.py list`")
+    return chosen or situations.KNOWN
 
 
 def compare(options):
@@ -47,18 +56,42 @@ def compare(options):
     base, new = builds(options)
     judged = evaluate.compare(machine.Tunnel(options.jobs), chosen, options.draws, base, new)
     names = [build.name for build in (base, new) if build]
+    about = f"{base.name}, {base.revision}."
     if new:
-        print(f"Before: {base.revision}. After: {new.name}, {new.revision}.")
-    else:
-        print(f"{base.name}, {base.revision}.")
-    print(f"{len(judged)} situations, {options.draws} draws each. Every copied byte was checked.\n")
+        about = f"Before: {base.revision}. After: {new.name}, {new.revision}."
+    about += (f" {len(judged)} situations, {options.draws} draws each, run as real copies in "
+              "virtual time. Every copied byte was checked.")
+    print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")
     print(report.standings(judged, names) + "\n")
     print("Every situation\n" + report.details(judged, names))
-    if options.json:
-        with open(options.json, "w", encoding="utf-8") as out:
-            json.dump(judged, out)
+    if options.html:
+        Path(options.html).write_text(report.page(judged, names, about), encoding="utf-8")
+        print(f"\nCharts: {options.html}")
+
+
+def real(options):
+    chosen = [situation for situation in choose(options.only)
+              if situation.dials.get("place") not in situations.FAR]
+    virtual = evaluate.Runs(machine.Tunnel(options.jobs), *builds(options))
+    automatic = [build for build in (virtual.base, virtual.new) if build]
+    virtual.add([(situation, build, options.draws) for situation in chosen
+                 for build in automatic], "automatic copies")
+    virtual.sweep(chosen)
+    best = {situation: judge.best_fixed(virtual.results[situation.name]) for situation in chosen}
+    actual = evaluate.Runs(machine.Tunnel(options.jobs and max(1, options.jobs // 4), real=True),
+                           *builds(options, release=True))
+    actual.add([(situation, arm, options.draws) for situation in chosen
+                for arm in (actual.base, actual.new, best[situation]) if arm], "copies in real time")
+    arms = {build.name: heading for build, heading in zip(automatic, ("before", "after"))}
+    if len(arms) == 1:
+        arms = {virtual.base.name: "this build"}
+    arms["best"] = "best fixed count"
+    tables = [{situation.title: runs.results[situation.name]
+               | {"best": runs.results[situation.name][best[situation]]} for situation in chosen}
+              for runs in (virtual, actual)]
+    print(report.reality(*tables, arms))
 
 
 def search(options):
@@ -79,17 +112,19 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, action in (("compare", compare), ("search", search)):
+    for name, action in (("compare", compare), ("search", search), ("real", real)):
         command = commands.add_parser(name)
         command.set_defaults(action=action)
         command.add_argument("build", nargs="?", default="worktree")
         command.add_argument("--base", help="compare with this build instead")
         command.add_argument("--jobs", type=int, help="copies to run at the same time")
+        if name != "search":
+            command.add_argument("--only", nargs="+", default=[], metavar="SITUATION",
+                                 help="names from `list`, or dials as `search` prints them")
+            command.add_argument("--draws", type=int, default=3 if name == "compare" else 2)
         if name == "compare":
-            command.add_argument("--only", nargs="+", default=[], metavar="SITUATION")
-            command.add_argument("--draws", type=int, default=3)
-            command.add_argument("--json", metavar="FILE", help="also write what was found here")
-        else:
+            command.add_argument("--html", metavar="FILE", help="also write a page of charts")
+        if name == "search":
             command.add_argument("--rounds", type=int, default=4)
             command.add_argument("--width", type=int, default=48, help="situations in each round")
             command.add_argument("--finds", type=int, default=5)

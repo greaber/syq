@@ -1,4 +1,7 @@
-"""Says what the judge found, in the terminal."""
+"""Says what the judge found, in the terminal and as a page of charts."""
+import json
+from pathlib import Path
+
 from wind_tunnel import judge, situations
 
 HEADINGS = {"worse": "Slower", "mixed": "Slower in some draws", "better": "Faster",
@@ -73,6 +76,32 @@ def details(judged, builds):
     return table(rows)
 
 
+def headline(judged):
+    counts = {verdict: sum(entry["change"]["verdict"] == verdict for entry in judged)
+              for verdict in HEADINGS}
+    text = f"Faster in {counts['better']} situations, slower in {counts['worse']}"
+    if counts["mixed"]:
+        text += f", slower in some draws of {counts['mixed']}"
+    return f"{text}, no real difference in {counts['same']}"
+
+
+def page(judged, builds, about):
+    """The same findings with charts, as one HTML file."""
+    found = [judge.standing(judged, build) for build in builds]
+    if len(builds) > 1:
+        title = headline(judged)
+    else:
+        title = (f"Within a quarter of the best fixed count in {found[0]['within'][0.25]} "
+                 f"of {len(judged)} situations")
+    data = {"headline": title, "about": about, "builds": builds,
+            "situations": [entry | {"words": situations.words(entry["dials"])}
+                           for entry in judged],
+            "causes": [(text, *(one["lost"][cause] for one in found))
+                       for cause, text in judge.CAUSES.items()]}
+    template = Path(__file__).with_name("report.html").read_text(encoding="utf-8")
+    return template.replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
+
+
 def finds(found, new):
     """What the search turned up."""
     if not found:
@@ -83,3 +112,39 @@ def finds(found, new):
         lines.append(f"{number}. {times(find.ratio)} as long as {against}\n"
                      f"   {situations.words(find.dials)}\n   {find.dials}")
     return "\n".join(lines)
+
+
+def reality(virtual, real, arms):
+    """Virtual against real seconds, and what the real copies cost. Both hold
+    results by situation and arm; `arms` maps an arm to its heading."""
+    rows = [("", *(f"{heading}: virtual, real" for heading in arms.values()))]
+    ratios = []
+    for title in virtual:
+        cells = []
+        for arm in arms:
+            guess, truth = (judge.typical(judge.seconds(results[title][arm]))
+                            for results in (virtual, real))
+            ratios.append(truth / guess)
+            cells.append(f"{span(guess)}, {span(truth)}")
+        rows.append((title, *cells))
+    ratios.sort()
+    costs = [("", *arms.values())]
+    for title, runs in real.items():
+        costs.append((title, *(cost_words(runs[arm]) for arm in arms)))
+    return (f"Seconds in virtual time and on this machine\n{table(rows)}\n\n"
+            f"Real copies took {ratios[len(ratios) // 2]:.2f} times as long as virtual ones in the "
+            f"middle, from {ratios[0]:.2f} to {ratios[-1]:.2f}.\n\n"
+            "What real copies cost: CPU seconds and peak memory, coordinator + receiver\n"
+            f"{table(costs)}")
+
+
+def cost_words(results):
+    cpu, memory = ([typical_cost(results, role, what) for role in ("coordinator", "receiver")]
+                   for what in ("cpu_s", "peak_kb"))
+    return (f"{cpu[0]:.1f}+{cpu[1]:.1f} s, "
+            f"{memory[0] / 1024:.0f}+{memory[1] / 1024:.0f} MB")
+
+
+def typical_cost(results, role, what):
+    values = sorted(judge.cost(result, role, what) for result in results)
+    return values[len(values) // 2]

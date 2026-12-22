@@ -26,8 +26,8 @@ fn shell(script: &str) -> io::Result<()> {
 
 /// The queueing discipline that makes one direction of the link: half the
 /// round trip, and a buffer of about one round trip at the link's speed.
-/// Packets are lost only when that buffer is full. Random loss would make
-/// runs differ: only newer versions of `tc` can seed it.
+/// Packets are lost only when that buffer is full or the link is cut. Random
+/// loss would make runs differ: only newer versions of `tc` can seed it.
 fn emulation(link: &Value, change: &Value) -> String {
     let pick = |name: &str| (change[name].as_f64()).or(link[name].as_f64());
     let round_trip = pick("round_trip_ms").unwrap_or(0.0);
@@ -35,6 +35,9 @@ fn emulation(link: &Value, change: &Value) -> String {
     let mut text = format!("netem delay {:.4}ms", round_trip / 2.0);
     if let Some(megabits) = megabits {
         text += &format!(" rate {megabits:.3}mbit");
+    }
+    if change["cut"] == true {
+        text += " loss 100%";
     }
     // Packets of up to `PACKET` bytes: what is under way, and the buffer.
     let under_way = megabits.unwrap_or(10_000.0) * 1e6 / 8.0 * round_trip / 1e3 / PACKET;

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wind tunnel report</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f7f7f7; --surface: #ffffff; --line: #e3e3e3;
+  --ink: #191919; --muted: #666666;
+  --after: #257de0; --before: #f47230; --best: #8a8a8a;
+  --good: #0aac23; --bad: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #111111; --surface: #191919; --line: #333333;
+    --ink: #efefef; --muted: #9c9c9c;
+    --after: #338ced; --before: #e76624; --best: #8a8a8a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1040px; padding: 32px 16px 64px; background: var(--page);
+  color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+h1 { font-size: 26px; line-height: 1.25; margin: 0 0 4px; text-wrap: balance; }
+h2 { font-size: 18px; margin: 40px 0 4px; }
+h3 { font-size: 15px; margin: 0; }
+p { margin: 0 0 12px; max-width: 72ch; }
+.quiet { color: var(--muted); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+  padding: 16px; margin-top: 12px; overflow-x: auto; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 20px; color: var(--muted); font-size: 13px; }
+.legend i { display: inline-block; width: 14px; height: 10px; border-radius: 5px; margin-right: 6px; }
+table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+td, th { padding: 4px 16px 4px 0; text-align: right; font-weight: 400; }
+th { color: var(--muted); font-size: 13px; }
+td:first-child, th:first-child { text-align: left; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.verdict { font-size: 13px; color: var(--muted); }
+svg { display: block; width: 100%; height: auto; }
+svg text { fill: var(--muted); font: 12px system-ui, sans-serif; }
+svg .name { fill: var(--ink); font-size: 13px; }
+.grid { stroke: var(--line); stroke-width: 1; }
+a { color: inherit; }
+#tip { position: fixed; pointer-events: none; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 13px;
+  max-width: 320px; box-shadow: 0 4px 16px rgb(0 0 0 / .15); display: none; }
+#tip b { font-variant-numeric: tabular-nums; }
+</style>
+<h1 id="headline"></h1>
+<p class="quiet" id="about"></p>
+<h2>Time taken, against the best fixed worker count</h2>
+<p class="quiet">1× means automatic tuning was as fast as the best count someone could have set by
+hand. Choose a row to see what happened.</p>
+<div class="card"><div class="legend" id="legend"></div><div id="overview"></div></div>
+<h2>What the extra time went to</h2>
+<p class="quiet">Averaged over all situations, as a share of the best fixed count's time.</p>
+<div class="card"><table id="causes"></table></div>
+<h2>Every situation</h2>
+<div id="details"></div>
+<div id="tip" role="status"></div>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+const data = JSON.parse(document.getElementById("data").textContent);
+const builds = data.builds, tip = document.getElementById("tip");
+const hues = builds.length > 1 ? ["var(--before)", "var(--after)"] : ["var(--after)"];
+const labels = builds.length > 1 ? ["Before", "After"] : ["This build"];
+const times = ratio => (ratio >= 1.95 ? ratio.toFixed(1) : ratio.toFixed(2)) + "×";
+const secs = value => (value < 100 ? value.toFixed(1) : Math.round(value)) + " s";
+const share = value => (value < 0 ? "−" : "+") + Math.abs(Math.round(value * 100)) + "%";
+
+function element(name, attributes = {}, ...children) {
+  const svg = ["svg", "g", "line", "path", "circle", "text", "rect"].includes(name);
+  const made = svg ? document.createElementNS("http://www.w3.org/2000/svg", name)
+                   : document.createElement(name);
+  for (const [key, value] of Object.entries(attributes)) made.setAttribute(key, value);
+  made.append(...children);
+  return made;
+}
+function legend(entries) {
+  return entries.map(([label, hue]) => element("span", {}, element("i", {style: `background:${hue}`}), label));
+}
+function show(event, lines) {
+  tip.replaceChildren(...lines.map(([value, label]) =>
+    element("div", {}, value ? element("b", {}, value) : "", value ? " " : "", label)));
+  tip.style.display = "block";
+  const box = tip.getBoundingClientRect();
+  tip.style.left = Math.max(4, Math.min(event.clientX + 14, innerWidth - box.width - 8)) + "px";
+  tip.style.top = Math.max(4, Math.min(event.clientY + 14, innerHeight - box.height - 8)) + "px";
+}
+const hide = () => { tip.style.display = "none"; };
+
+function overview() {
+  const rows = [...data.situations].sort((a, b) =>
+    b.builds[builds.at(-1)].behind - a.builds[builds.at(-1)].behind);
+  const left = 230, right = 60, width = 980, step = 26, top = 28;
+  const most = Math.max(2, ...rows.flatMap(row => builds.map(build => row.builds[build].behind)));
+  const x = ratio => left + Math.log(Math.max(1, ratio)) / Math.log(most * 1.1) * (width - left - right);
+  const chart = element("svg", {viewBox: `0 0 ${width} ${top + rows.length * step + 8}`,
+    role: "img", "aria-label": "Time taken in each situation, as a multiple of the best fixed count"});
+  for (let tick = 1; tick <= most * 1.1; tick *= 2) {
+    chart.append(element("line", {class: "grid", x1: x(tick), x2: x(tick), y1: top - 6, y2: top + rows.length * step}),
+      element("text", {x: x(tick), y: 14, "text-anchor": "middle"}, tick + "×"));
+  }
+  rows.forEach((row, index) => {
+    const y = top + index * step + step / 2;
+    const link = element("a", {href: "#" + row.name});
+    const group = element("svg", {overflow: "visible"});
+    const spots = builds.map(build => x(row.builds[build].behind));
+    group.append(element("rect", {x: 0, y: y - step / 2, width, height: step, fill: "transparent"}),
+      element("text", {class: "name", x: 0, y: y + 4}, row.title),
+      element("line", {x1: spots[0], x2: spots.at(-1), y1: y, y2: y, stroke: "var(--best)", "stroke-width": 2}));
+    builds.forEach((build, which) => group.append(element("circle",
+      {cx: spots[which], cy: y, r: 5, fill: hues[which], stroke: "var(--surface)", "stroke-width": 2})));
+    group.append(element("text", {x: Math.max(...spots) + 12, y: y + 4}, times(row.builds[builds.at(-1)].behind)));
+    group.addEventListener("pointermove", event => show(event, [[null, row.words],
+      [secs(row.best_s), `with ${row.best} workers, the best fixed count`],
+      ...builds.map((build, which) => [secs(row.builds[build].s), labels[which].toLowerCase()])]));
+    group.addEventListener("pointerleave", hide);
+    group.style.cursor = "pointer";
+    group.addEventListener("click", () => document.getElementById(row.name).scrollIntoView({behavior: "smooth"}));
+    chart.append(group);
+  });
+  document.getElementById("overview").append(chart);
+}
+
+// One chart over time. `series` are {label, hue, points, stepped}.
+function overTime(series, end, {top, format, ticks, scale, reference}) {
+  const width = 480, height = 200, left = 40, right = 12, above = 10, below = 24;
+  const x = at => left + at / end * (width - left - right);
+  const y = value => above + (1 - scale(value) / scale(top)) * (height - above - below);
+  const chart = element("svg", {viewBox: `0 0 ${width} ${height}`});
+  for (const tick of ticks) chart.append(
+    element("line", {class: "grid", x1: left, x2: width - right, y1: y(tick), y2: y(tick)}),
+    element("text", {x: left - 6, y: y(tick) + 4, "text-anchor": "end"}, format(tick)));
+  const pace = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500].find(step => end / step <= 6) || 1000;
+  for (let at = 0; at <= end; at += pace) chart.append(element("text",
+    {x: x(at), y: height - 6, "text-anchor": "middle"}, +at.toFixed(1) + (at === 0 ? " s" : "")));
+  if (reference) chart.append(element("line", {x1: left, x2: width - right, y1: y(reference), y2: y(reference),
+    stroke: "var(--best)", "stroke-width": 1.5, "stroke-dasharray": "6 4"}));
+  for (const {hue, points, stepped} of series) {
+    const path = points.map(([at, value], index) => (index === 0 ? "M" : stepped ? `H${x(at)}V` : "L")
+      + (index && stepped ? y(value) : `${x(at)},${y(value)}`)).join("");
+    chart.append(element("path", {d: path, fill: "none", stroke: hue, "stroke-width": 2, "stroke-linejoin": "round"}));
+    const [at, value] = points.at(-1);
+    chart.append(element("circle", {cx: x(at), cy: y(value), r: 4, fill: hue, stroke: "var(--surface)", "stroke-width": 2}));
+  }
+  const hair = element("line", {class: "grid", y1: above, y2: height - below, visibility: "hidden"});
+  chart.append(hair);
+  chart.addEventListener("pointermove", event => {
+    const box = chart.getBoundingClientRect();
+    const at = Math.min(end, Math.max(0, ((event.clientX - box.left) / box.width * width - left) / (width - left - right) * end));
+    hair.setAttribute("x1", x(at)); hair.setAttribute("x2", x(at)); hair.setAttribute("visibility", "visible");
+    show(event, [[null, secs(at) + " in"], ...series.map(({label, points}) => {
+      const last = points.filter(point => point[0] <= at).at(-1);
+      return [at > points.at(-1)[0] ? "done" : last ? format(last[1]) : "–", label.toLowerCase()];
+    }), ...(reference ? [[format(reference), "best fixed count"]] : [])]);
+  });
+  chart.addEventListener("pointerleave", () => { hide(); hair.setAttribute("visibility", "hidden"); });
+  return chart;
+}
+
+function details() {
+  for (const row of data.situations) {
+    const card = element("div", {class: "card", id: row.name});
+    const change = row.change;
+    const verdict = !change ? "" : {worse: `▲ slower: ${times(change.ratio)} as long`,
+      mixed: `▲ up to ${times(change.worst)} as long in one draw`, better: `▼ faster: ${times(1 / change.ratio)} as fast`,
+      same: "no real difference"}[change.verdict];
+    card.append(element("div", {class: "head"}, element("h3", {}, row.title),
+      element("span", {class: "verdict"}, verdict)), element("p", {class: "quiet"}, row.words));
+    const end = Math.max(...builds.map(build => row.builds[build].arrived_s[0]?.at(-1) ?? 0), row.best_arrived_s?.at(-1) ?? 0) * 1.02;
+    const counts = builds.flatMap((build, which) => {
+      const trace = row.builds[build].traces[0];
+      if (!trace || !trace.workers.length) return [];
+      const points = trace.workers.map(([at, count]) => [Math.max(0, at), count]);
+      points.push([row.builds[build].arrived_s[0].at(-1), points.at(-1)[1]]);
+      return [{label: labels[which], hue: hues[which], points, stepped: true}];
+    });
+    const progress = [...(row.best_arrived_s ? [{label: "best fixed count", hue: "var(--best)", curve: row.best_arrived_s}] : []),
+      ...builds.map((build, which) => ({label: labels[which], hue: hues[which], curve: row.builds[build].arrived_s[0]}))]
+      .filter(line => line.curve).map(line => ({...line, points: line.curve.map((at, percent) => [at, percent])}));
+    const most = Math.max(row.best, 8, ...counts.flatMap(line => line.points.map(point => point[1])));
+    const pair = element("div", {class: "pair"});
+    pair.append(element("div", {}, element("div", {class: "legend"}, "Workers",
+      ...legend([...counts.map(line => [line.label, line.hue]), [`Best fixed count, ${row.best}`, "var(--best)"]])),
+      overTime(counts, end, {top: most, scale: value => Math.log2(value) + 1, format: value => String(Math.round(value)),
+        ticks: [1, 2, 4, 8, 16, 32, 64, 128, 256].filter(tick => tick <= most && (most <= 32 || Math.log2(tick) % 2 === 0)), reference: row.best})),
+      element("div", {}, element("div", {class: "legend"}, "Files in place",
+        ...legend(progress.map(line => [line.label, line.hue]))),
+        overTime(progress, end, {top: 100, scale: value => value, format: value => Math.round(value) + "%", ticks: [0, 50, 100]})));
+    card.append(pair);
+    const table = element("table");
+    table.append(element("tr", {}, element("th", {}, "Fixed workers"),
+      ...Object.keys(row.fixed_s).map(count => element("th", {}, count))),
+      element("tr", {}, element("td", {}, "Time"), ...Object.values(row.fixed_s).map(time => element("td", {}, secs(time)))));
+    card.append(table);
+    document.getElementById("details").append(card);
+  }
+}
+
+document.getElementById("headline").textContent = data.headline;
+document.getElementById("about").textContent = data.about;
+document.getElementById("legend").append(...legend(labels.map((label, which) => [label, hues[which]])));
+document.getElementById("causes").append(element("tr", {}, element("th"), ...labels.map(label => element("th", {}, label))),
+  ...data.causes.map(([cause, ...values]) => element("tr", {}, element("td", {}, cause),
+    ...values.map(value => element("td", {}, share(value))))));
+overview();
+details();
+</script>
+</html>

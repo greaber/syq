@@ -36,6 +36,7 @@ QUICK_TESTS = (
     "tests/tooling/test-tool-examples.py",
     "tests/tooling/test-tooling-discovery.py",
     "tests/tooling/test-tooling.py",
+    "tests/tooling/test-wind-tunnel.py",
     "tests/rsync-compat/harness_test.py",
 )
 HARNESS = Path("tests/rsync-compat/harness_test.py")
@@ -44,7 +45,8 @@ HARNESS = Path("tests/rsync-compat/harness_test.py")
 GROUPS = {
     "package": ("test-cargo-package.py",),
     "installer": ("test-installer.py",),
-    "benchmark": ("test-benchmark-concurrency.py", "test-netem-chaos.py", "test-perf-budgets.py", "test-s3-order-probe.py", "test-try-benchmark.py"),
+    "benchmark": ("test-benchmark-concurrency.py", "test-netem-chaos.py", "test-perf-budgets.py", "test-s3-order-probe.py", "test-try-benchmark.py",
+                  "test-wind-tunnel-guest.py", "test-wind-tunnel.py"),
     "release": ("test-python-sdk-release-tools.py", "test-release-tools.py"),
     "orchestration": ("test-find-release-build.py", "test-generated-sdk-post-merge-ci.py",
                       "test-nightly-ci.py", "test-release-orchestration.py",

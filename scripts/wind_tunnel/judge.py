@@ -176,6 +176,7 @@ def judge(situation, runs, base, new=None):
     reference = seconds(fixed[best])
     out = {"name": situation.name, "title": situation.title, "dials": situation.dials,
            "best": best, "best_s": typical(reference),
+           "best_arrived_s": fixed[best][0]["arrived_s"],
            "fixed_s": {count: typical(seconds(results)) for count, results in fixed.items()},
            "builds": {}}
     for build in filter(None, (base, new)):

@@ -1,0 +1,45 @@
+---
+name: syq-wind-tunnel
+description: How to judge a change to syq's automatic worker counts with scripts/wind-tunnel.py, which runs real copies in virtual time. Use when changing crates/syq-tune, starting worker counts, batch sizes, history, or anything else that decides how many workers run, and when asked whether tuning got better or worse.
+---
+
+# Judging automatic worker counts
+
+`scripts/wind-tunnel.py` runs the real `syq` binary in a small virtual machine
+whose clock skips every wait. Copies that would take minutes against slow
+storage finish in seconds, and a result repeats exactly however busy the
+machine is. Only what syq does can make two builds differ.
+
+```sh
+scripts/wind-tunnel.py compare                 # this checkout against where its branch started
+scripts/wind-tunnel.py compare origin/topic --html target/report.html
+scripts/wind-tunnel.py search                  # hunt for the worst regressions
+scripts/wind-tunnel.py real --only crowded far # repeat situations in real time
+scripts/wind-tunnel.py list                    # the known situations, in words
+```
+
+The first run builds a kernel, which needs `flex` and `bison`, or `nix` to
+fetch them. It runs on x86-64 Linux without root, at idle priority.
+
+## Working on the tuner
+
+1. Run `compare` on the branch as it is. Results are kept under
+   `target/wind-tunnel`, so later runs only repeat the build that changed.
+2. After each change run `compare`, and `search` before calling it done. A
+   change that helps the known situations often hurts one nobody listed.
+3. Explain every situation that got slower. Its chart shows the worker count
+   and the files arriving, before and after.
+4. Repeat the ones that matter with `real` before claiming a speedup or a
+   regression. That also gives CPU time and memory for the pull request.
+5. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`.
+
+## What it cannot tell you
+
+- **Anything that depends on CPU.** Computing takes no virtual time, so there
+  is no cost for extra workers, compression or lock contention. A real copy
+  takes about a tenth of a second longer, and more on fast local storage. Use
+  `real`, or the `syq-benchmark` skill, for those.
+- **How often a situation occurs.** The report counts situations, not users.
+- **What real devices do.** `mount` and `disk` are storage with the timing it
+  was given. `nfs`, `ssh` and `tcp` run the real protocols over an emulated
+  link that loses packets only when its buffer is full.

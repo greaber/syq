@@ -193,6 +193,12 @@ class Copy(NamedTuple):
     build: Build
     cases: list
 
+    def work(self):
+        """Roughly what they cost the host: files, and a file's worth of
+        work for every quarter of a megabyte."""
+        return sum(count * (1 + size / (1 << 18))
+                   for case in self.cases for count, size in case["files"]["groups"])
+
 
 class Tunnel:
     """Runs copies in virtual time, or in real time on this machine."""
@@ -289,11 +295,13 @@ class Tunnel:
         if not missing:
             return results
         (WORK / "results").mkdir(parents=True, exist_ok=True)
+        # Start the longest first, so that none is left running alone.
+        order = sorted(missing.items(), key=lambda item: -copies[item[1][0]].work())
         started = time.monotonic()
         pool = ThreadPoolExecutor(self.jobs)
         try:
             running = {pool.submit(self._run, copies[indexes[0]]): (path, indexes)
-                       for path, indexes in missing.items()}
+                       for path, indexes in order}
             for done, future in enumerate(as_completed(running), 1):
                 path, indexes = running[future]
                 result = future.result()

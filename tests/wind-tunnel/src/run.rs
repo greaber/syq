@@ -172,7 +172,8 @@ fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> 
         };
         wrong += u64::from(!right().unwrap_or(false));
     }
-    for directory in fs::read_dir(path)? {
+    // A failed copy may not have created the destination.
+    for directory in fs::read_dir(path).into_iter().flatten() {
         let directory = directory?.path();
         found += if directory.is_dir() {
             fs::read_dir(directory)?.count() as u64

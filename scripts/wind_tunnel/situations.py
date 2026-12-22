@@ -21,19 +21,35 @@ CALM = {
     "per_directory": 64,
     "new": False,           # a new destination, not an update of every file
     "slow": "source",       # or "destination", or "both"
-    "disk": False,          # looks like a local disk, not a network mount
-    "request_ms": 10,       # what each request takes on its own
-    "jitter": 0.1,          # how much that varies
+    "place": "mount",       # what the slow side is: see PLACES
+    "request_ms": 10,       # what each request takes on its own, or the round trip
+    "link_mb_s": None,
+    # Only storage this tool serves itself can do these.
+    "jitter": 0.1,          # how much requests vary
     "stragglers": 0,        # the share of files that take 20 times as long
     "at_once": None,        # requests served at the same time
     "requests_per_s": None,
-    "link_mb_s": None,
     "crowd": None,          # [requests, share of speed each doubling past them costs]
     "change": None,         # {"at_s", "by", "for_s", "of"}: see `change_words`
     "cpus": 16,
     "memory_gb": 64,
     "earlier": None,        # {"copies": how many came before, and dials that differed}
 }
+
+
+# `mount` and `disk` are storage this tool serves with the timing it is given.
+# syq sees a network mount or a local disk. The others are a second machine at
+# the far end of an emulated link: a real NFS mount, or a server that syq
+# reaches over SSH and sends file data to over SSH (`ssh`) or TCP (`tcp`).
+PLACES = {
+    "mount": ("a network mount", "one network mount to another"),
+    "disk": ("a local disk", "one local disk to another"),
+    "nfs": ("an NFS mount", "one NFS directory to another"),
+    "ssh": ("a server over SSH", None),
+    "tcp": ("a server over TCP", None),
+}
+FAR = ("nfs", "ssh", "tcp")
+SERVED_ONLY = ("jitter", "stragglers", "at_once", "requests_per_s", "crowd")
 
 
 class Situation(NamedTuple):
@@ -95,11 +111,13 @@ def words(dials):
         files.append(f"{number(s['files'])} files of {size_words(s['file_kb'])}")
     if s["large_files"]:
         files.append(f"{s['large_files']} files of {LARGE_MB} MB")
-    kind = "local disk" if s["disk"] else "network mount"
-    place = {"source": f"from a {kind}", "destination": f"to a {kind}",
-             "both": f"from one {kind} to another"}[s["slow"]]
+    one, two = PLACES[s["place"]]
+    place = {"source": f"from {one}", "destination": f"to {one}", "both": f"from {two}"}[s["slow"]]
     text = f"{'Copy' if s['new'] else 'Update'} {' and '.join(files)} {place}"
-    facts = [f"takes {number(s['request_ms'])} ms a request"]
+    if s["place"] in FAR:
+        facts = [f"is {number(s['request_ms'])} ms away"]
+    else:
+        facts = [f"takes {number(s['request_ms'])} ms a request"]
     if s["at_once"]:
         facts.append(f"serves {number(s['at_once'])} at once")
     if s["requests_per_s"]:
@@ -133,8 +151,30 @@ def words(dials):
     return ". ".join([text] + [part[0].upper() + part[1:] for part in more]) + "."
 
 
+def link(s, seed):
+    """The guest's description of the way to the far machine."""
+    if s["place"] not in FAR:
+        return None
+    # Nothing on a link is random, so let it differ a little between draws.
+    way = {"round_trip_ms": s["request_ms"] * (1 + 0.03 * (seed % 3 - 1)),
+           "megabytes_per_second": s["link_mb_s"] or 1000}
+    if s["change"]:
+        change, by = s["change"], s["change"]["by"]
+        during = {"at_s": change["at_s"], "cut": by == 0}
+        if by:
+            during["megabytes_per_second"] = way["megabytes_per_second"] * by
+            if change.get("of", "all") == "all":
+                during["round_trip_ms"] = way["round_trip_ms"] / by
+        way["schedule"] = [during]
+        if change.get("for_s"):
+            way["schedule"].append({"at_s": change["at_s"] + change["for_s"]})
+    return way
+
+
 def volume(s, seed, disk):
     """The guest's description of a slow place."""
+    if s["place"] in FAR:
+        return {"far": "nfs" if s["place"] == "nfs" else "ssh"}
     rate = s["requests_per_s"]
     if s["crowd"] and not rate:
         # Full speed at exactly the number of requests that begin to crowd.
@@ -142,7 +182,7 @@ def volume(s, seed, disk):
     place = {"latency_ms": s["request_ms"], "jitter": s["jitter"], "seed": seed,
              "slow_share": s["stragglers"], "slow_factor": 20, "channels": s["at_once"],
              "requests_per_second": rate, "megabytes_per_second": s["link_mb_s"],
-             "disk": disk if s["disk"] else None}
+             "disk": disk if s["place"] == "disk" else None}
     if s["crowd"]:
         place |= {"crowd_from": s["crowd"][0], "crowd_loss": s["crowd"][1]}
     if s["change"]:
@@ -167,7 +207,14 @@ def cases(dials, seed, workers):
         steps = [s | before] * s["earlier"]["copies"] + [s]
     out = []
     for version, step in enumerate(steps, 1):
-        arguments = ["cp", "--srcs-in", "{source}", "--into", "{destination}"]
+        server = ["far"] if s["place"] in ("ssh", "tcp") else []
+        up = s["slow"] == "destination"
+        arguments = ["cp", *(["--from", *server] if server and not up else []),
+                     "--srcs-in", "{source}", *(["--to", *server] if server and up else []),
+                     "--into", "{destination}"]
+        if server:
+            arguments += ["--syq-path", "{program}"]
+            arguments += ["--no-tcp"] if s["place"] == "ssh" else []
         if workers is not None:
             arguments += ["--performance-tuning", f"workers={workers}"]
         groups = [[step["files"], round(step["file_kb"] * 1024)],
@@ -179,6 +226,7 @@ def cases(dials, seed, workers):
             "update": not step["new"],
             "source": volume(step, 2 * seed, 1) if step["slow"] != "destination" else None,
             "destination": volume(step, 2 * seed + 1, 2) if step["slow"] != "source" else None,
+            "link": link(step, seed),
             "cpus": step["cpus"], "memory_gb": step["memory_gb"], "history": "kept",
             # Long enough for two workers where 32 take a minute.
             "limit_s": 3000,
@@ -192,52 +240,61 @@ def _known():
     return [
         # Storage that behaves the same throughout.
         ("far", "Far mount", far),
-        ("far-long", "Far mount, long copy", {"files": 12000, "request_ms": 75}),
+        ("far-long", "Far mount, long copy", {"files": 8000, "request_ms": 100}),
         ("far-511", "Far mount, 511 files", {"files": 511, "request_ms": 20}),
         ("far-512", "Far mount, 512 files", {"files": 512, "request_ms": 20}),
         ("far-new", "Far mount, new destination", far | {"new": True}),
-        ("far-to", "To a far mount", {"files": 2000, "request_ms": 20, "slow": "destination"}),
+        ("far-to", "To a far mount", {"files": 1500, "request_ms": 20, "slow": "destination"}),
         ("far-to-new", "To a far mount, new destination",
-         {"files": 2000, "request_ms": 20, "slow": "destination", "new": True}),
-        ("far-both", "Between far mounts", {"files": 2000, "request_ms": 20, "slow": "both"}),
-        ("office", "Office file server", {"files": 8000, "request_ms": 0.5, "at_once": 64}),
-        ("small-server", "Server with 8 threads", {"files": 6000, "request_ms": 5, "at_once": 8}),
-        ("throttled", "Request limit", {"files": 6000, "requests_per_s": 800}),
-        ("slow-link", "Slow link", {"files": 1500, "file_kb": 128, "request_ms": 20,
-                                    "link_mb_s": 25}),
-        ("crowded", "Slows down when crowded", {"files": 6000, "crowd": [8, 0.35]}),
-        ("one-disk", "Single spinning disk", {"files": 3000, "request_ms": 8, "at_once": 1,
-                                              "disk": True}),
-        ("disk-writes", "Slow local disk, writing", {"files": 3000, "request_ms": 4,
+         {"files": 1500, "request_ms": 20, "slow": "destination", "new": True}),
+        ("small-server", "Server with 8 threads", {"files": 4000, "request_ms": 5, "at_once": 8}),
+        ("throttled", "Request limit", {"files": 4000, "requests_per_s": 800}),
+        ("crowded", "Slows down when crowded", {"files": 4000, "crowd": [8, 0.35]}),
+        ("one-disk", "Single spinning disk", {"files": 2000, "request_ms": 8, "at_once": 1,
+                                              "place": "disk"}),
+        ("disk-writes", "Slow local disk, writing", {"files": 2000, "request_ms": 4,
                                                      "at_once": 32, "slow": "destination",
-                                                     "disk": True}),
+                                                     "place": "disk"}),
         ("stragglers", "A few very slow files", far | {"stragglers": 0.01}),
         ("jittery", "Unsteady network", far | {"jitter": 0.7}),
-        ("medium", "Medium files", {"files": 500, "file_kb": 1024, "request_ms": 20,
-                                    "link_mb_s": 200}),
-        ("large", "Large files", {"files": 0, "large_files": 8, "request_ms": 5,
-                                  "link_mb_s": 400}),
-        ("mixed", "Small and large files", {"files": 3000, "large_files": 4, "request_ms": 10,
+        ("medium", "Medium files", {"files": 300, "file_kb": 1024, "request_ms": 20,
+                                    "link_mb_s": 100}),
+        ("mixed", "Small and large files", {"files": 3000, "large_files": 3, "request_ms": 10,
                                             "link_mb_s": 200}),
         # Storage that changes during the copy.
         ("pause", "Short pause", far | {"change": pause}),
         ("long-pause", "Long pause", far | {"change": pause | {"for_s": 5}}),
         ("speeds-up", "Capacity comes back",
-         {"files": 8000, "requests_per_s": 2000,
+         {"files": 5000, "requests_per_s": 2000,
           "change": {"at_s": 0, "by": 0.15, "for_s": 5, "of": "capacity"}}),
         ("slows-down", "Capacity goes away",
-         {"files": 8000, "requests_per_s": 4000,
+         {"files": 5000, "requests_per_s": 3000,
           "change": {"at_s": 3, "by": 0.15, "of": "capacity"}}),
         ("slow-start", "Slow to wake up", far | {"change": {"at_s": 0, "by": 0.1, "for_s": 3}}),
+        # Real protocols over an emulated link.
+        ("nfs-office", "Office NFS", {"place": "nfs", "files": 4000, "request_ms": 0.5,
+                                      "link_mb_s": 110}),
+        ("nfs-far", "Distant NFS", {"place": "nfs", "files": 4000, "request_ms": 20,
+                                    "link_mb_s": 100}),
+        ("nfs-far-to", "To distant NFS", {"place": "nfs", "files": 1500, "request_ms": 20,
+                                          "link_mb_s": 100, "slow": "destination"}),
+        ("ssh-up", "Upload over SSH", {"place": "ssh", "files": 4000, "file_kb": 16,
+                                       "request_ms": 50, "link_mb_s": 10, "slow": "destination",
+                                       "new": True}),
+        ("ssh-down", "Download over SSH", {"place": "ssh", "files": 4000, "file_kb": 16,
+                                           "request_ms": 50, "link_mb_s": 10, "new": True}),
+        ("tcp-up", "Large upload over TCP", {"place": "tcp", "files": 0, "large_files": 3,
+                                             "request_ms": 80, "link_mb_s": 40,
+                                             "slow": "destination", "new": True}),
         # Small machines and remembered counts.
         ("two-cpus", "Two CPUs", far | {"cpus": 2}),
         ("laptop", "Little free memory", far | {"memory_gb": 4}),
-        ("again", "Same copy again", {"files": 4000, "request_ms": 20, "disk": True,
-                                      "earlier": {"copies": 3}}),
-        ("again-mount", "Same copy again, network mount", far | {"earlier": {"copies": 3}}),
+        ("again", "Same copy again", far | {"place": "disk", "earlier": {"copies": 2}}),
+        ("again-nfs", "Same NFS copy again", {"place": "nfs", "files": 4000, "request_ms": 20,
+                                              "link_mb_s": 100, "earlier": {"copies": 2}}),
         ("stale", "Remembered from better days",
-         {"files": 6000, "crowd": [8, 0.35], "disk": True,
-          "earlier": {"copies": 3, "crowd": None}}),
+         {"files": 4000, "crowd": [8, 0.35], "place": "disk",
+          "earlier": {"copies": 2, "crowd": None}}),
     ]
 
 
@@ -285,7 +342,7 @@ def draw(rng):
         "per_directory": lambda: rng.choice([4, 1000]),
         "new": lambda: True,
         "slow": lambda: rng.choice(["destination", "both"]),
-        "disk": lambda: True,
+        "place": lambda: rng.choice(["disk", "nfs", "ssh", "tcp"]),
         "jitter": lambda: _between(rng, *RANGES["jitter"]),
         "stragglers": lambda: _between(rng, *RANGES["stragglers"]),
         "crowd": lambda: [_between(rng, 2, 128), tidy(rng.uniform(0.1, 0.6))],
@@ -293,7 +350,7 @@ def draw(rng):
         "memory_gb": lambda: rng.choice([2, 4, 8, 16]),
     }
     for dial, option in options.items():
-        if rng.random() < 0.15:
+        if rng.random() < (0.35 if dial == "place" else 0.15):
             dials[dial] = option()
     limit = rng.choice(["at_once", "requests_per_s", "link_mb_s", None])
     if limit:
@@ -345,6 +402,11 @@ def repair(dials):
     """Drop dials that say nothing and keep the copy affordable."""
     s = {dial: value for dial, value in dials.items()
          if value != CALM[dial] or dial in ("files", "request_ms")}
+    if s.get("place") in FAR:
+        s = {dial: value for dial, value in s.items() if dial not in SERVED_ONLY}
+        s.setdefault("link_mb_s", 100)
+        if s["place"] != "nfs" and s.get("slow") == "both":
+            s["slow"] = "destination"
     s["files"] = min(int(s.get("files", CALM["files"])), MOST_REQUESTS // requests_per_file(s))
     each = s.get("file_kb", CALM["file_kb"]) / 1024
     room = MOST_MB - LARGE_MB * s.get("large_files", 0)
@@ -387,4 +449,5 @@ def simpler(dials):
             for part, plain in (("at_s", 2), ("for_s", 1), ("by", 0)):
                 if value.get(part) not in (None, plain):
                     options.append((dial, {**dials, dial: value | {part: plain}}))
-    return [(dial, repair(option)) for dial, option in options]
+    repaired = [(dial, repair(option)) for dial, option in options]
+    return [(dial, option) for dial, option in repaired if option != dials]
