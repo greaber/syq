@@ -56,7 +56,7 @@ pub(super) fn abort_upload(
     ABORTING.scope((), abort)
 }
 
-/// How long after cancellation the current task's request must stop.
+/// How long the current task's request may go on after cancellation, if at all.
 fn grace() -> Option<Duration> {
     ABORTING.try_with(|()| ABORT_GRACE).ok()
 }
