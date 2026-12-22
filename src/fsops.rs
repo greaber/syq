@@ -655,7 +655,6 @@ pub struct FsOps {
     descriptor_copy: crate::descriptor_copy::Session,
     stream_worker: Option<crate::descriptor_copy::FileWorker>,
     stream_ticket: Option<crate::descriptor_broker::DescriptorTicket>,
-    pub(crate) comparison: bool,
     hash_policy: crate::hashing::HashPolicy,
     /// A directory the source base must be resolved beneath, when a
     /// receiving machine's root encloses the copy's own `--root`
@@ -1057,7 +1056,6 @@ impl FsOps {
             owned: None,
             source_outer_root: None,
             pinned_sources: None,
-            comparison: false,
             hash_policy: crate::hashing::HashPolicy {
                 algorithm: crate::hashing::HashAlgorithm::Blake3,
                 transfer_integrity: true,
@@ -2594,14 +2592,14 @@ impl FsOps {
                     map(&mut put.path)?;
                 }
             }
-            Request::ConfigureComparison
-            | Request::ConfigureHashing(_)
+            Request::ConfigureHashing(_)
             | Request::ConfigureTransferHashing(_)
             | Request::Hello { .. }
             | Request::TcpListen { .. }
             | Request::ListDir { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)
+            | Request::ReadTree(_)
             | Request::NativeRemove { .. }
             | Request::NativeRemoveListing(_)
             | Request::NativeRemoveListed { .. }
@@ -4046,6 +4044,8 @@ impl FsOps {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::registered_source_worker;
 
 #[cfg(test)]
 mod completion_details_tests {

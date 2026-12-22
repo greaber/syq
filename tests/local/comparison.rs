@@ -16,12 +16,44 @@ fn run(t: &Tmp, args: &[&str], code: i32) -> Output {
     output
 }
 
+/// Run syq where a process may open at most 256 files.
+fn run_with_few_descriptors(t: &Tmp, arguments: &[&str]) {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.args(arguments).current_dir(&t.0);
+    // syq raises a low soft limit to the hard one, so lower both.
+    // getrlimit and setrlimit are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_max = limit.rlim_max.min(256);
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.run().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A comparison that hashes nothing starts no hashing workers, so it needs
 /// no descriptors for them: it runs where a shell or a container permits
 /// 256 open files, whatever the number of processors.
 #[test]
 fn comparisons_without_hashing_run_under_a_low_descriptor_limit() {
-    use std::os::unix::process::CommandExt;
     let t = Tmp::new();
     for dir in ["one", "two"] {
         write(&t.path(&format!("{dir}/a/f")), b"file");
@@ -31,35 +63,22 @@ fn comparisons_without_hashing_run_under_a_low_descriptor_limit() {
         &["diff", "one", "two"][..],
         &["diff", "--compare", "size", "one", "two"],
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command.args(arguments).current_dir(&t.0);
-        // syq raises a low soft limit to the hard one, so lower both.
-        // getrlimit and setrlimit are async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                let mut limit = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                limit.rlim_max = limit.rlim_max.min(256);
-                limit.rlim_cur = limit.rlim_max;
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let output = command.run().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{arguments:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        run_with_few_descriptors(&t, arguments);
     }
+}
+
+/// Hashing opens the files it reads and nothing for its threads.
+#[test]
+fn comparisons_of_contents_run_under_a_low_descriptor_limit() {
+    let t = Tmp::new();
+    for tree in ["one", "two"] {
+        for index in 0..400 {
+            write(&t.path(&format!("{tree}/d{}/f{index}", index % 9)), b"file");
+        }
+    }
+    run_with_few_descriptors(&t, &["diff", "--compare", "hash", "one", "two"]);
+    run_with_few_descriptors(&t, &["manifest", "create", "inventory", "one"]);
+    run_with_few_descriptors(&t, &["manifest", "verify", "inventory", "two"]);
 }
 
 #[test]
@@ -314,6 +333,125 @@ sys.exit(p.wait())
     let counts = fs::read_to_string(t.path("frames")).unwrap();
     let bytes: usize = counts.lines().map(|s| s.parse::<usize>().unwrap()).sum();
     assert!((1..100_000).contains(&bytes), "helpers sent {bytes} bytes");
+}
+
+/// A filter that would leave out the operand itself does not hide that it is
+/// no directory: nothing was compared, so nothing may look like a match.
+#[test]
+fn a_filter_does_not_hide_an_operand_that_is_no_directory() {
+    let t = Tmp::new();
+    write(&t.path("real/file.txt"), b"data");
+    write(&t.path("file.log"), b"data");
+    symlink("real", t.path("link")).unwrap();
+    let rsh = t.path("rsh");
+    executable(
+        &rsh,
+        b"#!/bin/sh\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+    );
+    let filter = ["--where", r#"src.extension = "txt""#];
+    let remote = [
+        "--rsh",
+        rsh.to_str().unwrap(),
+        "--no-tcp",
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+    ];
+    for (operand, message) in [
+        ("link", "link is a symlink; pass --follow"),
+        ("file.log", "expected a directory at file.log"),
+    ] {
+        for host in [&[][..], &remote] {
+            let mut diff = vec!["diff", "--compare", "hash", "--srcs-in", operand];
+            let mut create = vec!["manifest", "create", "inventory", "--srcs-in", operand];
+            if !host.is_empty() {
+                diff.extend(["--from", "host"]);
+                create.extend(["--on", "host"]);
+            }
+            for command in [&mut diff, &mut create] {
+                command.extend(filter);
+                command.extend(host);
+            }
+            diff.extend(["--as", "real"]);
+            for command in [diff, create] {
+                let error = String::from_utf8(run(&t, &command, 2).stderr).unwrap();
+                assert!(error.contains(message), "{command:?}: {error}");
+            }
+            assert!(!t.path("inventory").exists());
+        }
+    }
+}
+
+/// The helper hashes the tree it scans. Contents of a tree of any size then
+/// cost no connection beyond the one that lists it, and no round trip for
+/// each file.
+#[test]
+fn hashing_a_remote_tree_takes_one_connection() {
+    let t = Tmp::new();
+    let rsh = t.path("rsh");
+    executable(
+        &rsh,
+        b"#!/bin/sh\necho start >> \"$HELPER_STARTS\"\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+    );
+    for index in 0..1200 {
+        for tree in ["one", "two"] {
+            write(
+                &t.path(&format!("{tree}/d{}/f{index}", index % 7)),
+                index.to_string().as_bytes(),
+            );
+        }
+    }
+    write(&t.path("two/d3/f3"), b"4");
+    let call = |args: &[&str], code: i32| {
+        let starts = t.path("starts");
+        let _ = fs::remove_file(&starts);
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(args)
+            .arg("--rsh")
+            .arg(&rsh)
+            .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("HELPER_STARTS", &starts)
+            .current_dir(&t.0)
+            .run()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(&starts).unwrap(), "start\n", "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let changed = call(
+        &[
+            "diff",
+            "--compare",
+            "hash",
+            "one",
+            "--to",
+            "host",
+            "--as",
+            "two",
+        ],
+        1,
+    );
+    assert_eq!(changed, "modified\td3/f3\n");
+    call(
+        &["manifest", "create", "--on", "host", "inventory", "one"],
+        0,
+    );
+    assert_eq!(
+        call(
+            &["manifest", "verify", "--on", "host", "inventory", "one"],
+            0
+        ),
+        ""
+    );
+    let changed = call(
+        &["manifest", "verify", "--on", "host", "inventory", "two"],
+        1,
+    );
+    assert_eq!(changed, "hash-mismatch\td3/f3\n");
 }
 
 #[cfg(target_os = "linux")]

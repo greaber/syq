@@ -27,6 +27,14 @@ unfinished work and all measurement requirements across handoffs.
 
 ## Measurements
 
+Run timed benchmarks only on quiet hosts, including any remote peer you
+control, and only one benchmark job per host at a time. Pinning CPUs does not
+isolate memory, caches, disks or network. Check for competing CPU and I/O load
+before and after each run, and during long ones, and record it with the
+results. On a busy host, use counts, functional tests or virtual-time
+simulations instead, and confirm on quiet hosts any timing or CPU result that
+a merge depends on. Renting hardware needs the user's spending approval.
+
 Choose benchmark duration to suit the behavior being measured; there is no
 fixed minimum. Short tests can measure startup or small operations, but do not
 infer sustained performance from subsecond runs unless there is evidence that
@@ -52,8 +60,10 @@ before the process exits, or compare enough samples to see the clusters.
 When new code replaces or bypasses an existing path, first list what the
 existing path does for performance and resource use: preallocation, cloning
 or in-kernel copies, read-ahead and access hints, request sizes, memory bounds
-and batching. Either carry each one over, or measure the cases it was meant to
-help and show that the new path does not regress them. Measure on the kinds of
+and batching. Either carry each one over, or
+measure the cases it was meant to help. Quantify any regressions and apply the
+performance rules in `PRINCIPLES.md` and the resource and cost rules in
+`AGENTS.md`. Measure on the kinds of
 system those choices target, such as filesystems with and without cloning
 (XFS or btrfs against ext4), network filesystems, and slow and fast links. A
 choice that only matters elsewhere is invisible on the development machine's
