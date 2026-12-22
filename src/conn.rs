@@ -2348,6 +2348,9 @@ enum SshConnection {
     /// A single batch-mode attempt to free the second upload worker
     /// from a small window. It can still use the authenticated login.
     OptionalUpload,
+    /// One extra session on a private upload login. OpenSSH can fall
+    /// back to a new login itself when the server refuses a channel.
+    OptionalChannel,
     Control,
     Worker,
 }
@@ -2509,7 +2512,10 @@ impl RemoteSpec {
 
     fn ssh_command(&self, connection: SshConnection, verbose: bool) -> Command {
         let mut cmd = Command::new(&self.rsh[0]);
-        if connection == SshConnection::OptionalUpload {
+        if matches!(
+            connection,
+            SshConnection::OptionalUpload | SshConnection::OptionalChannel
+        ) {
             cmd.args(["-o", "BatchMode=yes"]);
         }
         cmd.args(&self.rsh[1..]);
@@ -2529,7 +2535,9 @@ impl RemoteSpec {
             }
             let multiplex = match (connection, &self.ssh_multiplexer) {
                 (SshConnection::Control, Some(multiplexer)) => Some((multiplexer, true)),
-                (SshConnection::Worker, Some(multiplexer)) => Some((multiplexer, false)),
+                (SshConnection::Worker | SshConnection::OptionalChannel, Some(multiplexer)) => {
+                    Some((multiplexer, false))
+                }
                 _ => None,
             };
             if let Some((multiplexer, master)) = multiplex {
@@ -3110,8 +3118,10 @@ impl RemoteSpec {
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-            if ssh_connection == SshConnection::OptionalUpload
-                && self.quiet
+            if matches!(
+                ssh_connection,
+                SshConnection::OptionalUpload | SshConnection::OptionalChannel
+            ) && self.quiet
                 && !crate::output::debug()
             {
                 // A failed attempt can still complete on the original login.
@@ -3169,7 +3179,10 @@ impl RemoteSpec {
             child: Some(child),
             approved_login,
             worker_setup,
-            multiplexed_ssh: ssh_connection == SshConnection::Worker,
+            multiplexed_ssh: matches!(
+                ssh_connection,
+                SshConnection::Worker | SshConnection::OptionalChannel
+            ),
             admission,
             ..Transport::new(output, input, self.label(), pacing)
         };
@@ -4403,6 +4416,36 @@ impl Endpoint {
             && mux.approved_workers.is_none()
             && !mux.workers_rejected.load(Ordering::Relaxed))
         .then_some(spec)
+    }
+
+    /// Try the third sender once. A session refusal leaves the first two
+    /// senders usable. Helper or protocol errors must still surface.
+    pub(crate) fn connect_upload_channel(
+        &self,
+        compress: bool,
+        destination: Option<DestinationRoot>,
+        copy_sources: Vec<RegisteredSourceRoot>,
+        setups: &std::sync::Arc<WorkerSetups>,
+    ) -> Result<Option<Box<dyn Conn>>> {
+        let Some(spec) = self.private_ssh_login() else {
+            return Ok(None);
+        };
+        let _slot = connect_slot(Some(setups))?;
+        let role = ConnectionRole::DestinationWorker {
+            destination,
+            copy_sources,
+        };
+        match spec.connect_once(
+            compress,
+            SshConnection::OptionalChannel,
+            role,
+            false,
+            Some(setups),
+        ) {
+            Ok(conn) => Ok(Some(Box::new(conn))),
+            Err(error) if is_multiplexed_ssh_session_error(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Only for the second automatic worker on a narrow-window upload.

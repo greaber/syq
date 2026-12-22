@@ -1575,7 +1575,7 @@ fn short_planned_ssh_copies_share_the_login_only_with_automatic_workers() {
 }
 
 #[cfg(debug_assertions)]
-fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
+fn delayed_upload_command(t: &Tmp, ssh: &Path) -> Command {
     let mut command = compat_command();
     command
         .arg("-e")
@@ -1588,8 +1588,6 @@ fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
             "-rt",
             "-vv",
         ])
-        .arg(format!("{}/", t.s("src")))
-        .arg(format!("fake:{}/", t.s("dst")))
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
         .env("FAKE_RSH_LOG", t.path("ssh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
@@ -1597,6 +1595,85 @@ fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
         .env("SYQ_TEST_SSH_SETUP_MS", "90")
         .env("SYQ_TEST_WORKER_EVENTS", t.path("events"));
     command
+}
+
+#[cfg(debug_assertions)]
+fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
+    let mut command = delayed_upload_command(t, ssh);
+    command
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("fake:{}/", t.s("dst")));
+    command
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(24 << 20, 6795);
+    write(&t.path("src/file"), &contents);
+    let partial = t.path("dst/.file.syq-tmp.abcdefghijklmnop");
+    write(&partial, &contents[..12 << 20]);
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // An exact target can be missing while its partial exists. Let the
+    // control discover it before the other two workers can connect.
+    let out = delayed_upload_command(&t, &ssh)
+        .arg(t.path("src/file"))
+        .arg(format!("fake:{}", t.s("dst/file")))
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("prepared"))
+        .env("SYQ_TEST_PARTIAL_READY_FILE", t.path("prepared"))
+        .env("SYQ_TEST_COMPARISON_REQUESTS", t.path("depth"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(
+        stderr_of(&out).contains("SSH startup limited to 3 workers"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("depth")).unwrap().trim(), "1 256");
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert!(
+        events.contains("compare-range 1 0 12582912 12582912"),
+        "{events}"
+    );
+    assert!(read(&t.path("dst/file")) == contents);
+    assert_earlier_partial_removed_where_possible(&partial);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_upload_continues_when_the_extra_channel_is_refused() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let refuse = t.path("refuse/ssh");
+    executable(
+        &refuse,
+        br#"#!/bin/sh
+if [ "$1" = -o ] && [ "$2" = BatchMode=yes ]; then
+    echo refused >> "$REFUSAL_LOG"
+    exit 255
+fi
+exec "$FAKE_SSH" "$@"
+"#,
+    );
+    let contents = prng(24 << 20, 6796);
+    write(&t.path("src/file"), &contents);
+    let out = delayed_upload(&t, &refuse)
+        .env("FAKE_SSH", ssh)
+        .env("REFUSAL_LOG", t.path("refusals"))
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", t.path("ready"))
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", t.path("refusals"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(fs::read_to_string(t.path("refusals")).unwrap(), "refused\n");
+    assert!(read(&t.path("dst/file")) == contents);
+    assert!(!fs::read_to_string(t.path("ssh.log"))
+        .unwrap()
+        .contains("ControlPath=none"));
 }
 
 #[cfg(debug_assertions)]

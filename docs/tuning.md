@@ -127,8 +127,9 @@ history off, set `SYQ_TUNING_CACHE` to an empty value.
 When data travels over SSH, several workers can share a login during one
 copy. On a high-latency connection, an automatic upload of one new file
 can use the channel that planned the copy as one of up to three workers.
-This can use more CPU and memory even when the link is too slow to save
-time. If the server limits channels per login, SSH may open another login.
+Syq leaves these uploads out of future recommendations too. Sharing can
+use more CPU and memory even when the link is too slow to save time.
+If the server limits channels per login, SSH may open another login.
 To reuse connections across commands, see [Keep connections open](persistence.md).
 
 ## Inspect tuning history

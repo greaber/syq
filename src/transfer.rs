@@ -3824,6 +3824,15 @@ fn run_transfer(
                         if control.is_some() {
                             return Ok((src, None));
                         }
+                        if shared_upload && id == SHARED_UPLOAD_WORKERS - 1 && setup.is_some() {
+                            let dst = connector.dst_ep.connect_upload_channel(
+                                connector.compress,
+                                connector.destination.clone(),
+                                connector.copy_sources.clone(),
+                                &connector.setups,
+                            )?;
+                            return Ok((src, dst));
+                        }
                         let dst = if opts.ssh_channels.claim_upload_login(id) {
                             connector.dst_ep.connect_upload_login(
                                 connector.compress,
@@ -3862,6 +3871,13 @@ fn run_transfer(
                         _ => conns,
                     };
                     let (mut src, dst) = match conns {
+                        Ok((_, None)) if control.is_none() => {
+                            // The server refused the extra channel. Do not retry
+                            // a login or fail a copy that has two senders.
+                            gate.limit_resources(id);
+                            gate.mark_absent(id);
+                            return Ok(());
+                        }
                         Ok(conns) => conns,
                         // The copy no longer needs this connection, so its
                         // failure cannot fail the copy, and a retry would
