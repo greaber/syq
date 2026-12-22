@@ -761,16 +761,19 @@ impl State {
             self.changed(after, now);
         }
     }
-    /// The request at `place` left the service, refused or not, or without an
-    /// answer.
-    fn leave(&mut self, place: &mut Place, refused: Option<bool>, now: Instant) {
+    /// The request at `place` left the service.
+    fn leave(&mut self, place: &Place) {
         self.active -= 1;
         if place.generation != self.generation {
             self.old = self.old.saturating_sub(1);
         }
-        if let Some(tries) = place.early.take() {
+    }
+    /// The request at `place` was refused or not, or did not get an answer. That
+    /// ends an early try.
+    fn tried(&mut self, place: &mut Place, refused: Option<bool>, now: Instant) {
+        if let Some(apart) = place.early.take() {
             let most = self.most();
-            self.early.ended(tries, refused, most, now);
+            self.early.ended(apart, refused, most, now);
         }
     }
     /// The most requests that may be in flight or refused at once.
@@ -807,10 +810,15 @@ impl State {
             }
         }
     }
-    /// When `keep_time` has to look next, if it does.
+    /// When `keep_time` has to look next: at the end of a pause or a rest, and
+    /// after a second at most while any request waits, as one may still have to
+    /// line up, or rest behind another. `None` once none waits and the limit is
+    /// back where it was.
     fn wake(&self, now: Instant) -> Option<Instant> {
+        let waiting = (self.refused > 0).then(|| now + Duration::from_secs(1));
         let pressure = self.pressure.as_ref().map(|pressure| pressure.alarm(now));
-        pressure.into_iter().chain(self.early.alarm(now)).min()
+        let ends = [waiting, pressure, self.early.alarm(now)];
+        ends.into_iter().flatten().min()
     }
     /// Who may be sent now.
     fn next(&self, now: Instant) -> Next {
@@ -848,13 +856,12 @@ impl State {
             return Some(turn);
         }
         let (pressure, active) = (self.pressure.as_ref(), self.active);
-        let (turn, tries) = self.early.next(now, |turn| {
-            let refused = turn.place.lock().unwrap().since;
-            pressure.is_none_or(|p| p.accepting(refused, active, now))
+        let (turn, apart) = self.early.next(now, |turn| {
+            pressure.is_none_or(|p| p.accepting(turn.place.lock().unwrap().since, active, now))
         })?;
         let mut place = turn.place.lock().unwrap();
         place.skipped += 1;
-        place.early = Some(tries);
+        place.early = Some(apart);
         drop(place);
         Some(turn)
     }
@@ -906,11 +913,11 @@ struct Place {
     /// of its own.
     accepted: bool,
     /// Retries left after the next one, how often it went again before its
-    /// backoff ended, which such try is in flight, how much time they saved,
-    /// and until when the service asked it to wait.
+    /// backoff ended, whether such a try without an answer yet is judged apart,
+    /// how much time they saved, and until when the service asked it to wait.
     retries: u32,
     skipped: u32,
-    early: Option<usize>,
+    early: Option<bool>,
     saved: Duration,
     until: Instant,
     /// Its place within a ceiling shared with another budget, while in flight.
@@ -944,6 +951,11 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             let mut place = turn.place.lock().unwrap();
             place.accepted = !failed;
             place.retries = place.retries.saturating_sub(failed.into());
+            let early = place.early.is_some();
+            drop(place);
+            if early {
+                turn.budget.tried(turn);
+            }
         }
     });
 }
@@ -1310,7 +1322,8 @@ impl Budget {
         };
         place.shared = None;
         state.refused += 1;
-        state.leave(&mut place, Some(true), now);
+        state.leave(&place);
+        state.tried(&mut place, Some(true), now);
         state.answered(true, &place, now);
         place.since = now;
         drop(place);
@@ -1343,6 +1356,18 @@ impl Budget {
         let limit = state.limit;
         self.publish(&mut state, limit, now);
     }
+    /// The early try of `turn`'s request got an answer other than a refusal, or
+    /// failed. The request keeps its slot, for the rest of the answer or while it
+    /// backs off.
+    fn tried(&self, turn: &Turn) {
+        let mut state = self.state.lock().unwrap();
+        let mut place = turn.place.lock().unwrap();
+        let (now, limit) = (Instant::now(), state.limit);
+        let refused = place.accepted.then_some(false);
+        state.tried(&mut place, refused, now);
+        drop(place);
+        self.publish(&mut state, limit, now);
+    }
     fn release(&self, permit: &Permit) {
         let mut state = self.state.lock().unwrap();
         let mut place = permit.turn.place.lock().unwrap();
@@ -1350,9 +1375,9 @@ impl Budget {
         place.shared = None;
         if place.status == Status::Sent {
             state.advance(now);
-            let accepted = place.accepted;
-            state.leave(&mut place, accepted.then_some(false), now);
-            if accepted {
+            state.leave(&place);
+            state.tried(&mut place, None, now);
+            if place.accepted {
                 state.answered(false, &place, now);
             }
             state.finished(now, place.since, permit);

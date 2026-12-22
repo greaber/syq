@@ -352,17 +352,17 @@ fn accept_others(budget: &Arc<Budget>) -> tokio::task::JoinSet<()> {
     others
 }
 
-/// Refuse `request` time and again, each time with a backoff of five seconds.
-/// It takes the next slot twice, then rests longer each time, and in the end
-/// waits its backoffs out.
+/// Refuse `request`, which was just refused, time and again, each time with a
+/// backoff of five seconds. It takes the next slot twice, then rests longer each
+/// time, and in the end waits its backoffs out.
 async fn refuse_time_and_again(mut request: Permit) {
     let mut waits = Vec::new();
     for _ in 0..7 {
-        tokio::time::sleep(ROUND_TRIP).await;
-        answer(&request, 503);
         let start = Instant::now();
         request = back_off(request, Duration::from_secs(5)).await.unwrap();
         waits.push(start.elapsed().as_secs_f64());
+        tokio::time::sleep(ROUND_TRIP).await;
+        answer(&request, 503);
     }
     for (wait, least) in waits.iter().zip([0.0, 0.0, 0.1, 0.5, 2.5, 5.0, 5.0]) {
         assert!((least..least + 0.2).contains(wait), "{waits:?}");
@@ -375,6 +375,8 @@ async fn a_request_refused_time_and_again_waits_out_its_backoffs() {
     budget.configure(8, 4096, false);
     let unlucky = budget.acquire().await;
     let _others = accept_others(&budget);
+    tokio::time::sleep(ROUND_TRIP).await;
+    answer(&unlucky, 503);
     refuse_time_and_again(unlucky).await;
 }
 
@@ -390,32 +392,95 @@ async fn early_turns_are_counted_while_most_requests_are_refused() {
     refuse_time_and_again(request).await;
 }
 
+async fn accept_another(budget: &Arc<Budget>) {
+    let other = budget.acquire().await;
+    answer(&other, 200);
+}
+
+/// A request that went early so many times and is in flight again.
+async fn refused_early(budget: &Arc<Budget>, times: usize) -> Permit {
+    let request = budget.acquire().await;
+    for _ in 0..times {
+        answer(&request, 503);
+        accept_another(budget).await;
+        request.back_off(Duration::from_secs(5)).await;
+    }
+    request
+}
+
+/// The limit can be back where it was long before a request has rested, and
+/// even before it backs off. Nothing else is in flight then.
 #[tokio::test(start_paused = true)]
 async fn a_request_is_not_forgotten_once_the_service_accepts_all_others() {
+    for late in [0, 3] {
+        let budget = new_budget(None, None);
+        budget.configure(2, 4096, false);
+        let unlucky = refused_early(&budget, 4).await;
+        answer(&unlucky, 503);
+        let backs_off = async {
+            tokio::time::sleep(Duration::from_secs(late)).await;
+            let start = Instant::now();
+            unlucky.back_off(Duration::from_secs(5)).await;
+            start.elapsed()
+        };
+        let accepts_others = async {
+            let start = Instant::now();
+            while budget.state.lock().unwrap().pressure.is_some() {
+                accept_another(&budget).await;
+            }
+            start.elapsed()
+        };
+        let (rested, back) = tokio::join!(backs_off, accepts_others);
+        assert!(back < Duration::from_secs(1), "{back:?}");
+        assert_eq!(rested.as_millis() / 100, 25, "{rested:?}");
+    }
+}
+
+/// A request can rest behind one that has rested already, but waits for a slot.
+#[tokio::test(start_paused = true)]
+async fn a_rest_ends_on_time_behind_a_request_without_a_slot() {
+    let ms = Duration::from_millis;
     let budget = new_budget(None, None);
     budget.configure(2, 4096, false);
-    let accept_another = || async {
-        let other = budget.acquire().await;
-        answer(&other, 200);
-    };
-    let mut unlucky = budget.acquire().await;
-    for _ in 0..4 {
-        answer(&unlucky, 503);
-        accept_another().await;
-        unlucky = back_off(unlucky, Duration::from_secs(5)).await.unwrap();
+    let (first, second) = (budget.acquire().await, budget.acquire().await);
+    for request in [&first, &second] {
+        request.turn.place.lock().unwrap().skipped = 2;
     }
-    answer(&unlucky, 503);
     let start = Instant::now();
-    let rests = back_off(unlucky, Duration::from_secs(5));
+    answer(&first, 503);
+    let first = back_off(first, ms(5000));
+    tokio::time::sleep(ms(50)).await;
+    answer(&second, 503);
+    let second = back_off(second, ms(5000));
     tokio::task::yield_now().await;
-    // The limit is back where it was long before the request has rested, and
-    // nothing else is in flight then.
-    while budget.state.lock().unwrap().pressure.is_some() {
-        accept_another().await;
+    // The service refuses no more, and two others take the slots for a while.
+    budget.configure(2, 4096, false);
+    let others = (budget.acquire().await, budget.acquire().await);
+    tokio::time::sleep(ms(60)).await;
+    drop(others);
+    let _first = first.await.unwrap();
+    assert!(start.elapsed() < ms(120), "{:?}", start.elapsed());
+    second.await.unwrap();
+    assert!(start.elapsed() < ms(160), "{:?}", start.elapsed());
+}
+
+/// Until an early try ends, others may have to wait for it. The request can keep
+/// its slot for much longer, for the rest of a download or while it backs off.
+#[tokio::test(start_paused = true)]
+async fn an_early_try_ends_with_its_answer() {
+    for status in [Some(200), Some(500), None] {
+        let budget = new_budget(None, None);
+        budget.configure(2, 4096, false);
+        let request = refused_early(&budget, 1).await;
+        let early_and_active = || {
+            let state = budget.state.lock().unwrap();
+            (!state.early.is_idle(), state.active)
+        };
+        assert_eq!(early_and_active(), (true, 1));
+        let answered = async { attempted(status, Duration::ZERO) };
+        request.run(answered).await;
+        assert_eq!(early_and_active(), (false, 1), "{status:?}");
     }
-    assert!(start.elapsed() < Duration::from_secs(1));
-    rests.await.unwrap();
-    assert!(start.elapsed() < Duration::from_secs(3));
 }
 
 #[tokio::test(start_paused = true)]
@@ -578,6 +643,8 @@ enum Limit {
     Counted(f64),
     /// One in so many, whatever the client does.
     OneIn(usize),
+    /// One in so many, and one file until a time in seconds.
+    OneInAndFile(usize, f64),
     /// So many at once of one file in so many. The others are free.
     Part(usize, usize),
     /// One file in so many until a time in seconds.
@@ -623,6 +690,10 @@ impl Limiter {
                 self.recent.len() as f64 <= most
             }
             Limit::OneIn(count) => !self.seen.is_multiple_of(count),
+            Limit::OneInAndFile(count, seconds) => {
+                let down = file == 1000 && (now - self.start).as_secs_f64() < seconds;
+                !down && !self.seen.is_multiple_of(count)
+            }
             Limit::Part(count, most) => !file.is_multiple_of(count) || self.busy < most,
             Limit::PartUntil(count, seconds) => {
                 !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
@@ -644,6 +715,16 @@ struct Copied {
 /// Copy `files` small files that take `took` each once accepted, starting at
 /// `limit` requests, with the SDK's backoffs for up to ten retries.
 async fn copy(files: usize, limit: usize, took: Duration, service: Limit) -> Copied {
+    copy_varied(files, limit, took, 0.0, service).await
+}
+/// As `copy`, but each answer takes up to this share of `took` longer.
+async fn copy_varied(
+    files: usize,
+    limit: usize,
+    took: Duration,
+    varied: f64,
+    service: Limit,
+) -> Copied {
     let budget = new_budget(None, None);
     budget.configure(limit, 4096, true);
     let start = Instant::now();
@@ -680,7 +761,10 @@ async fn copy(files: usize, limit: usize, took: Duration, service: Limit) -> Cop
                     Limit::Queue(_, seconds) => Duration::from_secs(seconds),
                     _ => ROUND_TRIP,
                 };
-                tokio::time::sleep(if accepted { took } else { refusal }).await;
+                // As random as it needs to be, and the same in each run.
+                let part = ((file * 7919 + attempt as usize * 104_729) % 1000) as f64 / 1000.0;
+                let answer_after = if accepted { took } else { refusal };
+                tokio::time::sleep(answer_after.mul_f64(1.0 + varied * part)).await;
                 if accepted {
                     limiter.lock().unwrap().busy -= usize::from(counts);
                     answer(&permit, 200);
@@ -689,8 +773,6 @@ async fn copy(files: usize, limit: usize, took: Duration, service: Limit) -> Cop
                 }
                 answer(&permit, 503);
                 if attempt < 10 {
-                    // As random as it needs to be, and the same in each run.
-                    let part = ((file * 7919 + attempt as usize * 104_729) % 1000) as f64 / 1000.0;
                     let most = f64::from(1 << attempt).min(20.0);
                     permit.back_off(Duration::from_secs_f64(part * most)).await;
                 }
@@ -793,10 +875,17 @@ async fn scattered_refusals_do_not_slow_a_copy_down() {
 #[tokio::test(start_paused = true)]
 async fn files_with_a_limit_of_their_own_are_copied_about_as_fast_as_it_allows() {
     for (count, most) in [(8, 6), (4, 8), (2, 16)] {
-        let copied = copy(4096, 256, ROUND_TRIP, Limit::Part(count, most)).await;
-        assert_eq!(copied.failed, 0);
-        let best = (4096 / count / most) as f64 * ROUND_TRIP.as_secs_f64();
-        assert!(copied.seconds < best + 4.0, "{copied:?}, best {best}");
+        let mut late = 0;
+        for files in (4000..4200).step_by(20) {
+            // In lockstep, the same requests would lose time and again.
+            let copied = copy_varied(files, 256, ROUND_TRIP, 0.1, Limit::Part(count, most)).await;
+            assert_eq!(copied.failed, 0);
+            let best = (files / count / most) as f64 * ROUND_TRIP.as_secs_f64();
+            late += usize::from(copied.seconds > best + 4.0);
+        }
+        // The last file can be refused just as the limit is back where it was,
+        // and wait a backoff out.
+        assert!(late <= 1, "{late} of 10 copies ended late");
     }
 }
 
@@ -808,6 +897,28 @@ async fn files_refused_for_a_while_follow_soon_after_that() {
         let copied = copy(800, 256, ROUND_TRIP, Limit::PartUntil(count, 15.0)).await;
         assert_eq!(copied.failed, 0);
         assert!((15.0..19.0).contains(&copied.seconds), "{copied:?}");
+    }
+}
+
+/// While requests that were refused by chance are accepted when they go early,
+/// one that is refused for another reason keeps some of its retries for later.
+#[tokio::test(start_paused = true)]
+async fn a_file_refused_for_a_while_does_not_run_out_of_retries() {
+    for count in [5, 10] {
+        let copied = copy(24_000, 256, ROUND_TRIP, Limit::OneInAndFile(count, 10.0)).await;
+        assert_eq!(copied.failed, 0);
+        assert!(copied.seconds < 45.0, "{copied:?}");
+    }
+}
+
+/// A service may take most of a small batch at once. The requests it refuses
+/// follow together, however long each takes.
+#[tokio::test(start_paused = true)]
+async fn the_rest_of_a_batch_follows_at_once() {
+    for (took, most) in [(0.5, 1.7), (5.0, 14.0)] {
+        let copied = copy(250, 256, Duration::from_secs_f64(took), Limit::AtOnce(200)).await;
+        assert_eq!(copied.failed, 0);
+        assert!(copied.seconds < most, "{copied:?}");
     }
 }
 
