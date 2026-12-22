@@ -3698,6 +3698,8 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
         &args,
         options.root.as_deref().or(options.cwd.as_deref()),
     )?;
+    // Listing rules can consume a pipe before the common connection setup.
+    crate::persistence::mark_explicit_scope(&mut args)?;
     options.ignore = native_ignore_lines(
         &parsed.ignore,
         &parsed.ignore_from,

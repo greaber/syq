@@ -135,6 +135,9 @@ fn invalid_listing_and_comparison_options_leave_ignore_inputs_unread() {
         &["find", "src", "--where", "("],
         &["find", "--on", "@laptop"],
         &["ls", "--on", "@desk"],
+        &[
+            "find", "--on", "host", "--pscope", "scope", "--rsh", "ssh -S x",
+        ],
         &["ls", "-C", ""],
         &["find", "--root", ""],
         &["diff", "src", "dst", "-C", ""],
