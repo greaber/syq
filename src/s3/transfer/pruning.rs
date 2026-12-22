@@ -16,6 +16,13 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    fn parent(&self) -> &[u8] {
+        self.path
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(&[], |end| &self.path[..end])
+    }
+
     /// A destination object, or directory marker, to delete.
     pub(super) fn object(key: String, size: u64, directory: bool) -> Self {
         let path = key.strip_suffix('/').filter(|_| directory).unwrap_or(&key);
@@ -111,7 +118,7 @@ impl Engine {
         if plan.scopes.is_empty() {
             return Ok(());
         }
-        let (found, unwritable) = match self
+        let (found, unwritable, mut before) = match self
             .deletion_candidates(&mut plan, destination, access.as_deref_mut())
             .await
         {
@@ -135,19 +142,14 @@ impl Engine {
                 self.deletion_finished(&candidate, Ok(()));
             }
         } else {
-            let (dst, _) = destination.unwrap();
+            let (dst, directories) = destination.unwrap();
             let root = dst.root.clone();
             if let Some(access) = access.as_deref_mut() {
                 // Removing an entry needs write and search permission on its
                 // directory, and removing a directory needs it empty first.
                 let mut needed = BTreeSet::new();
                 for candidate in &found {
-                    let parent = candidate
-                        .path
-                        .iter()
-                        .rposition(|&byte| byte == b'/')
-                        .map_or(&[][..], |end| &candidate.path[..end]);
-                    needed.insert(parent);
+                    needed.insert(candidate.parent());
                     if candidate.kind == "dir" {
                         needed.insert(&candidate.path[..]);
                     }
@@ -169,9 +171,10 @@ impl Engine {
             let engine = self.clone();
             // Blocking filesystem calls belong off the async executor. Await
             // the worker even on cancellation, as Engine::run drains its work.
-            let removed = tokio::task::spawn_blocking(move || {
+            let (removed, pruned) = tokio::task::spawn_blocking(move || {
                 let mut found = found;
                 let mut removed = Vec::new();
+                let mut pruned = HashMap::new();
                 found.sort_by_key(|c| std::cmp::Reverse(c.depth));
                 let mut deletion =
                     crate::deletion::Batch::with_cancellation(engine.cancelled.clone());
@@ -200,8 +203,17 @@ impl Engine {
                                 .collect(),
                         )?;
                         for (candidate, result) in chunk.iter().zip(results) {
-                            if result.is_ok() && candidate.kind == "dir" {
-                                removed.push(candidate.path.clone());
+                            if result.is_ok() {
+                                if candidate.kind == "dir" {
+                                    removed.push(candidate.path.clone());
+                                }
+                                if !before.is_empty() {
+                                    if let Some((parent, time)) =
+                                        before.remove_entry(candidate.parent())
+                                    {
+                                        pruned.insert(parent, time);
+                                    }
+                                }
                             }
                             engine.deletion_finished(
                                 candidate,
@@ -211,9 +223,12 @@ impl Engine {
                         engine.check_cancelled()?;
                     }
                 }
-                Ok::<_, anyhow::Error>(removed)
+                Ok::<_, anyhow::Error>((removed, pruned))
             })
             .await??;
+            if !pruned.is_empty() {
+                let _ = directories.pruned_times.set(pruned);
+            }
             if let Some(access) = access {
                 for path in removed {
                     access.forget(&path);
@@ -225,7 +240,8 @@ impl Engine {
 
     /// Destination-only entries, and the walked local directories whose owner
     /// lacks write or search permission. With `access`, owned directories the
-    /// walk cannot list are widened first.
+    /// walk cannot list are widened first. Keep marker times from this walk
+    /// when early deletions could change a directory's --copy-if decision.
     async fn deletion_candidates(
         &self,
         plan: &mut Plan,
@@ -234,8 +250,14 @@ impl Engine {
     ) -> Result<(
         Vec<Candidate>,
         std::collections::BTreeMap<Vec<u8>, crate::rooted::RootMetadata>,
+        HashMap<Vec<u8>, DirectoryTime>,
     )> {
         let mut unwritable = std::collections::BTreeMap::new();
+        let mut before = HashMap::new();
+        let save_times = local.is_some()
+            && self.args.copy_policy.prune_before
+            && !self.args.dry_run
+            && self.args.selection.expressions.uses_destination_mtime();
         let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
         let mut identities = BTreeSet::new();
         // Claims outside the walked scopes can still have aliases inside them.
@@ -279,6 +301,9 @@ impl Engine {
                     }
                     if directory {
                         directories.observe_time(&path, meta);
+                        if save_times && (path.is_empty() || directories.markers.contains(&path)) {
+                            before.insert(path.clone(), meta.into());
+                        }
                         // Only a directory this walk lists may be widened to
                         // list or empty it.
                         if meta.mode & 0o500 != 0o500 {
@@ -397,7 +422,7 @@ impl Engine {
         });
         // Children first; never recursively remove a local directory.
         found.sort_by(|a, b| b.path.cmp(&a.path));
-        Ok((found, unwritable))
+        Ok((found, unwritable, before))
     }
 
     pub(super) fn kept_recovery(&self, path: &[u8]) {

@@ -3849,6 +3849,16 @@ impl Planner<'_> {
                 self.blocked_directory_paths.insert(p);
                 continue;
             }
+            // Removing a child changes its parent's mtime. Use the pre-prune
+            // time for both --copy-if and metadata repair on that same directory.
+            let mut st = st;
+            if !self.deletes.original_times.is_empty() {
+                if let (Some(d), Some(original)) = (&mut st, self.deletes.original_times.get(&p)) {
+                    if (d.dev, d.ino) == (original.dev, original.ino) {
+                        (d.mtime, d.mtime_nsec) = original.mtime;
+                    }
+                }
+            }
             if opts.expressions.update.is_some() && !self.implicit_dirs.contains(&p) {
                 let source = crate::expression::file_from_entry(&e);
                 let destination = st
@@ -3871,17 +3881,6 @@ impl Planner<'_> {
                     .with_context(|| format!("directory {}", display(&p)))?
                 {
                     self.unselected_dirs.insert(p.clone());
-                }
-            }
-            // The live stat includes changes made by --prune-before.
-            // Compare and restore times against the same directory the
-            // preview saw. Keep all other fields from the current lookup.
-            let mut st = st;
-            if !self.deletes.original_times.is_empty() {
-                if let (Some(d), Some(original)) = (&mut st, self.deletes.original_times.get(&p)) {
-                    if (d.dev, d.ino) == (original.dev, original.ino) {
-                        (d.mtime, d.mtime_nsec) = original.mtime;
-                    }
                 }
             }
             planned.push((p, dst_rel, e, st));
@@ -5765,8 +5764,10 @@ impl Planner<'_> {
         before: bool,
         original_times: &mut std::collections::HashMap<PathBytes, DirectoryTime>,
     ) -> Result<()> {
-        let save_times =
-            before && !self.opts.dry_run && self.opts.matching_flags & flags::TIMES != 0;
+        let save_times = before
+            && !self.opts.dry_run
+            && (self.opts.matching_flags & flags::TIMES != 0
+                || self.opts.expressions.uses_destination_mtime());
         let mut roots = std::mem::take(&mut self.delete_roots);
         roots.sort();
         roots.dedup();

@@ -436,6 +436,64 @@ fn where_filters_leaves_and_copy_if_controls_directory_metadata() {
 }
 
 #[test]
+fn copy_if_uses_directory_mtimes_from_before_early_pruning() {
+    for (metadata, condition, updates) in [
+        ("mtime", "src.mtime > dst.mtime", 2),
+        ("permissions", "src.mtime > dst.mtime", 2),
+        ("permissions", "src.mtime < dst.mtime", 0),
+    ] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path("src/sub")).unwrap();
+        write(&t.path("dst/old"), b"remove");
+        write(&t.path("dst/sub/old"), b"remove");
+        for dir in ["src", "src/sub"] {
+            fs::set_permissions(t.path(dir), fs::Permissions::from_mode(0o700)).unwrap();
+            set_mtime(&t.path(dir), 200);
+        }
+        for dir in ["dst", "dst/sub"] {
+            fs::set_permissions(t.path(dir), fs::Permissions::from_mode(0o755)).unwrap();
+            set_mtime(&t.path(dir), 100);
+        }
+        for dry in [true, false] {
+            let out = syq_cp_in(
+                &t.0,
+                &[
+                    "src",
+                    "--as",
+                    "dst",
+                    "--prune-before",
+                    "--copy-if",
+                    condition,
+                    "--copy-metadata",
+                    metadata,
+                    "--results-fd",
+                    "1",
+                    if dry { "-nq" } else { "-q" },
+                ],
+                None,
+            );
+            assert_output_ok(&out);
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                result["metadata_updates"], updates,
+                "{condition} {metadata}: {stdout}"
+            );
+            for dir in ["dst", "dst/sub"] {
+                assert_eq!(t.path(dir).join("old").exists(), dry);
+                let stat = fs::metadata(t.path(dir)).unwrap();
+                if dry || metadata == "mtime" {
+                    assert_eq!(stat.mtime(), if dry { 100 } else { 200 });
+                }
+                let change_mode = !dry && metadata == "permissions" && updates != 0;
+                assert_eq!(stat.mode() & 0o777, if change_mode { 0o700 } else { 0o755 });
+            }
+        }
+    }
+}
+
+#[test]
 fn merged_directories_keep_each_sources_expression_result() {
     let t = Tmp::new();
     write(&t.path("first/shared/one"), b"one");
