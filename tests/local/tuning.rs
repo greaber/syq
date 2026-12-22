@@ -2970,6 +2970,104 @@ fn network_destinations_choose_their_own_starting_counts() {
     }
 }
 
+/// Hold every small-file read of a copy until the tuner gives it more
+/// workers, and return how many it then had.
+#[cfg(debug_assertions)]
+fn workers_after_slow_reads(
+    t: &Tmp,
+    copy: usize,
+    sources: &[&str],
+    destination: &str,
+) -> Option<i64> {
+    let history = t.path(&format!("history-{copy}.sqlite"));
+    let release = t.path(&format!("release-{copy}"));
+    let mut command = history_command(t);
+    command.arg("cp");
+    for source in sources {
+        command.args(["--srcs-in", &t.s(source)]);
+    }
+    let mut child = command
+        .args(["--into", &t.s(destination), "--no-progress"])
+        .env("SYQ_TUNING_HISTORY", &history)
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", t.path("reading"))
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    let restored = || {
+        rusqlite::Connection::open_with_flags(
+            &history,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?
+        .query_row(
+            "SELECT json_extract(data,'$.data.active') FROM events WHERE json_extract(data,'$.kind')='transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut workers = None;
+    while workers.is_none() && std::time::Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        workers = restored();
+    }
+    // Release the readers before any assertion.
+    write(&release, b"continue");
+    assert_output_ok(&child.wait_with_output().unwrap());
+    workers
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_give_first_copies_up_to_sixteen_workers() {
+    let t = Tmp::new();
+    let files = |tree: &str, count: usize, seed: u64| {
+        for file in 0..count {
+            let path = t.path(&format!("{tree}/{tree}{}/f{file}", file % 8));
+            write(&path, &prng(4096, seed + file as u64));
+        }
+    };
+    files("few", 200, 0);
+    files("other", 200, 1000);
+    // Enough that workers start while planning continues.
+    files("many", 600, 2000);
+    write(&t.path("used/unrelated"), b"already here");
+    for (copy, (sources, destination)) in [
+        (&["few"][..], "new-few"),
+        (&["many"], "new-many"),
+        // Files of several sources wait for the whole plan.
+        (&["few", "other"], "new-both"),
+        // A destination in use can still get only new files.
+        (&["few"], "used"),
+        (&["many"], "used"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            workers_after_slow_reads(&t, copy, sources, destination),
+            Some(16),
+            "{sources:?} into {destination}"
+        );
+        for source in sources {
+            for directory in 0..8 {
+                let directory = format!("{source}{directory}");
+                assert_same_tree(
+                    &t.path(source).join(&directory),
+                    &t.path(destination).join(&directory),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn network_destinations_keep_remembered_starting_counts() {
