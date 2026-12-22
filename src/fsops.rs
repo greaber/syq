@@ -2160,6 +2160,22 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
+    /// Require an exact regular file at registration and recheck its
+    /// identity at scan time, as for an individual scan.
+    pub(crate) fn scan_registered_file(&self, source: &RegisteredPath) -> Result<Entry> {
+        let scan = self
+            .source_scan_root(Some(source))?
+            .context("file scan requires a registered source")?;
+        let expected = scan
+            .expected_leaf
+            .as_ref()
+            .filter(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
+            .context("file scan requires an exact regular file selection")?;
+        let (_, entry) =
+            crate::scan::read_selected_root(&scan.root, &scan.relative, Some(expected))?;
+        Ok(entry)
+    }
+
     /// A destination mutation needs an authority before it may touch the
     /// filesystem: the directory a control connection registered with
     /// `AnchorDestination`, the registered root a destination worker was
@@ -2482,6 +2498,7 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
+            Request::ScanFiles(_) => bail!("file scans require a source session"),
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
                 for path in paths {
