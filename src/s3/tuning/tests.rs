@@ -503,6 +503,8 @@ enum Limit {
     OneIn(usize),
     /// Everything until a time in seconds.
     DownUntil(f64),
+    /// At once, but others wait this many seconds before they are refused.
+    Queue(usize, u64),
 }
 struct Limiter {
     limit: Limit,
@@ -541,6 +543,7 @@ impl Limiter {
             }
             Limit::OneIn(count) => !self.seen.is_multiple_of(count),
             Limit::DownUntil(seconds) => (now - self.start).as_secs_f64() >= seconds,
+            Limit::Queue(most, _) => self.busy < most,
         }
     }
 }
@@ -584,8 +587,11 @@ async fn copy(files: usize, limit: usize, took: Duration, service: Limit) -> Cop
                     limiter.busy += usize::from(accepted);
                     accepted
                 };
-                let round_trip = Duration::from_millis(25);
-                tokio::time::sleep(if accepted { took } else { round_trip }).await;
+                let refusal = match service {
+                    Limit::Queue(_, seconds) => Duration::from_secs(seconds),
+                    _ => ROUND_TRIP,
+                };
+                tokio::time::sleep(if accepted { took } else { refusal }).await;
                 if accepted {
                     limiter.lock().unwrap().busy -= 1;
                     answer(&permit, 200);
@@ -717,6 +723,17 @@ async fn long_requests_do_not_hold_the_limit_down_after_an_outage() {
     assert!(copied.seconds < 60.0 + 20.0, "{copied:?}");
 }
 
+/// Nor must they flood a service that keeps requests in a queue and refuses
+/// them only after a while.
+#[tokio::test(start_paused = true)]
+async fn long_requests_are_not_lost_to_late_refusals() {
+    let copied = copy(100, 32, Duration::from_secs(5), Limit::Queue(4, 10)).await;
+    assert_eq!(copied.failed, 0);
+    // The best is 125 s.
+    assert!(copied.seconds < 150.0, "{copied:?}");
+    assert!(copied.refused < 100, "{copied:?}");
+}
+
 /// A second refusal ends such a request, so it does not go early even after
 /// others were accepted.
 #[tokio::test(start_paused = true)]
@@ -751,22 +768,56 @@ async fn a_last_attempt_waits_out_its_backoff() {
     }
 }
 
-/// However early a request went again, it gives up no sooner than it would
-/// have alone.
+/// Nor does the time it waited, once it has a place there.
+#[tokio::test(start_paused = true)]
+async fn time_spent_waiting_for_a_shared_ceiling_does_not_count_as_accepted() {
+    let shared = Arc::new(tokio::sync::Semaphore::new(2));
+    let (a, b) = (new_budget(None, Some(2)), new_budget(None, Some(2)));
+    a.share(shared.clone());
+    b.share(shared.clone());
+    let request = a.acquire().await;
+    let start = Instant::now();
+    answer(&request, 503);
+    let others = [b.acquire().await, b.acquire().await];
+    let request = back_off(request, Duration::from_secs(1));
+    // The clock looks every second, so just before that both places are free.
+    tokio::time::sleep(Duration::from_millis(3990)).await;
+    drop(others);
+    let request = request.await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(4));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    answer(&request, 503);
+    // Nothing was accepted, so its own backoff counts.
+    let start = Instant::now();
+    drop(back_off(request, Duration::from_secs(3)).await.unwrap());
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
+}
+
+/// However early a request went again, and whatever fails it last, it gives up
+/// no sooner than it would have alone.
 #[tokio::test(start_paused = true)]
 async fn a_last_attempt_makes_up_for_the_time_saved() {
-    let budget = Arc::new(Budget::new(None, None).retries(4));
-    budget.configure(8, 4096, false);
-    let mut request = budget.acquire().await;
-    let _others = accept_others(&budget);
-    let start = Instant::now();
-    for left in (0..4).rev() {
-        tokio::time::sleep(ROUND_TRIP).await;
-        answer(&request, 503);
-        request = back_off(request, Duration::from_secs(5)).await.unwrap();
+    let seconds = Duration::from_secs;
+    for (last, asked, expected) in [(503, 0, 20.0), (503, 8, 23.0), (500, 0, 20.0)] {
+        let budget = Arc::new(Budget::new(None, None).retries(4));
+        budget.configure(8, 4096, false);
+        let mut request = budget.acquire().await;
+        let _others = accept_others(&budget);
+        let start = Instant::now();
+        for _ in 0..3 {
+            tokio::time::sleep(ROUND_TRIP).await;
+            answer(&request, 503);
+            request = back_off(request, seconds(5)).await.unwrap();
+        }
+        assert!(start.elapsed() < seconds(1));
+        // As the SDK does it.
+        let failure = async {
+            attempted(Some(last), seconds(asked));
+            super::back_off(seconds(5)).await;
+        };
+        request.run(failure).await;
         let waited = start.elapsed().as_secs_f64();
-        let expected = if left > 0 { 0.0..1.0 } else { 20.0..21.0 };
-        assert!(expected.contains(&waited), "{waited}, {left} left");
+        assert!((expected..expected + 1.0).contains(&waited), "{waited}");
     }
 }
 

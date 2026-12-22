@@ -644,8 +644,9 @@ impl State {
             return;
         };
         let current = place.generation == self.generation;
-        let jitter = super::retry::jitter();
-        let change = pressure.answered(refused, current, self.active, jitter, now);
+        let took = now.saturating_duration_since(place.since);
+        let jitter = super::retry::jitter;
+        let change = pressure.answered(refused, current, self.active, took, jitter, now);
         self.apply(change, now);
     }
     /// Take over a change `pressure` made to the limit.
@@ -803,15 +804,15 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
 /// Wait `delay` before the SDK sends the current request again. One the
 /// service refused gives its slot up and waits for its turn.
 pub(super) fn back_off(delay: Duration) -> impl Future<Output = ()> + Send + Sync {
-    // The SDK also sleeps for its timeouts, during an attempt.
-    let refused = CURRENT
-        .try_with(Arc::clone)
-        .ok()
-        .filter(|turn| turn.refused());
+    let turn = CURRENT.try_with(Arc::clone).ok();
+    let refused = turn.as_ref().is_some_and(|turn| turn.refused());
+    // The SDK also sleeps for its timeouts, during an attempt. Nothing is
+    // owed any more then.
+    let owed = turn.as_ref().filter(|_| !refused).map(|turn| turn.owed());
     async move {
-        match refused {
-            Some(turn) => turn.back_off(delay).await,
-            None => tokio::time::sleep(delay).await,
+        match turn {
+            Some(turn) if refused => turn.back_off(delay).await,
+            _ => tokio::time::sleep(delay + owed.unwrap_or_default()).await,
         }
     }
 }
@@ -866,7 +867,7 @@ impl Permit {
             let answered = std::mem::take(&mut place.accepted);
             place.retries = place.retries.saturating_sub(answered.into());
         }
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(delay + self.turn.owed()).await;
     }
 }
 impl Drop for Permit {
@@ -878,6 +879,16 @@ impl Drop for Permit {
 impl Turn {
     fn refused(&self) -> bool {
         matches!(self.place.lock().unwrap().status, Status::Refused { .. })
+    }
+    /// How much longer to back off. A last attempt makes up for the time that
+    /// earlier ones saved, so that no request gives up sooner than it would
+    /// have alone.
+    fn owed(&self) -> Duration {
+        let mut place = self.place.lock().unwrap();
+        match place.retries {
+            0 => std::mem::take(&mut place.saved),
+            _ => Duration::ZERO,
+        }
     }
     /// Count the request as in flight again if it was refused and is sent
     /// without a turn, as when a copy that was cancelled cleans up.
@@ -905,15 +916,9 @@ impl Turn {
                 self.0.resume();
             }
         }
-        let due = {
-            let mut place = self.place.lock().unwrap();
-            let saved = match place.retries {
-                0 => std::mem::take(&mut place.saved),
-                _ => Duration::ZERO,
-            };
-            // The SDK heeds the time a service names only with HTTP 429.
-            (Instant::now() + delay + saved).max(place.until)
-        };
+        // The SDK heeds the time a service names only with HTTP 429.
+        let until = self.place.lock().unwrap().until;
+        let due = (Instant::now() + delay).max(until) + self.owed();
         let in_line = InLine(self);
         self.budget.line_up(self, false);
         tokio::select! {
@@ -928,10 +933,19 @@ impl Turn {
             }
         }
         drop(in_line);
+        self.enter_shared().await;
+    }
+    /// Wait for a place within the ceiling shared with another budget, if
+    /// there is one. Only then is the request sent.
+    async fn enter_shared(&self) {
         if let Some(shared) = self.budget.shared().await {
+            let mut state = self.budget.state.lock().unwrap();
             let mut place = self.place.lock().unwrap();
             place.shared = Some(shared);
             place.since = Instant::now();
+            if let Some(pressure) = &mut state.pressure {
+                pressure.quiet_from(place.since);
+            }
         }
     }
 }
@@ -1017,10 +1031,11 @@ impl Budget {
     fn publish(&self, state: &mut std::sync::MutexGuard<'_, State>, before: usize, now: Instant) {
         if state.pressure.is_some() || state.refused > 0 {
             state.hand_out(now);
-            self.pass_on(state, now);
         }
         if state.pressure.is_none() && state.limit > before {
             self.changed.notify_waiters();
+        } else {
+            self.pass_on(state, now);
         }
         let room = state.limit + state.refused;
         if state.room != room {
@@ -1033,8 +1048,9 @@ impl Budget {
             }
         }
     }
-    /// Wake a new request if one may be sent, which then wakes the next. While
-    /// the service refuses some, only a few of perhaps thousands may go.
+    /// Wake a new request if one may be sent, which then wakes the next. Most
+    /// often there is room for one or a few of perhaps thousands. Waking them
+    /// all would make them compete for it.
     fn pass_on(&self, state: &State, now: Instant) {
         if state.admits(now) {
             self.changed.notify_one();
@@ -1105,11 +1121,7 @@ impl Budget {
             }),
             bytes: 0,
         };
-        if let Some(shared) = self.shared().await {
-            let mut place = permit.turn.place.lock().unwrap();
-            place.shared = Some(shared);
-            place.since = Instant::now();
-        }
+        permit.turn.enter_shared().await;
         permit
     }
     /// The service refused `turn`'s request, and asked it to `wait` that long,
@@ -1184,11 +1196,6 @@ impl Budget {
             state.refused -= 1;
         }
         drop(place);
-        if state.pressure.is_none() {
-            // One completion frees one slot. Waking the entire queue makes every
-            // waiting request compete for that slot; growth wakes them all.
-            self.changed.notify_one();
-        }
         self.publish(&mut state, before, now);
     }
     /// End pauses and quiet rounds, which no answer does, for as long as the
