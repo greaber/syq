@@ -726,6 +726,37 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     output.finish().await.unwrap();
 }
 
+#[tokio::test]
+async fn response_read_errors_are_distinct_from_file_and_request_errors() {
+    use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
+    use std::io::{Error, ErrorKind};
+    let classify = |error: anyhow::Error| failure_details(&error).unwrap();
+    // Read through the same adapter as the direct writer. It wraps the
+    // SDK byte stream error inside an io::Error.
+    let mut body = ByteStream::new(SdkBody::taken()).into_async_read();
+    let error = body.read(&mut [0]).await.unwrap_err();
+    assert_eq!(classify(error.into()), ("transport", "yes", None));
+    assert_eq!(
+        classify(Error::from(ErrorKind::PermissionDenied).into()),
+        ("io", "unknown", Some("permission_denied"))
+    );
+    let reset = ConnectorError::io(Box::new(Error::from(ErrorKind::ConnectionReset)));
+    let denied =
+        crate::s3::retry::Permanent::connector(anyhow::anyhow!("storage authorization expired"));
+    for (failure, retry) in [(reset, "unknown"), (denied, "no")] {
+        let error = client::get_error(SdkError::dispatch_failure(failure));
+        assert_eq!(classify(error), ("transport", retry, None));
+    }
+    let source = crate::s3::file_body::ReadFailure(Error::from(ErrorKind::PermissionDenied));
+    let failure = SdkError::dispatch_failure(ConnectorError::io(Box::new(source)));
+    assert_eq!(
+        classify(client::put_error(failure)),
+        ("io", "unknown", Some("permission_denied"))
+    );
+    let error = client::put_error(SdkError::construction_failure("invalid request"));
+    assert_eq!(classify(error), ("usage", "no", Some("invalid_input")));
+}
+
 /// A GET that fails in a way no resend can fix, such as an expired storage
 /// authorization, ends at once; a reset connection is still retried.
 #[tokio::test(start_paused = true)]

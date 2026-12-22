@@ -642,11 +642,7 @@ pub(super) fn separate_key(options: &Options, key: &str) -> Option<String> {
     ))
 }
 
-/// Service errors carry the provider's code even when there is no HTTP status.
-pub(super) fn service_error<'a>(
-    options: &Options,
-    error: &'a anyhow::Error,
-) -> Option<(&'static str, String, Option<&'a str>)> {
+pub(super) fn explain_error(args: &Args, error: &anyhow::Error) {
     use aws_sdk_s3::{
         error::ProvideErrorMetadata,
         operation::{
@@ -657,6 +653,13 @@ pub(super) fn service_error<'a>(
             upload_part_copy::UploadPartCopyError,
         },
     };
+    let options = args.storage.options.as_ref().unwrap();
+    if let Some(ObjectAtPrefix(key)) = error.downcast_ref::<ObjectAtPrefix>() {
+        if let Some(split) = separate_key(options, key) {
+            crate::output::diagnostic!("syq: The path in --from selects a prefix. To select this object, use --from {split}");
+        }
+        return;
+    }
     let destination = format!("{}://{}", options.prefix, options.bucket);
     let (operation, endpoint, code) = if let Some(e) = error.downcast_ref::<PutObjectError>() {
         ("upload to", destination, e.code())
@@ -678,7 +681,7 @@ pub(super) fn service_error<'a>(
         } else if let Some(e) = error.downcast_ref::<UploadPartCopyError>() {
             ("copy part", e.code())
         } else {
-            return None;
+            return;
         };
         let endpoint = if options.route.between_buckets() {
             format!("{} → {destination}", source_host(options))
@@ -686,20 +689,6 @@ pub(super) fn service_error<'a>(
             destination
         };
         (operation, endpoint, code)
-    };
-    Some((operation, endpoint, code))
-}
-
-pub(super) fn explain_error(args: &Args, error: &anyhow::Error) {
-    let options = args.storage.options.as_ref().unwrap();
-    if let Some(ObjectAtPrefix(key)) = error.downcast_ref::<ObjectAtPrefix>() {
-        if let Some(split) = separate_key(options, key) {
-            crate::output::diagnostic!("syq: The path in --from selects a prefix. To select this object, use --from {split}");
-        }
-        return;
-    }
-    let Some((operation, endpoint, code)) = service_error(options, error) else {
-        return;
     };
     let reason = match code {
         Some("NoSuchBucket") => "bucket does not exist",

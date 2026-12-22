@@ -370,7 +370,7 @@ impl Prepared {
                             .config_override(super::client::long_response_timeouts())
                             .send()
                             .await
-                            .map_err(copy_error)?;
+                            .map_err(|error| copy_error(error, true))?;
                         let part = CompletedPart::builder()
                             .part_number(number)
                             .e_tag(
@@ -433,6 +433,10 @@ impl Prepared {
 
 /// Send a single CopyObject with exactly the described headers.
 async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result<()> {
+    // If both ends have preconditions, a 412 could be a destination
+    // policy refusal. Only identify a changed source when unambiguous.
+    let source_only =
+        !request.headers.contains_key("if-none-match") && !request.headers.contains_key("if-match");
     client
         .copy_object()
         .bucket(bucket)
@@ -448,12 +452,12 @@ async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result
         })
         .send()
         .await
-        .map_err(copy_error)?;
+        .map_err(|error| copy_error(error, source_only))?;
     Ok(())
 }
 
 /// A copy cannot read an archived source until it is restored.
-fn copy_error<E>(error: aws_sdk_s3::error::SdkError<E>) -> anyhow::Error
+fn copy_error<E>(error: aws_sdk_s3::error::SdkError<E>, source_only: bool) -> anyhow::Error
 where
     E: aws_sdk_s3::error::ProvideErrorMetadata
         + aws_smithy_runtime_api::client::result::CreateUnhandledError
@@ -465,7 +469,12 @@ where
     if super::client::archived(&error) {
         return super::client::Archived.into();
     }
-    client::request_error("S3 server-side copy", error)
+    let mut detail = client::failure("S3 server-side copy", &error);
+    if source_only && detail.classification == ("conflict", "no", None) {
+        // A fresh run can re-read the source ETag.
+        detail.classification = ("conflict", "unknown", None);
+    }
+    anyhow::Error::new(error.into_service_error()).context(detail)
 }
 
 #[cfg(test)]

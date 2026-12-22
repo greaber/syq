@@ -1090,7 +1090,7 @@ impl Engine {
                     "S3 {}: {error:#}",
                     crate::output::display_name(dst.as_bytes())
                 );
-                let (class, retryable, os_kind) = match failure_details(&self.options, error) {
+                let (class, retryable, os_kind) = match failure_details(error) {
                     Some((class, retryable, os_kind)) => (class, Some(retryable), os_kind),
                     None => ("transport", None, None),
                 };
@@ -4502,37 +4502,22 @@ impl std::error::Error for Resized {}
 
 /// Only offer a retry when we can identify the failure. A counted error
 /// and its operation record must agree, including for a bodyless response.
-pub(super) fn failure_details(
-    options: &Options,
-    error: &anyhow::Error,
-) -> Option<client::FailureClassification> {
+pub(super) fn failure_details(error: &anyhow::Error) -> Option<client::FailureClassification> {
     if super::state::blocked(error) {
         return Some(("conflict", "no", None));
     }
-    let status = error
-        .downcast_ref::<client::RequestFailure>()
-        .and_then(|e| e.status);
-    let service = report::service_error(options, error);
-    if service.is_some() || status.is_some() {
-        let code = service.and_then(|(_, _, code)| code);
-        if code == Some("NoSuchKey") || (code.is_none() && status == Some(404)) {
-            return Some(("io", "unknown", Some("not_found")));
-        }
-        if status == Some(412) || code == Some("PreconditionFailed") {
-            return Some(("conflict", "no", None));
-        }
-        if status == Some(409) || code == Some("ConditionalRequestConflict") {
-            return Some(("conflict", "unknown", None));
-        }
-        if matches!(code, Some("InvalidToken" | "ExpiredToken")) {
-            return Some(("io", "no", Some("permission_denied")));
-        }
-        return Some(client::failure_classification(code, status));
+    if let Some(request) = error.downcast_ref::<client::RequestFailure>() {
+        return Some(request.classification);
     }
-    // A disconnected response body may carry an underlying io::Error.
-    // Classify it before looking for local filesystem errors.
+    // The direct writer reads through ByteStream::into_async_read, which
+    // wraps the same network failure in io::Error.
+    use aws_smithy_types::byte_stream::error::Error as StreamError;
     if error.is::<client::BodyStalled>()
-        || error.is::<aws_smithy_types::byte_stream::error::Error>()
+        || error.is::<StreamError>()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<StreamError>())
     {
         return Some(("transport", "yes", None));
     }

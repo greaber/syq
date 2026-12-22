@@ -2197,6 +2197,7 @@ fn serve(
     if method == "GET" {
         if let Some((status, body)) = match fault {
             "single-get-denied" => Some((403, &b""[..])),
+            "single-get-missing" => Some((404, &b""[..])),
             "single-get-timeout" => Some((408, &b""[..])),
             "single-get-conflict" => Some((409, &b""[..])),
             "single-get-throttle-always" => Some((429, &b""[..])),
@@ -4738,6 +4739,7 @@ fn s3_mapping_get_failures_have_matching_retry_details() {
     for (fault, class, os, retry, count) in [
         ("single-get-throttle-once", "transport", None, "yes", 1),
         ("single-get-timeout", "transport", None, "yes", 2),
+        ("single-get-missing", "io", Some("not_found"), "unknown", 2),
         ("single-get-conflict", "conflict", None, "unknown", 2),
         (
             "single-get-denied",
@@ -6686,6 +6688,41 @@ fn server_copy_rejects_content_hash_options_before_requests() {
         assert!(text.contains("stay server-side"), "{option}: {text}");
     }
     assert_eq!(server.requests.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn server_copy_source_preconditions_allow_fresh_inspection() {
+    for fault in ["server-copy-fails", "server-copy-multipart-fails"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let output = server.cp(
+            temp.path(),
+            &[
+                "--from",
+                "s3://source",
+                "original",
+                "--to",
+                "s3://destination",
+                "--as",
+                "copied",
+                "--results",
+                "results.jsonl",
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "{fault}: {}",
+            output_text(&output)
+        );
+        let records = parsed_results(temp.path());
+        let failed = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failed["class"], "conflict", "{fault}: {records:?}");
+        assert_eq!(failed["retryable"], "unknown", "{fault}: {records:?}");
+    }
 }
 
 #[test]

@@ -412,8 +412,9 @@ pub(super) fn failure_classification(
 #[derive(Debug)]
 pub(super) struct RequestFailure {
     operation: String,
-    pub(super) status: Option<u16>,
+    status: Option<u16>,
     region: Option<String>,
+    pub(super) classification: FailureClassification,
 }
 impl RequestFailure {
     pub(super) fn region_mismatch(&self) -> bool {
@@ -428,6 +429,7 @@ impl RequestFailure {
             operation: operation.into(),
             status: Some(403),
             region: None,
+            classification: failure_classification(None, Some(403)),
         }
     }
 }
@@ -447,18 +449,60 @@ impl std::fmt::Display for RequestFailure {
     }
 }
 
+/// Classify at the request boundary. Once the SDK converts the error it
+/// can lose the status, and a local upload read can look like a network error.
+fn request_classification<E: aws_sdk_s3::error::ProvideErrorMetadata>(
+    error: &aws_sdk_s3::error::SdkError<E>,
+    status: Option<u16>,
+) -> FailureClassification {
+    use aws_sdk_s3::error::SdkError;
+    if let SdkError::DispatchFailure(failure) = error {
+        if let Some(read) = failure
+            .as_connector_error()
+            .into_iter()
+            .flat_map(super::retry::causes)
+            .find_map(|cause| cause.downcast_ref::<super::file_body::ReadFailure>())
+        {
+            return ("io", "unknown", Some(crate::transfer::io_os_kind(&read.0)));
+        }
+    }
+    if matches!(error, SdkError::ConstructionFailure(_)) {
+        return ("usage", "no", Some("invalid_input"));
+    }
+    if super::retry::permanent(error) {
+        return ("transport", "no", None);
+    }
+    let code = error.as_service_error().and_then(|e| e.code());
+    // The SDK supplies NotFound for a 404 with no error body.
+    if matches!(code, Some("NoSuchKey" | "NotFound")) || (code.is_none() && status == Some(404)) {
+        return ("io", "unknown", Some("not_found"));
+    }
+    if status == Some(412) || code == Some("PreconditionFailed") {
+        return ("conflict", "no", None);
+    }
+    if status == Some(409) || code == Some("ConditionalRequestConflict") {
+        return ("conflict", "unknown", None);
+    }
+    if matches!(
+        code,
+        Some("InvalidToken" | "ExpiredToken" | "TokenRefreshRequired")
+    ) {
+        return ("io", "no", Some("permission_denied"));
+    }
+    failure_classification(code, status)
+}
+
 /// Preserve structured region information for the two-endpoint copy diagnostic.
-pub(super) fn failure<E>(
+pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
     operation: &str,
-    error: &aws_sdk_s3::error::SdkError<
-        E,
-        aws_smithy_runtime_api::client::orchestrator::HttpResponse,
-    >,
+    error: &aws_sdk_s3::error::SdkError<E>,
 ) -> RequestFailure {
+    let status = error.raw_response().map(|r| r.status().as_u16());
     RequestFailure {
         operation: operation.into(),
-        status: error.raw_response().map(|r| r.status().as_u16()),
+        status,
         region: response_region(error.raw_response()),
+        classification: request_classification(error, status),
     }
 }
 
@@ -469,7 +513,8 @@ pub(super) fn request_error<E>(
     error: aws_sdk_s3::error::SdkError<E>,
 ) -> anyhow::Error
 where
-    E: aws_smithy_runtime_api::client::result::CreateUnhandledError
+    E: aws_sdk_s3::error::ProvideErrorMetadata
+        + aws_smithy_runtime_api::client::result::CreateUnhandledError
         + std::error::Error
         + Send
         + Sync
@@ -1812,6 +1857,36 @@ fn merge_metadata_encryption(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resumed_upload_refusals_keep_the_provider_code() {
+        use aws_sdk_s3::{
+            error::SdkError,
+            operation::{
+                abort_multipart_upload::AbortMultipartUploadError, list_parts::ListPartsError,
+            },
+        };
+        use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+        use aws_smithy_types::{body::SdkBody, error::ErrorMetadata};
+
+        let response = || HttpResponse::new(400.try_into().unwrap(), SdkBody::empty());
+        let list = ListPartsError::generic(ErrorMetadata::builder().code("ExpiredToken").build());
+        let abort = AbortMultipartUploadError::generic(
+            ErrorMetadata::builder().code("InvalidToken").build(),
+        );
+        for error in [
+            super::request_error("S3 ListParts", SdkError::service_error(list, response())),
+            super::request_error(
+                "S3 AbortMultipartUpload",
+                SdkError::service_error(abort, response()),
+            ),
+        ] {
+            assert_eq!(
+                crate::s3::transfer::failure_details(&error),
+                Some(("io", "no", Some("permission_denied")))
+            );
+        }
+    }
+
     #[test]
     fn archived_source_restore_status() {
         use super::{archive_message, restore_status, RestoreStatus};
