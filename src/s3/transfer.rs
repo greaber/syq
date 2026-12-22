@@ -1824,14 +1824,11 @@ impl Engine {
         let whole_algorithm = requested_algorithm.unwrap_or(HashAlgorithm::Blake3);
         // A protected existing object can only match, conflict or need a
         // metadata update. None of those sends a file body.
-        let may_send_body = !self.args.dry_run && !protected_existing;
-        let part_checksums = upload_hashes::part_checksum(
-            algorithm,
-            self.content_md5.load(Relaxed),
-            may_send_body,
-            whole_algorithm,
-            part_size,
-        );
+        let checksums = upload_hashes::PartChecksums {
+            request: algorithm,
+            content_md5: self.content_md5.load(Relaxed),
+            may_send_body: !self.args.dry_run && !protected_existing,
+        };
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
         let reservation = if self.authorization.is_none()
@@ -1856,7 +1853,7 @@ impl Engine {
                 return Ok((
                     upload_hashes::bytes(
                         held.chunks(),
-                        part_checksums,
+                        checksums.needed(whole_algorithm, part_size),
                         whole_algorithm,
                         comparison_algorithm,
                     ),
@@ -1871,7 +1868,7 @@ impl Engine {
                 return Ok((
                     upload_hashes::bytes(
                         held.chunks(),
-                        part_checksums,
+                        checksums.needed(whole_algorithm, part_size),
                         whole_algorithm,
                         comparison_algorithm,
                     ),
@@ -1882,8 +1879,7 @@ impl Engine {
                 &source_clone,
                 &file,
                 part_size,
-                algorithm,
-                part_checksums,
+                checksums,
                 whole_algorithm,
                 comparison_algorithm,
             )?;

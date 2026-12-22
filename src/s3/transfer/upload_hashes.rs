@@ -16,27 +16,35 @@ struct PartHashes {
     blake3: Option<[u8; 32]>,
 }
 
-/// Prepare Content-MD5 during the hashing read if the upload might use
-/// it. Keep delegated request checksums and the same source checks even
-/// for a comparison. With aligned BLAKE3 parts, the tree alone
-/// retains the per-part checks and final pathname check.
-pub(super) fn part_checksum(
-    request: Algorithm,
-    content_md5: bool,
-    may_send_body: bool,
-    whole: HashAlgorithm,
-    part_size: u64,
-) -> Algorithm {
-    if request != Algorithm::None || !content_md5 {
-        return request;
+#[derive(Clone, Copy)]
+pub(super) struct PartChecksums {
+    pub request: Algorithm,
+    pub content_md5: bool,
+    pub may_send_body: bool,
+}
+
+impl PartChecksums {
+    fn for_upload(self) -> Algorithm {
+        if self.request == Algorithm::None && self.content_md5 {
+            Algorithm::Md5
+        } else {
+            self.request
+        }
     }
-    if !may_send_body
-        && whole == HashAlgorithm::Blake3
-        && part_size.is_multiple_of(blake3::CHUNK_LEN as u64)
-    {
-        return Algorithm::None;
+
+    /// Keep delegated checksums and source checks even for a comparison.
+    /// With aligned BLAKE3 parts, the tree alone retains the per-part
+    /// checks and final pathname check.
+    pub(super) fn needed(self, whole: HashAlgorithm, part_size: u64) -> Algorithm {
+        if !self.may_send_body
+            && whole == HashAlgorithm::Blake3
+            && part_size.is_multiple_of(blake3::CHUNK_LEN as u64)
+        {
+            self.request
+        } else {
+            self.for_upload()
+        }
     }
-    Algorithm::Md5
 }
 
 /// Hashes of contents already in memory, as consecutive chunks. They form a
@@ -81,8 +89,7 @@ pub(super) fn file(
     source: &super::Source,
     file: &std::fs::File,
     part_size: u64,
-    request: Algorithm,
-    part_checksums: Algorithm,
+    checksums: PartChecksums,
     whole: HashAlgorithm,
     comparison: Option<ComparisonAlgorithm>,
 ) -> Result<Hashes> {
@@ -97,12 +104,23 @@ pub(super) fn file(
             Ok(())
         })
     };
-    debug_assert!(request == Algorithm::None || request == part_checksums);
+    let part_checksums = checksums.needed(whole, part_size);
     let read = || ranges(size, part_size, part_checksums, whole, comparison, open);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    match batch::mode(size, part_size, request, part_checksums, whole, comparison) {
+    // Keep the upload reader's read-ahead on cold files even when a
+    // comparison can omit the MD5 calculations.
+    match batch::mode(
+        size,
+        part_size,
+        checksums.request,
+        checksums.for_upload(),
+        whole,
+        comparison,
+    ) {
         Some(batch::Mode::BatchMd5) => {
-            if let Some(plan) = batch::for_file(file, size, part_size) {
+            if let Some(plan) =
+                batch::for_file(file, size, part_size, part_checksums == Algorithm::Md5)
+            {
                 return batch::hash(size, part_size, plan, comparison.is_some(), open);
             }
         }
@@ -315,17 +333,26 @@ mod tests {
     fn comparisons_can_omit_only_the_unused_content_md5() {
         let blake = HashAlgorithm::Blake3;
         let part = 16 << 20;
+        let policy = |request, content_md5, may_send_body| PartChecksums {
+            request,
+            content_md5,
+            may_send_body,
+        };
         let ordinary =
-            |sends, whole, size| part_checksum(Algorithm::None, true, sends, whole, size);
+            |sends, whole, size| policy(Algorithm::None, true, sends).needed(whole, size);
+        assert_eq!(
+            policy(Algorithm::None, true, false).for_upload(),
+            Algorithm::Md5
+        );
         assert_eq!(ordinary(false, blake, part), Algorithm::None);
         assert_eq!(ordinary(true, blake, part), Algorithm::Md5);
         assert_eq!(ordinary(false, blake, part + 1), Algorithm::Md5);
         assert_eq!(ordinary(false, HashAlgorithm::Sha256, part), Algorithm::Md5);
         for request in [Algorithm::Md5, Algorithm::Sha256] {
-            assert_eq!(part_checksum(request, true, false, blake, part), request);
+            assert_eq!(policy(request, true, false).needed(blake, part), request);
         }
         assert_eq!(
-            part_checksum(Algorithm::None, false, true, blake, part),
+            policy(Algorithm::None, false, true).needed(blake, part),
             Algorithm::None
         );
     }
