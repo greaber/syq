@@ -1,7 +1,7 @@
 use super::{
     checksum::Algorithm,
     outage::Outage,
-    tuning::{answered, Budget},
+    tuning::{attempted, Budget},
     upload_send::Upload,
 };
 use crate::dst::{run, Events, Sim};
@@ -135,46 +135,37 @@ async fn service(sim: &mut Sim) {
             let status = codes.get(n).copied().unwrap_or(200);
             async move {
                 // Deliver the signal the client's response interceptor does.
-                answered(status, false);
+                attempted(Some(status), Duration::ZERO);
                 Ok(reply)
             }
         }));
-        for n in 0..=retries {
-            sim.event(format_args!(
-                "attempt {n}/{retries} status={:?}",
-                codes.get(n as usize)
-            ));
-            let mut result = futures_util::poll!(&mut send);
-            // The stalled requests hold every slot that is left. After a few
-            // quiet seconds they no longer count as likely to be refused.
-            for _ in 0..3 {
-                if attempts.get() > n as usize {
-                    break;
-                }
-                tick(sim).await;
-                result = futures_util::poll!(&mut send);
+        let (mut seen, mut ticks) = (0, 0);
+        loop {
+            // The service may accept others in the same tick, which lets the
+            // request go again at once.
+            let result = futures_util::poll!(&mut send);
+            for n in std::mem::replace(&mut seen, attempts.get())..attempts.get() {
+                sim.event(format_args!(
+                    "attempt {n}/{retries} status={:?}",
+                    codes.get(n)
+                ));
             }
-            assert_eq!(attempts.get(), n as usize + 1);
             let limit = budget.limit();
             assert!((1..=ceiling).contains(&limit));
             lowest = lowest.min(limit);
-            if n == retries || n == failures {
-                let Poll::Ready(result) = result else {
-                    panic!("retry did not terminate")
-                };
+            if let Poll::Ready(result) = result {
                 assert_eq!(result.unwrap().is_err(), exhaust);
                 break;
             }
-            assert!(result.is_pending());
             // A new request never takes the slot of one still in flight.
-            assert_eq!(
-                budget.acquire().now_or_never().is_some(),
-                held.len() < budget.limit(),
-                "{} in flight",
-                held.len()
-            );
+            assert!(budget.acquire().now_or_never().is_none() || held.len() < limit);
+            // The stalled requests hold every slot that is left. The refused
+            // one goes when a quiet round tries one more, ever less often.
+            ticks += 1;
+            assert!(ticks < 64 * (retries + 1), "the request waits forever");
             tick(sim).await;
         }
+        assert_eq!(seen as u32, failures + u32::from(!exhaust));
     }
     assert!(lowest < before);
     drop(held);

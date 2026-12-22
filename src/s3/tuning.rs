@@ -28,18 +28,19 @@
 //! that are refused again and again grow long, while the service is kept busy
 //! by newer requests, and the copy would end up waiting for those few alone.
 //! Sending a refused request instead of a new one asks no more of the
-//! service. So a free slot goes to
+//! service. So a free slot goes to the first of
 //!
-//! - a refused request whose backoff has ended, before any new one. Its
-//!   backoff never ends later than it would have alone, but it then waits for
-//!   a slot;
+//! - a refused request whose backoff has ended. It ends no later than it would
+//!   have alone, but the request then waits for a slot;
 //! - a request that was refused before another was accepted, even if its
-//!   backoff has not ended. This is for requests refused by chance, up to
-//!   `EARLY_TURNS` times while most others were accepted. More refusals than
+//!   backoff has not ended, up to `EARLY_TURNS` times. More refusals than
 //!   that have to do with the request rather than with how many there are,
-//!   and need the longer backoffs, as does a service that names the time to
-//!   wait;
-//! - a new request, first only where a refusal is likely (`pressure::Next`).
+//!   and need the longer backoffs. So do a last attempt, and a service that
+//!   names the time to wait;
+//! - a new request.
+//!
+//! Where a refusal is likely, new requests go first, as they have all their
+//! retries left (`pressure::Next`).
 //!
 //! A window starts only once nearly all requests admitted before the last
 //! change have finished, so a change is never judged by the requests that
@@ -94,11 +95,11 @@ const UNCOVERED_WAIT: Duration = Duration::from_secs(30);
 /// Work credited to each request besides its bytes, for the fixed cost of a
 /// request, so that checks and small objects count as progress.
 const REQUEST_CREDIT: u64 = crate::tune::FILE_CREDIT;
-/// How often a request that chance refused may go again before its backoff
-/// ends. With fewer, an unlucky one or two of a thousand files sleep on after
-/// all others are done. The SDK's first five backoffs take 15 of the 65
-/// seconds that ten retries last on average, so a request with troubles of
-/// its own keeps most of its patience.
+/// How often a refused request may go again before its backoff ends. With
+/// fewer turns, one or two of a thousand files that were refused by chance
+/// sleep on after all others are done. The SDK's first five backoffs take 15
+/// of the 65 seconds that ten retries last on average, so a request with
+/// troubles of its own keeps most of its patience.
 const EARLY_TURNS: u32 = 5;
 
 /// The fastest control response at which an endpoint counts as far away, so
@@ -170,15 +171,14 @@ impl Tuning {
         } else {
             UPLOAD_BUFFER_BYTES
         };
-        let mut requests = Budget::new(
+        let requests = Budget::new(
             args.transfer.tuning_options.and_then(|t| t.s3_requests),
             args.transfer
                 .resource_limits
                 .as_ref()
                 .and_then(|limits| limits.s3_requests),
         );
-        requests.retries = options.retries;
-        let requests = Arc::new(requests);
+        let requests = Arc::new(requests.retries(options.retries));
         Self {
             control,
             reads: crate::s3::read_recovery::Recovery::default(),
@@ -559,12 +559,12 @@ struct State {
     new: usize,
     /// Refused requests that will be sent again.
     refused: usize,
-    /// What `Budget::room` holds.
-    room: usize,
     /// Those of them that may go in the next free slot, in order: the ones
     /// whose backoff has ended, and the ones that need not wait for that.
     due: VecDeque<Arc<Turn>>,
     early: VecDeque<Arc<Turn>>,
+    /// What `Budget::room` holds.
+    room: usize,
 }
 impl State {
     fn advance(&mut self, now: Instant) {
@@ -639,6 +639,11 @@ impl State {
             self.old = self.old.saturating_sub(1);
         }
     }
+    /// How many requests the service had at some time while it had the one
+    /// sent at `place`, with it.
+    fn together(&self, place: &Place) -> usize {
+        self.active + (self.left - place.left) as usize
+    }
     /// The most requests that may be in flight or refused at once.
     fn most(&self) -> usize {
         self.control.as_ref().map_or(self.limit, |c| c.max)
@@ -650,6 +655,7 @@ impl State {
             refused,
             current: place.generation == self.generation,
             in_flight: self.active,
+            together: self.together(place),
             took: now.saturating_duration_since(place.since),
         };
         if let Some(pressure) = &mut self.pressure {
@@ -698,21 +704,11 @@ impl State {
                 None if active < self.limit => Next::Refused,
                 None => Next::Nobody,
             };
-            // A request that has no retry left should not meet a likely
-            // refusal. It never gets a slot that is being tried, and while
-            // the limit is in doubt others go before it.
-            let pressure = self.pressure.as_ref();
-            let tried = pressure.is_some_and(|p| !p.mostly_refused());
-            let doubtful = pressure.is_some_and(Pressure::doubtful);
             let turn = match next {
                 Next::Nobody => None,
-                Next::Due => Self::take(&mut self.due, false),
+                Next::Due => self.due.pop_front(),
                 Next::New if new => None,
-                Next::New => self.take_refused(tried, now),
-                Next::Refused => match self.take_refused(doubtful, now) {
-                    None if !new => self.take_refused(false, now),
-                    turn => turn,
-                },
+                Next::New | Next::Refused => self.next_refused(now),
             };
             let Some(turn) = turn else {
                 if new && matches!(next, Next::New | Next::Refused) {
@@ -727,28 +723,27 @@ impl State {
         }
     }
     /// The first request in line whose backoff has ended, or else the first
-    /// that need not wait for that. With `spare`, only one that can be refused
-    /// once more.
-    fn take_refused(&mut self, spare: bool, now: Instant) -> Option<Arc<Turn>> {
-        if let Some(turn) = Self::take(&mut self.due, spare) {
+    /// that need not wait for that. These are in the order they were refused,
+    /// so if the first may not go yet, none may.
+    fn next_refused(&mut self, now: Instant) -> Option<Arc<Turn>> {
+        if let Some(turn) = self.due.pop_front() {
             return Some(turn);
         }
-        // They are in the order they were refused, so if the first may not go
-        // yet, none may.
-        let refused = self.early.front()?.place.lock().unwrap().since;
+        let mut place = self.early.front()?.place.lock().unwrap();
         let pressure = self.pressure.as_ref();
-        if pressure.is_some_and(|p| !p.accepting(refused, self.active, now)) {
+        if pressure.is_some_and(|p| !p.accepting(place.since, self.active, now)) {
             return None;
         }
-        Self::take(&mut self.early, spare)
-    }
-    fn take(line: &mut VecDeque<Arc<Turn>>, spare: bool) -> Option<Arc<Turn>> {
-        let first = |turn: &Arc<Turn>| !spare || turn.place.lock().unwrap().retries > 0;
-        line.remove(line.iter().position(first)?)
+        place.skipped += 1;
+        drop(place);
+        self.early.pop_front()
     }
     /// A request is in flight from now on.
     fn send(&mut self, place: &mut Place, now: Instant) {
         self.advance(now);
+        if let Some(pressure) = self.pressure.as_mut().filter(|_| self.active == 0) {
+            pressure.resumed(now);
+        }
         self.active += 1;
         place.status = Status::Sent;
         place.accepted = false;
@@ -793,9 +788,11 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
-    /// Retries left, and how often it was refused while most were not.
+    /// Retries left after the next one, how often it went again before its
+    /// backoff ended, and until when the service asked it to wait.
     retries: u32,
-    chances: u32,
+    skipped: u32,
+    until: Instant,
     /// Its place within a ceiling shared with another budget, while in flight.
     shared: Option<OwnedSemaphorePermit>,
 }
@@ -815,14 +812,18 @@ tokio::task_local! {
     static CURRENT: Arc<Turn>;
 }
 
-/// Report a response to the request being made: whether the service refused
-/// it for want of room (HTTP 429 or 503), and then whether it said how long to
-/// wait. Requests that take no slot, such as listings, have no effect.
-pub(super) fn answered(status: u16, asked: bool) {
+/// Report the end of an attempt at the request being made: the status it was
+/// answered with, if it was, and how long the service asked to wait, if it did.
+/// HTTP 429 or 503 means that it refused the request for want of room.
+/// Requests that take no slot, such as listings, have no effect.
+pub(super) fn attempted(status: Option<u16>, wait: Duration) {
     let _ = CURRENT.try_with(|turn| match status {
-        429 | 503 => turn.budget.refuse(turn, asked),
+        Some(429 | 503) => turn.budget.refuse(turn, wait),
         status => {
-            turn.place.lock().unwrap().accepted = !super::outage::transient_status(status);
+            let failed = status.is_none_or(super::outage::transient_status);
+            let mut place = turn.place.lock().unwrap();
+            place.accepted = !failed;
+            place.retries = place.retries.saturating_sub(failed.into());
         }
     });
 }
@@ -876,7 +877,7 @@ impl Permit {
     ///
     /// A call's future takes kilobytes, so nothing here is `async`, which
     /// would keep it twice: once as an argument and once as what is awaited.
-    pub fn run<F: Future>(&self, call: F) -> impl Future<Output = F::Output> {
+    pub fn run<F: Future>(&self, call: F) -> impl Future<Output = F::Output> + use<'_, F> {
         self.turn.resume();
         CURRENT.scope(self.turn.clone(), call)
     }
@@ -903,6 +904,10 @@ impl Turn {
     /// Count the request as in flight again if it was refused and is sent
     /// without a turn, as when a copy that was cancelled cleans up.
     fn resume(self: &Arc<Self>) {
+        // Only the request's own task finds it refused.
+        if self.place.lock().unwrap().status == Status::Sent {
+            return;
+        }
         let mut state = self.budget.state.lock().unwrap();
         let mut place = self.place.lock().unwrap();
         if place.status == Status::Waiting {
@@ -922,7 +927,8 @@ impl Turn {
                 self.0.resume();
             }
         }
-        let due = Instant::now() + delay;
+        // The SDK heeds the time a service names only with HTTP 429.
+        let due = (Instant::now() + delay).max(self.place.lock().unwrap().until);
         let in_line = InLine(self);
         self.budget.line_up(self, false);
         tokio::select! {
@@ -934,7 +940,9 @@ impl Turn {
         }
         drop(in_line);
         if let Some(shared) = self.budget.shared().await {
-            self.place.lock().unwrap().shared = Some(shared);
+            let mut place = self.place.lock().unwrap();
+            place.shared = Some(shared);
+            place.since = Instant::now();
         }
     }
 }
@@ -974,6 +982,10 @@ impl Budget {
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
         }
+    }
+    /// Expect each request to be sent again up to `retries` times.
+    pub fn retries(self, retries: u32) -> Self {
+        Self { retries, ..self }
     }
     /// Admit requests only within `ceiling` as well, which other budgets
     /// may share.
@@ -1091,7 +1103,8 @@ impl Budget {
                         left: 0,
                         accepted: false,
                         retries: self.retries,
-                        chances: 0,
+                        skipped: 0,
+                        until: now,
                         shared: None,
                     };
                     state.send(&mut place, now);
@@ -1119,9 +1132,9 @@ impl Budget {
         }
         permit
     }
-    /// The service refused `turn`'s request as `asked`, which says how long to
-    /// wait, or without a word. It leaves its slot at once.
-    fn refuse(self: &Arc<Self>, turn: &Arc<Turn>, asked: bool) {
+    /// The service refused `turn`'s request, and asked it to `wait` that long,
+    /// if at all. The request leaves its slot at once.
+    fn refuse(self: &Arc<Self>, turn: &Arc<Turn>, wait: Duration) {
         // Sent again without a wait in between.
         turn.resume();
         let mut state = self.state.lock().unwrap();
@@ -1133,16 +1146,14 @@ impl Budget {
         control.window.start = None;
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
-        // The service had these at some time while it had this request.
-        let together = state.active + (state.left - place.left) as usize;
-        let pressure = state
+        let together = state.together(&place);
+        state
             .pressure
             .get_or_insert_with(|| Pressure::new(before, together, now));
-        let chance = !pressure.mostly_refused();
-        place.chances += u32::from(chance);
         place.retries = place.retries.saturating_sub(1);
+        place.until = now + wait;
         place.status = Status::Refused {
-            early: !asked && place.chances <= EARLY_TURNS,
+            early: wait.is_zero() && place.retries > 0 && place.skipped < EARLY_TURNS,
         };
         place.shared = None;
         state.refused += 1;
@@ -1179,16 +1190,17 @@ impl Budget {
     }
     fn release(&self, turn: &Turn, bytes: u64) {
         let mut state = self.state.lock().unwrap();
-        let place = turn.place.lock().unwrap();
+        let mut place = turn.place.lock().unwrap();
         let (now, before) = (Instant::now(), state.limit);
+        place.shared = None;
         if place.status == Status::Sent {
             state.advance(now);
             state.leave(place.generation);
             if place.accepted {
                 state.answered(false, &place, now);
-                if state.active == 0 && state.pressure.is_some() {
-                    self.paused.notify_one();
-                }
+            }
+            if state.active == 0 && state.pressure.is_some() {
+                self.paused.notify_one();
             }
             state.finished(now, place.since, bytes);
         } else {

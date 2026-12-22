@@ -1,4 +1,4 @@
-//! Bounded retries for parallel S3 work. Keep admission slots while backing off.
+//! Bounded retries for parallel S3 work.
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_runtime::client::retries::{RetryPartition, TokenBucket};
 use aws_smithy_runtime_api::{
@@ -10,7 +10,8 @@ use std::time::Duration;
 /// The SDK's shared retry quota can reject retries after just one attempt in a
 /// large batch, or after repeated throttling even at low concurrency. Bound work
 /// with the configured per-request attempts and existing admission/outage limits
-/// instead. A retry continues holding its caller's request slot during backoff.
+/// instead. A request keeps its slot while it backs off, unless the service
+/// refused it (see `tuning`).
 pub(super) fn partition() -> RetryPartition {
     RetryPartition::custom("syq-s3")
         .token_bucket(TokenBucket::unlimited())

@@ -154,7 +154,9 @@ async fn refuse_one(engine: &Engine) {
     for _ in 0..engine.tuning.request_limit() {
         held.push(engine.tuning.requests.acquire().await);
     }
-    held[0].run(async { tuning::answered(503, false) }).await;
+    held[0]
+        .run(async { tuning::attempted(Some(503), Duration::ZERO) })
+        .await;
 }
 
 #[tokio::test]

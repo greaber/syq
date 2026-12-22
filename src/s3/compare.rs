@@ -524,7 +524,7 @@ pub(crate) fn scan(
     let path = &args.native.locations[0].path;
     runtime.block_on(async {
         let outage = Arc::<super::outage::Outage>::default();
-        let budget = Arc::new(Budget::new(None, Some(64)));
+        let budget = Arc::new(Budget::new(None, Some(64)).retries(options.retries));
         let (client, note, _) = client::connect_authorized(
             &mut options,
             Arc::default(),

@@ -10,7 +10,7 @@ fn new_budget(fixed: Option<usize>, ceiling: Option<usize>) -> Arc<Budget> {
 /// response interceptor reports it.
 fn answer(permit: &Permit, status: u16) {
     permit
-        .run(async { answered(status, false) })
+        .run(async { attempted(Some(status), Duration::ZERO) })
         .now_or_never()
         .unwrap();
 }
@@ -317,13 +317,34 @@ async fn a_request_refused_time_and_again_waits_out_its_backoffs() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn early_turns_are_counted_while_most_requests_are_refused() {
+    let budget = new_budget(None, None);
+    budget.configure(8, 4096, false);
+    let (other, mut request) = (budget.acquire().await, budget.acquire().await);
+    answer(&request, 503);
+    // The service accepts one, and then nothing for a while.
+    answer(&other, 200);
+    drop(other);
+    let mut early = 0;
+    for _ in 0..8 {
+        let start = Instant::now();
+        request = back_off(request, Duration::from_secs(5)).await.unwrap();
+        early += u32::from(start.elapsed() < Duration::from_secs(1));
+        answer(&request, 503);
+    }
+    assert_eq!(early, EARLY_TURNS);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_service_that_names_the_time_to_wait_is_obeyed() {
     let budget = new_budget(None, None);
     budget.configure(2, 4096, false);
     let (hinted, accepted) = (budget.acquire().await, budget.acquire().await);
     let start = Instant::now();
-    hinted.run(async { answered(429, true) }).await;
-    let hinted = back_off(hinted, Duration::from_secs(2));
+    let wait = Duration::from_secs(2);
+    hinted.run(async { attempted(Some(503), wait) }).await;
+    // The caller may not know how long the service asked to wait.
+    let hinted = back_off(hinted, Duration::from_millis(50));
     answer(&accepted, 200);
     drop(accepted);
     // New requests go on meanwhile.
@@ -336,7 +357,7 @@ async fn a_service_that_names_the_time_to_wait_is_obeyed() {
     assert!(start.elapsed() < Duration::from_secs(1));
     assert!(!hinted.is_finished());
     drop(hinted.await.unwrap());
-    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    assert_eq!(start.elapsed(), wait);
 }
 
 #[tokio::test(start_paused = true)]
@@ -638,37 +659,99 @@ async fn long_requests_do_not_hold_the_limit_down_after_an_outage() {
     assert!(copied.seconds < 60.0 + 20.0, "{copied:?}");
 }
 
+/// A second refusal ends such a request, so it does not go early even after
+/// others were accepted.
 #[tokio::test(start_paused = true)]
-async fn a_last_attempt_waits_while_a_refusal_is_likely() {
-    let budget = Arc::new({
-        let mut budget = Budget::new(None, None);
-        budget.retries = 1;
-        budget
-    });
-    budget.configure(4, 64, false);
-    let mut held = Vec::new();
-    for _ in 0..4 {
-        held.push(budget.acquire().await);
+async fn a_last_attempt_waits_out_its_backoff() {
+    for (retries, before) in [(1, &[503][..]), (2, &[500, 503]), (2, &[503, 503])] {
+        let budget = Arc::new(Budget::new(None, None).retries(retries));
+        budget.configure(4, 64, false);
+        let request = budget.acquire().await;
+        for status in before {
+            answer(&request, *status);
+        }
+        let start = Instant::now();
+        let request = back_off(request, Duration::from_secs(1));
+        for _ in 0..8 {
+            let other = budget.acquire().await;
+            answer(&other, 200);
+            drop(other);
+            settle().await;
+        }
+        assert!(!request.is_finished());
+        drop(request.await.unwrap());
+        assert!(start.elapsed() >= Duration::from_secs(1));
     }
-    let refused = held.pop().unwrap();
-    answer(&refused, 503);
-    let refused = back_off(refused, Duration::from_secs(9));
-    let new = tokio::spawn({
-        let budget = budget.clone();
-        async move { budget.acquire().await }
-    });
-    settle().await;
-    // The service has just refused one. A new request can be refused again.
-    let accepted = held.pop().unwrap();
-    answer(&accepted, 200);
-    drop(accepted);
-    settle().await;
-    assert!(new.is_finished());
-    assert!(!refused.is_finished());
-    // With nobody else in line, there is no reason to wait.
-    drop(new.await.unwrap());
-    settle().await;
-    assert!(refused.is_finished());
+}
+
+/// From several threads at once, requests are refused, fail, succeed or give
+/// up at any time, and new batches begin. No slot is lost or used twice, and
+/// nobody waits forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slots_survive_whatever_happens_to_their_requests() {
+    let ms = Duration::from_millis;
+    for seed in 0..8 {
+        let mut random = crate::dst::SplitMix64(seed);
+        let ceiling = 1 + random.below(10) as usize;
+        let places = 1 + random.below(ceiling as u64) as usize;
+        let shared = Arc::new(tokio::sync::Semaphore::new(places));
+        let budget = new_budget(None, Some(ceiling));
+        if seed % 2 == 0 {
+            budget.share(shared.clone());
+        }
+        budget.configure(ceiling, ceiling, false);
+        let in_use = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for task in 0..24 {
+            let (budget, in_use) = (budget.clone(), in_use.clone());
+            let mut random = crate::dst::SplitMix64(seed << 32 | task);
+            tasks.spawn(async move {
+                for _ in 0..16 {
+                    if random.below(100) == 0 {
+                        budget.configure(ceiling, ceiling, random.below(2) == 0);
+                    }
+                    let patience = ms(random.below(20));
+                    let Ok(mut permit) = tokio::time::timeout(patience, budget.acquire()).await
+                    else {
+                        continue;
+                    };
+                    loop {
+                        assert!(in_use.fetch_add(1, Relaxed) < ceiling);
+                        tokio::time::sleep(ms(random.below(2))).await;
+                        in_use.fetch_sub(1, Relaxed);
+                        match random.below(8) {
+                            0..=3 => answer(&permit, 503),
+                            4 => answer(&permit, 500),
+                            _ => {
+                                answer(&permit, 200);
+                                permit.completed(4096);
+                                break;
+                            }
+                        }
+                        let turn = permit.back_off(ms(random.below(5)));
+                        let patience = ms(random.below(15));
+                        if tokio::time::timeout(patience, turn).await.is_err() {
+                            // As when a cancelled copy cleans up.
+                            permit.run(tokio::task::yield_now()).await;
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        let all = async {
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), all)
+            .await
+            .expect("a request waits forever");
+        let state = budget.state.lock().unwrap();
+        assert_eq!((state.active, state.refused, state.new), (0, 0, 0));
+        assert!(state.due.is_empty() && state.early.is_empty());
+        assert_eq!(shared.available_permits(), places);
+    }
 }
 
 #[tokio::test(start_paused = true)]

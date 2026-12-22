@@ -200,17 +200,22 @@ impl Intercept for ObserveOutage {
     fn name(&self) -> &'static str {
         "SyqS3Outage"
     }
-    // Every attempt's response, including those that are then retried. S3
-    // answers 503 when asked to slow down, and HEAD carries no error code.
-    fn read_after_transmit(
+    // Once an attempt is over, with the body of a refusal, and before the wait
+    // for the next one. S3 answers 503 when asked to slow down, and HEAD
+    // carries no error code.
+    fn read_after_attempt(
         &self,
-        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        context: &FinalizerInterceptorContextRef<'_>,
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         let response = context.response();
-        let asked = super::retry::server_delay(response).is_some_and(|delay| !delay.is_zero());
-        super::tuning::answered(response.status().as_u16(), asked);
+        let status = response.map(|response| response.status().as_u16());
+        let wait = match status {
+            Some(429 | 503) => response.and_then(super::retry::server_delay),
+            _ => None,
+        };
+        super::tuning::attempted(status, wait.unwrap_or_default());
         Ok(())
     }
     fn read_after_execution(
