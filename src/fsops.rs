@@ -30,6 +30,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 mod apply;
 mod basis_copy;
@@ -3659,6 +3660,17 @@ pub(crate) const SERIAL_STAT_LIMIT: usize = PAR_MIN - 1;
 const NETWORK_ENTRIES_MAX: usize = 4096;
 
 static METADATA_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+/// Starting the threads of the pool takes about as long as looking up a
+/// thousand names that the system knows, which small copies do not need.
+const POOL_START: Duration = Duration::from_millis(2);
+
+/// Whether `left` more lookups are worth starting the pool for, going by the
+/// time `spent` on those `done`.
+fn starts_pool(spent: Duration, done: usize, left: usize) -> bool {
+    // A few tell how long one takes, unless they take a while themselves.
+    let known = done >= 8 || spent >= POOL_START / 4;
+    known && left > 1 && spent * left as u32 >= POOL_START * done as u32
+}
 
 fn metadata_pool() -> Option<&'static rayon::ThreadPool> {
     METADATA_POOL
@@ -3918,24 +3930,41 @@ fn parallel_map_init_in<T: Sync, R: Send, S>(
             chunk.iter().map(|item| f(&mut state, item)).collect()
         });
     }
+    let mut results = Vec::with_capacity(items.len());
+    let mut rest = items;
+    if minimum >= PAR_MIN && METADATA_POOL.get().is_none() {
+        let mut state = init();
+        let started = Instant::now();
+        while let Some((item, after)) = rest.split_first() {
+            if starts_pool(started.elapsed(), results.len(), rest.len()) {
+                break;
+            }
+            results.push(f(&mut state, item));
+            rest = after;
+        }
+        if rest.is_empty() {
+            return results;
+        }
+    }
     let Some(pool) = metadata_pool() else {
         let mut state = init();
-        return items.iter().map(|item| f(&mut state, item)).collect();
+        results.extend(rest.iter().map(|item| f(&mut state, item)));
+        return results;
     };
     #[cfg(test)]
     POOLED_BATCHES.with(|batches| batches.set(batches.get() + 1));
-    let chunk = items.len().div_ceil(PAR_THREADS).max(1);
+    let chunk = rest.len().div_ceil(PAR_THREADS).max(1);
     use rayon::prelude::*;
-    pool.install(|| {
-        items
-            .par_chunks(chunk)
+    results.extend(pool.install(|| {
+        rest.par_chunks(chunk)
             .flat_map_iter(|chunk| {
                 let mut state = init();
                 let f = &f;
                 chunk.iter().map(move |item| f(&mut state, item))
             })
-            .collect()
-    })
+            .collect::<Vec<_>>()
+    }));
+    results
 }
 
 #[cfg(test)]

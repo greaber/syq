@@ -7473,7 +7473,35 @@ fn short_destination_batches_run_in_parallel_only_on_a_network_filesystem() {
 }
 
 #[test]
+fn the_metadata_pool_starts_only_for_what_takes_a_while() {
+    let start = POOL_START;
+    // The first ones show that the rest take as long as starting it.
+    assert!(starts_pool(start / 100, 10, 1000));
+    assert!(!starts_pool(start / 100, 10, 999));
+    assert!(!starts_pool(start / 100, 7, 4096));
+    // One that takes a while is enough.
+    assert!(starts_pool(start / 4, 1, 4));
+    assert!(!starts_pool(start / 4, 1, 3));
+    assert!(!starts_pool(start, 1, 1));
+    let caller = std::thread::current().id();
+    let slow = |_: &()| {
+        std::thread::sleep(POOL_START / 8);
+        std::thread::current().id()
+    };
+    let threads = parallel_map(&[(); PAR_MIN], slow);
+    let alone = threads.iter().take_while(|&&thread| thread == caller);
+    let alone = alone.count();
+    // The pool may be running, in a process of several tests.
+    assert!(alone <= 2, "{alone}");
+    assert!(threads[alone..].iter().all(|&thread| thread != caller));
+    // Then even a batch that takes no time goes there.
+    let threads = parallel_map(&[(); PAR_MIN], |_| std::thread::current().id());
+    assert!(!threads.contains(&caller));
+}
+
+#[test]
 fn parallel_metadata_batches_share_a_bounded_pool() {
+    metadata_pool().expect("the metadata pool starts");
     let mut threads = std::collections::HashSet::new();
     let items: Vec<_> = (0..PAR_MIN).collect();
     // Rust ThreadIds are never reused, even after threads exit. Each nonempty
@@ -7491,6 +7519,7 @@ fn parallel_metadata_batches_share_a_bounded_pool() {
 
 #[test]
 fn parallel_metadata_batches_propagate_panics_and_remain_usable() {
+    metadata_pool().expect("the metadata pool starts");
     let items: Vec<_> = (0..128).collect();
     let panic = std::panic::catch_unwind(|| {
         parallel_map(&items, |&index| {
@@ -7681,6 +7710,7 @@ fn inode_metadata_reads_share_the_pool_in_request_order() {
 
 #[test]
 fn read_sources_are_rechecked_on_the_reading_thread() {
+    metadata_pool().expect("the metadata pool starts");
     let temporary = crate::test_support::tempdir().unwrap();
     let count = 2 * PAR_MIN;
     for index in 0..count {
