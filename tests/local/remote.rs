@@ -1618,7 +1618,7 @@ fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
     fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
 
     // An exact target can be missing while its partial exists. Let the
-    // control discover it before the other two workers can connect.
+    // control discover it before the ordinary channel can connect.
     let out = delayed_upload_command(&t, &ssh)
         .arg(t.path("src/file"))
         .arg(format!("fake:{}", t.s("dst/file")))
@@ -1629,9 +1629,13 @@ fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
         .unwrap();
     assert_output_ok(&out);
     assert!(
-        stderr_of(&out).contains("SSH startup limited to 3 workers"),
+        stderr_of(&out).contains("SSH startup limited to 2 workers"),
         "{out:?}"
     );
+    // A partial restores ordinary workers, with no optional channel
+    // whose refusal could cap the rest of the comparison at two.
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    assert!(!log.contains("BatchMode=yes"), "{log}");
     assert_eq!(fs::read_to_string(t.path("depth")).unwrap().trim(), "1 256");
     let events = fs::read_to_string(t.path("events")).unwrap();
     assert!(
@@ -1652,7 +1656,11 @@ fn shared_ssh_upload_continues_when_the_extra_channel_is_refused() {
         &refuse,
         br#"#!/bin/sh
 if [ "$1" = -o ] && [ "$2" = BatchMode=yes ]; then
-    echo refused >> "$REFUSAL_LOG"
+    if grep -qx 'connected 0 0' "$SYQ_TEST_WORKER_EVENTS"; then
+        echo refused >> "$REFUSAL_LOG"
+    else
+        echo premature >> "$REFUSAL_LOG"
+    fi
     exit 255
 fi
 exec "$FAKE_SSH" "$@"
@@ -1660,15 +1668,23 @@ exec "$FAKE_SSH" "$@"
     );
     let contents = prng(24 << 20, 6796);
     write(&t.path("src/file"), &contents);
+    // Delay the ordinary channel until the control has already prepared
+    // the upload. Even then the optional channel must open second.
     let out = delayed_upload(&t, &refuse)
         .env("FAKE_SSH", ssh)
         .env("REFUSAL_LOG", t.path("refusals"))
-        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", t.path("ready"))
-        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", t.path("refusals"))
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("ready"))
+        .env("SYQ_TEST_SHARED_UPLOAD_READY_FILE", t.path("ready"))
+        .env("SYQ_TEST_SHARED_UPLOAD_CONTINUE_FILE", t.path("refusals"))
         .run()
         .unwrap();
     assert_output_ok(&out);
     assert_eq!(fs::read_to_string(t.path("refusals")).unwrap(), "refused\n");
+    assert!(
+        stderr_of(&out).contains("continuing on the existing connection"),
+        "{out:?}"
+    );
     assert!(read(&t.path("dst/file")) == contents);
     assert!(!fs::read_to_string(t.path("ssh.log"))
         .unwrap()
@@ -1707,7 +1723,7 @@ fn shared_ssh_upload_returns_control_for_directory_metadata() {
     let events = fs::read_to_string(t.path("events")).unwrap();
     assert!(events.lines().any(|e| e.starts_with("range ")), "{events}");
     assert!(
-        stderr_of(&out).contains("SSH startup limited to 3 workers"),
+        stderr_of(&out).contains("SSH startup limited to 2 workers"),
         "{out:?}"
     );
 }

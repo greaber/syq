@@ -4443,7 +4443,14 @@ impl Endpoint {
             Some(setups),
         ) {
             Ok(conn) => Ok(Some(Box::new(conn))),
-            Err(error) if is_multiplexed_ssh_session_error(&error) => Ok(None),
+            Err(error) if is_multiplexed_ssh_session_error(&error) => {
+                if (!spec.quiet || crate::output::debug()) && !setups.cancelled() {
+                    crate::output::diagnostic!(
+                        "syq: extra SSH channel unavailable, continuing on the existing connection"
+                    );
+                }
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }

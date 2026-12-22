@@ -235,6 +235,9 @@ struct SshChannels {
     /// Set only after planning. Only CONTROL_WORKER may take the connection,
     /// and must put it back before its slot can be reused or finalization runs.
     upload_control: std::sync::OnceLock<Mutex<Option<Box<dyn Conn>>>>,
+    /// Prepare confirmed a whole upload. Only then is the third channel
+    /// optional. A resumed copy keeps ordinary worker admission.
+    whole_upload: AtomicBool,
     // A single download can use both startup channels. Keep comparing
     // existing files first: even one matching block keeps the patch.
     split_download: AtomicBool,
@@ -3745,8 +3748,10 @@ fn run_transfer(
                 gate.mark_absent(id);
                 return;
             }
-            let shared_upload =
-                id < SHARED_UPLOAD_WORKERS && opts.ssh_channels.upload_control.get().is_some();
+            let extra_upload_channel =
+                id == SHARED_UPLOAD_WORKERS - 1 && opts.ssh_channels.whole_upload.load(Relaxed);
+            let shared_upload = extra_upload_channel
+                || (id <= CONTROL_WORKER && opts.ssh_channels.upload_control.get().is_some());
             let startup = shared_upload || reuse_startup_ssh(id, autotune);
             let admission = gate.clone();
             let failed_schedule = sched.clone();
@@ -3796,7 +3801,7 @@ fn run_transfer(
                 };
                 let control = opts.ssh_channels.worker_control(id);
                 #[cfg(debug_assertions)]
-                if id == 0 || (shared_upload && control.is_none()) {
+                if id == 0 {
                     crate::fsops::test_race_barrier(
                         "SYQ_TEST_WORKER_CONNECT_READY_FILE",
                         "SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE",
@@ -3824,7 +3829,7 @@ fn run_transfer(
                         if control.is_some() {
                             return Ok((src, None));
                         }
-                        if shared_upload && id == SHARED_UPLOAD_WORKERS - 1 && setup.is_some() {
+                        if extra_upload_channel && setup.is_some() {
                             let dst = connector.dst_ep.connect_upload_channel(
                                 connector.compress,
                                 connector.destination.clone(),
@@ -6209,13 +6214,22 @@ fn run_transfer(
                                         && !destination_path_prepared
                                         && st.lend_upload_control(&jobs, available, capacity)
                                     {
-                                        initial = SHARED_UPLOAD_WORKERS;
+                                        // Start the ordinary channel and the control.
+                                        // Give the ordinary channel first claim on
+                                        // the server's last session.
+                                        initial = SHARED_UPLOAD_WORKERS - 1;
+                                        sched.defer_spare_until_ranges();
                                     } else {
                                         opts.ssh_channels.plan_upload(initial, capacity);
                                     }
                                 }
                             }
-                            opts.reserve_ssh_ranges(&sched, initial, jobs[0].entry.size);
+                            let senders = if opts.ssh_channels.upload_control.get().is_some() {
+                                SHARED_UPLOAD_WORKERS
+                            } else {
+                                initial
+                            };
+                            opts.reserve_ssh_ranges(&sched, senders, jobs[0].entry.size);
                         }
                         if initial < args.transfer.connections {
                             sched.arm_direct_fallback(args.transfer.connections);
