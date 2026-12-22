@@ -5898,6 +5898,8 @@ fn run_transfer(
         && !opts.tuning.force_ranges()
         && args.transfer.tuning_options.is_none()
         && bwlimit.is_none()
+        // The control restores the directories on the way at the end.
+        && !destination_path_prepared
         && !network_destination
         && !source_roots
             .get()

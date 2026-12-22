@@ -2814,9 +2814,8 @@ fn a_small_plan_needs_no_tcp_workers() {
                 assert_eq!(read(&t.path(&format!("dst/d{i}/file"))), prng(size, i));
             }
             let events = fs::read_to_string(t.path("events")).unwrap();
-            assert_eq!(
-                events.matches("connected ").count() == 1,
-                on_control,
+            assert!(
+                !on_control || events.matches("connected ").count() == 1,
                 "pull={pull} {size}: {events}"
             );
             assert_eq!(

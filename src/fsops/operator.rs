@@ -293,15 +293,20 @@ impl OperatorDirectorySelection {
         require_absent: bool,
     ) -> Result<(DirectoryAnchor, bool)> {
         let mut created = false;
-        while let Some(component) = self.missing.pop_front() {
+        // A component stays missing until it is reached. A client asks for
+        // the directory to be anchored right behind this request, which must
+        // not find the last one that could be reached instead.
+        while let Some(component) = self.missing.front().cloned() {
             if component == b"." {
+                self.missing.pop_front();
                 continue;
             }
             if component == b".." {
                 self.directory = open_operator_directory_at(&self.directory, b"..")?;
+                self.missing.pop_front();
                 continue;
             }
-            let final_component = self.missing.is_empty();
+            let final_component = self.missing.len() == 1;
             match operator_lstat_at(&self.directory, &component) {
                 Ok(metadata)
                     if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR
@@ -317,7 +322,7 @@ impl OperatorDirectorySelection {
                     // Match create_dir_all's historical behavior: intermediate
                     // components start at 0777 (subject to umask), while the
                     // requested mode applies to the selected destination root.
-                    let component_mode = if self.missing.is_empty() { mode } else { 0o777 };
+                    let component_mode = if final_component { mode } else { 0o777 };
                     match mkdir_operator_directory_at(
                         &self.directory,
                         &component,
@@ -354,6 +359,7 @@ impl OperatorDirectorySelection {
                 Err(error) => return Err(error.into()),
             }
             self.directory = open_operator_directory_at(&self.directory, &component)?;
+            self.missing.pop_front();
         }
         Ok((self.anchor()?, created))
     }
