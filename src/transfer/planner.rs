@@ -6010,13 +6010,21 @@ impl Planner<'_> {
                     )
                 });
                 let blocked = leaves.iter().chain(dirs.values().flatten());
-                if opts.dry_run && opts.verbose > 0 {
-                    for (p, kind) in blocked {
-                        self.print_deletion(p, *kind == "dir", true);
+                if opts.dry_run {
+                    let results = self.progress.results_writer();
+                    if opts.verbose > 0 || results.is_some() {
+                        for (p, kind) in blocked {
+                            if opts.verbose > 0 {
+                                self.print_deletion(p, *kind == "dir", true);
+                            }
+                            if let Some(writer) = results {
+                                if let Some(dst) = strip_dst_root(p, &self.dst_root) {
+                                    writer.emit_blocked_deletion(dst, kind);
+                                }
+                            }
+                        }
                     }
-                } else if let Some(results) =
-                    self.progress.results_writer().filter(|_| !opts.dry_run)
-                {
+                } else if let Some(results) = self.progress.results_writer() {
                     for (p, kind) in blocked {
                         let Some(dst_rel) = strip_dst_root(p, &self.dst_root) else {
                             continue;

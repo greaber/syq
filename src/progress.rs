@@ -212,6 +212,7 @@ impl Progress {
             directories_created: self.directories_created.load(Relaxed),
             symlinks_created: self.symlinks_created.load(Relaxed),
             specials_created: self.specials_created.load(Relaxed),
+            metadata_updates: Some(self.metadata_updates.load(Relaxed)),
             // Error records relayed from a remote coordinator are counted
             // in the stream, not here.
             errors: self.errors.load(Relaxed)

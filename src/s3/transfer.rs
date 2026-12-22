@@ -90,12 +90,12 @@ struct Directories {
 }
 
 impl Directories {
-    fn new(plan: &[Download], args: &Args) -> Result<Self> {
+    fn new(plan: &[Download], args: &Args, report: bool) -> Result<Self> {
         let mut markers = HashSet::new();
         let mut original_times = HashMap::new();
         for job in plan.iter().filter(|job| job.kind == ObjectKind::Dir) {
             if !args.dry_run
-                && !args.quiet
+                && report
                 && (args.copy_policy.copy_mtime_metadata
                     || job.metadata().is_some_and(|m| m.mtime.is_some()))
             {
@@ -746,7 +746,8 @@ impl Engine {
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(true, Relaxed);
-            let directories = Arc::new(Directories::new(&plan, &self.args)?);
+            let report = !self.args.quiet || self.progress.results_writer().is_some();
+            let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.

@@ -561,7 +561,9 @@ impl Engine {
             .as_ref()
             .map_or(candidate.path.as_slice(), |k| k.as_bytes());
         if self.args.dry_run {
-            if disposition == "succeeded" {
+            if disposition == "blocked" {
+                writer.emit_blocked_deletion(path, candidate.kind);
+            } else if disposition == "succeeded" {
                 writer.emit_trace(&crate::results::TraceRecord {
                     action: "delete",
                     src: None,

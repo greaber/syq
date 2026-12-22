@@ -804,8 +804,7 @@ fn native_cp_prune_results_cover_deletions() {
     assert_eq!(last["status"], "refused");
     assert_eq!(last["exit_code"], 25);
     assert_eq!(last["deletions_blocked"], 1);
-    // A dry run stays trace-only even when --max-delete blocks: the fact
-    // lives in the aggregates.
+    // A blocked preview names the paths without claiming a live operation.
     let out = Command::new(env!("CARGO_BIN_EXE_syq"))
         .args([
             "cp",
@@ -834,6 +833,9 @@ fn native_cp_prune_results_cover_deletions() {
         !lines.iter().any(|v| v["type"] == "operation_result"),
         "dry runs emit no operation records"
     );
+    assert!(lines
+        .iter()
+        .any(|r| r["type"] == "blocked_deletion" && r["dst"]["value"] == "extra2.txt"));
     let last = lines.last().unwrap();
     assert_eq!(last["status"], "refused");
     assert_eq!(last["dry_run"], true);
@@ -1271,6 +1273,137 @@ fn json_records(out: &Output, code: i32) -> Vec<serde_json::Value> {
         .collect();
     assert_eq!(records.last().unwrap()["exit_code"], code);
     records
+}
+
+#[test]
+fn json_prune_order_and_blocked_paths_are_distinct_from_the_copy_plan() {
+    for mode in ["--prune-before", "--prune"] {
+        let t = Tmp::new();
+        write(&t.path("src/sub/new"), b"new");
+        write(&t.path("dst/old/deep/leaf"), b"old");
+        for flag in ["-nq", "-nv", "-q"] {
+            let out = syq_cp_in(
+                &t.path(""),
+                &[
+                    "--srcs-in",
+                    "src",
+                    "--into",
+                    "dst",
+                    mode,
+                    "--max-delete",
+                    "2",
+                    "--json",
+                    flag,
+                ],
+                None,
+            );
+            let records = json_records(&out, 25);
+            assert_eq!(records[0]["prune_before"], mode == "--prune-before");
+            assert_eq!(records[0]["max_delete"], 2);
+            let dry = flag != "-q";
+            let mut blocked: Vec<_> = records
+                .iter()
+                .filter(|r| {
+                    if dry {
+                        r["type"] == "blocked_deletion"
+                    } else {
+                        r["type"] == "operation_result" && r["disposition"] == "blocked"
+                    }
+                })
+                .map(|r| {
+                    assert_eq!(r["class"], "safety_limit");
+                    (
+                        r["dst"]["value"].as_str().unwrap(),
+                        r["kind"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            blocked.sort_unstable();
+            assert_eq!(
+                blocked,
+                [
+                    ("old", "dir"),
+                    ("old/deep", "dir"),
+                    ("old/deep/leaf", "file")
+                ]
+            );
+            assert!(!records
+                .iter()
+                .any(|r| r["type"] == "trace" && r["action"] == "delete"));
+            assert_eq!(records.last().unwrap()["deletions_blocked"], 3);
+            assert_eq!(records.last().unwrap()["deletions_completed"], 0);
+            assert_eq!(read(&t.path("dst/old/deep/leaf")), b"old");
+            assert_eq!(t.path("dst/sub/new").exists(), !dry);
+        }
+    }
+}
+
+#[test]
+fn json_distinguishes_empty_destination_creation_from_an_empty_rerun() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("src")).unwrap();
+    write(&t.path("map"), b"");
+    for (flag, created) in [("-nq", true), ("-q", true), ("-q", false)] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "-C",
+                "src",
+                "--mapping",
+                "map",
+                "--into",
+                "dst",
+                "--json",
+                flag,
+            ],
+            None,
+        );
+        let records = json_records(&out, 0);
+        assert!(records[0].get("prune_before").is_none());
+        assert!(records[0].get("max_delete").is_none());
+        let result = records.last().unwrap();
+        assert_eq!(result["container_created"], created);
+        assert_eq!(result["directories_created"], 0);
+        assert_eq!(t.path("dst").is_dir(), flag == "-q");
+    }
+}
+
+#[test]
+fn json_counts_metadata_only_changes_and_zero_on_rerun() {
+    let t = Tmp::new();
+    for (name, mode) in [("src", 0o644), ("dst/target", 0o600)] {
+        let path = t.path(name);
+        write(&path, b"same");
+        set_mtime(&path, 1_700_000_000);
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    for (flag, expected) in [("-nq", 1), ("-q", 1), ("-q", 0)] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "src",
+                "--as",
+                "dst/target",
+                "--copy-metadata=permissions",
+                "--json",
+                flag,
+            ],
+            None,
+        );
+        let records = json_records(&out, 0);
+        let result = records.last().unwrap();
+        assert_eq!(result["metadata_updates"], expected);
+        assert_eq!(result["files_transferred"], 0);
+        assert!(result.get("container_created").is_none());
+        assert_eq!(
+            fs::metadata(t.path("dst/target"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            if flag == "-q" { 0o644 } else { 0o600 }
+        );
+    }
 }
 
 #[test]

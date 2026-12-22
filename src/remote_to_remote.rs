@@ -559,6 +559,11 @@ fn compose_terminal(
     terminal.settle(&["status", "exit_code", "errors"]);
     // A dry run changes nothing: its plan is the coordinator's.
     if !relay.dry_run {
+        // The restricted receiver does not attest to metadata-only or
+        // container changes. Never present coordinator estimates as its totals.
+        terminal.metadata_updates = None;
+        terminal.container_created = None;
+        terminal.settle(&["metadata_updates", "container_created"]);
         terminal.files_transferred = totals.files_transferred;
         terminal.bytes_transferred = totals.bytes_transferred;
         terminal.directories_created = totals.directories_created;

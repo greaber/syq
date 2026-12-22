@@ -6580,6 +6580,13 @@ fn run_transfer(
         opts.delete,
         opts.inplace_update,
     );
+    if args.native.placement == crate::cli::Placement::Into {
+        terminal.container_created = Some(if opts.dry_run {
+            dry_run_changes.new_root.is_some()
+        } else {
+            progress.container_created.load(Relaxed)
+        });
+    }
     // Live counters only move when mutations run; a dry run reports the
     // planned work it traced instead.
     if opts.dry_run {

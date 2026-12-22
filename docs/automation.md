@@ -101,6 +101,13 @@ plus `prune` and `mapping` for copies. Each endpoint has a role and kind
 `host: "s3://BUCKET"`; none include credentials, headers, ports, or command
 arguments. Removal has one source endpoint however many selectors it has.
 
+When `prune` is true, `prune_before` tells you when syq can delete extras.
+With `true`, it can delete them before copying, even if a later copy fails.
+With `false`, it waits for a successful copy. `max_delete` gives the caller's
+limit when specified. An approving machine can set a lower limit. Older
+records can omit both fields. Record sequence alone doesn't tell you the
+order in which a live run will change files.
+
 ### `progress`
 
 About once a second, for progress displays rather than accounting: bytes,
@@ -124,6 +131,17 @@ size-and-time check. A `transfer_file` trace has no `bytes` when only metadata
 would change in place, but has them when syq would
 [replace the file](commands/cp.md#how-syq-changes-existing-files-and-directories)
 to change its metadata; that file counts as transferred.
+
+A directory copied to an exact path with `--as` uses an empty destination
+path for that directory itself. A separate destination directory created
+for `--into` appears in the totals.
+
+### `blocked_deletion`
+
+When a preview exceeds a deletion limit, syq lists each blocked `dst` and
+its `kind` with `class: "safety_limit"`. These entries have no delete trace.
+The limit blocks the entire deletion pass. Check `deletions_blocked` even
+if the command also reported a copy error.
 
 ### `operation_result`
 
@@ -227,6 +245,12 @@ given where known. Classes are `io`, `transport`, `conflict`, `integrity`,
 `permission_denied`, `already_exists`, `invalid_input`, `no_space`,
 `quota_exceeded`, `read_only`, and `other`.
 
+For example, a file in the way of a destination directory is a `conflict`.
+Check the intended placement before retrying. An `io` error with
+`os_kind: "permission_denied"` calls for checking access on the named
+machine. A blocked deletion needs a change to the selection or the limit.
+Review the paths before raising a limit.
+
 A restricted receiver's refusals use `class: "safety_limit"` and name
 the refused path, or the receiver when the request named none. An error with
 `diagnostic_for`, a destination path, is not counted in `errors`: it explains
@@ -264,6 +288,17 @@ each unchanged file, plus the parts of transferred files syq reused, such as
 matching blocks or a partial file from an interrupted copy. So
 `bytes_unchanged` can be nonzero while `files_unchanged` is zero.
 
+Two optional fields help distinguish a no-op from a copy with no file data
+to transfer. A missing field means the information is unavailable.
+
+- `metadata_updates` counts entries with metadata-only changes, planned in
+  a preview or confirmed in a live copy. An existing file can also count
+  as unchanged because its contents matched. A request to change ownership
+  that depends on permissions alone does not count in a preview.
+- `container_created` is true when a filesystem copy creates the destination
+  directory named by `--into`, even for an empty selection. It is separate
+  from `directories_created`, which counts entries in the copy.
+
 With `--in-place=update`, `replaced_not_in_place` counts the existing files syq
 replaced instead of updating them in place, by reason: `not_regular`,
 `other_names`, `untrusted_filesystem`, `owner`, `privileges`,
@@ -276,7 +311,9 @@ describe planned work, not committed changes. `files_excluded` counts
 ignore-rule skips; an ignored directory counts once, without its contents.
 
 Through a restricted receiver, the totals of what changed come from
-the receiver, and `errors` counts the error records in the stream.
+the receiver, and `errors` counts the error records in the stream. Live
+copies between servers using that receiver omit `metadata_updates` and
+`container_created` when the receiver cannot confirm them.
 
 Removal terminals have `mode: "rm"` and totals for selectors, resolved and
 missing selectors, planned, removed, already-absent, and failed entries. A live

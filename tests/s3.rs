@@ -4461,6 +4461,55 @@ fn s3_prune_reports_delete_failure_and_rejects_outside_listing() {
 }
 
 #[test]
+fn s3_preview_names_blocked_keys_without_sending_delete() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("empty")).unwrap();
+    let server = Server::start("prune-denied");
+    let output = server.cp(
+        temp.path(),
+        &[
+            "--srcs-in",
+            "empty",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "mirror",
+            "--prune",
+            "--max-delete",
+            "0",
+            "-nq",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(25),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    let records: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records[0]["prune_before"], false);
+    assert_eq!(records[0]["max_delete"], 0);
+    let blocked: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "blocked_deletion")
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert!(blocked[0]["dst"]["value"]
+        .as_str()
+        .unwrap()
+        .starts_with("mirror/"));
+    assert_eq!(blocked[0]["class"], "safety_limit");
+    assert!(!records.iter().any(|r| r["action"] == "delete"));
+    assert_eq!(records.last().unwrap()["deletions_blocked"], 1);
+}
+
+#[test]
 fn s3_prune_limit_refuses_without_sending_delete() {
     let temp = crate::test_support::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("empty")).unwrap();

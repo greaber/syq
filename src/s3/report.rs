@@ -108,7 +108,6 @@ pub(crate) struct CopyDisplay {
     local_replacements: AtomicU64,
     local_replacement_bytes: AtomicU64,
     downloaded_replacements: AtomicU64,
-    metadata: AtomicU64,
     best_effort_ownership: AtomicU64,
     matched: AtomicU64,
     first_match: OnceLock<MatchBasis>,
@@ -187,7 +186,7 @@ impl CopyDisplay {
         let skipped = self.matched.load(Relaxed) + self.skipped.load(Relaxed);
         let checked = self.copied.load(Relaxed)
             + self.local_replacements.load(Relaxed)
-            + self.metadata.load(Relaxed)
+            + p.metadata_updates.load(Relaxed)
             + self.best_effort_ownership.load(Relaxed)
             + skipped;
         let total = p.files_total.load(Relaxed);
@@ -295,7 +294,7 @@ impl CopyDisplay {
                 }
             }
             Outcome::Metadata(_) => {
-                self.metadata.fetch_add(1, Relaxed);
+                p.metadata_updates.fetch_add(1, Relaxed);
                 if self.preview {
                     "would update metadata"
                 } else {
@@ -390,7 +389,7 @@ impl CopyDisplay {
         let replaced = self.local_replacements.load(Relaxed);
         let downloaded_replacements = self.downloaded_replacements.load(Relaxed);
         let transferred = self.transferred(p);
-        let metadata = self.metadata.load(Relaxed);
+        let metadata = p.metadata_updates.load(Relaxed);
         let ownership = self.best_effort_ownership.load(Relaxed);
         let matched = self.matched.load(Relaxed);
         let skipped = self.skipped.load(Relaxed);
