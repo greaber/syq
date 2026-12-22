@@ -53,9 +53,9 @@ const EXTENT: Extent = Extent {
     wide: 4 << 10,
     part: PART,
 };
-/// The names of a directory are divided between threads so that each is busy
-/// for about this long, but they are never inspected more than `PIECE` at a
-/// time.
+/// A thread starts only for work that takes about this long. The names of a
+/// directory are divided between threads so that each is busy for as long, but
+/// they are never inspected more than `PIECE` at a time.
 const SHARE: Duration = Duration::from_micros(200);
 const PIECE: usize = 128;
 /// Lookups to time before it is known how long one takes.
@@ -271,8 +271,19 @@ struct Ahead {
     unasked: AtomicBool,
     /// There are no threads, but the stat pool opens nothing.
     pooled: bool,
-    /// How many nanoseconds looking a name up took lately.
+    /// How many nanoseconds looking a name up took lately, and a whole job.
     pace: AtomicU64,
+    job_pace: AtomicU64,
+}
+
+/// Take a `latest` time into the average that `pace` keeps.
+fn keep_pace(pace: &AtomicU64, latest: u64) {
+    // A thread that had to wait for a processor must not look slow.
+    let average = match pace.load(Relaxed) {
+        0 => latest,
+        before => (before + latest.min(3 * before)) / 2,
+    };
+    pace.store(average.max(1), Relaxed);
 }
 
 /// The walk's side of the read-ahead. Threads end by themselves once it is
@@ -341,6 +352,7 @@ impl Reader {
             unasked: AtomicBool::new(false),
             pooled: most_threads == 0,
             pace: AtomicU64::new(0),
+            job_pace: AtomicU64::new(0),
         };
         Self {
             ahead: Arc::new(ahead),
@@ -691,8 +703,10 @@ impl Ahead {
         let jobs = state.shares.len() + state.room();
         let called = state.call(jobs);
         let missing = state.most_threads.saturating_sub(state.threads);
+        let time = jobs as u64 * self.job_pace.load(Relaxed);
+        let worth = usize::try_from(time / SHARE.as_nanos() as u64).unwrap_or(usize::MAX);
         let started = if start {
-            (jobs - called).min(missing)
+            (jobs - called).min(missing).min(worth)
         } else {
             0
         };
@@ -718,7 +732,7 @@ impl Ahead {
         }
         // Asking can take as long as reading a directory, so do it only when
         // there is work for more threads. The next to come here starts them.
-        let lack = start && jobs > called + started;
+        let lack = start && jobs.min(worth) > called + started;
         if lack && self.unasked.swap(false, Relaxed) && self.reading.starts_on_network() {
             let mut state = self.lock();
             if state.most_threads > 0 {
@@ -733,10 +747,12 @@ impl Ahead {
             Job::Read(place, _) => place.clone(),
             Job::Inspect(open, _) => open.place.clone(),
         };
+        let started = Instant::now();
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
             Job::Read(place, directory) => self.read(place, directory),
             Job::Inspect(open, names) => Ok(self.inspect_share(&open, names)),
         }));
+        keep_pace(&self.job_pace, started.elapsed().as_nanos() as u64);
         // The walk waits for the directory, so it must get an answer.
         match done.unwrap_or_else(|_| Err(anyhow::anyhow!("reading the directory panicked"))) {
             Ok(done) => done,
@@ -843,12 +859,7 @@ impl Ahead {
             .reading
             .entries(&open.file, directory, &open.names[names], self.pooled);
         if let Some(each) = (started.elapsed().as_nanos() as u64).checked_div(lookups) {
-            // A thread that had to wait for a processor must not look slow.
-            let pace = match self.pace.load(Relaxed) {
-                0 => each,
-                before => (before + each.min(3 * before)) / 2,
-            };
-            self.pace.store(pace.max(1), Relaxed);
+            keep_pace(&self.pace, each);
         }
         found
     }
