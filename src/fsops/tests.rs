@@ -7466,9 +7466,9 @@ fn short_destination_batches_run_in_parallel_only_on_a_network_filesystem() {
         .unwrap()
         .assume_network_file_system_for_test();
     assert_eq!(minimum(&mut network, 3), 2);
-    // A long batch runs in parallel anyway.
+    // A long batch runs in parallel anyway, but only there from the start.
     assert_eq!(minimum(&mut ops, 40), PAR_MIN);
-    assert_eq!(minimum(&mut network, 40), PAR_MIN);
+    assert_eq!(minimum(&mut network, 40), 2);
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -7483,20 +7483,39 @@ fn the_metadata_pool_starts_only_for_what_takes_a_while() {
     assert!(starts_pool(start / 4, 1, 4));
     assert!(!starts_pool(start / 4, 1, 3));
     assert!(!starts_pool(start, 1, 1));
+    // The calling thread does the first ones, each once and in order, and
+    // leaves the rest.
+    let items: Vec<usize> = (0..100).collect();
+    for most in [0, 1, 40, 99, 100, 101] {
+        let mut calls = 0;
+        let count = |&item: &usize| {
+            calls += 1;
+            (item, calls)
+        };
+        let (done, rest) = map_until(|done, left| done == most && left > 0, &items, count);
+        let here = most.min(items.len());
+        assert!(done.into_iter().eq((0..here).map(|item| (item, item + 1))));
+        assert_eq!(rest, &items[here..]);
+    }
+    // The pool does the rest. It may be running, in a process of many tests.
+    #[cfg(target_os = "linux")]
+    let running = metadata_pool_started_for_test();
     let caller = std::thread::current().id();
-    let slow = |_: &()| {
+    let slow = |&item: &usize| {
         std::thread::sleep(POOL_START / 8);
-        std::thread::current().id()
+        (item, std::thread::current().id())
     };
-    let threads = parallel_map(&[(); PAR_MIN], slow);
-    let alone = threads.iter().take_while(|&&thread| thread == caller);
+    let found = look_up_from(PAR_MIN, &items, slow);
+    assert!(found.iter().map(|(item, _)| item).eq(&items));
+    let alone = found.iter().take_while(|(_, thread)| *thread == caller);
     let alone = alone.count();
-    // The pool may be running, in a process of several tests.
+    #[cfg(target_os = "linux")]
+    assert_eq!(alone > 0, !running);
     assert!(alone <= 2, "{alone}");
-    assert!(threads[alone..].iter().all(|&thread| thread != caller));
-    // Then even a batch that takes no time goes there.
-    let threads = parallel_map(&[(); PAR_MIN], |_| std::thread::current().id());
-    assert!(!threads.contains(&caller));
+    assert!(found[alone..].iter().all(|(_, thread)| *thread != caller));
+    // Once it runs, even lookups that take no time go there.
+    let found = look_up_from(PAR_MIN, &items, |_| std::thread::current().id());
+    assert!(!found.contains(&caller));
 }
 
 #[test]
