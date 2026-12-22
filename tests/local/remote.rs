@@ -6208,6 +6208,10 @@ fn named_uploads_batch_directory_runs_in_an_empty_container() {
         assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), requests);
         let lookups = fs::read_to_string(t.path("lookups")).unwrap();
         assert!(destination_lookup_count(&lookups) <= 7, "{lookups}");
+        if position == 0 {
+            // Only the six trees after the first creation need fresh lookups.
+            assert_eq!(widest_destination_lookup(&lookups), 6, "{lookups}");
+        }
         assert_eq!(read(&t.path("dst/note")), b"new");
         for i in 0..70 {
             let name = format!("d{i}");
@@ -6219,14 +6223,16 @@ fn named_uploads_batch_directory_runs_in_an_empty_container() {
 #[cfg(debug_assertions)]
 #[test]
 fn named_uploads_keep_empty_container_lookups_off_for_short_or_alternating_runs() {
-    for alternating in [false, true] {
+    // Three trees followed by a file still cost less individually when
+    // repeated rechecks would outweigh the savings from each creation.
+    for (trees, interval) in [(2, 2), (16, 1), (24, 3)] {
         let t = Tmp::new();
         fs::create_dir(t.path("dst")).unwrap();
         let mut names = Vec::new();
-        for i in 0..if alternating { 16 } else { 2 } {
+        for i in 0..trees {
             write(&t.path(&format!("src/d{i}/file")), b"file");
             names.push(format!("d{i}"));
-            if alternating || i == 1 {
+            if (i + 1) % interval == 0 {
                 write(&t.path(&format!("src/note{i}")), b"new");
                 names.push(format!("note{i}"));
             }
@@ -6235,8 +6241,35 @@ fn named_uploads_keep_empty_container_lookups_off_for_short_or_alternating_runs(
         let lookups = fs::read_to_string(t.path("lookups")).unwrap();
         assert_eq!(destination_lookup_count(&lookups), 1, "{lookups}");
         assert_eq!(read(&t.path("dst/d1/file")), b"file");
-        assert_eq!(read(&t.path("dst/note1")), b"new");
+        assert_eq!(read(&t.path(&format!("dst/note{}", trees - 1))), b"new");
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_stop_after_a_full_disk_in_an_empty_container() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let mut names: Vec<_> = (0..16).map(|i| format!("d{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    write(&t.path("src/note"), b"new");
+    names.insert(8, "note".into());
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "/d3")
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("injected capacity failure"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "8\n");
+    assert!(!t.path("dst/d0/file").exists());
+    assert!(!t.path("dst/note").exists());
+    assert!(!t.path("dst/d8").exists());
 }
 
 #[cfg(debug_assertions)]

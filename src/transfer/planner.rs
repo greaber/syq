@@ -2473,17 +2473,11 @@ impl Planner<'_> {
             && Self::replay_lookup_len(buffered.as_slice()) == buffered.len()
         {
             let group = buffered.as_slice();
-            let leading = group.iter().take_while(|m| !m.dirs.is_empty()).count();
-            if (leading == group.len() || Self::mixed_creation_saves_requests(group))
+            if (group.iter().all(|m| !m.dirs.is_empty())
+                || Self::mixed_creation_saves_requests(group))
                 && self.independent_siblings(group.iter().filter(|m| !m.dirs.is_empty()))
             {
-                // Only the leading trees can use the initial observation.
-                // Let ordinary replay handle the first file and everything
-                // after it, including a fresh check before each later run.
-                if leading > 0 {
-                    self.apply_new_roots(&mut buffered, leading.min(Self::MAX_NEW_ROOTS))?;
-                }
-                self.destination_children_known_missing = false;
+                self.replay_empty_prefix(&mut buffered)?;
             }
         }
         while !buffered.as_slice().is_empty() {
@@ -2552,6 +2546,31 @@ impl Planner<'_> {
     }
 
     const MAX_NEW_ROOTS: usize = 64;
+
+    /// Planning leading files in an empty container normally sends nothing.
+    /// Keep the initial observation until the first request, so even a
+    /// file-first list can create its first trees without sending leaf paths.
+    fn replay_empty_prefix(&mut self, buffered: &mut std::vec::IntoIter<Mapped>) -> Result<()> {
+        let observed = self.dst.requests_sent();
+        while let Some(first) = buffered.as_slice().first() {
+            if !first.dirs.is_empty() {
+                let count = buffered
+                    .as_slice()
+                    .iter()
+                    .take(Self::MAX_NEW_ROOTS)
+                    .take_while(|m| !m.dirs.is_empty())
+                    .count();
+                self.apply_new_roots(buffered, count)?;
+                break;
+            }
+            self.apply_mapped(buffered.next().unwrap())?;
+            if self.dst.requests_sent() != observed {
+                break;
+            }
+        }
+        self.destination_children_known_missing = false;
+        Ok(())
+    }
 
     /// An empty container normally costs just one mkdir request per tree.
     /// Only give up lookup-free replay for a mixed list when we expect to
