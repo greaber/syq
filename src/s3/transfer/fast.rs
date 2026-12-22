@@ -294,12 +294,12 @@ impl Engine {
             256
         };
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
-            // A direct upload has one plan. When even the whole batch
-            // fits (one byte for an empty file), check just the descriptor
-            // and task limits. A separately authorized upload plans again
-            // after preparation and possibly pruning. Keep its original
-            // limits, as the second plan may have fewer descriptors free.
-            let fits = self.authorization.is_none() && bytes.saturating_add(empty) <= budget;
+            // If the whole batch fits (one byte for an empty file), only
+            // descriptors and the task ceiling can limit the fixed count.
+            // Signed uploads recheck descriptors after preparation. Keep
+            // the old bound when pruning would precede that recheck.
+            let fits = (self.authorization.is_none() || !self.args.copy_policy.prune_before)
+                && bytes.saturating_add(empty) <= budget;
             let capacity = if fits {
                 tuning::small_object_capacity(0)?
             } else {
