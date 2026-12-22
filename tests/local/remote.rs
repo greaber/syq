@@ -2075,6 +2075,30 @@ fn updates_leave_no_ssh_login_unauthenticated() {
     }
 }
 
+/// A single file has nothing for most workers to do. On a local network they
+/// share the login even with options that keep them from being held back.
+#[cfg(debug_assertions)]
+#[test]
+fn a_larger_file_updated_nearby_with_a_content_comparison_shares_the_login() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(2 << 20, 9585);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("dst/file"), &vec![0; contents.len()]);
+    let out = delayed_upload_command(&t, &ssh)
+        .args(["--resource-limits=workers=8", "--checksum"])
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .env("SYQ_TEST_SSH_SETUP_MS", "1")
+        .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/file")), contents);
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    assert!(!log.contains("ControlPath=none"), "{log}");
+}
+
 /// An update that only adds small files shares one login however many bytes
 /// they hold, on a local network too.
 #[cfg(debug_assertions)]

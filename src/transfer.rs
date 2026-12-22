@@ -319,8 +319,9 @@ impl SshChannels {
     }
 
     /// On a link this short one connection moves an update about as soon as
-    /// several could, even when it loses packets. From 4 ms on, one packet
-    /// lost in a thousand made 28 MiB on one login take half as long again.
+    /// several could. Packet loss costs one connection more the longer the
+    /// link is: with one in 200 lost, 28 MiB on one login took 15% longer at
+    /// 1 ms, 70% longer at 4 ms and four times as long at 20 ms.
     fn nearby(&self) -> bool {
         self.setup
             .get()
@@ -5904,7 +5905,8 @@ fn run_transfer(
         automatic_ssh && (fresh_destination || (opts.ssh_channels.nearby() && !adds_small_files))
     };
     let plan_channels = |initial, files, bytes, eligible: bool| {
-        if eligible && files > 1 {
+        // A single new file has a login plan of its own (`plan_upload`).
+        if eligible && (files > 1 || !fresh_destination) {
             opts.ssh_channels.update.store(!fresh_destination, Relaxed);
             opts.ssh_channels
                 .plan(initial, files, bytes, || endpoints.ssh_login_step());
