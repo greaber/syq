@@ -909,7 +909,14 @@ mod tests {
     const WIDE: usize = EXTENT.wide;
 
     fn reader(reading: Reading, threads: usize, patience: Duration) -> Reader {
-        Reader::with(reading, threads, patience, EXTENT)
+        reader_with(reading, threads, patience, EXTENT)
+    }
+
+    /// A reader that starts threads however fast the storage is.
+    fn reader_with(reading: Reading, threads: usize, patience: Duration, extent: Extent) -> Reader {
+        let reader = Reader::with(reading, threads, patience, extent);
+        reader.ahead.job_pace.store(1 << 40, Relaxed);
+        reader
     }
 
     /// The order of `find`: a directory's contents follow it.
@@ -984,11 +991,11 @@ mod tests {
     }
 
     /// What the threads have read when all of them have found no more to do.
-    fn once_idle(reader: &Reader, threads: usize) -> MutexGuard<'_, State> {
+    fn once_idle(reader: &Reader) -> MutexGuard<'_, State> {
         let started = Instant::now();
         loop {
             let state = reader.ahead.lock();
-            if state.idle == threads {
+            if state.threads > 0 && state.idle == state.threads {
                 return state;
             }
             drop(state);
@@ -1010,7 +1017,7 @@ mod tests {
     ) -> Vec<String> {
         let (place, depth) = (reading.place, reading.depth);
         let start = (Vec::new(), Box::new(reading.seen(b"")), 0);
-        let mut reader = Reader::with(reading, threads, patience, extent);
+        let mut reader = reader_with(reading, threads, patience, extent);
         let mut lines = Vec::new();
         let mut next = BTreeMap::from([(place(b""), start)]);
         while let Some((_, (path, expected, level))) = next.pop_first() {
@@ -1130,7 +1137,7 @@ mod tests {
                 // Threads read these and the one in each, and no others,
                 // before the walk does.
                 if threads > 0 {
-                    let state = once_idle(&reader, threads);
+                    let state = once_idle(&reader);
                     assert_eq!(state.read.len(), 2 * directories.len());
                     assert!(state.read.values().all(Option::is_some));
                 }
@@ -1171,7 +1178,7 @@ mod tests {
         let mut reader = reader(reading, threads, Duration::ZERO);
         let taken = reader.take(b"", &start, 0);
         assert_eq!(taken.held(&EXTENT), directories.len() + 1);
-        let state = once_idle(&reader, threads);
+        let state = once_idle(&reader);
         // They stop at the most, or found it reached while the start was
         // there as well.
         let most = HELD + 16 * threads;
@@ -1187,7 +1194,7 @@ mod tests {
             // They go on once the walk has taken half of that.
             let taken = index + 1;
             if taken == before / 2 + 8 {
-                let state = once_idle(&reader, threads);
+                let state = once_idle(&reader);
                 assert!(taken + state.read.len() > before);
                 assert!(state.held <= most && state.held > HELD / 2);
             }
@@ -1204,23 +1211,14 @@ mod tests {
         let extent = Extent { wide: 3, ..EXTENT };
         let reading = reading(directory.path());
         let [start, wide] = [b"".as_slice(), b"wide"].map(|path| reading.seen(path));
-        let mut reader = Reader::with(reading, 3, Duration::ZERO, extent);
+        let mut reader = reader_with(reading, 3, Duration::ZERO, extent);
         assert_eq!(reader.take(b"", &start, 0).held(&extent), 3);
-        // Wait for the threads, one for each of the two directories.
-        let started = Instant::now();
-        loop {
-            let state = reader.ahead.lock();
-            if state.threads > 0 && state.idle == state.threads {
-                let held = |path: &[u8]| state.read[path].as_ref().unwrap().held(&extent);
-                // A listing holds a descriptor however few names it has read.
-                assert_eq!([held(b"a"), held(b"wide")], [2, extent.wide]);
-                assert_eq!(state.held, held(b"a") + held(b"a\0below") + extent.wide);
-                break;
-            }
-            drop(state);
-            assert!(started.elapsed() < Duration::from_secs(60));
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let state = once_idle(&reader);
+        let held = |path: &[u8]| state.read[path].as_ref().unwrap().held(&extent);
+        // A listing holds a descriptor however few names it has read.
+        assert_eq!([held(b"a"), held(b"wide")], [2, extent.wide]);
+        assert_eq!(state.held, held(b"a") + held(b"a\0below") + extent.wide);
+        drop(state);
         reader.stop_threads();
         let state = reader.ahead.lock();
         assert_eq!((state.threads, state.underway, state.held), (0, 0, 3));
@@ -1404,7 +1402,7 @@ mod tests {
         while let Ok(other) = File::open("/dev/null") {
             others.push(other);
         }
-        let mut reader = Reader::with(reading, 16, Duration::ZERO, extent);
+        let mut reader = reader_with(reading, 16, Duration::ZERO, extent);
         let Contents::Failed(error) = reader.take(b"", &start, 0) else {
             panic!("a directory was read without a descriptor");
         };
