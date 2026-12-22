@@ -203,12 +203,10 @@ impl Writer {
         let load = self.load;
         tokio::task::spawn_blocking(move || {
             // Only what the disk has counts, not what waits for a thread.
-            let writing = slot.map(|slot| (Counted::new(load, |load| &mut load.writing), slot));
+            let _writing = slot.map(|slot| (Counted::new(load, |load| &mut load.writing), slot));
             let started = super::diagnostics::start();
             file.write_all_at(&buffer.bytes()[..length], offset)?;
-            if writing.is_some() {
-                load.change(Instant::now(), |load| load.bytes += length as u64);
-            }
+            load.change(Instant::now(), |load| load.bytes += length as u64);
             super::diagnostics::elapsed(started, "direct_write", length as u64);
             Ok(buffer)
         })
@@ -294,7 +292,7 @@ struct Load {
     changed: Option<Instant>,
     /// Since the window began: how long any range was under way, the time of
     /// all direct writes together, the most that could have been, and what
-    /// they wrote.
+    /// was written, also by writes from before the rest of the copy fit.
     window: Duration,
     written: Duration,
     most: Duration,
