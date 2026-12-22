@@ -185,13 +185,12 @@ pub(super) fn run(
         copy.set_active(initial);
         copy.state.lock().unwrap().advance(&gate, u64::MAX);
     }
-    let gate = copy.gate.clone();
     Arc::into_inner(copy)
         .unwrap()
         .state
         .into_inner()
         .unwrap()
-        .finish(&gate)
+        .finish()
 }
 
 #[derive(Deserialize)]

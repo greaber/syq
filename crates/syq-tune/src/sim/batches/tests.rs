@@ -23,6 +23,18 @@ fn first_output_is_before_receipt_and_setup_costs_time() {
 }
 
 #[test]
+fn read_write_and_straggler_draws_are_distinct_across_files_and_rounds() {
+    let mut draws = std::collections::HashSet::new();
+    for seed in 0..4 {
+        for file in 0..1024 {
+            for draw in noise(seed, file) {
+                assert!(draws.insert(draw));
+            }
+        }
+    }
+}
+
+#[test]
 fn streaming_replacement_starts_with_fewer_workers() {
     let below = run(&spec(511), 1, 0, 256, None);
     let at = run(&spec(512), 1, 0, 256, None);
@@ -30,6 +42,12 @@ fn streaming_replacement_starts_with_fewer_workers() {
     assert_eq!(at.path[0], (0, 4));
     assert_eq!(at.path[1].1, 32);
     assert!(at.elapsed_us > below.elapsed_us);
+    let mut large = spec(4);
+    large.sizes = vec![32 << 20];
+    let few = run(&large, 1, 0, 256, None);
+    assert_eq!(few.path[0], (0, 32));
+    assert_eq!(few.peak_open, 32);
+    assert!(few.busy_worker_us < few.open_worker_us);
 }
 
 #[test]
@@ -44,6 +62,11 @@ fn shared_capacity_does_not_scale_like_independent_delays() {
     assert_eq!(elapsed(&s, 16), serial);
     s.contention_pct = 100;
     assert!(elapsed(&s, 16) > serial * 19 / 10);
+    let mut congested = spec(4096);
+    congested.read_slots = 32;
+    congested.contention_pct = 50;
+    let overshoot = |n| run(&congested, 4, n, 256, None).elapsed_us;
+    assert!(overshoot(256) > overshoot(64));
     s.contention_pct = 0;
     s.read_us = 0;
     s.read_bps = 1 << 20;
@@ -72,12 +95,14 @@ fn slow_writer_queues_published_work_and_limits_read_ahead() {
 }
 
 #[test]
-fn setup_can_outlast_the_last_file_and_scans_wake_the_driver() {
+fn completion_cancels_setup_and_scans_wake_the_driver() {
     let mut s = spec(8);
     s.setup_gap_us = 2_000_000;
     let result = run(&s, 2, 8, 8, None);
-    assert_eq!(result.elapsed_us, 7 * s.setup_gap_us + s.setup_us);
+    assert_eq!(result.elapsed_us, result.last_us);
     assert!(result.last_us < s.setup_gap_us);
+    assert_eq!(result.open_worker_us, 8 * result.last_us);
+    assert_eq!(result.busy_worker_us, result.last_us - s.setup_us);
     let mut s = spec(1024);
     s.read_us = 100;
     s.scan_us = 100;

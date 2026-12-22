@@ -32,7 +32,8 @@ struct Spec {
     jitter_pct: u64,
     straggler_every: usize,
     straggler_us: u64,
-    // Source service time penalty while requests queue behind busy slots.
+    // Extra source service time per full pool of queued readers. A queue
+    // half as large as the pool pays half this percentage.
     contention_pct: u64,
     // At this wall time, change the reader pool. Existing I/O drains.
     change: Option<(u64, usize)>,
@@ -76,7 +77,7 @@ impl Spec {
     // below the streaming threshold a replacement gets the full start.
     fn start(&self, visible: usize, target: usize, learned: bool) -> usize {
         if self.files < 512 {
-            return target.min(self.files);
+            return target;
         }
         let group = if learned && self.update() { 64 } else { 128 };
         target.min(
@@ -104,6 +105,14 @@ impl Spec {
 enum Side {
     Read,
     Write,
+}
+
+// Mix the round before assigning disjoint counters to (file, event type).
+// Stealing the file, rescheduling a request or enabling stragglers must not
+// change any other draw. Adjacent rounds do not just shift the sequence.
+fn noise(seed: u64, file: usize) -> [u64; 3] {
+    let key = Rng(seed).next() ^ ((file as u64) << 2);
+    std::array::from_fn(|i| Rng(key ^ i as u64).next())
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -201,8 +210,11 @@ struct Outcome {
     learned: Option<usize>,
     connections: usize,
     peak_open: usize,
+    // Requested active count, reserved slots (including workers in setup)
+    // and workers holding a group, all integrated through the final receipt.
     active_worker_us: u64,
     open_worker_us: u64,
+    busy_worker_us: u64,
     peak_read_queue: usize,
     peak_write_queue: usize,
     peak_unacknowledged: usize,
@@ -389,19 +401,17 @@ impl Transfer {
             pool.serving += 1;
             // Bind noise to the file, never to the worker or event order.
             let file = self.workers[id].file(side);
-            let mut rng = Rng(self.seed ^ (file as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            if side == Side::Write {
-                rng.next();
-            }
-            let jitter = 100 - spec.jitter_pct + rng.next() % (2 * spec.jitter_pct + 1);
+            let [read, write, tail] = noise(self.seed, file);
+            let draw = if side == Side::Read { read } else { write };
+            let jitter = 100 - spec.jitter_pct + draw % (2 * spec.jitter_pct + 1);
             let at = match side {
                 Side::Read => {
                     let mut delay = spec.read_us * jitter / 100;
                     if !pool.waiting.is_empty() {
-                        delay += delay * spec.contention_pct / 100;
+                        delay += delay * spec.contention_pct * pool.waiting.len() as u64
+                            / (100 * pool.slots as u64);
                     }
-                    if spec.straggler_every > 0
-                        && rng.next().is_multiple_of(spec.straggler_every as u64)
+                    if spec.straggler_every > 0 && tail.is_multiple_of(spec.straggler_every as u64)
                     {
                         delay += spec.straggler_us;
                     }
@@ -498,6 +508,7 @@ impl Transfer {
         let dt = time - self.now;
         self.outcome.active_worker_us += dt * gate.active() as u64;
         self.outcome.open_worker_us += dt * self.open as u64;
+        self.outcome.busy_worker_us += dt * self.busy as u64;
         self.now = time;
         assert!(time <= 86_400_000_000, "virtual deadline exceeded");
     }
@@ -544,17 +555,15 @@ impl Transfer {
         self.set_clock(gate);
     }
 
-    fn finish(mut self, gate: &Gate) -> Outcome {
-        // The coordinator also joins connections still in setup. No work
-        // is left for them. A future change in capacity is not work.
-        while let Some(Reverse((at, event))) = self.events.pop() {
-            if let Event::Ready(_) = event {
-                self.advance_to(gate, at);
-            } else {
-                assert!(matches!(event, Event::Resize));
-            }
-        }
+    fn finish(mut self) -> Outcome {
+        // The scheduler cancels unneeded logins and setup waits when work
+        // ends. Model cancellation as immediate, omitting teardown delays.
+        assert!(self
+            .events
+            .iter()
+            .all(|Reverse((_, event))| { matches!(event, Event::Ready(_) | Event::Resize) }));
         assert_eq!(self.delivered, self.spec.files);
+        assert_eq!(self.busy, 0);
         assert_eq!(self.published, self.delivered);
         assert_eq!(self.outcome.bytes, self.spec.bytes(self.spec.files));
         assert_eq!(self.outstanding, 0);
