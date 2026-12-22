@@ -282,14 +282,16 @@ impl CachedFile {
                     extent.data.len() as u64
                 }
             };
-            #[cfg(target_os = "macos")]
-            if start > cursor && offset + start > old_len {
-                crate::sparse::finish_gap(&self.file, offset + cursor, offset + start)?;
-            }
             cursor = start + extent.data.len() as u64;
         }
         if cursor < len {
             dirty += write_gap(offset + cursor, len - cursor)?;
+        }
+        #[cfg(target_os = "macos")]
+        if offset + len > old_len {
+            if let Some(plans) = planned {
+                crate::sparse::finish_gaps(&self.file, old_len, offset, offset + len, &plans)?;
+            }
         }
         Ok(dirty)
     }
@@ -328,19 +330,26 @@ mod tests {
         let mut expected = vec![0; end + 4];
         expected[..4].copy_from_slice(b"head");
         expected[end..].copy_from_slice(b"tail");
-        for transmitted in [false, true] {
-            for old_len in [4, end / 2] {
+        for shape in ["scanned", "wire", "mixed"] {
+            for old_len in [4, end / 2, end, end + 1] {
                 let file = File::create(&path).unwrap();
                 file.write_all_at(&vec![1; old_len], 0).unwrap();
                 file.write_all_at(b"head", 0).unwrap();
                 let writer = CachedFile::new(file);
-                if transmitted {
-                    let extent = SparseExtent {
+                if shape != "scanned" {
+                    let mut extents = Vec::new();
+                    if shape == "mixed" {
+                        extents.push(SparseExtent {
+                            off: (end / 2 - 4) as u32,
+                            data: vec![0; 4096],
+                        });
+                    }
+                    extents.push(SparseExtent {
                         off: (end - 4) as u32,
                         data: b"tail".to_vec(),
-                    };
+                    });
                     writer
-                        .write_sparse_range_at(4, end as u64, &[extent], true, true)
+                        .write_sparse_range_at(4, end as u64, &extents, true, true)
                         .unwrap();
                 } else {
                     writer.write_range_at(&expected[4..], 4, true).unwrap();
@@ -350,7 +359,7 @@ mod tests {
                 assert!(std::fs::read(&path).unwrap() == expected);
                 assert!(
                     meta.blocks() * 512 < meta.len() / 4,
-                    "transmitted={transmitted} old_len={old_len}"
+                    "{shape} old_len={old_len}"
                 );
             }
         }

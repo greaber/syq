@@ -305,7 +305,7 @@ fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Res
         write_zeros_at(file, offset, aligned_start - offset)?;
     }
     let limit = punch_limit(file)?;
-    if aligned_start < limit {
+    if cfg!(target_os = "macos") || aligned_start < limit {
         punch(file, aligned_start, aligned_end - aligned_start)?;
     }
     if end > aligned_end {
@@ -314,7 +314,7 @@ fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Res
         // Keep the first punch before that write: if clearing old bytes
         // fails, we must not have extended the file to its final size.
         #[cfg(target_os = "macos")]
-        if aligned_end > limit {
+        if aligned_end >= limit {
             punch(file, aligned_start, aligned_end - aligned_start)?;
         }
     }
@@ -330,15 +330,37 @@ fn whole_blocks(file: &File, offset: u64, end: u64) -> io::Result<(u64, u64)> {
     Ok((start, end - (end % block)))
 }
 
-/// A block-aligned wire gap has no tail write inside `write_hole_at`.
-/// The following data extent can allocate it instead.
+/// A wire gap can span several extents of allocated zeros. Only an
+/// actual data write ends such a gap. Each plan handles its internal
+/// holes, so look just at the first and last writes in each extent.
 #[cfg(target_os = "macos")]
-pub(crate) fn finish_gap(file: &File, offset: u64, end: u64) -> io::Result<()> {
-    let (start, stop) = whole_blocks(file, offset, end)?;
-    if start < stop && stop == end {
-        punch(file, start, stop - start)?;
+pub(crate) fn finish_gaps(
+    file: &File,
+    old_len: u64,
+    mut cursor: u64,
+    end: u64,
+    plans: &[Planned<'_>],
+) -> io::Result<()> {
+    let finish = |start, stop| -> io::Result<()> {
+        if stop >= old_len && stop > start {
+            let (first, last) = whole_blocks(file, start, stop)?;
+            if last > first {
+                punch(file, first, last - first)?;
+            }
+        }
+        Ok(())
+    };
+    for plan in plans {
+        let mut writes = plan.requests.iter().filter_map(|r| match r {
+            Request::Write(range) => Some(range),
+            Request::Punch(_) => None,
+        });
+        if let Some(first) = writes.next() {
+            finish(cursor, plan.offset + first.start as u64)?;
+            cursor = plan.offset + writes.next_back().unwrap_or(first).end as u64;
+        }
     }
-    Ok(())
+    finish(cursor, end.min(file.metadata()?.len()))
 }
 
 /// `clear_existing` is false only for a newly created or truncated output. Old
@@ -459,13 +481,13 @@ impl Planned<'_> {
                 }
                 Request::Punch(range) => {
                     let offset = self.offset + range.start as u64;
-                    if offset < limit {
+                    if cfg!(target_os = "macos") || offset < limit {
                         punch(file, offset, range.len() as u64)?;
                     }
                     // A following write can allocate these blocks on APFS.
                     // A trailing hole alone never needs to grow the file.
                     #[cfg(target_os = "macos")]
-                    if self.offset + range.end as u64 > limit {
+                    if self.offset + range.end as u64 >= limit {
                         pending = Some((offset, range.len() as u64));
                     }
                 }
@@ -509,6 +531,8 @@ fn punch_limit(file: &File) -> io::Result<u64> {
 
 #[cfg(target_os = "macos")]
 fn punch_limit(file: &File) -> io::Result<u64> {
+    // Always try the initial punch on macOS, even beyond EOF. A volume
+    // without hole support must still reject an aligned trailing hole.
     Ok(file.metadata()?.len())
 }
 
@@ -713,6 +737,20 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read(path).unwrap(), [1; 4096]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_trailing_hole_still_reports_a_refused_punch_past_eof() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"head").unwrap();
+        // A read-only descriptor rejects the punch even on APFS.
+        let file = File::open(&path).unwrap();
+        let block = block_size(&file).unwrap();
+        assert!(write_at(&file, &vec![0; block as usize], block, true).is_err());
+        assert!(write_hole_at(&file, block, block, HoleWrite::Punch).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"head");
     }
 
     #[test]
