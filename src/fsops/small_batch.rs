@@ -4846,6 +4846,53 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sparse_stream_keeps_holes_between_pieces_with_or_without_a_clone() {
+        let block = MIN_HASH_BLOCK_BYTES;
+        for prefix in [block as usize, 4 << 20] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            let path = directory.join("file");
+            let mut data = vec![3; prefix];
+            fs::write(&path, &data).unwrap();
+            data.resize(prefix + (2 << 20), 0);
+            data.extend_from_slice(b"tail");
+            let mut ops = receiver(directory);
+            ops.sparse = true;
+            let read = ExistingRead {
+                path: b"file".to_vec(),
+                len: data.len() as u64,
+                condition: TargetCondition::Any,
+            };
+            let hashed = ops.hash_existing_batch(block, &[read], 0);
+            let patch = patch_from(
+                "file",
+                &data,
+                block,
+                hashed[0].as_ref().unwrap(),
+                ops.hash_policy.algorithm,
+            );
+            let pieces = pieces(&patch, (1 << 20) / block as usize);
+            assert_eq!(pieces.len(), 3);
+            CLONED_PATCHES.set(0);
+            let (replies, result) = stream_patch(&mut ops, &patch, &pieces, true, |_| {});
+            assert!(replies.iter().all(|reply| matches!(reply, Response::Ok)));
+            result.unwrap();
+            assert_eq!(
+                CLONED_PATCHES.get(),
+                usize::from(prefix > (1 << 20) && clones_files(directory))
+            );
+            File::open(&path).unwrap().sync_all().unwrap();
+            let allocated = fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(
+                allocated < prefix as u64 + (1 << 20),
+                "{prefix} byte prefix, {allocated} allocated"
+            );
+            assert!(fs::read(path).unwrap() == data);
+        }
+    }
+
     #[test]
     fn a_streamed_patch_is_written_as_its_pieces_arrive_and_published_at_its_end() {
         let block = MIN_HASH_BLOCK_BYTES;

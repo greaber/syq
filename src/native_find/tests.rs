@@ -1,5 +1,6 @@
 use super::*;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 
 fn options(base: &Path) -> Options {
     Options {
@@ -105,6 +106,37 @@ fn lists_beneath_the_base_in_byte_order_without_following_links() {
             "src/sub/deep/x.rs",
         ]
     );
+}
+
+/// Directories too wide to be inspected at once hold others, whose contents
+/// follow them.
+#[test]
+fn wide_directories_list_in_walk_order() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut expected = vec!["wide".to_owned()];
+    for index in 0..6000 {
+        let path = format!("wide/{index:04}");
+        expected.push(path.clone());
+        if index % 9 != 0 {
+            std::fs::write(temp.path().join(&path), "").unwrap();
+            continue;
+        }
+        std::fs::create_dir_all(temp.path().join(&path).join("in")).unwrap();
+        for name in ["in/a", "in/b.tmp", "z"] {
+            std::fs::write(temp.path().join(&path).join(name), "").unwrap();
+        }
+        // This sorts between the directory and its contents by whole path.
+        std::fs::write(temp.path().join(format!("{path}-")), "").unwrap();
+        expected.extend(["/in", "/in/a", "/z", "-"].map(|name| path.clone() + name));
+    }
+    let mut options = options(temp.path());
+    options.ignore = vec!["*.tmp".into()];
+    assert_eq!(lines(&options), expected);
+    options.where_expression = Some("size < 1MiB or kind = \"dir\"".into());
+    assert_eq!(lines(&options), expected);
+    options.depth = Some(2);
+    expected.retain(|path| path.matches('/').count() < 2);
+    assert_eq!(lines(&options), expected);
 }
 
 #[test]

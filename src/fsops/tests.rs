@@ -389,34 +389,77 @@ fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
     crate::hashing::OVERLAP_CACHED_READS.set(true);
     for comparison in [false, true] {
         fs::write(&path, vec![7; 10 << 20]).unwrap();
+        let mut resize = |_: &File, size| {
+            if size == 9 << 20 {
+                File::options()
+                    .write(true)
+                    .open(&path)?
+                    .set_len(size + 4096)?;
+            }
+            Ok(())
+        };
+        if comparison {
+            let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
+            let source = selections[0].join(b"source").unwrap();
+            let error = worker
+                .scanned_file_hash(&source, 10 << 20, HashAlgorithm::Sha256, &mut resize)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "file changed while hashing");
+            continue;
+        }
         let mut operations = FsOps::new();
-        operations.comparison = comparison;
         operations.set_hash_policy(HashPolicy {
             algorithm: HashAlgorithm::Sha256,
             transfer_integrity: false,
             transfer_hash_type: None,
         });
-        let result =
-            operations.file_hash_checked(path.as_os_str().as_bytes(), None, &mut |_, size| {
-                if size == 9 << 20 {
-                    File::options()
-                        .write(true)
-                        .open(&path)?
-                        .set_len(size + 4096)?;
-                }
-                Ok(())
-            });
-        if comparison {
-            let error = result.unwrap_err().to_string();
-            assert_eq!(error, "file changed while hashing");
-        } else {
-            let expected = HashAlgorithm::Sha256.hash(&vec![7; (9 << 20) + 4096]);
-            assert!(matches!(
-                result.unwrap(),
-                Response::FileHash { size, hash } if size == (9 << 20) + 4096 && hash == expected
-            ));
+        let result = operations.file_hash_checked(path.as_os_str().as_bytes(), None, &mut resize);
+        let expected = HashAlgorithm::Sha256.hash(&vec![7; (9 << 20) + 4096]);
+        assert!(matches!(
+            result.unwrap(),
+            Response::FileHash { size, hash } if size == (9 << 20) + 4096 && hash == expected
+        ));
+    }
+}
+
+/// Whatever a file's size says, a comparison reads all of it or refuses it.
+#[test]
+fn a_scanned_file_is_hashed_whole_or_refused() {
+    use crate::hashing::HashAlgorithm;
+    let directory = crate::test_support::tempdir().unwrap();
+    let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
+    let hash = |name: &str, size, algorithm| {
+        let source = selections[0].join(name.as_bytes()).unwrap();
+        worker.scanned_file_hash(&source, size, algorithm, &mut |_, _| Ok(()))
+    };
+    for size in [0, 1, 4095, 4096, (1 << 20) - 1, 1 << 20, (8 << 20) + 1] {
+        let contents: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        fs::write(directory.path().join("file"), &contents).unwrap();
+        for algorithm in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
+            let expected = algorithm.hash(&contents);
+            assert_eq!(hash("file", size, algorithm).unwrap(), expected, "{size}");
+            for other in [size.wrapping_sub(1), size + 1] {
+                let error = hash("file", other, algorithm).unwrap_err().to_string();
+                assert_eq!(error, "size changed since the scan");
+            }
         }
     }
+}
+
+/// These say that they are empty. Two that differ must not compare as equal.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_with_more_than_its_size_says_is_refused() {
+    use crate::hashing::HashAlgorithm;
+    let proc = Path::new("/proc/self");
+    assert_eq!(fs::metadata(proc.join("status")).unwrap().len(), 0);
+    let base = fs::canonicalize(proc).unwrap();
+    let (worker, selections, _control) = registered_source_worker(&[&base]);
+    let source = selections[0].join(b"status").unwrap();
+    let error = worker
+        .scanned_file_hash(&source, 0, HashAlgorithm::Blake3, &mut |_, _| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "file changed while hashing");
 }
 
 #[test]
@@ -1117,7 +1160,9 @@ fn make_fifo(path: &Path, mode: libc::mode_t) {
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), mode) }, 0);
 }
 
-fn registered_source_worker(selections: &[&Path]) -> (FsOps, Vec<RegisteredPath>, FsOps) {
+pub(crate) fn registered_source_worker(
+    selections: &[&Path],
+) -> (FsOps, Vec<RegisteredPath>, FsOps) {
     let session = DescriptorSessionSlot::default();
     let mut control = FsOps::with_descriptor_session(session.clone());
     let response = control.handle(&Request::RegisterSourceRoots {
@@ -7183,6 +7228,36 @@ fn metadata_parent_cache_distinguishes_opened_roots_with_same_inode() {
     );
 }
 
+/// As the test above, for the inode metadata of files from several roots.
+#[test]
+fn inode_metadata_reads_distinguish_opened_roots_with_same_inode() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let base = temporary.path();
+    let replace_parent = |to: &str, contents: &[u8]| {
+        if base.join("parent").exists() {
+            fs::rename(base.join("parent"), base.join(to)).unwrap();
+        }
+        fs::create_dir(base.join("parent")).unwrap();
+        fs::write(base.join("parent/file"), contents).unwrap();
+    };
+    replace_parent("", b"old");
+    let first = Root::open(base).unwrap();
+    let second = Root::open(base).unwrap();
+    assert_eq!(first.identity(), second.identity());
+    let path = RelativePath::new(b"parent/file").unwrap();
+    let mut held = None;
+    let mut size = |root: &Root| {
+        let file = root.open_metadata_held(&path, &mut held).unwrap();
+        file.metadata().unwrap().len()
+    };
+    assert_eq!(size(&first), 3);
+    // Without mount privileges, a replaced directory stands in for a bind
+    // mount that shows another one there.
+    replace_parent("old-parent", b"replacement");
+    assert_eq!(size(&first), 3);
+    assert_eq!(size(&second), 11);
+}
+
 #[test]
 fn metadata_chunk_pins_parent_and_new_request_resolves_replacement() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -7465,6 +7540,143 @@ fn source_stat_batches_preserve_order_across_sizes() {
             assert_eq!(entry.map(|e| e.size), Some(idx as u64));
         }
     }
+}
+
+/// Reading ACLs and extended attributes takes several calls for each file, so
+/// a large batch of them shares the metadata pool wherever a copy asks for it:
+/// while it scans the source, looks up the destination or plans a batch.
+#[cfg(target_os = "linux")]
+#[test]
+fn inode_metadata_reads_share_the_pool_in_request_order() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let names: Vec<_> = (0..300)
+        .map(|index| format!("d{}/f{index:03}", index / 100).into_bytes())
+        .collect();
+    let path = |name: &[u8]| dir.path().join(OsStr::from_bytes(name));
+    for parent in ["d0", "d1", "d2"] {
+        fs::create_dir(dir.path().join(parent)).unwrap();
+    }
+    for (index, name) in names.iter().enumerate() {
+        fs::write(path(name), b"data").unwrap();
+        if index % 3 == 0 {
+            let file = CString::new(path(name).as_os_str().as_bytes()).unwrap();
+            let set = unsafe {
+                libc::setxattr(
+                    file.as_ptr(),
+                    c"user.syq".as_ptr(),
+                    name.as_ptr().cast(),
+                    name.len(),
+                    0,
+                )
+            };
+            if set != 0 {
+                let error = io::Error::last_os_error();
+                assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+                eprintln!("skipping: no extended attributes here ({error})");
+                return;
+            }
+        }
+    }
+    let selection = crate::inode_metadata::Selection {
+        acls: true,
+        xattrs: true,
+        ..Default::default()
+    };
+    let check = |entries: &[Entry]| {
+        assert_eq!(entries.len(), names.len());
+        for (index, (name, entry)) in names.iter().zip(entries).enumerate() {
+            let metadata = entry.inode_metadata.as_ref().unwrap();
+            let attributes = &metadata.xattrs.as_ref().unwrap().values;
+            let held = attributes.iter().find(|(name, _)| name == b"user.syq");
+            assert_eq!(
+                held.map(|(_, value)| value),
+                (index % 3 == 0).then_some(name)
+            );
+        }
+    };
+    // The batches the calling thread hands to the pool while `work` runs.
+    let pooled = |work: &mut dyn FnMut()| {
+        let before = POOLED_BATCHES.get();
+        work();
+        POOLED_BATCHES.get() - before
+    };
+
+    let (mut source, selections, _control) = registered_source_worker(&[dir.path()]);
+    source.inode_preservation = selection;
+    let scanned = || -> Vec<_> {
+        names
+            .iter()
+            .map(|name| lstat_entry(name.clone(), &path(name)).unwrap())
+            .collect()
+    };
+    let scan = |entries: &mut [Entry]| {
+        source.capture_scan_metadata(b"", Some(&selections[0]), false, entries)
+    };
+    let mut entries = scanned();
+    assert_eq!(pooled(&mut || scan(&mut entries).unwrap()), 1);
+    check(&entries);
+    // A small batch takes less time than waking the pool.
+    let mut few = scanned();
+    few.truncate(100);
+    assert_eq!(pooled(&mut || scan(&mut few).unwrap()), 0);
+    assert!(few
+        .iter()
+        .zip(&entries)
+        .all(|(few, all)| few.inode_metadata == all.inode_metadata));
+
+    // One batch for the stats, and one for the attributes.
+    let mut destination = FsOps::test_destination(dir.path());
+    destination.inode_preservation = selection;
+    let mut found = Vec::new();
+    let mut look_up = || found = destination.stat_many_request(&names, None, false).unwrap();
+    assert_eq!(pooled(&mut look_up), 2);
+    check(&found.into_iter().flatten().collect::<Vec<_>>());
+    let mut found = destination.stat_many(&names, false);
+    let mut bytes = 0;
+    let mut plan = || assert!(destination.capture_plan_entries(&names, &mut found, &mut bytes));
+    assert_eq!(pooled(&mut plan), 1);
+    let found: Vec<_> = found.into_iter().flatten().collect();
+    check(&found);
+    assert_eq!(bytes, found.iter().map(Entry::size_hint).sum::<usize>());
+
+    // A reply without room for the entries alone reads nothing for them, and
+    // one that the attributes overfill is refused.
+    let room = destination
+        .stat_many(&names, false)
+        .iter()
+        .flatten()
+        .map(Entry::size_hint)
+        .sum::<usize>();
+    let limit = crate::proto::METADATA_BATCH_BYTES;
+    for (mut bytes, batches) in [(limit - 1, 0), (limit - room - 1000, 1)] {
+        let mut found = destination.stat_many(&names, false);
+        let mut full =
+            || assert!(!destination.capture_plan_entries(&names, &mut found, &mut bytes));
+        assert_eq!(pooled(&mut full), batches);
+    }
+    // A batch of new files has nothing to read.
+    let absent: Vec<_> = names
+        .iter()
+        .map(|name| [name, b"-new".as_slice()].concat())
+        .collect();
+    let mut found = vec![None; absent.len()];
+    let mut new = || assert!(destination.capture_plan_entries(&absent, &mut found, &mut 0));
+    assert_eq!(pooled(&mut new), 0);
+
+    // Whichever thread fails first, the error names the first file.
+    let mut entries = scanned();
+    let mut found = destination.stat_many(&names, false);
+    for index in [250, 110] {
+        fs::remove_file(path(&names[index])).unwrap();
+    }
+    let error = format!("{:#}", scan(&mut entries).unwrap_err());
+    assert!(error.contains("f110"), "{error}");
+    let readers = Readers::Local;
+    let error = destination
+        .capture_found(&names, None, false, readers, &mut found)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("f110"), "{error:#}");
+    assert!(!destination.capture_plan_entries(&names, &mut found, &mut 0));
 }
 
 #[test]

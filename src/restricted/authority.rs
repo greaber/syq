@@ -4064,7 +4064,7 @@ impl RestrictedAuthority {
             Request::NativeMap(_) => {
                 bail!("mapping generation is not valid on a restricted destination")
             }
-            Request::ConfigureComparison | Request::NativeFind(_) => {
+            Request::ReadTree(_) | Request::NativeFind(_) => {
                 bail!("listing is not valid on a restricted destination")
             }
             Request::NativeRemove { .. }

@@ -480,7 +480,7 @@ impl FsOps {
         update: &InPlaceUpdate,
         compared: Option<&HeldBasis>,
         declared: u64,
-    ) -> Result<Option<(File, Arc<()>)>> {
+    ) -> Result<Option<(File, crate::write_gate::InUse)>> {
         let Some((file, opened)) = self.open_to_update(target, &update.meta, update.flags)? else {
             return Ok(None);
         };
@@ -525,6 +525,8 @@ impl FsOps {
                 refused,
             ));
         }
+        #[cfg(target_os = "macos")]
+        let sparse_growth = self.sparse && opened.len() < declared;
         let in_use = stages::hold(
             stages::of(self.stage_scope, target, copy_id, true),
             &target.relative,
@@ -533,6 +535,10 @@ impl FsOps {
             false,
             declared,
         )?;
+        #[cfg(target_os = "macos")]
+        if sparse_growth {
+            in_use.growing();
+        }
         Ok(Some((file, in_use)))
     }
 
@@ -961,6 +967,17 @@ impl FsOps {
                         ensure_copy_length(&held.file, size).with_context(|| {
                             format!("resize confined file {}", target.label.display())
                         })?;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if !held.created {
+                        // A failed Finalize can have returned this file to
+                        // the registry with a fresh use token.
+                        if self.sparse && held.file.metadata()?.len() < size {
+                            held.in_use.growing();
+                        }
+                        if size != held.declared {
+                            held.in_use.redeclare();
+                        }
                     }
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
                     (held.file, held.in_use)
@@ -3783,31 +3800,70 @@ impl FsOps {
             open_existing_regular(&resolve(path), false)?
         };
         check(&f, 0)?;
-        use std::os::unix::fs::MetadataExt;
-        let before = self.comparison.then(|| f.metadata()).transpose()?;
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
-        let (size, hash) = if let Some(size) = before.as_ref().map(|m| m.len()).filter(|&n| {
-            n >= 8 << 20 && self.hash_policy.algorithm == crate::hashing::HashAlgorithm::Blake3
-        }) {
-            (size, crate::hashing::parallel_file_hash(&f, size, check)?)
+        let mut h = self.hash_policy.algorithm.hasher();
+        let size = crate::hashing::sequential_file_hash(&f, &mut h, 1 << 20, check)?;
+        Ok(Response::FileHash {
+            size,
+            hash: h.finalize(),
+        })
+    }
+
+    /// Hash a registered file a scan found with `size` bytes. It must have
+    /// that size and stay unchanged while it is read. `check` runs before and
+    /// after each read, as in `file_hash_checked`.
+    pub(crate) fn scanned_file_hash(
+        &self,
+        source: &RegisteredPath,
+        size: u64,
+        algorithm: crate::hashing::HashAlgorithm,
+        mut check: &mut dyn FnMut(&File, u64) -> Result<()>,
+    ) -> Result<ContentDigest> {
+        use std::os::unix::fs::MetadataExt;
+        let target = self.registered_source_target(source)?;
+        let file = open_registered_source(&target, self.inode_preservation.open_noatime)?;
+        let before = file.metadata()?;
+        anyhow::ensure!(before.len() == size, "size changed since the scan");
+        let blake3 = algorithm == crate::hashing::HashAlgorithm::Blake3;
+        let (read, hash) = if size < 1 << 20 {
+            // One more byte shows that the file ends where the scan said. A
+            // file in /proc says that it is empty and is not.
+            let mut contents = vec![0; size as usize + 1];
+            let mut read = 0;
+            check(&file, 0)?;
+            while read < contents.len() {
+                match file.read_at(&mut contents[read..], read as u64) {
+                    Ok(0) => break,
+                    Ok(count) => read += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                // A read that stops at the size has found the end of the file.
+                // Another would only confirm it.
+                if read == size as usize {
+                    break;
+                }
+            }
+            check(&file, read as u64)?;
+            contents.truncate(read);
+            (read as u64, algorithm.hash(&contents))
+        } else if size >= 8 << 20 && blake3 {
+            let hash = crate::hashing::parallel_file_hash(&file, size, &mut check)?;
+            (size, hash)
         } else {
-            let mut h = self.hash_policy.algorithm.hasher();
-            let capacity = before
-                .as_ref()
-                .map_or(1 << 20, |m| m.len().clamp(1, 1 << 20) as usize);
-            let size = crate::hashing::sequential_file_hash(&f, &mut h, capacity, check)?;
-            (size, h.finalize())
+            let mut hasher = algorithm.hasher();
+            let read =
+                crate::hashing::sequential_file_hash(&file, &mut hasher, 1 << 20, &mut check)?;
+            (read, hasher.finalize())
         };
-        if let Some(before) = before {
-            let after = f.metadata()?;
-            anyhow::ensure!(
-                size == after.len()
-                    && (before.len(), before.ctime(), before.ctime_nsec())
-                        == (after.len(), after.ctime(), after.ctime_nsec()),
-                "file changed while hashing"
-            );
-        }
-        Ok(Response::FileHash { size, hash })
+        let after = file.metadata()?;
+        anyhow::ensure!(
+            read == after.len()
+                && (before.len(), before.ctime(), before.ctime_nsec())
+                    == (after.len(), after.ctime(), after.ctime_nsec()),
+            "file changed while hashing"
+        );
+        Ok(hash)
     }
 
     // Borrowed test fixtures may be reused across calls. Production dispatch
@@ -3939,10 +3995,6 @@ impl FsOps {
                     }
                     Response::Ok
                 })
-            }
-            Request::ConfigureComparison => {
-                self.comparison = true;
-                Ok(Response::Ok)
             }
             Request::ConfigureHashing(policy) | Request::ConfigureTransferHashing(policy) => {
                 self.hash_policy = *policy;
@@ -4604,6 +4656,7 @@ impl FsOps {
             | Request::ScanFiles(_)
             | Request::NativeMap(_)
             | Request::NativeFind(_)
+            | Request::ReadTree(_)
             | Request::NativeRemove { .. }
             | Request::NativeRemoveListing(_)
             | Request::NativeRemoveListed { .. }
@@ -6000,12 +6053,12 @@ pub(super) enum InplaceOutput {
     /// The file this copy already holds for the request.
     Held(stages::Got),
     /// The existing file, updated where it is (`--in-place=update`).
-    Updated(File, Arc<()>),
+    Updated(File, crate::write_gate::InUse),
     /// A new file at the target's name, or, when the name held a file, a
     /// new stage beside it at `stage`.
     Created {
         file: File,
-        in_use: Arc<()>,
+        in_use: crate::write_gate::InUse,
         stage: Option<RelativePath>,
     },
 }

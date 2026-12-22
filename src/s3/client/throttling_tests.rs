@@ -1,0 +1,177 @@
+//! A request that the SDK sends again hands its slot over meanwhile. The end
+//! of each attempt reaches the slot through `ObserveOutage`, and the SDK's
+//! backoff through `cancel::Sleep`.
+use super::*;
+use crate::s3::{
+    cancel::{Cancellation, Sleep},
+    tuning::Budget,
+};
+use aws_smithy_runtime_api::client::{
+    http::{http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
+    orchestrator::{HttpRequest, HttpResponse},
+};
+use aws_smithy_types::body::SdkBody;
+use std::{
+    pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
+    task::{Context, Poll},
+};
+use tokio::time::Instant;
+
+const ROUND_TRIP: Duration = Duration::from_millis(25);
+
+/// Accepts so many requests at once, and answers each after a round trip.
+#[derive(Debug, Clone, Default)]
+struct Limited {
+    most: usize,
+    refusal: u16,
+    retry_after: Option<&'static str>,
+    accepted: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+    /// Requests whose answers have not been read to the end, and their peak.
+    open: Arc<AtomicUsize>,
+    most_open: Arc<AtomicUsize>,
+}
+impl HttpConnector for Limited {
+    fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+        let service = self.clone();
+        let accepted = service.accepted.load(Relaxed) < service.most;
+        if accepted {
+            service.accepted.fetch_add(1, Relaxed);
+        } else {
+            service.refused.fetch_add(1, Relaxed);
+        }
+        let open = service.open.fetch_add(1, Relaxed) + 1;
+        service.most_open.fetch_max(open, Relaxed);
+        HttpConnectorFuture::new(async move {
+            tokio::time::sleep(ROUND_TRIP).await;
+            let status = if accepted { 200 } else { service.refusal };
+            let mut response = HttpResponse::new(status.try_into().unwrap(), SdkBody::empty());
+            if accepted {
+                service.accepted.fetch_sub(1, Relaxed);
+                service.open.fetch_sub(1, Relaxed);
+                return Ok(response);
+            }
+            if let Some(seconds) = service.retry_after {
+                response.headers_mut().insert("retry-after", seconds);
+            }
+            *response.body_mut() = SdkBody::from_body_1_x(Late {
+                arrives: Box::pin(tokio::time::sleep(ROUND_TRIP)),
+                open: service.open,
+            });
+            Ok(response)
+        })
+    }
+}
+/// The body of a refusal, which takes longer than its headers.
+struct Late {
+    arrives: Pin<Box<tokio::time::Sleep>>,
+    open: Arc<AtomicUsize>,
+}
+impl http_body::Body for Late {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::future::Future::poll(self.arrives.as_mut(), cx).map(|()| None)
+    }
+}
+impl Drop for Late {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Relaxed);
+    }
+}
+
+/// A client for `service`, whose requests give their slots up when refused.
+pub(in crate::s3) fn client(service: impl HttpConnector + Clone + 'static) -> Client {
+    Client::from_conf(
+        aws_sdk_s3::config::Builder::new()
+            .behavior_version_latest()
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "fixture",
+            ))
+            .retry_config(RetryConfig::standard().with_max_attempts(11))
+            .retry_partition(crate::s3::retry::partition())
+            .retry_classifier(Throttling)
+            .sleep_impl(aws_sdk_s3::config::SharedAsyncSleep::new(Sleep(Arc::<
+                Cancellation,
+            >::default(
+            ))))
+            .interceptor(ObserveOutage(Arc::default()))
+            .http_client(http_client_fn(move |_, _| {
+                SharedHttpConnector::new(service.clone())
+            }))
+            .build(),
+    )
+}
+
+/// Make `count` requests, each in a slot of `budget`. Returns when each was
+/// accepted.
+async fn requests(service: &Limited, budget: Budget, count: usize) -> Vec<Duration> {
+    let (client, budget) = (client(service.clone()), Arc::new(budget));
+    let start = Instant::now();
+    let mut tasks = tokio::task::JoinSet::new();
+    for key in 0..count {
+        let (client, budget) = (client.clone(), budget.clone());
+        tasks.spawn(async move {
+            let slot = budget.acquire().await;
+            let head = client.head_object().bucket("bucket").key(key.to_string());
+            slot.run(head.send()).await.unwrap();
+            start.elapsed()
+        });
+    }
+    let mut times = tasks.join_all().await;
+    times.sort();
+    times
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_the_sdk_retries_take_turns() {
+    let service = Limited {
+        most: 4,
+        refusal: 429,
+        ..Default::default()
+    };
+    let times = requests(&service, Budget::new(None, None), 64).await;
+    // Sixteen round trips would do. The longest of 28 backoffs of up to a
+    // second alone would take twice as long.
+    assert!(*times.last().unwrap() < 2 * 16 * ROUND_TRIP, "{times:?}");
+    // The first 32 arrive at once. Few are refused after that.
+    let refused = service.refused.load(Relaxed);
+    assert!((28..60).contains(&refused), "{refused}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_waits_as_long_as_the_service_asks() {
+    // The SDK itself takes its cue from this header only with HTTP 429.
+    for refusal in [429, 503] {
+        let service = Limited {
+            most: 4,
+            refusal,
+            retry_after: Some("3"),
+            ..Default::default()
+        };
+        let times = requests(&service, Budget::new(None, None), 8).await;
+        assert!(times[3] < 2 * ROUND_TRIP, "{times:?}");
+        assert!(times[4] >= Duration::from_secs(3), "{times:?}");
+        assert!(times[7] < Duration::from_secs(5), "{times:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_request_keeps_its_slot_until_its_answer_is_read() {
+    let service = Limited {
+        most: 1,
+        refusal: 503,
+        ..Default::default()
+    };
+    requests(&service, Budget::new(None, Some(2)), 12).await;
+    assert!(service.refused.load(Relaxed) > 0);
+    assert_eq!(service.most_open.load(Relaxed), 2);
+}

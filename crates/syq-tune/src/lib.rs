@@ -1409,6 +1409,10 @@ struct DescriptorNotice {
 /// connections to keep. Slot state distinguishes ready, retiring and failed
 /// connections, so a retiring connection cannot be mistaken for a ready one.
 pub struct Gate {
+    // The discrete-event tests drive one transfer on a virtual clock.
+    // Other gates, including others in the same process, keep real time.
+    #[cfg(test)]
+    simulated_now: Mutex<Option<Instant>>,
     descriptor_notice: std::sync::OnceLock<DescriptorNotice>,
     resource_limit: AtomicUsize,
     active: AtomicUsize,
@@ -1472,8 +1476,22 @@ fn grow_to(slots: &mut Vec<Slot>, n: usize) {
 }
 
 impl Gate {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.simulated_now.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
+    }
+
+    fn since(&self, start: Instant) -> Duration {
+        self.now().duration_since(start)
+    }
+
     pub fn new(active: usize) -> Arc<Self> {
         Arc::new(Gate {
+            #[cfg(test)]
+            simulated_now: Mutex::default(),
             descriptor_notice: std::sync::OnceLock::new(),
             resource_limit: AtomicUsize::new(usize::MAX),
             active: AtomicUsize::new(active),
@@ -1617,7 +1635,7 @@ impl Gate {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(at, _)| at.elapsed() <= SAMPLE * EVIDENCE_MAX_AGE as u32)
+            .filter(|(at, _)| self.since(*at) <= SAMPLE * EVIDENCE_MAX_AGE as u32)
             .map(|(_, setup)| *setup)
             .max()
             .unwrap_or_default()
@@ -1662,7 +1680,7 @@ impl Gate {
             if setups.len() == 8 {
                 setups.pop_front();
             }
-            setups.push_back((Instant::now(), started.elapsed()));
+            setups.push_back((self.now(), self.since(started)));
         }
         slots[id].phase = SlotPhase::Ready;
         self.cv.notify_all();
@@ -1675,7 +1693,7 @@ impl Gate {
         let mut slots = self.slots.lock().unwrap();
         grow_to(&mut slots, id + 1);
         slots[id].phase = SlotPhase::Warming;
-        slots[id].setup_started.get_or_insert_with(Instant::now);
+        slots[id].setup_started.get_or_insert_with(|| self.now());
         self.cv.notify_all();
         drop(slots);
         self.record_slot(id, "warming");
@@ -1828,7 +1846,7 @@ impl Observations {
     fn new(meter: &dyn Meter, gate: &Gate, sched: &dyn WorkSource, active: usize) -> Self {
         meter.reset_congestion();
         Self {
-            start: Instant::now(),
+            start: gate.now(),
             last: meter.take_tuning_sample().0,
             supplied: gate.measurement_ready(active)
                 && sched.tuning_work(active, 0, FILE_CREDIT).parallel,
@@ -1846,7 +1864,7 @@ impl Observations {
         trace: &mut trace::Trace,
         sample: Duration,
     ) -> Option<(evidence::Score, Option<CongestionSignal>)> {
-        let end = Instant::now();
+        let end = gate.now();
         let elapsed = end.duration_since(self.start);
         if elapsed < Duration::from_millis(500).min(sample) {
             return None;
@@ -1948,7 +1966,7 @@ pub fn run_with_interval<S: WorkSource>(
     let mut trace = trace::Trace::new(meter.history(), &policy, sample);
     let mut active = policy.active();
     let poll = tuning_poll(sample);
-    let policy_start = Instant::now();
+    let policy_start = gate.now();
     let mut observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
     meter.set_active(active);
     let mut ready_growth = false;
@@ -1962,7 +1980,7 @@ pub fn run_with_interval<S: WorkSource>(
         if !immediate {
             sched.wait_for_tuning(poll);
         }
-        policy.advance_time(policy_start.elapsed(), sample);
+        policy.advance_time(gate.since(policy_start), sample);
         if sched.is_aborted() || sched.finished() {
             break;
         }
@@ -1974,7 +1992,7 @@ pub fn run_with_interval<S: WorkSource>(
                 ..Policy::refine(active, MIN, gate.resource_limit())
             };
             meter.set_active(active);
-            policy.advance_time(policy_start.elapsed(), sample);
+            policy.advance_time(gate.since(policy_start), sample);
             observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
             trace.transition(&policy, "resource_limit");
         }
@@ -1984,7 +2002,7 @@ pub fn run_with_interval<S: WorkSource>(
         // offload, skip the measurement ramp and restore the ordinary local
         // starting count before userspace ranges become the bottleneck.
         let requested = sched.take_worker_count_request().min(policy.max);
-        let batch_start = if observations.supplied && policy_start.elapsed() >= poll {
+        let batch_start = if observations.supplied && gate.since(policy_start) >= poll {
             sched.take_batch_start(active).min(policy.max)
         } else {
             0
@@ -2018,7 +2036,7 @@ pub fn run_with_interval<S: WorkSource>(
                 crate::output::diagnostic!("syq: tune: {active} -> {requested} workers ({detail})");
             }
             active = requested;
-            policy.advance_time(policy_start.elapsed(), sample);
+            policy.advance_time(gate.since(policy_start), sample);
             trace.transition(&policy, reason);
             gate.set_connect_target(requested);
             for id in gate.begin_warming(requested) {
@@ -2065,7 +2083,7 @@ pub fn run_with_interval<S: WorkSource>(
         let plan = policy.connection_plan(
             &observations.evidence,
             sample,
-            observations.start.elapsed(),
+            gate.since(observations.start),
             lead,
             !short_ssh_probe
                 && gate.ready_through(active)
@@ -2198,7 +2216,7 @@ pub fn run_with_interval<S: WorkSource>(
     trace.sample(
         observations.last,
         (meter.bytes(), meter.files()),
-        observations.start.elapsed().as_secs_f64(),
+        gate.since(observations.start).as_secs_f64(),
         &policy,
         &gate,
         "final_partial",

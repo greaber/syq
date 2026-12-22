@@ -4,8 +4,8 @@
 
 - **Task worktrees:** Check `git worktree list` first. Create `.worktrees/<task>` from fetched `origin/master`. Never modify two worktrees in parallel.
 - **PR status:** Omit CI checks from the local-check table, since GitHub tracks them. Explain non-obvious suite dispatches in prose. Report known failures honestly with the work, and fix failures your change causes before merge unless the user decides otherwise.
-- **Merging:** Merge your own in-scope PR once required reviews finish (findings fixed or declined with reason). A failed dispatched check on the branch blocks merge via `dispatched-checks` until a later run passes, it is resolved (see `syq-ci`), or the user adds `merge-despite-failures`. Pre-existing `master` failures do not block opening or reviewing a PR (name the `master` run).
-- **Ask before merging** (unless already approved), explaining tradeoffs in plain English, for user-context choices: how `syq` is used, defaults or CLI/SDK/output contracts, compatibility/trust boundaries, recurring CI/hosting cost, `PRINCIPLES.md`/`AGENTS.md` edits, consequential reviewer disagreement, or `merge-despite-failures` (report each failure and whether `master` shows it too). An explicit release request authorizes merging release prep/repair PRs.
+- **Merging:** Merge your own in-scope PR once required reviews finish (findings fixed or declined with reason), including clear improvements to defaults or automatic behavior, unless the next rule applies. Report minor costs. A failed dispatched check on the branch blocks merge via `dispatched-checks` until a later run passes, it is resolved (see `syq-ci`), or the user adds `merge-despite-failures`. Pre-existing `master` failures do not block opening or reviewing a PR (name the `master` run).
+- **Ask before merging** (unless already approved) when a change risks data loss or exposure, weakens security or moves a trust boundary, breaks compatibility, adds or changes CLI/SDK/output contracts, slows startup or transfers in a way `PRINCIPLES.md` says to discuss, materially increases users' resource use or costs, or depends on how people use `syq`. Also ask about recurring CI/hosting cost, `PRINCIPLES.md`/`AGENTS.md` edits, consequential reviewer disagreement, or `merge-despite-failures` (report each failure and whether `master` shows it too). Use the question tool where available, with the tradeoff in plain English and your recommendation. An explicit release request authorizes merging release prep/repair PRs.
 - **Committed files:** Do not commit `design/`, investigation reports, benchmark dumps, or experiment diaries. Put logs, binaries and dumps in ignored `target/`. Put task-specific procedures in `.claude/skills/` with a one-line pointer here.
 - Reviewers follow `.claude/skills/syq-review/SKILL.md`.
 
@@ -18,6 +18,7 @@ Cutting a release, creating/pushing a release tag, approving a publication deplo
 ## Working on syq
 
 - Check designs against [`PRINCIPLES.md`](PRINCIPLES.md) first and raise conflicts before implementing (only the user decides its contents; propose changes in a PR and raise them in chat).
+- **S3 is not AWS.** S3 support is for S3-compatible storage from any provider, and AWS is only one of them. The AWS SDK and `AWS_*` variables in the code do not make it the target. Do not use AWS as the default example, test target or yardstick, and never assume that one provider's service limits, speeds, prices or infrastructure apply to others. Use the S3 API reference for protocol behavior, and tune from what copies measure. Where behavior is specific to one provider, say so in code, tests and docs.
 - `README.md` (brief front door) and `docs/` (`docs/copy-files.md` carries detail) are the user-facing contract describing current `master` only—no plans, roadmaps, or internal notes; state limitations as facts. Keep CLI behavior, help text, docs, and integration tests in sync, following `.claude/skills/syq-docs-writing/SKILL.md`.
 - Minimize new CLI flags/options; explain any new user-facing API or option in plain English before merge.
 - Reconsider costly or incidental requirements early, and present technical reasons and alternatives before changing them.
@@ -38,7 +39,7 @@ This repo is public: keep account IDs, credential paths, private infrastructure 
 
 ## Performance evidence
 
-Record CPU time (user + sys) and exact peak memory per process alongside elapsed time vs baseline. Follow `.claude/skills/syq-benchmark/SKILL.md` for benchmarks, performance claims and copy/I/O path replacements. Split long campaigns into bounded questions with brief handoffs while jobs continue.
+Record CPU time (user + sys) and exact peak memory per process alongside elapsed time vs baseline. Follow `.claude/skills/syq-benchmark/SKILL.md` for benchmarks, performance claims and copy/I/O path replacements. Judge changes to automatic worker counts as `.claude/skills/syq-wind-tunnel/SKILL.md` describes. Split long campaigns into bounded questions with brief handoffs while jobs continue.
 
 ## Verification
 

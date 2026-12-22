@@ -158,6 +158,10 @@ signal-hook = "0.4.4"
 lz4.workspace = true
 rusqlite.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+linux-raw-sys = "0.12"
+md5-many = { version = "=0.1.0-alpha.4", default-features = false, features = ["std"] }
+
 [build-dependencies]
 cc = "1"
 serde_json.workspace = true
@@ -209,6 +213,8 @@ sha2.opt-level = 3
 sha1.opt-level = 3
 hmac.opt-level = 3
 md-5.opt-level = 3
+md5-many.opt-level = 3
+fearless_simd.opt-level = 3
 crypto-bigint.opt-level = 3
 
 [dev-dependencies]

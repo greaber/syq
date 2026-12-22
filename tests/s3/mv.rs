@@ -24,3 +24,8 @@ fn scenario(name: &str) {
 fn mv_removes_sources_only_after_copying_to_and_from_s3() {
     scenario("mv");
 }
+
+#[test]
+fn mv_still_checks_the_source_after_a_hash_comparison() {
+    scenario("changed");
+}

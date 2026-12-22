@@ -57,10 +57,12 @@ mod bytes {
     }
 }
 
+mod endpoint;
 mod filesystem;
 mod manifest;
 use crate::hashing::HashAlgorithm;
 use anyhow::{ensure, Context};
+pub(crate) use endpoint::{read, row_size, Row, Tree};
 pub(crate) use merge::Mode;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -103,16 +105,18 @@ impl Operand {
         rehash: bool,
         manifest_parent: Option<(u64, u64)>,
     ) -> Result<impl Iterator<Item = Result<Entry>> + 'scope> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        // A filesystem sends its entries by the batch, S3 as each is known.
+        let s3 = self.args.storage.options.is_some();
+        let (tx, rx) = std::sync::mpsc::sync_channel(if s3 { 256 } else { 4 });
         let join = std::thread::Builder::new()
             .name("syq-compare-scan".into())
             .spawn_scoped(scope, move || {
-                let send = |row| {
-                    tx.send(row)
+                let send = |rows: Vec<Entry>| {
+                    tx.send(rows)
                         .map_err(|_| anyhow::anyhow!("comparison ended"))
                 };
-                if self.args.storage.options.is_some() {
-                    crate::s3::compare::scan(self, mode, algorithm, rehash, send)
+                if s3 {
+                    crate::s3::compare::scan(self, mode, algorithm, rehash, |row| send(vec![row]))
                 } else {
                     filesystem::scan(self, mode, algorithm, manifest_parent, send)
                 }
@@ -120,14 +124,22 @@ impl Operand {
         // Closing the channel alone does not mean success: inspect the
         // producer's terminal result before reporting a complete scan.
         let mut task = Some(join);
-        Ok(std::iter::from_fn(move || match rx.recv() {
-            Ok(row) => Some(Ok(row)),
-            Err(_) => task
-                .take()?
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("comparison scan panicked")))
-                .err()
-                .map(Err),
+        let mut rows = Vec::new().into_iter();
+        Ok(std::iter::from_fn(move || loop {
+            if let Some(row) = rows.next() {
+                return Some(Ok(row));
+            }
+            match rx.recv() {
+                Ok(batch) => rows = batch.into_iter(),
+                Err(_) => {
+                    return task
+                        .take()?
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("comparison scan panicked")))
+                        .err()
+                        .map(Err)
+                }
+            }
         }))
     }
 }

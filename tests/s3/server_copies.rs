@@ -5,6 +5,9 @@
 //! URL this machine signed.
 use super::*;
 
+#[path = "../support/nofile.rs"]
+mod nofile;
+
 const OBJECT: &[u8] = b"an object for the server\n";
 
 /// `fault` is `from-server-<case>:<directory>`. Uploaded bodies are kept in
@@ -73,6 +76,14 @@ pub(super) fn serve(
         ),
     ];
     match method {
+        "HEAD" if case.starts_with("from-server-prune-skip") && path == "/bucket/backup/a" => {
+            let mut fields = fields;
+            fields.push(("Content-Length".into(), (2 << 20).to_string()));
+            reply(socket, 200, &fields, b"", true)
+        }
+        "HEAD" if case == "from-server-prune-conflict" && path == "/bucket/backup/a" => {
+            reply(socket, 200, &fields, b"", true)
+        }
         "HEAD" if path == "/bucket/stored/object" => {
             let mut fields = fields;
             fields.push(("Content-Length".into(), OBJECT.len().to_string()));
@@ -84,6 +95,25 @@ pub(super) fn serve(
             format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>stored/object</Key><Size>{}</Size></Contents></ListBucketResult>", OBJECT.len()).as_bytes(),
             false,
         ),
+        "GET" if case.starts_with("from-server-prune") && query.contains("list-type=2") => {
+            let count = if matches!(case, "from-server-prune" | "from-server-prune-skip") { 1 } else { 192 };
+            let mut list = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+            if case == "from-server-prune-conflict" {
+                list.push_str("<Contents><Key>backup/a</Key><Size>0</Size></Contents>");
+            }
+            if case.starts_with("from-server-prune-skip") {
+                list.push_str("<Contents><Key>backup/a</Key><Size>2097152</Size></Contents>");
+            }
+            for n in 0..count {
+                list.push_str(&format!("<Contents><Key>backup/extra{n}</Key><Size>1</Size></Contents>"));
+            }
+            list.push_str("</ListBucketResult>");
+            reply(socket, 200, &[], list.as_bytes(), false);
+        }
+        "DELETE" if case.starts_with("from-server-prune") => {
+            assert!(path.starts_with("/bucket/backup/extra"));
+            reply(socket, 204, &[], b"", false);
+        }
         "GET" if query.contains("list-type=2") => reply(
             socket,
             200,
@@ -210,6 +240,240 @@ const UPLOAD: &[&str] = &[
     "--into",
     "backup",
 ];
+
+#[test]
+fn a_separately_authorized_upload_can_fit_the_whole_small_batch() {
+    let lab = Lab::start("ok");
+    let large = vec![b'x'; 1 << 20];
+    std::fs::write(lab.path("server-home/dataset/large"), &large).unwrap();
+    let tuning = ["--performance-tuning", "s3-objects=257,s3-requests=257"];
+    let output = lab.run(&[UPLOAD, &tuning].concat());
+    assert!(output.status.success(), "{}", output_text(&output));
+    for name in ["a", "sub/b", "large"] {
+        let local = lab.path(&format!("server-home/dataset/{name}"));
+        let stored = lab
+            .path("stored-by-fixture")
+            .join(local.file_name().unwrap());
+        assert_eq!(
+            std::fs::read(local).unwrap(),
+            std::fs::read(stored).unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_separately_authorized_upload_can_fit_the_whole_small_batch_before_pruning() {
+    let lab = Lab::start("prune");
+    let large = vec![b'x'; 1 << 20];
+    std::fs::write(lab.path("server-home/dataset/large"), &large).unwrap();
+    let tuning = [
+        "--performance-tuning",
+        "s3-objects=257,s3-requests=257",
+        "--prune-before",
+    ];
+    let output = lab.run(&[UPLOAD, &tuning].concat());
+    assert!(output.status.success(), "{}", output_text(&output));
+    let requests = lab.requests();
+    let writes = requests
+        .lines()
+        .filter(|line| line.starts_with("PUT ") || line.starts_with("DELETE "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes.first(),
+        Some(&"DELETE /bucket/backup/extra0"),
+        "{requests}"
+    );
+    assert!(
+        writes[1..].iter().all(|l| l.starts_with("PUT ")),
+        "{requests}"
+    );
+    assert_eq!(
+        std::fs::read(lab.path("stored-by-fixture/large")).unwrap(),
+        large
+    );
+}
+
+fn upload_with_limited_descriptors(
+    lab: &Lab,
+    options: &[&str],
+    size: u64,
+    limit: libc::rlim_t,
+) -> Output {
+    std::fs::File::create(lab.path("server-home/dataset/large"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let mut command = lab.command(Path::new(env!("CARGO_BIN_EXE_syq")));
+    command.args(UPLOAD).args([
+        "--performance-tuning",
+        "s3-objects=257,s3-requests=257",
+        "--prune-before",
+    ]);
+    nofile::set_child_nofile_limit(&mut command, limit);
+    command.args(options).capture_output().unwrap()
+}
+
+#[test]
+fn an_empty_signed_upload_needs_no_worker_capacity_to_prune() {
+    let lab = Lab::start("prune");
+    std::fs::create_dir(lab.path("server-home/empty")).unwrap();
+    let mut command = lab.command(Path::new(env!("CARGO_BIN_EXE_syq")));
+    nofile::set_child_nofile_limit(&mut command, 64);
+    let output = command
+        .args([
+            "--from",
+            "server",
+            "--srcs-in",
+            "empty",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "backup",
+            "--prune-before",
+            "--performance-tuning",
+            "s3-objects=1,s3-requests=1",
+        ])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let requests = lab.requests();
+    assert!(
+        requests.contains("DELETE /bucket/backup/extra0"),
+        "{requests}"
+    );
+    assert!(!requests.contains("PUT "), "{requests}");
+}
+
+#[test]
+fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
+    // 1,200 descriptors allow the 257 workers and the usual headroom,
+    // but not the 192 connections that can stay open after deletion.
+    let lab = Lab::start("prune-many");
+    let output = upload_with_limited_descriptors(&lab, &[], 1 << 20, 1200);
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("capacity before pruning"), "{text}");
+    let requests = lab.requests();
+    assert!(
+        requests.lines().any(|line| line.starts_with("GET ")),
+        "{requests}"
+    );
+    assert!(
+        requests
+            .lines()
+            .all(|line| line.starts_with("GET ") || line.starts_with("HEAD ")),
+        "{requests}"
+    );
+}
+
+#[test]
+fn a_separately_authorized_upload_needs_no_delete_connections_after_a_conflict() {
+    let lab = Lab::start("prune-conflict");
+    let output = upload_with_limited_descriptors(&lab, &["--if-exists=error"], 1 << 20, 1200);
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("destination already exists: backup/a"),
+        "{text}"
+    );
+    let requests = lab.requests();
+    assert!(
+        requests
+            .lines()
+            .any(|line| line == "PUT /bucket/backup/large"),
+        "{requests}"
+    );
+    assert!(
+        !requests.contains("DELETE ") && !requests.contains("PUT /bucket/backup/a"),
+        "{requests}"
+    );
+}
+
+#[test]
+fn a_separately_authorized_upload_needs_no_connections_for_blocked_deletes() {
+    let lab = Lab::start("prune-many");
+    let output = upload_with_limited_descriptors(&lab, &["--max-delete=1"], 1 << 20, 1200);
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(25), "{text}");
+    assert!(text.contains("--max-delete"), "{text}");
+    let requests = lab.requests();
+    assert!(
+        requests.contains("PUT /bucket/backup/large") && !requests.contains("DELETE "),
+        "{requests}"
+    );
+}
+
+#[test]
+fn a_separately_authorized_upload_checks_the_remaining_files_before_pruning() {
+    // The full plan isn't a small upload. Keeping a larger file can leave
+    // just the small files for the second check.
+    for (case, size, limit, fits) in [
+        ("prune-skip", 1 << 20, 1200, true),
+        ("prune-skip-many", 1 << 20, 1200, false),
+        // The small files fit in memory, but even with no open files
+        // 1,024 descriptors could only admit 240 workers.
+        ("prune-skip", 4096, 1024, false),
+        // Even when 257 * 4 + 64 exactly fits, other descriptors are in use.
+        ("prune-skip", 4096, 1092, false),
+        ("prune-skip", 4096, 1200, true),
+    ] {
+        let lab = Lab::start(case);
+        std::fs::File::create(lab.path("server-home/dataset/a"))
+            .unwrap()
+            .set_len(2 << 20)
+            .unwrap();
+        let output = upload_with_limited_descriptors(&lab, &["--if-exists=keep"], size, limit);
+        let text = output_text(&output);
+        let requests = lab.requests();
+        assert_eq!(
+            output.status.success(),
+            fits,
+            "{case} size={size} limit={limit}\n{text}\n{requests}"
+        );
+        assert!(!requests.contains("PUT /bucket/backup/a"), "{requests}");
+        if fits {
+            assert!(
+                requests.contains("DELETE /bucket/backup/extra0")
+                    && requests.contains("PUT /bucket/backup/large"),
+                "{requests}"
+            );
+        } else {
+            assert!(text.contains("capacity before pruning"), "{text}");
+            assert!(
+                !requests.contains("DELETE ") && !requests.contains("PUT "),
+                "{requests}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_separately_authorized_upload_keeps_its_small_file_limit_before_pruning() {
+    let lab = Lab::start("prune");
+    // Together with the two small files, this exceeds the whole-plan limit.
+    for n in 0..256 {
+        std::fs::File::create(lab.path(&format!("server-home/dataset/large{n}")))
+            .unwrap()
+            .set_len(1 << 20)
+            .unwrap();
+    }
+    let tuning = [
+        "--performance-tuning",
+        "s3-objects=257,s3-requests=257",
+        "--prune-before",
+    ];
+    let output = lab.run(&[UPLOAD, &tuning].concat());
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("small-upload capacity"), "{text}");
+    let requests = lab.requests();
+    assert!(
+        requests
+            .lines()
+            .all(|line| line.starts_with("GET ") || line.starts_with("HEAD ")),
+        "{requests}"
+    );
+}
 
 #[test]
 fn storage_authorized_recovery_aborts_when_a_prepared_source_disappears() {

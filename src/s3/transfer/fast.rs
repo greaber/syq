@@ -2,12 +2,14 @@
 use super::*;
 use crate::s3::{admission::Concurrency, tuning, writer};
 
+/// Maximum file size for the small-upload worker calculation.
+const SMALL_UPLOAD: u64 = 1 << 20;
 /// Objects in progress at most when each object takes several requests: its
 /// parts already keep the request limit busy.
 const MULTIPART_OBJECTS: usize = 32;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
-const MULTIPART_REQUESTS: usize = 64;
+const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 const FAR_SMALL_REQUESTS: usize = 256;
@@ -190,9 +192,54 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
+        self.plan_batch(sizes, listed, 0)
+    }
+
+    /// If either small batch needs the whole-batch allowance, plan its
+    /// workers before deleting and reserve room for the DELETE connections.
+    /// Check against the descriptors open now, including the ones held by
+    /// preparation. A count that already fails must not trigger deletions.
+    /// Other batches keep the usual check after pruning.
+    pub(super) fn workers_before_pruning(
+        &self,
+        largest: u64,
+        prepared: impl Iterator<Item = u64> + Clone,
+        deletes: usize,
+    ) -> Result<Option<Concurrency>> {
+        let Some(workers) = self
+            .args
+            .transfer
+            .tuning_options
+            .and_then(|t| t.s3_object_workers)
+        else {
+            return Ok(None);
+        };
+        // A larger file that was skipped can leave a small batch.
+        let largest = if largest <= SMALL_UPLOAD {
+            largest
+        } else if let Some(size) = prepared.clone().max() {
+            size
+        } else {
+            return Ok(None);
+        };
+        if largest <= SMALL_UPLOAD && workers > tuning::small_object_capacity(largest)? {
+            return self
+                .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn plan_batch(
+        &self,
+        sizes: impl Iterator<Item = u64>,
+        listed: impl Fn(usize) -> Option<Listed>,
+        reserve: usize,
+    ) -> Result<Concurrency> {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
+        let mut empty = 0u64;
         let budget = self.tuning.upload_buffer_bytes;
         let limited = budget < tuning::UPLOAD_BUFFER_BYTES
             && self.authorization.is_none()
@@ -200,7 +247,13 @@ impl Engine {
         let hold_limit = limited.then(|| HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT)));
         let mut held = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
+        // Objects moved in several parts, and the bytes they hold.
+        let mut divided = (0usize, 0u64);
+        self.tuning.usual_parts();
         for (i, size) in sizes.enumerate() {
+            if size > self.part_size(size) && !self.options.route.between_buckets() {
+                divided = (divided.0 + 1, divided.1.saturating_add(size));
+            }
             if let Some(max) = hold_limit {
                 // A matching size often needs just a HEAD. Use the listing
                 // already available to estimate buffer demand without waiting
@@ -224,6 +277,7 @@ impl Engine {
                 }
             }
             count += 1;
+            empty += u64::from(size == 0);
             largest = largest.max(size);
             bytes = bytes.saturating_add(size);
         }
@@ -255,14 +309,14 @@ impl Engine {
             .as_ref()
             .and_then(|limits| limits.s3_object_workers)
             .unwrap_or(usize::MAX);
-        let small_upload = *route == Route::Upload && largest <= 1024 * 1024;
+        let small_upload = *route == Route::Upload && largest <= SMALL_UPLOAD;
         // What memory and descriptors allow in progress at once when each
         // object takes one request: payloads within 256 MiB and four
         // descriptors per object. Larger objects stream their parts. Every
         // small upload needs room for its files; anything else keeps the
         // usual ceiling where the open-file limit leaves little room.
         let small_capacity = |largest| {
-            let capacity = tuning::small_object_capacity(largest);
+            let capacity = tuning::small_object_capacity_reserving(largest, reserve);
             if small_upload {
                 capacity
             } else {
@@ -285,8 +339,15 @@ impl Engine {
         } else {
             256
         };
-        if small_upload && fixed_workers.is_some_and(|n| n > capacity) {
-            bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
+        if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
+            // If the whole batch fits (one byte for an empty file), only
+            // descriptors and the task ceiling can limit the fixed count.
+            let fits = bytes.saturating_add(empty) <= budget;
+            let capacity = if fits { small_capacity(0)? } else { capacity };
+            if requested > capacity {
+                let when = if reserve > 0 { " before pruning" } else { "" };
+                bail!("s3-objects exceeds the available small-upload capacity{when} ({capacity}); lower it or increase the open-file limit");
+            }
         }
         // Count whole chunks, including a short last one. A streamed file
         // uses no buffer here, but the other files in its batch still do.
@@ -329,6 +390,12 @@ impl Engine {
             self.initial_requests(tiny, small_upload, single_request, capacity);
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
+        if let (divided @ 1.., bytes) = divided {
+            let active = objects.min(divided);
+            self.tuning.share(active, tuning::part_room);
+            let slots = active.saturating_mul(self.part_workers());
+            self.tuning.divide(divided, bytes, slots);
+        }
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
@@ -406,12 +473,18 @@ impl Engine {
                 // Each part passes through memory on its way.
                 Route::Relay { .. } => 16 * 1024 * 1024,
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
-                Route::Upload => 16 * 1024 * 1024,
+                // Nearby, no connection's rate is limited: more would only cost
+                // more to open.
+                Route::Upload if size > tuning::UPLOAD_PART && !self.tuning.local() => {
+                    self.tuning.upload_part()
+                }
+                Route::Upload => tuning::UPLOAD_PART,
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
                 Route::Download if self.tuning.tigris() => 16 * 1024 * 1024,
-                Route::Download => 8 * 1024 * 1024,
+                Route::Download if size > tuning::DOWNLOAD_PART => self.tuning.download_part(),
+                Route::Download => tuning::DOWNLOAD_PART,
             }
         };
         seed.max(size.div_ceil(10_000).next_multiple_of(1024 * 1024))
@@ -451,12 +524,16 @@ impl Engine {
     }
 
     /// The HEAD needed for recovery can change the latency estimate. Keep
-    /// the original plan outside the window where balancing changes it.
+    /// the original plan outside the window where balancing changes it. The
+    /// rest of a batch, which may have changed, only divides parts further.
     pub(super) fn reusable_part(&self, size: u64, planned: u64, saved: u64) -> bool {
         saved == planned
+            || (self.options.automatic_part_size
+                && [planned, saved].map(tuning::automatic_download_part) == [true; 2])
             || self.balanced_part(size).is_some_and(|balanced| {
                 (saved == balanced || planned == balanced)
-                    && [8 << 20, 16 << 20, LOCAL_PART, balanced].contains(&saved)
+                    && (tuning::automatic_download_part(saved)
+                        || [16 << 20, LOCAL_PART, balanced].contains(&saved))
             })
     }
 
@@ -464,9 +541,14 @@ impl Engine {
     // at least four rounds of requests at the usual multipart concurrency.
     // Keep recovery parts at their original size across clients and reruns.
     pub(super) fn download_range_size(&self, size: u64, part_size: u64) -> u64 {
+        let usual = if self.options.automatic_concurrency {
+            MULTIPART_REQUESTS
+        } else {
+            MULTIPART_REQUESTS.max(self.part_workers())
+        };
         if self.options.automatic_part_size
             && part_size == 8 << 20
-            && size >= 4 * MULTIPART_REQUESTS.max(self.part_workers()) as u64 * (2 * part_size)
+            && size >= 4 * usual as u64 * (2 * part_size)
             && self.tuning.far()
         {
             2 * part_size
@@ -485,9 +567,11 @@ impl Engine {
                 // The relay's buffer budget bounds the parts in memory.
                 Route::Relay { .. } => 32,
                 Route::Download if self.tuning.local() => LOCAL_WORKERS,
+                // Counts measured there; they do not grow for a lone object.
                 Route::Upload if self.tuning.tigris() => 32,
+                Route::Download if self.tuning.tigris() => tuning::OBJECT_PARTS,
                 // The request limit, not this, bounds parts across objects.
-                Route::Upload | Route::Download => 64,
+                Route::Upload | Route::Download => self.tuning.object_parts(),
             }
         };
         self.cap_part_workers(workers)
@@ -536,6 +620,7 @@ impl Engine {
             algorithm.map(|algorithm| (algorithm, length)),
             tree,
             None,
+            None,
         )
         .await
         .map(|(hash, _)| hash)
@@ -552,6 +637,7 @@ impl Engine {
         hashing: Option<(HashAlgorithm, u64)>,
         mut tree: Option<&mut subtrees::Part>,
         mut sample: Option<(&RangeRamp, u64)>,
+        siblings: Option<&Siblings>,
     ) -> Result<(String, Option<String>)> {
         let mut slot = match initial_slot {
             Some(slot) => slot,
@@ -571,6 +657,11 @@ impl Engine {
         let mut fragments = bytes::BytesMut::new();
         loop {
             self.check_cancelled()?;
+            let unsent = attempt == 0 && initial.is_none();
+            if unsent && siblings.is_some_and(|s| s.failed.load(Relaxed)) {
+                slot.unused();
+                return Err(Stopped.into());
+            }
             let started = crate::s3::diagnostics::start();
             let body_started = tokio::time::Instant::now();
             let mut waited = Duration::ZERO;
@@ -616,6 +707,7 @@ impl Engine {
                         .customize()
                         .config_override(crate::s3::client::without_sdk_retries())
                         .send();
+                    let send = slot.run(send);
                     let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
                         .await?
                         .map_err(|e| {
@@ -642,6 +734,9 @@ impl Engine {
                     )
                     .map_err(|error| Permanent(error.to_string()))?;
                     answered = true;
+                    if let Some(siblings) = siblings {
+                        siblings.parts.answered();
+                    }
                     if response.content_length() != Some(attempt_length as i64)
                         || response.e_tag() != Some(object.etag.as_str())
                         || (length > 0
@@ -809,7 +904,7 @@ impl Engine {
                         fragments.clear();
                         batch_size = 0;
                         output.reset();
-                        tokio::time::sleep(
+                        slot.back_off(
                             retry_delay.unwrap_or_else(|| crate::s3::retry::delay(attempt, false)),
                         )
                         .await;
@@ -817,10 +912,14 @@ impl Engine {
                     attempt += 1;
                 }
                 Err(e) => {
+                    if let Some(siblings) = siblings {
+                        siblings.failed.store(true, Relaxed);
+                    }
                     // A permanent GET error is still an answer from the service;
                     // a GET that never reached it says nothing about it.
                     if !unanswerable {
-                        self.outage.failed(!answered && !permanent(&e));
+                        let parts = siblings.map(|siblings| &siblings.parts);
+                        self.outage.part_failed(parts, !answered && !permanent(&e));
                     }
                     return Err(e);
                 }
@@ -840,6 +939,35 @@ fn flush_fragments(batch: &mut Vec<bytes::Bytes>, fragments: &mut bytes::BytesMu
         batch.push(std::mem::take(fragments).freeze());
     }
 }
+
+/// What the ranges of one object share.
+#[derive(Default)]
+pub(super) struct Siblings {
+    /// One has failed for good, and the object with it: those that have yet
+    /// to send a request return [`Stopped`] instead.
+    pub failed: std::sync::atomic::AtomicBool,
+    parts: crate::s3::outage::Parts,
+}
+impl Siblings {
+    /// `answered` when the first range's response is there already.
+    pub(super) fn new(answered: bool) -> Self {
+        let siblings = Self::default();
+        if answered {
+            siblings.parts.answered();
+        }
+        siblings
+    }
+}
+
+/// A range that sent no request because another of its object had failed.
+#[derive(Debug)]
+pub(super) struct Stopped;
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another range of this S3 object failed")
+    }
+}
+impl std::error::Error for Stopped {}
 
 #[derive(Debug)]
 struct SlowRead;
