@@ -605,6 +605,34 @@ fn ordinary_multipart_upload_stores_whole_file_hash() {
     assert!(server.gate.0.load(Ordering::Relaxed));
 }
 
+/// Parts waiting for their turn when one is refused are not sent.
+#[test]
+fn a_refused_part_stops_those_still_waiting_for_a_request() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("recovery-upload-denied-part");
+    std::fs::write(temp.path().join("source"), vec![b'x'; SIZE]).unwrap();
+    let output = server.cp(
+        temp.path(),
+        &[
+            "--resource-limits",
+            "s3-requests=1",
+            "source",
+            "--to",
+            "s3://bucket",
+            "--as",
+            "object",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("HTTP 403"),
+        "{}",
+        output_text(&output)
+    );
+    // The HEAD, the start of the upload, and the first of its two parts.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 3);
+}
+
 /// The automatic part size depends on what else a batch sends, and has
 /// changed between versions: a rerun keeps the size the upload began with.
 #[test]

@@ -1983,7 +1983,7 @@ fn serve(
         }
         return;
     }
-    if fault == "one-unreadable-object" {
+    if fault == "unreadable-objects" {
         let bad = first.contains("/bucket/bad");
         let mut fields = vec![("ETag".into(), "\"fixture\"".into())];
         match method {
@@ -5136,11 +5136,12 @@ fn s3_upload_retries_corrupted_data_with_a_warning_within_the_budget() {
     }
 }
 
-/// Every range of one object that the service cannot read fails. That is one
-/// failure, not an outage: the objects after it are still copied.
+/// Every range of an object that the service cannot read fails, but that is
+/// one failure: nine from three such objects are not an outage, and the
+/// objects after them are still copied.
 #[test]
-fn one_unreadable_object_does_not_look_like_an_outage() {
-    let server = Server::start("one-unreadable-object");
+fn a_few_unreadable_objects_do_not_look_like_an_outage() {
+    let server = Server::start("unreadable-objects");
     let temp = crate::test_support::tempdir().unwrap();
     let names = ["good0", "good1", "good2"];
     let output = server
@@ -5148,7 +5149,7 @@ fn one_unreadable_object_does_not_look_like_an_outage() {
         .args(["--s3-endpoint", &server.address])
         .args(["--performance-tuning", "s3-objects=1"])
         .args(["--performance-tuning", "s3-requests=64"])
-        .args(["--from", "s3://bucket", "bad"])
+        .args(["--from", "s3://bucket", "bad0", "bad1", "bad2"])
         .args(names)
         .args(["--into", "copies"])
         .capture_output()
@@ -5158,7 +5159,8 @@ fn one_unreadable_object_does_not_look_like_an_outage() {
         let copy = temp.path().join("copies").join(name);
         assert_eq!(std::fs::read(copy).unwrap(), b"good");
     }
-    assert!(server.probes.load(Ordering::Relaxed) >= 1);
+    // Each object's three ranges in flight fail; the ten others send nothing.
+    assert!((3..=9).contains(&server.probes.load(Ordering::Relaxed)));
 }
 
 #[test]
