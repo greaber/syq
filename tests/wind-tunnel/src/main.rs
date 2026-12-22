@@ -131,6 +131,11 @@ fn prepare_machine(results: &str) -> io::Result<()> {
     };
     // SAFETY: the limits are passed by reference to plain data.
     unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    // Timers may be up to 50 microseconds late, so that several can go off at
+    // once. Whether one is depends on whatever else is due, which differs from
+    // run to run. Every program started from here has them on time instead.
+    // SAFETY: takes a plain number.
+    unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1) };
     start_loopback()
 }
 

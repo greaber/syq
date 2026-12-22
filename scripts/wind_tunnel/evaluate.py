@@ -69,12 +69,12 @@ def draws_of(situation, draws):
 
 
 def strayed(situation, results):
-    """Whether copies meant to go over TCP did not, or cannot show it, as one
-    that was stopped cannot. What counts is the way a copy set out. A worker
-    that turns to SSH while the link is down is part of the situation."""
+    """Whether copies meant to go over TCP did not. One that was stopped cannot
+    tell. What counts is the way a copy set out. A worker that turns to SSH
+    while the link is down is part of the situation."""
     return situation.over_tcp() and not all(
         result["trace"] and any("Tcp" in transport for transport in result["trace"]["transports"])
-        for result in results)
+        for result in results if not judge.stopped(result))
 
 
 def changes(runs, chosen, draws):

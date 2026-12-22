@@ -216,6 +216,35 @@ class Judging(unittest.TestCase):
             change = judge.compare([result(10)] * 9, [result(time) for time in after])
             self.assertEqual(report.in_words(change), said)
 
+    def test_draws_that_lie_far_apart_are_shown_as_a_range(self):
+        situation = situations.Situation("one", "One", {"files": 10})
+        runs = {count: [result(5)] * 3 for count in judge.FIXED} | {
+            "base": [result(104), result(229), result(108)],
+            "new": [result(200), result(205), result(210)]}
+        text = report.changes([judge.judge(situation, runs, "base", "new")], "base", "new")
+        self.assertRegex(text, r"One +137 s \(104–229\) +→ +205 s  ")
+
+    def test_a_history_that_was_not_used_is_mentioned(self):
+        def judged(dials, *starts):
+            runs = {count: [result(5)] * len(starts) for count in judge.FIXED} | {"build": [
+                result(9) | {"trace": {"start": start, "transports": [], "workers": [],
+                                       "decisions": []}} for start in starts]}
+            return judge.judge(situations.Situation("one", "One", {"files": 10} | dials), runs, "build")
+        again = {"place": "disk", "earlier": {"copies": 1}}
+        self.assertEqual(report.forgotten([judged(again, "default", "history"), judged({}, "default")]),
+                         "")
+        self.assertIn("In One nothing was remembered",
+                      report.forgotten([judged(again, "default", "default")]))
+
+    def test_the_worst_loss_comes_first(self):
+        runs = {count: [result(5)] * 9 for count in judge.FIXED} | {"base": [result(10)] * 9}
+        entries = []
+        for name, after in (("Bump", [11.5] + [10] * 8), ("Spike", [36] + [8.5] * 8)):
+            situation = situations.Situation(name, name, {"files": 10})
+            entries.append(judge.judge(situation, runs | {"new": [result(time) for time in after]},
+                                       "base", "new"))
+        self.assertRegex(report.changes(entries, "base", "new"), r"(?s)in some draws in 2.*Spike.*Bump")
+
     def test_situations_that_do_not_reach_a_change_say_nothing_about_it(self):
         situation = situations.Situation("one", "One", {"files": 10})
 
@@ -358,7 +387,7 @@ class Situations(unittest.TestCase):
             for workers in (None, 8):
                 cases = situations.cases(situation.dials, 1, workers)
                 json.dumps(cases)
-                self.assertEqual(cases[-1]["automatic"], workers is None)
+                self.assertEqual("workers=8" in cases[-1]["arguments"], workers == 8)
 
     def test_dials_that_would_not_do_what_they_say_are_refused(self):
         for dials in ({"flies": 3},
@@ -554,26 +583,35 @@ class Evaluating(unittest.TestCase):
     def test_a_copy_that_fell_back_from_tcp_is_not_passed_off_as_one_over_tcp(self):
         class Tunnel:
             automatic = fixed = over = ["Local", "EncryptedTcp"]
+            hangs = ()
 
             def run(self, copies, _label):
-                def one(automatic):
+                def one(copy, automatic):
+                    if copy.build.name in self.hangs and automatic:
+                        return STOPPED
                     transports = self.automatic if automatic else self.fixed
                     return result(9 if automatic else 3) | {"trace": {
                         "start": None, "transports": transports, "workers": [], "decisions": []}}
-                return [one(copy.cases[-1]["automatic"]) for copy in copies]
-        base = machine.Build("base", "", None)
+                return [one(copy, "workers=" not in copy.cases[-1]["arguments"][-1])
+                        for copy in copies]
+        base, new = machine.Build("base", "", None), machine.Build("new", "", None)
         dials = {"files": 10, "place": "tcp", "link_mb_s": 10}
         situation = situations.Situation("one", "One", dials)
         self.assertEqual(len(evaluate.compare(Tunnel(), [situation], 1, base, None)), 1)
         self.assertAlmostEqual(
             Hunt(evaluate.Runs(Tunnel(), base), None).measure([dials])[0], 3)
-        for unproven in (result(3), STOPPED):
-            self.assertTrue(evaluate.strayed(situation, [unproven]))
+        self.assertTrue(evaluate.strayed(situation, [result(3)]))
         for Tunnel.automatic, Tunnel.fixed in ((["Ssh", "Local"], Tunnel.over),
                                                (Tunnel.over, ["Ssh", "Local"])):
             with self.assertRaisesRegex(ToolError, "nothing shows that the data went over TCP"):
                 evaluate.compare(Tunnel(), [situation], 1, base, None)
             self.assertEqual(Hunt(evaluate.Runs(Tunnel(), base), None).measure([dials]), [0])
+        # A change that hangs is a result, though it cannot say how it went.
+        Tunnel.automatic = Tunnel.fixed = Tunnel.over
+        Tunnel.hangs = ("new",)
+        judged, = evaluate.compare(Tunnel(), [situation], 1, base, new)
+        self.assertEqual(report.in_words(judged["change"]), "stopped at the time limit")
+        self.assertGreater(Hunt(evaluate.Runs(Tunnel(), base, new), None).measure([dials])[0], 300)
 
     def test_a_situation_no_fixed_count_can_finish_is_refused(self):
         class Tunnel:
@@ -696,7 +734,7 @@ class Simulator(unittest.TestCase):
         back = simulator.find("stale-high/2,independent")
         self.assertEqual(back.copies, whole.copies[:2] + whole.copies[:1])
         self.assertEqual(back.title, "Stale high, copy 2, then independent (simulator's)")
-        for name in ("stale-high/4", "stale-high/0", "stale-high/x", "random-1/2"):
+        for name in ("stale-high/4", "stale-high/0", "stale-high/x", "stale-high/", "random-1/2"):
             for whole in (name, "independent," + name):
                 with self.assertRaisesRegex(ToolError, "no case " + name):
                     simulator.find(whole)
@@ -808,15 +846,12 @@ class Simulator(unittest.TestCase):
                 commit("back", **{file: "1"})
 
     def test_real_copies_check_what_the_scout_found(self):
-        def rule(dials, _build):
-            raise AssertionError(dials)
-
         class Runs(FakeRuns):
             def add(self, wanted, _label):
                 for situation, build, draws in wanted:
                     slow = build.name == "new" and situation.name == "sim:random-5015"
                     self.of(situation, build).extend([result(20 if slow else 10)] * draws)
-        runs = Runs(rule)
+        runs = Runs(None)
         slow, fine, quiet = map(simulator.find, ("random-5015", "random-42", "random-43"))
         changes = evaluate.changes(runs, [slow, fine, quiet], 3)
         self.assertEqual(len(runs.of(slow, runs.new)), 9)

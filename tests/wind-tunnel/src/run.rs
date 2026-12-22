@@ -582,6 +582,14 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         None => Some(Arrivals::watch(&trees.destination.path, &files)?),
         Some(_) => None,
     };
+    if case["virtual"] == true {
+        // Set out on a full second. How long everything before took differs by
+        // some hundred nanoseconds, depending on when the host reports that a
+        // process ended. The ticks of the kernel's clock would then fall
+        // elsewhere in the copy.
+        let second = 1_000_000_000;
+        std::thread::sleep(Duration::from_nanos(second - now() % second));
+    }
     let started = now();
     trees.start(started);
     let destination = &trees.destination;

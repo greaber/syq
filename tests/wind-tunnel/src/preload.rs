@@ -2,6 +2,8 @@
 //! machine apart from a real one. It has one CPU, and syq chooses its starting
 //! worker count from the number it sees.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 /// The number of CPUs in `WIND_TUNNEL_CPUS`.
 ///
 /// # Safety
@@ -26,6 +28,10 @@ pub unsafe extern "C" fn sched_getaffinity(
     0
 }
 
+fn in_virtual_time() -> bool {
+    std::env::var_os("WIND_TUNNEL_VIRTUAL").is_some_and(|value| value == "true")
+}
+
 /// No time passes while programs work in the virtual machine, so connections
 /// that a receiver would accept as they arrive all wait at once. Give them
 /// the longest queue the kernel allows there instead of refusing some, each
@@ -35,13 +41,44 @@ pub unsafe extern "C" fn sched_getaffinity(
 /// Called in place of the C library's function, with its arguments.
 #[no_mangle]
 pub unsafe extern "C" fn listen(socket: libc::c_int, backlog: libc::c_int) -> libc::c_int {
-    let backlog = if std::env::var_os("WIND_TUNNEL_VIRTUAL").is_some_and(|value| value == "true") {
+    let backlog = if in_virtual_time() {
         libc::c_int::MAX
     } else {
         backlog
     };
     // SAFETY: the system call checks its own arguments.
     unsafe { libc::syscall(libc::SYS_listen, socket, backlog) as libc::c_int }
+}
+
+/// Random numbers decide what goes first when several things happen at the
+/// same moment, and so little can decide how a tuner's trial ends. In the
+/// virtual machine every process gets the same ones each time. Then the same
+/// copy repeats exactly, and what differs comes from the build.
+///
+/// # Safety
+/// Called in place of the C library's function, with its arguments.
+#[no_mangle]
+pub unsafe extern "C" fn getrandom(
+    buffer: *mut libc::c_void,
+    size: libc::size_t,
+    flags: libc::c_uint,
+) -> libc::ssize_t {
+    if !in_virtual_time() {
+        // SAFETY: the system call checks its own arguments.
+        return unsafe { libc::syscall(libc::SYS_getrandom, buffer, size, flags) as libc::ssize_t };
+    }
+    static TAKEN: AtomicU64 = AtomicU64::new(1);
+    // SAFETY: the caller supplies `size` writable bytes at `buffer`.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size) };
+    for part in bytes.chunks_mut(8) {
+        let taken = TAKEN.fetch_add(1, Ordering::Relaxed);
+        let mut number = u64::from(std::process::id()) << 32 | taken;
+        for factor in [0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb] {
+            number = (number ^ (number >> 30)).wrapping_mul(factor);
+        }
+        part.copy_from_slice(&(number ^ (number >> 31)).to_le_bytes()[..part.len()]);
+    }
+    size as libc::ssize_t
 }
 
 /// A volume that plays a local disk says which one in its count of files,

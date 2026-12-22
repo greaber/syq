@@ -111,7 +111,7 @@ def kernel():
             output("tar", "-xJf", str(archive), "-C", str(scratch))
             source = scratch / f"linux-{KERNEL}"
             environment = dict(os.environ, ARCH="um", PATH=path)
-            log = installed.with_suffix(".log")
+            log = installed.with_name(f"{installed.name}.log")
             with open(log, "w", encoding="utf-8") as messages:
                 for command in (["make", "x86_64_defconfig"],
                                 ["scripts/kconfig/merge_config.sh", "-m", ".config", str(config)],
@@ -278,9 +278,10 @@ class Tunnel:
         self.kernel = None if real else kernel()
         parts = [self.program, self.preload, *([] if real else [self.kernel])]
         # Everything a result depends on besides the build and the copy: the
-        # guest, the host's programs it runs, and how traces are read.
+        # guest, the host's programs it runs, how it is started and how traces
+        # are read.
         self.digest = [*(sha256_file(part) for part in parts), *host_versions(),
-                       inspect.getsource(condense)]
+                       inspect.getsource(self._command), inspect.getsource(condense)]
         self.processes = set()
         self.lock = threading.Lock()
         self.stopping = False
@@ -300,8 +301,12 @@ class Tunnel:
                     program, "native", plan, str(directory)]
         # The files at the destination, their replacements, and as much again.
         memory = 2048 + 4 * copy.megabytes()
+        # Nothing is left to chance: the clock starts at the same moment and
+        # memory lies at the same addresses each time. See also `getrandom` in
+        # `preload.rs`.
         return ["chrt", "--idle", "0", str(self.kernel), f"mem={memory}M", "seccomp=on",
-                "time-travel=inf-cpu", f"uml_dir={directory}", "root=/dev/root",
+                "time-travel=inf-cpu", f"time-travel-start={1_800_000_000 * 10**9}", "norandmaps",
+                f"uml_dir={directory}", "root=/dev/root",
                 "rootfstype=hostfs", "rootflags=/", "ro", f"init={program}", "con=null",
                 "con0=fd:0,fd:1", "quiet", "--", "guest", plan, str(directory)]
 

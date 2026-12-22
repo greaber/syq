@@ -131,7 +131,7 @@ def case(spec, seed, workers, version):
     if workers is not None:
         arguments += ["--performance-tuning", f"workers={workers}"]
     return {
-        "arguments": arguments, "automatic": workers is None, "version": version,
+        "arguments": arguments, "version": version,
         # The guest takes the sizes in turn. The groups are for our own sums.
         "files": {"in_turn": sizes, "count": spec["files"], "seed": seed,
                   "groups": [[count, size] for size, count in counts.items()]},
@@ -188,13 +188,13 @@ def find(name):
     last copy counts."""
     copies, titles = [], []
     for part in name.split(","):
-        case, _, copy = part.partition("/")
+        case, numbered, copy = part.partition("/")
         if case.startswith("random-") and case.removeprefix("random-").isdecimal():
             cases = tuner_cases.suite("random", 1, int(case.removeprefix("random-")))
         else:
             cases = tuner_cases.suite("matrix", 0, 0) | tuner_cases.suite("holdout", 0, 0)
         found = cases.get(case, [])
-        if copy:
+        if numbered:
             found = found[:int(copy)] if copy.isdecimal() and int(copy) <= len(found) else []
         if not found:
             raise ToolError(f"the simulator has no case {part}")

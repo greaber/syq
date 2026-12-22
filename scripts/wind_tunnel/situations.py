@@ -177,8 +177,8 @@ def before(s):
 
 
 def earlier_words(s):
-    dials, then = before(s), s | before(s)
-    copies = f"{s['earlier']['copies']} copies"
+    dials, then, copies = before(s), s | before(s), s["earlier"]["copies"]
+    copies = f"{copies} {'copy' if copies == 1 else 'copies'}"
     if "files" in dials or "file_kb" in dials:
         copies += f" of {number(then['files'])} files of {size_words(then['file_kb'])}"
     if not dials:
@@ -363,7 +363,7 @@ def cases(dials, seed, workers):
         groups = [[step["files"], round(step["file_kb"] * 1024)],
                   [step["large_files"], LARGE_MB << 20]]
         out.append({
-            "arguments": arguments, "automatic": workers is None, "version": version,
+            "arguments": arguments, "version": version,
             "files": {"groups": [group for group in groups if group[0]],
                       "per_directory": step["per_directory"], "seed": seed},
             "update": not step["new"],
@@ -450,12 +450,14 @@ def _known():
         # Small machines and remembered counts.
         ("two-cpus", "Two CPUs", far | {"cpus": 2}),
         ("laptop", "Little free memory", far | {"memory_gb": 4}),
-        ("again", "Same copy again", far | {"place": "disk", "earlier": {"copies": 2}}),
-        ("again-nfs", "Same NFS copy again", {"place": "nfs", "files": 4000, "request_ms": 20,
-                                              "link_mb_s": 100, "earlier": {"copies": 2}}),
+        # The tuner remembers a count only once a copy has lasted long enough to
+        # compare two, and only for local disks. An NFS client gives nothing
+        # that would tell one server from another.
+        ("again", "Same copy again", {"files": 8000, "request_ms": 40, "place": "disk",
+                                      "earlier": {"copies": 2}}),
         ("stale", "Remembered from better days",
          {"files": 4000, "crowd": [8, 0.35], "place": "disk",
-          "earlier": {"copies": 2, "crowd": None}}),
+          "earlier": {"copies": 2, "files": 8000, "request_ms": 40, "crowd": None}}),
         # Copies that only computing holds back, for `real`.
         ("fast-small", "Fast storage, small files", {"place": "memory", "files": 20_000}),
         ("fast-large", "Fast storage, large files",

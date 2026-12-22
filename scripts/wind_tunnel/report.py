@@ -15,8 +15,12 @@ def times(ratio):
     return f"{ratio:.1f}×" if ratio >= 1.95 else f"{ratio:.2f}×"
 
 
-def span(value):
-    return f"{value:.{2 if value < 1 else 1 if value < 100 else 0}f} s"
+def figures(seconds):
+    return f"{seconds:.{2 if seconds < 1 else 1 if seconds < 100 else 0}f}"
+
+
+def span(seconds):
+    return f"{figures(seconds)} s"
 
 
 def lasted(summary):
@@ -25,6 +29,14 @@ def lasted(summary):
         return span(summary["s"])
     text, draws = f"over {situations.LIMIT_S} s", len(summary["elapsed_s"])
     return text if summary["stopped"] == draws else f"{text} in {summary['stopped']} of {draws}"
+
+
+def ranged(summary):
+    """The same, and from where to where if the draws lie far apart."""
+    low, high = min(summary["elapsed_s"]), max(summary["elapsed_s"])
+    if summary["stopped"] or high < 1.25 * low:
+        return lasted(summary)
+    return f"{lasted(summary)} ({figures(low)}–{figures(high)})"
 
 
 def in_words(change):
@@ -63,12 +75,13 @@ def changes(judged, base, new):
         chosen = [entry for entry in judged if entry["change"]["verdict"] == verdict]
         if not chosen:
             continue
-        chosen.sort(key=lambda entry: -abs(entry["change"]["ratio"] - 1))
+        chosen.sort(key=lambda entry: -(entry["change"]["worst"] if verdict == "mixed"
+                                        else abs(entry["change"]["ratio"] - 1)))
         if verdict in ("same", "unfinished"):
             names = ", ".join(entry["title"] for entry in chosen)
             parts.append(f"{heading} in {len(chosen)}\n  {names}")
             continue
-        rows = [(entry["title"], lasted(entry["builds"][base]), "→", lasted(entry["builds"][new]),
+        rows = [(entry["title"], ranged(entry["builds"][base]), "→", ranged(entry["builds"][new]),
                  in_words(entry["change"])) for entry in chosen]
         parts.append(f"{heading} in {len(chosen)}\n{table(rows)}")
     late = []
@@ -92,6 +105,15 @@ def exercised(judged):
         return "The tuner was not seen to decide differently in any of them."
     return ("The tuner decided alike in all of them and none took longer or shorter, so they say "
             "nothing about this change.")
+
+
+def forgotten(judged):
+    """Names the situations that were to show what a remembered count does,
+    and in which no copy had one."""
+    names = [entry["title"] for entry in judged if not entry.get("remembered", True)]
+    if not names:
+        return ""
+    return f" In {situations.listed(names)} nothing was remembered from the copies that came before."
 
 
 def standings(judged, builds):
@@ -162,7 +184,7 @@ def closer(chosen, changes, runs, tried=None):
     """Real copies of the simulator's situations, beside what it said."""
     rows = []
     for situation in chosen:
-        before, after = (lasted(judge.summary(runs.of(situation, build)))
+        before, after = (ranged(judge.summary(runs.of(situation, build)))
                          for build in (runs.base, runs.new))
         row = (situation.name, before, "→", after, in_words(changes[situation.name]))
         rows.append(row + ((f"simulator: {in_words(tried[situation.name])}",) if tried else ()))

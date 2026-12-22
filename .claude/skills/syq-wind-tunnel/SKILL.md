@@ -84,6 +84,10 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
 - Copies from slow storage repeat exactly. Copies to it, or over a network,
   can differ by up to about 3% between identical builds, so a difference
   counts only from 5%.
+- Some situations are unsteady by themselves: a crumb decides how a trial ends,
+  and that decides the rest. A range beside a time, such as `137 s (104–229)`,
+  shows how far apart its draws lie. One more or one less that is slow may
+  then be chance. Make more `--draws` before you believe it.
 - When storage changes during a copy, the outcome can hang on tenths of a
   second: whether a pause falls inside one of the tuner's trials or beside it.
   Real copies also start up a few tenths slower than virtual ones. So these
@@ -110,6 +114,11 @@ every byte and time stops the run:
 scripts/wind-tunnel.py compare --draws 1 --only far-to again nfs-far nfs-far-to ssh-up ssh-down \
     tcp-up sim:balanced-short sim:mixed-delays sim:both-slow
 ```
+
+Then compare two commits between which nothing changed that a local copy or the
+tuner uses. Every situation with slow storage to read from has to come out alike
+to the microsecond. If one does not, the machine lets chance in, and an unsteady
+situation turns that into a false alarm.
 
 The guest repeats the simulator's rules for storage in `rules.rs`. Its tests
 pin the same times as the simulator's own, so change both together.

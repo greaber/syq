@@ -90,6 +90,7 @@ def compare(options):
               "between.")
     if new:
         about += f" {report.exercised(judged)}"
+    about += report.forgotten(judged)
     print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")

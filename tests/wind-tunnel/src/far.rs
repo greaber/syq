@@ -155,7 +155,7 @@ impl Far {
         fs::write(directory.join("shadow"), "root:*:19000:0:99999:7:::\n")?;
         let variables: String = environment
             .iter()
-            .map(|(name, value)| format!(" {name}={value}"))
+            .map(|(name, value)| format!(" {name}=\"{value}\""))
             .collect();
         fs::write(
             directory.join("sshd_config"),

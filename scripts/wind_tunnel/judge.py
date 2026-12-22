@@ -243,6 +243,9 @@ def judge(situation, runs, base, new=None):
            "best_arrived_s": [result["arrived_s"] for result in runs[best]],
            "fixed_s": {count: result["elapsed_s"] for count, result in first.items()},
            "builds": {}}
+    if len(situation.cases(1, None)) > 1:
+        out["remembered"] = any(result["trace"] and result["trace"]["start"] == "history"
+                                for build in filter(None, (base, new)) for result in runs[build])
     for build in filter(None, (base, new)):
         results = runs[build]
         ratios = [time / least for time, least in zip(seconds(results), reference)]
