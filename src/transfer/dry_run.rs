@@ -161,7 +161,7 @@ pub(super) fn print_dry_run_summary(
     if !summary.is_empty() {
         crate::output::human_stdout!("  changes: {summary}");
     } else if progress.errors.load(Relaxed) == 0 && progress.deletions_blocked.load(Relaxed) == 0 {
-        if progress.metadata_unconfirmed.load(Relaxed) > 0 {
+        if progress.ownership_unconfirmed.load(Relaxed) > 0 {
             crate::output::human_stdout!("  changes: ownership may change");
         } else {
             crate::output::human_stdout!("  changes: none");

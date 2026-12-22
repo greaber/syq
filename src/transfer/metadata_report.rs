@@ -46,14 +46,29 @@ impl MetadataReport {
         }
     }
 
-    /// The small upload protocol reports a repair request without naming
-    /// the differing fields. A request involving ownership may be a no-op.
-    pub(super) fn small_upload(flags: u8) -> Self {
-        let unconfirmed = flags & flags::OWNERSHIP != 0;
-        Self {
-            updated: !unconfirmed,
-            unconfirmed,
-            ..Self::default()
+    /// Small uploads tell us that a repair was requested, without naming
+    /// the differing fields. A quick check rules out a time repair.
+    pub(super) fn small_upload(
+        opts: &Opts,
+        progress: &Progress,
+        quick: bool,
+        target: impl FnOnce() -> String,
+    ) {
+        let flags = opts.matching_flags;
+        let ownership = flags & flags::OWNERSHIP != 0;
+        let other = flags & flags::MODE != 0 || (!quick && flags & flags::TIMES != 0);
+        if ownership && other {
+            progress.metadata_unconfirmed.fetch_add(1, Relaxed);
+            if opts.verbose > 0 {
+                progress.println(&format!("metadata change unconfirmed {}", target()));
+            }
+        } else {
+            Self {
+                updated: !ownership,
+                unconfirmed: ownership,
+                ..Self::default()
+            }
+            .settled(opts, progress, target);
         }
     }
 
@@ -65,7 +80,7 @@ impl MetadataReport {
             progress.owners_kept.fetch_add(1, Relaxed);
         }
         if self.unconfirmed {
-            progress.metadata_unconfirmed.fetch_add(1, Relaxed);
+            progress.ownership_unconfirmed.fetch_add(1, Relaxed);
         }
     }
 
@@ -124,7 +139,14 @@ pub(super) fn ownership_notes(p: &Progress, opts: &Opts, parts: &mut Vec<String>
             count_label(kept, "entry", "entries")
         ));
     }
-    let unknown = p.metadata_unconfirmed.load(Relaxed);
+    let repairs = p.metadata_unconfirmed.load(Relaxed);
+    if repairs > 0 {
+        parts.push(format!(
+            "metadata change unconfirmed on {}",
+            count_label(repairs, "entry", "entries")
+        ));
+    }
+    let unknown = p.ownership_unconfirmed.load(Relaxed);
     if unknown > 0 {
         let what = match (opts.dry_run, opts.dst_remote) {
             (true, true) => "ownership subject to permissions",

@@ -2752,3 +2752,77 @@ fn an_unprivileged_owner_request_is_not_a_confirmed_update() {
         assert_eq!((after.uid(), after.ino()), (uid, inode));
     }
 }
+
+#[test]
+fn small_upload_repairs_do_not_name_an_unknown_field() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    write(&t.path("src"), b"small");
+    write(&t.path("dst"), b"small");
+    for name in ["src", "dst"] {
+        set_mtime(&t.path(name), 1_000_000_000);
+    }
+    fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(t.path("dst"), fs::Permissions::from_mode(0o644)).unwrap();
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                "--no-tcp",
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--rsh",
+            ])
+            .arg(&ssh)
+            .arg(t.path("src"))
+            .args(["--to", "host", "--as"])
+            .arg(t.path("dst"))
+            .args(["--copy-metadata=permissions,mtime,ownership", "-v"])
+            .env("FAKE_REMOTE_HOME", t.path("home"))
+            .env("FAKE_REMOTE_BIN", t.path("bin"))
+            .env("FAKE_RSH_LOG", t.path("ssh.log"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for time in [1_000_000_000, 1_100_000_000] {
+        set_mtime(&t.path("src"), time);
+        let text = run();
+        assert!(
+            text.contains("metadata change unconfirmed on 1 entry"),
+            "{text}"
+        );
+        assert!(!text.contains("ownership unconfirmed"), "{text}");
+        assert_eq!(permission_bits(&t.path("dst")), 0o600);
+        assert_eq!(fs::metadata(t.path("dst")).unwrap().mtime(), time);
+        let rerun = run();
+        assert!(!rerun.contains("unconfirmed"), "{rerun}");
+    }
+}
+
+#[test]
+fn a_group_change_can_succeed_without_field_confirmation() {
+    let Some(group) = another_group() else { return };
+    let t = Tmp::new();
+    fs::create_dir(t.path("src")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    std::os::unix::fs::chown(t.path("src"), None, Some(group)).unwrap();
+    std::os::unix::fs::chown(t.path("dst"), None, Some(unsafe { libc::getegid() })).unwrap();
+    for first in [true, false] {
+        let out = syq_cp_in(
+            &t.0,
+            &["src", "--as", "dst", "--copy-metadata=ownership", "-v"],
+            None,
+        );
+        assert_output_ok(&out);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            text.contains("group change unconfirmed on 1 entry"),
+            first,
+            "{text}"
+        );
+        assert!(!text.contains("owner kept"), "{text}");
+        assert_eq!(fs::metadata(t.path("dst")).unwrap().gid(), group);
+    }
+}

@@ -2135,8 +2135,12 @@ fn attempt_small_copy(
                     Some((rel_bytes, listing)),
                 );
             } else if result.repaired {
-                MetadataReport::small_upload(opts.matching_flags)
-                    .settled(opts, progress, || display_plan_target(dst, target, args));
+                MetadataReport::small_upload(
+                    opts,
+                    progress,
+                    result.disposition == SmallCopyDisposition::QuickChecked,
+                    || display_plan_target(dst, target, args),
+                );
             } else if opts.verbose > 0 {
                 let reason = if result.disposition == SmallCopyDisposition::QuickChecked {
                     opts.quick_match_reason()
