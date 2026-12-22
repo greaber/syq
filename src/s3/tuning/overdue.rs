@@ -23,7 +23,10 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
 
 /// The shortest request to follow. Others end before there is much to see.
 const LONG: u64 = 4 << 20;
@@ -439,10 +442,13 @@ impl Permit {
         }))
     }
     /// Upload `length` bytes with one call of `send`, or with more as long as
-    /// the request is overdue. Each has to `Report` on its body.
+    /// the request is overdue. Each has to `Report` on its body. If another part
+    /// of the same file has `failed`, the next call no longer waits for a slot,
+    /// and has to say so.
     pub async fn upload<O, E, R, F>(
         &self,
         length: u64,
+        failed: Option<&watch::Sender<bool>>,
         send: impl Fn(Report) -> F,
     ) -> anyhow::Result<Result<O, SdkError<E, R>>>
     where
@@ -465,7 +471,17 @@ impl Permit {
                 () = attempt.overdue() => {}
             }
             drop(attempt);
-            self.go_again().await;
+            let failure = async {
+                match failed {
+                    Some(failed) => _ = failed.subscribe().wait_for(|failed| *failed).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = failure => {}
+                () = self.go_again() => {}
+            }
         }
     }
     /// Give the slot up, and wait in line for another to send the request

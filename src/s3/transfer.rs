@@ -2242,7 +2242,7 @@ impl Engine {
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        slot.upload(size, move |report| {
+                        slot.upload(size, None, move |report| {
                             let content_md5 = content_md5.clone();
                             async move {
                                 self.check_cancelled()?;
@@ -2424,7 +2424,7 @@ impl Engine {
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5: Option<String>| {
-                                    held.upload(length, move |report| {
+                                    held.upload(length, Some(failed), move |report| {
                                         let content_md5 = content_md5.clone();
                                         async move {
                                             // Another part may have failed since the last attempt.

@@ -389,7 +389,7 @@ async fn only_the_end_of_an_overdue_body_makes_an_upload_go_again() {
     let upload = |first: fn() -> Sent| {
         calls.set(0);
         let (overdue, calls) = (&overdue, &calls);
-        permit.upload(8 * MIB, move |report| async move {
+        permit.upload(8 * MIB, None, move |report| async move {
             calls.set(calls.get() + 1);
             if calls.get() > 1 {
                 return Ok(Ok(calls.get()));
@@ -413,7 +413,7 @@ async fn only_the_end_of_an_overdue_body_makes_an_upload_go_again() {
     calls.set(0);
     let (answer, answered) = tokio::sync::oneshot::channel();
     let answered = std::cell::RefCell::new(Some(answered));
-    let result = permit.upload(8 * MIB, |_report| async {
+    let result = permit.upload(8 * MIB, None, |_report| async {
         calls.set(calls.get() + 1);
         let Some(answered) = answered.take() else {
             return Ok(Ok(calls.get()));
@@ -615,6 +615,44 @@ async fn a_wait_to_go_again_can_be_given_up() {
     drop(second);
     let state = copy.budget.state.lock().unwrap();
     assert_eq!((state.active, state.refused, state.due.len()), (0, 0, 0));
+}
+
+/// Requests of other files may take long to free a slot. A part of a file that
+/// has failed meanwhile does not wait for that.
+#[tokio::test(start_paused = true)]
+async fn a_part_does_not_wait_to_go_again_once_another_has_failed() {
+    let copy = Fixture::new(FEW + 1, 1000 * MIB);
+    copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+    let permit = copy.budget.acquire().await;
+    let others = futures_util::future::join_all((0..FEW).map(|_| copy.budget.acquire())).await;
+    let failed = watch::Sender::new(false);
+    let calls = std::cell::Cell::new(0);
+    let upload = permit.upload(8 * MIB, Some(&failed), |_report| async {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            std::future::pending::<()>().await;
+        }
+        anyhow::bail!("another part failed") as anyhow::Result<Result<(), SdkError<(), ()>>>
+    });
+    let count = || {
+        let state = copy.budget.state.lock().unwrap();
+        (state.active, state.refused, state.due.len())
+    };
+    let (result, ()) = futures_util::join!(upload, async {
+        {
+            let mut state = copy.budget.state.lock().unwrap();
+            let moving = state.overdue.moving[0].clone();
+            assert!(state.overdue.send_again(&moving, 1.0));
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!((calls.get(), count()), (1, (FEW, 1, 1)));
+        failed.send_replace(true);
+    });
+    assert_eq!(result.unwrap_err().to_string(), "another part failed");
+    drop(permit);
+    assert_eq!((calls.get(), count()), (2, (FEW, 0, 0)));
+    drop(others);
+    assert_eq!(count(), (0, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]
