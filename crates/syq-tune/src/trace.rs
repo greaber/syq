@@ -181,6 +181,16 @@ impl Trace {
         self.event("decision", payload);
     }
 
+    /// A decision about the current count that did not take a trial.
+    pub fn decision(&mut self, policy: &Policy, score: f64, reason: &str) {
+        self.waiting = None;
+        self.event(
+            "decision",
+            json!({"reason":reason,"score":score,"ending_observation":self.observation,
+            "after":snapshot(policy),"active":policy.active(),"requested":policy.n}),
+        );
+    }
+
     pub fn refresh_baseline_with_congestion(
         &mut self,
         policy: &mut Policy,
