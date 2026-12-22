@@ -170,8 +170,8 @@ pub trait Conn: Send {
         ok(self.call(req)?, what)?;
         Ok(Some(sent.elapsed()))
     }
-    /// The round trip of the last timed request (including automatic
-    /// transfer setup), from sending it to when the reply began to arrive.
+    /// The round trip of the last timed request (including a control's
+    /// hashing setup), from sending it to when the reply began to arrive.
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
@@ -1408,7 +1408,12 @@ impl RemoteConn {
     fn receive_next_response(&mut self) -> Result<ReceivedResponse> {
         anyhow::ensure!(self.write_stream.is_none(), "streaming writes are active");
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(false));
-        let response = if let Some(stop) = &self.transport_stop {
+        // A login under way gets the time `WorkerSetups` gives it.
+        let stop = self
+            .transport_stop
+            .as_ref()
+            .filter(|_| self.worker_setup.is_none());
+        let response = if let Some(stop) = stop {
             let rx = self.rx.as_ref().context("response reader missing")?;
             loop {
                 if stop.upgrade().is_none_or(|s| s.is_aborted()) {
@@ -1569,7 +1574,8 @@ impl Conn for RemoteConn {
     }
     fn send_expecting_ok(&mut self, req: Request, what: &'static str) -> Result<()> {
         let configure = matches!(req, Request::ConfigureTransferHashing(_));
-        let timed = configure.then(std::time::Instant::now);
+        let timed = (configure || matches!(req, Request::ConfigureHashing(_)))
+            .then(std::time::Instant::now);
         self.send(req)?;
         self.deferred.pending.push_back(Deferred::Ok {
             what,
@@ -2083,6 +2089,8 @@ impl Drop for RemoteConn {
         // exits on EOF; while ssh's stdin stays open, waiting for it hangs.
         self.w = FrameWriter::new(Box::new(std::io::sink()), false);
         if self.detached {
+            // Its watcher may signal the child until the child is reaped.
+            self.approved_login.take();
             // Closing the pipes is the whole teardown: the remote exits on
             // Shutdown or EOF, and waiting for its exit status would cost a
             // round trip. Reap our ssh client, if any, once it exits.
@@ -2172,23 +2180,43 @@ impl std::error::Error for SetupCancelled {}
 
 /// The data connections one copy is still setting up. Once the copy has
 /// finished or failed, none of them can be used, so `cancel` ends them: it
-/// terminates their login processes and stops their retries and waits for a
-/// connection slot. Connections already set up are not affected. Whether
-/// the copy has ended is asked of the copy each time (`ended`), never
-/// remembered: work queued again after a moment that looked like the end
-/// gets its connections.
+/// stops their retries and waits for a connection slot, lets logins already
+/// under way finish authenticating, and terminates those that take too long.
+/// Connections already set up are not affected. Whether the copy has ended
+/// is asked of the copy each time (`ended`), never remembered: work queued
+/// again after a moment that looked like the end gets its connections.
+///
+/// OpenSSH 9.8 and later count a connection closed before it authenticates
+/// against the client's address, and more against one closed while it was
+/// authenticating (`PerSourcePenalties`). Killing one copy's logins can be
+/// enough for the server to refuse that address for a while.
 #[derive(Default)]
 pub(crate) struct WorkerSetups {
     state: std::sync::Mutex<SetupState>,
     wake: std::sync::Condvar,
     ended: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// The copy has returned, whether or not `ended` says so.
+    closed: std::sync::atomic::AtomicBool,
+    /// The copy's round trip to its remote endpoint, once measured.
+    round_trip: std::sync::OnceLock<std::time::Duration>,
 }
 
 #[derive(Default)]
 struct SetupState {
     next: u64,
-    /// Unreaped login processes and whether each leads its own process group.
-    logins: std::collections::HashMap<u64, (libc::pid_t, bool)>,
+    /// A thread will terminate the logins that outlast `login_patience`.
+    ending: bool,
+    /// Unreaped login processes and whether each leads its own process group;
+    /// None for one that is about to start.
+    logins: std::collections::HashMap<u64, Option<(libc::pid_t, bool)>>,
+}
+
+impl SetupState {
+    fn end_logins(&self) {
+        for &(pid, group) in self.logins.values().flatten() {
+            end_login(pid, group);
+        }
+    }
 }
 
 /// SIGTERM, not SIGKILL: ssh restores the terminal if it was asking for a
@@ -2198,6 +2226,15 @@ struct SetupState {
 /// started in turn, such as a ProxyCommand, ends when its connection closes.
 fn end_login(pid: libc::pid_t, group: bool) {
     unsafe { libc::kill(if group { -pid } else { pid }, libc::SIGTERM) };
+}
+
+/// How long a finished copy waits for logins it no longer needs. A login
+/// takes about seventeen round trips and the server's own time, which can be
+/// seconds where it looks keys up elsewhere. One that is waiting for the
+/// user, or for a server that has stopped answering, gets no more.
+fn login_patience(round_trip: std::time::Duration) -> std::time::Duration {
+    (std::time::Duration::from_secs(5) + round_trip.saturating_mul(20))
+        .min(std::time::Duration::from_secs(10))
 }
 
 impl WorkerSetups {
@@ -2210,23 +2247,63 @@ impl WorkerSetups {
         );
     }
 
-    /// The copy has ended, so the setups under way cannot be used: end
-    /// their logins and wake their waits.
-    pub(crate) fn cancel(&self) {
-        let state = self.state.lock().unwrap();
-        for &(pid, group) in state.logins.values() {
-            end_login(pid, group);
-        }
-        drop(state);
+    pub(crate) fn set_round_trip(&self, time: std::time::Duration) {
+        let _ = self.round_trip.set(time);
+    }
+
+    /// The copy has ended, so the setups under way cannot be used: wake
+    /// their waits, and end the logins that do not finish soon.
+    pub(crate) fn cancel(self: &std::sync::Arc<Self>) {
+        self.end_slow_logins(&mut self.state.lock().unwrap());
         self.wake.notify_all();
         // Taking the lock orders this wakeup after any waiter's check.
         drop(CONNECTS.lock().unwrap());
         CONNECTS_CV.notify_all();
     }
 
+    fn end_slow_logins(self: &std::sync::Arc<Self>, state: &mut SetupState) {
+        if state.logins.is_empty() || state.ending {
+            return;
+        }
+        let patience = login_patience(self.round_trip.get().copied().unwrap_or_default());
+        let setups = self.clone();
+        state.ending = std::thread::Builder::new()
+            .name("syq-end-logins".into())
+            .spawn(move || {
+                let state = setups.state.lock().unwrap();
+                let (mut state, _) = setups
+                    .wake
+                    .wait_timeout_while(state, patience, |state| !state.logins.is_empty())
+                    .unwrap();
+                if setups.cancelled() {
+                    state.end_logins();
+                }
+                state.ending = false;
+                drop(state);
+                setups.wake.notify_all();
+            })
+            .is_ok();
+        if !state.ending {
+            state.end_logins();
+        }
+    }
+
+    /// The copy is returning. Its workers may have left logins under way on
+    /// threads of their own (`transfer::worker::PendingLogin`), which nothing
+    /// could end once this process exits: wait for them to finish or be ended.
+    /// One caught between `begin` and `started` counts too.
+    fn close(self: &std::sync::Arc<Self>) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancel();
+        let state = self.state.lock().unwrap();
+        let under_way =
+            |state: &mut SetupState| state.ending || state.logins.values().any(Option::is_none);
+        drop(self.wake.wait_while(state, under_way).unwrap());
+    }
+
     /// Whether the copy has ended, as it says now.
     pub(crate) fn cancelled(&self) -> bool {
-        self.ended.get().is_some_and(|ended| ended())
+        self.closed.load(Ordering::SeqCst) || self.ended.get().is_some_and(|ended| ended())
     }
 
     /// Wait before a retry, unless the copy ends first.
@@ -2242,21 +2319,28 @@ impl WorkerSetups {
         Ok(())
     }
 
-    /// Let `cancel` end this unreaped login process, or end it now if the copy
-    /// has already ended.
-    fn watch(self: &std::sync::Arc<Self>, pid: u32, group: bool) -> SetupWatch {
-        let pid = pid as libc::pid_t;
+    /// Reserve a login that is about to start, unless the copy has ended.
+    fn begin(self: &std::sync::Arc<Self>) -> Result<SetupWatch> {
         let mut state = self.state.lock().unwrap();
         if self.cancelled() {
-            end_login(pid, group);
+            return Err(SetupCancelled.into());
         }
         let id = state.next;
         state.next += 1;
-        state.logins.insert(id, (pid, group));
-        SetupWatch {
+        state.logins.insert(id, None);
+        Ok(SetupWatch {
             setups: self.clone(),
             id,
-        }
+        })
+    }
+}
+
+/// Closes a copy's worker setups when it returns, however it returns.
+pub(crate) struct CloseSetups(pub(crate) std::sync::Arc<WorkerSetups>);
+
+impl Drop for CloseSetups {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -2268,11 +2352,26 @@ pub(crate) struct SetupWatch {
 }
 
 impl SetupWatch {
+    /// The login's unreaped process, which `cancel` may end from now on. The
+    /// copy may have ended since `begin`; the login gets the same time then.
+    fn started(&self, pid: u32, group: bool) {
+        let mut state = self.setups.state.lock().unwrap();
+        state
+            .logins
+            .insert(self.id, Some((pid as libc::pid_t, group)));
+        if self.setups.cancelled() {
+            self.setups.end_slow_logins(&mut state);
+        }
+        drop(state);
+        self.setups.wake.notify_all();
+    }
+
     /// The connection is ready: from now on the copy keeps it, unless the
     /// copy ended first.
     fn finish(self) -> Result<()> {
-        self.setups.state.lock().unwrap().logins.remove(&self.id);
-        if self.setups.cancelled() {
+        let setups = self.setups.clone();
+        drop(self);
+        if setups.cancelled() {
             return Err(SetupCancelled.into());
         }
         Ok(())
@@ -2282,6 +2381,7 @@ impl SetupWatch {
 impl Drop for SetupWatch {
     fn drop(&mut self) {
         self.setups.state.lock().unwrap().logins.remove(&self.id);
+        self.setups.wake.notify_all();
     }
 }
 
@@ -3242,6 +3342,7 @@ impl RemoteSpec {
                 Stdio::inherit()
             },
         );
+        let worker_setup = setups.map(|setups| setups.begin()).transpose()?;
         let mut child = cmd
             .spawn_guarded()
             .map_err(crate::resources::allocation_error)
@@ -3269,6 +3370,8 @@ impl RemoteSpec {
         {
             Ok(reader) => reader,
             Err(error) => {
+                // The watcher may signal the child until the child is reaped.
+                drop(approved_login);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(crate::resources::allocation_error(error))
@@ -3282,7 +3385,9 @@ impl RemoteSpec {
         if let ConnectionRole::SourceWorker { send_budget, .. } = &mut role {
             *send_budget = pacing.as_ref().and_then(|p| p.source_budget.clone());
         }
-        let worker_setup = setups.map(|setups| setups.watch(child.id(), independent_approved));
+        if let Some(setup) = &worker_setup {
+            setup.started(child.id(), independent_approved);
+        }
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
         let transport = Transport {
@@ -3335,7 +3440,12 @@ impl RemoteSpec {
                 error
             })?;
             if let Some(setup) = conn.worker_setup.take() {
-                setup.finish()?;
+                if let Err(ended) = setup.finish() {
+                    // Closing its pipes ends an authenticated login. The
+                    // copy has nothing to wait for.
+                    conn.detach();
+                    return Err(ended);
+                }
             }
             if let Some(login) = &conn.approved_login {
                 // SSH and the exact helper are authenticated. The original

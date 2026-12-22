@@ -4298,7 +4298,7 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
 }
 
 #[test]
-fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
+fn shared_ssh_updates_need_few_paths_and_work_for_each_starter() {
     use crate::inode_metadata::Selection;
 
     let plain = Selection::default();
@@ -4310,33 +4310,43 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
         acls: true,
         ..plain
     };
-    let channels = SshChannels::default();
-    assert!(!channels.can_share_update(8, 8, 1, 0, plain));
-    for (micros, share) in [(29_999, false), (30_000, true)] {
+    for (micros, nearby) in [
+        (None, false),
+        (Some(0), true),
+        (Some(1_999), true),
+        (Some(2_000), false),
+        (Some(30_000), false),
+    ] {
         let channels = SshChannels::default();
-        channels
-            .setup
-            .set(std::time::Duration::from_micros(micros))
-            .unwrap();
-        assert_eq!(channels.can_share_update(8, 8, 512 << 10, 0, plain), share);
-        assert_eq!(
-            channels.can_share_update(8, STREAMING_START_FILES - 1, 1, 1, plain),
-            share
-        );
-        assert_eq!(
-            channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES, plain),
-            share
-        );
-        assert!(!channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES + 1, plain));
-        assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, 0, plain));
-        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, 0, plain));
-        assert!(!channels.can_share_update(8, 1, 1, 0, plain));
-        assert_eq!(channels.can_share_update(8, 2, 1, 0, plain), share);
-        assert_eq!(channels.can_share_update(8, 7, 1, 0, plain), share);
-        assert!(!channels.can_share_update(16, 8, 1, 0, plain));
-        assert!(!channels.can_share_update(2, 8, 1, 0, plain));
-        assert!(!channels.can_share_update(8, 8, 1, 0, xattrs));
-        assert!(!channels.can_share_update(8, 8, 1, 0, acls));
+        if let Some(micros) = micros {
+            channels
+                .setup
+                .set(std::time::Duration::from_micros(micros))
+                .unwrap();
+        }
+        assert_eq!(channels.nearby(), nearby);
+        assert!(channels.can_share_update(STREAMING_START_FILES - 1, 1, plain));
+        assert!(!channels.can_share_update(STREAMING_START_FILES, 0, plain));
+        assert!(channels.can_share_update(8, STARTUP_BATCH_FILES, plain));
+        assert!(!channels.can_share_update(8, STARTUP_BATCH_FILES + 1, plain));
+        for (workers, files, shared, limit) in [
+            (8, 64, 8, 8),
+            (16, 12, 8, 12),
+            (12, 8, 8, 8),
+            (8, 2, 2, 2),
+            (8, 1, 1, 1),
+        ] {
+            let start =
+                |share, automatic| channels.small_update_workers(workers, files, share, automatic);
+            assert_eq!(start(true, true), shared);
+            // A fixed count gives way only to the number of files.
+            assert_eq!(start(true, false), limit);
+            assert_eq!(start(false, true), if nearby { 1 } else { limit });
+            assert_eq!(start(false, false), limit);
+        }
+        // Attributes can outweigh small files on a delayed link.
+        assert_eq!(channels.can_share_update(8, 0, xattrs), nearby);
+        assert_eq!(channels.can_share_update(8, 0, acls), nearby);
     }
 }
 
@@ -4388,6 +4398,23 @@ fn short_ssh_copies_count_files_awaiting_directory_creation() {
     progress.files_total.store(32, Relaxed);
     channels.plan(8, 32, 160 << 20, || unreachable!());
     assert_eq!(channels.shared(&progress), 3);
+}
+
+#[test]
+fn nearby_updates_share_the_login_with_every_worker_whatever_the_buffers() {
+    for step in [4 << 20, 8 << 20, 128 << 20] {
+        for files in [1, 8, 511] {
+            let progress = Progress::new(false, false, None);
+            let channels = SshChannels::default();
+            channels
+                .setup
+                .set(std::time::Duration::from_millis(1))
+                .unwrap();
+            channels.plan(8, files, NEARBY_UPDATE_BYTES - 1, || step);
+            assert_eq!(channels.shared(&progress), 8, "{step} {files}");
+            assert!(channels.share_at_start(7, &progress));
+        }
+    }
 }
 
 #[test]

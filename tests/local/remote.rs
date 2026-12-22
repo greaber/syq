@@ -1972,6 +1972,286 @@ fn a_finished_copy_does_not_wait_for_slow_worker_logins() {
     );
 }
 
+/// An ssh-shaped fixture that logs `begun` and `authenticated` for each login
+/// that does not share the copy's own. Such a login authenticates only once
+/// the copy has delivered everything, so it is under way as the copy ends.
+#[cfg(debug_assertions)]
+fn fake_ssh_that_authenticates_after_the_copy(t: &Tmp) -> PathBuf {
+    let path = t.path("bin/ssh");
+    executable(
+        &path,
+        br#"#!/bin/sh
+if [ "$1" = -V ]; then
+    printf 'OpenSSH_9.9p1, fake\n' >&2
+    exit 0
+fi
+independent=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -O) if [ "$2" = check ]; then exit 0; fi; shift 2 ;;
+        -o) if [ "$2" = ControlPath=none ]; then independent=1; fi; shift 2 ;;
+        -l|-p|-S) shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+shift
+if [ -n "$independent" ]; then
+    echo begun >> "$FAKE_WORKER_LOGINS"
+    until diff -r "$FAKE_COPY_SOURCE" "$FAKE_COPY_DESTINATION" > /dev/null 2>&1; do
+        sleep 0.02
+    done
+    echo authenticated >> "$FAKE_WORKER_LOGINS"
+fi
+HOME="$FAKE_REMOTE_HOME"
+export HOME
+unset SSH_CONNECTION
+exec /bin/sh -c "$1"
+"#,
+    );
+    path
+}
+
+/// OpenSSH 9.8 and later refuse new connections for a while from an address
+/// that keeps closing them before they authenticate. No copy leaves such a
+/// login behind, and an update that sends little starts none.
+#[cfg(debug_assertions)]
+#[test]
+fn updates_leave_no_ssh_login_unauthenticated() {
+    // Eight files of 64 KiB are the largest small update.
+    const SMALL: usize = 64 << 10;
+    const LARGE: usize = 1 << 20;
+    const HUGE: usize = 4 << 20;
+    let automatic = "--resource-limits=workers=4";
+    let fixed = "--performance-tuning=workers=4";
+    let cases = [
+        ("1", SMALL, automatic, false, "", false),
+        ("1", SMALL, automatic, true, "", false),
+        ("60", SMALL, automatic, false, "--delete", false),
+        ("60", SMALL, automatic, true, "-H", false),
+        ("60", SMALL, automatic, false, "--checksum", false),
+        ("60", SMALL, fixed, false, "", false),
+        ("1", LARGE, automatic, false, "", false),
+        ("1", LARGE, automatic, true, "--delete", false),
+        // These still log workers in separately.
+        ("1", HUGE, automatic, false, "", true),
+        ("60", SMALL + 1, automatic, false, "", true),
+        ("2", LARGE, automatic, false, "", true),
+        ("60", LARGE, automatic, true, "--delete", true),
+        ("1", LARGE, fixed, false, "", true),
+    ];
+    for case in cases {
+        let (ms, size, workers, pull, option, separate) = case;
+        let t = Tmp::new();
+        let ssh = fake_ssh_that_authenticates_after_the_copy(&t);
+        for i in 0..8 {
+            write(&t.path(&format!("src/{i}")), &prng(size, i));
+            write(&t.path(&format!("dst/{i}")), &vec![0; size]);
+            set_mtime(&t.path(&format!("dst/{i}")), 1);
+        }
+        let logins = t.path("logins");
+        let (src, dst) = if pull { ("fake:", "") } else { ("", "fake:") };
+        let out = delayed_upload_command(&t, &ssh)
+            .arg(workers)
+            .args((!option.is_empty()).then_some(option))
+            .arg(format!("{src}{}/", t.s("src")))
+            .arg(format!("{dst}{}/", t.s("dst")))
+            .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+            .env("FAKE_WORKER_LOGINS", &logins)
+            .env("FAKE_COPY_SOURCE", t.path("src"))
+            .env("FAKE_COPY_DESTINATION", t.path("dst"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for i in 0..8 {
+            assert!(read(&t.path(&format!("dst/{i}"))) == prng(size, i));
+        }
+        let logins = fs::read_to_string(&logins).unwrap_or_default();
+        let count = |what| logins.lines().filter(|line| *line == what).count();
+        assert_eq!(count("begun") > 0, separate, "{case:?}: {out:?}");
+        assert_eq!(count("authenticated"), count("begun"), "{case:?}: {out:?}");
+    }
+}
+
+/// A single file has nothing for most workers to do. On a local network they
+/// share the login even with options that keep them from being held back.
+#[cfg(debug_assertions)]
+#[test]
+fn a_larger_file_updated_nearby_with_a_content_comparison_shares_the_login() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(2 << 20, 9585);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("dst/file"), &vec![0; contents.len()]);
+    let out = delayed_upload_command(&t, &ssh)
+        .args(["--resource-limits=workers=8", "--checksum"])
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .env("SYQ_TEST_SSH_SETUP_MS", "1")
+        .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/file")), contents);
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    assert!(!log.contains("ControlPath=none"), "{log}");
+}
+
+/// An update that only adds small files shares one login however many bytes
+/// they hold, on a local network too.
+#[cfg(debug_assertions)]
+#[test]
+fn additions_past_the_limit_for_updates_still_share_the_login() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(64 << 10, 9584);
+    // Well past the 24 MiB below which other updates share it here, and
+    // enough files to start while planning.
+    for i in 0..520 {
+        write(&t.path(&format!("src/{i}")), &contents);
+    }
+    write(&t.path("dst/already-there"), b"kept");
+    let out = delayed_upload_command(&t, &ssh)
+        .arg("--resource-limits=workers=4")
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .env("SYQ_TEST_SSH_SETUP_MS", "1")
+        .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    for i in 0..520 {
+        assert!(read(&t.path(&format!("dst/{i}"))) == contents);
+    }
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    assert!(!log.contains("ControlPath=none"), "{log}");
+}
+
+/// A bandwidth-limited worker that is still logging in also watches for the
+/// copy to fail. It must not end its login by itself then.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_bandwidth_limited_update_leaves_no_ssh_login_unauthenticated() {
+    let t = Tmp::new();
+    let ssh = fake_ssh_that_authenticates_after_the_copy(&t);
+    for i in 0..8 {
+        write(&t.path(&format!("src/{i}")), &prng(1 << 20, i));
+        write(&t.path(&format!("dst/{i}")), &vec![0; 1 << 20]);
+        set_mtime(&t.path(&format!("dst/{i}")), 1);
+    }
+    let logins = t.path("logins");
+    // Let the logins finish well after the copy has failed, and later than
+    // the shortest wait. This setup time brings the longest one.
+    write(&t.path("held/gate"), b"");
+    let gate = t.path("released/gate");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(7));
+        write(&gate, b"");
+    });
+    let out = delayed_upload_command(&t, &ssh)
+        .args(["--performance-tuning=workers=4", "--bwlimit=100000"])
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .env("SYQ_TEST_SSH_SETUP_MS", "400")
+        .env("SYQ_TEST_WORKER_PANIC", t.s("dst/3"))
+        .env("FAKE_WORKER_LOGINS", &logins)
+        .env("FAKE_COPY_SOURCE", t.path("held"))
+        .env("FAKE_COPY_DESTINATION", t.path("released"))
+        .run()
+        .unwrap();
+    release.join().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr_of(&out).contains("injected worker panic"), "{out:?}");
+    let logins = fs::read_to_string(&logins).unwrap_or_default();
+    let count = |what| logins.lines().filter(|line| *line == what).count();
+    assert_ne!(count("begun"), 0, "{out:?}");
+    assert_eq!(count("authenticated"), count("begun"), "{out:?}");
+}
+
+/// A worker that finishes while its own login is still under way leaves that
+/// login to a thread. The copy must not exit before it has ended the login: a
+/// caller reading syq's output, or a user's shell, would still have it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_growing_copy_leaves_no_login_running_when_it_exits() {
+    let t = Tmp::new();
+    let ssh = fake_ssh_with_slow_worker_logins(&t);
+    // The first planning batch holds 4,096 files. Planning then waits until
+    // they have arrived and every worker is idle on the copy's own login.
+    // The large files that follow make workers log in separately, which
+    // never finishes. Only the first worker would not.
+    let mut list: Vec<String> = (0..4096).map(|i| format!("f{i:04}")).collect();
+    list.extend((0..8).map(|i| format!("large{i}")));
+    for name in &list {
+        let large = name.starts_with("large");
+        write(
+            &t.path(&format!("src/{name}")),
+            &vec![7; if large { (4 << 20) + 1 } else { 1 }],
+        );
+    }
+    write(&t.path("list"), (list.join("\n") + "\n").as_bytes());
+    let logins = t.path("worker-logins");
+    let release = t.path("planned-continue");
+    let mut child = delayed_upload_command(&t, &ssh)
+        .args(["--performance-tuning=workers=4", "--files-from"])
+        .arg(t.path("list"))
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_WORKER_LOGINS", &logins)
+        .env("FAKE_WORKER_LOGIN_SECONDS", "30")
+        .env("SYQ_TEST_SSH_SETUP_MS", "1")
+        .env("SYQ_TEST_PLANNED_BATCH_READY_FILE", t.path("planned-ready"))
+        .env("SYQ_TEST_PLANNED_BATCH_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for(
+        "the small files to arrive over the shared login",
+        std::time::Duration::from_secs(60),
+        || {
+            let arrived = fs::read_dir(t.path("dst")).map_or(0, |entries| {
+                entries
+                    .filter(|entry| {
+                        let name = entry.as_ref().unwrap().file_name();
+                        name.as_encoded_bytes().starts_with(b"f")
+                    })
+                    .count()
+            });
+            child.try_wait().unwrap().is_some()
+                || (arrived == 4096
+                    && fs::read_to_string(t.path("events"))
+                        .is_ok_and(|s| (0..4).all(|id| s.contains(&format!("connected {id} 0")))))
+        },
+    );
+    assert!(!logins.exists());
+    release_confinement_barrier(&release);
+    let started = std::time::Instant::now();
+    // This reads syq's output to its end, which a login that outlived it
+    // would hold open.
+    let out = child.wait_with_output().unwrap();
+    let elapsed = started.elapsed();
+    assert_output_ok(&out);
+    let logins = fs::read_to_string(&logins).unwrap_or_default();
+    assert!(!logins.is_empty(), "no worker login started: {out:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "a login outlived the copy: {elapsed:?}"
+    );
+    wait_for(
+        "abandoned worker logins to end",
+        std::time::Duration::from_secs(5),
+        || {
+            logins
+                .split_whitespace()
+                .all(|pid| unsafe { libc::kill(pid.parse().unwrap(), 0) } != 0)
+        },
+    );
+}
+
 /// Copy `src/` to a new remote directory through the ssh-shaped `ssh`, over
 /// SSH data with four fixed workers and the further `options`, listing the
 /// sources in `list` order. The first worker waits before it connects until
@@ -2399,12 +2679,12 @@ fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
 
 #[cfg(debug_assertions)]
 #[test]
-fn small_delayed_ssh_updates_share_the_login_but_keep_their_workers() {
-    for (pull, ms, fixed, shared) in [
-        (false, "30", false, true),
-        (true, "60", false, true),
-        (true, "29", false, false),
-        (false, "60", true, false),
+fn small_ssh_updates_share_the_login_but_keep_their_workers() {
+    for (pull, ms, fixed) in [
+        (false, "30", false),
+        (true, "60", false),
+        (true, "29", false),
+        (false, "60", true),
     ] {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
@@ -2447,10 +2727,8 @@ fn small_delayed_ssh_updates_share_the_login_but_keep_their_workers() {
         assert_output_ok(&child.wait_with_output().unwrap());
         assert!(t.path("hashed").exists());
         let log = fs::read_to_string(t.path("ssh.log")).unwrap();
-        assert_eq!(log.contains("ControlPath=none"), !shared, "{log}");
-        if shared {
-            assert_eq!(log.matches("ControlMaster=no -S").count(), 4, "{log}");
-        }
+        assert!(!log.contains("ControlPath=none"), "{log}");
+        assert_eq!(log.matches("ControlMaster=no -S").count(), 4, "{log}");
         for i in 0..8 {
             assert_eq!(read(&t.path(&format!("dst/file-{i}"))), contents);
         }
@@ -2459,13 +2737,13 @@ fn small_delayed_ssh_updates_share_the_login_but_keep_their_workers() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn short_ssh_updates_start_at_most_one_worker_per_file_on_delayed_links() {
+fn short_ssh_updates_start_at_most_one_worker_per_file() {
     for (pull, files, ms, workers) in [
         (false, 2, "30", 2),
         (true, 2, "60", 2),
         (false, 7, "60", 7),
         (true, 7, "30", 7),
-        (false, 7, "29", 8),
+        (false, 7, "29", 7),
     ] {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
@@ -2509,10 +2787,8 @@ fn short_ssh_updates_start_at_most_one_worker_per_file_on_delayed_links() {
         assert!(t.path("hashed").exists());
         assert_eq!(started_workers(&history).0, workers as i64, "{out:?}");
         let log = fs::read_to_string(t.path("ssh.log")).unwrap();
-        assert_eq!(log.contains("ControlPath=none"), workers != files, "{log}");
-        if workers == files {
-            assert_eq!(log.matches("ControlMaster=no -S").count(), workers, "{log}");
-        }
+        assert!(!log.contains("ControlPath=none"), "{log}");
+        assert_eq!(log.matches("ControlMaster=no -S").count(), workers, "{log}");
         for i in 0..files {
             assert_eq!(read(&t.path(&format!("dst/file-{i}"))), contents);
         }
