@@ -63,6 +63,13 @@ class StorageStartup(unittest.TestCase):
             self.checks.create_fixture_bucket(60, Mock(side_effect=[None, SystemExit()]))
         self.create.assert_called_once()
 
+    def test_cancel_during_final_wait_wins_over_timeout(self):
+        self.health.side_effect = ConnectionRefusedError()
+        with self.assertRaises(SystemExit):
+            self.checks.create_fixture_bucket(0.25, Mock(side_effect=[None, SystemExit()]))
+        self.assertEqual(self.clock.monotonic(), 0.25)
+        self.create.assert_not_called()
+
     def test_bucket_creation_shares_readiness_deadline(self):
         self.health.side_effect = [ConnectionRefusedError(), self.health.return_value]
         self.create.side_effect = failure(503)

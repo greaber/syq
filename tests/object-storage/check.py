@@ -66,11 +66,14 @@ def create_fixture_bucket(timeout, check_cancelled=None):
     """Wait for a freshly started local server, including its bucket API."""
     deadline = time.monotonic() + timeout
     last = 'not checked'
-    while time.monotonic() < deadline:
+    while True:
         if check_cancelled is not None:
             check_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f'Storage fixture readiness timed out after {timeout}s: {last}')
         try:
-            with urllib.request.urlopen(ENDPOINT + '/minio/health/ready', timeout=1) as response:
+            with urllib.request.urlopen(ENDPOINT + '/minio/health/ready', timeout=min(1, remaining)) as response:
                 ready = response.status == 200
                 last = f'health HTTP {response.status}'
         except OSError as error:
@@ -81,7 +84,7 @@ def create_fixture_bucket(timeout, check_cancelled=None):
             # Only retry a definite 503 here, never a lost write response.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
+                continue
             try:
                 request('PUT', timeout=remaining)
                 return
@@ -91,8 +94,7 @@ def create_fixture_bucket(timeout, check_cancelled=None):
                 error.close()
                 last = 'create bucket HTTP 503'
         print(f'Waiting for storage fixture: {last}', flush=True)
-        time.sleep(0.5)
-    raise AssertionError(f'Storage fixture readiness timed out after {timeout}s: {last}')
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 
 
 def listing(prefix=PREFIX + '/', uploads=False):
