@@ -16,14 +16,23 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct Plan<'a> {
     engine: Md5Many,
-    read_ahead: Option<&'a File>,
+    width: usize,
+    reads: Reads<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Reads<'a> {
+    Cached,
+    Advise(&'a File),
+    OnDemand,
 }
 
 impl Plan<'_> {
-    fn cached(engine: Md5Many) -> Self {
+    fn cached(engine: Md5Many, width: usize) -> Self {
         Self {
             engine,
-            read_ahead: None,
+            width,
+            reads: Reads::Cached,
         }
     }
 }
@@ -42,31 +51,32 @@ pub(super) fn matches_request(
         && comparison.is_none_or(|algorithm| algorithm == ComparisonAlgorithm::Hash(whole))
 }
 
-fn enough_groups(parts: u64, lanes: usize, workers: usize) -> bool {
-    // Trade some thread parallelism for vectorization, but keep enough
-    // full groups for at least half the workers. Short tails run separately.
-    lanes >= 8 && parts / lanes as u64 >= workers.div_ceil(2) as u64
+fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
+    // Keep at least half the workers busy with full groups. When 16 lanes
+    // spread the work too thinly, the same engine can batch eight parts.
+    let groups = workers.div_ceil(2) as u64;
+    [16, 8]
+        .into_iter()
+        .find(|&width| width <= lanes && parts / width as u64 >= groups)
 }
 
 pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_>> {
-    if part_size != 16 << 20 || size / part_size < 32 {
+    if part_size != 16 << 20 || size / part_size < 16 {
         return None;
     }
     let engine = Md5Many::new();
-    if !enough_groups(
+    let width = group_width(
         size / part_size,
         engine.lanes(),
         rayon::current_num_threads(),
-    ) {
-        return None;
-    }
+    )?;
     // fstatfs itself can cost a server round trip on a network mount.
     let id = syq_rooted::btrfs::fdinfo_mount_id(file)?;
     let mounts = BufReader::new(File::open("/proc/self/mountinfo").ok()?);
     let mount = local_mount(mounts, id)?;
     let probe = can_probe();
     if probe && cached(file, size) {
-        return Some(Plan::cached(engine));
+        return Some(Plan::cached(engine, width));
     }
     // A guest can see a network volume as a PCIe device. Decline this
     // optimization when CPUID reports a hypervisor. As with the queue
@@ -78,7 +88,12 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_
     let device = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
     allows_scattered_reads(Path::new(&device)).then_some(Plan {
         engine,
-        read_ahead: probe.then_some(file),
+        width,
+        reads: if probe {
+            Reads::Advise(file)
+        } else {
+            Reads::OnDemand
+        },
     })
 }
 
@@ -228,6 +243,15 @@ fn advise(file: &File, offset: u64, len: u64) {
     }
 }
 
+// Unlike rchar, read_bytes counts storage I/O, not reads from the page
+// cache. Use only this worker's counter. Missing accounting is harmless.
+fn storage_read_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/thread-self/io")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("read_bytes: ")?.parse().ok())
+}
+
 pub(super) fn hash<R>(
     size: u64,
     part_size: u64,
@@ -238,8 +262,32 @@ pub(super) fn hash<R>(
 where
     R: FnMut(&mut [u8], u64) -> Result<()>,
 {
-    let Plan { engine, read_ahead } = plan;
-    let width = engine.lanes();
+    hash_with_io(
+        size,
+        part_size,
+        plan,
+        compare_blake3,
+        open,
+        storage_read_bytes,
+    )
+}
+
+fn hash_with_io<R>(
+    size: u64,
+    part_size: u64,
+    plan: Plan<'_>,
+    compare_blake3: bool,
+    open: impl Fn(u64) -> Result<R> + Sync,
+    read_bytes: impl Fn() -> Option<u64> + Sync,
+) -> Result<Hashes>
+where
+    R: FnMut(&mut [u8], u64) -> Result<()>,
+{
+    let Plan {
+        engine,
+        width,
+        reads,
+    } = plan;
     let count = size.div_ceil(part_size) as usize;
     // Only equal, full lanes use the library's fast kernel. A short group
     // can otherwise occupy a single worker longer than all the full groups.
@@ -261,11 +309,18 @@ where
             }
             let mut states = vec![Md5State::new(); parts.len()];
             let mut scratch = crate::s3::file_body::scratch();
-            let step = scratch.len() / parts.len();
-            let prefetch =
-                read_ahead.filter(|_| parts.len() > 1 && step as u64 <= WINDOW && can_probe());
+            let mut step = scratch.len() / parts.len();
+            let (prefetch, mut before) = match reads {
+                Reads::Advise(file) if parts.len() > 1 && step as u64 <= WINDOW && can_probe() => {
+                    (Some(file), None)
+                }
+                Reads::Cached => (None, None),
+                _ if parts.len() == 8 => (None, read_bytes()),
+                _ => (None, None),
+            };
             let mut next = 0;
-            for offset in (0..length).step_by(step) {
+            let mut offset = 0;
+            while offset < length {
                 if let Some(file) = prefetch {
                     if let Some((at, len)) = next_window(&mut next, offset, length) {
                         for (start, _, _) in &parts {
@@ -283,6 +338,16 @@ where
                     slices.push(&chunk[..n]);
                 }
                 engine.update_many(&mut states, &slices);
+                offset += n as u64;
+                // Without advice, interleaved 128 KiB reads can each block
+                // for the entire read. Shorter reads let the kernel fetch
+                // following pages while we work on the other lanes. Avoid
+                // the extra calls if the first round needed no storage I/O.
+                if let Some(start) = before.take() {
+                    if read_bytes().is_some_and(|end| end > start) {
+                        step = step.min(32 * 1024);
+                    }
+                }
             }
             Ok(states
                 .into_iter()
@@ -350,14 +415,25 @@ mod tests {
 
     #[test]
     fn require_full_groups_for_at_least_half_the_workers() {
-        for lanes in [8, 16] {
-            for workers in [1usize, 4, 5, 8, 16, 96] {
-                let minimum = (lanes * workers.div_ceil(2)) as u64;
-                assert!(enough_groups(minimum, lanes, workers));
-                assert!(!enough_groups(minimum - 1, lanes, workers));
+        for (workers, minimum, wide) in [
+            (1, 8, 16),
+            (2, 8, 16),
+            (4, 16, 32),
+            (5, 24, 48),
+            (8, 32, 64),
+            (16, 64, 128),
+            (96, 384, 768),
+        ] {
+            for lanes in [8, 16] {
+                assert_eq!(group_width(minimum - 1, lanes, workers), None);
             }
+            assert_eq!(group_width(minimum, 8, workers), Some(8));
+            assert_eq!(group_width(wide, 8, workers), Some(8));
+            assert_eq!(group_width(minimum, 16, workers), Some(8));
+            assert_eq!(group_width(wide - 1, 16, workers), Some(8));
+            assert_eq!(group_width(wide, 16, workers), Some(16));
         }
-        assert!(!enough_groups(512, 4, 4));
+        assert_eq!(group_width(512, 4, 4), None);
     }
 
     #[test]
@@ -367,7 +443,7 @@ mod tests {
         let data: Vec<_> = (0..engine.lanes() * part + 37)
             .map(|n| (n % 251) as u8)
             .collect();
-        let plan = Plan::cached(engine);
+        let plan = Plan::cached(engine, engine.lanes());
         let hashes = hash(data.len() as u64, part as u64, plan, true, |_| {
             Ok(|buffer: &mut [u8], offset| {
                 let start = offset as usize;
@@ -517,10 +593,12 @@ mod tests {
                 Ok(())
             })
         };
-        let ordinary = hash(size, part, Plan::cached(engine), false, read).unwrap();
+        let cached = Plan::cached(engine, engine.lanes());
+        let ordinary = hash(size, part, cached, false, read).unwrap();
         let plan = Plan {
             engine,
-            read_ahead: Some(&file),
+            width: engine.lanes(),
+            reads: Reads::Advise(&file),
         };
         let advised = hash(size, part, plan, false, read).unwrap();
         assert_eq!(ordinary.whole, advised.whole);
@@ -530,21 +608,66 @@ mod tests {
     #[test]
     fn one_read_and_one_end_check_per_part_with_short_lanes_and_groups() {
         let engine = Md5Many::new();
+        let chunk = crate::s3::file_body::scratch().len();
+        let unused = || panic!("unexpected storage I/O probe");
+        check_parts(
+            engine,
+            engine.lanes(),
+            Reads::Cached,
+            chunk / engine.lanes(),
+            unused,
+        );
+        if engine.lanes() > 8 {
+            check_parts(engine, 8, Reads::Cached, chunk / 8, unused);
+            check_parts(engine, 16, Reads::OnDemand, chunk / 16, unused);
+        }
+    }
+
+    #[test]
+    fn eight_lanes_shorten_unadvised_reads_only_after_storage_io() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let engine = Md5Many::new();
+        if engine.lanes() >= 8 {
+            let bytes = AtomicU64::new(0);
+            check_parts(engine, 8, Reads::OnDemand, 32 * 1024, || {
+                Some(bytes.fetch_add(4096, Ordering::Relaxed))
+            });
+            check_parts(engine, 8, Reads::OnDemand, 128 * 1024, || Some(4096));
+            check_parts(engine, 8, Reads::OnDemand, 128 * 1024, || None);
+        }
+    }
+
+    fn check_parts(
+        engine: Md5Many,
+        width: usize,
+        reads: Reads<'_>,
+        step: usize,
+        read_bytes: impl Fn() -> Option<u64> + Sync,
+    ) {
         let part = 256 * 1024;
-        let group = engine.lanes() * part;
+        let group = width * part;
+        let initial = crate::s3::file_body::scratch().len() / width;
         let data: Vec<u8> = (0..(2 * group + part)).map(|i| (i % 251) as u8).collect();
         for size in [group + 1, group + part + 65_591, 2 * group - 1, 2 * group] {
             let bytes = &data[..size];
             let checked = Mutex::new(Vec::new());
-            let plan = Plan::cached(engine);
-            let hashes = hash(size as u64, part as u64, plan, false, |end| {
+            let plan = Plan {
+                engine,
+                width,
+                reads,
+            };
+            let open = |end: u64| {
                 let mut next = (end - 1) / part as u64 * part as u64;
                 let checked = &checked;
-                Ok(move |buffer: &mut [u8], offset| {
+                Ok(move |buffer: &mut [u8], offset: u64| {
                     assert_eq!(offset, next);
                     // Each leftover part fits in one unsplit scratch buffer.
                     if offset >= (size / group * group) as u64 {
                         assert_eq!(offset + buffer.len() as u64, end);
+                    } else if offset.is_multiple_of(part as u64) {
+                        assert_eq!(buffer.len(), part.min(initial));
+                    } else {
+                        assert_eq!(buffer.len(), part.min(step));
                     }
                     next += buffer.len() as u64;
                     assert!(next <= end);
@@ -554,8 +677,9 @@ mod tests {
                     }
                     Ok(())
                 })
-            })
-            .unwrap();
+            };
+            let hashes =
+                hash_with_io(size as u64, part as u64, plan, false, open, &read_bytes).unwrap();
             let mut ends = checked.into_inner().unwrap();
             ends.sort_unstable();
             let expected: Vec<_> = (part..size).step_by(part).chain([size]).collect();
@@ -577,7 +701,8 @@ mod tests {
         let engine = Md5Many::new();
         let full = engine.lanes() as u64 * 1024;
         for size in [full, full + 1] {
-            let result = hash(size, 1024, Plan::cached(engine), false, |end| {
+            let plan = Plan::cached(engine, engine.lanes());
+            let result = hash(size, 1024, plan, false, |end| {
                 Ok(move |buffer: &mut [u8], offset| {
                     buffer.fill(0);
                     anyhow::ensure!(
