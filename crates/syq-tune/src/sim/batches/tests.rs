@@ -109,8 +109,30 @@ fn newly_available_read_slots_only_charge_for_work_left_waiting() {
     // Two enter together with one still waiting. Both pay one third extra.
     s.change = Some((at, 3));
     let partial = run(&s, 1, 4, 4, None);
-    assert_eq!(partial.p75_us, at + s.read_us + s.read_us / 3);
+    let together = at + s.read_us + s.read_us / 3;
+    assert_eq!(partial.p75_us, together);
     assert_eq!(partial.elapsed_us, s.setup_us + 2 * s.read_us);
+    // The total also checks the earlier of the two admissions.
+    assert_eq!(
+        partial.busy_worker_us,
+        3 * s.read_us + 2 * (together - s.setup_us)
+    );
+}
+
+#[test]
+fn read_slots_released_at_the_same_instant_are_available_together() {
+    let mut s = spec(4);
+    s.write_us = 0;
+    s.read_slots = 2;
+    s.contention_pct = 100;
+    // Two pairs of reads. Nothing waits once either pair starts.
+    let end = s.setup_us + 2 * s.read_us;
+    assert_eq!(run(&s, 1, 4, 4, None).elapsed_us, end);
+
+    // One read completes at the same instant that two more slots open.
+    s.read_slots = 1;
+    s.change = Some((s.setup_us + s.read_us, 3));
+    assert_eq!(run(&s, 1, 4, 4, None).elapsed_us, end);
 }
 
 #[test]

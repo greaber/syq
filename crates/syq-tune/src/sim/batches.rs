@@ -119,10 +119,11 @@ fn noise(seed: u64, file: usize) -> [u64; 3] {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
-    Scan,
+    // At a tie, update capacity and release slots before admitting new work.
     Resize,
-    Ready(usize),
     Served(Side, usize),
+    Scan,
+    Ready(usize),
     Delivered(Side, usize),
 }
 
@@ -392,12 +393,20 @@ impl Transfer {
     }
 
     fn fill(&mut self, side: Side) {
+        // Resize and read completions sort together. Refill after the last
+        // one at this instant so event order cannot create extra contention.
+        if side == Side::Read
+            && self.events.peek().is_some_and(|Reverse((at, event))| {
+                *at == self.now && matches!(event, Event::Resize | Event::Served(Side::Read, _))
+            })
+        {
+            return;
+        }
         let pool = match side {
             Side::Read => &mut self.read,
             Side::Write => &mut self.write,
         };
         let spec = &self.spec;
-        // Simultaneous admissions do not wait behind one another when slots reopen.
         let free = pool.slots.saturating_sub(pool.serving);
         let queued = pool.waiting.len().saturating_sub(free);
         while pool.serving < pool.slots {
