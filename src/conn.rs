@@ -3248,11 +3248,13 @@ impl RemoteSpec {
         // A session takes no input until its command runs, so waiting for the
         // Hello there costs a round trip. A control's holds no secret, and the
         // command has a copy of it, which other users of the machine may see.
-        // The input still starts with it: a forced command drops the copy, and
-        // another build does not know it.
+        // The input still starts with it, as a forced command drops the copy.
+        // One that admits only a command named with `--syq-path`, or found
+        // on PATH, may refuse more arguments, so those get none.
         if matches!(role, ConnectionRole::Control)
             && !self.local_process
             && self.restricted_grant.is_none()
+            && self.runs_this_build()
         {
             server_args.push("--hello".into());
             server_args.push(encoded_hello(

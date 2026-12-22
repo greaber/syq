@@ -401,10 +401,12 @@ fn filesystem_hint(file: &File) -> Option<FilesystemHint> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(kind.as_bytes());
     hasher.update(fsid);
+    let device = file.metadata().ok()?.dev();
     Some(FilesystemHint {
         identity: hasher.finalize().to_hex().to_string(),
         kind,
-        device: file.metadata().ok()?.dev(),
+        device,
+        network: on_network_file_system(file, device),
     })
 }
 
@@ -1207,11 +1209,15 @@ impl FsOps {
             "destination directory creation",
         )?;
         // It has owner access while it is filled, as any new directory has.
+        // A client sends the request to anchor the directory right behind
+        // this one. After a failure there is none: the selection holds the
+        // last directory that could be reached.
         let (anchor, created) = self
             .operator_selection
             .as_mut()
             .context("no checked destination directory to create")?
-            .create_missing(mode | 0o700, require_absent)?;
+            .create_missing(mode | 0o700, require_absent)
+            .inspect_err(|_| self.operator_selection = None)?;
         // A destination created private is opened once its metadata is set,
         // and under `syq rsync` one whose mode lacks owner access is narrowed
         // once it is filled. A directory found at its name, which another

@@ -697,6 +697,7 @@ fn pipeline_worker(
         gate: Gate::new(1),
         observation: None,
         benchmark: Default::default(),
+        lent: None,
         cached_clone_staging: false,
         fast_batch_files: 1,
         batch_budget: WorkBudget::default(),
@@ -12461,6 +12462,7 @@ fn direct_nfs_workers_use_the_registered_directory_only_without_a_hint() {
         identity: String::new(),
         kind: kind.into(),
         device: 1,
+        network: false,
     };
     let nfs = volume("nfs");
     for kind in ["ext", "xfs", "tmpfs"] {
@@ -12497,6 +12499,7 @@ fn direct_workers_only_on_the_same_zfs_or_overlay_filesystem() {
         identity: String::new(),
         kind: kind.into(),
         device,
+        network: false,
     };
     for kind in ["overlay", "zfs", "xfs", "ext", "nfs", "other"] {
         let local = volume(kind, 1);
@@ -12521,6 +12524,7 @@ fn planning_windows_require_known_local_filesystems_at_both_ends() {
         identity: String::new(),
         kind: kind.into(),
         device: 1,
+        network: false,
     };
     let ext = hint("ext");
     for kind in ["ext", "xfs", "btrfs", "zfs", "tmpfs", "overlay"] {

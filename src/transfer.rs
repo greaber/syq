@@ -240,13 +240,22 @@ const SMALL_UPDATE_BYTES: u64 = 512 << 10;
 
 /// The most that one worker copies over the control connection instead of
 /// opening a session of its own, which takes three round trips and starts
-/// processes on both machines.
-const CONTROL_COPY_FILES: usize = STARTUP_BATCH_FILES;
+/// processes on both machines. New small files would have had one worker
+/// anyway, but an update up to eight, which matters once each file waits for
+/// storage. A network filesystem always gets its workers: with 5 ms for each
+/// operation there, one took 18 s to update 128 files and eight 7 s.
+fn control_copy_files(fresh_destination: bool) -> usize {
+    if fresh_destination {
+        STARTUP_BATCH_FILES
+    } else {
+        2 * tune::START_SSH
+    }
+}
 
 /// How much file data that worker may copy. A new TCP stream takes several
 /// round trips to carry more, and at some size other workers save as many.
 /// Measured at 60 ms, that was at about 512 KiB sent over the shared login,
-/// more than that received over it, and 64 KiB over TCP, where each worker
+/// more than that received over it, and 32 KiB over TCP, where each worker
 /// has a stream of its own.
 fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
     match (tcp, download) {
@@ -4311,6 +4320,7 @@ fn run_transfer(
                         own_login,
                         leaving_shared_login: false,
                         allowance_share: None,
+                        lent: control.map(|lent| lent.source),
                     };
                     #[cfg(debug_assertions)]
                     crate::fsops::record_test_event(
@@ -5887,7 +5897,13 @@ fn run_transfer(
         && opts.source_removals.is_none()
         && !opts.tuning.force_ranges()
         && args.transfer.tuning_options.is_none()
-        && bwlimit.is_none();
+        && bwlimit.is_none()
+        && !network_destination
+        && !source_roots
+            .get()
+            .expect("source roots registered")
+            .iter()
+            .any(|root| root.filesystem.as_ref().is_some_and(|fs| fs.network));
     #[cfg(debug_assertions)]
     let may_copy_on_control =
         may_copy_on_control && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
@@ -5897,7 +5913,7 @@ fn run_transfer(
             // Even on a local network, planning takes some milliseconds and
             // starting a session's processes takes more.
             2 * round_trip.unwrap_or_default() + std::time::Duration::from_millis(10),
-            CONTROL_COPY_FILES,
+            control_copy_files(fresh_destination),
             control_copy_bytes(opts.src_remote, tcp),
         );
     }
@@ -6112,6 +6128,8 @@ fn run_transfer(
                 if local_batches && all_batched {
                     sched.set_batch_start(streaming_connections);
                 }
+                // They may connect at once, so the control stays here.
+                sched.open_early_connections();
                 spawn_workers(initial, streaming_refine, streaming_profile);
                 workers_started.set(true);
             } else if autotune && initial > streaming_worker_hint.get() {
@@ -6612,7 +6630,9 @@ fn run_transfer(
                         <= control_copy_bytes(opts.src_remote, all_remote_endpoints_use_tcp)
                     && st.lend_small_copy_control(&mut src_ctl);
                 if lent {
-                    gate.set_active(1);
+                    // Workers waiting to connect end, and a tuner that has
+                    // started for them adds no more.
+                    gate.limit_resources(1);
                     for id in gate.begin_warming(1) {
                         spawn_worker(id);
                     }

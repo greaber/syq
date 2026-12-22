@@ -2495,7 +2495,9 @@ exec '{}' "$@"
 fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    write(&t.path("src"), b"tcp default");
+    // Too large for one worker on the control connection.
+    let contents = prng(64 << 10, 1616);
+    write(&t.path("src"), &contents);
     let remote = format!("127.0.0.1:{}", t.s("dst"));
 
     let dry = compat_command()
@@ -2537,12 +2539,11 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
-        .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
         .run()
         .expect("run syq over TCP through fake remote shell");
 
     assert_output_ok(&out);
-    assert_eq!(read(&t.path("dst")), b"tcp default");
+    assert_eq!(read(&t.path("dst")), contents);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("connections: auto: settled at 16 (path 16, peak 16)"),
@@ -2702,8 +2703,12 @@ fn a_small_plan_is_copied_on_the_control_connection() {
         (false, 100, 128, true),
         (false, 100, 129, false),
         (true, 100, 129, false),
+        (false, 100, 16, true),
+        (true, 100, 17, true),
     ] {
         for update in [false, true] {
+            // Updates of more files keep several workers.
+            let on_control = on_control && (!update || files <= 16);
             let context = format!("pull={pull} {files} files of {size}, update={update}");
             let t = Tmp::new();
             let ssh = fake_ssh(&t);
@@ -2711,7 +2716,7 @@ fn a_small_plan_is_copied_on_the_control_connection() {
                 write(&t.path(&format!("src/d{}/f{i}", i % 3)), &prng(size, i));
             }
             if update {
-                // One file that matches, and all others changed.
+                // One new file, and all others changed.
                 for i in 1..files {
                     write(
                         &t.path(&format!("dst/d{}/f{i}", i % 3)),
@@ -2770,43 +2775,165 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
     }
 }
 
+/// Over TCP only what one new stream carries quickly goes that way. The
+/// workers that waited to connect end without doing so.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_plan_needs_no_tcp_workers() {
+    for pull in [false, true] {
+        for (size, on_control) in [(8 << 10, true), (9 << 10, false)] {
+            let t = Tmp::new();
+            let rsh = fake_rsh(&t);
+            for i in 0..4 {
+                write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
+            }
+            let (src, dst) = if pull {
+                ("127.0.0.1:", "")
+            } else {
+                ("", "127.0.0.1:")
+            };
+            let out = compat_command()
+                .arg("-e")
+                .arg(&rsh)
+                .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+                .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+                .args(["-a", "--stats", "--no-progress"])
+                .arg(format!("{src}{}/", t.s("src")))
+                .arg(format!("{dst}{}/", t.s("dst")))
+                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                .env("XDG_CONFIG_HOME", t.path("config"))
+                .env("XDG_CACHE_HOME", t.path("cache"))
+                .env("SYQ_TEST_REQUIRE_TCP", "1")
+                .env("SYQ_TEST_WORKER_EVENTS", t.path("events"))
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            for i in 0..4 {
+                assert_eq!(read(&t.path(&format!("dst/d{i}/file"))), prng(size, i));
+            }
+            let events = fs::read_to_string(t.path("events")).unwrap();
+            assert_eq!(
+                events.matches("connected ").count() == 1,
+                on_control,
+                "pull={pull} {size}: {events}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout)
+                    .contains("connections: none (small files sent on the control connection)"),
+                on_control,
+                "pull={pull} {size}: {out:?}"
+            );
+        }
+    }
+}
+
+/// Planning can start workers for a network filesystem before it is over.
+/// They have connections of their own, and one worker would be slow there.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_plan_keeps_its_workers_on_a_network_filesystem() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        for i in 0..4 {
+            write(&t.path(&format!("src/new-{}/f{i}", i % 3)), &prng(5000, i));
+        }
+        write(&t.path("dst/other"), b"kept");
+        let out = small_plan_copy(&t, &rsh, pull)
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for i in 0..4 {
+            assert_eq!(
+                read(&t.path(&format!("dst/new-{}/f{i}", i % 3))),
+                prng(5000, i),
+                "pull={pull}"
+            );
+        }
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("connections: none"),
+            "pull={pull}: {out:?}"
+        );
+    }
+}
+
+/// The one worker of a small copy can meet a file that is small no longer.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_file_that_grows_large_is_copied_on_the_control_connection() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/file"), b"small");
+        let (ready, proceed) = (t.path("ready"), t.path("continue"));
+        let mut child = small_plan_copy(&t, &ssh, pull)
+            .arg("--whole-file")
+            .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &ready)
+            .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", &proceed)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the planned copy");
+        let grown = prng(20 << 20, 77);
+        write(&t.path("src/file"), &grown);
+        release_confinement_barrier(&proceed);
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == grown, "pull={pull}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("connections: none"),
+            "pull={pull}: {out:?}"
+        );
+    }
+}
+
 /// An `authorized_keys` entry can run its own command in place of the one syq
-/// asks for, without the copy of the Hello in it.
+/// asks for, without the copy of the Hello in it, or admit only the command
+/// that `--syq-path` names.
 #[test]
 fn a_forced_server_command_is_answered_without_the_hello_in_its_arguments() {
-    let t = Tmp::new();
-    let ssh = t.path("forced/ssh");
-    executable(
-        &ssh,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' --server\n",
-            t.s("ssh.log"),
-            env!("CARGO_BIN_EXE_syq")
-        )
-        .as_bytes(),
-    );
-    write(&t.path("src/file"), b"contents");
-    let mut child = compat_command()
-        .arg("-e")
-        .arg(&ssh)
-        .args(["--rsync-path", env!("CARGO_BIN_EXE_syq"), "--syq-no-tcp"])
-        .args(["-a", "--no-progress"])
-        .arg(format!("{}/", t.s("src")))
-        .arg(format!("fake:{}/", t.s("dst")))
-        .env("XDG_CONFIG_HOME", t.path("config"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for(
-        "a copy through a forced command",
-        std::time::Duration::from_secs(20),
-        || child.try_wait().unwrap().is_some(),
-    );
-    assert_output_ok(&child.wait_with_output().unwrap());
-    assert_eq!(read(&t.path("dst/file")), b"contents");
-    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
-    assert!(log.contains("--server --hello "), "{log}");
+    for named in [false, true] {
+        let t = Tmp::new();
+        let ssh = t.path("forced/ssh");
+        executable(
+            &ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' --server\n",
+                t.s("ssh.log"),
+                env!("CARGO_BIN_EXE_syq")
+            )
+            .as_bytes(),
+        );
+        write(&t.path("src/file"), b"contents");
+        let mut command = compat_command();
+        command.arg("-e").arg(&ssh);
+        if named {
+            command.args(["--rsync-path", env!("CARGO_BIN_EXE_syq")]);
+        }
+        let mut child = command
+            .args(["--syq-no-tcp", "-a", "--no-progress"])
+            .arg(format!("{}/", t.s("src")))
+            .arg(format!("fake:{}/", t.s("dst")))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for(
+            "a copy through a forced command",
+            std::time::Duration::from_secs(20),
+            || child.try_wait().unwrap().is_some(),
+        );
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert_eq!(read(&t.path("dst/file")), b"contents");
+        let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+        assert_eq!(log.contains("--server --hello "), !named, "{log}");
+    }
 }
 
 #[cfg(debug_assertions)]

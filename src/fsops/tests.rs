@@ -11463,3 +11463,37 @@ fn owner_and_group_results_distinguish_success_denial_and_required_fields() {
         }
     );
 }
+
+#[test]
+fn no_destination_is_anchored_after_its_directory_could_not_be_created() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let destination = tree.path().join("destination");
+    let path = destination.as_os_str().as_bytes().to_vec();
+    let mut ops = FsOps::new();
+    let checked = ops.handle(&Request::CheckOperatorDirectory {
+        path: path.clone(),
+        allow_missing: true,
+        symlink_policy: OperatorSymlinkPolicy::Refuse,
+        require_search: false,
+    });
+    assert!(
+        matches!(checked, Response::DirectorySelection(None)),
+        "{checked:?}"
+    );
+    // Another process takes the name before the directory is created.
+    fs::write(&destination, b"file").unwrap();
+    let created = ops.handle(&Request::CreateOperatorDirectory {
+        mode: 0o777,
+        require_absent: false,
+    });
+    assert!(matches!(created, Response::EndpointError(_)), "{created:?}");
+    let anchored = ops.handle(&Request::AnchorDestination {
+        expected: None,
+        request_prefix: path,
+    });
+    assert!(
+        matches!(anchored, Response::EndpointError(_) | Response::Err(_)),
+        "{anchored:?}"
+    );
+    assert!(ops.destination_root.is_none());
+}

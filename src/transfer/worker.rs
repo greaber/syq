@@ -114,6 +114,9 @@ pub(super) struct Worker {
     /// The worker can move off the shared SSH login as the copy grows.
     pub(super) on_shared_login: bool,
     /// The login of its own that a worker on the shared login opens.
+    /// Set if one side is the control connection, lent after planning:
+    /// whether that is the source.
+    pub(super) lent: Option<bool>,
     pub(super) own_login: OwnLogin,
     /// That login failed: the worker ends its shared sessions and logs in
     /// again through the worker loop, as every later connection does.
@@ -223,14 +226,13 @@ impl Worker {
             let configure = Request::ConfigureHashing(self.opts.hash_policy);
             let channels = &self.opts.ssh_channels;
             // A control connection was configured before planning.
-            let lent = channels.worker_control(self.id).map(|lent| lent.source);
-            let src = if lent == Some(true) {
+            let src = if self.lent == Some(true) {
                 channels.setup.get().copied()
             } else {
                 self.src
                     .send_timing_ok(configure.clone(), "configure hashing")?
             };
-            let dst = if lent == Some(false) {
+            let dst = if self.lent == Some(false) {
                 channels.setup.get().copied()
             } else {
                 self.dst.send_timing_ok(configure, "configure hashing")?
@@ -349,11 +351,7 @@ impl Worker {
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
         let mut first_item = true;
-        let upload_only = self
-            .opts
-            .ssh_channels
-            .worker_control(self.id)
-            .and_then(|_| self.sched.upload_with_companions());
+        let upload_only = self.lent.and_then(|_| self.sched.upload_with_companions());
         loop {
             if !self.gate.allowed(self.id) {
                 // A parked worker keeps no publication waiting, nor a range

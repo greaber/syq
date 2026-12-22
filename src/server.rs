@@ -1544,7 +1544,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // this connection: holding this request's decompression room
                 // until then could leave that Stop waiting for it.
                 request_hold.release_expansion();
-                if !is_source_worker {
+                // An ordinary control connection serves a small copy's one
+                // worker, whose file may have grown since it was planned.
+                let ordinary_control =
+                    is_control && authority.is_none() && source_authority.is_none();
+                if !is_source_worker && !ordinary_control {
                     w.write_msg(&Response::Err(
                         "read stream requires a source worker".into(),
                     ))?;

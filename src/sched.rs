@@ -1725,6 +1725,12 @@ impl Sched {
         };
     }
 
+    /// Workers are about to start whatever the plan's size.
+    pub fn open_early_connections(&self) {
+        self.inner.lock().unwrap().early_connection = EarlyConnection::Open;
+        self.file_work_cv.notify_all();
+    }
+
     /// The plan is complete. Whether it is small enough for the control
     /// connection, and no worker has begun to connect for it. The workers
     /// held back then wait for `scan_done`.

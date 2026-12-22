@@ -2340,6 +2340,8 @@ pub struct FilesystemHint {
     pub identity: String,
     pub kind: String,
     pub device: u64,
+    /// As in `DestinationFilesystemInfo`.
+    pub network: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
