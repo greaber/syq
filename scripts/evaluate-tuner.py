@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+r"""Compare automatic tuning with fixed worker counts and another revision.
+
+Run from the repo root after eval "$(scripts/setup.sh env)"
+
+  python3 scripts/evaluate-tuner.py simulate target/base --suite matrix --rounds 9
+  # Repeat in the candidate checkout, with the same evaluator and arguments.
+  python3 scripts/evaluate-tuner.py simulate target/new --suite matrix --rounds 9
+  python3 scripts/evaluate-tuner.py report target/new --baseline /path/to/target/base
+
+Run the named development matrix before freezing a candidate. Reserve --suite
+holdout for an independent check. Expand with --suite random --samples 1000.
+Replay a case by adding --case random-42 to the original arguments,
+retaining the original seed and sample count and choosing a fresh directory.
+Rounds change the seed for file timing within each randomized case.
+The manifest records every input. Simulation uses the checkout's syq-tune
+driver, real evidence windows and SQLite learning. Files move in groups. The model omits
+range splitting, OS caches, CPU, the full scheduler and actual SSH or TCP.
+A shared byte server follows separate read/write queues. Slot changes affect
+new requests. Read stalls leave queued bytes and writes in flight.
+
+For local calibration on Linux, build the same profile at both revisions.
+
+  RUSTFLAGS='-C target-feature=+crt-static' cargo build --locked --release \
+      --target x86_64-unknown-linux-gnu -p syq --bin syq
+  python3 scripts/evaluate-tuner.py copy target/copies --binary /path/to/new/syq \
+      --baseline /path/to/old/syq --scratch /path/to/scratch --rounds 5 \
+      --case read-511 read-512 read-513 --workers 16 32 64 128 256
+
+Use a quiet machine and the same CPU affinity throughout. Fixtures use new
+directories inside scratch. Broker sockets use private directories in /tmp.
+The runner makes local copies and leaves system cache settings alone.
+--cold discards only the private source data pages, verifies their absence
+with mincore, and leaves metadata, device and destination caches alone.
+Requires strace with --seccomp-bpf, --kill-on-exit and delay injection, plus
+/proc. Use a static binary for read delays. Never mix syscall delays with
+claims about real storage latency. A write delay holds the successful rename
+reply. First output approximates the first completed final rename. The middle
+half can be a single burst. Elapsed includes tracing through coordinator exit
+entry. wall_us includes an additional 80 ms exit pause for VmHWM. CPU is
+cumulative at the last --stats sample per process. Observed workers include
+parked workers. Multi-copy cases use isolated history and restore the original
+destination, so an unchanged tree cannot turn a repeat into a no-op.
+
+Results are descriptive. The best fixed count minimizes median elapsed time
+per case and copy. Cross-fit selects that count on odd rounds and scores it on
+even rounds, then vice versa. A long job takes at least 10 s at the best fixed
+count. Inspect individual paired runs, the fixed controls and the spread before
+attributing a slowdown. Repeating an unjittered simulation adds no independent
+evidence. Keep outputs private under target/.
+"""
+import argparse
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+import tuner_cases
+import tuner_copy
+import tuner_report
+from tooling import ForwardSignals, ToolError, output, report_errors, sha256_file
+
+ROOT = Path(__file__).resolve().parents[1]
+TUNE = ROOT / "crates/syq-tune/src"
+
+
+def fingerprint(paths):
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
+        digest.update(bytes.fromhex(sha256_file(path)))
+    return digest.hexdigest()
+
+
+def plan(args):
+    if not (1 <= args.limit <= 256 and 1 <= args.rounds <= 1000
+            and 1 <= args.samples <= 10000 and 0 <= args.seed < 2**63):
+        raise ToolError("out of range seed, rounds, samples or worker limit")
+    real = args.mode == "copy"
+    selected = "calibration" if real else args.suite
+    cases = tuner_cases.suite(selected, args.samples, args.seed)
+    if args.case:
+        for name in args.case:
+            if name not in cases:
+                raise ToolError(f"unknown case {name}, choose from {', '.join(cases)}")
+        cases = {name: cases[name] for name in args.case}
+    if not real:
+        cases = {name: list(map(tuner_cases.simulated, copies)) for name, copies in cases.items()}
+    default = [16, 32, 64, 128, 256] if real else [1, 4, 8, 16, 32, 64, 128, 256]
+    workers = sorted(args.workers or {min(w, args.limit) for w in default})
+    if workers[0] < 1 or workers[-1] > args.limit or len(workers) != len(set(workers)):
+        raise ToolError("worker counts must be distinct and within the limit")
+    return dict(cases=cases, limit=args.limit, workers=workers, suite=selected,
+                seeds=list(range(args.seed, args.seed + args.rounds)))
+
+
+def trials(plan):
+    for name, copies in plan["cases"].items():
+        for seed in plan["seeds"]:
+            yield dict(case=name, copies=copies, seed=seed, limit=plan["limit"], fixed=plan["workers"])
+
+
+def simulate(directory, config, log):
+    children = ForwardSignals()
+    for chunk, batch in enumerate(itertools.batched(trials(config), 64)):
+        # Keep each nextest invocation independently bounded. No history is
+        # shared across rows of the input, even within a chunk.
+        plan_path = directory / f"part-{chunk}.ndjson"
+        with plan_path.open("x") as stream:
+            for trial in batch:
+                print(json.dumps(trial), file=stream)
+        print(f"Simulating part {chunk+1}, {len(batch)} matched trials", flush=True)
+        status, _ = children.run(
+            "cargo", "nextest", "run", "--locked", "-p", "syq-tune", "--lib",
+            "--run-ignored", "only", "-E", "test(=sim::batches::driver::evaluate)",
+            cwd=ROOT, env=dict(os.environ, SYQ_TUNER_PLAN=str(plan_path)))
+        if status:
+            raise ToolError(f"simulation failed in {plan_path}")
+        with plan_path.with_suffix(".results").open() as rows:
+            for line in rows:
+                print(json.dumps(dict(json.loads(line), variant="candidate")), file=log)
+        log.flush()
+
+
+def copies(args, config, binaries, log):
+    def interrupted(signum, frame):
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupted)
+    for t in trials(config):
+        # A matched block has the same fixtures, CPUs and ceilings. Reverse
+        # successive blocks to counterbalance order within each pair of seeds.
+        order = list(itertools.product(binaries, [0, *t["fixed"]]))
+        offset = t["seed"] - args.seed
+        random.Random(args.seed + offset // 2).shuffle(order)
+        if offset % 2:
+            order.reverse()
+        for variant, workers in order:
+            with tempfile.TemporaryDirectory(dir=args.scratch) as root:
+                history = Path(root).resolve() / "history.sqlite" if len(t["copies"]) > 1 else None
+                for index, spec in enumerate(t["copies"], 1):
+                    print(f"{t['case']} seed {t['seed']} copy {index} {variant} "
+                          f"{workers or 'auto'}", flush=True)
+                    metrics = tuner_copy.copy(binaries[variant], spec, t["seed"], workers,
+                                              args.limit, args.scratch, args.timeout, history, index, args.cold)
+                    row = dict(case=t["case"], seed=t["seed"], copy=index,
+                               workers=workers, variant=variant, metrics=metrics)
+                    print(json.dumps(row), file=log, flush=True)
+
+
+def run(args):
+    config = plan(args)
+    real = args.mode == "copy"
+    evaluator = [Path(__file__).resolve(), Path(tuner_cases.__file__)]
+    if real:
+        if platform.system() != "Linux" or args.timeout < 1:
+            raise ToolError("copy requires Linux and a positive timeout")
+        binaries = {"candidate": args.binary.resolve(strict=True)}
+        if args.baseline:
+            binaries["baseline"] = args.baseline.resolve(strict=True)
+        if not args.scratch.is_dir() or not shutil.which("strace"):
+            raise ToolError("copy requires a scratch directory and strace")
+        evaluator.append(Path(tuner_copy.__file__))
+        environment = dict(kernel=platform.release(), cpus=sorted(os.sched_getaffinity(0)),
+                           machine=platform.machine(), cold=args.cold,
+                           scratch_device=args.scratch.stat().st_dev, timeout=args.timeout,
+                           strace=output("strace", "--version").splitlines()[0])
+        def sources():
+            return {key: sha256_file(path) for key, path in binaries.items()}
+    else:
+        evaluator += [TUNE / "sim.rs", *(TUNE / "sim").rglob("*.rs")]
+        environment = dict(rustc=output("rustc", "-V").strip())
+        def sources():
+            return {"candidate": fingerprint(TUNE.rglob("*.rs"))}
+    directory = args.directory.resolve()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    metadata = dict(schema=1, mode=args.mode, plan=config, environment=environment,
+                    revision=output("git", "rev-parse", "HEAD", cwd=ROOT).strip(),
+                    dirty=bool(output("git", "status", "--porcelain", cwd=ROOT)),
+                    sources=sources(), evaluator=fingerprint(evaluator))
+    with (directory / "manifest.json").open("x") as stream:
+        json.dump(metadata, stream, indent=2)
+    with (directory / "runs.ndjson").open("x") as log:
+        if real:
+            copies(args, config, binaries, log)
+        else:
+            simulate(directory, config, log)
+    if sources() != metadata["sources"] or fingerprint(evaluator) != metadata["evaluator"]:
+        raise ToolError("inputs changed during the evaluation")
+    summary = tuner_report.report(directory, writing=True)
+    with (directory / "summary.json").open("x") as stream:
+        json.dump(summary, stream, indent=2)
+    (directory / "complete").touch(exist_ok=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    for mode in ("simulate", "copy", "report"):
+        p = modes.add_parser(mode)
+        p.add_argument("directory", type=Path, help="result directory (must be new except for report)")
+        if mode == "report":
+            p.add_argument("--baseline", type=Path, help="matching single-variant result directory")
+            p.add_argument("--json", action="store_true", help="print the full paired summary")
+            continue
+        p.add_argument("--case", nargs="+", help="limit to these case names")
+        p.add_argument("--seed", type=int, default=1)
+        p.add_argument("--rounds", type=int, default=3 if mode == "copy" else 7)
+        p.add_argument("--limit", type=int, default=256, help="automatic worker ceiling")
+        p.add_argument("--workers", type=int, nargs="+", help="fixed counts to compare within the ceiling")
+        if mode == "copy":
+            p.add_argument("--binary", type=Path, required=True, help="candidate syq executable")
+            p.add_argument("--baseline", type=Path, help="baseline syq executable to interleave")
+            p.add_argument("--scratch", type=Path, required=True, help="existing local scratch directory")
+            p.add_argument("--cold", action="store_true", help="evict and check source data pages")
+            p.add_argument("--timeout", type=int, default=180, help="seconds per timed copy")
+            p.set_defaults(samples=1)
+        else:
+            p.add_argument("--suite", choices=["smoke", "calibration", "matrix", "holdout", "random"],
+                           default="smoke")
+            p.add_argument("--samples", type=int, default=100, help="number of random workload shapes")
+    args = parser.parse_args()
+    try:
+        if args.mode == "report":
+            summary = tuner_report.report(args.directory, args.baseline, display=not args.json)
+            if args.json:
+                print(json.dumps(summary, indent=2))
+        else:
+            run(args)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        raise ToolError(str(error)) from error
+
+
+if __name__ == "__main__":
+    sys.exit(report_errors(main))

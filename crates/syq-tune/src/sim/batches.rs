@@ -177,6 +177,17 @@ impl Worker {
     }
 }
 
+// One output can come from an already queued write. Also measure progress
+// through the next 256 publications, with missing values for short tails.
+#[derive(Default, Debug, Serialize, PartialEq)]
+struct Recovery {
+    at_us: u64,
+    first_us: Option<u64>,
+    next_256_us: Option<u64>,
+    #[serde(skip)]
+    files: usize,
+}
+
 #[derive(Default, Debug, Serialize, PartialEq)]
 struct Outcome {
     elapsed_us: u64,
@@ -195,8 +206,7 @@ struct Outcome {
     peak_read_queue: usize,
     peak_write_queue: usize,
     peak_unacknowledged: usize,
-    // Time to the next output following each capacity change or stall end.
-    resume_us: Vec<Option<u64>>,
+    recovery: Vec<Recovery>,
 }
 
 struct Transfer {
@@ -242,7 +252,16 @@ impl Transfer {
         if let Some((at, _)) = spec.change {
             events.push(Reverse((at.max(now), Event::Resize)));
         }
-        let resume_us = vec![None; spec.stalls.len() + usize::from(spec.change.is_some())];
+        let recovery = spec
+            .stalls
+            .iter()
+            .map(|&(_, end)| end)
+            .chain(spec.change.map(|(at, _)| at))
+            .map(|at_us| Recovery {
+                at_us,
+                ..Recovery::default()
+            })
+            .collect();
         Self {
             batch_start: spec.update(),
             read: Pool::new(spec.read_slots),
@@ -267,7 +286,7 @@ impl Transfer {
             initial_receipt: false,
             outcome: Outcome {
                 learned,
-                resume_us,
+                recovery,
                 ..Outcome::default()
             },
         }
@@ -446,15 +465,13 @@ impl Transfer {
             self.outcome.p75_us = self.now;
         }
         self.outcome.last_us = self.now;
-        let changes = self
-            .spec
-            .stalls
-            .iter()
-            .map(|&(_, end)| end)
-            .chain(self.spec.change.map(|(at, _)| at));
-        for (resume, at) in self.outcome.resume_us.iter_mut().zip(changes) {
-            if self.now >= at {
-                resume.get_or_insert(self.now - at);
+        for event in &mut self.outcome.recovery {
+            if self.now >= event.at_us && event.files < 256 {
+                event.files += 1;
+                event.first_us.get_or_insert(self.now - event.at_us);
+                if event.files == 256 {
+                    event.next_256_us = Some(self.now - event.at_us);
+                }
             }
         }
 

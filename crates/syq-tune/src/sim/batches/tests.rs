@@ -100,8 +100,10 @@ fn seeded_stragglers_stalls_and_capacity_change_replay_exactly() {
     assert_eq!(result, run(&s, 82, 0, 64, None));
     assert_ne!(result, run(&s, 83, 0, 64, None));
     assert!(result.peak_read_queue > 0);
-    assert_eq!(result.resume_us.len(), 3);
-    assert!(result.resume_us.iter().all(Option::is_some));
+    assert_eq!(result.recovery.len(), 3);
+    for event in &result.recovery {
+        assert!(event.next_256_us.unwrap() >= event.first_us.unwrap());
+    }
     // A one-file-at-a-time reader serves no work during either interruption.
     s.jitter_pct = 0;
     s.straggler_every = 0;
