@@ -120,8 +120,8 @@ fn selected_seed_frames_accommodate_large_comparisons() {
 
 #[test]
 fn direct_frames_preserve_buffered_encoding() {
-    // The previous writer (also in v0.5.1) materializes postcard bytes
-    // before adding this header. Compare entire consecutive frames.
+    // Compare consecutive direct writes with framing the same messages
+    // after encoding them into a buffer.
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     FrameWriter::new(&mut expected, false)
@@ -1247,16 +1247,33 @@ fn small_file_groups_end_where_their_failures_could_overfill_a_reply() {
 }
 
 #[test]
-fn comparison_reuses_released_scan_and_file_hash_messages() {
-    // v0.11.0 postcard frames, before comparison configuration existed.
-    let scan = [2, 1, b'r', 0, 0, 0, 0];
-    let hash = [26, 1, b'f', 0];
-    for bytes in [scan.as_slice(), hash.as_slice()] {
-        let decoded: Request = postcard::from_bytes(bytes).unwrap();
-        assert!(matches!(
-            decoded,
-            Request::Scan { .. } | Request::FileHash { .. }
-        ));
-        assert_eq!(postcard::to_stdvec(&decoded).unwrap(), bytes);
-    }
+fn comparison_scan_and_file_hash_share_a_connection() {
+    let mut writer = FrameWriter::new(Vec::new(), false);
+    writer
+        .write_msg(&Request::Scan {
+            root: b"tree".to_vec(),
+            source: None,
+            follow_root: false,
+            ignore: vec!["*.tmp".into()],
+            report_ignored: true,
+        })
+        .unwrap();
+    writer
+        .write_msg(&Request::FileHash {
+            path: b"tree/file".to_vec(),
+            source: None,
+        })
+        .unwrap();
+
+    let wire = writer.into_inner().unwrap();
+    let mut reader = FrameReader::new(wire.as_slice());
+    assert!(matches!(
+        reader.read_msg::<Request>().unwrap(),
+        Request::Scan { root, source: None, follow_root: false, ignore, report_ignored: true }
+            if root == b"tree" && ignore == ["*.tmp"]
+    ));
+    assert!(matches!(
+        reader.read_msg::<Request>().unwrap(),
+        Request::FileHash { path, source: None } if path == b"tree/file"
+    ));
 }

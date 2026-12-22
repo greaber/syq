@@ -7394,8 +7394,8 @@ fn activate_control_destination(
     }
 }
 
-/// Pipeline the existing v0.3.2 requests: selection and capacity inspection
-/// are read-only, and anchoring registers a descriptor without changing files.
+/// These requests can be pipelined because selection and capacity inspection
+/// are read-only and anchoring registers a descriptor without changing files.
 /// The receiver checks the observed inode before issuing the worker ticket.
 fn prepare_existing_destination(
     conn: &mut dyn Conn,

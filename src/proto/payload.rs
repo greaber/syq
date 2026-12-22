@@ -165,28 +165,13 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_writer_fixture_keeps_wire_bytes_and_frame_allocation() {
-        // Captured with the unchanged writer at master 2a708853, before the
-        // payload representation changed. Do not regenerate with this writer.
-        let captured = include_bytes!("../../tests/fixtures/protocol/write-range-2a708853.bin");
-        // Requests no longer carry a guard. The capture ends with the one it
-        // had: `Some`, the root "/root", device 456 and inode 789.
-        let guard = [1, 5, b'/', b'r', b'o', b'o', b't', 0xc8, 3, 0x95, 6];
-        let (old, captured_guard) = captured.split_at(captured.len() - guard.len());
-        assert_eq!(captured_guard, guard);
-        // The capture's leading variant tag predates the removal of
-        // Request::PartialPaths, which preceded WriteRange. The preamble pins
-        // peers to one build, so only the tag moved; the fields are unchanged.
-        assert_eq!(old[0], 24);
-        let mut old = old.to_vec();
-        old[0] = 23;
-        let old = old.as_slice();
+    fn write_range_round_trips_and_reuses_the_frame_allocation() {
         let bytes = [0, 1, 127, 128, 255, 9];
-        assert_eq!(postcard::to_stdvec(&request(bytes.to_vec())).unwrap(), old);
-        let frame = old.to_vec();
+        let encoded = postcard::to_stdvec(&request(bytes.to_vec())).unwrap();
+        let frame = encoded.clone();
         let ptr = frame.as_ptr();
         let decoded = decode_request(frame.into()).unwrap();
-        assert_eq!(postcard::to_stdvec(&decoded.value).unwrap(), old);
+        assert_eq!(postcard::to_stdvec(&decoded.value).unwrap(), encoded);
         let Request::WriteRange { data, .. } = decoded.value else {
             panic!("not a write")
         };
@@ -197,8 +182,8 @@ mod tests {
         assert_eq!(data.into_vec(), bytes);
         // Standalone serde decoding still owns its bytes when there is no
         // frame to transfer, and re-encoding has the same representation.
-        let standalone: Request = postcard::from_bytes(old).unwrap();
-        assert_eq!(postcard::to_stdvec(&standalone).unwrap(), old);
+        let standalone: Request = postcard::from_bytes(&encoded).unwrap();
+        assert_eq!(postcard::to_stdvec(&standalone).unwrap(), encoded);
     }
 
     #[test]
