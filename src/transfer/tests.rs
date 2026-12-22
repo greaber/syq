@@ -4200,24 +4200,29 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
         ..plain
     };
     let channels = SshChannels::default();
-    assert!(!channels.can_share_update(8, 8, 1, plain));
+    assert!(!channels.can_share_update(8, 8, 1, 0, plain));
     for (micros, share) in [(29_999, false), (30_000, true)] {
         let channels = SshChannels::default();
         channels
             .setup
             .set(std::time::Duration::from_micros(micros))
             .unwrap();
-        assert_eq!(channels.can_share_update(8, 8, 512 << 10, plain), share);
+        assert_eq!(channels.can_share_update(8, 8, 512 << 10, 0, plain), share);
         assert_eq!(
-            channels.can_share_update(8, STREAMING_START_FILES - 1, 1, plain),
+            channels.can_share_update(8, STREAMING_START_FILES - 1, 1, 1, plain),
             share
         );
-        assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, plain));
-        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, plain));
-        assert!(!channels.can_share_update(8, 7, 1, plain));
-        assert!(!channels.can_share_update(2, 8, 1, plain));
-        assert!(!channels.can_share_update(8, 8, 1, xattrs));
-        assert!(!channels.can_share_update(8, 8, 1, acls));
+        assert_eq!(
+            channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES, plain),
+            share
+        );
+        assert!(!channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES + 1, plain));
+        assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, 0, plain));
+        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, 0, plain));
+        assert!(!channels.can_share_update(8, 7, 1, 0, plain));
+        assert!(!channels.can_share_update(2, 8, 1, 0, plain));
+        assert!(!channels.can_share_update(8, 8, 1, 0, xattrs));
+        assert!(!channels.can_share_update(8, 8, 1, 0, acls));
     }
 }
 

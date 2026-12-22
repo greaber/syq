@@ -270,6 +270,7 @@ impl SshChannels {
         workers: usize,
         files: usize,
         bytes: u64,
+        remote_roots: usize,
         metadata: crate::inode_metadata::Selection,
     ) -> bool {
         // The first two workers already share. Opening more logins can
@@ -280,6 +281,9 @@ impl SshChannels {
         workers > 2
             && files >= workers
             && files < STREAMING_START_FILES
+            // Each download worker receives every registered source root,
+            // even for unchanged files. Keep that list to one startup batch.
+            && remote_roots <= STARTUP_BATCH_FILES
             && bytes <= 512 << 10
             && !metadata.acls
             && !metadata.xattrs
@@ -6430,6 +6434,7 @@ fn run_transfer(
                             initial,
                             file_jobs,
                             file_bytes,
+                            if opts.src_remote { srcs.len() } else { 0 },
                             opts.inode_preservation,
                         )
                         && !opts.delete
