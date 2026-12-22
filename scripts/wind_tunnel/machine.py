@@ -360,7 +360,7 @@ class Tunnel:
             path = WORK / "results" / f"{self._key(copy)}.json"
             if not self.real and path.exists():
                 results[index] = json.loads(path.read_text(encoding="utf-8"))
-            else:
+            if not final(results[index]):
                 missing.setdefault(path, []).append(index)
         if not missing:
             return results
@@ -383,8 +383,7 @@ class Tunnel:
                 result = future.result()
                 for index in indexes:
                     results[index] = result
-                # Something that went wrong once may not do so again.
-                if not self.real and (result.get("correct") or judge.stopped(result)):
+                if not self.real and final(result):
                     keep(result, path)
                 progress(done, len(missing), started, label)
         finally:
@@ -396,6 +395,12 @@ class Tunnel:
             pool.shutdown(cancel_futures=True)
             self.stopping = False
         return results
+
+
+def final(result):
+    """Whether a copy would only do the same again. One that went wrong may
+    not."""
+    return bool(result) and (result.get("correct") or judge.stopped(result))
 
 
 def free_megabytes():

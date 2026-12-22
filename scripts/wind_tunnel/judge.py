@@ -76,43 +76,54 @@ def stopped(result):
 
 
 def decisions(result):
-    """What the tuner did, in order, and why, whenever that was."""
+    """What the tuner did, in order, and why, whenever that was. None if the
+    copy could not tell."""
     trace = result.get("trace")
-    return trace and [trace["start"], *(step[1:] for step in trace["decisions"])]
+    return trace and [trace["start"], [count for _, count in trace["workers"]],
+                      [step[1:] for step in trace["decisions"]]]
 
 
 def compare(base, new):
     """How the new build's times relate to the base's, draw by draw."""
     before, after = seconds(base), seconds(new)
     ratios = [b / a for a, b in zip(before, after)]
-    ratio = typical(ratios)
-    moved = abs(typical(after) - typical(before))
-    slower = sum(r > 1 + RELATIVE / 2 for r in ratios)
-    faster = sum(r < 1 - RELATIVE / 2 for r in ratios)
-    most = len(ratios) * 2 / 3
-    lost = sum(b / a > LOST and b - a > SECONDS for a, b in zip(before, after))
+    ends = [(stopped(a), stopped(b)) for a, b in zip(base, new)]
+    paths = [(decisions(a), decisions(b)) for a, b in zip(base, new)]
+    out = {"ratios": ratios, "worst": max(ratios), "newly_stopped": (False, True) in ends,
+           "no_longer_stopped": (True, False) in ends, "still_stopped": (True, True) in ends,
+           # Whether the tuner did anything else, if that is known.
+           "acted": True if any(a != b for a, b in paths if a and b)
+                    else None if any(None in pair for pair in paths) else False}
+    # Equal times say nothing where both ran into the limit.
+    pairs = [pair for pair, end in zip(zip(before, after), ends) if end != (True, True)]
+    if not pairs:
+        return out | {"verdict": "unfinished", "ratio": 1.0, "lost": 0}
+    ratio = typical([b / a for a, b in pairs])
+    moved = abs(typical([b for _, b in pairs]) - typical([a for a, _ in pairs]))
+    slower = sum(b / a > 1 + RELATIVE / 2 for a, b in pairs)
+    faster = sum(b / a < 1 - RELATIVE / 2 for a, b in pairs)
+    most = len(pairs) * 2 / 3
+    lost = sum(b / a > LOST and b - a > SECONDS for a, b in pairs)
     slowed = ratio > 1 + RELATIVE and moved > SECONDS
-    ends = {(stopped(a), stopped(b)) for a, b in zip(base, new)}
-    if (False, True) in ends:
+    if out["newly_stopped"] or slowed and slower >= most:
         verdict = "worse"
-    elif (True, True) in ends:
-        # Equal times would say nothing here but that both hit the limit.
-        verdict = "unfinished"
-    elif slowed and slower >= most:
-        verdict = "worse"
-    elif any(b - a > SECONDS and b / a > 1.25 for a, b in zip(before, after)):
+    elif any(b - a > SECONDS and b / a > 1.25 for a, b in pairs):
         # Whatever the others gained, one draw lost a lot.
         verdict = "mixed"
-    elif (True, False) in ends or (ratio < 1 / (1 + RELATIVE) and moved > SECONDS
-                                   and faster >= most):
+    elif out["no_longer_stopped"] or (ratio < 1 / (1 + RELATIVE) and moved > SECONDS
+                                      and faster >= most):
         verdict = "better"
     elif slowed or lost:
         # However the draws even out, a loss in some of them is not nothing.
         verdict = "mixed"
     else:
         verdict = "same"
-    return {"verdict": verdict, "ratio": ratio, "worst": max(ratios), "ratios": ratios,
-            "lost": lost, "acted": any(decisions(a) != decisions(b) for a, b in zip(base, new))}
+    return out | {"verdict": verdict, "ratio": ratio, "lost": lost}
+
+
+def loses(change):
+    """Whether a change is slower anywhere, even if it is faster on the whole."""
+    return change["verdict"] in LOSSES or change["lost"] > 0
 
 
 def arrived_by(result, at):

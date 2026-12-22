@@ -140,13 +140,13 @@ def scout(runs, options):
     quiet, simulated = [], True
     try:
         tried = simulator.scout((runs.base, runs.new), options.scout)
-        quiet = cases(name for name in tried if tried[name]["verdict"] not in judge.LOSSES)
+        quiet = cases(name for name in tried if not judge.loses(tried[name]))
     except ToolError as error:
         print(f"The simulator cannot scout this change: {error}\n")
         simulated = False
         some = [simulator.find(f"random-{number}") for number in range(1, options.width + 1)]
         tried = evaluate.changes(runs, some, 1)
-    worst = cases(sorted((name for name in tried if tried[name]["verdict"] in judge.LOSSES),
+    worst = cases(sorted((name for name in tried if judge.loses(tried[name])),
                          key=lambda name: -tried[name]["worst"]))
     print(report.scouted(tried, simulated, worst, quiet, evaluate.changes(runs, worst + quiet, 3),
                          runs) + "\n", flush=True)

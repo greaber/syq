@@ -27,10 +27,9 @@ def lasted(summary):
     return text if summary["stopped"] == draws else f"{text} in {summary['stopped']} of {draws}"
 
 
-def in_words(change, before=0, after=0):
-    """A verdict from the judge. `before` and `after` say how many copies had
-    to be stopped. How many times as long one of those would have taken is not
-    known."""
+def in_words(change):
+    """A verdict from the judge. How many times as long a stopped copy would
+    have taken is not known."""
     draws, often = len(change["ratios"]), ""
     if 0 < change["lost"] < draws:
         often = f", over {judge.LOST - 1:.0%} slower in {change['lost']} of {draws} draws"
@@ -38,20 +37,16 @@ def in_words(change, before=0, after=0):
         return "no real difference"
     if change["verdict"] == "unfinished":
         return "stopped at the time limit both before and after"
+    if change["newly_stopped"]:
+        return "stopped at the time limit"
     if change["verdict"] == "mixed":
         return f"{times(change['worst'])} as long at worst{often}"
-    if change["verdict"] == "worse" and after:
-        return "stopped at the time limit"
-    if change["verdict"] == "better" and before:
-        return "no longer stopped at the time limit"
-    if change["verdict"] == "better":
-        return f"{times(1 / change['ratio'])} as fast{often}"
-    return f"{times(change['ratio'])} as long{often}"
-
-
-def verdict_on(entry, builds):
-    """In words, for one situation that the judge has seen."""
-    return in_words(entry["change"], *(entry["builds"][build]["stopped"] for build in builds))
+    if change["verdict"] == "worse":
+        return f"{times(change['ratio'])} as long{often}"
+    if change["no_longer_stopped"]:
+        less = "less often" if change["still_stopped"] else "no longer"
+        return f"{less} stopped at the time limit{often}"
+    return f"{times(1 / change['ratio'])} as fast{often}"
 
 
 def table(rows):
@@ -74,7 +69,7 @@ def changes(judged, base, new):
             parts.append(f"{heading} in {len(chosen)}\n  {names}")
             continue
         rows = [(entry["title"], lasted(entry["builds"][base]), "→", lasted(entry["builds"][new]),
-                 verdict_on(entry, (base, new))) for entry in chosen]
+                 in_words(entry["change"])) for entry in chosen]
         parts.append(f"{heading} in {len(chosen)}\n{table(rows)}")
     late = []
     for entry in judged:
@@ -90,11 +85,11 @@ def changes(judged, base, new):
 
 def exercised(judged):
     """Whether the situations put the change to the test at all."""
-    acted = sum(entry["change"]["acted"] for entry in judged)
-    if acted:
-        return f"The tuner decided differently in {acted} of them."
-    if any(entry["change"]["verdict"] != "same" for entry in judged):
-        return "The tuner decided alike in all of them."
+    acted = [entry["change"]["acted"] for entry in judged]
+    if True in acted:
+        return f"The tuner decided differently in {acted.count(True)} of them."
+    if None in acted or any(entry["change"]["verdict"] != "same" for entry in judged):
+        return "The tuner was not seen to decide differently in any of them."
     return ("The tuner decided alike in all of them and none took longer or shorter, so they say "
             "nothing about this change.")
 
@@ -155,7 +150,7 @@ def page(judged, builds, about):
         for build in builds:
             entry["builds"][build]["took"] = lasted(entry["builds"][build])
     data = {"headline": title, "about": about, "builds": builds, "limit": situations.LIMIT_S,
-            "situations": [entry | {"verdict": verdict_on(entry, builds) if "change" in entry
+            "situations": [entry | {"verdict": in_words(entry["change"]) if "change" in entry
                                     else ""} for entry in judged],
             "causes": [(text, *(one["lost"][cause] for one in found))
                        for cause, text in judge.CAUSES.items()]}
@@ -167,14 +162,13 @@ def closer(chosen, changes, runs, tried=None):
     """Real copies of the simulator's situations, beside what it said."""
     rows = []
     for situation in chosen:
-        before, after = (judge.summary(runs.of(situation, build))
+        before, after = (lasted(judge.summary(runs.of(situation, build)))
                          for build in (runs.base, runs.new))
-        row = (situation.name, lasted(before), "→", lasted(after),
-               in_words(changes[situation.name], before["stopped"], after["stopped"]))
+        row = (situation.name, before, "→", after, in_words(changes[situation.name]))
         rows.append(row + ((f"simulator: {in_words(tried[situation.name])}",) if tried else ()))
     return "\n".join([table(rows)] + [f"\n{situation.name}\n  {situation.sentence()}"
                                       for situation in chosen
-                                      if changes[situation.name]["verdict"] in judge.LOSSES])
+                                      if judge.loses(changes[situation.name])])
 
 
 def scouted(tried, simulated, worst, quiet, changes, runs):
@@ -187,8 +181,7 @@ def scouted(tried, simulated, worst, quiet, changes, runs):
         parts.append("Real copies of the worst of each kind:\n"
                      + closer(worst, changes, runs, tried if simulated else None))
     if quiet:
-        missed = [situation for situation in quiet
-                  if changes[situation.name]["verdict"] in judge.LOSSES]
+        missed = [situation for situation in quiet if judge.loses(changes[situation.name])]
         parts.append(f"Real copies of {len(quiet)} others, one of each kind, in which it saw no "
                      f"loss: slower in {len(missed) or 'none'}."
                      + ("\n" + closer(missed, changes, runs, tried) if missed else ""))
@@ -260,10 +253,9 @@ def predicted(chosen, virtual, real, builds):
             if situation.name not in runs:
                 cells.append("–")
                 continue
-            pair = [runs[situation.name][build] for build in builds]
-            change = judge.compare(*pair)
+            change = judge.compare(*(runs[situation.name][build] for build in builds))
             verdicts.append("lost" if change["verdict"] in judge.LOSSES else change["verdict"])
-            cells.append(in_words(change, *(judge.summary(results)["stopped"] for results in pair)))
+            cells.append(in_words(change))
         rows.append((situation.title, *cells))
         if len(verdicts) == 2:
             agree.append(verdicts[0] == verdicts[1])
@@ -272,7 +264,11 @@ def predicted(chosen, virtual, real, builds):
 
 
 def cost_words(results):
-    cpu, memory = ([statistics.median(judge.cost(result, role, what) for result in results)
+    """What copies cost, from those that lived to tell."""
+    told = [result for result in results if result["costs"]]
+    if not told:
+        return "–"
+    cpu, memory = ([statistics.median(judge.cost(result, role, what) for result in told)
                     for role in judge.ROLES] for what in ("cpu_s", "peak_kb"))
     return (f"{cpu[0]:.1f}+{cpu[1]:.1f} s, "
             f"{memory[0] / 1024:.0f}+{memory[1] / 1024:.0f} MB")

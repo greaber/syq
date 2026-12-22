@@ -204,31 +204,42 @@ class Judging(unittest.TestCase):
     def test_situations_that_do_not_reach_a_change_say_nothing_about_it(self):
         situation = situations.Situation("one", "One", {"files": 10})
 
-        def copy(*steps, at=1.0):
-            trace = {"start": "default", "transports": [], "workers": [[0, 8]],
+        def copy(*steps, at=1.0, start=8):
+            trace = {"start": "history", "transports": [], "workers": [[0, start]],
                      "decisions": [[at * place, *step] for place, step in enumerate(steps, 1)]}
             return result(10) | {"trace": trace}
-        runs = {count: [result(5)] for count in judge.FIXED} | {
-            "base": [copy(("probe_proposed", 16), ("probe_accepted", 16))]}
+        first = copy(("probe_proposed", 16), ("probe_accepted", 16))
+        runs = {count: [result(5)] for count in judge.FIXED} | {"base": [first]}
+        nothing = "say nothing about this change"
         for after, said in (
                 # The same decisions a little later are no others.
-                (copy(("probe_proposed", 16), ("probe_accepted", 16), at=1.01), "say nothing about"),
+                (copy(("probe_proposed", 16), ("probe_accepted", 16), at=1.01), nothing),
                 (copy(("probe_proposed", 16), ("probe_rejected", 16)), "decided differently in 1 of"),
+                (copy(("probe_proposed", 16), ("probe_accepted", 16), start=9), "differently in 1 of"),
                 # Something else than the tuner made this one slower.
-                (runs["base"][0] | {"elapsed_s": 12}, "decided alike in all of them.")):
+                (first | {"elapsed_s": 12}, "not seen to decide differently"),
+                # And this one cannot tell.
+                (result(10), "not seen to decide differently")):
             runs["new"] = [after]
             text = report.exercised([judge.judge(situation, runs, "base", "new")])
             self.assertIn(said, text)
-            self.assertEqual("say nothing" in said, "say nothing" in text)
+            self.assertEqual(said == nothing, nothing in text)
 
     def test_copies_that_never_end_are_never_called_no_difference(self):
-        done = result(10)
-        for before, after, verdict in (([STOPPED], [STOPPED], "unfinished"),
-                                       ([done, done, done], [done, done, STOPPED], "worse"),
-                                       ([STOPPED, STOPPED], [STOPPED, done], "unfinished"),
-                                       ([STOPPED, done], [STOPPED, STOPPED], "worse"),
-                                       ([done, done, STOPPED], [done, done, done], "better")):
-            self.assertEqual(judge.compare(before, after)["verdict"], verdict)
+        done, slow = result(10), result(20)
+        for before, after, verdict, words in (
+                ([STOPPED], [STOPPED], "unfinished", "stopped at the time limit both before and after"),
+                ([done] * 3, [done, done, STOPPED], "worse", "stopped at the time limit"),
+                ([STOPPED, done], [STOPPED, STOPPED], "worse", "stopped at the time limit"),
+                ([done, done, STOPPED], [done] * 3, "better", "no longer stopped at the time limit"),
+                ([STOPPED, STOPPED], [STOPPED, done], "better", "less often stopped at the time limit"),
+                # What did end still counts beside a draw that never does.
+                ([STOPPED, done, done], [STOPPED, slow, slow], "worse",
+                 "2.0× as long, over 10% slower in 2 of 3 draws"),
+                ([STOPPED, slow, slow], [STOPPED, done, done], "better", "2.0× as fast"),
+                ([STOPPED, done, done], [STOPPED, done, done], "same", "no real difference")):
+            change = judge.compare(before, after)
+            self.assertEqual((change["verdict"], report.in_words(change)), (verdict, words))
         situation = situations.Situation("steady", "Steady", {"files": 1000})
         runs = self.runs(steady_copy([(0, 32)])) | {"other": [STOPPED]}
         runs = {name: found * 2 for name, found in runs.items()}
@@ -250,7 +261,7 @@ class Judging(unittest.TestCase):
         runs |= {"one": [STOPPED, result(9)], "two": [result(4), STOPPED]}
         judged = [judge.judge(situation, runs, "one", "two")]
         self.assertIn("Slower in 1", report.changes(judged, "one", "two"))
-        self.assertEqual(report.verdict_on(judged[0], ["one", "two"]), "stopped at the time limit")
+        self.assertEqual(report.in_words(judged[0]["change"]), "stopped at the time limit")
 
     def test_judging_and_reporting_cover_a_whole_comparison(self):
         situation = situations.Situation("steady", "Steady", {"files": 1000})
@@ -292,9 +303,13 @@ class Judging(unittest.TestCase):
         self.assertIn("1.05 times as long as virtual ones in the middle, from 1.00 to 1.10", text)
         self.assertIn("2.0+1.0 s, 2+1 MB", text)
         self.assertNotIn("Versions differ", text)
+        real["steady"]["build"] = [STOPPED, STOPPED, result(11) | {"costs": costs}]
+        text = report.reality(chosen, virtual, real, ["build"], {"steady": 8}, ("6.18.70", "6.18.2"))
+        self.assertRegex(text, r"Steady +2\.0\+1\.0 s, 2\+1 MB")
         real["steady"]["build"] = [STOPPED]
         text = report.reality(chosen, virtual, real, ["build"], {"steady": 8}, ("6.18.70", "7.2.7"))
         self.assertIn("10.0 s, over 3000 s", text)
+        self.assertRegex(text, r"Steady +– ")
         self.assertIn("1.00 times as long as virtual ones", text)
         self.assertIn("Versions differ", text)
 
@@ -832,8 +847,12 @@ class Simulator(unittest.TestCase):
         self.assertNotIn("simulator:", text)
 
     def test_what_the_simulator_does_not_flag_is_checked_too(self):
-        tried = {f"sim:random-{number}": judge.compare([result(10)] * 3, [result(
-            20 if number in (1, 2) else 10)] * 3) for number in range(1, 40)}
+        def took(number):
+            # Case 2 is faster on the whole, and still slower in one round.
+            return {1: [20] * 3, 2: [8, 8, 12]}.get(number, [10] * 3)
+        tried = {f"sim:random-{number}": judge.compare(
+            [result(10)] * 3, [result(time) for time in took(number)]) for number in range(1, 40)}
+        self.assertEqual(tried["sim:random-2"]["verdict"], "better")
         flagged = simulator.different(map(simulator.find, ("random-1", "random-2")))
         others = simulator.different(simulator.find(f"random-{number}") for number in range(3, 40))
         text, ran = self.scouting({others[1].name: [15] * 9}, return_value=tried)
@@ -862,6 +881,10 @@ class Builds(unittest.TestCase):
                     for _ in range(2):
                         self.assertEqual(tunnel.run(copies), [outcome])
                 self.assertEqual(ran.call_count, 1 if kept else 2, msg=outcome)
+                machine.keep(outcome, Path(directory) / "results" / f"{tunnel._key(copies[0])}.json")
+                with (mock.patch.object(tunnel, "_run", return_value=result(3)) as ran,
+                      mock.patch.object(machine, "progress")):
+                    self.assertEqual(tunnel.run(copies), [outcome if kept else result(3)])
                 for path in Path(directory).rglob("*.json"):
                     path.unlink()
 
