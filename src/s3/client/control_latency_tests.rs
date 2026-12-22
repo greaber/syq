@@ -226,7 +226,13 @@ async fn latency_leaves_out_the_wait_for_a_signature() {
 
 #[tokio::test(start_paused = true)]
 async fn only_a_first_attempt_under_the_new_limit_confirms_download_pressure() {
-    use crate::s3::{outage::Outage, tuning::Budget};
+    use crate::s3::{
+        outage::Outage,
+        tuning::{
+            Budget,
+            DownloadAttempt::{First, Retry},
+        },
+    };
     use std::sync::atomic::Ordering;
 
     #[derive(Debug)]
@@ -267,9 +273,14 @@ async fn only_a_first_attempt_under_the_new_limit_confirms_download_pressure() {
         old.push(budget.acquire().await);
     }
     for slot in &old {
-        outage.throttled_attempt(Some(slot.generation()));
+        outage.throttled_attempt(Some(First(slot.generation())));
     }
-    old.truncate(12);
+    old.truncate(10);
+    let mut spare = Vec::new();
+    for _ in 0..4 {
+        spare.push(budget.acquire().await);
+    }
+    let second = budget.acquire().await;
     let get = || client.get_object().bucket("bucket").key("item").send();
     let first = budget.acquire().await;
     assert!(initial_get(&first, get()).await.is_err());
@@ -278,10 +289,15 @@ async fn only_a_first_attempt_under_the_new_limit_confirms_download_pressure() {
     // An untagged SDK operation in this same task cannot inherit the tag.
     assert!(get().await.is_err());
     assert_eq!(budget.limit(), 16);
-    let second = budget.acquire().await;
+    for slot in &old[..2] {
+        outage.throttled_attempt(Some(Retry(slot.generation())));
+    }
+    assert_eq!(budget.limit(), 16);
     assert!(initial_get(&second, get()).await.is_err());
-    assert_eq!(outage.throttled_responses(), 37);
-    // The confirming wave is included until its permits are released.
-    drop((first, second));
-    assert_eq!(budget.limit(), 14);
+    assert_eq!(outage.throttled_responses(), 39);
+    assert_eq!(budget.limit(), 16);
+    outage.throttled_attempt(Some(Retry(old[2].generation())));
+    assert_eq!(budget.limit(), 16);
+    outage.throttled_attempt(Some(Retry(old[3].generation())));
+    assert_eq!(budget.limit(), 13);
 }
