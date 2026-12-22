@@ -59,11 +59,16 @@ impl Outage {
 
     /// A response asked the client to slow down, whether or not the request
     /// was then retried.
-    pub(crate) fn throttled(&self) {
+    pub(super) fn throttled_since(&self, started: Option<tokio::time::Instant>) {
         self.throttled.fetch_add(1, Relaxed);
         if let Some(requests) = self.requests.0.get().and_then(Weak::upgrade) {
-            requests.throttled();
+            requests.throttled_since(started);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn throttled(&self) {
+        self.throttled_since(None);
     }
 
     /// Lower `requests` as each throttling response arrives, rather than when
@@ -73,7 +78,6 @@ impl Outage {
     }
 
     /// How many responses have asked that so far.
-    #[cfg(test)]
     pub(crate) fn throttled_responses(&self) -> u64 {
         self.throttled.load(Relaxed)
     }

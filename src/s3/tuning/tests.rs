@@ -240,8 +240,9 @@ async fn renewed_refusals_leave_room_for_retries_after_a_large_burst() {
 
     // Twelve permits are still held through backoff. The four remaining
     // slots start turning over, and the service is still refusing requests.
+    tokio::time::advance(Duration::from_millis(1)).await;
     let new: Vec<_> = (0..4).map(|_| poll_permit(&budget, &mut cx)).collect();
-    outage.throttled();
+    outage.throttled_since(Some(new[0].started));
     assert_eq!(*limits.borrow_and_update(), 4);
     assert_eq!(budget.capacity(), 32);
     let mut waiting = Box::pin(budget.acquire());
@@ -275,6 +276,7 @@ async fn early_backoff_needs_a_full_burst_at_the_same_limit() {
             outage.throttled();
         }
         old.truncate(remaining);
+        tokio::time::advance(Duration::from_millis(1)).await;
         let new = poll_permit(&budget, &mut cx);
         if measured {
             budget.set_limit(12);
@@ -282,11 +284,32 @@ async fn early_backoff_needs_a_full_burst_at_the_same_limit() {
         // Even a single available slot does not justify cutting by more
         // than a factor of four. Later refusals cannot fill a short burst.
         for _ in 0..8 {
-            outage.throttled();
+            outage.throttled_since(Some(new.started));
             assert_eq!(budget.limit(), expected);
         }
         drop((old, new));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_responses_from_the_burst_cannot_cut_again_beside_fresh_work() {
+    let (budget, outage) = new_budget(None, Some(8));
+    let mut old = Vec::new();
+    for _ in 0..8 {
+        old.push(budget.acquire().await);
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for permit in &old[..4] {
+        outage.throttled_since(Some(permit.started));
+    }
+    // Three successes and two successful retries leave room for new work.
+    old.truncate(3);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let new = budget.acquire().await;
+    outage.throttled_since(Some(old[0].started));
+    assert_eq!(budget.limit(), 4);
+    drop(new);
+    let _next = budget.acquire().await;
 }
 
 #[tokio::test(start_paused = true)]

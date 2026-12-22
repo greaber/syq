@@ -23,8 +23,8 @@
 //!   halves as the response arrives, whether or not a window is open or the
 //!   request is then retried. Retries keep their permits. A burst normally
 //!   cuts once while the original requests drain. If enough refusals arrive
-//!   to fill the reduced limit before it can admit new work, and refusals
-//!   continue alongside new work, back off further to leave room for retries.
+//!   to fill the reduced limit before it can admit new work, and the service
+//!   refuses new work too, back off further to leave room for retries.
 //!
 //! A window starts only once nearly all requests admitted before the last
 //! change have finished, so a change is never judged by the requests that
@@ -529,7 +529,7 @@ struct State {
     /// Requests still in flight that were admitted before the last cut
     /// for throttling, including ones backing off before retrying.
     refused: usize,
-    /// Refusals while the original requests alone exceed the reduced limit.
+    /// Refusals while the original requests alone fill the reduced limit.
     burst: usize,
     /// The generation that cut started, and when.
     cut: (u64, Instant),
@@ -596,26 +596,30 @@ impl State {
     }
     /// The service asked for fewer requests. Returns the limit before and
     /// after a change.
-    fn throttled(&mut self, now: Instant) -> Option<(usize, usize)> {
+    fn throttled(&mut self, now: Instant, started: Option<Instant>) -> Option<(usize, usize)> {
         let limit = self.limit;
         let control = self.control.as_mut()?;
         // A single burst can keep all the original permits through backoff.
         // Count responses, including retries, only while new work cannot
-        // enter. A measured change makes this evidence stale.
+        // enter. A measured change makes this evidence stale. As before,
+        // a hung request cannot hold off another cut past UNCOVERED_WAIT.
         let mut available = limit;
         if self.refused > 0 && now < self.cut.1 + UNCOVERED_WAIT {
             if self.generation != self.cut.0 {
                 return None;
             }
-            if self.refused > limit {
+            if self.refused >= limit {
                 self.burst = (self.burst + 1).min(limit);
                 return None;
             }
-            if self.burst < limit || self.active == self.refused {
+            if self.burst < limit
+                || self.active == self.refused
+                || started.is_none_or(|t| t <= self.cut.1)
+            {
                 return None;
             }
-            // A full limit's worth of refusals followed by another with
-            // new work in flight: waiting for every retry can keep feeding
+            // A full limit's worth of refusals followed by a refusal of
+            // new work: waiting for every retry can keep feeding
             // new requests into a saturated service. Try the slots left
             // over by the old requests, at most one extra halving since
             // some of those requests may be slow rather than backing off.
@@ -627,7 +631,7 @@ impl State {
         // request the limit stays, and the next window starts afresh.
         self.changed(after, now);
         self.refused = self.active;
-        self.burst = usize::from(self.active > after);
+        self.burst = usize::from(self.active >= after);
         self.cut = (self.generation, now);
         (after != limit).then_some((limit, after))
     }
@@ -766,12 +770,16 @@ impl Budget {
     }
     /// A response asked the client to slow down (HTTP 429 or 503). Called as
     /// it arrives, while its request may still be retried.
-    pub fn throttled(&self) {
+    pub fn throttled_since(&self, started: Option<Instant>) {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         state.advance(now);
-        let change = state.throttled(now);
+        let change = state.throttled(now, started);
         self.publish(&state, change);
+    }
+    #[cfg(test)]
+    pub fn throttled(&self) {
+        self.throttled_since(None);
     }
     pub async fn acquire(self: &Arc<Self>) -> Permit {
         let mut permit = loop {

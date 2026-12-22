@@ -137,6 +137,54 @@ async fn latency_uses_individual_control_responses_and_ignores_errors_and_data()
     assert_eq!(control.fastest(), 1_000_000);
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_a_new_sdk_operation_confirms_throttling_after_a_burst() {
+    let budget = Arc::new(crate::s3::tuning::Budget::new(None, Some(8)));
+    let outage = Arc::new(crate::s3::outage::Outage::default());
+    outage.slow_down(&budget);
+    let client = Client::from_conf(
+        client(Arc::default())
+            .config()
+            .to_builder()
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(2)
+                    .with_use_static_exponential_base(true),
+            )
+            .interceptor(ObserveOutage(outage.clone()))
+            .build(),
+    );
+    let mut limits = budget.subscribe();
+    let mut old = Vec::new();
+    for _ in 0..4 {
+        old.push(budget.acquire().await);
+    }
+    let head = || client.head_object().bucket("bucket").key("503");
+    let retrying = tokio::spawn(head().send());
+    limits.changed().await.unwrap();
+    assert_eq!(*limits.borrow_and_update(), 4);
+    // Exactly four old permits fill the reduced limit through backoff.
+    for _ in 0..3 {
+        outage.throttled();
+    }
+    old.pop();
+    let _fresh = budget.acquire().await;
+    assert!(retrying.await.unwrap().is_err());
+    assert_eq!(outage.throttled_responses(), 5);
+    assert_eq!(budget.limit(), 4);
+    // A syq-managed retry is another SDK invocation on an old permit.
+    assert!(head()
+        .customize()
+        .config_override(without_sdk_retries())
+        .send()
+        .await
+        .is_err());
+    assert_eq!(outage.throttled_responses(), 6);
+    assert_eq!(budget.limit(), 4);
+    assert!(head().send().await.is_err());
+    assert_eq!(budget.limit(), 1);
+}
+
 /// How long the fake storage service takes to answer, and how long the fake
 /// authorizing machine takes to sign. The gap leaves room for a loaded runner.
 const STORAGE: Duration = Duration::from_millis(50);

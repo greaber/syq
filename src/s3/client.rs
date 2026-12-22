@@ -192,6 +192,11 @@ struct ControlStart(tokio::time::Instant);
 impl aws_smithy_types::config_bag::Storable for ControlStart {
     type Storer = aws_smithy_types::config_bag::StoreReplace<Self>;
 }
+#[derive(Debug)]
+struct OperationStart(tokio::time::Instant);
+impl aws_smithy_types::config_bag::Storable for OperationStart {
+    type Storer = aws_smithy_types::config_bag::StoreReplace<Self>;
+}
 /// Report each SDK-retried request's final outcome. Requests marked by
 /// `OwnRetries` are reported by syq's own retry loop instead.
 #[derive(Debug)]
@@ -200,16 +205,35 @@ impl Intercept for ObserveOutage {
     fn name(&self) -> &'static str {
         "SyqS3Outage"
     }
+    // Once per operation, before any SDK retries. Until the first refusal
+    // every operation belongs to the original burst, so skip the timestamp.
+    fn read_before_execution(
+        &self,
+        _: &BeforeSerializationInterceptorContextRef<'_>,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if self.0.throttled_responses() != 0 {
+            cfg.interceptor_state()
+                .store_put(OperationStart(tokio::time::Instant::now()));
+        }
+        Ok(())
+    }
     // Every attempt's response, including those that are then retried. S3
     // answers 503 when asked to slow down, and HEAD carries no error code.
     fn read_after_transmit(
         &self,
         context: &BeforeDeserializationInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         if matches!(context.response().status().as_u16(), 429 | 503) {
-            self.0.throttled();
+            // A retry by syq starts a separate SDK operation on an old
+            // permit. It cannot establish that new work was refused.
+            let started = cfg
+                .load::<OperationStart>()
+                .filter(|_| cfg.load::<OwnRetries>().is_none())
+                .map(|start| start.0);
+            self.0.throttled_since(started);
         }
         Ok(())
     }
