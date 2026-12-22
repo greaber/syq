@@ -620,6 +620,18 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// Only unfiltered, ordinary pulls use the source control connection
+    /// exclusively for scans between these roots. In particular a filter
+    /// can replace a whole scan with a stat of the root.
+    fn can_queue_scans(&self) -> bool {
+        self.src_remote
+            && !self.dst_remote
+            && !self.restricted_source
+            && self.ignore.is_empty()
+            && self.rsync_filter.is_none()
+            && self.source_removals.is_none()
+    }
+
     /// One file left after scanning an existing tree. Below two minimum
     /// shares, another login cannot steal work. The first two workers
     /// can normally share the control login, so give both a share of a
@@ -5816,16 +5828,37 @@ fn run_transfer(
             Err(e) => scan_err = Some(e),
         }
     }
+    // Read ahead only among named siblings. They cannot cover one
+    // another, and duplicate destination names were rejected up front.
+    let queue_scans = srcs.len() > 1 && opts.can_queue_scans() && {
+        let parent = parent_path(&srcs[0].path);
+        srcs.iter().all(|src| {
+            src.is_ssh_server()
+                && !src.follows_root(args.follows_native_source_paths())
+                && !src.copies_contents()
+                && !matches!(src.basename().as_slice(), b"" | b"." | b".." | b"/")
+                && parent_path(&src.path) == parent
+        })
+    };
     for (source_index, src) in srcs
         .iter()
         .filter(|_| args.files_from.is_none() && args.mapping.path.is_none())
         .enumerate()
     {
-        st.active_source = Some(
-            source_roots.get().expect("source roots registered")[source_index]
-                .selection
-                .clone(),
-        );
+        let roots = source_roots.get().expect("source roots registered");
+        if queue_scans && source_index.is_multiple_of(crate::server::REQUEST_QUEUE) {
+            let scans = srcs[source_index..]
+                .iter()
+                .zip(&roots[source_index..])
+                .take(crate::server::REQUEST_QUEUE)
+                .map(|(src, registered)| (src.path.clone(), registered.selection.clone()))
+                .collect();
+            if let Err(error) = src_ctl.queue_scans(scans) {
+                scan_err = Some(error);
+                break;
+            }
+        }
+        st.active_source = Some(roots[source_index].selection.clone());
         let src_root = src.path.clone();
         let contents = src.copies_contents();
         let follow_root = src.follows_root(args.follows_native_source_paths());

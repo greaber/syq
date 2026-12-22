@@ -20,6 +20,10 @@ use subtle::ConstantTimeEq;
 mod interfaces;
 use interfaces::{local_addrs, BoundFamilies};
 
+// A client can queue this many small scans without waiting for any
+// replies, even if the first scan alone fills the return pipe.
+pub(crate) const REQUEST_QUEUE: usize = 4;
+
 struct RequestReader {
     rx: Option<std::sync::mpsc::Receiver<io::Result<crate::wire_budget::Budgeted<Request>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -59,7 +63,7 @@ impl RequestReader {
         sweep: Option<SweepOnLoss>,
         budget: Arc<crate::wire_budget::ExpansionBudget>,
     ) -> std::io::Result<Self> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel(REQUEST_QUEUE);
         // Queued requests hold what decompression added to them, so a peer
         // cannot make them hold far more than it sent. A frame waiting for
         // room stops waiting when the server closes the connection, or when

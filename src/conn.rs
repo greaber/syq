@@ -255,6 +255,11 @@ pub trait Conn: Send {
     }
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
+    /// Start a short run of unfiltered scans. The caller must scan these
+    /// same registered roots next, in order, or abandon the connection.
+    fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+        Ok(())
+    }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
     /// Returns the number of ignored entries/subtrees.
@@ -514,6 +519,8 @@ enum Deferred {
 /// Requests sent without waiting for their replies.
 #[derive(Default)]
 struct DeferredReplies {
+    /// Streams consumed by scan_ahead, one ScanDone per registered root.
+    scans: VecDeque<(PathBytes, RegisteredPath)>,
     capacity: crate::resources::Capacity,
     /// Oldest first. Their replies precede any other.
     pending: std::collections::VecDeque<Deferred>,
@@ -1519,6 +1526,7 @@ impl Conn for RemoteConn {
     }
     fn send_recycling(&mut self, req: Request) -> Result<Option<Vec<u8>>> {
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(true));
+        anyhow::ensure!(self.deferred.scans.is_empty(), "unconsumed source scans");
         anyhow::ensure!(
             self.write_stream.is_none()
                 || matches!(
@@ -1765,6 +1773,35 @@ impl Conn for RemoteConn {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
     }
+    fn queue_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+        anyhow::ensure!(
+            self.deferred.scans.is_empty() && roots.len() <= crate::server::REQUEST_QUEUE,
+            "invalid source scan window"
+        );
+        // Avoid adding a wait for setup replies, or queuing large paths
+        // while the first scan can be blocked writing its reply.
+        if roots.len() < 2
+            || !self.deferred.pending.is_empty()
+            || roots
+                .iter()
+                .any(|(path, source)| path.len() + source.relative().len() > 64 * 1024)
+        {
+            return Ok(());
+        }
+        for (root, source) in &roots {
+            self.send(Request::Scan {
+                root: root.clone(),
+                source: Some(source.clone()),
+                follow_root: false,
+                ignore: Vec::new(),
+                report_ignored: false,
+            })?;
+        }
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
+        self.deferred.scans = roots.into();
+        Ok(())
+    }
     fn scan(
         &mut self,
         root: &[u8],
@@ -1801,13 +1838,25 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
-        self.send(Request::Scan {
-            root: root.to_vec(),
-            source: source.cloned(),
-            follow_root,
-            ignore: ignore.to_vec(),
-            report_ignored,
-        })?;
+        if let Some((path, selection)) = self.deferred.scans.front() {
+            anyhow::ensure!(
+                path == root
+                    && Some(selection) == source
+                    && !follow_root
+                    && ignore.is_empty()
+                    && !report_ignored,
+                "source scan does not match the queued selection"
+            );
+            self.deferred.scans.pop_front();
+        } else {
+            self.send(Request::Scan {
+                root: root.to_vec(),
+                source: source.cloned(),
+                follow_root,
+                ignore: ignore.to_vec(),
+                report_ignored,
+            })?;
+        }
         let matcher = crate::scan::build_ignore(ignore)?;
         let mut saw_root = false;
         let mut ignored_count = 0;

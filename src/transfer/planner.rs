@@ -1375,11 +1375,25 @@ impl Planner<'_> {
                             continue;
                         }
                     }
-                    for rel in current.subtrees {
+                    // A disjoint run cannot skip a later selection as a
+                    // result of completing an earlier one. The paths already
+                    // covered by previous chunks were removed above.
+                    let queue_scans = disjoint && self.opts.can_queue_scans();
+                    for (index, &rel) in current.subtrees.iter().enumerate() {
                         if FilesFromState::ancestors(rel)
                             .any(|ancestor| completed_subtrees.contains(ancestor))
                         {
                             continue;
+                        }
+                        if queue_scans && index.is_multiple_of(crate::server::REQUEST_QUEUE) {
+                            let scans = current.subtrees[index..]
+                                .iter()
+                                .take(crate::server::REQUEST_QUEUE)
+                                .map(|path| {
+                                    Ok((join(src_root, path), state.source_base.join(path)?))
+                                })
+                                .collect::<Result<_>>()?;
+                            src.queue_scans(scans)?;
                         }
                         self.scan_subtree(src, src_root, rel, dst_root, &mut state.emitted)?;
                         if self.collision {
