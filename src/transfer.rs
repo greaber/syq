@@ -629,6 +629,10 @@ impl Opts {
             && !self.restricted_source
             && self.ignore.is_empty()
             && self.rsync_filter.is_none()
+            && self.expressions.selection.is_none()
+            && self.expressions.update.is_none()
+            && self.min_size.is_none()
+            && self.max_size.is_none()
             && self.source_removals.is_none()
     }
 
@@ -5786,6 +5790,9 @@ fn run_transfer(
     let mut scan_err = None;
     let mut fresh_capacity_assessment = None;
     let mut dry_run_mappings = Vec::with_capacity(srcs.len());
+    // With a single fixed port, teardown must wait for the helper. An
+    // error must not leave it waiting on a later root's filesystem.
+    let read_ahead = opts.can_queue_scans() && !helpers_hold_the_only_tcp_port(tcp_ports);
     if let Some(mapping_entries) = mapping_entries {
         let src = &srcs[0];
         st.active_source = Some(
@@ -5811,11 +5818,14 @@ fn run_transfer(
             &mut *src_ctl,
             &src.path,
             &dst_root,
-            &args.selection.files_from_lines,
-            &args.selection.relative_directories,
+            (
+                &args.selection.files_from_lines,
+                &args.selection.relative_directories,
+            ),
             // -R walks the directories it keeps whenever -r is in effect,
             // as rsync does; --files-from only with an explicit -r.
             args.selection.recursive_explicit || (args.relative && args.recursive),
+            read_ahead,
         ) {
             Ok(()) => dry_run_mappings.push(DryRunMapping {
                 target: dst_root.clone(),
@@ -5830,7 +5840,7 @@ fn run_transfer(
     }
     // Read ahead only among named siblings. They cannot cover one
     // another, and duplicate destination names were rejected up front.
-    let queue_scans = srcs.len() > 1 && opts.can_queue_scans() && {
+    let queue_scans = srcs.len() > 1 && read_ahead && {
         let parent = parent_path(&srcs[0].path);
         srcs.iter().all(|src| {
             src.is_ssh_server()

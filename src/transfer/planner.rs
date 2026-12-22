@@ -993,9 +993,9 @@ impl Planner<'_> {
         src: &mut dyn Conn,
         src_root: &[u8],
         dst_root: &[u8],
-        lines: &'list [PathBytes],
-        directories: &'list [PathBytes],
+        (lines, directories): (&'list [PathBytes], &'list [PathBytes]),
         recurse: bool,
+        read_ahead: bool,
     ) -> Result<()> {
         use std::borrow::Cow;
         use std::collections::{HashMap, HashSet, VecDeque};
@@ -1378,7 +1378,8 @@ impl Planner<'_> {
                     // A disjoint run cannot skip a later selection as a
                     // result of completing an earlier one. The paths already
                     // covered by previous chunks were removed above.
-                    let queue_scans = disjoint && self.opts.can_queue_scans();
+                    // This disjointness check only covers the current chunk.
+                    let queue_scans = disjoint && read_ahead && lines.len() <= crate::scan::BATCH;
                     for (index, &rel) in current.subtrees.iter().enumerate() {
                         if FilesFromState::ancestors(rel)
                             .any(|ancestor| completed_subtrees.contains(ancestor))

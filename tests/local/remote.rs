@@ -135,6 +135,65 @@ fn pull_scans_queue_only_independent_selected_roots() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn pull_scans_keep_metadata_filters_and_long_lists_sequential() {
+    for filter in ["--min-size=100", "--max-size=1", "--files-from"] {
+        let t = Tmp::new();
+        for path in ["one/file", "two/file", "parent/child/file"] {
+            write(&t.path(&format!("src/{path}")), b"payload");
+        }
+        write(
+            &t.path("list"),
+            format!("{}one\ntwo\nparent\n", "parent/child\n".repeat(4096)).as_bytes(),
+        );
+        let mut command = confinement_remote_command(&t, false);
+        command.arg("-rt").arg("--dry-run").arg(filter);
+        if filter == "--files-from" {
+            command
+                .arg(t.s("list"))
+                .arg(format!("fake:{}/", t.s("src")));
+        } else {
+            command.args(["one", "two"].map(|p| format!("fake:{}/{}", t.s("src"), p)));
+        }
+        let out = command
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(!t.path("windows").exists(), "{filter}");
+    }
+    let t = Tmp::new();
+    for path in ["one/file", "two/file"] {
+        write(&t.path(&format!("src/{path}")), b"payload");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            "--from",
+            "fake",
+            "--where",
+            "src.size > 1B",
+            "--dry-run",
+        ])
+        .args(["src/one", "src/two"].map(|p| t.path(p)))
+        .args(["--into", &t.s("dst"), "--no-tcp", "--no-progress"])
+        .arg("--rsh")
+        .arg(fake_rsh(&t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(!t.path("windows").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn overlapping_pull_list_keeps_ordered_subtree_walks() {
     let t = Tmp::new();
     for path in [
