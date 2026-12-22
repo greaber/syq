@@ -60,7 +60,7 @@ Use these keys for `syq cp` or `syq mv` with S3 endpoints.
 | `s3-requests` | Automatic | 1–65536 simultaneous data requests across objects per service |
 | `s3-objects` | Automatic | 1–65536 objects in progress, including preparation and finalization |
 | `s3-parts-per-object` | Automatic | 1–1024 simultaneous parts or ranges per object |
-| `s3-part-size` | 16 MiB for uploads and copies between services, usually 8 MiB for downloads, 256 MiB for copies inside one service. Some providers and fast links use other sizes | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
+| `s3-part-size` | Up to 16 MiB for uploads and up to 8 MiB for most downloads, less when that divides a small copy more evenly; 16 MiB for copies between services, 256 MiB for copies inside one service. Some providers and fast links use other sizes | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
 
 This example allows four uploads at a time, with up to eight parts per
 object and sixteen simultaneous requests across all four uploads.
@@ -87,6 +87,13 @@ Larger parts take fewer requests. Smaller ones let one object use more
 requests at once and reduce how much data a failed request has to resend.
 Part size grows when needed to stay within S3's limit of 10,000 parts per
 upload. See [Retries](object-storage.md#retries).
+
+One object usually has at most 64 parts in progress. When only one to three
+large objects are being copied, they share up to 256 requests instead, as long
+as more requests keep making the copy faster. That can take a few hundred
+megabytes more memory. On Linux, syq allows the extra requests only within
+about an eighth of the available memory. Use
+`--resource-limits s3-parts-per-object=N` for a lower limit.
 
 On low-latency links, syq can split a single download between 64 and
 256 MiB into four balanced ranges. Above 256 MiB it can start more reads
