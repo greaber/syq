@@ -3766,3 +3766,40 @@ fn a_profile_is_kept_only_under_the_device_it_was_read_from() {
     assert_eq!(read, crate::fs_caps::profile(&directory));
     assert_eq!(root.known_profile(foreign), None);
 }
+
+/// A listing can stop and go on, or where a filesystem does not allow that,
+/// gives up a directory with too many entries and starts over.
+#[test]
+fn a_listing_stops_after_about_as_many_entries_as_asked_and_goes_on() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = Root::open(temporary.path()).unwrap();
+    let directory = root.open_directory(&relative(b"")).unwrap();
+    assert!(root.start_listing(&directory, 1).unwrap().is_finished());
+    // Names long enough to need several reads.
+    let names: Vec<_> = (0..3000).map(|index| format!("{index:0100}")).collect();
+    for name in &names {
+        File::create(temporary.path().join(name)).unwrap();
+    }
+    for whole in [false, true] {
+        crate::sys::refuse_partial_listings(whole);
+        for most in [1, 700, 2999, 3000, usize::MAX] {
+            let listing = root.start_listing(&directory, most).unwrap();
+            let count = listing.count();
+            if listing.is_finished() {
+                assert_eq!(count, names.len());
+                assert!(!whole || most >= names.len());
+            } else if whole || (cfg!(target_os = "macos") && count == 0) {
+                assert_eq!(count, 0);
+            } else {
+                assert!((most..=names.len()).contains(&count));
+            }
+            let mut entries = root.finish_listing(listing).unwrap();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let found = entries.iter().map(|entry| entry.name.as_slice());
+            assert!(found.eq(names.iter().map(String::as_bytes)));
+        }
+        let small = root.start_listing(&directory, 1).unwrap();
+        assert!(!small.is_finished());
+    }
+    crate::sys::refuse_partial_listings(false);
+}
