@@ -222,12 +222,17 @@ fn planned_ssh_channels(workers: usize, bytes: u64, step: u64) -> usize {
     limit - independent.min(limit.saturating_sub(2) as u64) as usize
 }
 
-/// Workers of a nearby update share one login up to this many bytes, and log
-/// in separately from there on. In virtual time over links of 2 to 28 ms,
-/// sharing 28 MiB was never slower and up to 23% faster, even when every byte
-/// was rewritten. With only some of the workers on the shared login, updates
-/// of 32 to 40 MiB took up to 43% longer than with none.
+/// The workers of an automatic update share one login up to this many bytes,
+/// and log in separately from there on. In virtual time over links of 2 to
+/// 200 ms, sharing 28 MiB was never slower, and smaller updates were up to 23%
+/// faster, even when every byte was rewritten. With only some of the workers
+/// on the shared login, updates of 32 to 40 MiB took up to 43% longer than
+/// with none.
 const SHARED_UPDATE_BYTES: u64 = 30 << 20;
+
+/// An update this small shares one login with any options, with a fixed
+/// worker count, and through a narrow TCP window.
+const SMALL_UPDATE_BYTES: u64 = 512 << 10;
 
 // One already-open control channel and the two ordinary startup channels.
 // Keep the tuner from opening more logins for their short pipeline refills.
@@ -275,25 +280,22 @@ struct SshChannels {
 }
 
 impl SshChannels {
+    /// Whether a complete plan for an update names little enough besides file
+    /// contents to share one login on any link.
     fn can_share_update(
         &self,
-        workers: usize,
         files: usize,
-        bytes: u64,
         remote_roots: usize,
         metadata: crate::inode_metadata::Selection,
     ) -> bool {
-        // Opening more logins can take longer than a small update, but
-        // shared channels compete for one TCP receive window. Bound both
-        // data and path counts, even for multiple sources whose plans
-        // never start streaming. ACLs and xattrs can outweigh the file
-        // contents on a delayed link.
-        workers > 1
-            && files < STREAMING_START_FILES
+        // Shared channels compete for one TCP receive window. Bound the
+        // path counts, even for multiple sources whose plans never start
+        // streaming. ACLs and xattrs can outweigh the file contents on a
+        // delayed link.
+        files < STREAMING_START_FILES
             // Each download worker receives every registered source root,
             // even for unchanged files. Keep that list to one startup batch.
             && remote_roots <= STARTUP_BATCH_FILES
-            && bytes <= 512 << 10
             && (self.nearby() || !(metadata.acls || metadata.xattrs))
     }
 
@@ -319,8 +321,8 @@ impl SshChannels {
         }
     }
 
-    /// On a link this short an update can end while its separate logins are
-    /// still authenticating, even with megabytes to compare.
+    /// On a link this short even many paths, ACLs or xattrs cost a shared
+    /// login little.
     fn nearby(&self) -> bool {
         self.setup
             .get()
@@ -5905,11 +5907,11 @@ fn run_transfer(
         && opts.tuning == Default::default()
         && opts.src_remote != opts.dst_remote;
     let fresh_ssh = automatic_ssh && fresh_destination;
-    // Fresh copies open separate logins only as they grow. So do updates on
-    // a nearby link, all at once (`SHARED_UPDATE_BYTES`), unless a narrow
-    // window limits the shared login there.
-    let gradual_ssh =
-        fresh_ssh || (automatic_ssh && opts.ssh_channels.nearby() && !endpoints.narrow_ssh_window);
+    // Fresh copies open separate logins only as they grow. So do updates,
+    // all at once (`SHARED_UPDATE_BYTES`), unless a narrow window limits the
+    // shared login. On a delayed link they first need a complete plan.
+    let growing_update = automatic_ssh && !fresh_destination && !endpoints.narrow_ssh_window;
+    let gradual_ssh = fresh_ssh || (growing_update && opts.ssh_channels.nearby());
     let plan_channels = |initial, files, bytes, eligible: bool| {
         if eligible && files > 1 {
             opts.ssh_channels.update.store(!fresh_destination, Relaxed);
@@ -6616,21 +6618,21 @@ fn run_transfer(
                             reserved_ssh_update.set(reserved);
                         }
                     }
-                    // Whatever the options, a small update ends before
-                    // separate logins could help, often before they have
-                    // authenticated.
-                    let small_update = ssh_sharing_possible
-                        && (src_ep.is_remote() || dst_ep.is_remote())
-                        && !all_remote_endpoints_use_tcp
+                    let can_share_update = !all_remote_endpoints_use_tcp
                         && !multiplex_small_files
-                        && file_bytes <= sched.min_split
                         && opts.ssh_channels.can_share_update(
-                            initial,
                             file_jobs,
-                            file_bytes,
                             if opts.src_remote { srcs.len() } else { 0 },
                             opts.inode_preservation,
                         );
+                    // Whatever the options, a small update ends before
+                    // separate logins could help, often before they have
+                    // authenticated.
+                    let small_update = can_share_update
+                        && ssh_sharing_possible
+                        && (src_ep.is_remote() || dst_ep.is_remote())
+                        && initial > 1
+                        && file_bytes <= sched.min_split.min(SMALL_UPDATE_BYTES);
                     let share_update = small_update
                         && src_ep.first_worker_needs_no_login()
                         && dst_ep.first_worker_needs_no_login();
@@ -6646,7 +6648,9 @@ fn run_transfer(
                         initial,
                         file_jobs,
                         file_bytes,
-                        (gradual_ssh && !all_remote_endpoints_use_tcp) || share_update,
+                        (gradual_ssh && !all_remote_endpoints_use_tcp)
+                            || share_update
+                            || (growing_update && can_share_update),
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {

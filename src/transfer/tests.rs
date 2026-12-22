@@ -4298,7 +4298,7 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
 }
 
 #[test]
-fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
+fn shared_ssh_updates_need_few_paths_and_work_for_each_starter() {
     use crate::inode_metadata::Selection;
 
     let plain = Selection::default();
@@ -4327,16 +4327,10 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
         let nearby = micros.is_some_and(|micros| micros < 30_000);
         assert_eq!(channels.nearby(), nearby);
         assert_eq!(channels.adjacent(), adjacent);
-        assert!(channels.can_share_update(8, 8, 512 << 10, 0, plain));
-        assert!(channels.can_share_update(8, STREAMING_START_FILES - 1, 1, 1, plain));
-        assert!(channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES, plain));
-        assert!(!channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES + 1, plain));
-        assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, 0, plain));
-        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, 0, plain));
-        for (workers, files) in [(8, 1), (8, 7), (16, 8), (2, 8)] {
-            assert!(channels.can_share_update(workers, files, 1, 0, plain));
-        }
-        assert!(!channels.can_share_update(1, 8, 1, 0, plain));
+        assert!(channels.can_share_update(STREAMING_START_FILES - 1, 1, plain));
+        assert!(!channels.can_share_update(STREAMING_START_FILES, 0, plain));
+        assert!(channels.can_share_update(8, STARTUP_BATCH_FILES, plain));
+        assert!(!channels.can_share_update(8, STARTUP_BATCH_FILES + 1, plain));
         for (workers, files, shared, limit) in [
             (8, 64, 8, 8),
             (16, 12, 8, 12),
@@ -4353,8 +4347,8 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
             assert_eq!(start(false, false), limit);
         }
         // Attributes can outweigh small files on a delayed link.
-        assert_eq!(channels.can_share_update(8, 8, 1, 0, xattrs), nearby);
-        assert_eq!(channels.can_share_update(8, 8, 1, 0, acls), nearby);
+        assert_eq!(channels.can_share_update(8, 0, xattrs), nearby);
+        assert_eq!(channels.can_share_update(8, 0, acls), nearby);
     }
 }
 

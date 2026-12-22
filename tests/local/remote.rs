@@ -2015,12 +2015,13 @@ exec /bin/sh -c "$1"
 
 /// OpenSSH 9.8 and later refuse new connections for a while from an address
 /// that keeps closing them before they authenticate. No copy leaves such a
-/// login behind, and a small or nearby update starts none.
+/// login behind, and an update that sends little starts none.
 #[cfg(debug_assertions)]
 #[test]
 fn updates_leave_no_ssh_login_unauthenticated() {
     const SMALL: usize = 4 << 10;
     const LARGE: usize = 1 << 20;
+    const HUGE: usize = 4 << 20;
     let automatic = "--resource-limits=workers=4";
     let fixed = "--performance-tuning=workers=4";
     let cases = [
@@ -2031,10 +2032,10 @@ fn updates_leave_no_ssh_login_unauthenticated() {
         ("60", SMALL, automatic, false, "--checksum", false),
         ("60", SMALL, fixed, false, "", false),
         ("1", LARGE, automatic, false, "", false),
-        ("1", LARGE, automatic, true, "--delete", false),
+        ("60", LARGE, automatic, true, "--delete", false),
         // These still log workers in separately.
-        ("60", LARGE, automatic, false, "", true),
-        ("60", LARGE, automatic, true, "--delete", true),
+        ("1", HUGE, automatic, false, "", true),
+        ("60", HUGE, automatic, true, "--delete", true),
         ("1", LARGE, fixed, false, "", true),
     ];
     for case in cases {
