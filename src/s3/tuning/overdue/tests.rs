@@ -472,11 +472,14 @@ async fn the_time_of_one_that_goes_again_counts() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     slow.permit.completed(8 * MIB);
     drop(slow);
-    let state = copy.budget.state.lock().unwrap();
-    let window = &state.control.as_ref().unwrap().window;
-    // Two seconds each for its attempts, and three for the other request.
-    assert!((window.responses - 6.0).abs() < 0.1, "{}", window.responses);
-    assert_eq!(window.work, 8 * MIB + 3 * super::super::REQUEST_CREDIT);
+    let (responses, work) = {
+        let state = copy.budget.state.lock().unwrap();
+        let window = &state.control.as_ref().unwrap().window;
+        (window.responses, window.work)
+    };
+    // Two seconds and one for its attempts, and three for the other request.
+    assert!((responses - 6.0).abs() < 0.1, "{responses}");
+    assert_eq!(work, 8 * MIB + 3 * super::super::REQUEST_CREDIT);
 }
 
 /// Growth settles once a request is overdue, but the last doubling still has to
