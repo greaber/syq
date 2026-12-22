@@ -366,8 +366,8 @@ class Judging(unittest.TestCase):
 
     def test_real_copies_say_how_busy_the_machine_was(self):
         self.assertEqual(report.load_words(3.2, 96),
-                         "Load when the real copies began: 3 on 96 CPUs.")
-        self.assertIn("150 on 96 CPUs. That is too much", report.load_words(149.6, 96))
+                         "Load of the machine before this began: 3.2 on 96 CPUs.")
+        self.assertIn("149.6 on 96 CPUs. That is too much", report.load_words(149.6, 96))
 
     def test_real_copies_say_whether_the_verdict_on_a_change_was_right(self):
         chosen = [situations.Situation(name, name.capitalize(), {"files": 10})

@@ -102,6 +102,9 @@ def compare(options):
 
 
 def real(options):
+    # Before it raises the load itself, by building and by waiting for storage.
+    load = report.load_words(os.getloadavg()[0], os.cpu_count())
+    machine.say(load)
     chosen, judged = choose(options.only, real=True), subjects(options)
     both = [situation for situation in chosen if situation.possible(real=False)]
     virtual, best = {}, {}
@@ -118,8 +121,6 @@ def real(options):
     # Copies that wait for storage can share the machine. Those that only
     # compute would slow each other down, so they run alone.
     alone = [situation for situation in chosen if situation not in both]
-    load = report.load_words(os.getloadavg()[0], os.cpu_count())
-    machine.say(load)
     for group, jobs in ((both, options.jobs and max(1, options.jobs // 4)), (alone, 1)):
         if not group:
             continue

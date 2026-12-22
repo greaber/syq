@@ -225,9 +225,7 @@ def finds(found, new):
 
 
 def load_words(load, cpus):
-    """How busy the machine was before real copies began, as they themselves
-    raise its load by waiting for storage."""
-    text = f"Load when the real copies began: {load:.0f} on {cpus} CPUs."
+    text = f"Load of the machine before this began: {load:.1f} on {cpus} CPUs."
     if load > cpus / 4:
         text += " That is too much to rely on their times. Repeat them on a quiet machine."
     return text

@@ -3,9 +3,9 @@
 Copies run in User-Mode Linux with a clock that jumps to the next event when
 nothing is left to do. Waiting for slow storage takes no real time, computing
 takes no virtual time, and it does not matter how busy the host is. Copies
-from slow storage repeat to the nanosecond. Others can differ by a few percent
-from run to run. That is less than a difference that counts, so results are
-kept instead of being measured again.
+from slow storage repeat to within milliseconds. Others can differ by a few
+percent from run to run. That is less than a difference that counts, so
+results are kept instead of being measured again.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
