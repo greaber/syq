@@ -344,10 +344,19 @@ impl Drop for ConnectionPermit {
 }
 
 /// `local_receiver` marks the child process that receives a local copy.
-pub fn run(local_receiver: bool) -> Result<()> {
+/// Serve standard input and output. `hello` is what the input starts with, if
+/// the command line had a copy: a control connection's Hello, which is then
+/// answered before the input arrives.
+pub fn run(local_receiver: bool, hello: Option<Vec<u8>>) -> Result<()> {
     let sandbox_status = local_receiver.then(crate::sandbox::apply_local_receiver);
     let _termination = clean_up_on_termination();
-    let (prefix, hello) = peek_hello();
+    let (prefix, hello, repeated) = match hello {
+        Some(prefix) => (prefix.clone(), None, prefix),
+        None => {
+            let (prefix, hello) = peek_hello();
+            (prefix, hello, Vec::new())
+        }
+    };
     if let Some(ticket) = hello.as_ref().and_then(handed_worker_ticket) {
         return hand_off_worker(&ticket, &prefix);
     }
@@ -359,7 +368,10 @@ pub fn run(local_receiver: bool) -> Result<()> {
     ));
     let client_gone = std::sync::atomic::AtomicBool::new(false);
     let result = serve(
-        io::Cursor::new(prefix).chain(io::stdin()),
+        io::Cursor::new(prefix).chain(SkipRepeated {
+            inner: io::stdin(),
+            repeated,
+        }),
         ClientOutput {
             inner: io::stdout().lock(),
             gone: &client_gone,
@@ -439,6 +451,29 @@ impl<W: Write> Write for ClientOutput<'_, W> {
     fn flush(&mut self) -> io::Result<()> {
         let result = self.inner.flush();
         self.note(result)
+    }
+}
+
+/// Input that starts with bytes already read from elsewhere, and goes on
+/// after them.
+struct SkipRepeated<R> {
+    inner: R,
+    repeated: Vec<u8>,
+}
+
+impl<R: Read> Read for SkipRepeated<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if !self.repeated.is_empty() {
+            let mut start = vec![0; self.repeated.len()];
+            self.inner.read_exact(&mut start)?;
+            if start != std::mem::take(&mut self.repeated) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "the connection does not start with the Hello of its command line",
+                ));
+            }
+        }
+        self.inner.read(bytes)
     }
 }
 
@@ -2454,6 +2489,7 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
         ),
         "prepare" => matches!(request, Request::Prepare { .. }),
         "put-small-batch" => matches!(request, Request::PutSmallBatch(_)),
+        "read-small-batch" => matches!(request, Request::ReadSmallBatch(_)),
         "finalize" => matches!(request, Request::Finalize { .. }),
         "patch-data" => matches!(request, Request::PatchData { .. }),
         _ => false,

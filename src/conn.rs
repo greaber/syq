@@ -3244,7 +3244,22 @@ impl RemoteSpec {
                 return self.stream_connection(stream, compress, role);
             }
         }
-        let server_args = vec!["--server".to_owned()];
+        let mut server_args = vec!["--server".to_owned()];
+        // A session takes no input until its command runs, so waiting for the
+        // Hello there costs a round trip. A control's holds no secret, and the
+        // command has a copy of it, which other users of the machine may see.
+        // The input still starts with it: a forced command drops the copy, and
+        // another build does not know it.
+        if matches!(role, ConnectionRole::Control)
+            && !self.local_process
+            && self.restricted_grant.is_none()
+        {
+            server_args.push("--hello".into());
+            server_args.push(encoded_hello(
+                compress,
+                hello_request(compress, crate::output::debug(), Vec::new(), role.clone()),
+            )?);
+        }
         // An enrolled receiver reads its admission frame before anything
         // else: the control's directive, or a worker's ticket. Neither goes
         // on a command line.
@@ -4510,6 +4525,23 @@ pub(crate) fn hello_request(
         token,
         role,
     }
+}
+
+/// What a connection's input starts with, as a command-line argument for
+/// the server (`decoded_hello`).
+fn encoded_hello(compress: bool, hello: Request) -> Result<String> {
+    use base64::Engine as _;
+    let mut writer = FrameWriter::new(Vec::new(), compress);
+    writer.write_msg(&hello)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(writer.into_inner()?))
+}
+
+/// The start of a connection's input, from its command line.
+pub(crate) fn decoded_hello(argument: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(argument)
+        .context("decode the connection's Hello")
 }
 
 fn hello(

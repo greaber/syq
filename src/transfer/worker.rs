@@ -221,11 +221,17 @@ impl Worker {
             // file's requests travel right behind, and a refusal fails the
             // first reply read from that connection.
             let configure = Request::ConfigureHashing(self.opts.hash_policy);
-            let src = self
-                .src
-                .send_timing_ok(configure.clone(), "configure hashing")?;
-            let dst = if self.opts.ssh_channels.worker_control(self.id).is_some() {
-                self.opts.ssh_channels.setup.get().copied()
+            let channels = &self.opts.ssh_channels;
+            // A control connection was configured before planning.
+            let lent = channels.worker_control(self.id).map(|lent| lent.source);
+            let src = if lent == Some(true) {
+                channels.setup.get().copied()
+            } else {
+                self.src
+                    .send_timing_ok(configure.clone(), "configure hashing")?
+            };
+            let dst = if lent == Some(false) {
+                channels.setup.get().copied()
             } else {
                 self.dst.send_timing_ok(configure, "configure hashing")?
             };

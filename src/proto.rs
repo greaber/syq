@@ -1326,8 +1326,9 @@ pub enum WireRequest<Data> {
     /// Register the destination directory retained by the preceding operator
     /// walk. Only the control connection may create this session capability.
     AnchorDestination {
-        expected_dev: u64,
-        expected_ino: u64,
+        /// The device and inode number it must have, or None for the one
+        /// that `CreateOperatorDirectory`, sent just before, returns.
+        expected: Option<(u64, u64)>,
         request_prefix: PathBytes,
     },
     /// Inspect the filesystem containing the receiver's retained destination

@@ -1232,8 +1232,7 @@ impl FsOps {
 
     fn anchor_destination(
         &mut self,
-        expected_dev: u64,
-        expected_ino: u64,
+        expected: Option<(u64, u64)>,
         request_prefix: &[u8],
     ) -> Result<DescriptorTicket> {
         let selection = self
@@ -1243,13 +1242,15 @@ impl FsOps {
         if !selection.missing.is_empty() {
             bail!("destination directory has not been created");
         }
-        let anchor = selection.anchor()?;
-        if (anchor.dev, anchor.ino) != (expected_dev, expected_ino) {
-            bail!(
-                "destination root changed identity (expected {expected_dev}:{expected_ino}, found {}:{})",
-                anchor.dev,
-                anchor.ino
-            );
+        if let Some((dev, ino)) = expected {
+            let anchor = selection.anchor()?;
+            if (anchor.dev, anchor.ino) != (dev, ino) {
+                bail!(
+                    "destination root changed identity (expected {dev}:{ino}, found {}:{})",
+                    anchor.dev,
+                    anchor.ino
+                );
+            }
         }
         let ticket = self.descriptor_session.register(selection.directory)?;
         let directory = self.descriptor_session.acquire(&ticket)?;

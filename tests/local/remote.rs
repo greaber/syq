@@ -2537,6 +2537,7 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
         .run()
         .expect("run syq over TCP through fake remote shell");
 
@@ -2677,6 +2678,137 @@ fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
     command
 }
 
+/// One pull or push of `src` into `dst` with `delayed_upload_command`.
+#[cfg(debug_assertions)]
+fn small_plan_copy(t: &Tmp, ssh: &Path, pull: bool) -> Command {
+    let (src, dst) = if pull { ("fake:", "") } else { ("", "fake:") };
+    let mut command = delayed_upload_command(t, ssh);
+    command
+        .arg("--stats")
+        .arg(format!("{src}{}/", t.s("src")))
+        .arg(format!("{dst}{}/", t.s("dst")));
+    command
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_plan_is_copied_on_the_control_connection() {
+    // (pull, bytes per file, files, whether the control carries them)
+    for (pull, size, files, on_control) in [
+        (false, 32 << 10, 8, true),
+        (false, 33 << 10, 8, false),
+        (true, 64 << 10, 8, true),
+        (true, 65 << 10, 8, false),
+        (false, 100, 128, true),
+        (false, 100, 129, false),
+        (true, 100, 129, false),
+    ] {
+        for update in [false, true] {
+            let context = format!("pull={pull} {files} files of {size}, update={update}");
+            let t = Tmp::new();
+            let ssh = fake_ssh(&t);
+            for i in 0..files {
+                write(&t.path(&format!("src/d{}/f{i}", i % 3)), &prng(size, i));
+            }
+            if update {
+                // One file that matches, and all others changed.
+                for i in 1..files {
+                    write(
+                        &t.path(&format!("dst/d{}/f{i}", i % 3)),
+                        &prng(size, i + 9999),
+                    );
+                    set_mtime(&t.path(&format!("dst/d{}/f{i}", i % 3)), 1);
+                }
+                write(&t.path("dst/kept"), b"kept");
+            }
+            let out = small_plan_copy(&t, &ssh, pull).run().unwrap();
+            assert_output_ok(&out);
+            for i in 0..files {
+                assert_eq!(
+                    read(&t.path(&format!("dst/d{}/f{i}", i % 3))),
+                    prng(size, i),
+                    "{context}"
+                );
+            }
+            let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+            let sessions = log.lines().filter(|line| line.contains("--server")).count();
+            assert_eq!(sessions == 1, on_control, "{context}: {log}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout)
+                    .contains("connections: none (small files sent on the control connection)"),
+                on_control,
+                "{context}: {out:?}"
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
+    for (pull, request) in [(false, "put-small-batch"), (true, "read-small-batch")] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/one"), b"one");
+        write(&t.path("src/two"), b"two");
+        let marker = t.path("dropped");
+        let out = small_plan_copy(&t, &ssh, pull)
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
+            .env("SYQ_TEST_DROP_MARKER", &marker)
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert!(marker.exists(), "pull={pull}: {out:?}");
+        assert_eq!(out.status.code(), Some(1), "pull={pull}: {out:?}");
+        assert!(
+            stderr.contains("copy on the control connection") && !stderr.contains("panicked"),
+            "pull={pull}: {stderr}"
+        );
+        assert_output_ok(&small_plan_copy(&t, &ssh, pull).run().unwrap());
+        assert_eq!(read(&t.path("dst/one")), b"one");
+        assert_eq!(read(&t.path("dst/two")), b"two");
+    }
+}
+
+/// An `authorized_keys` entry can run its own command in place of the one syq
+/// asks for, without the copy of the Hello in it.
+#[test]
+fn a_forced_server_command_is_answered_without_the_hello_in_its_arguments() {
+    let t = Tmp::new();
+    let ssh = t.path("forced/ssh");
+    executable(
+        &ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' --server\n",
+            t.s("ssh.log"),
+            env!("CARGO_BIN_EXE_syq")
+        )
+        .as_bytes(),
+    );
+    write(&t.path("src/file"), b"contents");
+    let mut child = compat_command()
+        .arg("-e")
+        .arg(&ssh)
+        .args(["--rsync-path", env!("CARGO_BIN_EXE_syq"), "--syq-no-tcp"])
+        .args(["-a", "--no-progress"])
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for(
+        "a copy through a forced command",
+        std::time::Duration::from_secs(20),
+        || child.try_wait().unwrap().is_some(),
+    );
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(read(&t.path("dst/file")), b"contents");
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    assert!(log.contains("--server --hello "), "{log}");
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn small_ssh_updates_share_the_login_but_keep_their_workers() {
@@ -2708,6 +2840,7 @@ fn small_ssh_updates_share_the_login_but_keep_their_workers() {
             .arg(format!("{src}{}/", t.s("src")))
             .arg(format!("{dst}{}/", t.s("dst")))
             .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_SMALL_HASHED_READY_FILE", t.path("hashed"))
             .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &release)
             .stdout(Stdio::piped())
@@ -2762,6 +2895,7 @@ fn short_ssh_updates_start_at_most_one_worker_per_file() {
             .arg(format!("{src}{}/", t.s("src")))
             .arg(format!("{dst}{}/", t.s("dst")))
             .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
             .env("SYQ_TEST_SMALL_HASHED_READY_FILE", t.path("hashed"))
             .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &release)
@@ -7300,10 +7434,11 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
             "{destination} {policy:?}: widest lookup {widest}\n{lookups}"
         );
         // Preflight stats the root once. A missing root is then created and
-        // identity-checked per batch; an empty one is re-read once for its
-        // metadata; a populated one takes the batch lookup plus leaf stats.
+        // read once, and held open from then on; an empty one is re-read once
+        // for its metadata; a populated one takes the batch lookup plus leaf
+        // stats.
         let expected = match destination {
-            "missing" => 3,
+            "missing" => 2,
             "empty" => 2,
             _ => 3,
         };

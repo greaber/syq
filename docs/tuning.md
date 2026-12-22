@@ -142,8 +142,13 @@ and can adjust the count on uploads.
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
 history off, set `SYQ_TUNING_CACHE` to an empty value.
 
-When data travels over SSH, several workers can share a login during one
-copy. Those of a small update usually do, in either direction, and fewer
+With automatic tuning, a copy between this machine and a server that sends
+at most a few hundred KiB in up to 128 files opens no further connections.
+One worker copies the files over the connection that planned the copy, and
+`--stats` reports no data connections.
+
+When a larger copy's data travels over SSH, several workers can share a login
+during the copy. Those of a small update usually do, in either direction, and fewer
 start when only a few files need copying. On a local network, automatic
 tuning usually also uses one login for an update below 24 MiB. The
 workers still compare and transfer files in parallel. If the server limits

@@ -29,6 +29,7 @@ fn measured_history_seeds_auto_tuning() {
             .env("SYQ_TUNING_CACHE", &cache)
             // Keep the history's route key independent of the host network.
             .env("SYQ_TEST_TUNING_NETWORK", "")
+            .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .run()
             .unwrap()
     };
