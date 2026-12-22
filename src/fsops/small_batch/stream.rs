@@ -19,6 +19,18 @@ use super::*;
 /// not seeded from the file it replaces.
 const REUSED_RUN_BYTES: u64 = 1 << 20;
 
+/// The pieces of an unseeded stage arrive in order. Grow its private
+/// prefix before writing on APFS, so the first write of a piece cannot
+/// allocate a hole left by the preceding piece. A failed stage is discarded.
+fn write_prefix(file: &File, data: &[u8], off: u64, sparse: bool) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if sparse {
+        ensure_copy_length(file, off + data.len() as u64)?;
+        return crate::sparse::write_at(file, data, off, false);
+    }
+    write_data(file, data, off, sparse)
+}
+
 /// The streamed patch open on a connection.
 pub(in crate::fsops) struct PatchStream {
     /// An in-place patch collects its new data here. A staged one carries none.
@@ -326,6 +338,12 @@ impl FsOps {
             stage.file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
         }
+        // A cloned stage can be shorter than the patch. It is private
+        // and never resumable, so size it once before receiving pieces.
+        #[cfg(target_os = "macos")]
+        if seeded && self.sparse {
+            ensure_copy_length(&stage.file, patch.len)?;
+        }
         #[cfg(test)]
         if seeded {
             CLONED_PATCHES.set(CLONED_PATCHES.get() + 1);
@@ -465,7 +483,7 @@ impl FsOps {
                     stage.file.write_all_at(bytes, off)
                 }
             } else {
-                write_data(&stage.file, bytes, off, self.sparse)
+                write_prefix(&stage.file, bytes, off, self.sparse)
             }
             .with_context(|| format!("write {} @{off}", stage.label.display()))?;
             #[cfg(target_os = "linux")]
@@ -518,7 +536,7 @@ impl FsOps {
                 .stage
                 .as_ref()
                 .context("streamed patch has no stage")?;
-            write_data(&stage.file, bytes, off, self.sparse)
+            write_prefix(&stage.file, bytes, off, self.sparse)
                 .with_context(|| format!("write {} @{off}", stage.label.display()))?;
             #[cfg(target_os = "linux")]
             if let Some(plan) = &mut stream.writeback {

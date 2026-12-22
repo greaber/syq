@@ -969,8 +969,8 @@ impl FsOps {
                         })?;
                     }
                     #[cfg(target_os = "macos")]
-                    if self.sparse && !held.created && size != held.declared {
-                        held.in_use.redeclare();
+                    if !held.created && size != held.declared {
+                        held.in_use.redeclare(self.sparse);
                     }
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
                     (held.file, held.in_use)

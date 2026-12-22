@@ -8,6 +8,7 @@
 //! blocks before it is taken (`sparse::plan`).
 use std::fs::File;
 use std::io;
+#[cfg(any(target_os = "linux", test))]
 use std::os::unix::fs::FileExt;
 use std::sync::OnceLock;
 
@@ -105,8 +106,13 @@ impl FileWrites {
         self.growth.get_or_init(Default::default);
     }
 
-    pub(crate) fn redeclare(&self) {
-        self.growth.get_or_init(Default::default).reset();
+    pub(crate) fn redeclare(&self, sparse: bool) {
+        if sparse {
+            self.growing();
+        }
+        if let Some(growth) = self.growth.get() {
+            growth.reset();
+        }
     }
 }
 
@@ -205,15 +211,15 @@ impl CachedFile {
         let gate = self.write_gate()?;
         #[cfg(any(target_os = "linux", test))]
         let _writer = gate.map(|gate| gate.lock().unwrap());
-        match planned {
-            Some(planned) => self.write_request(
-                crate::sparse::HoleWrite::Punch,
-                offset,
-                data.len() as u64,
-                |writer| writer.write_plan(&planned).map(drop),
-            ),
-            None => self.file.write_all_at(data, offset),
-        }
+        self.write_request(
+            crate::sparse::HoleWrite::Punch,
+            offset,
+            data.len() as u64,
+            |writer| match planned {
+                Some(planned) => writer.write_plan(&planned).map(drop),
+                None => writer.write_data(data, offset),
+            },
+        )
     }
 
     fn write_request<T>(
@@ -225,10 +231,13 @@ impl CachedFile {
     ) -> io::Result<T> {
         let mut writer = mode.writer(&self.file);
         #[cfg(target_os = "macos")]
-        if matches!(mode, crate::sparse::HoleWrite::Punch) {
-            if let Some(growth) = self._in_use.as_ref().and_then(|held| held.growth.get()) {
-                return growth.write(&mut writer, _offset.._offset + _len, apply);
-            }
+        // A different connection can send dense data into a formerly sparse
+        // range. It must withdraw any remembered hole before writing too.
+        if let Some(growth) = self._in_use.as_ref().and_then(|held| held.growth.get()) {
+            let end = _offset
+                .checked_add(_len)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
+            return growth.write(&mut writer, _offset..end, apply);
         }
         apply(&mut writer)
     }
@@ -314,7 +323,7 @@ impl CachedFile {
                 dirty += match &planned {
                     Some(plans) => writer.write_plan(&plans[index])?,
                     None => {
-                        self.file.write_all_at(&extent.data, offset + start)?;
+                        writer.write_data(&extent.data, offset + start)?;
                         extent.data.len() as u64
                     }
                 };
@@ -348,6 +357,27 @@ fn clear_staged_range(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dense_retry_on_another_connection_invalidates_a_remembered_hole() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = File::create(&path).unwrap();
+        let in_use = InUse::default();
+        in_use.growing();
+        let end = 64 << 10;
+        let sparse = CachedFile::held(file.try_clone().unwrap(), in_use.clone(), end + 4);
+        let dense = CachedFile::held(file, in_use, end + 4);
+        sparse
+            .write_sparse_range_at(0, end, &[], true, true)
+            .unwrap();
+        dense.write_range_at(b"data", 0, false).unwrap();
+        sparse.write_range_at(b"tail", end, true).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"data");
+        assert_eq!(&bytes[end as usize..], b"tail");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

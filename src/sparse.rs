@@ -269,6 +269,8 @@ impl HoleWrite {
             pending: None,
             #[cfg(target_os = "macos")]
             old_len: None,
+            #[cfg(target_os = "macos")]
+            growth: None,
         }
     }
 }
@@ -283,6 +285,8 @@ pub(crate) struct RangeWriter<'a> {
     pending: Option<std::ops::Range<u64>>,
     #[cfg(target_os = "macos")]
     old_len: Option<u64>,
+    #[cfg(target_os = "macos")]
+    growth: Option<(&'a Growth, std::ops::Range<u64>)>,
 }
 
 impl RangeWriter<'_> {
@@ -311,13 +315,24 @@ impl RangeWriter<'_> {
     /// EOF only partly succeeds. Try to release it before returning.
     fn finish_write(&mut self, result: io::Result<()>) -> io::Result<()> {
         #[cfg(target_os = "macos")]
-        if let Some(range) = self.pending.take() {
-            if self.old_len.is_some_and(|len| range.end >= len) {
-                // Always attempt the punch, preserving any original write error.
+        {
+            let pending = self.take_pending();
+            // Always attempt cleanup, preserving any original write error.
+            if let Some((growth, request)) = &self.growth {
+                return result.and(growth.after_write(self.file, request, pending));
+            }
+            if let Some(range) = pending {
                 return result.and(punch(self.file, range.start, range.end - range.start));
             }
         }
         result
+    }
+
+    #[cfg(target_os = "macos")]
+    fn take_pending(&mut self) -> Option<std::ops::Range<u64>> {
+        self.pending
+            .take()
+            .filter(|hole| self.old_len.is_some_and(|len| hole.end >= len))
     }
 
     /// Return the bytes filled with writes, excluding allocated or punched gaps.
@@ -330,9 +345,13 @@ impl RangeWriter<'_> {
         if len == 0 {
             return Ok(0);
         }
+        #[cfg(target_os = "linux")]
         let zeros = || write_zeros_at(file, offset, len).map(|()| len);
         match self.mode {
-            HoleWrite::WriteZeros => return zeros(),
+            HoleWrite::WriteZeros => {
+                self.finish_write(write_zeros_at(file, offset, len))?;
+                return Ok(len);
+            }
             #[cfg(target_os = "linux")]
             HoleWrite::AllocateZeros { xfs } => {
                 if xfs && xfs_write_zeros(len, &mut self.remainder) {
@@ -377,6 +396,10 @@ impl RangeWriter<'_> {
     pub(crate) fn write_plan(&mut self, plan: &Planned<'_>) -> io::Result<u64> {
         let file = self.file;
         plan.apply_with(self, |data, offset| file.write_all_at(data, offset))
+    }
+
+    pub(crate) fn write_data(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
+        self.finish_write(self.file.write_all_at(data, offset))
     }
 }
 

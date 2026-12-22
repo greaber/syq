@@ -24,24 +24,24 @@ impl Growth {
         }
     }
 
-    pub(crate) fn write<T>(
-        &self,
-        writer: &mut RangeWriter<'_>,
+    pub(crate) fn write<'a, T>(
+        &'a self,
+        writer: &mut RangeWriter<'a>,
         range: Range<u64>,
         apply: impl FnOnce(&mut RangeWriter<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         self.0.lock().unwrap().begin(writer.file, &range)?;
+        writer.growth = Some((self, range.clone()));
         // Never hold the lock over a data write. The lock only orders
         // registration with cleanup, so a retry can't race a stale punch.
         let result = apply(writer);
+        writer.growth = None;
         let mut ranges = self.0.lock().unwrap();
         let index = ranges.active.iter().position(|(r, _)| *r == range).unwrap();
         let (_, valid) = ranges.active.swap_remove(index);
         if valid {
-            if let Some(hole) = writer.pending.take() {
-                if writer.old_len.is_some_and(|len| hole.end >= len) {
-                    ranges.remember(hole);
-                }
+            if let Some(hole) = writer.take_pending() {
+                ranges.remember(hole);
             }
         }
         // Another worker may already have extended the file while this
@@ -50,6 +50,29 @@ impl Growth {
         let value = result?;
         cleanup?;
         Ok(value)
+    }
+
+    /// A retry can invalidate a hole even within a single request. Check
+    /// under the same lock that withdraws earlier holes before a retry.
+    pub(super) fn after_write(
+        &self,
+        file: &File,
+        request: &Range<u64>,
+        pending: Option<Range<u64>>,
+    ) -> io::Result<()> {
+        let mut ranges = self.0.lock().unwrap();
+        if let Some(hole) = pending {
+            if ranges
+                .active
+                .iter()
+                .any(|(r, valid)| r == request && *valid)
+            {
+                punch(file, hole.start, hole.end - hole.start)?;
+            }
+        }
+        // Don't wait for later writes in this request, which may need
+        // the space currently occupied by gaps from earlier requests.
+        ranges.reclaim(file)
     }
 }
 
@@ -157,6 +180,54 @@ mod tests {
         assert_eq!(&bytes[..4], b"head");
         assert!(bytes[4..end as usize].iter().all(|&b| b == 0));
         assert_eq!(&bytes[end as usize..], b"tail");
+    }
+
+    #[test]
+    fn a_retry_after_the_tail_write_invalidates_the_local_punch() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = File::create(&path).unwrap();
+        let growth = Growth::default();
+        let end = 64 << 10;
+        growth
+            .write(&mut HoleWrite::Punch.writer(&file), 0..end + 4, |writer| {
+                writer.gap(0, end)?;
+                file.write_all_at(b"tail", end)?;
+                growth.write(&mut HoleWrite::Punch.writer(&file), 0..4, |retry| {
+                    retry.write_data(b"data", 0)
+                })?;
+                writer.finish_write(Ok(()))
+            })
+            .unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"data");
+        assert_eq!(&bytes[end as usize..], b"tail");
+    }
+
+    #[test]
+    fn the_first_extending_write_reclaims_an_earlier_request_before_the_next_write() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = File::create(dir.path().join("file")).unwrap();
+        let growth = Growth::default();
+        let end = 2 << 20;
+        growth
+            .write(&mut HoleWrite::Punch.writer(&file), 0..end, |writer| {
+                writer.gap(0, end)
+            })
+            .unwrap();
+        growth
+            .write(
+                &mut HoleWrite::Punch.writer(&file),
+                end..end + 8,
+                |writer| {
+                    writer.write_data(b"more", end)?;
+                    file.sync_all()?;
+                    assert!(file.metadata()?.blocks() * 512 < end / 4);
+                    assert!(growth.0.lock().unwrap().holes.is_empty());
+                    writer.write_data(b"tail", end + 4)
+                },
+            )
+            .unwrap();
     }
 
     #[test]
