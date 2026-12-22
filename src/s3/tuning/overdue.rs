@@ -442,7 +442,8 @@ impl Permit {
             if place.status == Status::Sent {
                 let now = Instant::now();
                 state.advance(now);
-                state.leave(place.generation);
+                state.leave(&place);
+                state.tried(&mut place, None, now);
                 if place.accepted {
                     state.answered(false, &place, now);
                 }

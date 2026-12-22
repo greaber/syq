@@ -374,7 +374,7 @@ async fn copy(parts: usize, upload: bool, follow: bool) -> (f64, usize) {
                     .wrapping_mul(1_664_525)
                     .wrapping_add(1_013_904_223),
             );
-            let starved = (seed.get() >> 24) % 8 == 0;
+            let starved = (seed.get() >> 24).is_multiple_of(8);
             tokio::time::sleep(Duration::from_millis(40)).await;
             sharing.fetch_add(usize::from(!starved), Relaxed);
             let mut moved = 0;

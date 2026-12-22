@@ -80,8 +80,9 @@ across both.
 
 Fixed counts can leave slots idle. Automatic counts can drop when memory
 or open files are scarce, when a service throttles requests (HTTP 429 or
-503), or when requests [get stuck](object-storage.md#retries). On Linux, leave both `s3-objects` and `s3-requests` automatic
-if you want syq to reduce simultaneous uploads when memory is low.
+503), or when requests [get stuck](object-storage.md#retries). On Linux,
+leave both `s3-objects` and `s3-requests` automatic if you want syq to
+reduce simultaneous uploads when memory is low.
 
 Larger parts take fewer requests. Smaller ones let one object use more
 requests at once and reduce how much data a failed request has to resend.
