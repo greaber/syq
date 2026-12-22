@@ -15,7 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Plan<'a> {
-    engine: Md5Many,
+    md5: Option<Md5Many>,
     width: usize,
     reads: Reads<'a>,
 }
@@ -30,7 +30,7 @@ enum Reads<'a> {
 impl Plan<'_> {
     fn cached(engine: Md5Many, width: usize) -> Self {
         Self {
-            engine,
+            md5: Some(engine),
             width,
             reads: Reads::Cached,
         }
@@ -77,7 +77,7 @@ fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
         .find(|&width| width <= lanes && parts / width as u64 >= groups)
 }
 
-pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_>> {
+pub(super) fn for_file(file: &File, size: u64, part_size: u64, need_md5: bool) -> Option<Plan<'_>> {
     let engine = Md5Many::new();
     let width = group_width(
         size / part_size,
@@ -86,11 +86,16 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_
     )?;
     let mount = source_mount(file)?;
     let probe = can_probe();
+    // For BLAKE3 alone only the advisory read-ahead helps. Without it
+    // use the ordinary reader with a full-size buffer per part.
+    if !need_md5 && !probe {
+        return None;
+    }
     if probe && cached(file, size) {
-        return Some(Plan::cached(engine, width));
+        return need_md5.then(|| Plan::cached(engine, width));
     }
     local_nvme(file, mount).then_some(Plan {
-        engine,
+        md5: need_md5.then_some(engine),
         width,
         reads: if probe {
             Reads::Advise(file)
@@ -327,11 +332,7 @@ fn hash_with_io<R>(
 where
     R: FnMut(&mut [u8], u64) -> Result<()>,
 {
-    let Plan {
-        engine,
-        width,
-        reads,
-    } = plan;
+    let Plan { md5, width, reads } = plan;
     let count = size.div_ceil(part_size) as usize;
     // Only equal, full lanes use the library's fast kernel. A short group
     // can otherwise occupy a single worker longer than all the full groups.
@@ -381,7 +382,9 @@ where
                     tree.update(&chunk[..n]);
                     slices.push(&chunk[..n]);
                 }
-                engine.update_many(&mut states, &slices);
+                if let Some(engine) = md5 {
+                    engine.update_many(&mut states, &slices);
+                }
                 offset += n as u64;
                 // Without advice, interleaved 128 KiB reads can each block
                 // for the entire read. Shorter reads let the kernel fetch
@@ -398,17 +401,19 @@ where
                 .zip(parts)
                 .map(|(state, (_, _, tree))| {
                     (
-                        base64::engine::general_purpose::STANDARD.encode(state.finalize()),
+                        md5.map(|_| {
+                            base64::engine::general_purpose::STANDARD.encode(state.finalize())
+                        }),
                         tree.finish(),
                     )
                 })
                 .collect::<Vec<_>>())
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut checksums = Vec::with_capacity(count);
+    let mut checksums = Vec::with_capacity(if md5.is_some() { count } else { 0 });
     let mut pieces = Vec::new();
     for (checksum, subtrees) in groups.into_iter().flatten() {
-        checksums.push(checksum);
+        checksums.extend(checksum);
         pieces.extend(subtrees);
     }
     let whole = Digest::from_hash(HashAlgorithm::Blake3, &subtrees::merge(&pieces, size)).value;
@@ -648,13 +653,23 @@ mod tests {
         let cached = Plan::cached(engine, engine.lanes());
         let ordinary = hash(size, part, cached, false, read).unwrap();
         let plan = Plan {
-            engine,
+            md5: Some(engine),
             width: engine.lanes(),
             reads: Reads::Advise(&file),
         };
         let advised = hash(size, part, plan, false, read).unwrap();
         assert_eq!(ordinary.whole, advised.whole);
         assert_eq!(ordinary.checksums, advised.checksums);
+        let comparison = Plan {
+            md5: None,
+            width: engine.lanes(),
+            reads: Reads::Advise(&file),
+        };
+        let checked = hash(size, part, comparison, true, read).unwrap();
+        assert_eq!(checked.whole, ordinary.whole);
+        assert_eq!(checked.comparison.as_ref(), Some(&ordinary.whole));
+        assert!(checked.checksums.is_empty());
+        assert!(checked.concurrent);
     }
 
     #[test]
@@ -704,7 +719,7 @@ mod tests {
             let bytes = &data[..size];
             let checked = Mutex::new(Vec::new());
             let plan = Plan {
-                engine,
+                md5: Some(engine),
                 width,
                 reads,
             };
