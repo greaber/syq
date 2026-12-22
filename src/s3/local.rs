@@ -760,11 +760,13 @@ pub(super) fn metadata_change(
     if !uid && !gid {
         return MetadataChange::None;
     }
-    // Only a best-effort group change needs confirmation. Use the same
-    // handle, and never turn a display check into a transfer failure.
+    // Only a best-effort group change needs confirmation. For a symlink
+    // even root can check the staged group before replacing the link.
+    // For in-place changes use the same handle, and never turn a display
+    // check into a transfer failure.
     let superuser = unsafe { libc::geteuid() } == 0;
     if (uid && (superuser || selected & flags::REQUIRE_OWNER != 0))
-        || (gid && superuser && applied.is_none())
+        || (gid && superuser && applied.is_none() && metadata.kind != ObjectKind::Symlink)
         || (gid && selected & flags::REQUIRE_GROUP != 0)
         || (gid && applied.is_some_and(|f| f.metadata().is_ok_and(|m| m.gid() == metadata.gid)))
     {
@@ -915,6 +917,32 @@ pub(super) fn apply_directory_metadata(
             Some(&file),
         ),
     })
+}
+
+/// Compare only times that can be set on the link itself. A best-effort
+/// group change needs confirmation from the staged symlink.
+pub(super) fn symlink_metadata_change(
+    root: &Root,
+    current: RootMetadata,
+    metadata: &Metadata,
+    mut selected: u8,
+) -> MetadataChange {
+    use crate::proto::flags;
+    if selected & flags::TIMES != 0
+        && root
+            .known_profile(current.dev)
+            .is_some_and(|profile| !profile.symlink_times)
+    {
+        selected &= !flags::TIMES;
+    }
+    metadata_change(
+        metadata,
+        selected,
+        current.mode,
+        (current.mtime, current.mtime_nsec),
+        (current.uid, current.gid),
+        None,
+    )
 }
 
 /// The metadata a downloaded symlink gets, as it is created

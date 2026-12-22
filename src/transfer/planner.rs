@@ -1442,11 +1442,22 @@ impl Planner<'_> {
                             continue;
                         }
                     }
-                    // A disjoint run cannot skip a later selection as a
-                    // result of completing an earlier one. The paths already
-                    // covered by previous chunks were removed above.
-                    // This disjointness check only covers the current chunk.
-                    let queue_scans = disjoint && read_ahead && lines.len() <= crate::scan::BATCH;
+                    // Only queue roots known to be independent of the entire
+                    // list. A completed ancestor can suppress a child, and a
+                    // partial walk can leave that same child to scan later.
+                    let queue_scans = read_ahead && lines.len() <= crate::scan::BATCH;
+                    let mut overlaps = HashSet::new();
+                    if queue_scans && !disjoint {
+                        for &rel in &current.subtrees {
+                            for ancestor in FilesFromState::ancestors(rel) {
+                                if selected.contains(ancestor) {
+                                    overlaps.insert(ancestor);
+                                    overlaps.insert(rel);
+                                }
+                            }
+                        }
+                    }
+                    let mut queued_until = 0;
                     // Keep the walk and the completion decision for each
                     // root. Only plain files from short walks can share
                     // their destination observations across roots.
@@ -1469,14 +1480,16 @@ impl Planner<'_> {
                         {
                             continue;
                         }
-                        if queue_scans && index.is_multiple_of(crate::server::REQUEST_QUEUE) {
+                        if queue_scans && index >= queued_until && !overlaps.contains(rel) {
                             let scans = current.subtrees[index..]
                                 .iter()
                                 .take(crate::server::REQUEST_QUEUE)
+                                .take_while(|path| !overlaps.contains(**path))
                                 .map(|path| {
                                     Ok((join(src_root, path), state.source_base.join(path)?))
                                 })
-                                .collect::<Result<_>>()?;
+                                .collect::<Result<Vec<_>>>()?;
+                            queued_until = index + scans.len();
                             src.queue_scans(scans)?;
                         }
                         let scan = self.scan_subtree(
@@ -2380,13 +2393,31 @@ impl Planner<'_> {
         }
         before_apply();
         let mut buffered = buffered.into_iter();
+        // An initially empty container establishes absence only for the
+        // first request. A later sibling could appear during that request.
+        // Only switch to fresh lookups if the whole list fits a single
+        // lookup batch. Otherwise large later trees could each cost two
+        // extra requests, more than the first group saved.
+        if self.destination_children_known_missing
+            && buffered.len() >= 2
+            && self.can_replay_plain()
+            && self.can_create_siblings()
+            && Self::replay_lookup_len(buffered.as_slice()) == buffered.len()
+            && self.independent_siblings(buffered.as_slice())
+        {
+            let count = buffered.len().min(Self::MAX_NEW_ROOTS);
+            self.apply_new_roots(&mut buffered, count)?;
+            self.destination_children_known_missing = false;
+        }
         while !buffered.as_slice().is_empty() {
-            let count = self.replay_lookup_len(buffered.as_slice());
-            if count == 1 {
-                self.apply_mapped(buffered.next().unwrap())?;
-                continue;
+            if buffered.len() >= 2 && self.can_share_lookups() {
+                let count = Self::replay_lookup_len(buffered.as_slice());
+                if count > 1 {
+                    self.replay_group(&mut buffered, count)?;
+                    continue;
+                }
             }
-            self.replay_group(&mut buffered, count)?;
+            self.apply_mapped(buffered.next().unwrap())?;
         }
         if !self.collision {
             self.finish_hardlink_planning()?;
@@ -2399,8 +2430,15 @@ impl Planner<'_> {
     /// combining their claims, creation policies or application order. Strict
     /// and rich lookups can fail on a later path before an earlier one's turn.
     fn can_share_lookups(&self) -> bool {
+        !self.destination_children_known_missing && self.can_replay_plain()
+    }
+
+    fn can_replay_plain(&self) -> bool {
         let opts = self.opts;
-        self.looks_up_batches()
+        opts.dst_remote
+            && !opts.dry_run
+            && self.buffer.is_none()
+            && self.container_access.is_none()
             && self.dst.requests_sent().is_some()
             && self.root_access_check.is_none()
             && self.mutation_root_condition == TargetCondition::Any
@@ -2412,10 +2450,33 @@ impl Planner<'_> {
             && !opts.inode_preservation.any()
     }
 
-    fn replay_lookup_len(&self, buffered: &[Mapped]) -> usize {
-        if buffered.len() < 2 || !self.can_share_lookups() {
-            return 1;
-        }
+    /// Only ordinary named uploads can create several sibling trees as one
+    /// batch. Keep access changes, metadata repairs and per-entry reporting
+    /// on the individual paths.
+    fn can_create_siblings(&self) -> bool {
+        let opts = self.opts;
+        !self.stream_directories
+            && !self.mapping_mode
+            && self.exact_condition == TargetCondition::Any
+            && opts.flags & !flags::TIMES == 0
+            && !opts.size_only
+            && !opts.existing
+            && !opts.ignore_existing
+            && !opts.update
+            && matches!(opts.if_exists, None | Some(crate::cli::IfExists::Update))
+            && !opts.new_target
+            && !opts.delete
+            && opts.source_removals.is_none()
+            && !opts.itemize
+            && opts.verbose == 0
+            && self.progress.results_writer().is_none()
+            && self.blocked_directory_paths.is_empty()
+            && opts.access_limited.lock().unwrap().is_empty()
+    }
+
+    const MAX_NEW_ROOTS: usize = 64;
+
+    fn replay_lookup_len(buffered: &[Mapped]) -> usize {
         // Bound both the paths we clone and the results held for replay.
         let mut entries = 0;
         let mut bytes = 0;
@@ -2441,22 +2502,64 @@ impl Planner<'_> {
         count.max(1)
     }
 
-    /// The receiver only looks up leaves when all the directories are
-    /// ready. Otherwise, or after a mutation, still batch consecutive
-    /// file-only scans. Never repeat a combined lookup for the same
-    /// suffix, even when every batch needs a repair.
-    fn replay_group(
+    /// Combining trees can start parallel creation at any depth. Require
+    /// distinct directory paths even on case-insensitive volumes. Keep
+    /// other spellings (including Unicode normalization and short name
+    /// aliases) on the ordered path. Bound the failure reply as well as
+    /// the request so all the mkdirs can fit in one Apply.
+    fn independent_siblings(&self, group: &[Mapped]) -> bool {
+        let mut names = std::collections::HashSet::new();
+        let mut reply_bytes = 0;
+        group.iter().all(|mapped| {
+            let Some((path, name, _)) = mapped.dirs.first() else {
+                return false;
+            };
+            mapped.dst_root == self.dst_root
+                && !name.contains(&b'/')
+                && !self.created_dirs.contains(path)
+                && mapped.dirs.iter().all(|(p, relative, e)| {
+                    reply_bytes += crate::proto::failed_path_hint(p);
+                    reply_bytes <= crate::proto::METADATA_REPLY_BYTES
+                        && e.mode & 0o700 == 0o700
+                        && relative.split(|b| *b == b'/').all(|component| {
+                            !component.is_empty()
+                                && !component.ends_with(b".")
+                                && component
+                                    .iter()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+                        })
+                        && names.insert(relative.to_ascii_lowercase())
+                })
+        })
+    }
+
+    /// The claims are settled and all of these directories were absent
+    /// together. Use the same creation and post-creation leaf lookup as
+    /// one parent scan. As with that scan, an in-flight request may create
+    /// other siblings even if one creation fails or the copy is cancelled.
+    fn apply_new_roots(
         &mut self,
         buffered: &mut std::vec::IntoIter<Mapped>,
         count: usize,
     ) -> Result<()> {
-        let group = &buffered.as_slice()[..count];
+        let mut batch = buffered.next().unwrap();
+        for next in buffered.by_ref().take(count - 1) {
+            batch.dirs.extend(next.dirs);
+            batch.others.extend(next.others);
+        }
+        if !self.destination_children_known_missing {
+            batch.dir_stats = Some(vec![None; batch.dirs.len()]);
+        }
+        self.apply_mapped(batch)
+    }
+
+    fn inspect_replay(&mut self, group: &[Mapped]) -> Result<Option<BatchStats>> {
         let directories: Vec<_> = group
             .iter()
             .flat_map(|m| &m.dirs)
             .map(|(path, _, _)| path.clone())
             .collect();
-        let stats = if directories.is_empty() {
+        Ok(if directories.is_empty() {
             None
         } else {
             let others: Vec<_> = group
@@ -2470,7 +2573,95 @@ impl Planner<'_> {
             } else {
                 None
             }
+        })
+    }
+
+    fn replay_group(
+        &mut self,
+        buffered: &mut std::vec::IntoIter<Mapped>,
+        count: usize,
+    ) -> Result<()> {
+        let group = &buffered.as_slice()[..count];
+        let stats = self.inspect_replay(group)?;
+        let Some(BatchStats { dirs, others: None }) = &stats else {
+            return self.replay_observed(buffered, count, stats);
         };
+        if !self.can_create_siblings() || !self.independent_siblings(group) {
+            return self.replay_observed(buffered, count, stats);
+        }
+
+        // The receiver withheld the leaves. Partition once, keeping only
+        // wholly absent sibling trees together. After a creation these
+        // boundaries are hints only: each run needs fresh observations.
+        let mut rest = dirs.as_slice();
+        let mut missing = Vec::with_capacity(count);
+        for mapped in group {
+            let (part, tail) = rest.split_at(mapped.dirs.len());
+            rest = tail;
+            let absent = part.iter().all(Option::is_none);
+            if !absent
+                && !part.iter().all(|e| {
+                    e.as_ref()
+                        .is_some_and(|e| e.kind == Kind::Dir && e.mode & 0o700 == 0o700)
+                })
+            {
+                // A conflict, access check or partially populated tree.
+                return self.replay_observed(buffered, count, stats);
+            }
+            missing.push(absent);
+        }
+        let observed = self.dst.requests_sent();
+        for run in missing.chunk_by(|a, b| a == b) {
+            let limit = if run[0] {
+                Self::MAX_NEW_ROOTS
+            } else {
+                run.len()
+            };
+            for chunk in run.chunks(limit) {
+                let n = chunk.len();
+                let part = &buffered.as_slice()[..n];
+                if self.dst.requests_sent() == observed {
+                    if chunk[0] {
+                        self.apply_new_roots(buffered, n)?;
+                        continue;
+                    }
+                    if part.iter().all(|m| m.others.is_empty()) {
+                        // A leading run of empty, ready directories needs no request.
+                        let len = part.iter().map(|m| m.dirs.len()).sum::<usize>();
+                        self.replay_observed(
+                            buffered,
+                            n,
+                            Some(BatchStats {
+                                dirs: dirs[..len].to_vec(),
+                                others: None,
+                            }),
+                        )?;
+                        continue;
+                    }
+                }
+                let current = self.inspect_replay(part)?;
+                if chunk[0]
+                    && current
+                        .as_ref()
+                        .is_some_and(|s| s.dirs.iter().all(Option::is_none))
+                {
+                    self.apply_new_roots(buffered, n)?;
+                } else {
+                    self.replay_observed(buffered, n, current)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fall back to the original batches after a mutation inside a run.
+    /// Never repeat a combined lookup for an ever-shrinking suffix.
+    fn replay_observed(
+        &mut self,
+        buffered: &mut std::vec::IntoIter<Mapped>,
+        count: usize,
+        stats: Option<BatchStats>,
+    ) -> Result<()> {
         let mut observed = self.dst.requests_sent();
         let mut stats =
             stats.map(|stats| (stats.dirs.into_iter(), stats.others.map(Vec::into_iter)));
@@ -2991,13 +3182,12 @@ impl Planner<'_> {
             // (mode/owner/group) the way rsync does — a skipped file
             // shouldn't keep stale permissions.
             if let Some(d) = &dst_entry {
-                let ff = opts.metadata_fix_flags(&dst_rel, &e, d);
-                if ff != 0 || opts.inode_metadata_differs(&dst_rel, &e, d) {
+                if let Some((ff, report)) = opts.file_metadata_report(&dst_rel, &e, d) {
                     self.progress.files_unchanged.fetch_add(1, Relaxed);
                     self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
                     self.progress.add_unchanged_file_bytes(e.size);
                     if opts.dry_run {
-                        self.dry_run_changes.metadata_files += 1;
+                        report.count(self.progress);
                         self.emit_trace(
                             "transfer_file",
                             &dst_rel,
@@ -3014,9 +3204,10 @@ impl Planner<'_> {
                                 false,
                             ));
                         } else if opts.verbose > 0 {
-                            self.progress.println(&format!(
-                                "update metadata {} (requested file metadata differs)",
-                                opts.display_target(&dst_path)
+                            self.progress.println(&report.line(
+                                &opts.display_target(&dst_path),
+                                "file",
+                                opts,
                             ));
                         }
                         return;
@@ -3036,6 +3227,7 @@ impl Planner<'_> {
                         // Replaced instead if the receiver will not change it
                         // in place.
                         replacement: Some(Box::new(Replacement {
+                            report,
                             source: (src_path, source),
                             dst: dst_path,
                             rel,
@@ -4313,28 +4505,33 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Whether the copy changes the metadata of the existing directory `d`
-    /// planned at `p` (as `trace_dry_run_dirs` reports it).
-    fn existing_directory_metadata_differs(
+    fn directory_metadata_report(
         &self,
         p: &PathBytes,
         dst_rel: &[u8],
         e: &Entry,
         d: &Entry,
-    ) -> bool {
+    ) -> Option<MetadataReport> {
         let opts = self.opts;
-        !opts.preserve_existing_directory_metadata
-            && !self.unselected_dirs.contains(p)
-            && (metadata_differs(
-                &opts.metadata_for(dst_rel, e),
-                &d.meta(),
-                opts.matching_flags_for(dst_rel),
-                opts.two_second_mtimes(),
-            ) || opts.metadata_fix_flags(dst_rel, e, d) != 0)
-            && !self.implicit_dirs.contains(p)
+        if opts.preserve_existing_directory_metadata
+            || self.unselected_dirs.contains(p)
+            || self.implicit_dirs.contains(p)
+        {
+            return None;
+        }
+        let changed = opts.metadata_fix_flags(dst_rel, e, d);
+        // Directories also compare inode metadata and times to the precision
+        // the receiving filesystem keeps, independent of the file quick check.
+        let other = metadata_differs(
+            &opts.metadata_for(dst_rel, e),
+            &d.meta(),
+            opts.matching_flags_for(dst_rel) & !flags::OWNERSHIP,
+            opts.two_second_mtimes(),
+        );
+        (changed != 0 || other).then(|| MetadataReport::new(changed, other, opts.dst_remote))
     }
 
-    /// Reuse the preview's set to identify directory metadata changes
+    /// Reuse the preview's map to identify directory metadata changes
     /// when finalization confirms them. A path can occur in several batches.
     fn itemize_existing_directories(&mut self, planned: &[PlannedDir], dst_root: &[u8]) {
         if !self.opts.itemize
@@ -4347,10 +4544,33 @@ impl Planner<'_> {
         }
         for (p, dst_rel, e, destination) in planned {
             if let Some(d) = destination.as_ref().filter(|d| d.kind == Kind::Dir) {
-                if !self.created_dirs.contains(p)
-                    && self.existing_directory_metadata_differs(p, dst_rel, e, d)
+                if self.created_dirs.contains(p) {
+                    continue;
+                }
+                // A scan can observe permissions granted just for this
+                // copy. Use the same inode's original mode for reporting
+                // only. The final metadata request still uses the scan.
+                let mut original;
+                let d = if let Some(saved) = self
+                    .directory_restorations
+                    .get(p)
+                    .filter(|m| (m.dev, m.ino) == (d.dev, d.ino))
                 {
-                    self.dry_run_changes.metadata_directories.insert(p.clone());
+                    original = d.clone();
+                    original.mode = (d.mode & !0o7777) | (saved.mode & 0o7777);
+                    // On Linux chmod also changed the access ACL's owner
+                    // entry. Compare it as it was before widening.
+                    if let Some(inode) = &mut original.inode_metadata {
+                        inode.resolve_mode(original.mode);
+                    }
+                    &original
+                } else {
+                    d
+                };
+                if let Some(report) = self.directory_metadata_report(p, dst_rel, e, d) {
+                    self.dry_run_changes
+                        .metadata_directories
+                        .insert(p.clone(), report);
                     if !self.opts.itemize {
                         continue;
                     }
@@ -4395,8 +4615,13 @@ impl Planner<'_> {
                         }
                     }
                 }
-                Some(d) if self.existing_directory_metadata_differs(p, dst_rel, e, d) => {
-                    self.dry_run_changes.metadata_directories.insert(p.clone());
+                Some(d) => {
+                    let Some(report) = self.directory_metadata_report(p, dst_rel, e, d) else {
+                        continue;
+                    };
+                    self.dry_run_changes
+                        .metadata_directories
+                        .insert(p.clone(), report);
                     if let Some(dst_rel) = strip_dst_root(p, dst_root) {
                         self.emit_trace_with_src(
                             "create_directory",
@@ -4416,13 +4641,13 @@ impl Planner<'_> {
                             false,
                         ));
                     } else if opts.verbose > 0 {
-                        self.progress.println(&format!(
-                            "update metadata {} (requested directory metadata differs)",
-                            opts.display_directory(p)
+                        self.progress.println(&report.line(
+                            &opts.display_directory(p),
+                            "directory",
+                            opts,
                         ));
                     }
                 }
-                Some(_) => {}
             }
         }
     }
@@ -4538,13 +4763,9 @@ impl Planner<'_> {
         for ((dst, kind, replacement), error) in entries.into_iter().zip(errors) {
             match (error, replacement) {
                 (None, Some(replacement)) => {
-                    self.progress.metadata_updates.fetch_add(1, Relaxed);
-                    if self.opts.verbose > 0 && !self.opts.rsync_creation {
-                        self.progress.println(&format!(
-                            "updated metadata {}",
-                            self.opts.display_target(&replacement.dst)
-                        ));
-                    }
+                    replacement.report.settled(self.opts, self.progress, || {
+                        self.opts.display_target(&replacement.dst)
+                    });
                     let Replacement {
                         source: (src_path, source),
                         entry,
@@ -4577,6 +4798,7 @@ impl Planner<'_> {
                         dst_rel,
                         entry,
                         destination,
+                        ..
                     } = *replacement;
                     self.progress.files_unchanged.fetch_sub(1, Relaxed);
                     self.progress.bytes_unchanged.fetch_sub(entry.size, Relaxed);
@@ -6815,13 +7037,12 @@ impl Planner<'_> {
                     self.report_metadata_failure(dst, DeclaredKind::Dir, &error);
                 } else {
                     self.directory_restorations.remove(path);
-                    if !aborted && self.dry_run_changes.metadata_directories.remove(path) {
-                        self.progress.metadata_updates.fetch_add(1, Relaxed);
-                        if self.opts.verbose > 0 && !self.opts.rsync_creation {
-                            self.progress.println(&format!(
-                                "updated metadata {}",
+                    if !aborted {
+                        if let Some(report) = self.dry_run_changes.metadata_directories.remove(path)
+                        {
+                            report.settled(self.opts, self.progress, || {
                                 self.opts.display_directory(path)
-                            ));
+                            });
                         }
                     }
                 }
@@ -7238,6 +7459,7 @@ struct MetaFix {
 /// the receiver will not change its metadata in place: it is then copied and
 /// replaced (`fsops::vouch`).
 struct Replacement {
+    report: MetadataReport,
     source: (PathBytes, RegisteredPath),
     dst: PathBytes,
     rel: String,

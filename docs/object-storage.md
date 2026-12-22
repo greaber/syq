@@ -267,10 +267,11 @@ with one HEAD request for the bucket itself.
   Last-Modified time when an object has no stored time; add
   `--copy-metadata=permissions,ownership` to restore permissions and ownership
   too. When updating an entry in place, the receiver keeps its current owner
-  or group if it lacks permission to set the stored one. A replacement file
-  can belong to the receiving account. A mapping that explicitly sets an
-  owner or group requires that change to succeed. Changing an existing
-  object's metadata rewrites it. See
+  or group if it lacks permission to set the stored one. If only the group
+  differs on a symlink, syq keeps the original link unless a replacement
+  can take the stored group. A replacement file can belong to the receiving
+  account. A mapping that explicitly sets an owner or group requires that
+  change to succeed. Changing an existing object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
