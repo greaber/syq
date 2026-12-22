@@ -4270,7 +4270,7 @@ impl Worker {
     /// matched. Only count updates the reply can confirm.
     pub(super) fn report_completion(&self, job: &WorkerJob, matched: Option<MetadataOutcome>) {
         let opts = &self.opts;
-        if let Some(mut outcome) = matched {
+        if let Some(outcome) = matched {
             // A hard-link representative can reach the worker for metadata
             // repair alone. try_expected_match then trusts the quick check.
             // A protected destination or a declared digest requires checking
@@ -4286,14 +4286,6 @@ impl Worker {
             let Some(destination) = job.dst_entry.as_deref() else {
                 return;
             };
-            // The receiver sets exact times on a content match. Preserve the
-            // copy's comparison precision when counting a metadata repair.
-            if outcome.changed & flags::TIMES != 0
-                && opts.metadata_fix_flags(job.rel_bytes(), &job.entry, destination) & flags::TIMES
-                    == 0
-            {
-                outcome.changed &= !flags::TIMES;
-            }
             let inode_changed = outcome.changed == 0
                 && opts.inode_metadata_differs(job.rel_bytes(), &job.entry, destination);
             if outcome == MetadataOutcome::default() && !inode_changed {

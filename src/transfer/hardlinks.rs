@@ -1272,11 +1272,19 @@ impl Worker {
             }
     }
 
-    /// Metadata flags for a destination kept because its contents already
-    /// match: publication's, with the times policy of a content match.
+    /// Ask for the same mtime repair as the preview, including exact mapped
+    /// times. Even a redundant request can force replacement of a hard link.
     pub(super) fn unchanged_flags(&self, job: &WorkerJob) -> u8 {
-        (self.publication_flags(job) & !flags::TIMES)
-            | (self.opts.matching_flags_for(job.rel_bytes()) & flags::TIMES)
+        let path = job.rel_bytes();
+        let mut flags = self.publication_flags(job) & !flags::TIMES;
+        if self.opts.matching_flags_for(path) & flags::TIMES != 0
+            && job.dst_entry.as_deref().is_none_or(|destination| {
+                self.opts.metadata_fix_flags(path, &job.entry, destination) & flags::TIMES != 0
+            })
+        {
+            flags |= flags::TIMES;
+        }
+        flags
     }
 
     pub(super) fn finish_matched_basis(

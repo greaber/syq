@@ -2697,6 +2697,113 @@ fn metadata_copy(t: &Tmp, ssh: Option<&Path>, source: &Path, dst: &Path, extra: 
     String::from_utf8(out.stdout).unwrap()
 }
 
+fn assert_mtime_updates(stdout: &str, expected: u64) {
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(result["metadata_updates"], expected, "{result}");
+    assert_eq!(result["files_transferred"], 0, "{result}");
+    assert_eq!(result["files_unchanged"], 1, "{result}");
+}
+
+#[test]
+fn matching_contents_keep_truncated_mtimes_and_other_names() {
+    // Both the grouped comparison and a larger, individually compared file
+    // must keep the inode. Even a single name must keep the observed time.
+    for (size, linked, remote, compare) in [
+        (10, false, false, "--compare=hash"),
+        (10, true, false, "--compare=hash"),
+        (6 << 20, true, false, "--compare=hash"),
+        (10, true, true, "--compare=hash"),
+        (10, true, true, "--compare=metadata"),
+    ] {
+        let t = Tmp::new();
+        let ssh = remote.then(|| fake_ssh(&t));
+        let src = t.path("src");
+        let dst = t.path("dst");
+        let bytes = vec![7; size];
+        write(&src, &bytes);
+        write(&dst, &bytes);
+        let time = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+        File::open(&src).unwrap().set_modified(time).unwrap();
+        set_mtime(&dst, 1_700_000_000);
+        if linked {
+            fs::hard_link(&dst, t.path("other")).unwrap();
+        }
+        let before = fs::metadata(&dst).unwrap();
+        for flag in ["-n", "--no-progress"] {
+            let args = [compare, "--copy-metadata=mtime", "--json", flag];
+            let out = metadata_copy(&t, ssh.as_deref(), &src, &dst, &args);
+            assert_mtime_updates(&out, 0);
+            let after = fs::metadata(&dst).unwrap();
+            assert_eq!(after.ino(), before.ino());
+            assert_eq!(after.nlink(), before.nlink());
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        }
+    }
+}
+
+#[test]
+fn size_match_repairs_mtime_without_replacing_contents() {
+    let t = Tmp::new();
+    let src = t.path("src");
+    let dst = t.path("dst");
+    write(&src, b"new");
+    write(&dst, b"old");
+    set_mtime(&src, 1_700_000_000);
+    set_mtime(&dst, 1_600_000_000);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o400)).unwrap();
+    let before = fs::metadata(&dst).unwrap();
+    for (flag, expected, mtime) in [
+        ("-n", 1, 1_600_000_000),
+        ("--no-progress", 1, 1_700_000_000),
+        ("--no-progress", 0, 1_700_000_000),
+    ] {
+        let args = ["--compare=size", "--copy-metadata=mtime", "--json", flag];
+        assert_mtime_updates(&metadata_copy(&t, None, &src, &dst, &args), expected);
+        let after = fs::metadata(&dst).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.mtime(), mtime);
+        assert_eq!(read(&dst), b"old");
+    }
+}
+
+#[test]
+fn matching_contents_still_take_an_exact_mapping_mtime() {
+    let t = Tmp::new();
+    for name in ["src/file", "dst/file"] {
+        write(&t.path(name), b"same");
+        set_mtime(&t.path(name), 1_700_000_000);
+    }
+    let mut entry: serde_json::Value =
+        serde_json::from_str(&entry_line("file", "file", Some("file"))).unwrap();
+    entry["metadata"] = serde_json::json!({"mtime":1_700_000_000, "mtime_nsec":123_456_789});
+    for (flag, expected) in [("-nq", 1), ("-q", 1), ("-q", 0)] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "-C",
+                "src",
+                "--mapping",
+                "-",
+                "--into",
+                "dst",
+                "--compare=hash",
+                "--json",
+                flag,
+            ],
+            Some(entry.to_string().as_bytes()),
+        );
+        assert_output_ok(&out);
+        assert_mtime_updates(&String::from_utf8(out.stdout).unwrap(), expected);
+        let after = fs::metadata(t.path("dst/file")).unwrap();
+        assert_eq!(after.mtime(), 1_700_000_000);
+        assert_eq!(
+            after.mtime_nsec(),
+            if flag == "-q" { 123_456_789 } else { 0 }
+        );
+    }
+}
+
 /// Read a system-owned executable as a source to exercise the receiver's
 /// unprivileged ownership policy without requiring root or changing users.
 #[test]

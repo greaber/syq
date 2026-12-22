@@ -11,8 +11,8 @@ pub(crate) enum Handle {
     /// A descriptor the file was opened for reading or writing with.
     Open,
     /// A handle for the file's metadata only (`Root::open_metadata`):
-    /// `O_PATH` on Linux, for a file whose contents nothing read. It cannot
-    /// set times there.
+    /// `O_PATH` on Linux, for a file whose contents nothing read. Times
+    /// need `set_handle_times` there.
     Path,
 }
 
@@ -73,15 +73,18 @@ pub(crate) fn keep_existing(
     }
     #[cfg(debug_assertions)]
     fail_set_meta_for_test(place.label)?;
-    let set = set_meta_file_inner(
-        file,
-        keeping.handle,
-        meta,
-        flags,
-        current,
-        (false, true),
-        None,
-    );
+    let set = match keeping.handle {
+        Handle::Path => set_handle_metadata(file, meta, flags, current, None),
+        Handle::Open => set_meta_file_inner(
+            file,
+            Handle::Open,
+            meta,
+            flags,
+            current,
+            (false, true),
+            None,
+        ),
+    };
     let metadata = match keeping.setting {
         Some(doing) => set.with_context(|| format!("{doing} {}", place.label.display()))?,
         None => set?,
