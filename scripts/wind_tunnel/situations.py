@@ -454,10 +454,10 @@ def _known():
         # compare two, and only for local disks. An NFS client gives nothing
         # that would tell one server from another.
         ("again", "Same copy again", {"files": 8000, "request_ms": 40, "place": "disk",
-                                      "earlier": {"copies": 2}}),
+                                      "earlier": {"copies": 1}}),
         ("stale", "Remembered from better days",
          {"files": 4000, "crowd": [8, 0.35], "place": "disk",
-          "earlier": {"copies": 2, "files": 8000, "request_ms": 40, "crowd": None}}),
+          "earlier": {"copies": 1, "files": 8000, "request_ms": 40, "crowd": None}}),
         # Copies that only computing holds back, for `real`.
         ("fast-small", "Fast storage, small files", {"place": "memory", "files": 20_000}),
         ("fast-large", "Fast storage, large files",
