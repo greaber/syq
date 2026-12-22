@@ -4649,8 +4649,14 @@ fn run_transfer(
     // setup replies, including a replacement control after a declined offer.
     let endpoints = src_ctl.capacity().combine(dst_ctl.capacity());
     let mut round_trip = None;
-    for control in [&mut src_ctl, &mut dst_ctl] {
-        round_trip = round_trip.max(control.take_timed_round_trip());
+    for (remote, control) in [
+        (opts.src_remote, &mut src_ctl),
+        (opts.dst_remote, &mut dst_ctl),
+    ] {
+        // A local receiver's reply says nothing about the link.
+        if remote {
+            round_trip = round_trip.max(control.take_timed_round_trip());
+        }
     }
     #[cfg(debug_assertions)]
     let round_trip = round_trip.map(|time| {
@@ -6594,6 +6600,7 @@ fn run_transfer(
                     // separate logins could help, often before they have
                     // authenticated.
                     let small_update = ssh_sharing_possible
+                        && !fresh_destination
                         && (src_ep.is_remote() || dst_ep.is_remote())
                         && !all_remote_endpoints_use_tcp
                         && !multiplex_small_files
