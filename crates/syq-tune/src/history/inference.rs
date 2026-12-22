@@ -113,6 +113,17 @@ impl PooledInference {
         default_start: usize,
         profile: crate::TransportProfile,
     ) -> Option<Hint> {
+        self.solve_up_to(usize::MAX, specific, default_start, profile)
+    }
+
+    /// The best of the counts up to `most`, judged by all comparisons.
+    fn solve_up_to(
+        self,
+        most: usize,
+        specific: bool,
+        default_start: usize,
+        profile: crate::TransportProfile,
+    ) -> Option<Hint> {
         const FLOOR_MARGIN: f64 = 0.03;
         let PreparedSystem {
             verts,
@@ -127,7 +138,7 @@ impl PooledInference {
         let floor = default_start.max(verts[0]) as f64;
         let mut best_idx = 0usize;
         let mut best_u = f64::NEG_INFINITY;
-        for (k, &n) in verts.iter().enumerate() {
+        for (k, &n) in verts.iter().enumerate().filter(|(_, n)| **n <= most) {
             let nf = n as f64;
             let penalty = if nf >= floor {
                 above_floor_penalty(nf, floor, profile)
@@ -647,12 +658,11 @@ impl RunEvidence {
             .filter(|(segment, _)| segment.0 == workers)
             .map(|(segment, &span)| (segment.2, span))
             .max_by(|a, b| a.0.total_cmp(&b.0))?;
-        let mut fewer = self.clone();
-        fewer.segments.retain(|segment| segment.0 <= workers);
-        if fewer.segments.iter().any(|segment| segment.0 < workers) {
+        if self.segments.iter().any(|segment| segment.0 < workers) {
             let mut alone = PooledInference::default();
-            alone.push_run(0, 1.0, fewer);
-            if alone.solve(false, default_start, profile)?.workers != workers {
+            alone.push_run(0, 1.0, self.clone());
+            let hint = alone.solve_up_to(workers, false, default_start, profile)?;
+            if hint.workers != workers {
                 return None;
             }
         }
@@ -1393,6 +1403,49 @@ mod tests {
                 .workers,
             16
         );
+    }
+
+    #[test]
+    fn storage_that_changes_during_a_run_does_not_make_a_count_look_better() {
+        let speed_with_16 = |speeds: &[(usize, f64)]| {
+            let mut run = RunEvidence::default();
+            for (segment, &(workers, rate)) in speeds.iter().enumerate() {
+                for _ in 0..2 {
+                    run.push(Observation {
+                        segment: segment as i64,
+                        workers,
+                        seconds: 2.5,
+                        rate,
+                        usable: true,
+                    });
+                }
+            }
+            run.finish_segment();
+            run.best_segment(16, 1, crate::TransportProfile::Local)
+                .map(|(rate, _)| rate)
+        };
+        // The storage became faster at 32 workers. All counts did equally well.
+        let faster = [
+            (8, 10.0),
+            (15, 10.0),
+            (32, 10.0),
+            (32, 50.0),
+            (25, 50.0),
+            (16, 50.0),
+        ];
+        assert_eq!(speed_with_16(&faster), None);
+        // It became slower there, and from then on 15 did better than 32.
+        let slower = [(8, 100.0), (16, 150.0), (32, 180.0), (32, 20.0), (15, 25.0)];
+        assert_eq!(speed_with_16(&slower), None);
+        // It became faster, but more workers were better all along.
+        let better = [
+            (8, 50.0),
+            (16, 100.0),
+            (32, 130.0),
+            (32, 400.0),
+            (15, 280.0),
+        ];
+        assert_eq!(speed_with_16(&better), Some(100.0));
     }
 
     #[test]
