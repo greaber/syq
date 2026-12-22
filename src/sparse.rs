@@ -297,25 +297,48 @@ fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Res
         }
         HoleWrite::Punch => {}
     }
-    let block = block_size(file)?;
-    let aligned_start = offset
-        .checked_next_multiple_of(block)
-        .unwrap_or(end)
-        .min(end);
-    let aligned_end = end - (end % block);
+    let (aligned_start, aligned_end) = whole_blocks(file, offset, end)?;
     if aligned_end <= aligned_start {
         return zeros();
     }
     if aligned_start > offset {
         write_zeros_at(file, offset, aligned_start - offset)?;
     }
-    if aligned_start < punch_limit(file)? {
+    let limit = punch_limit(file)?;
+    if aligned_start < limit {
         punch(file, aligned_start, aligned_end - aligned_start)?;
     }
     if end > aligned_end {
         write_zeros_at(file, aligned_end, end - aligned_end)?;
+        // APFS can allocate the gap when the tail write crosses EOF.
+        // Keep the first punch before that write: if clearing old bytes
+        // fails, we must not have extended the file to its final size.
+        #[cfg(target_os = "macos")]
+        if aligned_end > limit {
+            punch(file, aligned_start, aligned_end - aligned_start)?;
+        }
     }
     Ok(len - (aligned_end - aligned_start))
+}
+
+fn whole_blocks(file: &File, offset: u64, end: u64) -> io::Result<(u64, u64)> {
+    let block = block_size(file)?;
+    let start = offset
+        .checked_next_multiple_of(block)
+        .unwrap_or(end)
+        .min(end);
+    Ok((start, end - (end % block)))
+}
+
+/// A block-aligned wire gap has no tail write inside `write_hole_at`.
+/// The following data extent can allocate it instead.
+#[cfg(target_os = "macos")]
+pub(crate) fn finish_gap(file: &File, offset: u64, end: u64) -> io::Result<()> {
+    let (start, stop) = whole_blocks(file, offset, end)?;
+    if start < stop && stop == end {
+        punch(file, start, stop - start)?;
+    }
+    Ok(())
 }
 
 /// `clear_existing` is false only for a newly created or truncated output. Old
@@ -422,16 +445,28 @@ impl Planned<'_> {
             0
         };
         let mut written = 0;
+        #[cfg(target_os = "macos")]
+        let mut pending = None;
         for request in &self.requests {
             match request {
                 Request::Write(range) => {
                     write(&self.data[range.clone()], self.offset + range.start as u64)?;
+                    #[cfg(target_os = "macos")]
+                    if let Some((offset, len)) = pending.take() {
+                        punch(file, offset, len)?;
+                    }
                     written += range.len() as u64;
                 }
                 Request::Punch(range) => {
                     let offset = self.offset + range.start as u64;
                     if offset < limit {
                         punch(file, offset, range.len() as u64)?;
+                    }
+                    // A following write can allocate these blocks on APFS.
+                    // A trailing hole alone never needs to grow the file.
+                    #[cfg(target_os = "macos")]
+                    if self.offset + range.end as u64 > limit {
+                        pending = Some((offset, range.len() as u64));
                     }
                 }
             }
@@ -473,10 +508,8 @@ fn punch_limit(file: &File) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn punch_limit(_: &File) -> io::Result<u64> {
-    // APFS accepts punches across and beyond EOF. Punch even fresh
-    // ranges to clear delayed zero allocations.
-    Ok(u64::MAX)
+fn punch_limit(file: &File) -> io::Result<u64> {
+    Ok(file.metadata()?.len())
 }
 
 fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {

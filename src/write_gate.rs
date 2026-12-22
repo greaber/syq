@@ -262,6 +262,12 @@ impl CachedFile {
             return Ok(dirty);
         }
         let mut write_gap = hole_mode.writer(&self.file);
+        #[cfg(target_os = "macos")]
+        let old_len = if sparse && !extents.is_empty() {
+            self.file.metadata()?.len()
+        } else {
+            u64::MAX
+        };
         let mut dirty = 0;
         let mut cursor = 0u64;
         for (index, extent) in extents.iter().enumerate() {
@@ -276,6 +282,10 @@ impl CachedFile {
                     extent.data.len() as u64
                 }
             };
+            #[cfg(target_os = "macos")]
+            if start > cursor && offset + start > old_len {
+                crate::sparse::finish_gap(&self.file, offset + cursor, offset + start)?;
+            }
             cursor = start + extent.data.len() as u64;
         }
         if cursor < len {
@@ -305,6 +315,46 @@ fn clear_staged_range(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn growing_across_a_scanned_or_transmitted_hole_keeps_it_sparse() {
+        use crate::proto::SparseExtent;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let end = 2 * 1024 * 1024;
+        let mut expected = vec![0; end + 4];
+        expected[..4].copy_from_slice(b"head");
+        expected[end..].copy_from_slice(b"tail");
+        for transmitted in [false, true] {
+            for old_len in [4, end / 2] {
+                let file = File::create(&path).unwrap();
+                file.write_all_at(&vec![1; old_len], 0).unwrap();
+                file.write_all_at(b"head", 0).unwrap();
+                let writer = CachedFile::new(file);
+                if transmitted {
+                    let extent = SparseExtent {
+                        off: (end - 4) as u32,
+                        data: b"tail".to_vec(),
+                    };
+                    writer
+                        .write_sparse_range_at(4, end as u64, &[extent], true, true)
+                        .unwrap();
+                } else {
+                    writer.write_range_at(&expected[4..], 4, true).unwrap();
+                }
+                writer.file().sync_all().unwrap();
+                let meta = writer.file().metadata().unwrap();
+                assert!(std::fs::read(&path).unwrap() == expected);
+                assert!(
+                    meta.blocks() * 512 < meta.len() / 4,
+                    "transmitted={transmitted} old_len={old_len}"
+                );
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
