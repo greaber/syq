@@ -5976,7 +5976,7 @@ fn run_transfer(
         delete_walk_failed: false,
         dst_root: dst_root.clone(),
         shown_dst_root: display_plan_target(dst, &dst_root, &args),
-        exact_destination: args.native.placement == Placement::As,
+        selected_root_metadata: false,
         exact_condition,
         mutation_root_condition,
         buffer: if defer_destination_mutations {

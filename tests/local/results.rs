@@ -980,6 +980,39 @@ fn native_cp_prune_results_cover_deletions() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn a_failed_final_metadata_change_names_the_selected_contents_root() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("src")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    set_mtime(&t.path("src"), 1_500_000_000);
+    set_mtime(&t.path("dst"), 1_600_000_000);
+    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .args([
+            "cp",
+            "--srcs-in",
+            "src",
+            "--into",
+            "dst",
+            "--copy-metadata=mtime",
+            "--results-fd",
+            "1",
+        ])
+        .env("SYQ_TEST_FAIL_SETMETA", "dst")
+        .capture_output()
+        .unwrap();
+    let records = json_records(&output, 23);
+    let failed = records
+        .iter()
+        .find(|r| r["disposition"] == "failed")
+        .unwrap();
+    assert_eq!(failed["action"], "create_directory");
+    assert_eq!(failed["dst"]["value"], "");
+    assert_eq!(records.last().unwrap()["errors"], 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn a_failed_final_metadata_change_names_the_exact_directory() {
     let t = Tmp::new();
     fs::create_dir(t.path("src")).unwrap();
