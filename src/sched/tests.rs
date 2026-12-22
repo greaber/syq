@@ -817,6 +817,62 @@ fn initial_ranges_preserve_coverage_alignment_and_split_floor() {
 }
 
 #[test]
+fn shared_upload_waits_for_ranges_before_counting_companions_for_tuning() {
+    let sched = Sched::new(4 << 20, 32 << 20);
+    for i in 0..8 {
+        sched.push_file(test_job(format!("note-{i}").as_bytes(), 4096));
+    }
+    let idx = sched.push_file(test_job(b"large", 24 << 20));
+    sched.plan_shared_upload(idx);
+    sched.reserve_initial_ranges(3);
+    sched.scan_done();
+    let only = sched.upload_with_companions();
+    assert_eq!(only, Some(idx));
+    assert!(matches!(sched.take(false, only), Some(Item::File(i)) if i == idx));
+    // While Prepare is outstanding, the queued notes neither justify
+    // extra logins nor give the control a batch it could not retry.
+    assert!(sched.take(false, only).is_none());
+    assert!(!sched.tuning_work(3, 0, 0).sufficient);
+    assert!(matches!(sched.try_next(), Some(Item::File(i)) if i != idx));
+    sched
+        .start_ranges(idx, vec![(0, 24 << 20)], Some(2 << 20))
+        .unwrap();
+    assert!(sched.tuning_work(3, 0, 0).sufficient);
+    assert!(matches!(sched.take(false, only), Some(Item::Range(_))));
+}
+
+#[test]
+fn shared_upload_keeps_its_reservation_across_companion_retries() {
+    let sched = Sched::new(4 << 20, 32 << 20);
+    sched.plan_shared_upload(1);
+    sched.reserve_initial_ranges(3);
+    sched.arm_direct_fallback(3);
+    // Two probes are running and another small file is queued.
+    {
+        let mut inner = sched.inner.lock().unwrap();
+        inner.probing = 2;
+        inner.files.push_test((4096, Reverse(FileOrder::new(2))));
+    }
+    // A companion rechecked after a source change can now have a partial.
+    sched.request_direct_fallback(0);
+    assert_eq!(sched.take_worker_count_request(), 0);
+    let small = sched.ranges_ready(0, vec![(0, 4096)]).unwrap();
+    assert_eq!(small.lock().unwrap().end, 4096);
+    assert!(!sched.needs_worker_capacity());
+    assert!(sched.range_done(&small));
+
+    let main = sched
+        .start_ranges(1, vec![(0, 24 << 20)], Some(2 << 20))
+        .unwrap();
+    assert_eq!(main.lock().unwrap().end, 2 << 20);
+    assert!(sched.needs_worker_capacity());
+    let inner = sched.inner.lock().unwrap();
+    assert_eq!(inner.upload_workers, Some(3));
+    assert_eq!(inner.outstanding[&1], 12);
+    assert_eq!(inner.files.len(), 1);
+}
+
+#[test]
 fn balanced_upload_pieces_cover_the_tail_without_inflating_the_worker_count() {
     let block = 4 << 20;
     for (size, workers, pieces) in [

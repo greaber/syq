@@ -179,7 +179,9 @@ impl Worker {
                     continue;
                 }
                 let write = ok(response, "read").and_then(|block| {
-                    let bytes = self.forward_range_block(&job, 0, job.entry.size, block)?;
+                    let bytes = job.entry.size;
+                    let request = self.range_write_request(&job, 0, bytes, block)?;
+                    self.send_range_write(request)?;
                     change_ok(self.dst.recv()?, "write")?;
                     job.done().store(bytes, Relaxed);
                     self.progress.add_bytes(bytes);

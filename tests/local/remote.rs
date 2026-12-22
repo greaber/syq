@@ -1897,16 +1897,62 @@ fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
         stderr_of(&out).contains("SSH startup limited to 2 workers"),
         "{out:?}"
     );
-    // A partial restores ordinary workers, with no optional channel
-    // whose refusal could cap the rest of the comparison at two.
+    // The control can compare this file on its own. There is no work for
+    // either an optional channel or an independent login.
     let log = fs::read_to_string(t.path("ssh.log")).unwrap();
     assert!(!log.contains("BatchMode=yes"), "{log}");
+    assert!(!log.contains("ControlPath=none"), "{log}");
     assert_eq!(fs::read_to_string(t.path("depth")).unwrap().trim(), "1 256");
     let events = fs::read_to_string(t.path("events")).unwrap();
     assert!(
         events.contains("compare-range 1 0 12582912 12582912"),
         "{events}"
     );
+    assert!(read(&t.path("dst/file")) == contents);
+    assert_earlier_partial_removed_where_possible(&partial);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_resume_keeps_the_third_comparison_range() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(96 << 20, 6797);
+    write(&t.path("src/file"), &contents);
+    let partial = t.path("dst/.file.syq-tmp.abcdefghijklmnop");
+    write(&partial, &contents[..32 << 20]);
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Keep the basis staged until the third worker has connected. A fast
+    // local copy could otherwise cancel its login before it starts.
+    let release = t.path("release");
+    let mut child = delayed_upload_command(&t, &ssh)
+        .arg(t.path("src/file"))
+        .arg(format!("fake:{}", t.s("dst/file")))
+        .env("SYQ_TEST_STAGED_BASIS_READY_FILE", t.path("staged"))
+        .env("SYQ_TEST_STAGED_BASIS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for(
+        "the third worker",
+        std::time::Duration::from_secs(30),
+        || {
+            child.try_wait().unwrap().is_some()
+                || fs::read_to_string(t.path("events")).is_ok_and(|s| s.contains("connected 2 0"))
+        },
+    );
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    // All three 32 MiB shares are useful. The third comparison worker
+    // gets an ordinary login, independent of optional channel admission.
+    assert!(!log.contains("BatchMode=yes"), "{log}");
+    assert_eq!(log.matches("ControlPath=none").count(), 1, "{log}");
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert_eq!(events.matches("compare-range ").count(), 3, "{events}");
     assert!(read(&t.path("dst/file")) == contents);
     assert_earlier_partial_removed_where_possible(&partial);
 }
@@ -2066,14 +2112,46 @@ fn shared_ssh_upload_retries_an_ordinary_worker_when_control_cannot_start() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn shared_ssh_upload_retries_a_lost_companion_batch_reply() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(24 << 20, 6791);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("src/note"), b"small");
+    // Let the control drain the large file with the companion still queued.
+    // Only a reconnectable worker should take the batch, even in this order.
+    let marker = t.path("drop");
+    let out = delayed_upload(&t, &ssh)
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", t.path("waiting"))
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", t.path("dst/file"))
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", "put-small-batch")
+        .env("SYQ_TEST_DROP_MARKER", &marker)
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(marker.exists(), "{out:?}");
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert!(events.contains("range 1 "), "{events}");
+    assert!(!events.contains("batch 1 "), "{events}");
+    assert!(read(&t.path("dst/file")) == contents);
+    assert_eq!(read(&t.path("dst/note")), b"small");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn shared_ssh_upload_respects_worker_limits_and_companions() {
     let contents = prng(24 << 20, 6794);
-    for (companion, limit) in [(false, 2), (true, 8)] {
+    for (companion, limit, split) in [
+        (0, 2, false),
+        (4096, 2, false),
+        (4096, 8, true),
+        (1 << 20, 8, false),
+    ] {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
         write(&t.path("src/file"), &contents);
-        if companion {
-            write(&t.path("src/other"), &[7; 4096]);
+        if companion > 0 {
+            write(&t.path("src/other"), &vec![7; companion]);
         }
         let out = delayed_upload(&t, &ssh)
             .arg(format!("--resource-limits=workers={limit}"))
@@ -2081,11 +2159,81 @@ fn shared_ssh_upload_respects_worker_limits_and_companions() {
             .unwrap();
         assert_output_ok(&out);
         assert!(read(&t.path("dst/file")) == contents);
-        if companion {
-            assert_eq!(read(&t.path("dst/other")), [7; 4096]);
+        if companion > 0 {
+            assert!(read(&t.path("dst/other")) == vec![7; companion]);
         }
         let events = fs::read_to_string(t.path("events")).unwrap();
-        assert!(!events.lines().any(|e| e.starts_with("range ")), "{events}");
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
+        if split {
+            assert!(events.lines().any(|e| e.starts_with("batch ")), "{events}");
+            let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+            assert!(!log.contains("ControlPath=none"), "{log}");
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_upload_bounds_the_companions_together() {
+    let contents = prng(24 << 20, 6798);
+    for (size, split) in [(512 * 1024 - 1, true), (512 * 1024, false)] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/a"), &vec![3; size]);
+        write(&t.path("src/b"), &vec![7; 512 * 1024]);
+        write(&t.path("src/z"), &contents);
+        let out = delayed_upload(&t, &ssh).run().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/a")) == vec![3; size]);
+        assert!(read(&t.path("dst/b")) == vec![7; 512 * 1024]);
+        assert!(read(&t.path("dst/z")) == contents);
+        let events = fs::read_to_string(t.path("events")).unwrap();
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_upload_limits_the_companion_count_even_for_tiny_files() {
+    let contents = prng(24 << 20, 6799);
+    for (count, split) in [(128, true), (129, false)] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/file"), &contents);
+        for i in 0..count {
+            write(&t.path(&format!("src/note-{i}")), &[i]);
+        }
+        let out = delayed_upload(&t, &ssh).run().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == contents);
+        for i in 0..count {
+            assert_eq!(read(&t.path(&format!("dst/note-{i}"))), [i]);
+        }
+        let events = fs::read_to_string(t.path("events")).unwrap();
+        if split {
+            // Both ordinary workers can claim a note at once. One takes
+            // all remaining notes, but its peer can steal unread groups
+            // later and start more batches.
+            let mut sizes = events
+                .lines()
+                .filter_map(|line| line.strip_prefix("batch "))
+                .map(|batch| batch.split_once(' ').unwrap().1);
+            assert!(sizes.any(|n| matches!(n, "127" | "128")), "{events}");
+            assert!(!events.contains("batch 1 "), "{events}");
+        }
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
     }
 }
 

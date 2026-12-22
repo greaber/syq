@@ -336,6 +336,11 @@ impl Worker {
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
         let mut first_item = true;
+        let upload_only = self
+            .opts
+            .ssh_channels
+            .worker_control(self.id)
+            .and_then(|_| self.sched.upload_with_companions());
         loop {
             if !self.gate.allowed(self.id) {
                 // A parked worker keeps no publication waiting, nor a range
@@ -360,7 +365,7 @@ impl Worker {
                 // Take further work while publications are in flight, but
                 // settle them before waiting for work or leaving: settling
                 // can queue a changed file again.
-                match self.sched.try_next() {
+                match self.sched.take(false, upload_only) {
                     Some(Item::Exit) | None => self.settle_between_items(true)?,
                     Some(item) => {
                         let Some(item) = self.take_own_login_before(item)? else {
@@ -377,11 +382,13 @@ impl Worker {
                     .observation
                     .as_ref()
                     .map(|a| a.span(crate::transfer_observations::Stage::AwaitingWork));
-                self.sched.try_next().unwrap_or_else(|| {
+                self.sched.take(false, upload_only).unwrap_or_else(|| {
                     // A worker waiting for work keeps no range read buffer.
                     self.src.release_read_buffer();
                     self.job_access = None;
-                    self.sched.next()
+                    self.sched
+                        .take(true, upload_only)
+                        .expect("waiting for work")
                 })
             };
             if matches!(item, Item::Exit) {
@@ -664,13 +671,29 @@ impl Worker {
                     if let Some(upload) = &upload {
                         batch_bytes = batch_bytes.min(upload.window());
                     }
-                    let target = self
-                        .sched
-                        .begin_fast_batch(self.gate.active(), self.fast_batch_files);
+                    // A shared upload has at most one startup batch of
+                    // companions. Don't split it into more round trips for
+                    // senders that are still busy with the large file.
+                    let peers = if self.sched.is_upload_companion(idx) {
+                        1
+                    } else {
+                        self.gate.active()
+                    };
+                    let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
+                    // Share at most one normal write window across active
+                    // workers, even at high rates. A larger first file
+                    // still goes alone.
+                    if let Some(limit) = &self.bwlimit {
+                        let window = FAST_GROUP_BYTES
+                            * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
+                        let share = limit.burst_bytes().min(window) / peers.max(1) as u64;
+                        batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
+                    }
                     let mut batch = vec![idx];
-                    // Keep rate-limited batches to one file so a push can't
-                    // accumulate locally and then hit the network in a burst.
-                    if self.bwlimit.is_none() {
+                    // A worker-paced push must not accumulate data locally
+                    // and then hit the network in a burst.
+                    if self.bwlimit.is_none() || (self.opts.same_host && first_bytes < batch_bytes)
+                    {
                         batch.extend(self.sched.take_small_near(
                             idx,
                             fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
@@ -695,11 +718,10 @@ impl Worker {
                     let fast_result = self.fast_batch(&mut fast);
                     // A slower neighbour can start its own upload below.
                     drop(upload);
-                    // A dead transport's files go back in the queue before
-                    // their probes end, so the copy never looks finished
-                    // while they wait for another connection.
+                    // Local batches have already returned just the files
+                    // without replies. Remote batches retry as a whole.
                     let requeue = fast_result.is_err() && self.transport_dead();
-                    if requeue {
+                    if requeue && !self.opts.same_host {
                         for &i in &fast {
                             self.sched.requeue(i);
                         }
@@ -732,6 +754,21 @@ impl Worker {
                         }
                     }
                     for (position, &i) in slow.iter().enumerate() {
+                        if self.opts.same_host {
+                            // A previous neighbour can still have a Finalize
+                            // in flight. Settle it before preparing another
+                            // neighbour, which can truncate a file in place.
+                            let settled = self.settle_publications(true);
+                            if settled.is_err()
+                                || self.sched.is_aborted()
+                                || !self.gate.allowed(self.id)
+                            {
+                                for &pending in &slow[position..] {
+                                    self.sched.return_unstarted(Item::File(pending));
+                                }
+                                return settled;
+                            }
+                        }
                         if let Err(e) = self.handle_file(i) {
                             if self.transport_dead() {
                                 for &pending in &slow[position + 1..] {
@@ -952,7 +989,7 @@ impl Worker {
             && !self.inspects_destination(j)
             && jobs.destination(idx).map_or_else(|| {
                 self.streams_new_file(j)
-                    && !self.opts.ssh_channels.split_new_upload.load(Relaxed)
+                    && !self.split_new_upload(idx)
                     && !self.opts.ssh_channels.split_download.load(Relaxed)
             }, |existing| {
                 // An in-place file is written whether or not it is worth
@@ -1021,6 +1058,16 @@ impl Worker {
             None => std::time::Instant::now(),
         };
         let valid = Self::record_small_batch_reply(&sent, response, results);
+        // A valid reply can still report a full destination. Stop local
+        // workers before refilling the window. Already issued writes drain
+        // and their individual results are reported as usual.
+        if self.opts.same_host
+            && sent
+                .iter()
+                .any(|&i| matches!(&results[i], Some(Err(e)) if capacity_os_kind(os_kind_of(e))))
+        {
+            self.sched.abort();
+        }
         self.settle_setup_latency();
         if self.adaptive_batches()
             && valid
@@ -1060,6 +1107,11 @@ impl Worker {
     ) -> Result<()> {
         // Small files are read whole, never into a kept range buffer.
         self.src.release_read_buffer();
+        // Tracking waits for older Finalize replies anyway. Act on those
+        // replies before issuing a local batch or starting its neighbours.
+        if self.opts.same_host {
+            self.settle_publications(true)?;
+        }
         let early = self.dst.track_small_batches(self.progress.clone())?;
         let window = if self.compact_windows {
             2
@@ -1106,7 +1158,7 @@ impl Worker {
                 // A retired worker finishes its issued groups, but leaves the
                 // unread suffix available to peers instead of refilling the pipe.
                 while reads.len() < read_window {
-                    let started = std::time::Instant::now();
+                    let mut started = std::time::Instant::now();
                     if adaptive {
                         // Apply acknowledgments already queued by the reader
                         // before sizing more work. Waiting for a full write
@@ -1145,9 +1197,18 @@ impl Worker {
                     let Some(group) = next_group(limit) else {
                         break;
                     };
+                    // Reserve the entire read together. Per-file waits could
+                    // interleave across workers and release several groups at once.
+                    if self.bwlimit.is_some() {
+                        self.limit_read(jobs[group.clone()].iter().map(|job| job.entry.size).sum());
+                        if self.opts.same_host {
+                            // Time queued behind other workers on the rate
+                            // limiter says nothing about storage latency.
+                            started = std::time::Instant::now();
+                        }
+                    }
                     let mut requests = Vec::new();
                     for job in &jobs[group.clone()] {
-                        self.limit(job.entry.size);
                         requests.push(SmallRead {
                             path: job.src(),
                             source: self.source_reference(job),
@@ -1162,17 +1223,12 @@ impl Worker {
                     }
                     let count = requests.len();
                     if count > 0 {
-                        let sent = self
-                            .sched
-                            .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)));
-                        if let Err(error) = sent {
-                            Self::fail_small_batch(results, group.clone(), &error);
-                            return Err(error);
-                        }
+                        self.sched
+                            .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)))?;
                     }
                     reads.push_back((group.clone(), count, started));
                 }
-                let Some((group, count, started)) = reads.pop_front() else {
+                let Some((group, count, mut started)) = reads.pop_front() else {
                     // Old writes can prevent refill before this window is full.
                     // Retire their replies and retry with the updated estimate.
                     if let Some(write) = writes.pop_front() {
@@ -1259,15 +1315,23 @@ impl Worker {
                     sent.push(idx);
                 }
                 if !puts.is_empty() {
+                    if self.opts.same_host {
+                        if self.bwlimit.is_some() {
+                            let bytes = puts.iter().map(|put| put.data.len() as u64).sum();
+                            let waiting = std::time::Instant::now();
+                            self.limit_local_write(bytes);
+                            started += waiting.elapsed();
+                        }
+                        if self.sched.is_aborted() {
+                            break;
+                        }
+                    }
                     if let Some(scope) =
                         early.as_ref().filter(|_| self.sched.initial_batch(started))
                     {
                         scope.mark_next_initial();
                     }
-                    if let Err(error) = self.dst.send(Request::PutSmallBatch(puts)) {
-                        Self::fail_small_batch(results, sent, &error);
-                        return Err(error);
-                    }
+                    self.dst.send(Request::PutSmallBatch(puts))?;
                     writes.push_back((sent, started));
                 }
                 if writes.len() >= write_window
@@ -1457,10 +1521,12 @@ impl Worker {
             .fold((0, 0), |(bytes, files), (job, _)| {
                 (bytes + job.entry.size, files + 1)
             });
-        if let Err(error) = result {
+        // Keep confirmed local replies on disconnect, even if a peer
+        // aborts before the retry. Only files without replies go back.
+        if result.is_err() && !(self.opts.same_host && self.transport_dead()) {
             self.progress.bytes_done.fetch_sub(credited, Relaxed);
             self.progress.undo_tuning_files(credited_files);
-            return Err(error);
+            return result;
         }
         for ((idx, j), res) in batch.iter().zip(jobs.iter()).zip(results) {
             let Some(res) = res else {
@@ -1527,7 +1593,7 @@ impl Worker {
             self.opts.settled_source_job(j, j.dst_entry.as_deref());
             self.report_completion(j, false);
         }
-        Ok(())
+        result
     }
 
     /// Update the next attempt while the caller still owns the file.
@@ -1981,7 +2047,7 @@ impl Worker {
                 // The one-worker automatic start was only a cheap direct
                 // copy probe. Restore the normal local worker count before
                 // exposing userspace ranges for an unsupported offload.
-                self.sched.request_direct_fallback();
+                self.sched.request_direct_fallback(idx);
             }
             let final_entry = job.dst_entry.as_deref();
             if let Some(f) = &final_entry {
@@ -2069,7 +2135,7 @@ impl Worker {
             let inplace_ranges = inplace_diff.map(|diff| diff.ranges);
 
             if prepared.partial_size.is_some() || prepared.has_candidates || final_is_file {
-                self.sched.request_direct_fallback();
+                self.sched.request_direct_fallback(idx);
             }
             if inplace {
                 let ranges = if reuse_blocks {
@@ -2181,7 +2247,7 @@ impl Worker {
             // Partials, comparisons and source-change retries keep their
             // existing range boundaries.
             if job.attempt == 0 && self.automatic_upload() {
-                if opts.ssh_channels.upload_control.get().is_some() {
+                if self.sched.shares_upload(idx) {
                     // Limit the tuner before publishing the pieces, once
                     // Prepare has ruled out a resume. A partial can still
                     // restore the ordinary number of comparison workers.
@@ -2650,7 +2716,7 @@ impl Worker {
         jobs[idx].compare_ranges = true;
         jobs[idx].compare_final = compare_final;
         drop(jobs);
-        self.sched.request_direct_fallback();
+        self.sched.request_direct_fallback(idx);
         Ok(())
     }
 
@@ -2833,6 +2899,11 @@ impl Worker {
         ))
     }
 
+    fn split_new_upload(&self, idx: usize) -> bool {
+        self.opts.ssh_channels.split_new_upload.load(Relaxed)
+            && !self.sched.is_upload_companion(idx)
+    }
+
     fn prepare_file(
         &mut self,
         idx: usize,
@@ -2843,7 +2914,7 @@ impl Worker {
         // sidecar in its staged mode, the final bits, unless a group change
         // or an ACL keeps either private until finalize.
         let mut flags = self.publication_flags(job);
-        let split_upload = self.opts.ssh_channels.split_new_upload.load(Relaxed)
+        let split_upload = self.split_new_upload(idx)
             && job.dst_entry.is_none()
             && !self.opts.snapshots.enabled()
             && !self.opts.has_expected_for(job)
@@ -3381,20 +3452,19 @@ impl Worker {
         );
     }
 
-    /// Check the reply against its request before sending any bytes to
-    /// the held destination stage. The caller collects the write reply.
-    fn forward_range_block(
-        &mut self,
+    /// Check the reply against its request before reserving bandwidth or
+    /// sending bytes. Both block types must cover exactly the requested range.
+    fn range_write_request(
+        &self,
         job: &WorkerJob,
         expected_off: u64,
         expected_len: u64,
         response: Response,
-    ) -> Result<u64> {
+    ) -> Result<Request> {
         Ok(match response {
             Response::Block { off, hash, data } => {
                 validate_range_reply(expected_off, expected_len, off, data.len())?;
-                let n = data.len() as u64;
-                if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
+                Request::WriteRange {
                     path: job.dst(),
                     inplace: job.inplace,
                     copy_id: self.copy_id(),
@@ -3402,10 +3472,7 @@ impl Worker {
                     off,
                     hash,
                     data,
-                })? {
-                    self.src.reuse_read_buffer(buffer);
                 }
-                n
             }
             Response::SparseBlock {
                 off,
@@ -3414,7 +3481,7 @@ impl Worker {
                 extents,
             } => {
                 validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
-                self.dst.send(Request::WriteSparseRange {
+                Request::WriteSparseRange {
                     path: job.dst(),
                     inplace: job.inplace,
                     copy_id: self.copy_id(),
@@ -3423,11 +3490,18 @@ impl Worker {
                     len,
                     hash,
                     extents,
-                })?;
-                u64::from(len)
+                }
             }
             other => bail!("unexpected response {other:?}"),
         })
+    }
+
+    /// The caller collects the write reply.
+    fn send_range_write(&mut self, write: Request) -> Result<()> {
+        if let Some(buffer) = self.dst.send_recycling(write)? {
+            self.src.reuse_read_buffer(buffer);
+        }
+        Ok(())
     }
 
     pub(super) fn transfer_range_pipeline(
@@ -3446,7 +3520,9 @@ impl Worker {
         let upload = self.upload_window();
         // Keep the 16-deep window to 4 MiB per sender on the shared
         // upload. The adaptive budget can still choose smaller requests.
-        let request_limit = if self.opts.ssh_channels.whole_upload.load(Relaxed) && job.attempt == 0
+        let request_limit = if self.opts.ssh_channels.whole_upload.load(Relaxed)
+            && self.sched.shares_upload(idx)
+            && job.attempt == 0
         {
             block.min(256 << 10)
         } else {
@@ -3564,7 +3640,7 @@ impl Worker {
                     };
                     flight.pending += 1;
                     let started = std::time::Instant::now();
-                    self.limit(n);
+                    self.limit_read(n);
                     self.src.send(Request::ReadRange {
                         path: job.src(),
                         source: self.source_reference(job),
@@ -3597,8 +3673,13 @@ impl Worker {
 
                 let response = self.src.recv();
                 let response = ok(response?, "read").inspect_err(|_| read_failed = true)?;
-                let n = self.forward_range_block(job, expected_off, expected_len, response)?;
-                pending_writes.push_back((slot, n, started));
+                let write = self.range_write_request(job, expected_off, expected_len, response)?;
+                self.limit_local_write(expected_len);
+                if self.local_write_cancelled() {
+                    break;
+                }
+                self.send_range_write(write)?;
+                pending_writes.push_back((slot, expected_len, started));
                 while pending_writes.len() >= write_window
                     || upload.as_ref().is_some_and(|upload| {
                         pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>() >= upload.window()
@@ -3790,6 +3871,9 @@ impl Worker {
                             break;
                         }
                         self.limit(claimed);
+                        if self.local_write_cancelled() {
+                            break;
+                        }
                         if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
                             path: job.dst(),
                             inplace: job.inplace,
@@ -3835,6 +3919,9 @@ impl Worker {
                             break;
                         }
                         self.limit(claimed);
+                        if self.local_write_cancelled() {
+                            break;
+                        }
                         self.dst.send(Request::WriteSparseRange {
                             path: job.dst(),
                             inplace: job.inplace,
@@ -3913,6 +4000,31 @@ impl Worker {
     /// Pace `bytes` under `--bwlimit`, as `BandwidthLimit::wait` does, but
     /// stop waiting once the copy has failed.
     pub(super) fn limit(&self, bytes: u64) {
+        self.limit_read(bytes);
+        self.limit_local_write(bytes);
+    }
+
+    // Ranges and small batches reserve before reading. Other paths already
+    // pace at submission, so they check both clocks together in limit().
+    fn limit_read(&self, bytes: u64) {
+        self.pace(bytes, BandwidthLimit::reserve);
+    }
+
+    fn local_write_cancelled(&self) -> bool {
+        self.opts.same_host && self.bwlimit.is_some() && self.sched.is_aborted()
+    }
+
+    fn limit_local_write(&self, bytes: u64) {
+        if self.opts.same_host {
+            self.pace(bytes, BandwidthLimit::reserve_local_write);
+        }
+    }
+
+    fn pace(
+        &self,
+        bytes: u64,
+        reserve: impl FnOnce(&BandwidthLimit, std::time::Instant, u64) -> std::time::Instant,
+    ) {
         if let Some(limit) = &self.bwlimit {
             if bytes == 0 {
                 return;
@@ -3922,7 +4034,7 @@ impl Worker {
                 .as_ref()
                 .map(|a| a.span(crate::transfer_observations::Stage::Pacing));
             let now = std::time::Instant::now();
-            let at = limit.reserve(now, bytes);
+            let at = reserve(limit, now, bytes);
             if at > now {
                 self.sched.sleep_unless_aborted(at);
             }

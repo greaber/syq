@@ -6303,6 +6303,215 @@ fn received_batch_feedback_sizes_the_next_source_request() {
     }
 }
 
+#[test]
+fn local_capacity_error_survives_connection_loss_during_drain() {
+    // Keep confirmed results whether the abort is already known or a
+    // peer reports it later. A failed send is not a per-file reply.
+    for (quota, send_failure) in [(true, false), (false, false), (true, true)] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        for i in 0..3 * LOCAL_GROUP_FILES {
+            sched.push_file(pipeline_job(format!("file{i}").as_bytes(), 128));
+        }
+        sched.scan_done();
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(128),
+            ..Default::default()
+        }));
+        let mut reply = vec![None; LOCAL_GROUP_FILES];
+        reply[0] = quota.then_some(WireError {
+            message: "quota".into(),
+            io_kind: Some(WireIoKind::QuotaExceeded),
+            raw_os_error: None,
+            condition_not_met: false,
+        });
+        let dst = Arc::new(Mutex::new(PipelineState {
+            replies: [Response::Applied(reply)].into(),
+            fail_send: send_failure.then_some(2),
+            fail_receive: Some(2),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.tuning = Default::default();
+        opts.same_host = true;
+        opts.dst_remote = false;
+        worker.fast_batch_files = FAST_BATCH_FILES;
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1 << 20)));
+        assert!(worker.process_item(sched.next()).is_err());
+        assert_eq!(sched.is_aborted(), quota);
+        assert_eq!(worker.progress.errors.load(Relaxed), u64::from(quota));
+        let completed = LOCAL_GROUP_FILES as u64 - u64::from(quota);
+        assert_eq!(worker.progress.files_done.load(Relaxed), completed);
+        assert_eq!(worker.progress.bytes_done.load(Relaxed), completed * 128);
+        if !quota {
+            // Only the two groups without replies should be retried.
+            let mut retry = std::collections::BTreeSet::new();
+            while let Item::File(i) = sched.next() {
+                assert!(retry.insert(i));
+                assert_eq!(sched.jobs.lock().unwrap().done(i).load(Relaxed), 0);
+                assert!(sched.ranges_ready(i, vec![]).is_none());
+            }
+            assert_eq!(retry.len(), 2 * LOCAL_GROUP_FILES);
+        }
+    }
+}
+
+#[test]
+fn capped_local_range_cancelled_on_read_submits_and_credits_neither_block_type() {
+    for sparse in [false, true] {
+        let (sched, range, job) = pipeline_ranges(&[(0, 512)]);
+        let hash = content_digest(&[0; 512]);
+        let reply = if sparse {
+            Response::SparseBlock {
+                off: 0,
+                len: 512,
+                hash,
+                extents: vec![],
+            }
+        } else {
+            Response::Block {
+                off: 0,
+                hash,
+                data: vec![0; 512].into(),
+            }
+        };
+        let src = Arc::new(Mutex::new(PipelineState {
+            replies: [reply].into(),
+            abort_on_receive: Some(sched.clone()),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.same_host = true;
+        opts.dst_remote = false;
+        opts.sparse = sparse;
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(4096)));
+        let mut credited = 0;
+        worker
+            .transfer_range_pipeline(&job, &range, &mut credited, 512, 1, 1)
+            .unwrap();
+        assert!(sched.is_aborted());
+        assert!(src.lock().unwrap().replies.is_empty());
+        assert!(dst.lock().unwrap().requests.is_empty());
+        assert_eq!(credited, 0);
+        assert_eq!(job.done().load(Relaxed), 0);
+        assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+    }
+}
+
+#[test]
+fn an_aborted_capped_local_stream_does_not_submit_the_claimed_block() {
+    let (sched, range, _) = pipeline_ranges(&[(0, 512)]);
+    let src = Arc::new(Mutex::new(PipelineState {
+        auto_ranges: true,
+        abort_on_receive: Some(sched.clone()),
+        abort_receive_number: Some(2),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_ranges: true,
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
+    worker.transfer_streaming_range(&range, &mut 0).unwrap();
+    assert!(sched.is_aborted());
+    assert!(dst.lock().unwrap().requests.is_empty());
+    assert!(src.lock().unwrap().replies.is_empty());
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+}
+
+#[test]
+fn a_stalled_local_batch_and_the_next_range_share_the_write_allowance() {
+    let (sched, range, _) = pipeline_ranges(&[(0, 512)]);
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        auto_small_size: Some(256),
+        latency: Some(std::time::Duration::from_millis(200)),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_small_size: Some(256),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    worker.bwlimit = Some(Arc::new(BandwidthLimit::new(4096)));
+    let jobs = [b"a", b"b"].map(|name| pipeline_snapshot(pipeline_job(name, 256)));
+    let mut group = Some(0..2);
+    worker
+        .transfer_small_batches(&jobs, |_| group.take(), &mut [None, None])
+        .unwrap();
+    for endpoint in [&src, &dst] {
+        let mut state = endpoint.lock().unwrap();
+        state.auto_small_size = None;
+        state.latency = None;
+        state.auto_ranges = true;
+    }
+    // The source stalled long enough to read another 512 bytes at once.
+    // The first write used the entire burst, so the second waits 125 ms.
+    worker.transfer_range(&range, &mut 0).unwrap();
+    let state = dst.lock().unwrap();
+    assert!(matches!(state.requests[0], Request::PutSmallBatch(_)));
+    assert!(matches!(state.requests[1], Request::WriteRange { .. }));
+    assert!(state.sent_at[1] - state.sent_at[0] >= std::time::Duration::from_millis(100));
+}
+
+#[test]
+fn paced_local_batches_share_one_burst_even_below_the_request_floor() {
+    // At 1 KiB/s the burst is 128 bytes, although individual requests
+    // can still carry 512. A file larger than its share goes alone.
+    for (local, workers, size, rate, expected) in [
+        (true, 1, 16, 1024, 8),
+        (true, 4, 16, 1024, 2),
+        (true, 4, 64, 1024, 1),
+        (false, 1, 16, 1024, 1),
+        // At high rates 32 workers share a single 4 MiB window.
+        (true, 32, 16 << 10, 1 << 30, 8),
+    ] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        for i in 0..32 * workers {
+            sched.push_file(pipeline_job(format!("file{i}").as_bytes(), size));
+        }
+        sched.scan_done();
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(size),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            auto_small_size: Some(size),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.tuning = Default::default();
+        opts.block = 4 << 20;
+        opts.same_host = local;
+        opts.dst_remote = !local;
+        worker.fast_batch_files = FAST_BATCH_FILES;
+        worker.gate = Gate::new(workers);
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(rate)));
+        worker.process_item(sched.next()).unwrap();
+        assert_eq!(worker.progress.files_done.load(Relaxed), expected);
+        assert_eq!(worker.benchmark.max_batch_bytes, expected * size);
+        // A peer cannot slip a reservation between files in one
+        // read, even when adaptive sizing splits a batch across reads.
+        let reads = src.lock().unwrap().requests.len();
+        if expected > 1 {
+            assert!(reads < expected as usize);
+        }
+        assert_eq!(worker.bwlimit.unwrap().reservations.load(Relaxed), reads);
+    }
+}
+
 /// A worker pacing under a low `--bwlimit`, as one sending a comparison
 /// group's patches does, stops as soon as the copy fails elsewhere rather
 /// than sleeping out bytes it will no longer send; once the copy has
