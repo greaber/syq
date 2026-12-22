@@ -344,6 +344,9 @@ fn a_low_open_file_limit_fails_only_small_uploads() {
     limits.rlim_cur = limits.rlim_cur.min(64);
     crate::fsops::set_nofile_limits(&limits).unwrap();
     assert!(tuning::small_object_capacity(1024).is_err());
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(engine.local_download_limit(1 << 30, u64::MAX), None);
     let small = || std::iter::repeat_n(1024u64, 100);
     // Downloads of small objects, few or many, a count the user fixed,
     for count in [2, 100] {
@@ -481,6 +484,151 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
                 fixed.unwrap_or(small.unwrap_or(capacity).min(capacity)),
                 "{case}"
             );
+        }
+    }
+}
+
+#[test]
+fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
+    const MIB: u64 = 1 << 20;
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(engine.balanced_part(64 * MIB), None);
+    assert_eq!(engine.balanced_part(64 * MIB + 1), Some(17 * MIB));
+    assert_eq!(engine.balanced_part(128 * MIB), Some(32 * MIB));
+    assert_eq!(engine.balanced_part(192 * MIB + 1), Some(49 * MIB));
+    assert_eq!(engine.balanced_part(256 * MIB), None);
+    assert_eq!(engine.balanced_part(1024 * MIB), None);
+    assert_eq!(engine.part_size(640_001 * MIB), 65 * MIB);
+    for other in [8, 16, 64] {
+        assert!(engine.reusable_part(128 * MIB, 32 * MIB, other * MIB));
+        assert!(engine.reusable_part(128 * MIB, other * MIB, 32 * MIB));
+    }
+    assert!(!engine.reusable_part(128 * MIB, 32 * MIB, 29 * MIB));
+    let explicit = planning_engine(&["--performance-tuning=s3-part-size=9M"]);
+    assert!(!explicit.reusable_part(128 * MIB, 9 * MIB, 32 * MIB));
+}
+
+#[test]
+fn faster_head_preserves_the_part_size_planned_before_recovery() {
+    let engine = planning_engine(&[]);
+    let size = 1 << 30;
+    engine.tuning.observe_control(Duration::from_millis(5));
+    let planned = engine.part_size(size);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_ne!(planned, engine.part_size(size));
+    assert!(engine.reusable_part(size, planned, 8 << 20));
+    assert!(!engine.reusable_part(size, planned, 64 << 20));
+}
+
+#[test]
+fn local_download_growth_respects_part_settings_and_resource_limits() {
+    crate::raise_nofile();
+    const SIZE: u64 = 1 << 30;
+    for (flags, limit) in [
+        (&[][..], Some(16)),
+        (&["--resource-limits=s3-requests=6"][..], Some(6)),
+        (&["--resource-limits=s3-parts-per-object=7"][..], Some(7)),
+        (&["--performance-tuning=s3-requests=3"][..], None),
+        (&["--resource-limits=s3-parts-per-object=2"][..], None),
+        (&["--performance-tuning=s3-parts-per-object=7"][..], None),
+        (&["--performance-tuning=s3-part-size=64M"][..], None),
+    ] {
+        let engine = planning_engine(flags);
+        engine.object_workers(std::iter::once(SIZE)).unwrap();
+        engine.tuning.observe_control(Duration::from_millis(10));
+        assert_eq!(engine.local_download_limit(SIZE, 256 << 20), None);
+        engine.tuning.observe_control(Duration::from_millis(1));
+        assert_eq!(engine.local_download_limit(SIZE, 128 << 20), None);
+        assert_eq!(engine.local_download_limit(64 << 20, u64::MAX), None);
+        assert_eq!(
+            engine.local_download_limit(SIZE, 256 << 20),
+            limit,
+            "{flags:?}"
+        );
+    }
+    let mut paced = planning_engine(&[]);
+    paced.tuning.observe_control(Duration::from_millis(1));
+    paced.bandwidth = Some(crate::bwlimit::BandwidthLimit::new(1 << 20));
+    assert_eq!(paced.local_download_limit(SIZE, u64::MAX), None);
+}
+
+#[tokio::test]
+async fn local_ranges_need_two_slow_bodies_and_respect_the_ceiling() {
+    let ramp = Arc::new(RangeRamp::new(7));
+    let mut active = Vec::new();
+    for index in 0..4 {
+        active.push(RangeRamp::admit(Some(ramp.clone()), index).await);
+    }
+    let next = RangeRamp::admit(Some(ramp.clone()), 4);
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    ramp.observe(0, Duration::from_millis(49));
+    ramp.observe(1, Duration::from_millis(50));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    ramp.observe(2, Duration::from_millis(70));
+    active.push(next.await);
+    ramp.observe(3, Duration::from_millis(100));
+    assert_eq!(ramp.slots.available_permits(), 2);
+    drop(active);
+    assert_eq!(ramp.slots.available_permits(), 7);
+}
+
+#[test]
+fn distant_downloads_pair_only_automatic_ranges_with_room_for_parallel_requests() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let sizes = |engine: &Engine, size| {
+        let part = engine.part_size(size);
+        (part / MIB, engine.download_range_size(size, part) / MIB)
+    };
+    let engine = planning_engine(&[]);
+    assert_eq!(sizes(&engine, 8 * GIB), (8, 8));
+    engine.tuning.observe_control(Duration::from_millis(100));
+    assert_eq!(sizes(&engine, MIB), (8, 8));
+    assert_eq!(sizes(&engine, 4 * GIB - 1), (8, 8));
+    assert_eq!(sizes(&engine, 4 * GIB), (8, 16));
+    assert_eq!(sizes(&engine, 32 * GIB), (8, 16));
+    assert_eq!(sizes(&engine, 100 * GIB), (11, 11));
+    engine.tuning.observe_control(Duration::from_millis(8));
+    assert_eq!(sizes(&engine, 8 * GIB), (8, 8));
+    engine.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(sizes(&engine, 8 * GIB), (64, 64));
+
+    let wide = planning_engine(&["--performance-tuning=s3-parts-per-object=512,s3-requests=512"]);
+    wide.tuning.observe_control(Duration::from_millis(100));
+    assert_eq!(sizes(&wide, 4 * GIB), (8, 8));
+    assert_eq!(sizes(&wide, 32 * GIB), (8, 16));
+
+    for (flag, expected) in [
+        ("--performance-tuning=s3-part-size=8M", 8),
+        ("--performance-tuning=s3-part-size=12M", 12),
+        ("--s3-endpoint=https://t3.storage.dev", 16),
+    ] {
+        let engine = planning_engine(&[flag]);
+        engine.tuning.observe_control(Duration::from_millis(100));
+        assert_eq!(sizes(&engine, 8 * GIB), (expected, expected), "{flag}");
+    }
+}
+
+#[test]
+fn recovery_hashes_follow_part_boundaries_independent_of_response_fragments() {
+    let bytes: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
+    for algorithm in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
+        for size in [1, 2047, 2048, 2049, 3007, 4096] {
+            let data = &bytes[..size];
+            for chunk in [257, 1024, 4096] {
+                let mut hash = RangeHasher::new((algorithm, 2048));
+                for (i, fragment) in data.chunks(chunk).enumerate() {
+                    hash.update((i * chunk) as u64, fragment);
+                }
+                let (first, second) = hash.finish();
+                let mut expected = data
+                    .chunks(2048)
+                    .map(|part| Digest::hash_bytes(algorithm, part).value);
+                assert_eq!(first, expected.next().unwrap());
+                assert_eq!(second, expected.next());
+            }
         }
     }
 }

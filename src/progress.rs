@@ -18,11 +18,30 @@ pub struct Progress {
     pub(crate) tuning_history: std::sync::OnceLock<crate::tune::history::Recorder>,
     pub(crate) observations: crate::transfer_observations::Observations,
     pub enabled: bool,
+    /// Explicit --progress retains the final frame even for very short jobs.
+    forced: bool,
+    pub(crate) retry_hint: bool,
+    pub(crate) local_copy: bool,
+    /// Human-only breakdowns. The v1 results count matched file contents
+    /// independently of metadata, and exclude the destination container.
+    pub(crate) metadata_updates: AtomicU64,
+    pub(crate) owners_kept: AtomicU64,
+    pub(crate) groups_kept: AtomicU64,
+    /// Preview only. A live receiver reports which fields it kept.
+    pub(crate) ownership_unconfirmed: AtomicU64,
+    pub(crate) hash_matches: AtomicU64,
+    pub(crate) linked_matches: AtomicU64,
+    pub(crate) container_created: AtomicBool,
+    pub(crate) kept_existing: AtomicU64,
+    pub(crate) filtered: AtomicU64,
     pub width: Option<usize>,
     /// Removal mode: header counts entries instead of bytes.
     pub rm: bool,
     /// A byte stream whose length is unknown until EOF.
     pub stream: bool,
+    /// S3's terminal counts complete objects, including links and markers.
+    /// The results stream retains its file and byte counters.
+    pub(crate) object_copy: Option<Box<crate::s3::CopyDisplay>>,
     pub bytes_total: AtomicU64,
     pub bytes_done: AtomicU64,
     /// Monotonic high-water mark of logical completion. Recovery may roll
@@ -46,6 +65,7 @@ pub struct Progress {
     // acknowledgments are rolled back on failure, independently of files_done.
     tuning_files: AtomicU64,
     tuning_files_high_water: AtomicU64,
+    initial_batch_published: Mutex<bool>,
     pub files_unchanged: AtomicU64,
     /// Source files deliberately not transferred (-u, size limits, --existing,
     /// symlinks without -l, ...), excluding ignore rules; neither "transferred"
@@ -193,6 +213,7 @@ impl Progress {
             directories_created: self.directories_created.load(Relaxed),
             symlinks_created: self.symlinks_created.load(Relaxed),
             specials_created: self.specials_created.load(Relaxed),
+            metadata_updates: Some(self.metadata_updates.load(Relaxed)),
             // Error records relayed from a remote coordinator are counted
             // in the stream, not here.
             errors: self.errors.load(Relaxed)
@@ -226,10 +247,26 @@ impl Progress {
             tuning_destination_devices: Default::default(),
             tuning_history: std::sync::OnceLock::new(),
             observations: Default::default(),
-            enabled: enabled && (force || std::io::stderr().is_terminal()),
+            enabled: enabled
+                && (force
+                    || (std::io::stderr().is_terminal()
+                        && std::env::var_os("TERM").is_none_or(|term| term != "dumb"))),
+            forced: force,
+            retry_hint: false,
+            local_copy: false,
+            metadata_updates: AtomicU64::new(0),
+            owners_kept: AtomicU64::new(0),
+            groups_kept: AtomicU64::new(0),
+            ownership_unconfirmed: AtomicU64::new(0),
+            hash_matches: AtomicU64::new(0),
+            linked_matches: AtomicU64::new(0),
+            container_created: AtomicBool::new(false),
+            kept_existing: AtomicU64::new(0),
+            filtered: AtomicU64::new(0),
             width,
             rm: false,
             stream: false,
+            object_copy: None,
             bytes_total: AtomicU64::new(0),
             bytes_done: AtomicU64::new(0),
             tuning_high_water: AtomicU64::new(0),
@@ -241,6 +278,7 @@ impl Progress {
             files_done: AtomicU64::new(0),
             tuning_files: AtomicU64::new(0),
             tuning_files_high_water: AtomicU64::new(0),
+            initial_batch_published: Mutex::new(false),
             files_unchanged: AtomicU64::new(0),
             files_excluded: AtomicU64::new(0),
             paths_ignored: AtomicU64::new(0),
@@ -421,6 +459,18 @@ impl Progress {
         self.add_tuning_files(n);
     }
 
+    pub(crate) fn credit_small_batch(&self, bytes: u64, files: u64, initial: bool) {
+        // Only a group spanning slow-read detection needs to serialize its
+        // credit with sampling. Ordinary batches use the existing atomics.
+        let publication =
+            (initial && files > 0).then(|| self.initial_batch_published.lock().unwrap());
+        self.add_bytes(bytes);
+        self.add_tuning_files(files);
+        if let Some(mut published) = publication {
+            *published = true;
+        }
+    }
+
     /// Give the tuner timely file activity without claiming source validation
     /// has finished. Like bytes, retried files must catch up to the previous
     /// high-water mark before they count as fresh throughput.
@@ -576,7 +626,16 @@ impl Progress {
                 });
             }
         }
-        if !self.enabled || !draw {
+        // Do not flash a bar on short jobs. Still sample automation and
+        // tuning from the first tick and never wait for the display threshold.
+        if !self.enabled
+            || !draw
+            || (!self.forced && self.start.elapsed() < Duration::from_millis(180))
+        {
+            return;
+        }
+        if let Some(copy) = &self.object_copy {
+            copy.draw(self, status, rate);
             return;
         }
         let age = now - t.samples.back().unwrap().0;
@@ -588,7 +647,8 @@ impl Progress {
         } else if !scan_done {
             format!("scanning {}", commas(self.scanned.load(Relaxed)))
         } else if self.errors.load(Relaxed) > 0 {
-            format!("{} errors", self.errors.load(Relaxed))
+            let n = self.errors.load(Relaxed);
+            format!("{n} {}", if n == 1 { "error" } else { "errors" })
         } else if !self.rm && done >= total && fdone < ftotal {
             "finishing".to_string()
         } else if age >= Duration::from_secs(5) && !self.rm {
@@ -615,7 +675,16 @@ impl Progress {
                 },
             )
         };
-        let mut details = vec![state, format!("elapsed {}", hms(elapsed.as_secs_f64()))];
+        let mut details = vec![state];
+        let reused = self.bytes_reused();
+        if self.separate_transfer_timing && reused > 0 {
+            details.push(format!("{} reused", human(reused)));
+        } else if self.retry_hint && status.is_none() && !self.forced && scan_done {
+            // This frame remains visible on Ctrl-C without intercepting the
+            // signal or delaying termination to print a diagnostic.
+            details.push("rerun to resume".into());
+        }
+        details.push(format!("elapsed {}", hms(elapsed.as_secs_f64())));
         if status.is_none() && age < Duration::from_secs(5) && !self.rm {
             if let Some(eta) = eta {
                 details.push(format!("ETA {}", hms(eta)));
@@ -624,11 +693,16 @@ impl Progress {
         if !self.rm {
             details.push(format!("files {fdone}/{ftotal}"));
         }
-        if skipped > 0 {
-            details.push(format!("unchanged {}", human(skipped)));
+        let unchanged = if self.separate_transfer_timing {
+            self.bytes_in_unchanged_files.load(Relaxed)
+        } else {
+            skipped
+        };
+        if unchanged > 0 {
+            details.push(format!("unchanged {}", human(unchanged)));
         }
         let active = self.active_workers.load(Relaxed);
-        if active > 0 {
+        if active > 0 && !self.local_copy {
             details.push(format!("{active} conn"));
         }
         let line = bar_line(
@@ -650,7 +724,7 @@ impl Progress {
         crate::output::draw_progress(line);
     }
 
-    /// Leave the final bar visible. Call after joining the ticker, with the
+    /// Keep explicitly requested bars and failure details. Call after joining the ticker, with the
     /// actual operation outcome; a full byte counter alone is not success.
     /// A failure before the live display started draws no bar: its zero
     /// counts would only stand between the user and the error.
@@ -659,9 +733,15 @@ impl Progress {
         self.clock.finish();
         self.render_status(
             Some(if success { "done" } else { "incomplete" }),
-            success || self.ticker_started.load(Relaxed),
+            if success {
+                self.forced
+            } else {
+                self.ticker_started.load(Relaxed)
+            },
         );
-        if self.enabled {
+        if success && !self.forced {
+            self.clear();
+        } else if self.enabled {
             crate::output::finish_progress();
         }
         if self.observations.human_summary.load(Relaxed) {
@@ -718,7 +798,7 @@ pub fn term_width() -> usize {
 
 /// All fields are ASCII and the line reserves the terminal's final column,
 /// avoiding autowrap. Drop optional fields whole; never truncate away progress.
-fn bar_line(
+pub(crate) fn bar_line(
     width: usize,
     done: u64,
     total: u64,
@@ -805,6 +885,14 @@ pub fn commas(n: u64) -> String {
 }
 
 impl crate::tune::Meter for Progress {
+    fn take_tuning_sample(&self) -> ((u64, u64), bool) {
+        let mut published = self.initial_batch_published.lock().unwrap();
+        (
+            (self.bytes(), self.files()),
+            std::mem::take(&mut *published),
+        )
+    }
+
     fn history(&self) -> Option<crate::tune::history::Recorder> {
         self.tuning_history.get().cloned()
     }

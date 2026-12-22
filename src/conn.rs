@@ -255,6 +255,15 @@ pub trait Conn: Send {
     }
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
+    /// Start a short run of unfiltered scans. The caller must scan these
+    /// same registered roots next, in order, or abandon the connection.
+    fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+        Ok(())
+    }
+    /// As `queue_scans`, for exact regular files in one request.
+    fn queue_file_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+        Ok(())
+    }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
     /// Returns the number of ignored entries/subtrees.
@@ -514,6 +523,8 @@ enum Deferred {
 /// Requests sent without waiting for their replies.
 #[derive(Default)]
 struct DeferredReplies {
+    /// Streams consumed by scan_ahead, one ScanDone per registered root.
+    scans: VecDeque<(PathBytes, RegisteredPath)>,
     capacity: crate::resources::Capacity,
     /// Oldest first. Their replies precede any other.
     pending: std::collections::VecDeque<Deferred>,
@@ -581,9 +592,14 @@ impl std::fmt::Display for SshConnectError {
 
 impl std::error::Error for SshConnectError {}
 
-#[cfg(test)]
 fn is_ssh_connect_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<SshConnectError>())
+}
+
+fn retry_upload_on_control(error: &anyhow::Error) -> bool {
+    is_ssh_connect_error(error)
+        || (is_worker_initialization_error(error)
+            && wire_error_of(error).is_some_and(|e| e.io_kind == Some(WireIoKind::NotFound)))
 }
 
 pub(crate) fn is_ssh_authorization_fallback_error(error: &anyhow::Error) -> bool {
@@ -1514,6 +1530,7 @@ impl Conn for RemoteConn {
     }
     fn send_recycling(&mut self, req: Request) -> Result<Option<Vec<u8>>> {
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(true));
+        anyhow::ensure!(self.deferred.scans.is_empty(), "unconsumed source scans");
         anyhow::ensure!(
             self.write_stream.is_none()
                 || matches!(
@@ -1760,6 +1777,51 @@ impl Conn for RemoteConn {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
     }
+    fn queue_file_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+        anyhow::ensure!(
+            self.deferred.scans.is_empty() && roots.len() <= MAX_FILE_SCANS,
+            "invalid file scan window"
+        );
+        if roots.len() < 2 || !self.deferred.pending.is_empty() || self.deferred.failed.is_some() {
+            return Ok(());
+        }
+        self.send(Request::ScanFiles(
+            roots.iter().map(|(_, source)| source.clone()).collect(),
+        ))?;
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
+        self.deferred.scans = roots.into();
+        Ok(())
+    }
+    fn queue_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+        anyhow::ensure!(
+            self.deferred.scans.is_empty() && roots.len() <= crate::server::REQUEST_QUEUE,
+            "invalid source scan window"
+        );
+        // Avoid adding a wait for setup replies, or queuing large paths
+        // while the first scan can be blocked writing its reply.
+        if roots.len() < 2
+            || !self.deferred.pending.is_empty()
+            || roots
+                .iter()
+                .any(|(path, source)| path.len() + source.relative().len() > 64 * 1024)
+        {
+            return Ok(());
+        }
+        for (root, source) in &roots {
+            self.send(Request::Scan {
+                root: root.clone(),
+                source: Some(source.clone()),
+                follow_root: false,
+                ignore: Vec::new(),
+                report_ignored: false,
+            })?;
+        }
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
+        self.deferred.scans = roots.into();
+        Ok(())
+    }
     fn scan(
         &mut self,
         root: &[u8],
@@ -1796,13 +1858,25 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
-        self.send(Request::Scan {
-            root: root.to_vec(),
-            source: source.cloned(),
-            follow_root,
-            ignore: ignore.to_vec(),
-            report_ignored,
-        })?;
+        if let Some((path, selection)) = self.deferred.scans.front() {
+            anyhow::ensure!(
+                path == root
+                    && Some(selection) == source
+                    && !follow_root
+                    && ignore.is_empty()
+                    && !report_ignored,
+                "source scan does not match the queued selection"
+            );
+            self.deferred.scans.pop_front();
+        } else {
+            self.send(Request::Scan {
+                root: root.to_vec(),
+                source: source.cloned(),
+                follow_root,
+                ignore: ignore.to_vec(),
+                report_ignored,
+            })?;
+        }
         let matcher = crate::scan::build_ignore(ignore)?;
         let mut saw_root = false;
         let mut ignored_count = 0;
@@ -2340,6 +2414,12 @@ pub enum DataTransport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SshConnection {
     Independent,
+    /// A single batch-mode attempt to free the second upload worker
+    /// from a small window. It can still use the authenticated login.
+    OptionalUpload,
+    /// One extra session on a private upload login. OpenSSH can fall
+    /// back to a new login itself when the server refuses a channel.
+    OptionalChannel,
     Control,
     Worker,
 }
@@ -2501,6 +2581,12 @@ impl RemoteSpec {
 
     fn ssh_command(&self, connection: SshConnection, verbose: bool) -> Command {
         let mut cmd = Command::new(&self.rsh[0]);
+        if matches!(
+            connection,
+            SshConnection::OptionalUpload | SshConnection::OptionalChannel
+        ) {
+            cmd.args(["-o", "BatchMode=yes"]);
+        }
         cmd.args(&self.rsh[1..]);
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
@@ -2518,7 +2604,9 @@ impl RemoteSpec {
             }
             let multiplex = match (connection, &self.ssh_multiplexer) {
                 (SshConnection::Control, Some(multiplexer)) => Some((multiplexer, true)),
-                (SshConnection::Worker, Some(multiplexer)) => Some((multiplexer, false)),
+                (SshConnection::Worker | SshConnection::OptionalChannel, Some(multiplexer)) => {
+                    Some((multiplexer, false))
+                }
                 _ => None,
             };
             if let Some((multiplexer, master)) = multiplex {
@@ -3099,7 +3187,15 @@ impl RemoteSpec {
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-            if (classify || approving.is_some()) && !self.local_process {
+            if matches!(
+                ssh_connection,
+                SshConnection::OptionalUpload | SshConnection::OptionalChannel
+            ) && self.quiet
+                && !crate::output::debug()
+            {
+                // A failed attempt can still complete on the original login.
+                Stdio::null()
+            } else if (classify || approving.is_some()) && !self.local_process {
                 Stdio::piped()
             } else {
                 Stdio::inherit()
@@ -3152,7 +3248,10 @@ impl RemoteSpec {
             child: Some(child),
             approved_login,
             worker_setup,
-            multiplexed_ssh: ssh_connection == SshConnection::Worker,
+            multiplexed_ssh: matches!(
+                ssh_connection,
+                SshConnection::Worker | SshConnection::OptionalChannel
+            ),
             admission,
             ..Transport::new(output, input, self.label(), pacing)
         };
@@ -4288,6 +4387,14 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
                 ssh_worker_ticket,
             });
         }
+        // The helper could not find this copy's receiver on its host.
+        // Keep this a worker initialization failure for ordinary workers.
+        Ok(Response::EndpointError(error))
+            if worker && error.io_kind == Some(WireIoKind::NotFound) =>
+        {
+            return Err(endpoint_error(error))
+                .context(WorkerInitializationError(conn.label.clone()))
+        }
         Ok(Response::Err(error)) => {
             let message = format!("{}: {error}", conn.label);
             return Err(if worker {
@@ -4361,6 +4468,116 @@ impl Endpoint {
                     || spec.ssh_connection(true, true) == SshConnection::Worker
             }
         }
+    }
+
+    /// Only this copy's own ordinary control socket can serve as the
+    /// alternative to an extra upload login.
+    pub(crate) fn private_ssh_login(&self) -> Option<&RemoteSpec> {
+        let Endpoint::Remote(spec) = self else {
+            return None;
+        };
+        let mux = spec.ssh_multiplexer.as_ref()?;
+        (!spec.local_process
+            && spec.data_transport() == DataTransport::Ssh
+            && spec.restricted_grant.is_none()
+            && !mux.persistent
+            && !mux.existing_only
+            && mux.approved_workers.is_none()
+            && !mux.workers_rejected.load(Ordering::Relaxed))
+        .then_some(spec)
+    }
+
+    /// Try the third sender once. A session refusal leaves the first two
+    /// senders usable. Helper or protocol errors must still surface.
+    pub(crate) fn connect_upload_channel(
+        &self,
+        compress: bool,
+        destination: Option<DestinationRoot>,
+        copy_sources: Vec<RegisteredSourceRoot>,
+        setups: &std::sync::Arc<WorkerSetups>,
+    ) -> Result<Option<Box<dyn Conn>>> {
+        let Some(spec) = self.private_ssh_login() else {
+            return Ok(None);
+        };
+        let _slot = connect_slot(Some(setups))?;
+        let role = ConnectionRole::DestinationWorker {
+            destination,
+            copy_sources,
+        };
+        match spec.connect_once(
+            compress,
+            SshConnection::OptionalChannel,
+            role,
+            false,
+            Some(setups),
+        ) {
+            Ok(conn) => Ok(Some(Box::new(conn))),
+            Err(error) if is_multiplexed_ssh_session_error(&error) => {
+                if (!spec.quiet || crate::output::debug()) && !setups.cancelled() {
+                    crate::output::diagnostic!(
+                        "syq: extra SSH channel unavailable, continuing on the existing connection"
+                    );
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Only for the second automatic worker on a narrow-window upload.
+    /// A failed extra login must not spend the ordinary retry budget or
+    /// prevent a copy that can proceed on the control connection.
+    pub(crate) fn connect_upload_login(
+        &self,
+        compress: bool,
+        destination: Option<DestinationRoot>,
+        copy_sources: Vec<RegisteredSourceRoot>,
+        setups: &std::sync::Arc<WorkerSetups>,
+    ) -> Result<Box<dyn Conn>> {
+        let role = ConnectionRole::DestinationWorker {
+            destination,
+            copy_sources,
+        };
+        // A jump host may prompt independently of BatchMode, and its
+        // upstream connection is not the one the receiver measured.
+        // Check only on this worker, while the first is already sending.
+        if let Some(spec) = self.private_ssh_login().filter(|spec| {
+            let mut login = spec.ssh_command(SshConnection::OptionalUpload, crate::output::debug());
+            login.arg(spec.session_command(&["--server".into()]));
+            crate::ssh_config::SshConfig::for_command(
+                &login,
+                &spec.host,
+                crate::ssh_config::Group::Own,
+                std::time::Instant::now() + std::time::Duration::from_millis(250),
+                &|| setups.cancelled(),
+            )
+            .ok()
+            .and_then(|config| parse_ssh_destination(config.text()))
+            .is_some_and(|dest| dest.direct)
+        }) {
+            let result = {
+                let _slot = connect_slot(Some(setups))?;
+                spec.connect_once(
+                    compress,
+                    SshConnection::OptionalUpload,
+                    role.clone(),
+                    false,
+                    Some(setups),
+                )
+            };
+            match result {
+                Ok(conn) => return Ok(Box::new(conn)),
+                Err(error) if retry_upload_on_control(&error) && !setups.cancelled() => {
+                    if !spec.quiet || crate::output::debug() {
+                        crate::output::diagnostic!(
+                            "syq: extra SSH login failed, reusing the existing connection ({error:#})"
+                        );
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.connect_with_role(compress, role, true, Some(setups))
     }
 
     pub fn has_data_server(&self) -> bool {

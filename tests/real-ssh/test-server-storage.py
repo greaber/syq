@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
-import urllib.request
 
 import syq_real_ssh_lab as lab
 
@@ -78,18 +77,12 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
         assert not credentials.exists(), 'fixture must not overwrite credentials'
         checks = None
         try:
-            def ready():
-                try:
-                    with urllib.request.urlopen(ENDPOINT + '/minio/health/ready', timeout=1) as response:
-                        return response.status == 200
-                except OSError:
-                    return False
-            lab.wait_for('the storage fixture', ready, 30)
             sys.argv = [sys.argv[0], '/usr/local/bin/syq']
             spec = importlib.util.spec_from_file_location('storage_checks', '/usr/local/libexec/syq-storage-check.py')
-            checks = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(checks)
-            checks.request('PUT')
+            storage = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(storage)
+            storage.create_fixture_bucket(30)
+            checks = storage
             prefix = checks.PREFIX
             # The environment's credentials are for this script's own checks.
             # syq gets them from the profile, and only on the runner.
@@ -108,7 +101,7 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
 
             print('case: a dry run from a server changes nothing in the bucket', flush=True)
             result = syq([*upload, '--dry-run'])
-            assert 'Would copy 2 files' in result.stdout, result
+            assert 'Would upload 3 objects' in result.stdout, result
             assert not checks.listing()
 
             print('case: upload from a server with requests the runner signs', flush=True)
@@ -122,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
                 ('ssh', 'source'), ('s3', 's3://' + BUCKET)}, records[0]
             assert records[-1]['type'] == 'result' and records[-1]['status'] == 'success', records[-1]
             assert records[-1]['files_transferred'] == 2, records[-1]
-            assert 'Copied 0 files' in syq(upload).stdout, 'a second run copied again'
+            assert 'Up to date' in syq(upload).stdout, 'a second run copied again'
 
             print('case: download to a server with requests the runner signs', flush=True)
             syq(['--from', 's3://' + BUCKET, '--srcs-in', prefix + '/dataset', '--to', 'source',

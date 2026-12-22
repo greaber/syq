@@ -16,7 +16,8 @@ syq cp --mapping entries.jsonl --stream-mapping-fd FD \
   --to server --into archives
 ```
 
-`FD` must be above 2 and differ from the results descriptor.
+`FD` must be above 2 and differ from both the results descriptor and any
+mapping input descriptor.
 `--stream-concurrency` sets how many entries are active at once, from 1 to 256
 (default 4), separately from network workers. Each entry can have a producer, a
 consumer, or both, with its own descriptors. Keep reading the control

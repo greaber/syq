@@ -39,7 +39,7 @@ const START_BLOCK: u64 = 256 << 10;
 /// Most bytes a worker has hashed ahead and not yet used: what two 16 MiB
 /// windows retained at the receiver before comparisons adapted.
 const MAX_AHEAD: u64 = 32 << 20;
-const START_AHEAD: u64 = 8 << 20;
+pub(super) const START_AHEAD: u64 = 8 << 20;
 /// Most bytes, and blocks, one hash window covers.
 const MAX_WINDOW: u64 = 16 << 20;
 const MAX_WINDOW_BLOCKS: u64 = 1024;
@@ -345,6 +345,11 @@ impl Worker {
         // Scheduler methods acquire its lock before inspecting range handles.
         let idx = handle.lock().unwrap().idx;
         let mut sizes = self.comparison_sizes();
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event(
+            "SYQ_TEST_COMPARISON_REQUESTS",
+            format_args!("{} {}", self.id, sizes.destination_requests),
+        )?;
         let mut flow = Flow::default();
         let result = self.compare_flow(job, handle, idx, &mut sizes, &mut flow, credited);
         if result.as_ref().is_err_and(|e| e.is::<RangeReplyMismatch>()) {
@@ -474,7 +479,7 @@ impl Worker {
             };
             // What the receiver holds of a final basis; else what is hashed
             // and not yet used.
-            let held = if job.compare_final {
+            let held = if job.comparison == RangeComparison::Final {
                 flow.retained
             } else {
                 flow.ahead
@@ -565,7 +570,7 @@ impl Worker {
         let differs = match response {
             Response::RangeMatched { off, len } => {
                 validate_range_reply(read.off, read.len, off, len as usize)?;
-                if job.compare_final {
+                if job.comparison == RangeComparison::Final {
                     self.dst.send(Request::ReuseComparedRange {
                         path: job.dst(),
                         copy_id: self.copy_id(),

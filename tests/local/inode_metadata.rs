@@ -319,8 +319,8 @@ fn acl_mapping_mode_controls_mask_and_rerun_comparison() {
         &t.path(""),
         &[
             "--copy-metadata=acls",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -337,8 +337,8 @@ fn acl_mapping_mode_controls_mask_and_rerun_comparison() {
         &[
             "--dry-run",
             "--copy-metadata=acls",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1553,6 +1553,30 @@ fn files_from_recursive_preserves_and_repairs_descendant_xattrs() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn files_from_overlap_keeps_earlier_walk_before_later_xattr_failure() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    for path in ["src/first/nested", "src/other/sub", "dst"] {
+        fs::create_dir_all(t.path(path)).unwrap();
+    }
+    let denied = t.path("src/second/file");
+    write(&denied, b"data");
+    set_attr(&denied, "user.test", b"value");
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+    write(&t.path("list"), b"first\nsecond\nother\nother/sub\n");
+    let output =
+        super::early_lookups::files_from_copy_with(&t, &rsh, &t.path("list"), &["-rX"], &[]);
+    assert!(!output.status.success());
+    let err = stderr_of(&output);
+    assert!(err.contains("Permission denied"), "{err}");
+    assert!(t.path("dst/first/nested").is_dir(), "{err}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn files_from_reports_earlier_missing_path_before_later_source_stat_failure() {
     if unsafe { libc::geteuid() } == 0 {
         return;
@@ -1651,4 +1675,60 @@ fn link_dest_does_not_link_a_file_with_attributes_a_copy_would_not_have() {
     assert_ne!(inode("old/tagged"), inode("dst/tagged"));
     assert_eq!(attr(&tree.path("dst/tagged"), "user.secret"), None);
     assert_eq!(read(&tree.path("dst/tagged")), b"content");
+}
+
+#[test]
+fn widened_directory_compares_the_original_acl_and_keeps_real_changes() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = Tmp::new();
+    write(&t.path("src/sub/child"), b"new data");
+    let dst = t.path("dest/sub");
+    fs::create_dir_all(&dst).unwrap();
+    let access = "system.posix_acl_access";
+    for dir in [t.path("src/sub"), dst.clone()] {
+        set_attr(&dir, access, &acl(4, 5));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o550)).unwrap();
+    }
+    for change in [false, true] {
+        let source = t.path("src/sub");
+        if change {
+            set_attr(&source, access, &acl(5, 5));
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o550)).unwrap();
+        }
+        let wanted = attr(&source, access).unwrap();
+        for flag in ["-nv", "-v", "-v"] {
+            let before = attr(&dst, access).unwrap();
+            let out = syq_cp_in(
+                &t.0,
+                &[
+                    "src",
+                    "--as",
+                    "dest",
+                    "--copy-metadata=acls",
+                    "--widen-dirs=all",
+                    flag,
+                ],
+                None,
+            );
+            assert_output_ok(&out);
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(
+                text.contains("metadata dest/sub/"),
+                before != wanted,
+                "{text}"
+            );
+            assert_eq!(
+                attr(&dst, access).unwrap(),
+                if flag == "-nv" {
+                    before
+                } else {
+                    wanted.clone()
+                }
+            );
+            assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o777, 0o550);
+        }
+    }
+    assert_eq!(read(&dst.join("child")), b"new data");
 }

@@ -14,7 +14,6 @@ import re
 import subprocess
 import sys
 import time
-import urllib.request
 
 from tooling import ForwardSignals
 
@@ -58,30 +57,13 @@ def cleanup_stale(labels):
             pass
 
 
-def wait_for_server(endpoint, children):
-    deadline = time.monotonic() + 60
-    last = "not checked"
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(endpoint + "/minio/health/ready", timeout=2) as response:
-                if response.status == 200:
-                    return
-                last = f"HTTP {response.status}"
-        except OSError as error:
-            last = str(error)
-        print(f"Waiting for the S3 server: {last}", flush=True)
-        time.sleep(2)
-        children.check()
-    raise SystemExit(f"S3 server readiness deadline exceeded; last state: {last}")
-
-
-def create_bucket(binary):
+def create_bucket(binary, children):
     # The shared checks read the syq binary from their command line.
     sys.argv[1:] = [binary]
     spec = importlib.util.spec_from_file_location("checks", "tests/object-storage/check.py")
     checks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(checks)
-    checks.request("PUT")
+    checks.create_fixture_bucket(60, children.check)
 
 
 def main():
@@ -132,8 +114,7 @@ def main():
         if status:
             return status
         os.environ["AWS_ENDPOINT_URL_S3"] = f"http://127.0.0.1:{port.strip()}"
-        wait_for_server(os.environ["AWS_ENDPOINT_URL_S3"], children)
-        create_bucket(binary)
+        create_bucket(binary, children)
         # The fault server owns its endpoint and cache; overlap it with the server checks.
         status, _ = children.run(sys.executable, "tests/object-storage/run.py", binary)
         return status

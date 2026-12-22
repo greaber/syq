@@ -1,10 +1,19 @@
 # syq map
 
 Write a mapping, a list of source and destination pairs, so you can rename or
-reorganize files before copying them with `syq cp --mapping`:
+reorganize files before copying them with `syq cp --mapping`. Start in the
+directory containing `photos` and use a fresh filename for the list.
 
 ```sh
 syq map --srcs-in photos > photos.ndjson
+```
+
+After `map` succeeds, copy the listed entries. Their source paths start
+inside `photos`, so give `cp` that same base with `-C`. This puts
+`photos/a.jpg` at `archive/a.jpg` and keeps the destination outside the
+source tree.
+
+```sh
 syq cp --mapping photos.ndjson -C photos --into archive
 ```
 
@@ -138,18 +147,19 @@ supplied `mtime` turns off the size-and-time comparison for that entry, so add
 
 ## Mapping restrictions
 
-Use `--mapping` in place of source selectors, with `--into`, `--into-new`, or
-`--into-existing`, and give `map` and `cp` the same source base. A mapping
-cannot be combined with `--as`, `--prune`, `--prune-before`, `--ignore`,
-`--ignore-from`, or `--detach`; to skip paths, leave them out of the mapping.
+Give `cp` a mapping with `--mapping FILE` or `--mapping-fd N` in place of source
+selectors. Use `--into`, `--into-new`, or `--into-existing`, and give `map`
+and `cp` the same source base. A mapping cannot be combined with `--as`,
+`--prune`, `--prune-before`, `--ignore`, `--ignore-from`, `--ignore-from-fd`,
+or `--detach`. To skip paths, leave them out of the mapping.
 Syq never follows symlinks within an entry's paths; `--follow` and its variants
 apply only to paths on the command line.
 
 Syq checks the whole mapping before copying anything, so a malformed line or two
 entries with the same destination refuse the run; the destination directory may
-already have been created. Read a mapping from a pipeline with `--mapping -`.
+already have been created. Read a mapping from a pipeline with `--mapping-fd 0`.
 A copy between buckets checks a mapping of more than 65,536 entries, or one
-from `--mapping -` of more than 64 MiB,
+read from a descriptor or pipe that exceeds 64 MiB,
 [as it copies](../object-storage.md#copy-a-mapping-between-buckets) instead.
 Entries with `kind: "special"` are copied only with `--copy-metadata=specials`.
 

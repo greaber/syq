@@ -19,6 +19,104 @@
 use super::*;
 use crate::conn::PendingReply;
 
+/// Consecutive short, file-only subtree walks. Their parents have already
+/// been planned by the list. Keep the original batch boundaries and
+/// validate each slice of the reply as for other early lookups.
+#[derive(Default)]
+pub(super) struct SubtreeFiles {
+    batches: Vec<Vec<Entry>>,
+    paths: Vec<PathBytes>,
+    bytes: usize,
+}
+
+impl SubtreeFiles {
+    // Keep at most one startup batch of files and limit the number of
+    // walks even for one-file directories.
+    const MAX_WALKS: usize = 64;
+
+    pub(super) fn try_push(
+        &mut self,
+        batch: &mut Vec<Entry>,
+        dst_root: &[u8],
+        pl: &Planner<'_>,
+    ) -> bool {
+        if batch.is_empty()
+            || self.batches.len() >= Self::MAX_WALKS
+            || self.paths.len() + batch.len() > STARTUP_BATCH_FILES
+        {
+            return false;
+        }
+        let mut bytes = self.bytes;
+        let start = self.paths.len();
+        for entry in batch.iter() {
+            let dst = join(dst_root, &entry.path);
+            bytes += source_request_bytes(&dst, None);
+            if bytes > SOURCE_BATCH_PATH_BYTES || pl.under_blocked_directory(&dst) {
+                self.paths.truncate(start);
+                return false;
+            }
+            self.paths.push(dst);
+        }
+        self.bytes = bytes;
+        batch.shrink_to_fit();
+        self.batches.push(std::mem::take(batch));
+        true
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.batches.len() == Self::MAX_WALKS || self.paths.len() == STARTUP_BATCH_FILES
+    }
+
+    pub(super) fn flush(
+        &mut self,
+        pl: &mut Planner<'_>,
+        src_root: &[u8],
+        dst_root: &[u8],
+    ) -> Result<()> {
+        let Self { batches, paths, .. } = std::mem::take(self);
+        if batches.len() < 2 {
+            if let Some(batch) = batches.into_iter().next() {
+                pl.handle_batch(batch, src_root, b"", dst_root)?;
+            }
+            return Ok(());
+        }
+        // A speculative lookup that cannot answer leaves each batch to
+        // ask in its own turn, including reporting any lookup error.
+        let mut replies = None;
+        if let Some(request) = Request::plan_batch(&[], &paths, false) {
+            pl.count_batch_lookup();
+            match pl.dst.call(request)? {
+                Response::BatchPlan {
+                    directories,
+                    others: Some(stats),
+                } if directories.is_empty() && stats.len() == paths.len() => {
+                    replies = Some((paths.into_iter(), stats.into_iter(), pl.other_requests()));
+                }
+                _ => {}
+            }
+        }
+        for batch in batches {
+            let early = replies.as_mut().map(|(paths, stats, after)| {
+                let response = Response::BatchPlan {
+                    directories: Vec::new(),
+                    others: Some(stats.by_ref().take(batch.len()).collect()),
+                };
+                EarlyLookup {
+                    directories: Vec::new(),
+                    others: paths.by_ref().take(batch.len()).collect(),
+                    selection: None,
+                    reply: Some((PendingReply::Ready(response), *after)),
+                }
+            });
+            pl.handle_batch_with_lookup(batch, src_root, b"", dst_root, early)?;
+            if pl.collision {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A batch the scan showed before its turn, with its lookup.
 pub(super) struct EarlyLookup {
     /// What its lookup asks about, as `Planner::plan_batch` is expected to
@@ -59,6 +157,15 @@ impl BatchSelection {
 }
 
 impl EarlyLookup {
+    // A slice of a shared lookup has no separate send event.
+    #[cfg(debug_assertions)]
+    fn trace_prefix(reply: &PendingReply) -> &'static str {
+        match reply {
+            PendingReply::Ready(_) => "shared ",
+            PendingReply::Queued(_) => "",
+        }
+    }
+
     pub(super) fn take_selection(
         &mut self,
         batch: &[Entry],
@@ -78,11 +185,15 @@ impl EarlyLookup {
 
     fn discard_reply(&mut self, dst: &mut dyn Conn, rich: bool, deferred: &mut bool, _fate: &str) {
         if let Some((reply, _)) = self.reply.take() {
+            #[cfg(debug_assertions)]
+            let prefix = Self::trace_prefix(&reply);
             let response = dst.take_reply(reply);
             *deferred |= rich && matches!(response, Ok(Response::BatchPlanDeferred));
             #[cfg(debug_assertions)]
-            let _ =
-                crate::fsops::record_test_event("SYQ_TEST_EARLY_LOOKUPS", format_args!("{_fate}"));
+            let _ = crate::fsops::record_test_event(
+                "SYQ_TEST_EARLY_LOOKUPS",
+                format_args!("{prefix}{_fate}"),
+            );
         }
     }
 }
@@ -247,6 +358,8 @@ impl Planner<'_> {
         mapped: &Mapped,
     ) -> Option<(Vec<PathBytes>, Vec<PathBytes>, Response)> {
         let (reply, after) = early.reply?;
+        #[cfg(debug_assertions)]
+        let prefix = EarlyLookup::trace_prefix(&reply);
         // Taken whether or not it is used, so that it is not kept.
         let response = self.dst.take_reply(reply);
         let current = after == self.other_requests()
@@ -269,7 +382,7 @@ impl Planner<'_> {
         let _ = crate::fsops::record_test_event(
             "SYQ_TEST_EARLY_LOOKUPS",
             format_args!(
-                "{}",
+                "{prefix}{}",
                 match &response {
                     Some(Response::BatchPlan { .. }) => "used",
                     Some(Response::BatchPlanDeferred) => "deferred",
@@ -283,7 +396,7 @@ impl Planner<'_> {
     /// Take and drop the reply to a lookup that will not be used.
     pub(super) fn discard_early_lookup(&mut self, mut early: EarlyLookup) {
         early.discard_reply(
-            self.dst,
+            &mut *self.dst,
             self.opts.inode_preservation.any(),
             &mut self.early_lookups.rich_batch_deferred,
             "discarded",
@@ -296,7 +409,7 @@ impl Planner<'_> {
     pub(super) fn withdraw_early_lookups(&mut self) {
         for early in &mut self.early_lookups.shown {
             early.discard_reply(
-                self.dst,
+                &mut *self.dst,
                 self.opts.inode_preservation.any(),
                 &mut self.early_lookups.rich_batch_deferred,
                 "withdrawn",

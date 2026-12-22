@@ -1,5 +1,6 @@
 use super::*;
 use crate::s3::prune::{self, Plan};
+use crate::transfer::CopyFailure;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -15,6 +16,13 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    fn parent(&self) -> &[u8] {
+        self.path
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(&[], |end| &self.path[..end])
+    }
+
     /// A destination object, or directory marker, to delete.
     pub(super) fn object(key: String, size: u64, directory: bool) -> Self {
         let path = key.strip_suffix('/').filter(|_| directory).unwrap_or(&key);
@@ -42,7 +50,7 @@ impl Engine {
         if self.args.dry_run {
             for candidate in found {
                 self.check_cancelled()?;
-                self.deletion_finished(&candidate, Ok(()), "io");
+                self.deletion_finished(&candidate, Ok(()));
             }
             return Ok(());
         }
@@ -55,10 +63,23 @@ impl Engine {
     fn admit_deletions(&self, found: &[Candidate]) -> Result<bool> {
         let count = found.len() as u64;
         self.progress.deletions_planned.store(count, Relaxed);
-        if self.args.max_delete.is_some_and(|max| count > max) {
+        if let Some(max) = self.args.max_delete.filter(|&max| count > max) {
             self.progress.deletions_blocked.store(count, Relaxed);
+            let blocked = CopyFailure {
+                class: "safety_limit",
+                retryable: "no",
+                os_kind: None,
+                message: format!("deleting nothing because the planned count ({count}) exceeds --max-delete {max}"),
+            };
             for c in found {
-                self.deletion_record(c, "blocked", Some("safety_limit"), None);
+                if self.args.verbose > 0 && !self.args.quiet {
+                    self.progress.println(&format!(
+                        "would delete {} · blocked",
+                        self.display()
+                            .destination(&self.args, &c.path, c.kind == "dir"),
+                    ));
+                }
+                self.deletion_record(c, "blocked", Some(&blocked));
             }
             return if self.args.copy_policy.prune_before {
                 Ok(false)
@@ -75,10 +96,14 @@ impl Engine {
     pub(super) async fn prune(
         self: &Arc<Self>,
         mut plan: Plan,
-        local: Option<(&Destination, &mut directory_permissions::TemporaryAccess)>,
+        local: Option<(
+            &Destination,
+            &mut directory_permissions::TemporaryAccess,
+            &Directories,
+        )>,
     ) -> Result<()> {
         let (destination, mut access) = match local {
-            Some((destination, access)) => (Some(destination), Some(access)),
+            Some((destination, access, dirs)) => (Some((destination, dirs)), Some(access)),
             None => (None, None),
         };
         self.check_cancelled()?;
@@ -93,7 +118,7 @@ impl Engine {
         if plan.scopes.is_empty() {
             return Ok(());
         }
-        let (found, unwritable) = match self
+        let (found, unwritable, mut before) = match self
             .deletion_candidates(&mut plan, destination, access.as_deref_mut())
             .await
         {
@@ -114,21 +139,17 @@ impl Engine {
         } else if self.args.dry_run {
             for candidate in found {
                 self.check_cancelled()?;
-                self.deletion_finished(&candidate, Ok(()), "io");
+                self.deletion_finished(&candidate, Ok(()));
             }
         } else {
-            let root = destination.unwrap().root.clone();
+            let (dst, directories) = destination.unwrap();
+            let root = dst.root.clone();
             if let Some(access) = access.as_deref_mut() {
                 // Removing an entry needs write and search permission on its
                 // directory, and removing a directory needs it empty first.
                 let mut needed = BTreeSet::new();
                 for candidate in &found {
-                    let parent = candidate
-                        .path
-                        .iter()
-                        .rposition(|&byte| byte == b'/')
-                        .map_or(&[][..], |end| &candidate.path[..end]);
-                    needed.insert(parent);
+                    needed.insert(candidate.parent());
                     if candidate.kind == "dir" {
                         needed.insert(&candidate.path[..]);
                     }
@@ -150,9 +171,10 @@ impl Engine {
             let engine = self.clone();
             // Blocking filesystem calls belong off the async executor. Await
             // the worker even on cancellation, as Engine::run drains its work.
-            let removed = tokio::task::spawn_blocking(move || {
+            let (removed, pruned) = tokio::task::spawn_blocking(move || {
                 let mut found = found;
                 let mut removed = Vec::new();
+                let mut pruned = HashMap::new();
                 found.sort_by_key(|c| std::cmp::Reverse(c.depth));
                 let mut deletion =
                     crate::deletion::Batch::with_cancellation(engine.cancelled.clone());
@@ -181,17 +203,32 @@ impl Engine {
                                 .collect(),
                         )?;
                         for (candidate, result) in chunk.iter().zip(results) {
-                            if result.is_ok() && candidate.kind == "dir" {
-                                removed.push(candidate.path.clone());
+                            if result.is_ok() {
+                                if candidate.kind == "dir" {
+                                    removed.push(candidate.path.clone());
+                                }
+                                if !before.is_empty() {
+                                    if let Some((parent, time)) =
+                                        before.remove_entry(candidate.parent())
+                                    {
+                                        pruned.insert(parent, time);
+                                    }
+                                }
                             }
-                            engine.deletion_finished(candidate, result, "io");
+                            engine.deletion_finished(
+                                candidate,
+                                result.map_err(|error| CopyFailure::of(&error, None)),
+                            );
                         }
                         engine.check_cancelled()?;
                     }
                 }
-                Ok::<_, anyhow::Error>(removed)
+                Ok::<_, anyhow::Error>((removed, pruned))
             })
             .await??;
+            if !pruned.is_empty() {
+                let _ = directories.pruned_times.set(pruned);
+            }
             if let Some(access) = access {
                 for path in removed {
                     access.forget(&path);
@@ -203,21 +240,28 @@ impl Engine {
 
     /// Destination-only entries, and the walked local directories whose owner
     /// lacks write or search permission. With `access`, owned directories the
-    /// walk cannot list are widened first.
+    /// walk cannot list are widened first. Keep marker times from this walk
+    /// when early deletions could change a directory's --copy-if decision.
     async fn deletion_candidates(
         &self,
         plan: &mut Plan,
-        destination: Option<&Destination>,
+        local: Option<(&Destination, &Directories)>,
         mut access: Option<&mut directory_permissions::TemporaryAccess>,
     ) -> Result<(
         Vec<Candidate>,
         std::collections::BTreeMap<Vec<u8>, crate::rooted::RootMetadata>,
+        HashMap<Vec<u8>, DirectoryTime>,
     )> {
         let mut unwritable = std::collections::BTreeMap::new();
+        let mut before = HashMap::new();
+        let save_times = local.is_some()
+            && self.args.copy_policy.prune_before
+            && !self.args.dry_run
+            && self.args.selection.expressions.uses_destination_mtime();
         let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
         let mut identities = BTreeSet::new();
         // Claims outside the walked scopes can still have aliases inside them.
-        if let Some(dst) = destination {
+        if let Some((dst, _)) = local {
             for path in plan.claimed_paths().filter(|path| {
                 !plan
                     .scopes
@@ -232,7 +276,7 @@ impl Engine {
         let mut found = Vec::new();
         let mut seen = BTreeSet::new();
         for scope in plan.scopes.clone() {
-            if let Some(dst) = destination {
+            if let Some((dst, directories)) = local {
                 let mut stack = vec![scope];
                 while let Some(path) = stack.pop() {
                     self.check_cancelled()?;
@@ -256,6 +300,10 @@ impl Engine {
                         continue;
                     }
                     if directory {
+                        directories.observe_time(&path, meta);
+                        if save_times && (path.is_empty() || directories.markers.contains(&path)) {
+                            before.insert(path.clone(), meta.into());
+                        }
                         // Only a directory this walk lists may be widened to
                         // list or empty it.
                         if meta.mode & 0o500 != 0o500 {
@@ -374,14 +422,14 @@ impl Engine {
         });
         // Children first; never recursively remove a local directory.
         found.sort_by(|a, b| b.path.cmp(&a.path));
-        Ok((found, unwritable))
+        Ok((found, unwritable, before))
     }
 
     pub(super) fn kept_recovery(&self, path: &[u8]) {
         if self.args.verbose > 0 && prune::recovery(path) {
             self.progress.println(&format!(
                 "keeping recovery entry {}",
-                crate::output::display_name(path)
+                self.display().destination(&self.args, path, false)
             ));
         }
     }
@@ -490,22 +538,25 @@ impl Engine {
             },
             || self.check_cancelled(),
             |candidate, result| {
-                let class = result.as_ref().err().map_or("transport", |e| e.class);
                 self.deletion_finished(
                     candidate,
-                    result.map(|_| ()).map_err(|e| anyhow::anyhow!(e.message)),
-                    class,
+                    result.map(|_| ()).map_err(|e| CopyFailure {
+                        message: e.message,
+                        class: e.class,
+                        retryable: e.retryable,
+                        os_kind: e.os_kind,
+                    }),
                 );
             },
         )
         .await
     }
 
-    fn deletion_finished(&self, candidate: &Candidate, result: Result<()>, class: &'static str) {
+    fn deletion_finished(&self, candidate: &Candidate, result: Result<(), CopyFailure>) {
         match result {
             Ok(()) => {
                 self.progress.deletions_completed.fetch_add(1, Relaxed);
-                if self.args.verbose > 0 {
+                if self.args.verbose > 0 && !self.args.quiet {
                     self.progress.println(&format!(
                         "{} {}",
                         if self.args.dry_run {
@@ -513,18 +564,27 @@ impl Engine {
                         } else {
                             "deleted"
                         },
-                        crate::output::display_name(&candidate.path)
+                        self.display().destination(
+                            &self.args,
+                            &candidate.path,
+                            candidate.kind == "dir"
+                        )
                     ));
                 }
-                self.deletion_record(candidate, "succeeded", None, None);
+                self.deletion_record(candidate, "succeeded", None);
             }
-            Err(error) => {
-                let message = format!(
-                    "delete {}: {error:#}",
-                    crate::output::display_name(&candidate.path)
+            Err(mut failure) => {
+                failure.message = format!(
+                    "delete {}: {}",
+                    crate::output::display_name(&candidate.path),
+                    failure.message,
                 );
-                self.progress.error(&message);
-                self.deletion_record(candidate, "failed", Some(class), Some(&message));
+                self.progress.error_classified(
+                    &failure.message,
+                    Some(failure.class),
+                    failure.os_kind,
+                );
+                self.deletion_record(candidate, "failed", Some(&failure));
             }
         }
     }
@@ -533,8 +593,7 @@ impl Engine {
         &self,
         candidate: &Candidate,
         disposition: &'static str,
-        class: Option<&'static str>,
-        message: Option<&str>,
+        failure: Option<&CopyFailure>,
     ) {
         let Some(writer) = self.progress.results_writer() else {
             return;
@@ -544,8 +603,11 @@ impl Engine {
             .as_ref()
             .map_or(candidate.path.as_slice(), |k| k.as_bytes());
         if self.args.dry_run {
-            if disposition == "succeeded" {
+            if disposition == "blocked" {
+                writer.emit_blocked_deletion(path, candidate.kind);
+            } else if disposition == "succeeded" {
                 writer.emit_trace(&crate::results::TraceRecord {
+                    ownership_conditional: false,
                     action: "delete",
                     src: None,
                     dst: path,
@@ -563,10 +625,10 @@ impl Engine {
                 disposition,
                 bytes: None,
                 attempts: None,
-                retryable: None,
-                class,
-                os_kind: None,
-                message,
+                retryable: failure.map(|e| e.retryable),
+                class: failure.map(|e| e.class),
+                os_kind: failure.and_then(|e| e.os_kind),
+                message: failure.map(|e| e.message.as_str()),
             });
         }
     }

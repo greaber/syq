@@ -141,9 +141,9 @@ fn mapped_batch_preserves_hash_checks_conditions_and_publication() {
     let Response::Applied(errors) = ops.handle_in_place(&mut request) else {
         panic!("expected batch response")
     };
-    assert!(errors[0].is_none());
-    assert!(errors[1].is_some());
-    assert!(errors[2].is_some());
+    assert!(errors[0].is_ok());
+    assert!(errors[1].is_err());
+    assert!(errors[2].is_err());
     let Request::PutSmallBatch(puts) = &request else {
         unreachable!()
     };
@@ -175,7 +175,7 @@ fn optimistic_partial_batch_retries_only_the_rejected_file() {
         panic!("expected batch result");
     };
     assert_eq!(errors.len(), 3);
-    assert!(errors.iter().all(Option::is_none), "{errors:?}");
+    assert!(errors.iter().all(Result::is_ok), "{errors:?}");
     for name in names {
         assert_eq!(
             fs::read(dir.path().join("nested").join(name)).unwrap(),
@@ -207,7 +207,7 @@ fn ordinary_partial_planning_and_copy_do_not_query_name_limits() {
     let Response::Applied(errors) = ops.handle_in_place(&mut request) else {
         panic!("expected batch result");
     };
-    assert!(errors.iter().all(Option::is_none), "{errors:?}");
+    assert!(errors.iter().all(Result::is_ok), "{errors:?}");
     assert_eq!(
         root.test_name_queries
             .load(std::sync::atomic::Ordering::Relaxed),

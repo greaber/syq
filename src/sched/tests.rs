@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn snapshot_donor_wait_stops_on_abort_and_guards_release_on_drop() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let key = (1, 2);
+    let first = sched.reserve_donor(key, false).unwrap();
+    assert!(sched.reserve_donor(key, false).is_none());
+    assert!(sched.reserve_donor((1, 3), false).is_some());
+    drop(first);
+    let _next = sched.reserve_donor(key, true).unwrap();
+    let peer = sched.clone();
+    let waiter = std::thread::spawn(move || peer.reserve_donor(key, true));
+    sched.abort();
+    assert!(waiter.join().unwrap().is_none());
+}
+
+#[test]
 fn upload_windows_follow_live_senders_in_each_copy() {
     let sched = Arc::new(Sched::new(1 << 20, 32 << 20));
     let other = Arc::new(Sched::new(1 << 20, 32 << 20));
@@ -35,8 +50,7 @@ fn upload_windows_follow_live_senders_in_each_copy() {
 pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
     FileJob {
         data: FileJobData {
-            compare_ranges: false,
-            compare_final: false,
+            comparison: RangeComparison::Off,
             compared: false,
             compare_per_file: false,
             replace: false,
@@ -73,6 +87,7 @@ pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
             policy_condition: false,
             attempt: 0,
             inplace: false,
+            wrote_in_place: false,
             in_place_refusal: None,
         },
         dst_entry: None,
@@ -273,8 +288,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
         let idx = sched.push_file(FileJob {
             dst_entry: (i % 2 == 0).then(|| entry.clone()),
             data: FileJobData {
-                compare_ranges: false,
-                compare_final: false,
+                comparison: RangeComparison::Off,
                 compared: false,
                 compare_per_file: false,
                 replace: false,
@@ -299,6 +313,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
                 policy_condition: false,
                 attempt: 0,
                 inplace: false,
+                wrote_in_place: false,
                 in_place_refusal: None,
                 scanned: Default::default(),
             },
@@ -802,6 +817,174 @@ fn initial_ranges_preserve_coverage_alignment_and_split_floor() {
 }
 
 #[test]
+fn shared_upload_waits_for_ranges_before_counting_companions_for_tuning() {
+    let sched = Sched::new(4 << 20, 32 << 20);
+    for i in 0..8 {
+        sched.push_file(test_job(format!("note-{i}").as_bytes(), 4096));
+    }
+    let idx = sched.push_file(test_job(b"large", 24 << 20));
+    sched.plan_shared_upload(idx);
+    sched.reserve_initial_ranges(3);
+    sched.scan_done();
+    let only = sched.upload_with_companions();
+    assert_eq!(only, Some(idx));
+    assert!(matches!(sched.take(false, only), Some(Item::File(i)) if i == idx));
+    // While Prepare is outstanding, the queued notes neither justify
+    // extra logins nor give the control a batch it could not retry.
+    assert!(sched.take(false, only).is_none());
+    assert!(!sched.tuning_work(3, 0, 0).sufficient);
+    assert!(matches!(sched.try_next(), Some(Item::File(i)) if i != idx));
+    sched
+        .start_ranges(idx, vec![(0, 24 << 20)], Some(2 << 20))
+        .unwrap();
+    assert!(sched.tuning_work(3, 0, 0).sufficient);
+    assert!(matches!(sched.take(false, only), Some(Item::Range(_))));
+}
+
+#[test]
+fn shared_upload_keeps_its_reservation_across_companion_retries() {
+    let sched = Sched::new(4 << 20, 32 << 20);
+    sched.plan_shared_upload(1);
+    sched.reserve_initial_ranges(3);
+    sched.arm_direct_fallback(3);
+    // Two probes are running and another small file is queued.
+    {
+        let mut inner = sched.inner.lock().unwrap();
+        inner.probing = 2;
+        inner.files.push_test((4096, Reverse(FileOrder::new(2))));
+    }
+    // A companion rechecked after a source change can now have a partial.
+    sched.request_direct_fallback(0);
+    assert_eq!(sched.take_worker_count_request(), 0);
+    let small = sched.ranges_ready(0, vec![(0, 4096)]).unwrap();
+    assert_eq!(small.lock().unwrap().end, 4096);
+    assert!(!sched.needs_worker_capacity());
+    assert!(sched.range_done(&small));
+
+    let main = sched
+        .start_ranges(1, vec![(0, 24 << 20)], Some(2 << 20))
+        .unwrap();
+    assert_eq!(main.lock().unwrap().end, 2 << 20);
+    assert!(sched.needs_worker_capacity());
+    let inner = sched.inner.lock().unwrap();
+    assert_eq!(inner.upload_workers, Some(3));
+    assert_eq!(inner.outstanding[&1], 12);
+    assert_eq!(inner.files.len(), 1);
+}
+
+#[test]
+fn balanced_upload_pieces_cover_the_tail_without_inflating_the_worker_count() {
+    let block = 4 << 20;
+    for (size, workers, pieces) in [
+        (64 << 20, 2, 16),
+        ((64 << 20) + 1, 2, 17),
+        (128 << 20, 4, 32),
+        ((256 << 20) + 4097, 8, 65),
+        (512 << 20, 8, 128),
+        ((512 << 20) + 1, 8, 8),
+    ] {
+        let sched = Sched::new(block, 32 << 20);
+        sched.inner.lock().unwrap().probing = 1;
+        sched.reserve_initial_ranges(workers);
+        let first = sched
+            .start_ranges(0, vec![(0, size)], Some(sched.block))
+            .unwrap();
+        sched.scan_done();
+        let first_end = first.lock().unwrap().end;
+        assert_eq!(sched.tuning_work(workers, 0, 0).work_units, workers);
+        assert!(!sched.tuning_work(2 * workers + 1, 0, 0).parallel);
+        if size == 512 << 20 {
+            assert!(sched.tuning_work(16, 0, 0).parallel);
+        }
+        // A dropped request leaves the whole uncertain piece available.
+        first.lock().unwrap().pos += 1 << 20;
+        sched.retry_range(&first, 0);
+        assert_eq!(sched.inner.lock().unwrap().ranges.len(), pieces);
+        let mut spans = Vec::new();
+        for i in 0..pieces {
+            let Item::Range(range) = sched.next() else {
+                panic!("missing upload range")
+            };
+            {
+                let r = range.lock().unwrap();
+                spans.push((r.pos, r.end));
+            }
+            assert_eq!(sched.range_done(&range), i + 1 == pieces);
+        }
+        spans.sort_unstable();
+        assert_eq!(spans[0], (0, first_end));
+        let mut end = 0;
+        for (off, limit) in spans {
+            assert_eq!(off, end);
+            assert_eq!(off % block, 0);
+            if pieces > workers {
+                assert_eq!(limit, (off + block).min(size));
+            }
+            end = limit;
+        }
+        assert_eq!(end, size);
+        assert!(sched.finished());
+    }
+}
+
+#[test]
+fn balanced_upload_tail_counts_senders_not_buffered_pieces() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.inner.lock().unwrap().probing = 1;
+    sched.reserve_initial_ranges(2);
+    let first = sched
+        .start_ranges(0, vec![(0, 64 << 20)], Some(sched.block))
+        .unwrap();
+    sched.scan_done();
+    let _sender = sched.start_upload();
+    for _ in 0..12 {
+        let piece = sched.take_short_range(0, 4 << 20).unwrap();
+        assert!(!sched.range_done(&piece));
+    }
+    let mut pending = vec![first];
+    for _ in 0..3 {
+        assert!(sched.tuning_work(2, 0, 0).parallel);
+        pending.push(sched.take_short_range(0, 4 << 20).unwrap());
+    }
+    for piece in &pending {
+        let mut range = piece.lock().unwrap();
+        range.pos = range.end;
+    }
+    assert_eq!(sched.tuning_work(2, 0, 0).work_units, 1);
+    assert!(!sched.tuning_work(2, 0, 0).parallel);
+}
+
+#[test]
+fn balanced_upload_keeps_slow_write_and_active_sender_evidence() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.inner.lock().unwrap().probing = 1;
+    sched.reserve_initial_ranges(3);
+    let first = sched
+        .start_ranges(0, vec![(0, 96 << 20)], Some(sched.block))
+        .unwrap();
+    sched.scan_done();
+    // The first worker is near the end of a refill with most data queued.
+    first.lock().unwrap().pos = (3 << 20) + (512 << 10);
+    assert!(!sched.tuning_work(6, 0, 0).parallel);
+    sched.update_range_split(
+        &first,
+        RangeSplit {
+            block: 512 << 10,
+            minimum: 1 << 20,
+        },
+    );
+    assert!(sched.tuning_work(6, 0, 0).parallel);
+    // Six workers have joined and the original slow request has drained.
+    // Their measurement is still useful, but a seventh needs new evidence.
+    let senders: Vec<_> = (0..6).map(|_| sched.start_upload()).collect();
+    assert!(!sched.range_done(&first));
+    assert!(sched.tuning_work(6, 0, 0).parallel);
+    assert!(!sched.tuning_work(7, 0, 0).parallel);
+    drop(senders);
+    assert!(!sched.tuning_work(6, 0, 0).parallel);
+}
+
+#[test]
 fn initial_ranges_remain_available_after_the_first_worker_advances() {
     let sched = Sched::new(4 << 20, 32 << 20);
     sched.inner.lock().unwrap().probing = 1;
@@ -1012,6 +1195,43 @@ fn tail_gate_combines_bytes_file_credit_and_duration_requirement() {
     assert!(sched.work_left_for(2, 1_200, 512));
     assert!(!sched.work_left_for(2, 1_300, 512));
     assert!(!sched.work_left_for(3, 1_000, 512));
+}
+
+#[test]
+fn uncapped_learned_start_can_still_detect_slow_reads_for_probes() {
+    let sched = Sched::new(64, 128);
+    sched.scan_done();
+    sched.set_batch_start(1);
+    sched.batch_read(|| assert_eq!(sched.take_batch_start(1), 0));
+    assert!(sched.slow_batch_reads());
+}
+
+#[test]
+fn batch_start_needs_busy_readers_and_unclaimed_files() {
+    for (files, scanned, expected) in [(512, false, 0), (512, true, 32), (80, true, 10)] {
+        let sched = Sched::new(64, 128);
+        for index in 0..files {
+            sched.push_file(test_job(format!("file{index}").as_bytes(), 4096));
+        }
+        if scanned {
+            sched.scan_done();
+        }
+        sched.set_batch_start(32);
+        assert_eq!(sched.batch_read(|| sched.take_batch_start(2)), 0);
+        sched.set_batch_start(32);
+        sched.batch_read(|| {
+            sched.batch_read(|| {
+                assert_eq!(sched.take_batch_start(2), expected);
+                if !scanned {
+                    sched.scan_done();
+                    assert_eq!(sched.take_batch_start(2), 32);
+                }
+                assert_eq!(sched.take_batch_start(2), 0);
+            });
+        });
+        sched.set_batch_start(8);
+        assert_eq!(sched.take_batch_start(2), 0);
+    }
 }
 
 #[test]
@@ -1396,7 +1616,7 @@ fn retry_of_an_empty_claim_preserves_finalization() {
     sched.retry_range(&range, 256);
     let inner = sched.inner.lock().unwrap();
     assert!(!inner.outstanding.contains_key(&5));
-    assert_eq!(inner.finishes, vec![(5, false)]);
+    assert_eq!(inner.finishes, vec![(5, None)]);
 }
 
 #[test]
@@ -1875,7 +2095,7 @@ fn hash_lookahead_leaves_work_and_bounds_extra_bytes() {
         let Item::File(first) = sched.next() else {
             panic!("missing first file")
         };
-        let peers = sched.take_hash_peers(first, active, count, bytes);
+        let peers = sched.take_probe_peers(first, active, count, bytes);
         assert_eq!(
             peers.len(),
             expected,
@@ -2183,7 +2403,13 @@ fn zero_byte_batch_work_counts_files_and_withdrawn_groups_stop_counting() {
 
 #[test]
 fn claimed_publication_keeps_consumers_alive_until_return_completion_or_abort() {
-    for matched in [false, true] {
+    for matched in [
+        None,
+        Some(MetadataOutcome {
+            changed: crate::proto::flags::GROUP,
+            kept: crate::proto::flags::OWNER,
+        }),
+    ] {
         for disposition in ["return", "complete", "retry", "abort"] {
             let sched = Arc::new(Sched::new(512, 8192));
             sched.push_file(test_job(b"source", 4096));
@@ -2671,7 +2897,7 @@ fn completions_wake_no_waiting_worker_until_the_copy_finishes() {
     assert!(sched.range_done(&range));
     waiters.expect_waits(waits, "a completion");
     // A queued publication wakes one worker, which takes it.
-    sched.requeue_finish(probed, false);
+    sched.requeue_finish(probed, None);
     waiters.expect_taken(&["finish"], "a queued publication");
     waiters.expect_waits(waits + 1, "a queued publication");
     sched.finish_done();
@@ -2817,7 +3043,7 @@ fn concurrent_producers_and_consumers_lose_no_wakeup() {
                                     .ranges_ready(idx, vec![(0, 512), (512, 1024), (1024, 1536)])
                                     .unwrap();
                                 if sched.range_done(&first) {
-                                    sched.requeue_finish(idx, false);
+                                    sched.requeue_finish(idx, None);
                                 }
                             } else {
                                 sched.ranges_ready(idx, Vec::new());
@@ -2826,7 +3052,7 @@ fn concurrent_producers_and_consumers_lose_no_wakeup() {
                         Item::Range(handle) => {
                             let idx = handle.lock().unwrap().idx;
                             if sched.range_done(&handle) {
-                                sched.requeue_finish(idx, false);
+                                sched.requeue_finish(idx, None);
                             }
                         }
                         Item::Finish { .. } => sched.finish_done(),

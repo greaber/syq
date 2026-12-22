@@ -20,6 +20,10 @@ use subtle::ConstantTimeEq;
 mod interfaces;
 use interfaces::{local_addrs, BoundFamilies};
 
+// A client can queue this many small scans without waiting for any
+// replies, even if the first scan alone fills the return pipe.
+pub(crate) const REQUEST_QUEUE: usize = 4;
+
 struct RequestReader {
     rx: Option<std::sync::mpsc::Receiver<io::Result<crate::wire_budget::Budgeted<Request>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -59,7 +63,7 @@ impl RequestReader {
         sweep: Option<SweepOnLoss>,
         budget: Arc<crate::wire_budget::ExpansionBudget>,
     ) -> std::io::Result<Self> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel(REQUEST_QUEUE);
         // Queued requests hold what decompression added to them, so a peer
         // cannot make them hold far more than it sent. A frame waiting for
         // room stops waiting when the server closes the connection, or when
@@ -501,11 +505,17 @@ fn hand_off_worker(
     let handed = match crate::descriptor_broker::hand_off_pipes(ticket, prefix, 0, 1) {
         Ok(handed) => handed,
         Err(error) => {
-            // The coordinator learns of it as of any worker that cannot start.
+            // A new SSH login can land on a different host where the
+            // original receiver's socket is absent. Distinguish that
+            // from a broker that actually refused the worker.
             let mut writer = FrameWriter::new(io::stdout().lock(), false);
-            let _ = writer.write_msg(&Response::Err(format!(
-                "hand the worker connection to the receiver: {error:#}"
-            )));
+            let mut failure = crate::fsops::wire_error(&error);
+            failure.message = format!("hand the worker connection to the receiver: {error:#}");
+            let _ = writer.write_msg(&if failure.io_kind == Some(WireIoKind::NotFound) {
+                Response::EndpointError(failure)
+            } else {
+                Response::Err(failure.message)
+            });
             return Err(error);
         }
     };
@@ -1739,6 +1749,32 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Some(std::sync::Arc::new(listing)),
                 )?
             }
+            Request::ScanFiles(sources) => {
+                if authority.is_some()
+                    || source_permit.is_some()
+                    || ops.comparison
+                    || ops.preserving_inode_metadata()
+                    || !(1..=MAX_FILE_SCANS).contains(&sources.len())
+                {
+                    w.write_msg(&Response::Err("invalid file scan batch".into()))?;
+                    continue;
+                }
+                // Keep the normal per-root streams. An error in a later
+                // lookup must not discard an earlier result, and a slow
+                // lookup must not hold up an earlier error.
+                for source in sources {
+                    match ops.scan_registered_file(&source) {
+                        Ok(entry) => {
+                            w.write_owned(Response::ScanBatch(vec![entry]))?;
+                            w.write_msg(&Response::ScanDone)?;
+                        }
+                        Err(error) => {
+                            w.write_msg(&Response::Err(format!("{error:#}")))?;
+                            break;
+                        }
+                    }
+                }
+            }
             Request::Scan {
                 root,
                 source,
@@ -2404,6 +2440,7 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
             Request::WriteRange { .. } | Request::WriteSparseRange { .. }
         ),
         "prepare" => matches!(request, Request::Prepare { .. }),
+        "put-small-batch" => matches!(request, Request::PutSmallBatch(_)),
         "finalize" => matches!(request, Request::Finalize { .. }),
         "patch-data" => matches!(request, Request::PatchData { .. }),
         _ => false,

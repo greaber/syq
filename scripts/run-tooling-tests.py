@@ -16,7 +16,6 @@ INTERPRETERS = {".py": [sys.executable], ".sh": ["sh"], ".cjs": ["node", "--test
 # Aim for 30 seconds total with pinned tools already installed. Re-measure before
 # adding tests; the budget guides selection, never skips tests during a run.
 QUICK_TESTS = (
-    "tests/tooling/test-branch-status.py",
     "tests/tooling/test-dispatched-checks-status.py",
     "tests/tooling/test-doc-selector.cjs",
     "tests/tooling/test-doc-site.py",
@@ -32,6 +31,7 @@ QUICK_TESTS = (
     "tests/tooling/test-release-timings.py",
     "tests/tooling/test-run-focused-check.py",
     "tests/tooling/test-setup.sh",
+    "tests/tooling/test-storage-fixture.py",
     "tests/tooling/test-rust-test-timeouts.py",
     "tests/tooling/test-tool-examples.py",
     "tests/tooling/test-tooling-discovery.py",
@@ -51,11 +51,10 @@ GROUPS = {
                       "test-release-readiness.py", "test-release-test-inputs.py",
                       "test-release-timings.py", "test-tooling-discovery.py", "test-tooling.py"),
     "focused": ("test-run-focused-check.py",),
-    "branch": ("test-agent-coordination.py", "test-branch-status.py",
-               "test-dispatched-checks-status.py"),
+    "branch": ("test-dispatched-checks-status.py",),
     # ci.yml also checks workflow syntax and script references for this group.
     "workflows": ("test-doc-selector.cjs", "test-doc-site.py", "test-doc-tools.py",
-                  "test-real-ssh-scenarios.py", "test-tool-examples.py"),
+                  "test-real-ssh-scenarios.py", "test-storage-fixture.py", "test-tool-examples.py"),
     "setup": ("test-rust-test-timeouts.py", "test-setup.sh"),
 }
 

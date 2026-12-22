@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn native_live_copy_reports_paths_skips_and_metadata_only_repairs() {
+    let t = Tmp::new();
+    let source = t.s("original");
+    let target = t.s("renamed");
+    write(&t.path("original"), b"hello!");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let copy = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                &source,
+                "--as",
+                &target,
+                "--copy-metadata=permissions",
+                "-v",
+            ])
+            .args(extra)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let copied = copy(&[]);
+    assert!(copied.contains(&format!("{source} → {target}")), "{copied}");
+    assert!(copied.contains("transferred 1 file (6 B)"), "{copied}");
+    let kept = copy(&["--if-exists=keep"]);
+    assert!(
+        kept.contains("destination exists") && kept.contains("1 existing entry kept"),
+        "{kept}"
+    );
+    let filtered = copy(&["--where=false"]);
+    assert!(
+        filtered.contains("(--where)") && filtered.contains("1 entry filtered out"),
+        "{filtered}"
+    );
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+    let changed = copy(&[]);
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
+    // Filesystems without trustworthy link counts require replacement.
+    if transferred(&changed) == 0 {
+        assert!(changed.contains("updated metadata on 1 entry"), "{changed}");
+    } else {
+        assert!(changed.contains("transferred 1 file (6 B)"), "{changed}");
+    }
+    let same = copy(&[]);
+    assert!(!same.contains("updated metadata"), "{same}");
+    assert!(same.contains("size and mtime matched"), "{same}");
+    let hash = copy(&["--compare=hash"]);
+    assert!(hash.contains("matched by hash"), "{hash}");
+}
+
+#[test]
 fn verbose_copy_escapes_peer_filename_control_characters() {
     let t = Tmp::new();
     let name = "file\x1b]52;c;ZXZpbA==\x07\nline\r";
@@ -22,8 +74,18 @@ fn janky_cat_concatenates_files_and_stdin() {
     write(&t.path("first"), &first);
     write(&t.path("last"), b"\nlast");
 
+    write(&t.path("-"), b"middle");
+    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(t.path(""))
+        .args(["cat", "first", "-", "last"])
+        .stdin(Stdio::null())
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(output.stdout, [first.as_slice(), b"middle\nlast"].concat());
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .args(["cat", &t.s("first"), "-", &t.s("last")])
+        .arg("cat")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .start()
@@ -32,7 +94,7 @@ fn janky_cat_concatenates_files_and_stdin() {
     let output = child.wait_with_output().unwrap();
 
     assert_output_ok(&output);
-    assert_eq!(output.stdout, [first.as_slice(), b"middle\nlast"].concat());
+    assert_eq!(output.stdout, b"middle");
 }
 
 #[test]
@@ -532,7 +594,7 @@ fn dry_run_reports_typed_preflight_summary() {
     assert!(out.contains("changes: 1 regular file"), "{out}");
     assert!(
         out.contains(
-            "logical data: 3 B in 1 file needing content work (upper bound); 4 B in 1 file with unchanged content"
+            "logical data: 3 B in 1 file needing content work (upper bound); 4 B in 1 file matched by size and modification time"
         ),
         "{out}"
     );
@@ -552,6 +614,201 @@ fn dry_run_reports_typed_preflight_summary() {
         "{out}"
     );
     assert!(t.path("dst/extra").exists());
+}
+
+#[test]
+fn preview_describes_the_evidence_for_matching_files() {
+    let t = Tmp::new();
+    write(&t.path("one"), b"yes");
+    write(&t.path("two"), b"no!");
+    write(&t.path("same"), b"yes");
+    set_mtime(&t.path("one"), 1_600_000_000);
+    set_mtime(&t.path("two"), 1_600_000_000);
+    set_mtime(&t.path("same"), 1_500_000_000);
+
+    for (destination, compare, expected) in [
+        (
+            "two",
+            "metadata",
+            "1 file matched by size and modification time",
+        ),
+        ("two", "size", "1 file matched by size only"),
+        ("same", "hash", "1 file matched by hash"),
+        ("two", "hash", "changes: 1 regular file"),
+    ] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "-n",
+                "--stats",
+                "one",
+                "--as",
+                destination,
+                "--compare",
+                compare,
+            ],
+            None,
+        );
+        assert_output_ok(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains(expected), "{stdout}");
+        assert!(!stdout.contains("unchanged content"), "{stdout}");
+    }
+    assert_eq!(read(&t.path("two")), b"no!");
+
+    // This policy trusts size and time first, then hashes same-size files
+    // whose timestamps differ. Only the second match read both files.
+    for (path, data, time) in [
+        ("src/quick", b"yes", 1_600_000_000),
+        ("dst/quick", b"no!", 1_600_000_000),
+        ("src/digest", b"yes", 1_600_000_000),
+        ("dst/digest", b"yes", 1_500_000_000),
+    ] {
+        write(&t.path(path), data);
+        set_mtime(&t.path(path), time);
+    }
+    let out = syq_cp_in(
+        &t.path(""),
+        &[
+            "-n",
+            "--if-exists=error-if-different",
+            "--srcs-in",
+            "src",
+            "--into",
+            "dst",
+        ],
+        None,
+    );
+    assert_output_ok(&out);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("2 files matched (1 by size and modification time, 1 by hash)"),
+        "{stdout}"
+    );
+    assert_eq!(read(&t.path("dst/quick")), b"no!");
+}
+
+#[test]
+fn preview_reports_conflicts_last_and_counts_only_planned_work() {
+    let t = Tmp::new();
+    write(&t.path("one"), b"yes");
+    write(&t.path("two"), b"no!");
+    for mode in ["-n", "-v"] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                mode,
+                "--stats",
+                "one",
+                "--as",
+                "two",
+                "--compare=hash",
+                "--if-exists=error-if-different",
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(23), "{out:?}");
+        assert!(
+            stderr_of(&out).contains("destination contents differ: two"),
+            "{out:?}"
+        );
+        if mode == "-n" {
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                stdout.trim_end().ends_with("Preview incomplete · 1 error"),
+                "{stdout}"
+            );
+            assert!(!stdout.contains("changes: none"), "{stdout}");
+            assert!(
+                stdout.contains("0 B in 0 files needing content work"),
+                "{stdout}"
+            );
+            assert!(stdout.contains("files planned: 0\n"), "{stdout}");
+        }
+        assert_eq!(read(&t.path("two")), b"no!");
+    }
+
+    for path in ["src/a", "src/b", "src/new", "dst/a", "dst/b", "dst/old"] {
+        write(&t.path(path), b"data");
+    }
+    let out = syq_cp_in(
+        &t.path(""),
+        &[
+            "-n",
+            "--if-exists=error",
+            "--srcs-in",
+            "src",
+            "--into",
+            "dst",
+            "--prune",
+            "--results",
+            "plan.ndjson",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("changes: 1 regular file"), "{stdout}");
+    assert!(
+        stdout.contains("destination deletions: skipped (copy errors)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.trim_end().ends_with("Preview incomplete · 2 errors"),
+        "{stdout}"
+    );
+    let records = fs::read_to_string(t.path("plan.ndjson")).unwrap();
+    let terminal: serde_json::Value =
+        serde_json::from_str(records.lines().last().unwrap()).unwrap();
+    assert_eq!(terminal["status"], "partial");
+    assert_eq!(terminal["errors"], 2);
+    assert_eq!(terminal["files_transferred"], 1);
+    assert_eq!(listing(&t.path("dst")), ["a", "b", "old"]);
+}
+
+#[test]
+fn preview_shows_source_base_and_new_destination_roots_separately() {
+    let t = Tmp::new();
+    fs::create_dir_all(t.path("split/sub/empty")).unwrap();
+    for (base, source, placement, changes) in [
+        ("-C", "empty", "--as", "1 directory"),
+        (
+            "--root",
+            "--srcs-in=empty",
+            "--into",
+            "create destination directory exact/",
+        ),
+    ] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &["-nv", base, "split/sub", source, placement, "exact"],
+            None,
+        );
+        assert_output_ok(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("mapping: split/sub/empty -> exact"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("changes: {changes}\n")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("destination pruning: disabled"), "{stdout}");
+        assert!(!t.path("exact").exists());
+    }
+    write(&t.path("outside"), b"outside");
+    let out = syq_cp_in(
+        &t.path(""),
+        &["-n", "-C", "split/sub", &t.s("outside"), "--as", "copy"],
+        None,
+    );
+    assert_output_ok(&out);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains(&format!("mapping: {} -> copy", t.s("outside"))),
+        "{stdout}"
+    );
 }
 
 #[test]

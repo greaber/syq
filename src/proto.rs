@@ -2,10 +2,13 @@
 //!
 //! Every connection (control or data) begins each direction with a plain-byte
 //! preamble containing a fixed magic string and the sender's build identity.
-//! Only after that identity matches do frames begin. Frames are
-//! `u32 len | u8 codec | payload`: 0 is raw postcard, 1 is Zstd, and 2 is
-//! an LZ4 block prefixed by its decoded u32 little-endian size. Each direction
-//! selects compression independently; readers accept all three representations.
+//! Readers reject a different build before decoding frames. Request and
+//! response layouts, including variant indexes, are private to the build.
+//!
+//! Each frame is `u32 len | u8 codec | payload`. Codec 0 is raw postcard,
+//! 1 is Zstd, and 2 is an LZ4 block prefixed by its decoded u32 little-endian
+//! size. Each direction selects compression independently. Readers accept
+//! all three representations.
 
 mod payload;
 pub use payload::{FrameBuffer, Payload};
@@ -158,8 +161,8 @@ pub type PathBytes = Vec<u8>;
 
 /// A syntactically strict descriptor-relative source path.
 ///
-/// Source discovery and stat operations use this reference as their authority;
-/// the parallel legacy pathname is only a display/compatibility spelling.
+/// This reference authorizes source discovery and stat operations. Any
+/// accompanying pathname is for display only.
 #[derive(Serialize, Clone, Debug, Eq, PartialEq)]
 pub struct RegisteredPath {
     root: RegisteredRootId,
@@ -414,8 +417,7 @@ pub use syq_rooted::TargetCondition;
 pub struct SmallRead {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
-    /// Authoritative source capability. `path` is only a diagnostic/legacy
-    /// spelling when this is present.
+    /// Authoritative source capability. When present, `path` is for diagnostics only.
     pub source: Option<RegisteredPath>,
     pub attempt: u32,
     pub len: u32,
@@ -573,8 +575,8 @@ impl SmallPatch {
 /// The outcome of one file of a patch batch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SmallPatched {
-    /// The existing file already held these contents and was kept.
-    pub kept: bool,
+    /// When the existing file was kept, its metadata outcome.
+    pub kept: Option<MetadataOutcome>,
     /// The kept or published inode, when the flags asked for it.
     pub identity: Option<(u64, u64)>,
     /// The receiver would not change the existing file in place, for this
@@ -637,6 +639,19 @@ impl Meta {
     pub(crate) fn size_hint(&self) -> usize {
         64 + self.inode_metadata.as_ref().map_or(0, |m| m.size_hint())
     }
+
+    /// Selected ownership differences, retaining a mapping's requirement
+    /// only for the corresponding field.
+    pub(crate) fn ownership_changes(&self, flags: u8, uid: u32, gid: u32) -> u8 {
+        let mut changes = 0;
+        if flags & flags::OWNER != 0 && self.uid != uid {
+            changes |= flags::OWNER | (flags & flags::REQUIRE_OWNER);
+        }
+        if flags & flags::GROUP != 0 && self.gid != gid {
+            changes |= flags::GROUP | (flags & flags::REQUIRE_GROUP);
+        }
+        changes
+    }
 }
 
 /// Which parts of a `Meta` to apply.
@@ -687,7 +702,7 @@ pub struct TcpSocketStats {
     pub ecn_ce_delivered: Option<u64>,
 }
 
-/// Exact-build helper telemetry; never read before Hello identity acceptance.
+/// Helper telemetry decoded after the preamble's build identity check.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TransportStatsReply {
     pub tcp: Option<TcpSocketStats>,
@@ -1032,12 +1047,17 @@ impl SourceRootBase {
             bail!("a confined source base requires an explicit path");
         }
         if let Some(path) = &self.path {
-            if path.is_empty() {
-                bail!("source base may not be empty");
-            }
-            if path.contains(&0) {
-                bail!("source base contains NUL");
-            }
+            Self::validate_path(path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_path(path: &[u8]) -> Result<()> {
+        if path.is_empty() {
+            bail!("source base may not be empty");
+        }
+        if path.contains(&0) {
+            bail!("source base contains NUL");
         }
         Ok(())
     }
@@ -1172,6 +1192,9 @@ pub(crate) fn expand_sparse(len: u32, extents: Vec<SparseExtent>) -> Vec<u8> {
 }
 
 pub type Request = WireRequest<Payload>;
+
+/// Maximum number of exact regular files in one scan request.
+pub(crate) const MAX_FILE_SCANS: usize = 64;
 
 // The writer and borrowed receiver view share one enum and field order.
 
@@ -1341,8 +1364,9 @@ pub enum WireRequest<Data> {
     /// whether donor discovery deferred creation to SeedBasis. A
     /// false `create_if_missing` lets content-identical final files complete
     /// without ever allocating a sidecar.
-    /// `mode` and `flags` are the publication's mode and metadata flags, a
-    /// proposal under `flags::RECEIVER_MODE`. The receiver creates an
+    /// `mode` and `flags` describe the publication mode, a proposal under
+    /// `flags::RECEIVER_MODE`. Omitting both mode flags requests a private
+    /// sidecar until Finalize supplies the mode. The receiver creates an
     /// `--inplace` file and a sidecar from them, the sidecar private while
     /// `acl` says an ACL will follow.
     /// `scanned` is what the sender's scan found at `path`.
@@ -1537,7 +1561,6 @@ pub enum WireRequest<Data> {
         #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
         paths: Vec<PathBytes>,
     },
-    // Append new variants: released completion payloads retain their indexes.
     ConfigureHashing(crate::hashing::HashPolicy),
     ValidateDigest {
         path: PathBytes,
@@ -1709,6 +1732,9 @@ pub enum WireRequest<Data> {
         /// The destination directory, where a probe goes.
         path: PathBytes,
         probe: bool,
+        /// Check the directory's filesystem for an exact-file preview,
+        /// which has no directory capacity check to learn this from.
+        check_link_counts: bool,
     },
     /// Write a logical `len`-byte range at `off` from non-hole `extents`,
     /// punching or zeroing the implicit hole gaps. `hash` is the payload digest
@@ -1726,8 +1752,7 @@ pub enum WireRequest<Data> {
     },
     /// Add entries to the listing that the next `NativeRemoveListed` is
     /// limited to, each by the `listed_key` of a dry run's outcome. A
-    /// listing larger than one request takes several. Last, with the next
-    /// one, so that adding them moved no other request's tag.
+    /// large listing can span multiple requests.
     NativeRemoveListing(Vec<[u8; 16]>),
     /// `NativeRemove` without a dry run, limited to the entries that the
     /// `NativeRemoveListing` requests before it named, as they were then,
@@ -1769,6 +1794,19 @@ pub enum WireRequest<Data> {
     /// Control setup for an automatic transfer. As `ConfigureHashing`,
     /// but a successful peer may include its estimated worker budget.
     ConfigureTransferHashing(crate::hashing::HashPolicy),
+    /// Scan exact registered regular files in order. Each has the usual
+    /// ScanBatch and ScanDone replies. The first error ends the request.
+    ScanFiles(Vec<RegisteredPath>),
+    /// Like TrySnapshot, on the local receiver only. Keep the other
+    /// candidates of this group open, starting a new group at `first`.
+    /// PublishSnapshot consumes a candidate by its rooted destination.
+    TrySnapshotAhead {
+        path: PathBytes,
+        plan: Box<SnapshotPlan>,
+        first: bool,
+        /// Coordinate aliases across local workers before holding a donor.
+        reserved: Option<(u64, u64)>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1807,6 +1845,10 @@ pub enum SnapshotReply {
         ino: u64,
         partials_remain: bool,
     },
+    /// Try this file individually once the other candidates have settled.
+    TryAlone,
+    /// Recheck this potentially shared donor after reserving its identity.
+    Shared((u64, u64)),
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
@@ -1816,7 +1858,7 @@ pub enum SnapshotReply {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ScanWarning {
     pub path: Option<PathBytes>,
-    pub error: String,
+    pub error: WireError,
     pub message: String,
 }
 
@@ -1959,9 +2001,9 @@ pub enum SmallCopyDisposition {
 pub struct SmallCopyFileResult {
     pub disposition: SmallCopyDisposition,
     pub error: Option<WireError>,
-    /// A file kept unchanged had its metadata changed in place, or tried
-    /// to when `error` says so.
-    pub repaired: bool,
+    /// An attempted metadata repair on a kept file. On failure the
+    /// receiver lists the attempt and the outcome is empty.
+    pub repair: Option<MetadataOutcome>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2026,6 +2068,7 @@ impl Request {
         matches!(
             self,
             Request::ConfigureTransferHashing(_)
+                | Request::ScanFiles(_)
                 | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)
@@ -2051,6 +2094,32 @@ impl Request {
         )
     }
 }
+
+/// What changed on a kept entry. Only actual differences are reported.
+/// The coordinator compares inode metadata separately using its scan.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetadataOutcome {
+    /// Successfully applied fields (MODE, TIMES, OWNER, GROUP).
+    pub changed: u8,
+    /// Best-effort ownership fields the receiver left unchanged.
+    pub kept: u8,
+}
+
+/// A matched file after the receiver has checked and applied its metadata.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeptFile {
+    pub identity: Option<(u64, u64)>,
+    pub metadata: MetadataOutcome,
+}
+
+/// The successful outcome of one operation in an Apply batch.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    Done,
+    Metadata(MetadataOutcome),
+}
+
+pub type ApplyResult = Result<Applied, WireError>;
 
 pub type Response = WireResponse<Payload>;
 
@@ -2104,7 +2173,8 @@ pub enum WireResponse<Data> {
         /// caller must apply directory changes before inspecting leaves.
         others: Option<Vec<Option<Entry>>>,
     },
-    Applied(Vec<Option<WireError>>),
+    Applied(Vec<ApplyResult>),
+    BasisKept(KeptFile),
     PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
     HeldHashes {
@@ -2122,7 +2192,7 @@ pub enum WireResponse<Data> {
         #[serde(with = "serde_bytes")]
         data: Data,
     },
-    SmallBlocks(Vec<std::result::Result<SmallBlock, String>>),
+    SmallBlocks(Vec<std::result::Result<SmallBlock, WireError>>),
     FileHash {
         size: u64,
         hash: ContentDigest,
@@ -2229,8 +2299,7 @@ pub enum WireResponse<Data> {
     },
     Snapshot(SnapshotReply),
     SnapshotNotices(u8),
-    /// A successful ConfigureTransferHashing response with optional
-    /// worker limits. Obey the released preamble identity (see server).
+    /// A successful ConfigureTransferHashing response with optional worker limits.
     Configured(crate::resources::Capacity),
 }
 
@@ -2245,6 +2314,10 @@ pub struct NewFileOwner {
     /// New files take their directory's group, as on macOS, rather than
     /// the creator's unless the directory is set-group-ID, as on Linux.
     pub directory_group: bool,
+    /// Group and mode of the directory inspected for this reply, if known.
+    pub parent_group: Option<(u32, u32)>,
+    /// The directory's device if checked and its link counts cannot be trusted.
+    pub untrusted_links_on: Option<u64>,
 }
 
 /// Hashes of the exact bytes copied (or existing retry bytes read).
@@ -2699,7 +2772,7 @@ impl SizeHint for Response {
                                 + block.source.as_ref().map_or(1, Entry::size_hint)
                                 + 40
                         }
-                        Err(error) => error.len() + 8,
+                        Err(error) => error.message.len() + 16,
                     })
                     .sum::<usize>()
                     + 16
@@ -3186,7 +3259,7 @@ impl<R: Read> FrameReader<R> {
     /// several frames in one body, bounding the output by this reader's limit.
     fn decode_zstd_stream(&self, body: &[u8], first: Option<usize>) -> io::Result<Vec<u8>> {
         // Bound zstd's advertised window as well as its output. Level-1
-        // frames from the released writer use windows below this ceiling.
+        // frames from our writer use windows below this ceiling.
         let mut decoder = zstd::stream::read::Decoder::new(body)?;
         decoder.window_log_max(23)?;
         let mut output = Vec::new();

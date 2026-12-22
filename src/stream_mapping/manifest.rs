@@ -163,6 +163,34 @@ mod tests {
             .collect()
     }
     #[test]
+    fn callback_manifest_accepts_a_separate_input_descriptor() {
+        use std::{fs::File, os::fd::AsRawFd};
+        let temp = crate::test_support::tempdir().unwrap();
+        let file = temp.path().join("mapping");
+        std::fs::write(
+            &file,
+            bytes(vec![
+                json!({"src":path("a"),"dst":path("b")}),
+                json!({"src":{"stream":1},"dst":path("c")}),
+            ]),
+        )
+        .unwrap();
+        let input = File::open(file).unwrap();
+        let fd = input.as_raw_fd();
+        let args = crate::cli::Args::parse_args(&[
+            "cp".into(),
+            format!("--mapping-fd={fd}").into(),
+            format!("--stream-mapping-fd={}", fd + 1).into(),
+            format!("--results-fd={}", fd + 2).into(),
+            "--into=out".into(),
+        ])
+        .unwrap();
+        let parsed = super::super::read_manifest(&args).unwrap();
+        assert_eq!(parsed.paths.entries.len(), 1);
+        assert_eq!(parsed.callbacks[0].id, 1);
+    }
+
+    #[test]
     fn preflight_catches_collisions_across_path_and_callback_entries() {
         let ordinary = json!({"src":path("file"), "dst":path("same"), "kind":"file"});
         let callback = json!({"src":{"stream":1}, "dst":path("same/child")});

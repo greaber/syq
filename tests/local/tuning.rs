@@ -1027,6 +1027,49 @@ fn tuning_options_keep_the_aggregate_bandwidth_limit() {
 }
 
 #[test]
+fn paced_small_batches_use_one_aggregate_limit_across_local_workers() {
+    let t = Tmp::new();
+    for i in 0..128 {
+        let mut data = vec![0; 8192];
+        data[0] = i;
+        write(&t.path(&format!("src/{i}")), &data);
+    }
+    // Charge all 1 MiB of logical data even with sparse output. Four
+    // workers share the initial 128 KiB, leaving 875 ms of pacing.
+    let start = std::time::Instant::now();
+    let out = compat_command()
+        .args([
+            "-aS",
+            "--no-progress",
+            "--stats",
+            "--performance-tuning=workers=4",
+            "--bwlimit=1M",
+            &t.s("src/"),
+            &t.s("dst/"),
+        ])
+        .run()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_output_ok(&out);
+    let observed = tuning_observed(&out);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(800),
+        "{elapsed:?}"
+    );
+    assert!(
+        observed["max_batch_files"].as_u64().unwrap() > 1,
+        "{observed}"
+    );
+    assert!(
+        observed["max_batch_bytes"].as_u64().unwrap() <= 32 << 10,
+        "{observed}"
+    );
+    assert_eq!(observed["local_whole_files"], 0);
+    assert_eq!(observed["range_requests"], 0);
+    assert_same_tree(&t.path("src"), &t.path("dst"));
+}
+
+#[test]
 fn bwlimit_is_aggregate_across_workers() {
     let t = Tmp::new();
     for i in 0..4 {
@@ -1230,8 +1273,10 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
             .lines()
             .find(|line| line.starts_with("syq: transferred"))
             .unwrap_or_else(|| panic!("no summary in {stdout}"));
-        let (head, _) = line.rsplit_once(" at ").unwrap();
-        head.rsplit_once(", ").unwrap().0.to_string()
+        // The two destinations and timings differ. A zero-byte run
+        // omits the rate, but both paths must report the same outcome.
+        let (timed, _) = line.rsplit_once(" → ").unwrap();
+        timed.rsplit_once(", ").unwrap().0.to_string()
     };
 
     fs::create_dir_all(t.path("dest-fast")).unwrap();
@@ -1276,7 +1321,14 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
         .filter(|line| !line.starts_with("syq:"))
         .map(str::to_string)
         .collect();
-    assert_eq!(listed, ["one.txt", "two.txt", "three.bin"]);
+    assert_eq!(
+        listed,
+        ["one.txt", "two.txt", "three.bin"].map(|name| format!(
+            "{} → fake.example:{}",
+            t.s(&format!("src/{name}")),
+            t.s(&format!("dest-fast/{name}"))
+        ))
+    );
     // One ssh session carried the whole copy: no route probe, no data worker.
     assert_eq!(
         fs::read_to_string(t.path("fast.rsh.log"))

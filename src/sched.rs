@@ -1,6 +1,6 @@
 //! Work queue with largest-first file scheduling and range work-stealing.
 
-use crate::proto::{Entry, Kind, Meta, PathBytes, RegisteredPath};
+use crate::proto::{Entry, Kind, Meta, MetadataOutcome, PathBytes, RegisteredPath};
 use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -264,18 +264,35 @@ impl ScannedFile for Destination {
     }
 }
 
+/// Which copy of the destination to compare against in bounded windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeComparison {
+    Off,
+    Staged,
+    Final,
+}
+
+impl RangeComparison {
+    pub fn from_basis(final_basis: bool) -> Self {
+        if final_basis {
+            Self::Final
+        } else {
+            Self::Staged
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileJobData {
-    /// Compare bounded windows against the prepared private output.
-    pub compare_ranges: bool,
-    pub compare_final: bool,
+    pub comparison: RangeComparison,
     /// The destination is known to differ from this source: a small one was
     /// compared with it, or a hard-link representative's source changed
     /// after its size and time were found to match. The copy writes it
     /// whole instead of comparing it again.
     pub compared: bool,
     /// Compare this file individually to resume an earlier partial or to
-    /// write an in-place edit too large for the grouped reply.
+    /// write an in-place edit too large for the grouped reply. Also used to
+    /// continue a snapshot miss without selecting another donor on retry.
     pub compare_per_file: bool,
     /// The existing destination must be replaced even if its contents
     /// match: the receiver will not change its metadata in place
@@ -302,6 +319,9 @@ pub struct FileJobData {
     pub attempt: u32,
     /// Written directly to the final path (no partial + rename).
     pub inplace: bool,
+    /// An earlier attempt wrote this file at its final name, but the
+    /// source changed before the receiver could finish its metadata.
+    pub wrote_in_place: bool,
     /// Under `--in-place=update`, why this existing file is replaced
     /// rather than updated in place, for the copy's summary.
     pub in_place_refusal: Option<crate::proto::ReplaceReason>,
@@ -722,7 +742,9 @@ pub enum Item {
     Range(RangeHandle),
     Finish {
         idx: usize,
-        matched: bool,
+        /// A matched file already has its metadata. Keep the outcome
+        /// across retries of its source check.
+        matched: Option<MetadataOutcome>,
     },
     /// A streamed patch the worker that compared its file left for any
     /// worker to stream.
@@ -819,6 +841,11 @@ impl RangeQueue {
 
     fn pop(&mut self) -> Option<QueuedRange> {
         let &(len, idx, off) = self.largest.last()?;
+        Some(self.remove(len, idx, off))
+    }
+
+    fn pop_for(&mut self, idx: usize) -> Option<QueuedRange> {
+        let &(len, off) = self.by_file.get(&idx)?.last()?;
         Some(self.remove(len, idx, off))
     }
 
@@ -932,7 +959,6 @@ impl FileQueue {
         self.pop_group(group)
     }
 
-    #[cfg(test)]
     fn peek(&self) -> Option<&(u64, Reverse<FileOrder>)> {
         self.heads.last().map(|(item, _)| item)
     }
@@ -951,12 +977,22 @@ impl FileQueue {
     }
 }
 
+pub struct DonorReservation(Arc<Sched>, (u64, u64));
+
+impl Drop for DonorReservation {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().snapshot_donors.remove(&self.1);
+        self.0.donor_cv.notify_all();
+    }
+}
+
 struct Inner {
+    snapshot_donors: HashSet<(u64, u64)>,
     /// Workers that can still use a job index between queue operations.
     users: usize,
     files: FileQueue,
     ranges: RangeQueue,
-    finishes: Vec<(usize, bool)>,
+    finishes: Vec<(usize, Option<MetadataOutcome>)>,
     /// Claimed publications remain live until completed or returned to the queue.
     finishing: usize,
     /// Streamed patches left for any worker, and those claimed and not yet
@@ -964,6 +1000,11 @@ struct Inner {
     patches: VecDeque<Box<SharedPatch>>,
     patching: usize,
     inflight: Vec<RangeHandle>,
+    /// Count small refill pieces as at most this many initial workers.
+    /// Remaining bytes and measured slow requests can still justify growth.
+    upload_workers: Option<usize>,
+    /// One unsplittable file. A partial can still expose several ranges.
+    defer_spare_until_ranges: bool,
     outstanding: HashMap<usize, u32>,
     failed: HashSet<usize>,
     probing: usize,
@@ -1040,7 +1081,8 @@ impl Inner {
 /// How waiting workers are woken. `cv` has one kind of waiter, a worker in
 /// `take`, so a change that makes some number of items takeable wakes that
 /// many waiters (`wake_takers`) and the rest sleep on. A waiter woken for an
-/// item that another worker took looks, finds nothing and waits again. All
+/// item that another worker took looks, finds nothing and waits again.
+/// A borrowed control that can't take a companion passes the wakeup on. All
 /// of them are woken together only by a change every waiter waits for: work
 /// is released, the scan ends, or the copy is aborted or finishes.
 ///
@@ -1060,6 +1102,7 @@ pub struct Sched {
     /// (`wait_for_anticipated_file_work`). Their own condition variable keeps
     /// `cv`'s waiters all of one kind.
     file_work_cv: Condvar,
+    donor_cv: Condvar,
     job_limit: OnceLock<usize>,
     drained: Condvar,
     tune_cv: Condvar,
@@ -1069,7 +1112,13 @@ pub struct Sched {
     /// `cv` wakes for every queued file.
     paced_abort: (Mutex<bool>, Condvar),
     direct_fallback_workers: AtomicUsize,
+    batch_start: AtomicUsize,
+    batch_readers: AtomicUsize,
+    slow_batch_reads: OnceLock<Instant>,
     uploading: AtomicUsize,
+    /// The one file sharing an upload across the planner's channel and
+    /// workers. Keep its identity even after the initial ranges are claimed.
+    shared_upload: OnceLock<usize>,
     initial_range_workers: AtomicUsize,
     tune_request: AtomicUsize,
     pub jobs: Mutex<Jobs>,
@@ -1256,6 +1305,7 @@ impl Sched {
     pub fn new(block: u64, min_split: u64) -> Self {
         Sched {
             inner: Mutex::new(Inner {
+                snapshot_donors: HashSet::new(),
                 users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
@@ -1264,6 +1314,8 @@ impl Sched {
                 patches: VecDeque::new(),
                 patching: 0,
                 inflight: Vec::new(),
+                upload_workers: None,
+                defer_spare_until_ranges: false,
                 outstanding: HashMap::new(),
                 failed: HashSet::new(),
                 probing: 0,
@@ -1284,12 +1336,17 @@ impl Sched {
             }),
             cv: Condvar::new(),
             file_work_cv: Condvar::new(),
+            donor_cv: Condvar::new(),
             job_limit: OnceLock::new(),
             drained: Condvar::new(),
             tune_cv: Condvar::new(),
             paced_abort: Default::default(),
             direct_fallback_workers: AtomicUsize::new(0),
+            batch_start: AtomicUsize::new(0),
+            batch_readers: AtomicUsize::new(0),
+            slow_batch_reads: OnceLock::new(),
             uploading: AtomicUsize::new(0),
+            shared_upload: OnceLock::new(),
             initial_range_workers: AtomicUsize::new(0),
             tune_request: AtomicUsize::new(0),
             jobs: Mutex::new(Jobs::default()),
@@ -1514,15 +1571,79 @@ impl Sched {
         self.direct_fallback_workers.store(workers, Relaxed);
     }
 
+    pub fn set_batch_start(&self, workers: usize) {
+        self.batch_start.store(workers, Relaxed);
+    }
+
+    pub fn batch_read<T>(&self, read: impl FnOnce() -> T) -> T {
+        if self.batch_start.load(Relaxed) == 0 {
+            return read();
+        }
+        self.batch_readers.fetch_add(1, Relaxed);
+        let result = read();
+        self.batch_readers.fetch_sub(1, Relaxed);
+        result
+    }
+
+    pub fn take_batch_start(&self, active: usize) -> usize {
+        let target = self.batch_start.load(Relaxed);
+        if target == 0 {
+            return 0;
+        }
+        let work = self.tuning_work(target, 0, 0);
+        if !work.scan_done {
+            return 0;
+        }
+        let target = self.batch_start.swap(0, Relaxed);
+        if target == 0 || self.batch_readers.load(Relaxed) <= active / 2 {
+            return 0;
+        }
+        self.slow_batch_reads.get_or_init(Instant::now);
+        if target <= active {
+            return 0;
+        }
+        target.min((work.queued_files + work.unread_batch_files) / 8)
+    }
+
+    pub fn slow_batch_reads(&self) -> bool {
+        self.slow_batch_reads.get().is_some()
+    }
+
+    pub fn initial_batch(&self, started: Instant) -> bool {
+        self.slow_batch_reads
+            .get()
+            .is_some_and(|&detected| started <= detected)
+    }
+
+    pub fn plan_shared_upload(&self, idx: usize) {
+        self.shared_upload.set(idx).expect("one shared upload");
+        self.defer_spare_until_ranges();
+    }
+
+    pub fn shares_upload(&self, idx: usize) -> bool {
+        self.shared_upload.get() == Some(&idx)
+    }
+
+    /// Only a plan with companions needs a separate choice of work for
+    /// the control. Single-file resumes can use ordinary range stealing.
+    pub fn upload_with_companions(&self) -> Option<usize> {
+        let idx = *self.shared_upload.get()?;
+        self.jobs.lock().unwrap().multiple_files().then_some(idx)
+    }
+
+    pub fn is_upload_companion(&self, idx: usize) -> bool {
+        self.shared_upload.get().is_some_and(|&file| file != idx)
+    }
+
     pub fn reserve_initial_ranges(&self, workers: usize) {
         // Reserve runnable work, not workers: an early connection can take
         // another queued range if its peers are still connecting.
         self.initial_range_workers.store(workers, Relaxed);
     }
 
-    pub fn request_direct_fallback(&self) {
+    pub fn request_direct_fallback(&self, idx: usize) {
         let workers = self.direct_fallback_workers.load(Relaxed);
-        if workers > 0 {
+        if workers > 0 && !self.is_upload_companion(idx) {
             self.request_worker_count(workers);
         }
     }
@@ -1628,8 +1749,30 @@ impl Sched {
         self.end_unneeded_worker_setups();
     }
 
+    /// Linking changes ctime and the link count under every name of a
+    /// donor. Serialize only those names, without holding the scheduler
+    /// lock across I/O. Only a worker holding no reservation may wait.
+    pub fn reserve_donor(
+        self: &Arc<Self>,
+        key: (u64, u64),
+        wait: bool,
+    ) -> Option<DonorReservation> {
+        let mut inner = self.inner.lock().unwrap();
+        while !inner.abort {
+            if inner.snapshot_donors.insert(key) {
+                return Some(DonorReservation(self.clone(), key));
+            }
+            if !wait {
+                break;
+            }
+            inner = self.donor_cv.wait(inner).unwrap();
+        }
+        None
+    }
+
     pub fn abort(&self) {
         self.inner.lock().unwrap().abort = true;
+        self.donor_cv.notify_all();
         self.drained.notify_one();
         self.cv.notify_all();
         self.file_work_cv.notify_all();
@@ -1687,10 +1830,19 @@ impl Sched {
         self.inner.lock().unwrap().finished()
     }
 
+    /// Avoid the tuner's speculative second connection while a single
+    /// worker compares or streams a file too small to split.
+    pub fn defer_spare_until_ranges(&self) {
+        self.inner.lock().unwrap().defer_spare_until_ranges = true;
+    }
+
     /// Whether queued work, unread file groups, or an ordinary file probe can
     /// use another worker. Already-issued small-file requests cannot be stolen.
     pub fn needs_worker_capacity(&self) -> bool {
         let g = self.inner.lock().unwrap();
+        if g.defer_spare_until_ranges {
+            return false;
+        }
         !g.files.is_empty()
             || !g.ranges.is_empty()
             || !g.finishes.is_empty()
@@ -1928,9 +2080,9 @@ impl Sched {
             parallel: false,
             sufficient: false,
         };
-        // While scanning, the queue is incomplete and none of its totals qualify
-        // a probe. Preserve the existing early return and mark that explicitly.
-        if !g.scan_done {
+        // A probe needs the full queue. Companion progress during Prepare
+        // must not start more logins before we know which ranges can run.
+        if !g.scan_done || (g.defer_spare_until_ranges && self.shared_upload.get().is_some()) {
             return evidence;
         }
         let mut bytes = g.files.bytes + g.ranges.bytes;
@@ -1961,18 +2113,40 @@ impl Sched {
         evidence.activity =
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
         evidence.work_units = available_files + g.patches.len() + g.ranges.len() + g.inflight.len();
+        let mut extra_shares = 0usize;
+        let mut measured_minimum = self.min_split;
         for handle in &g.inflight {
             let range = handle.lock().unwrap();
             if let Some(split) = range.split {
+                measured_minimum = measured_minimum.min(split.minimum);
                 // Stealing halves an interval. Count a conservative number
                 // of balanced shares, not bytes that are already in flight.
                 let shares = range.end.saturating_sub(range.pos) / split.minimum;
                 let balanced = shares.checked_ilog2().map_or(0, |n| 1u64 << n);
-                evidence.work_units = evidence
-                    .work_units
+                extra_shares = extra_shares
                     .saturating_add(balanced.saturating_sub(1).min(usize::MAX as u64) as usize);
             }
         }
+        if let Some(workers) = g.upload_workers {
+            // Count senders, not their pipeline refills. A probe that
+            // already started can still measure its extra senders.
+            let uploading = self.uploading.load(Relaxed);
+            if uploading > 0 {
+                // One sender can hold several pieces awaiting replies.
+                // Once the queue drains these cannot occupy idle senders.
+                evidence.work_units = evidence.work_units.min(uploading + g.ranges.len());
+            }
+            let senders = workers.max(uploading);
+            // A slow worker can use smaller shares of the unread file,
+            // including the queued pieces beyond its current block.
+            let queued = if measured_minimum < self.min_split {
+                (g.ranges.bytes / measured_minimum).min(g.ranges.len() as u64) as usize
+            } else {
+                0
+            };
+            evidence.work_units = evidence.work_units.min(senders + queued);
+        }
+        evidence.work_units = evidence.work_units.saturating_add(extra_shares);
         evidence.parallel =
             evidence.work_units >= n || bytes >= (n as u64).saturating_mul(self.min_split);
         evidence.sufficient = evidence.parallel && evidence.activity >= minimum_activity;
@@ -2046,17 +2220,23 @@ impl Sched {
         self.wake_takers(g, 1);
     }
 
+    #[cfg(test)]
     pub fn next(&self) -> Item {
-        self.take(true).expect("a waiting take returns an item")
+        self.take(true, None)
+            .expect("a waiting take returns an item")
     }
 
     /// `next` without waiting: None when there is no work yet, though the
     /// copy has not finished.
+    #[cfg(test)]
     pub fn try_next(&self) -> Option<Item> {
-        self.take(false)
+        self.take(false, None)
     }
 
-    fn take(&self, wait: bool) -> Option<Item> {
+    /// A borrowed control owns the destination stages and cannot reconnect.
+    /// Give it only the large file and its queued ranges. Ordinary workers
+    /// can retry a companion batch even if its reply was lost.
+    pub fn take(&self, wait: bool, upload_only: Option<usize>) -> Option<Item> {
         let mut g = self.inner.lock().unwrap();
         let mut woken = false;
         loop {
@@ -2064,12 +2244,32 @@ impl Sched {
                 self.tune_cv.notify_one();
                 return Some(Item::Exit);
             }
-            if g.scan_done || g.work_released {
-                if let Some((idx, off, end, split)) = g.ranges.pop() {
+            let released = g.scan_done || g.work_released;
+            if released {
+                let queued = match upload_only {
+                    Some(idx) => g.ranges.pop_for(idx),
+                    None => g.ranges.pop(),
+                };
+                if let Some((idx, off, end, split)) = queued {
                     let range = g.claim_range(idx, off, end, split);
                     self.wake_thief_for(&g, &range);
                     return Some(Item::Range(range));
                 }
+            }
+            if let Some(idx) = upload_only.filter(|_| released) {
+                // A shared upload is fully planned, with the largest file first.
+                if g.files
+                    .peek()
+                    .is_some_and(|(_, Reverse(order))| order.index() == idx)
+                {
+                    g.files.pop();
+                    g.probing += 1;
+                    return Some(Item::File(idx));
+                }
+                if woken {
+                    self.cv.notify_one();
+                }
+            } else if released {
                 if let Some((idx, matched)) = g.finishes.pop() {
                     g.finishing += 1;
                     return Some(Item::Finish { idx, matched });
@@ -2175,9 +2375,9 @@ impl Sched {
         Self::take_small_group(&mut g, Some(first), max_size, max_n, max_bytes, 1)
     }
 
-    /// Take additional files for this worker to hash. Bound both the
+    /// Take additional files for this worker to probe. Bound both the
     /// number of replies and the amount of source work sent ahead.
-    pub fn take_hash_peers(
+    pub fn take_probe_peers(
         &self,
         first: usize,
         active: usize,
@@ -2197,7 +2397,7 @@ impl Sched {
         active: usize,
     ) -> Vec<usize> {
         let files = &mut g.files;
-        // For hash look-ahead, leave each active worker an equal share.
+        // For probe look-ahead, leave each active worker an equal share.
         // Count the file already claimed and choose under the queue lock.
         let max_n = if active > 1 {
             max_n.min(((files.len() + 1) / active).saturating_sub(1))
@@ -2287,15 +2487,43 @@ impl Sched {
 
     /// After probing a file: register its ranges. Returns the handle for the
     /// first range (already marked in flight) or None if nothing to transfer.
-    pub fn ranges_ready(&self, idx: usize, mut ranges: Vec<(u64, u64)>) -> Option<RangeHandle> {
+    pub fn ranges_ready(&self, idx: usize, ranges: Vec<(u64, u64)>) -> Option<RangeHandle> {
+        self.start_ranges(idx, ranges, None)
+    }
+
+    pub fn start_ranges(
+        &self,
+        idx: usize,
+        mut ranges: Vec<(u64, u64)>,
+        upload_piece: Option<u64>,
+    ) -> Option<RangeHandle> {
         let mut g = self.inner.lock().unwrap();
         g.probing -= 1;
-        let workers = self.initial_range_workers.swap(0, Relaxed) as u64;
-        // Preserve the split floor while exposing the initial parallelism
-        // before any worker's progress makes balanced stealing impossible.
-        if workers > 1 && g.files.is_empty() && ranges.len() == 1 {
+        // A small companion can reach the per-file path on a retry.
+        // Leave the large file's reservation and sender count intact.
+        let workers = if self.is_upload_companion(idx) {
+            0
+        } else {
+            g.defer_spare_until_ranges = false;
+            g.upload_workers = None;
+            self.initial_range_workers.swap(0, Relaxed) as u64
+        };
+        // Expose the initial parallelism before any worker's progress
+        // makes balanced stealing impossible.
+        if workers > 1 && (g.files.is_empty() || self.shares_upload(idx)) && ranges.len() == 1 {
             let (start, end) = ranges[0];
-            if start.is_multiple_of(self.block) {
+            // While SSH channels or independent logins open, let the first
+            // workers refill their pipelines. Count the senders, not the
+            // pieces, and bound the queue to 16 pieces per worker.
+            if let Some(piece) =
+                upload_piece.filter(|&n| start == 0 && end.div_ceil(n) <= 16 * workers)
+            {
+                g.upload_workers = Some(workers as usize);
+                ranges = (0..end.div_ceil(piece))
+                    .map(|i| (i * piece, ((i + 1) * piece).min(end)))
+                    .collect();
+            } else if start.is_multiple_of(self.block) {
+                // Ordinary reservations preserve the minimum split size.
                 let blocks = (end - start) / self.block;
                 let parts = workers
                     .min(blocks / self.min_split.div_ceil(self.block))
@@ -2364,7 +2592,7 @@ impl Sched {
             *n -= 1;
             if *n == 0 {
                 g.outstanding.remove(&range.idx);
-                g.finishes.push((range.idx, false));
+                g.finishes.push((range.idx, None));
             } else {
                 added = 0;
             }
@@ -2421,7 +2649,7 @@ impl Sched {
 
     /// Final publication is separate from range accounting so a lost
     /// Finalize response can be retried on a fresh connection.
-    pub fn requeue_finish(&self, idx: usize, matched: bool) {
+    pub fn requeue_finish(&self, idx: usize, matched: Option<MetadataOutcome>) {
         let mut g = self.inner.lock().unwrap();
         g.finishes.push((idx, matched));
         self.wake_takers(g, 1);

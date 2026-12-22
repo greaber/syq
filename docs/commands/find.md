@@ -84,7 +84,9 @@ symlink target isn't valid UTF-8.
 ## Filtering
 
 `--where` filters every entry, directories included, with an
-[expression](../expressions.md#find-and-ls). Name fields without `src.`:
+[expression](../expressions.md#find-and-ls). You can omit `src.` in a
+listing. Keep it to [reuse a filter in a copy](../expressions.md), as in
+`src.extension = "txt"`. Use units for sizes, as in `size > 2B`.
 
 ```sh
 syq find --where 'kind = "dir" and name glob "*-old"'
@@ -122,6 +124,7 @@ syq find [OPTIONS] [PATH]...
 | `-d, --depth <N>` | List at most N levels beneath each path; direct children are level 1 |
 | `--ignore <PATTERN>` | Skip paths matching a gitignore-style pattern, with everything beneath them (repeatable) |
 | `--ignore-from <FILE>` | Read gitignore-style patterns from FILE (repeatable; applied in command-line order with --ignore) |
+| `--ignore-from-fd <FD>` | Read ignore patterns from an open local descriptor (0 for stdin or 3 and above). Repeat with distinct descriptors. Rules apply in command-line order with --ignore and --ignore-from. |
 | `--where <EXPR>` | List only entries, directories included, that match an expression |
 | `--sort <FIELD[:asc\|desc]>` | Sort matches by path, name, size, mtime or depth (default direction: asc) |
 | `--limit <N>` | Print at most N matches across all paths |

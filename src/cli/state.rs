@@ -112,9 +112,8 @@ pub(crate) struct TransferSettings {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MappingManifest {
-    /// NDJSON mapping manifest consumed by native cp instead of selectors;
-    /// `-` reads stdin and the complete input is acquired before mutation.
-    pub(crate) path: Option<Vec<u8>>,
+    /// The local NDJSON manifest selected instead of source operands.
+    pub(crate) input: Option<crate::mapping::MappingInput>,
     /// Frozen local manifest input shared with signing and remote coordination.
     pub(crate) contents: Option<Arc<crate::mapping::Input>>,
     pub(crate) parsed: Option<Arc<crate::mapping::ParsedManifest>>,
@@ -144,11 +143,8 @@ pub(crate) struct S3State {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunOutput {
-    /// `--results` NDJSON outcome stream for native cp or rm.
-    pub(crate) results: Option<Vec<u8>>,
-    /// `--results-fd`: an inherited descriptor the caller opened for the
-    /// stream; validated and wrapped at startup.
-    pub(crate) results_fd: Option<i32>,
+    /// Where this command writes its NDJSON outcome stream.
+    pub(crate) results: Option<super::ResultsTarget>,
     pub(crate) results_override: Option<Arc<crate::results::ResultsWriter>>,
     /// Internal: a remote coordinator writes its results as marked lines on
     /// standard output for the syq that started it.
@@ -161,8 +157,10 @@ pub(crate) struct RunOutput {
     pub(crate) suppress_summary: bool,
     /// Terminal width for a native remote coordinator's progress display
     pub(crate) width: Option<usize>,
-    /// Original source endpoint for a native remote coordinator's dry-run summary
+    /// Display name of the coordinator for paths local to that server.
     pub(crate) plan_source_host: Option<String>,
+    /// Explain --to BUCKET/PREFIX only when no explicit --into was given.
+    pub(crate) implicit_storage_prefix: bool,
 }
 
 #[derive(Debug, Clone, Default)]

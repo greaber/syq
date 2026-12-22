@@ -223,7 +223,8 @@ impl Printer {
                 } else {
                     record.mtime
                 };
-                write!(out, "{:<7} {size:>9} {}  ", record.kind, utc(time))?;
+                let time = utc(time, self.format == Format::TerminalLong);
+                write!(out, "{:<7} {size:>9} {time}  ", record.kind)?;
                 self.write_name(out, record.path)?;
                 if let Some(target) = record.link_target {
                     out.write_all(b" -> ")?;
@@ -295,21 +296,22 @@ fn utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str> {
     })
 }
 
-/// `YYYY-MM-DD HH:MM:SS` in UTC, or `-`.
-fn utc(seconds: Option<i64>) -> String {
+/// Label UTC on terminals, keeping the original column widths in pipes.
+fn utc(seconds: Option<i64>, terminal: bool) -> String {
     seconds
         .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
         .map_or_else(
-            || format!("{:<19}", "-"),
+            || format!("{:<width$}", "-", width = if terminal { 23 } else { 19 }),
             |time| {
                 format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}",
                     time.year(),
                     u8::from(time.month()),
                     time.day(),
                     time.hour(),
                     time.minute(),
-                    time.second()
+                    time.second(),
+                    if terminal { " UTC" } else { "" }
                 )
             },
         )
@@ -379,7 +381,12 @@ pub fn run(args: &crate::cli::Args) -> Result<i32> {
                     unreadable += 1;
                 }
                 crate::proto::Response::NativeFindDone => break,
-                crate::proto::Response::Err(error) => bail!("remote find: {error}"),
+                crate::proto::Response::Err(error) => {
+                    bail!(
+                        "{}: {error}",
+                        crate::transfer::source_context(&args.native.locations[0], args)
+                    )
+                }
                 other => bail!("unexpected remote find response: {other:?}"),
             }
         }
@@ -559,12 +566,28 @@ fn source_selector(
     let needs_base = paths
         .iter()
         .any(|path| !crate::fsops::resolve(path).is_absolute());
-    SourceSelector::new("syq find base", &base, None, symlink_policy, needs_base)
+    SourceSelector::new(&base, None, symlink_policy, needs_base)
 }
 
 fn select(selector: &SourceSelector, path: &[u8], follow: bool) -> Result<Selection> {
     let resolved = crate::fsops::resolve(path);
     let pinned = selector.resolve(&resolved, follow, || {
+        // A URL spelling can also be a valid filesystem path. Offer the
+        // endpoint form only when looking up that literal path fails.
+        if let Some(endpoint) = std::str::from_utf8(path)
+            .ok()
+            .and_then(|text| crate::s3::prefix::Endpoint::parse(text).ok())
+        {
+            let host = endpoint.host();
+            let operand = endpoint.path.as_deref()
+                .and_then(|key| crate::transfer::shell_word(key.as_bytes()))
+                .map(|key| format!(" -- {key}"))
+                .unwrap_or_default();
+            return format!(
+                "cannot list {} as a filesystem path. For object storage use syq ls --on {host}{operand}",
+                display(path)
+            );
+        }
         format!("cannot list {}", display(path))
     })?;
     let source = PinnedSource::new(pinned, false)?;

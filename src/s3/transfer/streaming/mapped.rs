@@ -18,7 +18,7 @@
 //! when it is planned, [`LOOKUPS`] of them at a time.
 //!
 //! The mapping is checked before anything is copied as far as that takes
-//! bounded memory. A regular file is read through once first ([`Checks`]).
+//! bounded memory. A named regular file is read through once first ([`Checks`]).
 //! A mapping of up to [`WINDOW`] entries is checked and planned whole
 //! before its first job is queued, as a plan made first is: nothing is
 //! copied from one that is refused. In a larger one, what compares two
@@ -192,7 +192,7 @@ fn read_twice(
     Ok(())
 }
 
-/// Read a mapping that can be read once: standard input, or a pipe. Its
+/// Read a mapping once from an inherited descriptor or a pipe. Its
 /// entries wait until it ends, and are then checked whole, unless it holds
 /// more than [`WINDOW`] entries or [`HELD_BYTES`]: from there on they are
 /// handed over as they are read and checked.
@@ -235,10 +235,16 @@ fn read_once(
 /// Read the copy's mapping and hand its entries to `send`, which waits
 /// while the plan has as many as it takes ahead.
 fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()>) -> Result<()> {
-    let path = args.mapping.path.as_deref().context("missing mapping")?;
-    if path == b"-" {
-        return read_once(std::io::stdin().lock(), window(), cancelled, send);
-    }
+    use crate::mapping::MappingInput;
+    let path = match args.mapping.input.as_ref().context("missing mapping")? {
+        MappingInput::Descriptor(fd) => {
+            let file = fd
+                .reader()
+                .with_context(|| format!("--mapping-fd {}", fd.0))?;
+            return read_once(std::io::BufReader::new(file), window(), cancelled, send);
+        }
+        MappingInput::Path(path) => path,
+    };
     let named = || {
         format!(
             "--mapping {}",
@@ -279,7 +285,7 @@ pub(super) struct Refusals {
 
 impl Refusals {
     /// Count the outcome of one object, which has been reported.
-    pub(super) fn answered(&self, result: &Result<Option<u64>>) -> Result<()> {
+    pub(super) fn answered(&self, result: &Result<Outcome>) -> Result<()> {
         match result {
             Ok(_) => self.accepted.store(true, Relaxed),
             Err(error) if refused(error) && !self.accepted.load(Relaxed) => {
@@ -423,7 +429,7 @@ impl Engine {
         }
         let args = &self.args;
         let destination = self.options.bucket.as_str();
-        args.mapping.path.is_some()
+        args.mapping.input.is_some()
             && args.mapping.parsed.is_none()
             && args.streams.mapping_fd.is_none()
             && self.authorization.is_none()
@@ -619,15 +625,19 @@ impl Engine {
             };
         }
         let Some((object, head)) = source else {
-            return failed(anyhow::anyhow!(
-                "--mapping line {line}: S3 mapping source object or directory marker is missing"
-            ));
+            return failed(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("--mapping line {line}: S3 mapping source object or directory marker is missing"),
+            ).into());
         };
         // A kind S3 does not store, such as `special`, matches no object.
         if entry.kind.is_some() && declared != Some(object.kind()) {
-            return failed(anyhow::anyhow!(
-                "--mapping line {line}: S3 source type does not match mapping"
-            ));
+            return failed(
+                crate::transfer::CopyProblem::Conflict(format!(
+                    "--mapping line {line}: S3 source type does not match mapping"
+                ))
+                .into(),
+            );
         }
         Ok(Resolved::Object(Box::new(Entry {
             path,

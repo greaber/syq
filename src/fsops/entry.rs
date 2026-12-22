@@ -357,6 +357,11 @@ impl FsOps {
                 "SYQ_TEST_DESTINATION_LOOKUPS",
                 format_args!("stat {}", paths.len()),
             )?;
+        } else {
+            crate::fsops::record_test_event(
+                "SYQ_TEST_REGISTERED_STATS",
+                format_args!("{}", paths.len()),
+            )?;
         }
         let mut entries = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
         // As for the stats, sources this thread has just read are captured

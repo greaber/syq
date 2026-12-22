@@ -1293,6 +1293,8 @@ mod find;
 mod hardlinks;
 #[path = "local/hashing.rs"]
 mod hashing;
+#[path = "local/input_fds.rs"]
+mod input_fds;
 #[cfg(debug_assertions)]
 #[path = "local/late_writes.rs"]
 mod late_writes;

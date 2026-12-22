@@ -62,7 +62,7 @@ print('case: mapping stdin and results survive return handoff', flush=True)
 manifest = json.dumps({'src': {'encoding': 'base64', 'value': base64.b64encode(name).decode()},
                        'dst': {'encoding': 'utf-8', 'value': 'nested/mapped'}}).encode() + b'\n'
 with tempfile.TemporaryFile() as results:
-    result = subprocess.run(['syq-other-build', 'cp', '-C', os.fsdecode(base), '--mapping', '-',
+    result = subprocess.run(['syq-other-build', 'cp', '-C', os.fsdecode(base), '--mapping-fd', '0',
                              '--to', '@laptop', '--into', 'skew-mapping',
                              '--results-fd', str(results.fileno())],
                             input=manifest, capture_output=True, pass_fds=(results.fileno(),), timeout=30)
@@ -71,9 +71,23 @@ with tempfile.TemporaryFile() as results:
     records = [json.loads(line) for line in results]
     assert records[-1]['status'] == 'success', records
 
+print('case: handoff preserves a mapping descriptor and its starting offset', flush=True)
+with tempfile.TemporaryFile() as mapping:
+    mapping.write(b'skip\n' + manifest)
+    mapping.seek(5)
+    result = subprocess.run(['syq-other-build', 'cp', '-C', os.fsdecode(base),
+                             '--mapping-fd', str(mapping.fileno()), '--to', '@laptop',
+                             '--into', 'skew-fd', '--results-fd', '1'],
+                            input=b'invalid stdin', capture_output=True,
+                            pass_fds=(mapping.fileno(),), timeout=30)
+    assert result.returncode == 0, result
+    assert mapping.tell() == 5 + len(manifest)
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert records[-1]['status'] == 'success', records
+
 print('case: invalid return mappings still settle results after handoff', flush=True)
 with tempfile.TemporaryFile() as results:
-    result = subprocess.run(['syq-other-build', 'cp', '--mapping', '-', '--to', '@laptop',
+    result = subprocess.run(['syq-other-build', 'cp', '--mapping-fd', '0', '--to', '@laptop',
                              '--into', 'skew-invalid-mapping', '--results-fd', str(results.fileno())],
                             input=b'invalid JSON\n', capture_output=True,
                             pass_fds=(results.fileno(),), timeout=30)
@@ -85,6 +99,7 @@ with tempfile.TemporaryFile() as results:
 run("ssh", "source", "python3 -c " + shlex.quote(script))
 assert (root / "skew-argv").read_bytes() == b"raw handoff\x00\xff"
 assert (root / "skew-mapping" / "nested" / "mapped").read_bytes() == b"raw handoff\x00\xff"
+assert (root / "skew-fd" / "nested" / "mapped").read_bytes() == b"raw handoff\x00\xff"
 assert not (root / "skew-invalid-mapping").exists()
 assert json.loads(run("syq", "persist", "receive", "pending", "--json")) == []
 
@@ -116,7 +131,7 @@ run("syq", "persist", "receive", "on", "--max-delete", "1", "--notify", "off")
 run("syq", "persist", "receive", "wait", "source", "--timeout", "30")
 try:
     for binary in ["syq", "syq-other-build"]:
-        for kind in ["stdin", "fifo"]:
+        for kind in ["stdin", "fifo", "descriptor"]:
             target = "ignore-" + binary + "-" + kind
             destination = root / target
             destination.mkdir()
@@ -136,13 +151,14 @@ if kind == 'fifo':
         path, patterns.hex()])
 try:
     args = [binary, 'cp', '--srcs-in', base + '/ignore-source', '--ignore', '*.log',
-            '--ignore', '!drop.tmp', '--ignore-from', path, '--ignore', '!allow.tmp',
+            '--ignore', '!drop.tmp', *(['--ignore-from-fd', '0'] if kind == 'descriptor' else ['--ignore-from', path]),
+            '--ignore', '!allow.tmp',
             '--ignore-from', base + '/extra-rules', '--ignore', '!keep.cache',
             '--to', '@laptop', '--into', target,
             '--prune', '--max-delete', '1']
     if kind == 'stdin':
         args.append('--follow')  # /dev/stdin is a symlink on Linux.
-    result = subprocess.run(args, input=patterns if kind == 'stdin' else None,
+    result = subprocess.run(args, input=patterns if kind != 'fifo' else None,
                             capture_output=True, timeout=15)
     assert result.returncode == 0, result
     if writer:

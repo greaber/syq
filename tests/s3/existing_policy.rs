@@ -205,6 +205,36 @@ fn file(path: &Path, bytes: &[u8], time: u64) {
 }
 
 #[test]
+fn s3_existing_file_refusals_are_not_retryable_transport_errors() {
+    for upload in [false, true] {
+        for policy in ["--if-exists=error", "--if-exists=error-if-different"] {
+            let temp = test_support::tempdir().unwrap();
+            let server = Server::start("existing-policy");
+            file(&temp.path().join("local"), b"change", 20);
+            let mut args = if upload {
+                vec!["local", "--to", "s3://bucket", "--as", "object"]
+            } else {
+                vec!["--from", "s3://bucket", "object", "--as", "local"]
+            };
+            args.extend([policy, "--results", "results.jsonl"]);
+            let output = server.cp(temp.path(), &args);
+            assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+            let records = parsed_results(temp.path());
+            let error = records.iter().find(|r| r["type"] == "error").unwrap();
+            let failed = records
+                .iter()
+                .find(|r| r["disposition"] == "failed")
+                .unwrap();
+            assert_eq!(error["class"], "conflict", "{records:?}");
+            assert_eq!(failed["class"], error["class"]);
+            assert_eq!(failed["retryable"], "no");
+            assert_eq!(std::fs::read(temp.path().join("local")).unwrap(), b"change");
+            assert!(!server.gate.1.load(Ordering::Relaxed));
+        }
+    }
+}
+
+#[test]
 fn existing_uploads_obey_policy_and_update_only_requested_metadata() {
     for (contents, extra, succeeds, writes) in [
         (
@@ -663,11 +693,52 @@ fn update_if_older_uses_service_time_for_foreign_objects() {
     }
 }
 
+#[test]
+fn s3_match_reasons_follow_the_comparison_that_decided_each_file() {
+    let temp = test_support::tempdir().unwrap();
+    let server = Server::start("existing-policy-hash-blake3");
+    for (flag, time, reason) in [
+        (None, 10, "same size and modification time"),
+        (Some("--compare=size"), 20, "same size only"),
+        (Some("--hash-or-copy"), 10, "stored hash match"),
+        (None, 20, "stored hash match"),
+        (
+            Some("--if-exists=error-if-different"),
+            20,
+            "stored hash match",
+        ),
+    ] {
+        file(&temp.path().join("destination"), b"stored", time);
+        for (mut args, target) in [
+            (
+                vec!["--from", "s3://bucket", "object", "--as", "destination"],
+                "destination",
+            ),
+            (
+                vec!["destination", "--to", "s3://bucket", "--as", "object"],
+                "s3://bucket/object",
+            ),
+        ] {
+            args.push("-v");
+            args.extend(flag);
+            let output = server.cp(temp.path(), &args);
+            let text = output_text(&output);
+            assert!(output.status.success(), "{text}");
+            assert!(
+                text.contains(&format!("skip {target} · {reason}")),
+                "{args:?} {text}"
+            );
+            assert!(text.contains(&format!("1 matched · {reason}")), "{text}");
+        }
+    }
+    assert!(!server.gate.0.load(Ordering::Relaxed));
+}
+
 /// A destination file that holds its object's contents, but whose metadata
 /// the receiver cannot change in place, here because it has another name,
 /// is replaced by a copy of itself, checked against the object's hash where
 /// one is known: nothing is downloaded for it, the other name keeps the old
-/// file, and a preview counts it as a metadata change.
+/// file, and the preview's results stream counts it as a metadata change.
 #[test]
 fn matching_downloads_that_cannot_change_in_place_are_replaced_without_downloading() {
     for (fault, extra, time, downloads) in [
@@ -694,7 +765,14 @@ fn matching_downloads_that_cannot_change_in_place_are_replaced_without_downloadi
         let dest = temp.path().join("destination");
         file(&dest, b"stored", time);
         std::fs::hard_link(&dest, temp.path().join("outside")).unwrap();
-        let mut args = vec!["--from", "s3://bucket", "object", "--as", "destination"];
+        let mut args = vec![
+            "--from",
+            "s3://bucket",
+            "object",
+            "--as",
+            "destination",
+            "-v",
+        ];
         args.extend_from_slice(extra);
 
         let server = Server::start(fault);
@@ -702,6 +780,12 @@ fn matching_downloads_that_cannot_change_in_place_are_replaced_without_downloadi
         preview.extend(["--dry-run", "--results", "results.jsonl"]);
         let output = server.cp(temp.path(), &preview);
         assert!(output.status.success(), "{fault}: {}", output_text(&output));
+        let text = output_text(&output);
+        assert!(
+            text.contains("would replace file")
+                && text.contains("Would replace 1 file → destination"),
+            "{text}"
+        );
         let traces: Vec<_> = parsed_results(temp.path())
             .into_iter()
             .filter(|record| record["action"] == "transfer_file")
@@ -715,6 +799,12 @@ fn matching_downloads_that_cannot_change_in_place_are_replaced_without_downloadi
         let server = Server::start(fault);
         let output = server.cp(temp.path(), &args);
         assert!(output.status.success(), "{fault}: {}", output_text(&output));
+        let text = output_text(&output);
+        assert!(
+            text.contains("replaced file using local contents")
+                && text.contains("Replaced 1 file → destination"),
+            "{text}"
+        );
         assert_eq!(server.gate.0.load(Ordering::Relaxed), downloads, "{fault}");
         assert_eq!(std::fs::read(&dest).unwrap(), b"stored");
         let replaced = std::fs::metadata(&dest).unwrap();
@@ -750,6 +840,7 @@ fn replacements_check_the_file_before_copying_it() {
             "--as",
             "destination",
             "--copy-metadata=permissions",
+            "-v",
         ];
         args.extend(policy);
         let server = Server::start("existing-policy-hash-blake3");
@@ -770,6 +861,12 @@ fn replacements_check_the_file_before_copying_it() {
             continue;
         }
         assert!(output.status.success(), "{}", output_text(&output));
+        let text = output_text(&output);
+        assert!(
+            text.contains("downloaded and replaced file")
+                && text.contains("Downloaded 1 object (6 B) → destination · replaced 1 file"),
+            "{text}"
+        );
         assert!(
             server.gate.0.load(Ordering::Relaxed),
             "nothing was downloaded"

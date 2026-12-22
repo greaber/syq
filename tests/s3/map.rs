@@ -9,6 +9,10 @@ struct MapServer {
 }
 impl MapServer {
     fn new(mode: &'static str) -> Self {
+        Self::with_owner(mode, 0, 0)
+    }
+
+    fn with_owner(mode: &'static str, uid: u32, gid: u32) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -112,8 +116,8 @@ impl MapServer {
                         ),
                         ("syq-kind", if link { "symlink" } else { "file" }),
                         ("syq-mode", "420"),
-                        ("syq-uid", "0"),
-                        ("syq-gid", "0"),
+                        ("syq-uid", uid.to_string().as_str()),
+                        ("syq-gid", gid.to_string().as_str()),
                         ("syq-mtime", "123"),
                         ("syq-mtime-nsec", "0"),
                     ] {
@@ -144,6 +148,30 @@ impl MapServer {
             .env("AWS_EC2_METADATA_DISABLED", "true");
         command
     }
+
+    fn restore_link(&self, temp: &Path, flags: &[&str]) -> String {
+        let output = self
+            .command(
+                temp,
+                &[
+                    "cp",
+                    "--from",
+                    "s3://bucket",
+                    "--src-non-dir",
+                    "prefix/link",
+                    "--as",
+                    "out/link",
+                    "--no-progress",
+                ],
+            )
+            .args(flags)
+            .current_dir(temp)
+            .capture_output()
+            .unwrap();
+        let text = output_text(&output);
+        assert!(output.status.success(), "{text}");
+        text
+    }
 }
 impl Drop for MapServer {
     fn drop(&mut self) {
@@ -157,6 +185,42 @@ fn records(output: &Output) -> Vec<serde_json::Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[test]
+fn s3_mixed_matches_describe_directory_and_link_checks_separately() {
+    let temp = test_support::tempdir().unwrap();
+    let server = MapServer::new("ok");
+    std::fs::create_dir(temp.path().join("empty")).unwrap();
+    std::os::unix::fs::symlink("data", temp.path().join("link")).unwrap();
+    let output = server
+        .command(
+            temp.path(),
+            &[
+                "cp",
+                "--from",
+                "s3://bucket",
+                "--srcs-in",
+                "prefix",
+                "--ignore",
+                "nested/**",
+                "--into",
+                ".",
+                "--compare=hash",
+                "-nv",
+            ],
+        )
+        .current_dir(temp.path())
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("skip ./empty · directory exists"), "{text}");
+    assert!(text.contains("skip ./link · same symlink target"), "{text}");
+    assert!(
+        text.contains("2 matched · hash comparison policy"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -482,6 +546,216 @@ fn s3_null_mtime_keeps_download_fallback_with_optional_explicit_metadata() {
         requests.iter().all(|r| !r.starts_with("GET ")),
         "unchanged default copy downloaded data: {requests:?}"
     );
+}
+
+fn existing_link(temp: &Path) -> std::path::PathBuf {
+    std::fs::create_dir(temp.join("out")).unwrap();
+    let link = temp.join("out/link");
+    std::os::unix::fs::symlink("data", &link).unwrap();
+    link
+}
+
+#[test]
+fn s3_symlink_preview_reports_a_conditional_group_repair() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = test_support::tempdir().unwrap();
+    let link = existing_link(temp.path());
+    let before = link.symlink_metadata().unwrap();
+    let server = MapServer::with_owner("syq", before.uid(), foreign_owner().1);
+    server.restore_link(
+        temp.path(),
+        &[
+            "--copy-metadata=ownership",
+            "-nq",
+            "--results",
+            "results.jsonl",
+        ],
+    );
+    let records = super::parsed_results(temp.path());
+    let traces = records
+        .iter()
+        .filter(|r| r["type"] == "trace")
+        .collect::<Vec<_>>();
+    assert_eq!(traces.len(), 1, "{records:?}");
+    assert_eq!(traces[0]["action"], "create_symlink");
+    assert_eq!(traces[0]["reason"], "metadata_differs");
+    assert_eq!(traces[0]["ownership_conditional"], true);
+    // Download paths are relative to the retained destination directory.
+    assert_eq!(traces[0]["dst"]["value"], "link");
+    assert_eq!(records.last().unwrap()["metadata_updates"], 0);
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+}
+
+#[test]
+fn s3_symlink_preview_omits_an_owner_change_it_will_never_attempt() {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = test_support::tempdir().unwrap();
+    let link = existing_link(temp.path());
+    let before = link.symlink_metadata().unwrap();
+    let server = MapServer::with_owner("syq", foreign_owner().0, before.gid());
+    server.restore_link(
+        temp.path(),
+        &[
+            "--copy-metadata=ownership",
+            "-nq",
+            "--results",
+            "results.jsonl",
+        ],
+    );
+    let records = super::parsed_results(temp.path());
+    assert!(!records.iter().any(|r| r["type"] == "trace"), "{records:?}");
+    assert_eq!(records.last().unwrap()["metadata_updates"], 0);
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+}
+
+#[test]
+fn s3_symlink_keeps_its_inode_when_only_ownership_cannot_be_restored() {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        return;
+    }
+    let temp = test_support::tempdir().unwrap();
+    let link = existing_link(temp.path());
+    let before = link.symlink_metadata().unwrap();
+    let (other_uid, other_gid) = foreign_owner();
+    for (owner, group) in [(uid, other_gid), (other_uid, before.gid())] {
+        let server = MapServer::with_owner("syq", owner, group);
+        for verbose in ["-nv", "-v", "-v"] {
+            let text = server.restore_link(temp.path(), &["--copy-metadata=ownership", verbose]);
+            let after = link.symlink_metadata().unwrap();
+            assert_eq!(after.ino(), before.ino(), "{text}");
+            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("data"));
+            assert_eq!(
+                std::fs::read_dir(temp.path().join("out")).unwrap().count(),
+                1
+            );
+            let action = match verbose {
+                "-nv" if group != before.gid() => "ownership depends on permissions",
+                "-nv" => "would keep existing ownership",
+                _ => "kept existing ownership",
+            };
+            assert!(
+                text.contains(&format!(
+                    "{action} s3://bucket/prefix/link → out/link · symlink"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("1 object") && !text.contains("metadata"),
+                "{text}"
+            );
+        }
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 6, "{requests:?}");
+    }
+}
+
+#[test]
+fn s3_symlink_restores_mtime_even_when_the_group_cannot_be_restored() {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = test_support::tempdir().unwrap();
+    let link = existing_link(temp.path());
+    let before = link.symlink_metadata().unwrap();
+    let server = MapServer::with_owner("syq", before.uid(), foreign_owner().1);
+    let restore =
+        |flag| server.restore_link(temp.path(), &["--copy-metadata=ownership,mtime", flag]);
+    let preview = restore("-nv");
+    assert!(preview.contains("would update metadata"), "{preview}");
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+    let text = restore("-v");
+    assert!(text.contains("updated metadata"), "{text}");
+    let after = link.symlink_metadata().unwrap();
+    assert_eq!(after.mtime(), 123);
+    assert_ne!(after.ino(), before.ino());
+    let rerun = restore("-v");
+    assert!(rerun.contains("kept existing ownership"), "{rerun}");
+    assert_eq!(link.symlink_metadata().unwrap().ino(), after.ino());
+}
+
+#[test]
+fn s3_symlink_rejects_an_unavailable_mapped_group_even_when_the_target_matches() {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = test_support::tempdir().unwrap();
+    let link = existing_link(temp.path());
+    let before = link.symlink_metadata().unwrap();
+    let server = MapServer::new("syq");
+    let entry = serde_json::json!({
+        "src": {"encoding": "utf-8", "value": "prefix/link"},
+        "dst": {"encoding": "utf-8", "value": "link"}, "kind": "symlink",
+        "metadata": {"gid": foreign_owner().1}
+    });
+    std::fs::write(temp.path().join("mapping"), entry.to_string()).unwrap();
+    let output = server
+        .command(
+            temp.path(),
+            &[
+                "cp",
+                "--mapping",
+                "mapping",
+                "--from",
+                "s3://bucket",
+                "--into",
+                "out",
+                "--results",
+                "results.jsonl",
+            ],
+        )
+        .current_dir(temp.path())
+        .capture_output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(parsed_results(temp.path())
+        .iter()
+        .any(|r| r["action"] == "create_symlink" && r["disposition"] == "failed"));
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+    assert_eq!(
+        std::fs::read_dir(temp.path().join("out")).unwrap().count(),
+        1
+    );
+}
+
+#[test]
+fn s3_symlink_restores_a_group_the_user_can_set() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = test_support::tempdir().unwrap();
+    let link = existing_link(temp.path());
+    let before = link.symlink_metadata().unwrap();
+    let mut groups = vec![0; 1024];
+    let count = unsafe { libc::getgroups(groups.len() as _, groups.as_mut_ptr()) };
+    assert!(count >= 0);
+    groups.truncate(count as usize);
+    groups.push(unsafe { libc::getegid() });
+    let Some(group) = groups.into_iter().find(|gid| *gid != before.gid()) else {
+        eprintln!("requires a second group");
+        return;
+    };
+    let server = MapServer::with_owner("syq", before.uid(), group);
+    let preview = server.restore_link(temp.path(), &["--copy-metadata=ownership", "-nv"]);
+    assert!(
+        preview.contains("ownership depends on permissions"),
+        "{preview}"
+    );
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+    let restore = || server.restore_link(temp.path(), &["--copy-metadata=ownership", "-v"]);
+    let text = restore();
+    assert!(text.contains("updated metadata"), "{text}");
+    let after = link.symlink_metadata().unwrap();
+    assert_eq!(after.gid(), group);
+    assert_ne!(after.ino(), before.ino());
+    let rerun = restore();
+    assert!(rerun.contains("same symlink target"), "{rerun}");
+    assert_eq!(link.symlink_metadata().unwrap().ino(), after.ino());
 }
 
 /// A mapping's explicit group must be given to a downloaded symlink, as to

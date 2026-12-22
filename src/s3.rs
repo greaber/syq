@@ -25,6 +25,8 @@ mod remove;
 pub(crate) use remove::RemoveFlags;
 mod prune;
 mod read_recovery;
+mod report;
+pub(crate) use report::CopyDisplay;
 mod retry;
 mod state;
 pub(crate) mod stream;
@@ -39,7 +41,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
 use crate::cli::Args;
-use crate::progress::{human, Progress};
+use crate::progress::Progress;
 
 #[derive(Clone)]
 pub(crate) struct Header(pub String, pub String);
@@ -689,10 +691,12 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         &args,
         crate::results::RunMode::Cp {
             prune: args.delete,
-            mapping: args.mapping.path.is_some(),
+            mapping: args.mapping.input.is_some(),
         },
     )?;
-    let progress = Progress::new(!args.quiet && !args.no_progress, args.progress, None);
+    let mut progress = Progress::new(!args.quiet && !args.no_progress, args.progress, None);
+    Arc::get_mut(&mut progress).unwrap().object_copy =
+        Some(Box::new(CopyDisplay::new(args.dry_run)));
     if let Some(writer) = writer {
         progress.set_results(writer);
     }
@@ -728,10 +732,16 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .is_some_and(|e| e.is::<prune::Limit>());
     let fatal = result.is_err();
     if let Err(error) = result {
+        report::explain_error(&args, &error);
         if limited {
             progress.eprintln(&format!("syq: {error:#}"));
         } else {
-            progress.error(&format!("syq: {error:#}"));
+            let message = format!("syq: {error:#}");
+            if let Some((class, _, os_kind)) = transfer::failure_details(&error) {
+                progress.error_classified(&message, Some(class), os_kind);
+            } else {
+                progress.error(&message);
+            }
         }
     }
     if let Some(hint) = unreachable {
@@ -748,12 +758,12 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     } else {
         0
     };
-    progress.finish(code == 0);
     if let Some(ticker) = ticker {
         ticker
             .join()
             .map_err(|_| anyhow::anyhow!("progress thread panicked"))?;
     }
+    progress.finish(code == 0);
     if let Some(writer) = progress.results_writer() {
         let status = match code {
             0 => crate::results::Status::Success,
@@ -767,34 +777,11 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         }
     }
     if !args.quiet {
-        if args.delete {
-            progress.println(&format!(
-                "{} deletions planned, {} {}, {} blocked",
-                progress.deletions_planned.load(Relaxed),
-                progress.deletions_completed.load(Relaxed),
-                if args.dry_run {
-                    "would be removed"
-                } else {
-                    "removed"
-                },
-                progress.deletions_blocked.load(Relaxed),
-            ));
-        }
-        let elapsed = progress.start.elapsed().as_secs_f64().max(0.001);
-        progress.println(&format!(
-            "{}{} files, {} transferred, {} unchanged, {} errors in {:.2}s ({}/s)",
-            if args.dry_run {
-                "Would copy "
-            } else {
-                "Copied "
-            },
-            progress.files_done.load(Relaxed),
-            human(progress.bytes_done.load(Relaxed)),
-            progress.files_unchanged.load(Relaxed),
-            errors,
-            elapsed,
-            human((progress.bytes_done.load(Relaxed) as f64 / elapsed) as u64)
-        ));
+        progress
+            .object_copy
+            .as_ref()
+            .unwrap()
+            .summarize(&args, &progress, code);
     }
     Ok(code)
 }

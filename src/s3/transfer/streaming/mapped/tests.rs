@@ -57,6 +57,28 @@ fn twice(mapping: &str, window: usize) -> (Result<()>, Handed) {
 }
 
 #[test]
+fn a_regular_mapping_descriptor_is_read_once_from_its_current_position() {
+    use std::{fs::File, io::Read as _, os::fd::AsRawFd};
+    let temp = crate::test_support::tempdir().unwrap();
+    let path = temp.path().join("mapping");
+    std::fs::write(&path, format!("invalid prefix\n{}", lines(3))).unwrap();
+    let mut file = File::open(path).unwrap();
+    file.read_exact(&mut [0; 15]).unwrap();
+    let args = Args::parse_args(&[
+        "cp".into(),
+        "--from=s3://source/tree".into(),
+        format!("--mapping-fd={}", file.as_raw_fd()).into(),
+        "--to=s3://dest/archive".into(),
+    ])
+    .unwrap();
+    assert_eq!(args.native.source_cwd.as_deref(), Some(b"tree".as_slice()));
+    let mut handed = Handed::default();
+    read(&args, &AtomicBool::new(false), |entry| handed.take(entry)).unwrap();
+    assert_eq!(handed.lines, [1, 2, 3]);
+    assert_eq!(file.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
 fn a_mapping_within_the_window_is_checked_whole_before_any_entry_is_handed_over() {
     for read in [once, twice] {
         // Blank lines are passed over, and keep their numbers.
@@ -377,7 +399,10 @@ fn refusals_stop_a_copy_that_nothing_has_accepted() {
     }
     // Once an object has been copied or found unchanged, a refusal is that
     // object's alone.
-    for accepted in [Ok(Some(1)), Ok(None)] {
+    for accepted in [
+        Ok(Outcome::Copied(1)),
+        Ok(Outcome::Matched(MatchBasis::Object)),
+    ] {
         let refusals = Refusals::default();
         for _ in 0..REFUSALS / 2 {
             refusals.answered(&coded("InvalidAccessKeyId")).unwrap();

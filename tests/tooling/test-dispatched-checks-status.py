@@ -34,10 +34,13 @@ elif args[:2] == ["pr", "view"]:
 elif args[:2] == ["run", "list"]:
     runs = json.loads((data / "runs.json").read_text()).get(option("--workflow"), [])
     print(json.dumps([run for run in runs if run["headBranch"] == option("--branch")]))
-elif args[:2] == ["run", "view"]:
-    path = data / f"jobs-{args[2]}.json"
+elif args[0] == "api" and "/actions/runs/" in args[1]:
+    run, attempts, attempt, jobs = args[1].split("/runs/")[1].split("/")
+    assert attempts == "attempts" and jobs == "jobs?per_page=100"
+    path = data / f"jobs-{run}-{attempt}.json"
     if not path.exists():
-        sys.exit(f"simulated failure reading run {args[2]}")
+        sys.exit(f"simulated failure reading run {run}")
+    assert "--paginate" in args and "--slurp" in args
     print(path.read_text())
 elif args[:3] == ["api", "--method", "POST"]:
     fields = dict(value.split("=", 1) for value in args[5::2])
@@ -81,18 +84,21 @@ class DispatchedChecksStatusTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def dispatch(self, run_id, created, jobs, branch="task", status="completed"):
+    def dispatch(self, run_id, created, jobs, branch="task", status="completed",
+                 workflow="ci.yml", attempt=1):
+        """Record a run whose jobs GitHub serves one per page; each attempt's jobs have new IDs."""
         conclusions = [conclusion for conclusion in jobs.values() if conclusion]
         conclusion = ("" if status != "completed" else "cancelled" if "cancelled" in conclusions
                       else "failure" if "failure" in conclusions else "success")
-        self.runs.setdefault("ci.yml", []).append({
-            "databaseId": run_id, "headBranch": branch, "headSha": "b" * 40,
+        self.runs.setdefault(workflow, []).append({
+            "databaseId": run_id, "attempt": attempt, "headBranch": branch, "headSha": "b" * 40,
             "createdAt": created, "status": status, "conclusion": conclusion,
             "url": f"https://example.invalid/runs/{run_id}"})
-        (self.data / f"jobs-{run_id}.json").write_text(json.dumps({"jobs": [
-            {"name": name, "conclusion": conclusion, "databaseId": run_id * 100 + index,
-             "url": f"https://example.invalid/runs/{run_id}/{name}"}
-            for index, (name, conclusion) in enumerate(jobs.items())]}))
+        (self.data / f"jobs-{run_id}-{attempt}.json").write_text(json.dumps([{"jobs": [
+            {"name": name, "conclusion": conclusion,
+             "id": (run_id + 1000 * (attempt - 1)) * 100 + index,
+             "html_url": f"https://example.invalid/runs/{run_id}/{name}"}]}
+            for index, (name, conclusion) in enumerate(jobs.items())]))
 
     def post(self, *args, event=None, expected=0):
         (self.data / "prs.json").write_text(json.dumps(self.prs))
@@ -126,6 +132,21 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         self.assertEqual(posted["state"], "success")
         self.assertEqual(posted["description"], "No failed dispatched checks; 1 run in progress")
         self.assertNotIn("target_url", posted)
+
+    def test_a_cancelled_rerun_or_another_check_does_not_clear_a_failure(self):
+        name = "check (linux, github, script aaa)"
+        self.dispatch(15, "2026-02-01T00:00:00Z", {name: "failure"}, workflow="focused-check.yml")
+        self.dispatch(16, "2026-02-02T00:00:00Z", {name: "cancelled"}, workflow="focused-check.yml")
+        self.dispatch(17, "2026-02-03T00:00:00Z", {"check (linux, github, script bbb)": "success"},
+                      workflow="focused-check.yml")
+        self.dispatch(18, "2026-02-04T00:00:00Z", {name: "success"}, workflow="macos.yml")
+        self.dispatch(19, "2026-02-05T00:00:00Z", {name: None}, status="in_progress",
+                      workflow="focused-check.yml")
+        self.dispatch(20, "2026-02-06T00:00:00Z", {name: "skipped"}, workflow="focused-check.yml")
+        [posted] = self.post("7")
+        self.assertEqual(posted["state"], "failure")
+        self.assertEqual(posted["description"], f"1 failed: focused-check.yml {name}")
+        self.assertEqual(posted["target_url"], f"https://example.invalid/runs/15/{name}")
 
     def test_label_overrides_a_failure(self):
         self.dispatch(21, "2026-02-01T00:00:00Z", {"s3": "failure"})
@@ -167,7 +188,7 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         self.prs.insert(0, {"number": 6, "headRefName": "broken", "headRefOid": "d" * 40,
                             "isCrossRepository": False, "labels": [], "state": "OPEN"})
         self.dispatch(61, "2026-02-01T00:00:00Z", {"s3": "failure"}, branch="broken")
-        (self.data / "jobs-61.json").unlink()
+        (self.data / "jobs-61-1.json").unlink()
         posted = self.post(expected=1)
         self.assertEqual([entry["endpoint"][-40:] for entry in posted], ["a" * 40])
 
@@ -195,13 +216,28 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         self.assertIn("1 resolved", gate["description"])
         # Later gate evaluations retain the resolution without changing the job.
         self.assertEqual(self.post("7")[0]["state"], "success")
-        self.assertEqual(json.loads((self.data / "jobs-80.json").read_text())["jobs"][0]
+        self.assertEqual(json.loads((self.data / "jobs-80-1.json").read_text())[0]["jobs"][0]
                          ["conclusion"], "failure")
         # Other failures remain blocking.
         self.dispatch(81, "2026-02-02T00:00:00Z", {"rust": "failure"})
         self.assertEqual(self.post("7")[0]["description"], "1 failed: ci.yml rust")
         # A rerun gets a new job ID even on the same SHA and with the same name.
         self.dispatch(82, "2026-02-03T00:00:00Z", {"btrfs": "failure", "rust": "success"})
+        self.assertEqual(self.post("7")[0]["description"], "1 failed: ci.yml btrfs")
+
+    def test_a_retry_of_the_same_run_does_not_reuse_its_resolution(self):
+        self.dispatch(87, "2026-02-01T00:00:00Z", {"rust": "success", "btrfs": "failure"})
+        _, gate = self.post("7", "--resolve-job", "8701", "--reason", "Mistaken fixture removed")
+        self.assertEqual(gate["state"], "success")
+        # While the retry runs, its jobs have no result yet.
+        self.runs["ci.yml"].clear()
+        self.dispatch(87, "2026-02-01T00:00:00Z", {"rust": "success", "btrfs": None},
+                      status="in_progress", attempt=2)
+        self.assertEqual(self.post("7")[0]["description"],
+                         "No failed dispatched checks; 1 run in progress")
+        self.runs["ci.yml"].clear()
+        self.dispatch(87, "2026-02-01T00:00:00Z", {"rust": "success", "btrfs": "failure"},
+                      attempt=2)
         self.assertEqual(self.post("7")[0]["description"], "1 failed: ci.yml btrfs")
 
     def test_resolution_without_replacement_is_scoped_to_pr_and_paginated(self):
@@ -217,6 +253,19 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         path.write_text(json.dumps(noise + statuses))
         self.assertEqual(self.post("7")[0]["state"], "success")
 
+    def test_only_the_latest_successful_status_with_a_reason_resolves(self):
+        self.dispatch(88, "2026-02-01T00:00:00Z", {"btrfs": "failure"})
+        path = self.data / f"statuses-{'b' * 40}.json"
+        valid = {"context": "dispatched-resolution/7/8800", "state": "success",
+                 "description": "Mistaken fixture removed"}
+        path.write_text(json.dumps([valid]))
+        self.assertEqual(self.post("7")[0]["state"], "success")
+        for change in ({"state": "failure"}, {"state": "pending"}, {"description": None},
+                       {"description": " "}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps([dict(valid, **change), valid]))
+                self.assertEqual(self.post("7")[0]["state"], "failure")
+
     def test_resolution_requires_reason_and_current_failed_job_of_open_pr(self):
         self.dispatch(84, "2026-02-01T00:00:00Z", {"btrfs": "failure", "rust": "success"})
         for options in (["--resolve-job", "8400"],
@@ -224,6 +273,8 @@ class DispatchedChecksStatusTests(unittest.TestCase):
                         ["--resolve-job", "8400", "--reason", "x" * 141],
                         ["--resolve-job", "8400", "--reason", "two\nlines"],
                         ["--resolve-job", "8400", "--reason", "x", "--replacement", "http://x"],
+                        ["--resolve-job", "8400", "--reason", "x", "--replacement",
+                         "https://example.invalid/two words"],
                         ["--reason", "not an action"],
                         ["--resolve-job", "-1", "--reason", "invalid id"]):
             with self.subTest(options=options):

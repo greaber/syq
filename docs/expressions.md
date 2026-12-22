@@ -1,21 +1,39 @@
 # Select entries with expressions
 
 Use `--where` to select files and other non-directory source entries in `map`
-and `cp`, or the entries that [`find` and `ls`](#find-and-ls) list, and
-`--copy-if` to decide whether a copy may update its destination. Both take a
-quoted expression:
+and `cp`, or the entries that [`find` and `ls`](#find-and-ls) list. Start
+by finding names with a `.txt` extension.
 
 ```sh
-# Copy regular files between 1 MiB and 100 MiB.
-syq cp --srcs-in project --into backup \
+syq find project --where 'src.extension = "txt"'
+```
+
+Keep the `src.` prefix so the same expression works in a copy. The copy
+also keeps directories, including those with no matching files.
+
+```sh
+syq cp project --into selected --where 'src.extension = "txt"' -nv
+```
+
+For sizes, include the unit, even for bytes (`src.size > 2B`). This
+preview selects regular files between 1 MiB and 100 MiB.
+
+```sh
+syq cp -nv --srcs-in project --into backup \
   --where 'src.kind = "file" and src.size between 1MiB and 100MiB'
+```
 
-# Add missing entries and update files whose source is newer.
-syq cp --srcs-in project --into backup \
+Use `--copy-if` to add missing entries and update files whose source is newer.
+
+```sh
+syq cp -nv --srcs-in project --into backup \
   --copy-if 'not dst.exists or src.mtime > dst.mtime'
+```
 
-# Select recent JPEGs, using the existing ignore rules too.
-syq cp --srcs-in photos --into archive --ignore-from .gitignore \
+This preview selects recent JPEGs and applies the rules in `photos/.gitignore`.
+
+```sh
+syq cp -nv --srcs-in photos --into archive --ignore-from photos/.gitignore \
   --where 'src.name matches "(?i)\\.jpe?g$" and src.mtime >= now - 7d'
 ```
 
@@ -38,6 +56,16 @@ metadata, not its contents. To skip a whole subtree without reading it, use
 [ignore rules](copy-files.md#ignoring-paths) instead; an expression can't
 re-include an ignored path.
 
+When `--prune-before` removes entries from a filesystem directory, `--copy-if`
+uses the directory's `dst.mtime` from before those removals, even if you're
+copying only permissions. If the condition is false, syq skips the directory's
+metadata update, so pruning can still change its modification time.
+
+Syq looks up the earlier time by the exact directory path. On a
+case-insensitive filesystem, if the source calls a directory `sub` and the
+destination calls it `SUB`, `--copy-if` can see the time after pruning.
+Use `--prune` to evaluate the condition first.
+
 With `--prune`, a source entry an expression excludes still protects its
 destination counterpart, and destination entries with no source are still
 pruned. An error during evaluation, such as division by zero or a failed
@@ -48,8 +76,8 @@ starts.
 ## find and ls
 
 [`syq find`](commands/find.md) and [`syq ls`](commands/ls.md) filter what
-they list with `--where`, directories included. A field needs no `src.`
-prefix there, as in `size > 1MiB`, and `path` is the path as printed,
+they list with `--where`, directories included. The `src.` prefix is
+optional there, as in `size > 1MiB`, and `path` is the path as printed,
 starting with the `PATH` you gave:
 
 ```sh

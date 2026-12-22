@@ -1,8 +1,8 @@
 //! `--results`: an NDJSON stream of machine-readable operation outcomes for
 //! native cp and rm. Every record carries `schema` (`syq.automation`),
 //! `schema_version`, and a monotonic `seq`. The stream
-//! target is a freshly created file (`--results FILE`) or a descriptor the
-//! caller opened (`--results-fd N`); human output is untouched.
+//! target can be stdout (--results-fd 1), a new file (--results FILE) or an
+//! inherited descriptor (--results-fd N).
 //!
 //! Version-1 coverage: one `run` record first (run id, mode, dry-run flags,
 //! sanitized endpoints, and copy-only prune/mapping flags); sampled `progress`
@@ -122,6 +122,10 @@ pub struct RunRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prune: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub prune_before: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_delete: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mapping: Option<bool>,
     pub dry_run: bool,
     pub endpoints: Vec<EndpointRecord>,
@@ -191,6 +195,8 @@ pub struct TraceRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
     pub reason: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ownership_conditional: bool,
 }
 
 #[derive(Serialize)]
@@ -280,6 +286,12 @@ pub struct ResultRecord {
     pub bytes_unchanged: u64,
     #[serde(default)]
     pub timings: crate::progress::Timings,
+    /// Metadata-only changes. Preview counts exclude conditional requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_updates: Option<u64>,
+    /// Creation of the --into container is separate from selected entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_created: Option<bool>,
     /// Stream copies only: whether the source's size was known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_total_known: Option<bool>,
@@ -311,7 +323,7 @@ type FieldCheck = fn(&serde_json::Value) -> bool;
 
 /// Each typed field of a final record with whether a relayed value has its
 /// type. `status` is not among them: a record without one is not a result.
-const RELAYED_FIELDS: [(&str, FieldCheck); 17] = [
+const RELAYED_FIELDS: [(&str, FieldCheck); 19] = [
     ("exit_code", |value| {
         value
             .as_i64()
@@ -335,6 +347,8 @@ const RELAYED_FIELDS: [(&str, FieldCheck); 17] = [
             .and_then(|timings| serde_json::to_value(timings).ok())
             .is_some_and(|written| written == *value)
     }),
+    ("metadata_updates", serde_json::Value::is_u64),
+    ("container_created", serde_json::Value::is_boolean),
     ("bytes_total_known", serde_json::Value::is_boolean),
     ("deletions_planned", serde_json::Value::is_u64),
     ("deletions_completed", serde_json::Value::is_u64),
@@ -359,6 +373,8 @@ impl ResultRecord {
             bytes_transferred: 0,
             bytes_unchanged: 0,
             timings: Default::default(),
+            metadata_updates: None,
+            container_created: None,
             bytes_total_known: None,
             deletions_planned: None,
             deletions_completed: None,
@@ -541,62 +557,69 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
     if let Some(writer) = &args.output.results_override {
         return Ok(Some(writer.clone()));
     }
-    let requested = args.output.results.is_some()
-        || args.output.results_fd.is_some()
-        || args.output.relay_results;
-    if !requested {
-        return Ok(None);
-    }
-    let out: Box<dyn std::io::Write + Send> = if args.output.relay_results {
-        Box::new(crate::destination_results::relay::CoordinatorLines::new(
-            args.output
-                .results_token
-                .as_deref()
-                .context("relayed results need their internal token")?,
-        ))
-    } else if let Some(fd) = args.output.results_fd {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags == -1 {
-            bail!(
-                "--results-fd {fd}: descriptor is not open; connect it in the caller, e.g. --results-fd {fd} {fd}>run.ndjson"
-            );
+    use crate::cli::ResultsTarget;
+    let out: Box<dyn std::io::Write + Send> = match &args.output.results {
+        None if args.output.relay_results => {
+            Box::new(crate::destination_results::relay::CoordinatorLines::new(
+                args.output
+                    .results_token
+                    .as_deref()
+                    .context("relayed results need their internal token")?,
+            ))
         }
-        if flags & libc::O_ACCMODE == libc::O_RDONLY {
-            bail!(
-                "--results-fd {fd}: descriptor is open read-only; connect it for writing, e.g. --results-fd {fd} {fd}>run.ndjson"
-            );
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-            bail!("--results-fd {fd}: {}", std::io::Error::last_os_error());
-        }
-        // Safety: the descriptor is inherited, open, and explicitly handed
-        // to syq. The operation owns it until the writer is dropped.
-        Box::new(unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) })
-    } else {
-        let results = args.output.results.as_deref().expect("results requested");
-        let path = std::path::PathBuf::from(OsStr::from_bytes(results).to_os_string());
-        let policy = if args.native.interface == Interface::Rsync {
-            OperatorSymlinkPolicy::TrustedOwner
-        } else if args.native.follow {
-            OperatorSymlinkPolicy::FollowAll
-        } else {
-            OperatorSymlinkPolicy::Refuse
-        };
-        let file = crate::fsops::create_operator_file(results, policy).map_err(|error| {
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
-            }) {
-                anyhow::anyhow!(
-                    "--results {}: the file already exists; a results file holds exactly one run — remove it or choose a new name (recurring jobs can timestamp: run-$(date +%s).ndjson)",
-                    path.display()
-                )
-            } else {
-                anyhow::anyhow!("--results {}: {error}", path.display())
+        None => return Ok(None),
+        Some(ResultsTarget::Descriptor(libc::STDOUT_FILENO)) => {
+            let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+            if flags == -1 || flags & libc::O_ACCMODE == libc::O_RDONLY {
+                bail!("--results-fd 1 needs writable stdout for its result stream");
             }
-        })?;
-        Box::new(file)
+            Box::new(std::io::stdout())
+        }
+        Some(ResultsTarget::Descriptor(fd)) => {
+            let fd = *fd;
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags == -1 {
+                bail!(
+                    "--results-fd {fd}: descriptor is not open; connect it in the caller, e.g. --results-fd {fd} {fd}>run.ndjson"
+                );
+            }
+            if flags & libc::O_ACCMODE == libc::O_RDONLY {
+                bail!(
+                    "--results-fd {fd}: descriptor is open read-only; connect it for writing, e.g. --results-fd {fd} {fd}>run.ndjson"
+                );
+            }
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                bail!("--results-fd {fd}: {}", std::io::Error::last_os_error());
+            }
+            // Safety: the descriptor is inherited, open, and explicitly handed
+            // to syq. The operation owns it until the writer is dropped.
+            Box::new(unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) })
+        }
+        Some(ResultsTarget::File(results)) => {
+            let path = std::path::PathBuf::from(OsStr::from_bytes(results).to_os_string());
+            let policy = if args.native.interface == Interface::Rsync {
+                OperatorSymlinkPolicy::TrustedOwner
+            } else if args.native.follow {
+                OperatorSymlinkPolicy::FollowAll
+            } else {
+                OperatorSymlinkPolicy::Refuse
+            };
+            let file = crate::fsops::create_operator_file(results, policy).map_err(|error| {
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
+                }) {
+                    anyhow::anyhow!(
+                        "--results {}: the file already exists; a results file holds exactly one run — remove it or choose a new name (recurring jobs can timestamp: run-$(date +%s).ndjson)",
+                        path.display()
+                    )
+                } else {
+                    anyhow::anyhow!("--results {}: {error}", path.display())
+                }
+            })?;
+            Box::new(file)
+        }
     };
     let mut writer = ResultsWriter::new(out);
     if args.streams.mapping_fd.is_some() {
@@ -629,6 +652,8 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
         started_at,
         mode: name,
         prune,
+        prune_before: (prune == Some(true)).then_some(args.copy_policy.prune_before),
+        max_delete: args.max_delete.filter(|_| prune == Some(true)),
         mapping,
         dry_run: args.dry_run,
         endpoints: run_endpoints(args, include_destination),
@@ -737,6 +762,16 @@ impl ResultsWriter {
     /// identity fields, with the reason the mutation is needed.
     pub fn emit_trace(&self, trace: &TraceRecord) {
         self.write(typed("trace", trace));
+    }
+
+    /// A preview names refused candidates separately from executable traces.
+    pub(crate) fn emit_blocked_deletion(&self, dst: &[u8], kind: &str) {
+        self.write(serde_json::json!({
+            "type": "blocked_deletion",
+            "dst": tagged(dst),
+            "kind": kind,
+            "class": "safety_limit",
+        }));
     }
 
     pub fn emit_selection_result(&self, selection: &SelectionResultRecord) {
@@ -1076,6 +1111,8 @@ impl ResultsWriter {
 
     fn mark_dead(&self, error: &std::io::Error) {
         if !self.dead.swap(true, Relaxed) {
+            // A disconnected results reader loses the terminal record.
+            // Warn once for every sink, including a pipe on stdout.
             crate::output::diagnostic!(
                 "syq: warning: --results stream failed ({error}); further records are lost"
             );
@@ -1153,6 +1190,8 @@ mod tests {
     fn every_final_record_field_is_read_leniently_when_relayed() {
         let record = ResultRecord {
             bytes_total_known: Some(true),
+            metadata_updates: Some(1),
+            container_created: Some(true),
             deletions_planned: Some(1),
             deletions_completed: Some(1),
             deletions_blocked: Some(1),

@@ -27,9 +27,10 @@ use crate::conn::PendingReply;
 /// Publications a worker may have in flight while it starts further work.
 /// Two let a publication that waits on both connections (a remote source's
 /// check, then a remote destination's `Finalize`) overlap the next file's
-/// work in each, and keep at most three files per worker unfinished at the
-/// destination (`fsops::stages`).
+/// work in each. Snapshot downloads can check all three files together,
+/// even when the next group is already prepared (`fsops::stages`).
 pub(super) const DEFERRED_PUBLICATIONS: usize = 2;
+pub(super) const SNAPSHOT_GROUP: usize = DEFERRED_PUBLICATIONS + 1;
 
 /// A match retains no stage. Each consumed hash reply can give its slot
 /// to the final metadata check. Leave one slot for the current hash so
@@ -42,7 +43,7 @@ pub(super) struct Publication {
     job: WorkerJob,
     /// The destination already holds the file's contents and metadata: only
     /// the source check remains.
-    matched: bool,
+    matched: Option<MetadataOutcome>,
     earlier_partials: bool,
     stage: Stage,
 }
@@ -77,11 +78,11 @@ impl Worker {
     /// in place), `Finalize` it. A failure of this file is reported here;
     /// an error returned means this worker's connection failed, and the
     /// file is queued to be published again.
-    pub(super) fn publish(&mut self, idx: usize, matched: bool) -> Result<()> {
+    pub(super) fn publish(&mut self, idx: usize, matched: Option<MetadataOutcome>) -> Result<()> {
         let room = self.settle_publications(false).and_then(|()| {
-            let limit = if matched
+            let limit = if matched.is_some()
                 && self.overlaps_source_hashes()
-                && self.publications.iter().all(|p| p.matched)
+                && self.publications.iter().all(|p| p.matched.is_some())
             {
                 DEFERRED_MATCHES
             } else {
@@ -95,19 +96,32 @@ impl Worker {
         if let Err(error) = room {
             return self.publication_failed(idx, matched, error);
         }
-        let begun = self.publication_checks(idx, matched).and_then(|checked| {
-            let Some((job, earlier_partials)) = checked else {
-                return Ok(None);
-            };
-            let stat = self.src.send_pending(source_recheck_request(&job))?;
-            Ok(Some(Publication {
-                idx,
-                job,
-                matched,
-                earlier_partials,
-                stage: Stage::Rechecking(stat),
-            }))
-        });
+        self.begin_publication(idx, matched)
+    }
+
+    /// The caller has reserved room for this publication. A group of
+    /// snapshot misses starts all its checks before draining them, with
+    /// no further stages opened until all of these are settled.
+    pub(super) fn begin_publication(
+        &mut self,
+        idx: usize,
+        matched: Option<MetadataOutcome>,
+    ) -> Result<()> {
+        let begun = self
+            .publication_checks(idx, matched.is_some())
+            .and_then(|checked| {
+                let Some((job, earlier_partials)) = checked else {
+                    return Ok(None);
+                };
+                let stat = self.src.send_pending(source_recheck_request(&job))?;
+                Ok(Some(Publication {
+                    idx,
+                    job,
+                    matched,
+                    earlier_partials,
+                    stage: Stage::Rechecking(stat),
+                }))
+            });
         match begun {
             Ok(Some(publication)) => self.publications.push_back(publication),
             Ok(None) => return Ok(()),
@@ -121,7 +135,7 @@ impl Worker {
     /// The file at `idx` and whether earlier copies left partials of it,
     /// when it is still to be published.
     pub(super) fn publication_checks(
-        &self,
+        &mut self,
         idx: usize,
         matched: bool,
     ) -> Result<Option<(WorkerJob, bool)>> {
@@ -144,6 +158,24 @@ impl Worker {
             earlier_partials = false;
         }
         if job.done().load(Relaxed) != job.entry.size {
+            if job.attempt == 0 && self.opts.ssh_channels.split_download.load(Relaxed) {
+                let now = source_recheck_reply(self.src.call(source_recheck_request(&job))?)?;
+                let error = self
+                    .opts
+                    .ssh_channels
+                    .download_read_error
+                    .lock()
+                    .unwrap()
+                    .take();
+                if let Some(error) = error {
+                    let missing = job.entry.size.saturating_sub(job.done().load(Relaxed));
+                    if !self.source_unchanged(idx, &job, DestinationAtRecheck::Unpublished, now)? {
+                        self.progress.bytes_total.fetch_sub(missing, Relaxed);
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+            }
             bail!("refusing to publish an incomplete file");
         }
         #[cfg(debug_assertions)]
@@ -156,8 +188,8 @@ impl Worker {
     }
 
     /// Settle publications in the order they began: each whose reply has
-    /// arrived, or, when `wait`, every one. Settling happens only between
-    /// operations, when neither connection has other requests outstanding.
+    /// arrived, or, when `wait`, every one. A snapshot worker can have
+    /// pending source reads queued behind the checks it settles here.
     pub(super) fn settle_publications(&mut self, wait: bool) -> Result<()> {
         while let Some(oldest) = self.publications.front() {
             let arrived = match &oldest.stage {
@@ -215,15 +247,22 @@ impl Worker {
                 let response = self.src.take_reply(reply)?;
                 // A copy that failed or was cancelled meanwhile publishes
                 // nothing more, as one that ended before the check.
-                if self.sched.is_failed(idx) || (!matched && self.sched.is_aborted()) {
+                if self.sched.is_failed(idx) || (matched.is_none() && self.sched.is_aborted()) {
                     return Ok(None);
                 }
                 let now = source_recheck_reply(response)?;
-                if !self.source_unchanged(idx, &job, matched || job.inplace, now)? {
+                let destination = if matched.is_some() {
+                    DestinationAtRecheck::Matched
+                } else if job.inplace {
+                    DestinationAtRecheck::WrittenInPlace
+                } else {
+                    DestinationAtRecheck::Unpublished
+                };
+                if !self.source_unchanged(idx, &job, destination, now)? {
                     return Ok(None);
                 }
-                if matched {
-                    self.complete_file(job, true)?;
+                if matched.is_some() {
+                    self.complete_file(job, matched)?;
                     return Ok(None);
                 }
                 let reply = self
@@ -250,7 +289,7 @@ impl Worker {
     fn publication_failed(
         &mut self,
         idx: usize,
-        matched: bool,
+        matched: Option<MetadataOutcome>,
         error: anyhow::Error,
     ) -> Result<()> {
         // The receiver's answer that the destination no longer meets the

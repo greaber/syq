@@ -676,6 +676,21 @@ fn the_identity_of_a_copy_does_not_change_between_builds() {
 }
 
 #[test]
+fn a_mapping_stream_and_a_file_named_dash_keep_separate_checkpoints() {
+    let stream = copy_identity(&copy(&["--mapping-fd", "0"]));
+    // The key for this copy with --mapping - on v0.12.0.
+    assert_eq!(
+        stream,
+        "838acbc5d1a4ab4092ab3f3afc5cdd021fecc335d382fcc8cab95182d854d50b"
+    );
+    assert_eq!(stream, copy_identity(&copy(&["--mapping-fd", "7"])));
+    let file = copy_identity(&copy(&["--mapping", "-"]));
+    assert_eq!(file, copy_identity(&copy(&["--mapping", "./-"])));
+    assert_ne!(stream, file);
+    assert_ne!(stream, copy_identity(&copy(&[])));
+}
+
+#[test]
 fn every_setting_that_decides_the_copy_changes_its_identity() {
     let plain = copy_identity(&copy(&[]));
     for options in [

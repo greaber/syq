@@ -75,7 +75,7 @@ impl<S> Value<S> {
         })
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Path,
     Name,
@@ -368,22 +368,15 @@ enum Node {
     Coalesce(Box<Node>, Box<Node>),
 }
 impl Node {
-    fn uses_source_s3_time(&self) -> bool {
+    fn uses_field(&self, destination: bool, field: Field) -> bool {
+        let uses = |node: &Node| node.uses_field(destination, field);
         match self {
-            Self::Field(false, Field::S3LastModified) => true,
-            Self::IsNull(n, _) | Self::Not(n) | Self::Negative(n) | Self::Pattern(n, ..) => {
-                n.uses_source_s3_time()
-            }
-            Self::Binary(_, a, b) | Self::Coalesce(a, b) => {
-                a.uses_source_s3_time() || b.uses_source_s3_time()
-            }
-            Self::Between(a, b, c) | Self::If(a, b, c) => {
-                a.uses_source_s3_time() || b.uses_source_s3_time() || c.uses_source_s3_time()
-            }
-            Self::In(a, items) => {
-                a.uses_source_s3_time() || items.iter().any(Self::uses_source_s3_time)
-            }
-            _ => false,
+            Self::Field(dst, f) => *dst == destination && *f == field,
+            Self::IsNull(n, _) | Self::Not(n) | Self::Negative(n) | Self::Pattern(n, ..) => uses(n),
+            Self::Binary(_, a, b) | Self::Coalesce(a, b) => uses(a) || uses(b),
+            Self::Between(a, b, c) | Self::If(a, b, c) => uses(a) || uses(b) || uses(c),
+            Self::In(a, items) => uses(a) || items.iter().any(uses),
+            Self::Literal(_) | Self::Attribute(_) | Self::Now => false,
         }
     }
     fn ty(&self) -> Result<Type> {
@@ -889,6 +882,9 @@ fn binary_type(op: Op, a: Type, b: Type) -> Result<Type> {
     use Op::*;
     use Type::*;
     Ok(match op {
+        Eq | Ne | Lt | Le | Gt | Ge if matches!((a, b), (Size, Number) | (Number, Size)) => {
+            bail!("sizes need a unit. For example, use src.size > 2B or src.size > 2MiB")
+        }
         And | Or => {
             require(a == Bool && b == Bool, "and/or require booleans")?;
             Bool
@@ -1167,7 +1163,13 @@ impl Policy {
         [&self.selection, &self.update]
             .into_iter()
             .flatten()
-            .any(|e| e.root.uses_source_s3_time())
+            .any(|e| e.root.uses_field(false, Field::S3LastModified))
+    }
+    /// Whether an update condition can inspect the destination's modification time.
+    pub fn uses_destination_mtime(&self) -> bool {
+        self.update
+            .as_ref()
+            .is_some_and(|e| e.root.uses_field(true, Field::Mtime))
     }
     pub fn active(&self) -> bool {
         self.selection.is_some() || self.update.is_some()

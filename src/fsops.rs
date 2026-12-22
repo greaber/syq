@@ -141,6 +141,7 @@ pub(crate) fn leases_trusted_on(file: &File) -> bool {
 }
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use stages::new_scope as new_stage_scope;
+pub(crate) use stages::MAX_HELD as MAX_HELD_STAGES;
 
 /// Let go of what the copy `scope` holds in this process when its control
 /// ends: the files it is writing, and the files it created that hard links
@@ -605,7 +606,7 @@ pub(crate) fn directory_permission_hint(
     None
 }
 
-fn is_superuser() -> bool {
+pub(crate) fn is_superuser() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
@@ -673,7 +674,7 @@ pub struct FsOps {
     /// One final-file descriptor retained between the hash response and the
     /// controller's decision to repair or accept that exact inode.
     held_basis: Option<HeldBasis>,
-    snapshot_link: Option<Box<snapshots::PendingLink>>,
+    snapshot_links: Vec<snapshots::PendingLink>,
     /// The copy whose stages and in-place files this connection's requests
     /// write (`stages`): its own in a process that serves several copies.
     stage_scope: u64,
@@ -1067,7 +1068,7 @@ impl FsOps {
             fds: HashMap::new(),
             fd_order: Vec::new(),
             held_basis: None,
-            snapshot_link: None,
+            snapshot_links: Vec::new(),
             stage_scope: 0,
             stage_connection: stages::new_connection(),
             finalize_repeated: false,
@@ -1555,11 +1556,10 @@ impl FsOps {
         // its payload instead (`same` but not `unchanged`).
         let mut matched_content: Vec<Option<(RootedTarget, File)>> =
             (0..request.files.len()).map(|_| None).collect();
-        let mut same: Vec<bool> = unchanged
-            .iter()
-            .zip(&replace)
-            .map(|(unchanged, replace)| *unchanged || *replace)
-            .collect();
+        // A quick match that needs replacement still has to pass the
+        // protected content check. Keep its publication condition separate
+        // from the evidence that the payload actually matches.
+        let mut same = unchanged.clone();
         for (i, file) in request.files.iter().enumerate() {
             if (request.reuse_block_size.is_none()
                 && request.if_exists != crate::cli::IfExists::ErrorIfDifferent)
@@ -1674,7 +1674,7 @@ impl FsOps {
             "small copy staged",
         )?;
         // Each publication/metadata repair has its own outcome. Unchanged
-        // files keep their inode and reconcile only requested mode/ownership.
+        // files keep their inode and reconcile only the requested metadata.
         let results =
             request
                 .files
@@ -1684,9 +1684,10 @@ impl FsOps {
                 .zip(matched_content)
                 .enumerate()
                 .map(|(i, (((file, destination), item), matched_content))| {
-                    // A matching file the receiver would not keep is replaced:
-                    // that file, and no other.
-                    let replaced = destination.as_ref().filter(|_| same[i]).map(|stat| {
+                    // Retain the identity guard on a replacement even if a
+                    // byte comparison superseded the initial quick match.
+                    let guard = replace[i] || same[i];
+                    let replaced = destination.as_ref().filter(|_| guard).map(|stat| {
                         TargetCondition::Matches {
                             dev: stat.dev,
                             ino: stat.ino,
@@ -1696,7 +1697,7 @@ impl FsOps {
                         return SmallCopyFileResult {
                             disposition: SmallCopyDisposition::Excluded,
                             error: None,
-                            repaired: false,
+                            repair: None,
                         };
                     }
                     let condition = destination
@@ -1724,7 +1725,7 @@ impl FsOps {
                             );
                             SmallCopyFileResult {
                                 disposition: SmallCopyDisposition::Copied,
-                                repaired: false,
+                                repair: None,
                                 error: published
                                     .and_then(|published| stage.finish(&meta, 0, published))
                                     .err()
@@ -1746,11 +1747,10 @@ impl FsOps {
                             } else {
                                 SmallCopyDisposition::QuickChecked
                             };
-                            let error = if let Some((target, held)) = matched_content {
-                                // A content match repairs timestamps through the
-                                // readable inode that was hashed; O_PATH metadata
-                                // handles intentionally cannot change timestamps.
-                                (|| -> Result<()> {
+                            let outcome = if let Some((target, held)) = matched_content {
+                                // Repair metadata through the same file handle
+                                // that supplied the matching hash.
+                                (|| -> Result<MetadataOutcome> {
                                     let current = held.metadata()?;
                                     require_rooted_named_identity_known(
                                         &target.root,
@@ -1773,12 +1773,11 @@ impl FsOps {
                                         keeping,
                                     )?
                                     .required()
-                                    .map(drop)
+                                    .map(|file| file.metadata)
                                 })()
-                                .err()
-                                .map(|error| wire_error(&error))
+                                .map_err(|error| wire_error(&error))
                             } else if repair == 0 {
-                                None
+                                Ok(MetadataOutcome::default())
                             } else {
                                 match self.destination_relative(&file.path) {
                                     Ok(path) => self
@@ -1789,14 +1788,21 @@ impl FsOps {
                                             flags: checked,
                                         }])
                                         .pop()
-                                        .flatten(),
-                                    Err(error) => Some(wire_error(&error)),
+                                        .expect("one metadata result")
+                                        .map(|applied| match applied {
+                                            Applied::Metadata(outcome) => outcome,
+                                            Applied::Done => {
+                                                unreachable!("a file repair returns metadata")
+                                            }
+                                        }),
+                                    Err(error) => Err(wire_error(&error)),
                                 }
                             };
                             SmallCopyFileResult {
                                 disposition,
-                                error,
-                                repaired: repair != 0,
+                                repair: (repair != 0)
+                                    .then(|| outcome.as_ref().copied().unwrap_or_default()),
+                                error: outcome.err(),
                             }
                         }
                     }
@@ -2160,6 +2166,22 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
+    /// Require an exact regular file at registration and recheck its
+    /// identity at scan time, as for an individual scan.
+    pub(crate) fn scan_registered_file(&self, source: &RegisteredPath) -> Result<Entry> {
+        let scan = self
+            .source_scan_root(Some(source))?
+            .context("file scan requires a registered source")?;
+        let expected = scan
+            .expected_leaf
+            .as_ref()
+            .filter(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
+            .context("file scan requires an exact regular file selection")?;
+        let (_, entry) =
+            crate::scan::read_selected_root(&scan.root, &scan.relative, Some(expected))?;
+        Ok(entry)
+    }
+
     /// A destination mutation needs an authority before it may touch the
     /// filesystem: the directory a control connection registered with
     /// `AnchorDestination`, the registered root a destination worker was
@@ -2180,6 +2202,7 @@ impl FsOps {
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
                 | Request::TrySnapshot { .. }
+                | Request::TrySnapshotAhead { .. }
                 | Request::PublishSnapshot { .. }
                 | Request::WriteRange { .. }
                 | Request::WriteSparseRange { .. }
@@ -2482,6 +2505,7 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
+            Request::ScanFiles(_) => bail!("file scans require a source session"),
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
                 for path in paths {
@@ -2526,6 +2550,7 @@ impl FsOps {
             | Request::HashAndHold { path, .. }
             | Request::FinishBasis { path, .. }
             | Request::TrySnapshot { path, .. }
+            | Request::TrySnapshotAhead { path, .. }
             | Request::PublishSnapshot { path, .. }
             | Request::SeedBasis { path, .. }
             | Request::StageBasis { path, .. }
@@ -2657,7 +2682,7 @@ impl FsOps {
     /// Close the oldest cached descriptor if the cache is full, before
     /// another is opened for it.
     fn make_cache_room(&mut self) {
-        if self.fds.len() >= FD_CACHE_MAX {
+        if self.fds.len() + self.snapshot_links.len() >= FD_CACHE_MAX {
             let victim = self.fd_order.remove(0);
             self.fds.remove(&victim);
         }
@@ -3146,7 +3171,7 @@ impl FsOps {
     /// its parent's Mkdir in the same batch. Creations in a wave share each
     /// directory between at most two threads. A short phase runs on this
     /// thread unless its operations reach a network filesystem.
-    pub fn apply(&mut self, ops: &[Op]) -> Vec<Option<WireError>> {
+    pub fn apply(&mut self, ops: &[Op]) -> Vec<ApplyResult> {
         if ops
             .iter()
             .all(|op| matches!(op, Op::Unlink { .. } | Op::Rmdir { .. }))
@@ -3169,19 +3194,23 @@ impl FsOps {
                     Vec::new()
                 };
             let selected = apply::selected_removals(ops, self.destination_scope());
-            let results: Vec<Option<WireError>> = self
+            let results: Vec<ApplyResult> = self
                 .deletions
                 .get_or_insert_with(Default::default)
                 .run(selected)
                 .map(|results| {
                     results
                         .into_iter()
-                        .map(|result| result.err().as_ref().map(wire_error))
+                        .map(|result| {
+                            result
+                                .map(|()| Applied::Done)
+                                .map_err(|error| wire_error(&error))
+                        })
                         .collect()
                 })
-                .unwrap_or_else(|error| (0..ops.len()).map(|_| Some(wire_error(&error))).collect());
+                .unwrap_or_else(|error| vec![Err(wire_error(&error)); ops.len()]);
             for (identity, result) in removed_identities.iter().zip(&results) {
-                if let (Some(identity), None) = (identity, result) {
+                if let (Some(identity), Ok(_)) = (identity, result) {
                     self.receiver_directories.forget_widened(*identity);
                 }
             }
@@ -3223,7 +3252,7 @@ impl FsOps {
         let owned = self.owned.as_deref();
         let scope = self.destination_scope();
         let lookups = self.planning_lookups.as_deref();
-        let mut out: Vec<Option<WireError>> = vec![None; ops.len()];
+        let mut out = vec![Ok(Applied::Done); ops.len()];
         // A directory this request creates and then gives a group starts
         // private when its starting group may differ, so that group cannot
         // open it, and list what is created in it, before the change. Its
@@ -3292,9 +3321,13 @@ impl FsOps {
                         }
                     })
                 }
-                _ => apply_one(op, scope, (owned, made)),
+                _ => {
+                    return apply_one(op, scope, (owned, made)).map_err(|error| wire_error(&error))
+                }
             };
-            result.err().as_ref().map(wire_error)
+            result
+                .map(|()| Applied::Done)
+                .map_err(|error| wire_error(&error))
         };
         let gres = parallel_map_from(minimum, &guarded_idx, |&i| create(&ops[i]));
         for (i, r) in guarded_idx.iter().zip(gres) {
@@ -3305,7 +3338,7 @@ impl FsOps {
         // there were meant for the new object. Other operations go ahead.
         let failed: Vec<&[u8]> = guarded_idx
             .iter()
-            .filter(|&&i| out[i].is_some())
+            .filter(|&&i| out[i].is_err())
             .map(|&i| op_path(&ops[i]))
             .collect();
         let under_failed = |i: usize| {
@@ -3315,11 +3348,11 @@ impl FsOps {
                     || (path.starts_with(failed) && path.get(failed.len()) == Some(&b'/'))
             })
         };
-        let skip = |indices: &[usize], out: &mut [Option<WireError>]| -> Vec<usize> {
+        let skip = |indices: &[usize], out: &mut [ApplyResult]| -> Vec<usize> {
             let (skipped, run): (Vec<usize>, Vec<usize>) =
                 indices.iter().partition(|&&i| under_failed(i));
             for i in skipped {
-                out[i] = Some(WireError::from(
+                out[i] = Err(WireError::from(
                     "operation skipped because the no-replace creation it depends on failed",
                 ));
             }
@@ -3348,10 +3381,8 @@ impl FsOps {
                 _ => None,
             };
             result
-                .and(opened.unwrap_or(Ok(())))
-                .err()
-                .as_ref()
-                .map(wire_error)
+                .and_then(|applied| opened.unwrap_or(Ok(())).map(|()| applied))
+                .map_err(|error| wire_error(&error))
         });
         for (i, r) in meta_idx.iter().zip(mres) {
             out[*i] = r;
@@ -3623,6 +3654,8 @@ fn lookup_with_parent(
 
 const PAR_THREADS: usize = 32;
 const PAR_MIN: usize = 32;
+/// Largest registered stat request that stays on the calling thread.
+pub(crate) const SERIAL_STAT_LIMIT: usize = PAR_MIN - 1;
 /// Destination entries remembered as on or off a network filesystem before
 /// the record starts over.
 const NETWORK_ENTRIES_MAX: usize = 4096;

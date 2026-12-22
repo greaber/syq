@@ -17,6 +17,7 @@ use super::{
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
     local::{self, Destination, Source},
+    report::{self, MatchBasis, Outcome},
     state::State,
     tuning::HELD_UPLOAD_LIMIT,
     Options,
@@ -26,6 +27,7 @@ use crate::{
     hashing::{Digest, HashAlgorithm},
     progress::Progress,
     rooted::{RelativePath, Root},
+    transfer::CopyProblem,
 };
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
@@ -47,12 +49,44 @@ use std::{
 use tokio::{io::AsyncReadExt, sync::Mutex};
 
 type DirectoryMetadata = Arc<Directories>;
-/// A marker's path, metadata, the mode of a directory it found, and its
-/// mapping overrides.
-type MarkerMetadata = (String, Metadata, Option<u32>, crate::mapping::Metadata);
+struct MarkerMetadata {
+    path: String,
+    meta: Metadata,
+    original: Option<local::OriginalDirectory>,
+    explicit: crate::mapping::Metadata,
+    /// An existing directory's metadata update is only complete after
+    /// finalization. Retain the source key for its verbose line.
+    update_source: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryTime {
+    identity: (u64, u64),
+    mtime: (i64, u32),
+}
+
+impl From<crate::rooted::RootMetadata> for DirectoryTime {
+    fn from(m: crate::rooted::RootMetadata) -> Self {
+        Self {
+            identity: (m.dev, m.ino),
+            mtime: (m.mtime, m.mtime_nsec),
+        }
+    }
+}
+
+impl DirectoryTime {
+    fn for_directory(&self, current: crate::rooted::RootMetadata) -> Option<(i64, u32)> {
+        (self.identity == (current.dev, current.ino)).then_some(self.mtime)
+    }
+}
 
 /// The directories of one download.
 struct Directories {
+    /// Only for reporting a requested marker time. A child write can
+    /// populate this even when no pruning took place.
+    original_times: HashMap<Vec<u8>, OnceLock<Option<DirectoryTime>>>,
+    /// For --copy-if, only the parents of successful early deletions.
+    pruned_times: OnceLock<HashMap<Vec<u8>, DirectoryTime>>,
     /// Marker metadata, applied once the descendants are written.
     metadata: Mutex<Vec<MarkerMetadata>>,
     /// Planned directory markers. A marker's metadata reaches its directory
@@ -65,18 +99,73 @@ struct Directories {
 }
 
 impl Directories {
-    fn new(plan: &[Download]) -> Result<Self> {
+    fn new(plan: &[Download], args: &Args, report: bool) -> Result<Self> {
         let mut markers = HashSet::new();
+        let mut original_times = HashMap::new();
         for job in plan.iter().filter(|job| job.kind == ObjectKind::Dir) {
+            if !args.dry_run
+                && report
+                && (args.copy_policy.copy_mtime_metadata
+                    || job.metadata().is_some_and(|m| m.mtime.is_some()))
+            {
+                original_times.insert(job.path.as_bytes().to_vec(), OnceLock::new());
+            }
             if !job.path.is_empty() {
                 markers.insert(directory_key(&RelativePath::new(job.path.as_bytes())?));
             }
         }
         Ok(Self {
+            original_times,
+            pruned_times: OnceLock::new(),
             metadata: Mutex::new(Vec::new()),
             markers,
             created: Default::default(),
         })
+    }
+
+    /// Reuse the directory lookup from the prune walk or the marker itself.
+    /// Early pruning may be the first operation to change a directory.
+    fn observe_time(&self, path: &[u8], current: crate::rooted::RootMetadata) -> (i64, u32) {
+        self.original_times
+            .get(path)
+            .and_then(|first| first.get_or_init(|| Some(current.into())).as_ref())
+            .and_then(|saved| saved.for_directory(current))
+            .unwrap_or((current.mtime, current.mtime_nsec))
+    }
+
+    fn time_before_pruning(
+        &self,
+        path: &[u8],
+        current: crate::rooted::RootMetadata,
+    ) -> Option<(i64, u32)> {
+        self.pruned_times.get()?.get(path)?.for_directory(current)
+    }
+
+    /// A mapping or a concurrent job may write a child before its marker
+    /// runs. Only then take one local observation per unobserved ancestor.
+    /// A display lookup cannot fail the copy.
+    fn before_write(&self, root: &Root, path: &RelativePath) {
+        if self.original_times.is_empty() || path.is_empty() {
+            return;
+        }
+        let bytes = path.as_bytes();
+        for end in std::iter::once(0).chain(
+            bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b == b'/').then_some(i)),
+        ) {
+            let parent = &bytes[..end];
+            if let Some(first) = self.original_times.get(parent) {
+                first.get_or_init(|| {
+                    let relative = RelativePath::new(parent).ok()?;
+                    root.metadata(&relative)
+                        .ok()
+                        .filter(|m| m.is_dir())
+                        .map(Into::into)
+                });
+            }
+        }
     }
 
     /// The creation mode for a missing directory at `path`.
@@ -93,6 +182,7 @@ impl Directories {
     }
 
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
+        self.before_write(root, path);
         root.create_missing_parents_with(path, &mut |parent| self.creation_mode(parent))
     }
 }
@@ -132,9 +222,6 @@ pub(super) struct Engine {
     /// What new downloaded files' directories let them have.
     file_permissions: std::sync::Mutex<local::CreationPermissions>,
     outage: Arc<super::outage::Outage>,
-    /// Destinations a preview found unchanged that the copy would replace
-    /// to change their metadata (`replace_from_local`), for their reason.
-    metadata_replacements: std::sync::Mutex<std::collections::HashSet<String>>,
     /// For a copy between two prefixes, the source service, with its own
     /// client, request limit and outage stop.
     source: Option<cross_copy::Source>,
@@ -231,8 +318,7 @@ impl UploadState {
     }
 }
 enum UploadPreparation {
-    Skipped,
-    Preview(u64),
+    Finished(Outcome),
     Ready(Box<PreparedUpload>),
 }
 struct PreparedUpload {
@@ -300,6 +386,10 @@ impl DestinationListing {
 }
 
 impl Engine {
+    fn display(&self) -> &super::CopyDisplay {
+        self.progress.object_copy.as_deref().unwrap()
+    }
+
     /// The prefixes under which an upload's destination keys lie. A copy
     /// another machine signs for lists only what that machine's signatures
     /// cover (`authorization::upload_roots`); a named file there has no
@@ -420,7 +510,6 @@ impl Engine {
             first_upload_checksum_head: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
-            metadata_replacements: Default::default(),
             copy_tagging_unsupported: Default::default(),
             outage,
             source,
@@ -510,6 +599,9 @@ impl Engine {
                         .filter_map(|s| s.metadata.map(|m| (s.key.as_bytes().to_vec(), m))),
                 );
             }
+            if single_object == Some(false) {
+                self.display().directory.store(true, Relaxed);
+            }
             self.check_upload_placement(single_object).await?;
             self.discover_destination(&mut plan, &prune.scopes, |source| {
                 source.key.as_str().into()
@@ -583,8 +675,7 @@ impl Engine {
                 let workers =
                     self.object_workers(prepared.iter().map(|(_, _, _, _, work)| match work {
                         UploadPreparation::Ready(work) => work.size,
-                        UploadPreparation::Preview(n) => *n,
-                        UploadPreparation::Skipped => 0,
+                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
                     }))?;
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
@@ -651,6 +742,7 @@ impl Engine {
                 )?;
             }
             let destination = Arc::new(Destination::open(&self.args)?);
+            let _ = self.display().local_prefix.set(destination.prefix.clone());
             let DownloadPlan {
                 jobs: mut plan,
                 mut prune,
@@ -665,12 +757,13 @@ impl Engine {
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(true, Relaxed);
-            let directories = Arc::new(Directories::new(&plan)?);
+            let report = !self.args.quiet || self.progress.results_writer().is_some();
+            let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
             // A contents source fills the destination directory itself.
-            let fills_destination = self.args.mapping.path.is_none()
+            let fills_destination = self.args.mapping.input.is_none()
                 && self.args.native.locations[..self.args.native.locations.len() - 1]
                     .iter()
                     .any(Location::copies_contents);
@@ -685,11 +778,20 @@ impl Engine {
                     directory_access.prepare(&destination, &plan)?;
                     self.prune(
                         std::mem::take(&mut prune),
-                        Some((&destination, &mut directory_access)),
+                        Some((&destination, &mut directory_access, &directories)),
                     )
                     .await?;
                 }
                 let mut service_times = service_times.into_iter();
+                let local_limit = if let [job] = &plan[..] {
+                    #[cfg(target_os = "linux")]
+                    let memory = crate::resources::Capacity::initial_memory();
+                    #[cfg(not(target_os = "linux"))]
+                    let memory = u64::MAX;
+                    self.local_download_limit(job.size, memory)
+                } else {
+                    None
+                };
                 parallel(plan, workers, |mut job| {
                     let service_time = service_times.next().flatten();
                     let engine = self.clone();
@@ -703,7 +805,10 @@ impl Engine {
                         engine.check_cancelled()?;
                         let result = match prepared {
                             Ok(()) => {
-                                match engine.download(&mut job, &dst, dirs, service_time).await {
+                                match engine
+                                    .download(&mut job, &dst, dirs, service_time, local_limit)
+                                    .await
+                                {
                                     Err(error) => Err(engine.archive_error(&job.key, error).await),
                                     result => result,
                                 }
@@ -759,8 +864,11 @@ impl Engine {
                     "copy finalization",
                 )?;
                 if !self.args.copy_policy.prune_before {
-                    self.prune(prune, Some((&destination, &mut directory_access)))
-                        .await?;
+                    self.prune(
+                        prune,
+                        Some((&destination, &mut directory_access, &directories)),
+                    )
+                    .await?;
                 }
                 Ok::<_, anyhow::Error>(())
             }
@@ -799,10 +907,10 @@ impl Engine {
                 .metadata
                 .lock()
                 .await
-                .iter()
-                .map(|(path, meta, mode, explicit)| {
-                    let path = directory_key(&RelativePath::new(path.as_bytes())?);
-                    Ok((path, Some((meta.clone(), *mode, *explicit))))
+                .drain(..)
+                .map(|marker| {
+                    let path = directory_key(&RelativePath::new(marker.path.as_bytes())?);
+                    Ok((path, Some(marker)))
                 })
                 .collect::<Result<_>>()?
         };
@@ -838,17 +946,31 @@ impl Engine {
                         "directory {label} changed before restoring permissions"
                     );
                 }
-                if let Some((meta, mode, explicit)) = &metadata {
-                    local::apply_directory_metadata(
+                if let Some(marker) = &metadata {
+                    // Compare against the mode before temporary write access.
+                    let change = local::apply_directory_metadata(
                         &destination.root,
                         &relative,
-                        meta,
+                        &marker.meta,
                         &self.args,
-                        *explicit,
-                        mode.is_none(),
+                        marker.explicit,
+                        marker.original.map(|original| local::OriginalDirectory {
+                            mode: saved.map_or(original.mode, |s| s.mode),
+                            ..original
+                        }),
                         &mut creation,
                     )
                     .with_context(|| format!("set metadata of directory {label}"))?;
+                    if let Some(key) = &marker.update_source {
+                        self.display().settled(
+                            &self.args,
+                            &self.progress,
+                            key.as_bytes(),
+                            &marker.path,
+                            ObjectKind::Dir,
+                            Outcome::directory(change),
+                        );
+                    }
                 } else if saved.is_none() {
                     (|| {
                         let directory = destination.root.open_directory(&relative)?;
@@ -865,7 +987,7 @@ impl Engine {
             let explicit_mode_applied = result.is_ok()
                 && metadata
                     .as_ref()
-                    .is_some_and(|(_, _, explicit)| self.args.perms || explicit.mode.is_some());
+                    .is_some_and(|marker| self.args.perms || marker.explicit.mode.is_some());
             if !explicit_mode_applied {
                 if let Some(saved) = saved {
                     if let Err(error) = crate::fsops::restore_directory_mode(
@@ -886,12 +1008,13 @@ impl Engine {
         }
         first_error.map_or(Ok(()), Err)
     }
+
     fn settle(
         &self,
         src: &[u8],
         dst: &str,
         kind: ObjectKind,
-        result: &Result<Option<u64>>,
+        result: &Result<Outcome>,
         expected: Option<&Digest>,
     ) {
         self.settle_mapped(src, dst, kind, result, expected, None);
@@ -904,7 +1027,7 @@ impl Engine {
         src: &[u8],
         dst: &str,
         kind: ObjectKind,
-        result: &Result<Option<u64>>,
+        result: &Result<Outcome>,
         expected: Option<&Digest>,
         metadata: Option<&crate::mapping::Metadata>,
     ) {
@@ -913,7 +1036,40 @@ impl Engine {
             ObjectKind::Symlink => "create_symlink",
             ObjectKind::File => "transfer_file",
         };
-        match result {
+        let record = result.as_ref().map(|&outcome| {
+            self.display()
+                .settled(&self.args, &self.progress, src, dst, kind, outcome);
+            let bytes = outcome.record_bytes();
+            // Trace the decision itself. Repairs on a matched download
+            // have no live operation record, but are still part of the plan.
+            if self.args.dry_run {
+                if let Some(writer) = self.progress.results_writer() {
+                    let reason = match outcome {
+                        Outcome::Copied(_) => "content_differs",
+                        Outcome::Metadata(_)
+                        | Outcome::ConditionalGroup(_)
+                        | Outcome::ReplaceLocally(_)
+                        | Outcome::ReplaceByDownload(_) => "metadata_differs",
+                        Outcome::Matched(_)
+                        | Outcome::Skipped(_)
+                        | Outcome::ExistingDirectory
+                        | Outcome::OwnershipKept(_)
+                        | Outcome::PendingDirectoryMetadata => return bytes,
+                    };
+                    writer.emit_trace(&crate::results::TraceRecord {
+                        action,
+                        src: Some(src),
+                        dst: dst.as_bytes(),
+                        kind: kind.as_str(),
+                        bytes,
+                        reason,
+                        ownership_conditional: matches!(outcome, Outcome::ConditionalGroup(_)),
+                    });
+                }
+            }
+            bytes
+        });
+        match &record {
             Ok(Some(bytes)) => {
                 if kind == ObjectKind::File {
                     self.progress.files_done.fetch_add(1, Relaxed);
@@ -924,33 +1080,8 @@ impl Engine {
                         self.progress.symlinks_created.fetch_add(1, Relaxed);
                     }
                 }
-                if self.args.verbose > 0 {
-                    self.progress.println(&format!(
-                        "{} {}",
-                        if self.args.dry_run {
-                            "would copy"
-                        } else {
-                            "copied"
-                        },
-                        crate::output::display_name(dst.as_bytes())
-                    ));
-                }
-                if let Some(writer) = self.progress.results_writer() {
-                    if self.args.dry_run {
-                        let reason = if self.metadata_replacements.lock().unwrap().contains(dst) {
-                            "metadata_differs"
-                        } else {
-                            "content_differs"
-                        };
-                        writer.emit_trace(&crate::results::TraceRecord {
-                            action,
-                            src: Some(src),
-                            dst: dst.as_bytes(),
-                            kind: kind.as_str(),
-                            bytes: Some(*bytes),
-                            reason,
-                        });
-                    } else {
+                if !self.args.dry_run {
+                    if let Some(writer) = self.progress.results_writer() {
                         writer.emit_operation_mapped(
                             &crate::results::OperationRecord {
                                 action,
@@ -980,11 +1111,17 @@ impl Engine {
             // and are copied again by the rerun it asks for.
             Err(_) if self.cancelled.load(Relaxed) => {}
             Err(error) => {
+                report::explain_error(&self.args, error);
                 let message = format!(
                     "S3 {}: {error:#}",
                     crate::output::display_name(dst.as_bytes())
                 );
-                self.progress.error(&message);
+                let (class, retryable, os_kind) = match failure_details(error) {
+                    Some((class, retryable, os_kind)) => (class, Some(retryable), os_kind),
+                    None => ("transport", None, None),
+                };
+                self.progress
+                    .error_classified(&message, Some(class), os_kind);
                 if let Some(writer) = self.progress.results_writer() {
                     writer.emit_operation_mapped(
                         &crate::results::OperationRecord {
@@ -995,9 +1132,9 @@ impl Engine {
                             disposition: "failed",
                             bytes: None,
                             attempts: None,
-                            retryable: None,
-                            class: Some("transport"),
-                            os_kind: None,
+                            retryable,
+                            class: Some(class),
+                            os_kind,
                             message: Some(&message),
                         },
                         expected,
@@ -1392,15 +1529,16 @@ impl Engine {
             &aws_sdk_s3::operation::head_object::HeadObjectOutput,
         ),
         refresh_head: bool,
+        basis: MatchBasis,
     ) -> Result<UploadPreparation> {
         let size = object.size;
         if self.upload_requested_metadata_matches(&source, object) {
             self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::Matched(basis)));
         }
         if self.args.dry_run {
             self.progress.add_bytes(size);
-            return Ok(UploadPreparation::Preview(size));
+            return Ok(UploadPreparation::Finished(Outcome::Metadata(Some(size))));
         }
         let desired = source.metadata(None);
         let flags =
@@ -1424,7 +1562,7 @@ impl Engine {
             );
             if self.upload_requested_metadata_matches(&source, &current) {
                 self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-                return Ok(UploadPreparation::Skipped);
+                return Ok(UploadPreparation::Finished(Outcome::Matched(basis)));
             }
             (&current, &refreshed)
         } else {
@@ -1540,7 +1678,9 @@ impl Engine {
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::existence_skip(
+                &self.args,
+            )));
         }
         let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
@@ -1568,7 +1708,9 @@ impl Engine {
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::existence_skip(
+                &self.args,
+            )));
         }
         if self.args.selection.expressions.update.is_some()
             && !self.args.selection.expressions.permits(
@@ -1581,15 +1723,19 @@ impl Engine {
                 self.expression_destination_path(&source.key),
             )?
         {
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::Skipped(
+                "copy condition not met",
+            )));
         }
 
         anyhow::ensure!(
             source.kind() == ObjectKind::Dir
                 || existing.is_none()
                 || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
-            "destination already exists: {} (--if-exists=error)",
-            source.key
+            CopyProblem::Conflict(format!(
+                "destination already exists: {} (--if-exists=error)",
+                source.key
+            ))
         );
         if self.args.update
             && source.kind() != ObjectKind::Dir
@@ -1601,7 +1747,9 @@ impl Engine {
                 time > (source.meta.mtime, source.meta.mtime_nsec)
             })
         {
-            return Ok(UploadPreparation::Skipped);
+            return Ok(UploadPreparation::Finished(Outcome::Skipped(
+                "destination is newer",
+            )));
         }
         let size = if source.kind() == ObjectKind::Dir {
             0
@@ -1616,8 +1764,10 @@ impl Engine {
                 || existing
                     .as_ref()
                     .is_some_and(|o| o.kind() == source.kind() && o.size == size),
-            "destination contents differ: {} (--if-exists=error-if-different)",
-            source.key
+            CopyProblem::Conflict(format!(
+                "destination contents differ: {} (--if-exists=error-if-different)",
+                source.key
+            ))
         );
         let requested_algorithm = expected_hash.map(|d| d.algorithm).or_else(|| {
             if self.args.hashing.transfer_integrity {
@@ -1628,6 +1778,7 @@ impl Engine {
                 None
             }
         });
+        let mut basis = MatchBasis::quick(source.kind(), self.args.copy_policy.compare);
         if requested_algorithm.is_none()
             && existing
                 .as_ref()
@@ -1645,6 +1796,7 @@ impl Engine {
                     source,
                     (existing.as_ref().unwrap(), head.as_ref().unwrap()),
                     false,
+                    basis,
                 )
                 .await;
         }
@@ -1761,7 +1913,9 @@ impl Engine {
         } = hashes;
         if let Some(expected) = expected_hash {
             if !whole_digest.eq_ignore_ascii_case(&expected.value) {
-                bail!("source does not match expected hash");
+                bail!(CopyProblem::Conflict(
+                    "source does not match expected hash".into()
+                ));
             }
         }
         let store_hash = source.kind() != ObjectKind::Dir || requested_algorithm.is_some();
@@ -1789,9 +1943,11 @@ impl Engine {
                     },
                 };
                 same_contents = source_hash.eq_ignore_ascii_case(&destination_hash);
+                basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
         }
         if same_contents && expected_hash.is_some() {
+            basis = MatchBasis::Hash;
             same_contents = self
                 .verify_expected_remote(existing.as_ref().unwrap(), expected_hash)
                 .await
@@ -1799,8 +1955,10 @@ impl Engine {
         }
         anyhow::ensure!(
             !protected_existing || same_contents,
-            "destination contents differ: {} (--if-exists=error-if-different)",
-            source.key
+            CopyProblem::Conflict(format!(
+                "destination contents differ: {} (--if-exists=error-if-different)",
+                source.key
+            ))
         );
         if same_contents {
             return self
@@ -1808,12 +1966,13 @@ impl Engine {
                     source,
                     (existing.as_ref().unwrap(), head.as_ref().unwrap()),
                     true,
+                    basis,
                 )
                 .await;
         }
         if self.args.dry_run {
             self.progress.add_bytes(size);
-            return Ok(UploadPreparation::Preview(size));
+            return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
         let must_be_new = self.args.ignore_existing
             || self.args.native.target_existence == Existence::New
@@ -1841,15 +2000,14 @@ impl Engine {
         Ok(UploadPreparation::Ready(Box::new(prepared)))
     }
 
-    async fn upload(self: &Arc<Self>, source: Source, listed: Listed) -> Result<Option<u64>> {
+    async fn upload(self: &Arc<Self>, source: Source, listed: Listed) -> Result<Outcome> {
         let prepared = self.prepare_upload(source, listed).await?;
         self.execute_upload(prepared).await
     }
 
-    async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Option<u64>> {
+    async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Outcome> {
         let prepared = match prepared {
-            UploadPreparation::Skipped => return Ok(None),
-            UploadPreparation::Preview(size) => return Ok(Some(size)),
+            UploadPreparation::Finished(outcome) => return Ok(outcome),
             UploadPreparation::Ready(prepared) => *prepared,
         };
         if let Some(update) = &prepared.metadata_update {
@@ -1870,7 +2028,7 @@ impl Engine {
             self.progress
                 .bytes_unchanged
                 .fetch_add(prepared.size, Relaxed);
-            return Ok(Some(0));
+            return Ok(Outcome::Metadata(Some(0)));
         }
         let PreparedUpload {
             source,
@@ -1923,8 +2081,7 @@ impl Engine {
                     },
                 )
                 .await?
-                .map_err(|e| e.into_service_error())
-                .context("S3 PUT failed")?;
+                .map_err(client::put_error)?;
             slot.completed(size);
             self.progress.add_bytes(size);
         } else {
@@ -2047,7 +2204,7 @@ impl Engine {
                                     },
                                 )
                                 .await?
-                                .map_err(|e| e.into_service_error())
+                                .map_err(|e| client::request_error("S3 UploadPart", e))
                                 .context("upload part; rerun the command to resume")?;
                             let etag = output.e_tag().context("S3 part omitted ETag")?;
                             if !algorithm.is_sha256() {
@@ -2116,7 +2273,7 @@ impl Engine {
                     .config_override(super::client::long_response_timeouts())
                     .send()
                     .await
-                    .map_err(|e| e.into_service_error())
+                    .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                     .context("complete multipart upload; rerun the command to recover")?;
                 Ok(())
             }
@@ -2131,7 +2288,7 @@ impl Engine {
         if source.kind() == ObjectKind::File {
             source.open()?;
         }
-        Ok(Some(size))
+        Ok(Outcome::Copied(size))
     }
     async fn abort_unrecorded_preparation(&self, prepared: &PreparedUpload) {
         if let Some(update) = &prepared.metadata_update {
@@ -2199,7 +2356,7 @@ impl Engine {
                             .raw_response()
                             .is_some_and(|r| r.status().as_u16() == 404) => {}
                     Err(error) => {
-                        return Err(error.into_service_error())
+                        return Err(client::request_error("S3 AbortMultipartUpload", error))
                             .context("abort obsolete multipart upload")
                     }
                 }
@@ -2251,7 +2408,10 @@ impl Engine {
                         state.clear()?;
                         break;
                     }
-                    Err(e) => return Err(e.into_service_error()).context("list uploaded parts"),
+                    Err(e) => {
+                        return Err(client::request_error("S3 ListParts", e))
+                            .context("list uploaded parts")
+                    }
                 }
             }
         }
@@ -2271,7 +2431,7 @@ impl Engine {
                 )
                 .send()
                 .await
-                .map_err(|e| e.into_service_error())
+                .map_err(|e| client::request_error("S3 CreateMultipartUpload", e))
                 .context("create multipart upload")?;
             let record = UploadState {
                 schema: algorithm.schema(),
@@ -2290,7 +2450,7 @@ impl Engine {
                     .upload_id(&record.upload_id)
                     .send()
                     .await
-                    .map_err(|e| e.into_service_error())
+                    .map_err(|e| client::request_error("S3 AbortMultipartUpload", e))
                     .context("recovery record could not be saved and aborting the upload failed")?;
                 return Err(error);
             }
@@ -2314,7 +2474,7 @@ impl Engine {
                 .or(self.args.native.source_cwd.as_deref())
                 .unwrap_or(b"."),
         )?;
-        let manifest = if self.args.mapping.path.is_some() {
+        let manifest = if self.args.mapping.input.is_some() {
             Some(match self.args.mapping.parsed.clone() {
                 Some(parsed) => parsed,
                 None => {
@@ -2362,7 +2522,7 @@ impl Engine {
                     entry.metadata,
                 ))
             });
-        let locations = &self.args.native.locations[..if self.args.mapping.path.is_some() {
+        let locations = &self.args.native.locations[..if self.args.mapping.input.is_some() {
             0
         } else {
             count
@@ -2412,7 +2572,7 @@ impl Engine {
             .map(|selector| async move {
                 self.check_cancelled()?;
                 let selector = selector?;
-                let prefix = self.args.mapping.path.is_none()
+                let prefix = self.args.mapping.input.is_none()
                     && matches!(
                         selector.2,
                         SourceSelection::Contents | SourceSelection::Directory
@@ -2425,7 +2585,7 @@ impl Engine {
                     let ask_checksums =
                         !self.options.route.between_buckets() && self.uses_provider_checksums();
                     let mut source = self.source_head(&selector.0, ask_checksums).await?;
-                    if source.is_none() && self.args.mapping.path.is_some() {
+                    if source.is_none() && self.args.mapping.input.is_some() {
                         source = self.source_head(&format!("{}/", selector.0), false).await?;
                     }
                     if self.options.route.between_buckets() {
@@ -2460,20 +2620,20 @@ impl Engine {
                 format!("{key}/")
             };
             let exact = async {
-                let exact = if !key.is_empty() && directory && self.args.mapping.path.is_none() {
+                let exact = if !key.is_empty() && directory && self.args.mapping.input.is_none() {
                     client::head(self.source_client(), source_bucket, &key).await?
                 } else {
                     exact
                 };
-                if exact.is_some() && directory && self.args.mapping.path.is_none() {
-                    bail!("S3 selector requires a prefix but an object exists at {key:?}");
+                if exact.is_some() && directory && self.args.mapping.input.is_none() {
+                    return Err(report::ObjectAtPrefix(key.clone()).into());
                 }
                 Ok::<_, anyhow::Error>(exact)
             };
             // Explicit prefix selectors need both reads. Start the listing
             // while checking for a conflicting object, but validate both
             // results before any file transfer or publication can begin.
-            let (exact, listed) = if directory && self.args.mapping.path.is_none() {
+            let (exact, listed) = if directory && self.args.mapping.input.is_none() {
                 let (exact, listed) = tokio::try_join!(
                     exact,
                     client::list_with_times(
@@ -2490,7 +2650,10 @@ impl Engine {
             } else {
                 (exact.await?, None)
             };
-            let from_listing = self.args.mapping.path.is_none() && exact.is_none();
+            let from_listing = self.args.mapping.input.is_none() && exact.is_none();
+            if from_listing && selection != SourceSelection::File {
+                self.display().directory.store(true, Relaxed);
+            }
             selector_count += 1;
             if selector_count == 1
                 && !contents
@@ -2501,21 +2664,28 @@ impl Engine {
             {
                 first_exact_non_dir = true;
             }
-            if self.args.mapping.path.is_some() {
+            if self.args.mapping.input.is_some() {
                 // Mapping entries name individual objects. A directory entry
                 // copies its marker, while explicit child entries copy children.
-                let object = exact
-                    .as_ref()
-                    .context("S3 mapping source object or directory marker is missing")?;
+                let object = exact.as_ref().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "S3 mapping source object or directory marker is missing",
+                    )
+                })?;
                 if declared_kind
                     .map(str::parse::<ObjectKind>)
                     .transpose()?
                     .is_some_and(|kind| kind != object.kind())
                 {
-                    bail!("S3 source type does not match mapping");
+                    bail!(CopyProblem::Conflict(
+                        "S3 source type does not match mapping".into()
+                    ));
                 }
                 if expected_hash.is_some() && object.kind() != ObjectKind::File {
-                    bail!("an expected hash requires a regular file");
+                    bail!(CopyProblem::Conflict(
+                        "an expected hash requires a regular file".into()
+                    ));
                 }
             }
             if self.options.source_version.is_some() && exact.is_none() {
@@ -2656,7 +2826,7 @@ impl Engine {
                         service_time,
                         read: source_object.as_ref(),
                     },
-                    if self.args.mapping.path.is_some() {
+                    if self.args.mapping.input.is_some() {
                         selection::Named::Mapping { base: &base }
                     } else {
                         selection::Named::Selector {
@@ -2846,7 +3016,8 @@ impl Engine {
         destination: &Destination,
         directories: DirectoryMetadata,
         service_time: Option<(i64, u32)>,
-    ) -> Result<Option<u64>> {
+        local_limit: Option<usize>,
+    ) -> Result<Outcome> {
         let known_source = job.source_object.as_deref().map(Object::expression_file);
         let source_facts = known_source.as_ref().map_or(
             crate::expression::Facts::S3Listing {
@@ -2862,9 +3033,15 @@ impl Engine {
             .expressions
             .selects_known(source_facts, job.expression_path.as_bytes())?;
         if selected == Some(false) {
-            return Ok(None);
+            return Ok(Outcome::Skipped("filtered out"));
         }
-        let part_size = self.part_size(job.size);
+        let layout = |size| {
+            let part = local_limit
+                .and_then(|_| self.balanced_part(size))
+                .unwrap_or_else(|| self.part_size(size));
+            (part, self.download_range_size(size, part))
+        };
+        let (part_size, range_size) = layout(job.size);
         let expected_hash = job.mapping.as_ref().and_then(|m| m.expected_hash.as_ref());
         let requires_regular_file = expected_hash.is_some();
         let expected_hash = expected_hash.filter(|_| !self.args.dry_run);
@@ -2890,15 +3067,28 @@ impl Engine {
         } else {
             existing
         };
+        let original_directory =
+            existing
+                .filter(|m| m.is_dir())
+                .map(|m| local::OriginalDirectory {
+                    mode: m.mode & 0o7777,
+                    mtime: directories.observe_time(path.as_bytes(), m),
+                });
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
-            return Ok(None);
+            return Ok(Outcome::existence_skip(&self.args));
         }
         let destination_file = || -> Result<crate::expression::File<'static>> {
             let mut file = existing
                 .map(crate::expression::file_from_root)
                 .unwrap_or_default();
+            if let Some(time) = existing
+                .filter(|m| m.is_dir())
+                .and_then(|m| directories.time_before_pruning(path.as_bytes(), m))
+            {
+                file.mtime = Some(time);
+            }
             if file.kind == Some(crate::proto::Kind::Symlink) {
                 file.link_target = Some(root.read_link(&path)?.into());
             }
@@ -2921,7 +3111,7 @@ impl Engine {
             None
         };
         if permitted == Some(false) {
-            return Ok(None);
+            return Ok(Outcome::Skipped("copy condition not met"));
         }
         // A fresh file, or an ordinary update with a different listed size,
         // needs the body anyway. Obtain metadata with its first data request.
@@ -2961,7 +3151,9 @@ impl Engine {
                             .as_ref()
                             .and_then(|object| object.version.clone()),
                     )
-                    .set_range((job.size > part_size).then(|| format!("bytes=0-{}", part_size - 1)))
+                    .set_range(
+                        (job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)),
+                    )
                     .send()
                     .await
                     .map_err(client::get_error)?,
@@ -2975,11 +3167,12 @@ impl Engine {
                     .as_deref()
                     .and_then(|object| object.version.as_deref())
             });
-            let object = client::from_get(&job.key, job.size, part_size, expected_version, output)?;
+            let object =
+                client::from_get(&job.key, job.size, range_size, expected_version, output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
-                    "S3 response length, range, or ETag differs"
+                    Permanent("S3 response length, range, or ETag differs".into())
                 );
             }
             object
@@ -2993,7 +3186,19 @@ impl Engine {
             self.source_head(&job.key, ask_checksums)
                 .await?
                 .map(|(object, _)| object)
-                .context("S3 source disappeared after listing")?
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "S3 source disappeared after listing",
+                    )
+                })?
+        };
+        // A HEAD can supersede a stale listing. Balance the actual size
+        // then, but keep the original layout for a latency-only change.
+        let (part_size, range_size) = if object.size != job.size {
+            layout(object.size)
+        } else {
+            (part_size, range_size)
         };
         job.kind = object.kind();
         if self.args.selection.expressions.active() {
@@ -3004,7 +3209,7 @@ impl Engine {
                 .expressions
                 .selects(&source, job.expression_path.as_bytes())?
             {
-                return Ok(None);
+                return Ok(Outcome::Skipped("filtered out"));
             }
             let dest = match observed_destination {
                 Some(file) => file,
@@ -3017,7 +3222,7 @@ impl Engine {
                 &dest,
                 job.expression_destination_path.as_bytes(),
             )? {
-                return Ok(None);
+                return Ok(Outcome::Skipped("copy condition not met"));
             }
         }
         let mut initial = initial.map(|output| output.body);
@@ -3047,24 +3252,44 @@ impl Engine {
             object.kind() == ObjectKind::Dir
                 || existing.is_none()
                 || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
-            "destination already exists: {} (--if-exists=error)",
-            job.path
+            CopyProblem::Conflict(format!(
+                "destination already exists: {} (--if-exists=error)",
+                job.path
+            ))
         );
         if self.args.update
             && object.kind() != ObjectKind::Dir
             && existing.is_some_and(|m| !m.is_dir() && (m.mtime, m.mtime_nsec) > source_time)
         {
-            return Ok(None);
+            return Ok(Outcome::Skipped("destination is newer"));
         }
         if let Some(m) = existing {
             if m.is_dir() != (object.kind() == ObjectKind::Dir) {
-                bail!("refusing to replace a directory with a non-directory or the reverse");
+                bail!(CopyProblem::Conflict(
+                    "refusing to replace a directory with a non-directory or the reverse".into()
+                ));
             }
         }
         if requires_regular_file && object.kind() != ObjectKind::File {
-            bail!("an expected hash requires a regular file");
+            bail!(CopyProblem::Conflict(
+                "an expected hash requires a regular file".into()
+            ));
         }
         if object.kind() == ObjectKind::Dir {
+            let selected = self.args.matching_meta_flags() | explicit.apply_flags();
+            let outcome = match existing {
+                None => Outcome::Copied(0),
+                Some(_) if selected == 0 => Outcome::ExistingDirectory,
+                Some(current) if self.args.dry_run => Outcome::directory(local::metadata_change(
+                    &metadata,
+                    selected,
+                    current.mode,
+                    (current.mtime, current.mtime_nsec),
+                    (current.uid, current.gid),
+                    None,
+                )),
+                Some(_) => Outcome::PendingDirectoryMetadata,
+            };
             if !self.args.dry_run {
                 if existing.is_none() {
                     // Private until finish_directories applies the marker's
@@ -3081,14 +3306,16 @@ impl Engine {
                         Err(e) => return Err(e),
                     }
                 }
-                directories.metadata.lock().await.push((
-                    job.path.clone(),
-                    metadata,
-                    existing.map(|m| m.mode & 0o7777),
+                directories.metadata.lock().await.push(MarkerMetadata {
+                    path: job.path.clone(),
+                    meta: metadata,
+                    original: original_directory,
                     explicit,
-                ));
+                    update_source: matches!(outcome, Outcome::PendingDirectoryMetadata)
+                        .then(|| job.key.clone()),
+                });
             }
-            return Ok(Some(0));
+            return Ok(outcome);
         }
         if object.kind() == ObjectKind::Symlink {
             if object.size > 1024 * 1024 {
@@ -3108,44 +3335,65 @@ impl Engine {
 
             anyhow::ensure!(
                 same || existing.is_none() || !self.args.protects_existing_contents(),
-                "destination contents differ: {} (--if-exists=error-if-different)",
-                job.path
+                CopyProblem::Conflict(format!(
+                    "destination contents differ: {} (--if-exists=error-if-different)",
+                    job.path
+                ))
             );
-            if !self.args.dry_run {
-                directories.create_missing_parents(root, &path)?;
-                // A symlink gets its metadata as it is created, and a later
-                // change of it creates it again.
-                let (meta, flags) = local::symlink_metadata(&metadata, &self.args, explicit, !same);
-                let replacement = match existing {
-                    None => Some(crate::rooted::LeafReplacement::Nothing),
-                    Some(_) if !same => Some(crate::rooted::LeafReplacement::Any),
-                    Some(current) if symlink_metadata_differs(root, current, &meta, flags) => {
-                        Some(crate::rooted::LeafReplacement::Same {
+            // A symlink gets its metadata as it is created, and a later
+            // change of it creates it again.
+            let (meta, flags) = local::symlink_metadata(&metadata, &self.args, explicit, !same);
+            let prepare = crate::fsops::new_symlink_metadata(root, &meta, flags);
+            if let Some(current) = existing.filter(|_| same) {
+                let change = local::symlink_metadata_change(root, current, &metadata, flags);
+                if change == local::MetadataChange::None {
+                    return Ok(Outcome::Matched(MatchBasis::SymlinkTarget));
+                }
+                if change == local::MetadataChange::Updated {
+                    if !self.args.dry_run {
+                        directories.before_write(root, &path);
+                        let replacement = crate::rooted::LeafReplacement::Same {
                             dev: current.dev,
                             ino: current.ino,
-                        })
+                        };
+                        root.publish_symlink(&path, &bytes, replacement, prepare)?;
                     }
-                    Some(_) => None,
-                };
-                if let Some(replacement) = replacement {
-                    root.publish_symlink(
+                    return Ok(Outcome::Metadata(None));
+                }
+                // A new link may inherit a group the user cannot set.
+                // Publish only if the staged link actually got that group.
+                if change == local::MetadataChange::ConditionalGroup {
+                    if self.args.dry_run {
+                        return Ok(Outcome::ConditionalGroup(None));
+                    }
+                    directories.before_write(root, &path);
+                    if root.try_replace_symlink_with_group(
                         &path,
                         &bytes,
-                        replacement,
-                        crate::fsops::new_symlink_metadata(root, &meta, flags),
-                    )?;
+                        (current.dev, current.ino),
+                        meta.gid,
+                        prepare,
+                    )? {
+                        return Ok(Outcome::Metadata(None));
+                    }
                 }
-                if !same {
-                    self.progress.symlinks_created.fetch_add(1, Relaxed);
-                }
+                return Ok(Outcome::OwnershipKept(None));
             }
-            if same {
-                return Ok(None);
+            if !self.args.dry_run {
+                directories.create_missing_parents(root, &path)?;
+                let replacement = if existing.is_some() {
+                    crate::rooted::LeafReplacement::Any
+                } else {
+                    crate::rooted::LeafReplacement::Nothing
+                };
+                root.publish_symlink(&path, &bytes, replacement, prepare)?;
+                self.progress.symlinks_created.fetch_add(1, Relaxed);
             }
             self.progress.add_bytes(bytes.len() as u64);
-            return Ok(Some(bytes.len() as u64));
+            return Ok(Outcome::Copied(bytes.len() as u64));
         }
         let mut unchanged = false;
+        let mut basis = MatchBasis::quick(ObjectKind::File, self.args.copy_policy.compare);
         // The digests the existing file was found to match, and the file
         // as it was before they were computed.
         let mut checked: Option<Hashed> = None;
@@ -3156,7 +3404,11 @@ impl Engine {
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
                 checked = match self.verify_download(root, &path, &object).await {
-                    Ok(checked) => checked,
+                    Ok(Some((hashed, matched_by))) => {
+                        basis = matched_by;
+                        Some(hashed)
+                    }
+                    Ok(None) => None,
                     // An automatic check only saves a download: a file it
                     // cannot read, such as one without read permission, is
                     // replaced instead.
@@ -3168,12 +3420,17 @@ impl Engine {
         }
         anyhow::ensure!(
             unchanged || existing.is_none() || !self.args.protects_existing_contents(),
-            "destination contents differ: {} (--if-exists=error-if-different)",
-            job.path
+            CopyProblem::Conflict(format!(
+                "destination contents differ: {} (--if-exists=error-if-different)",
+                job.path
+            ))
         );
         if unchanged && expected_hash.is_some() {
             match self.verify_expected_local(root, &path, expected_hash).await {
-                Ok(Some(hashed)) => Hashed::add(&mut checked, hashed),
+                Ok(Some(hashed)) => {
+                    basis = MatchBasis::Hash;
+                    Hashed::add(&mut checked, hashed);
+                }
                 Ok(None) => {}
                 Err(_) => unchanged = false,
             }
@@ -3184,8 +3441,8 @@ impl Engine {
         // A file whose metadata the receiver cannot change in place is
         // replaced by a checked copy of itself; a kept one gets its
         // metadata now.
-        if unchanged
-            && !local::keep_unchanged_file(
+        let kept = if unchanged {
+            local::keep_unchanged_file(
                 root,
                 &path,
                 &metadata,
@@ -3193,15 +3450,16 @@ impl Engine {
                 explicit,
                 self.args.dry_run,
             )?
-        {
+        } else {
+            None
+        };
+        let replace_for_metadata = unchanged && kept.is_none();
+        if replace_for_metadata {
             if self.args.dry_run {
-                self.metadata_replacements
-                    .lock()
-                    .unwrap()
-                    .insert(job.path.clone());
                 self.progress.add_bytes(object.size);
-                return Ok(Some(object.size));
+                return Ok(Outcome::ReplaceLocally(object.size));
             }
+            directories.before_write(root, &path);
             match self
                 .replace_from_local(
                     root,
@@ -3212,7 +3470,7 @@ impl Engine {
                 )
                 .await?
             {
-                LocalReplacement::Done(size) => return Ok(Some(size)),
+                LocalReplacement::Done(bytes) => return Ok(Outcome::ReplaceLocally(bytes)),
                 // The file does not hold the object's contents after all:
                 // the object is downloaded as for any changed file.
                 LocalReplacement::Differs => {}
@@ -3220,46 +3478,28 @@ impl Engine {
                 // its bytes: the object is downloaded to replace that file.
                 LocalReplacement::Download(file) => replaces = Some(file),
             }
-            unchanged = false;
         }
-        if unchanged {
-            if self.args.dry_run {
-                let current = existing.expect("unchanged file exists");
-                let differs = ((self.args.perms || explicit.mode.is_some())
-                    && metadata.mode & 0o7777 != current.mode & 0o7777)
-                    || ((self.args.owner || explicit.uid.is_some()) && metadata.uid != current.uid)
-                    || ((self.args.group || explicit.gid.is_some()) && metadata.gid != current.gid)
-                    || ((self.args.copy_policy.copy_mtime_metadata || explicit.mtime.is_some())
-                        && (metadata.mtime, metadata.nsec) != (current.mtime, current.mtime_nsec));
-                if differs {
-                    if self.args.verbose > 0 {
-                        self.progress.println(&format!(
-                            "update metadata {} (requested file metadata differs)",
-                            crate::output::display_name(job.path.as_bytes())
-                        ));
-                    }
-                    if let Some(writer) = self.progress.results_writer() {
-                        writer.emit_trace(&crate::results::TraceRecord {
-                            action: "transfer_file",
-                            src: Some(job.key.as_bytes()),
-                            dst: job.path.as_bytes(),
-                            kind: "file",
-                            bytes: None,
-                            reason: "metadata_differs",
-                        });
-                    }
-                }
-            }
+        if let Some(change) = kept {
             self.progress
                 .bytes_unchanged
                 .fetch_add(object.size, Relaxed);
-            return Ok(None);
+            return Ok(match change {
+                local::MetadataChange::None => Outcome::Matched(basis),
+                local::MetadataChange::Updated => Outcome::Metadata(None),
+                local::MetadataChange::ConditionalGroup => Outcome::ConditionalGroup(None),
+                local::MetadataChange::OwnershipKept => Outcome::OwnershipKept(None),
+            });
         }
         if self.args.dry_run {
             self.progress.add_bytes(object.size);
-            return Ok(Some(object.size));
+            return Ok(Outcome::Copied(object.size));
         }
         directories.create_missing_parents(root, &path)?;
+        let downloaded = if replace_for_metadata {
+            Outcome::ReplaceByDownload
+        } else {
+            Outcome::Copied
+        };
         if object.size <= part_size {
             return self
                 .download_single(
@@ -3278,7 +3518,8 @@ impl Engine {
                     initial,
                     initial_slot,
                 )
-                .await;
+                .await
+                .map(|size| size.map_or(Outcome::Matched(MatchBasis::Object), downloaded));
         }
         let (state, mut saved) = match recovery {
             Some(recovery) => recovery,
@@ -3291,7 +3532,7 @@ impl Engine {
             if old.etag != object.etag
                 || old.version != object.version
                 || old.size != object.size
-                || old.part_size != part_size
+                || !self.reusable_part(object.size, part_size, old.part_size)
             {
                 remove_partial(root, old)?;
                 state.clear()?;
@@ -3343,7 +3584,7 @@ impl Engine {
         // the new one holds its parts: a failure in between leaves the
         // earlier run's progress for the next.
         let (mut record, file) =
-            self.new_download_state(root, &job.path, &object, &state, donor.is_none())?;
+            self.new_download_state(root, &job.path, &object, part_size, &state, donor.is_none())?;
         let mut seeded = std::collections::BTreeSet::new();
         // The earlier partial's bytes go only into a partial no one else
         // can read them in, as they could not there (`fsops::SeedAccess`);
@@ -3358,6 +3599,7 @@ impl Engine {
         }
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
+            let part_size = old.part_size;
             let (parts, algorithm) = (old.parts.clone(), old.hash_algorithm);
             let downloaded = recorded_bytes(&parts, size, part_size);
             let new_algorithm = record.hash_algorithm;
@@ -3401,6 +3643,10 @@ impl Engine {
                     Vec::new()
                 }
             };
+            // Only keep the previous boundaries if verified parts survived.
+            if !copied.is_empty() {
+                record.part_size = part_size;
+            }
             for (index, hash) in copied {
                 record.parts.insert(index, hash);
                 seeded.insert(index);
@@ -3418,7 +3664,15 @@ impl Engine {
             ))
         };
         let range_algorithm = record.hash_algorithm;
+        let part_size = record.part_size;
         let reused_partial = !record.parts.is_empty();
+        // Fetch only missing parts on resume, even when just one half of
+        // a larger GET survived. Recovery precludes an initial GET above.
+        let range_size = if reused_partial {
+            part_size
+        } else {
+            range_size
+        };
         struct DownloadRecord {
             state: DownloadState,
             saved: tokio::time::Instant,
@@ -3435,7 +3689,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size)).await??;
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
-            && object.size > part_size
+            && object.size > range_size
             && part_size.is_multiple_of(blake3::CHUNK_LEN as u64)
             && digests
                 .iter()
@@ -3454,9 +3708,14 @@ impl Engine {
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
         let failed = std::sync::atomic::AtomicBool::new(false);
-        let copied = stream::iter(0..parts)
+        let limit = local_limit
+            .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
+            .unwrap_or(workers);
+        let ramp = (limit > workers).then(|| Arc::new(fast::RangeRamp::new(limit)));
+        let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
+            .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
             .take_while(|_| std::future::ready(!failed.load(Relaxed)))
-            .map(|index| {
+            .map(|(index, range_slot)| {
                 let output = output.clone();
                 let file = file.clone();
                 let record = record.clone();
@@ -3464,6 +3723,12 @@ impl Engine {
                 let engine = self.clone();
                 let state = &state;
                 let initial = if index == 0 { initial.take() } else { None };
+                // The metadata GET can have buffered data while the partial
+                // file was created. Compare only fresh reads with each other.
+                let sample = ramp
+                    .as_ref()
+                    .filter(|r| initial.is_none() && r.sampling(index))
+                    .cloned();
                 let slot = if index == 0 {
                     initial_slot.take()
                 } else {
@@ -3471,8 +3736,9 @@ impl Engine {
                 };
                 let seeded = seeded.contains(&index);
                 async move {
+                    let _range_slot = range_slot;
                     let offset = index * part_size;
-                    let length = part_size.min(object.size - offset);
+                    let length = range_size.min(object.size - offset);
                     if seeded {
                         self.progress.bytes_unchanged.fetch_add(length, Relaxed);
                         return Ok::<_, anyhow::Error>((index, None));
@@ -3492,22 +3758,23 @@ impl Engine {
                     let parallel = output.parallel_ranges();
                     let range = async move {
                         let mut tree = stream_blake3.then(|| subtrees::Part::new(offset, length));
-                        let hash = engine
-                            .download_fast_range(
+                        let hashes = engine
+                            .download_fast_range_into(
                                 &object,
-                                &output,
+                                fast::DownloadSink::Writer(&output),
                                 offset,
                                 length,
                                 initial,
                                 slot,
-                                Some(range_algorithm),
+                                Some((range_algorithm, part_size)),
                                 tree.as_mut(),
+                                sample.as_deref().map(|r| (r, index)),
                             )
                             .await?;
                         output.flush().await?;
-                        Ok::<_, anyhow::Error>((hash, tree.map(subtrees::Part::finish)))
+                        Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
-                    let (hash, pieces) = if parallel {
+                    let ((hash, second), pieces) = if parallel {
                         // Dropping a JoinHandle detaches the range. A JoinSet
                         // aborts it if the enclosing download is cancelled.
                         let mut task = tokio::task::JoinSet::new();
@@ -3518,6 +3785,9 @@ impl Engine {
                     };
                     let mut record = record.lock().await;
                     record.state.parts.insert(index, hash);
+                    if let Some(hash) = second {
+                        record.state.parts.insert(index + 1, hash);
+                    }
                     record.dirty = true;
                     // The record grows with each part. Saving at most once a
                     // second bounds its rewrites; an unsaved part only
@@ -3530,7 +3800,7 @@ impl Engine {
                     Ok((index, pieces))
                 }
             })
-            .buffer_unordered(workers)
+            .buffer_unordered(limit)
             .inspect(|result| {
                 if result.is_err() {
                     failed.store(true, Relaxed);
@@ -3615,7 +3885,7 @@ impl Engine {
             cleanup.disarm();
         }
         state.clear()?;
-        Ok(Some(object.size))
+        Ok(downloaded(object.size))
     }
     fn download_digests(&self, metadata: &Metadata, expected: Option<&Digest>) -> Vec<Digest> {
         let mut digests = expected.cloned().into_iter().collect::<Vec<_>>();
@@ -3688,11 +3958,15 @@ impl Engine {
     ) -> Result<()> {
         if let Some(expected) = expected {
             if object.kind() != ObjectKind::File {
-                bail!("an expected hash requires a regular file");
+                bail!(CopyProblem::Conflict(
+                    "an expected hash requires a regular file".into()
+                ));
             }
             let actual = self.remote_hash_as(object, expected.algorithm).await?;
             if actual != expected.value {
-                bail!("remote object does not match expected hash");
+                bail!(CopyProblem::Conflict(
+                    "remote object does not match expected hash".into()
+                ));
             }
         }
         Ok(())
@@ -3741,10 +4015,12 @@ impl Engine {
                     object.size,
                     initial,
                     initial_slot,
-                    algorithm,
+                    algorithm.map(|algorithm| (algorithm, object.size)),
+                    None,
                     None,
                 )
                 .await?
+                .0
             };
             if digests
                 .first()
@@ -3862,6 +4138,7 @@ impl Engine {
         root: &Root,
         path: &str,
         object: &Object,
+        part_size: u64,
         state: &State,
         save: bool,
     ) -> Result<(DownloadState, File)> {
@@ -3878,7 +4155,7 @@ impl Engine {
             etag: object.etag.clone(),
             version: object.version.clone(),
             size: object.size,
-            part_size: self.part_size(object.size),
+            part_size,
             partial,
             dev: m.dev(),
             ino: m.ino(),
@@ -3911,18 +4188,14 @@ impl Engine {
             .map_err(|e| {
                 if retryable(&e) {
                     *retry_delay = Some(super::retry::error_delay(attempt, &e));
-                    anyhow::Error::new(e.into_service_error())
+                    client::get_error(e)
                 } else if client::archived(&e) {
                     client::Archived.into()
                 } else if super::retry::permanent(&e) {
                     *unanswerable = true;
-                    anyhow::Error::new(e.into_service_error())
+                    client::get_error(e)
                 } else {
-                    Permanent(format!(
-                        "S3 GET failed: {}",
-                        aws_smithy_types::error::display::DisplayErrorContext(&e)
-                    ))
-                    .into()
+                    client::get_error(e).context(Permanent("object request refused".into()))
                 }
             })?;
         client::check_version(
@@ -4017,7 +4290,7 @@ impl Engine {
         root: &Root,
         path: &RelativePath,
         object: &Object,
-    ) -> Result<Option<Hashed>> {
+    ) -> Result<Option<(Hashed, MatchBasis)>> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
@@ -4038,12 +4311,15 @@ impl Engine {
                 }
             },
         };
-        Ok(actual.eq_ignore_ascii_case(&expected).then(|| Hashed {
-            state,
-            digests: vec![ComparisonDigest {
-                algorithm,
-                value: expected.to_ascii_lowercase(),
-            }],
+        Ok(actual.eq_ignore_ascii_case(&expected).then(|| {
+            let hashed = Hashed {
+                state,
+                digests: vec![ComparisonDigest {
+                    algorithm,
+                    value: expected.to_ascii_lowercase(),
+                }],
+            };
+            (hashed, MatchBasis::digest(algorithm, stored.is_some()))
         }))
     }
     /// Replace the existing file at `path`, found unchanged, with a copy of
@@ -4096,7 +4372,9 @@ impl Engine {
             if !matches {
                 anyhow::ensure!(
                     !self.args.protects_existing_contents(),
-                    "destination contents differ: {target} (--if-exists=error-if-different)"
+                    CopyProblem::Conflict(format!(
+                        "destination contents differ: {target} (--if-exists=error-if-different)"
+                    ))
                 );
                 return Ok(LocalReplacement::Differs);
             }
@@ -4286,6 +4564,49 @@ impl std::fmt::Display for Resized {
     }
 }
 impl std::error::Error for Resized {}
+
+/// Only offer a retry when we can identify the failure. A counted error
+/// and its operation record must agree, including for a bodyless response.
+pub(super) fn failure_details(error: &anyhow::Error) -> Option<client::FailureClassification> {
+    if super::state::blocked(error) {
+        return Some(("conflict", "no", None));
+    }
+    if let Some(request) = error.downcast_ref::<client::RequestFailure>() {
+        return Some(request.classification);
+    }
+    // The direct writer reads through ByteStream::into_async_read, which
+    // wraps the same network failure in io::Error.
+    use aws_smithy_types::byte_stream::error::Error as StreamError;
+    if error.is::<client::BodyStalled>()
+        || error.is::<StreamError>()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<StreamError>())
+    {
+        return Some(("transport", "yes", None));
+    }
+    if error.is::<Disappeared>() {
+        return Some(("io", "unknown", Some("not_found")));
+    }
+    if error.is::<client::Archived>() {
+        return Some(("transport", "no", None));
+    }
+    // A changed ETag or range prevents continuing this download. A fresh
+    // run can inspect the object again.
+    if error.is::<Permanent>() {
+        return Some(("transport", "unknown", None));
+    }
+    let (class, os_kind) = crate::transfer::copy_error_details(error);
+    class.map(|class| {
+        let retry = if matches!(class, "conflict" | "usage") {
+            "no"
+        } else {
+            "unknown"
+        };
+        (class, retry, os_kind)
+    })
+}
 
 /// A copy inside one service found no object at its source key.
 #[derive(Debug)]
@@ -4691,28 +5012,6 @@ impl Drop for PartialCleanup<'_> {
     }
 }
 
-/// Whether giving the existing symlink `current` the metadata `meta` under
-/// `flags` would change it: its owner, group or, where the filesystem sets
-/// a link's own times, its modification time.
-fn symlink_metadata_differs(
-    root: &Root,
-    current: crate::rooted::RootMetadata,
-    meta: &crate::proto::Meta,
-    flags: u8,
-) -> bool {
-    use crate::proto::flags;
-    let superuser = unsafe { libc::geteuid() } == 0;
-    (flags & flags::OWNER != 0
-        && (superuser || flags & flags::REQUIRE_OWNER != 0)
-        && current.uid != meta.uid)
-        || (flags & flags::GROUP != 0 && current.gid != meta.gid)
-        || (flags & flags::TIMES != 0
-            && root
-                .known_profile(current.dev)
-                .is_none_or(|profile| profile.symlink_times)
-            && (current.mtime, current.mtime_nsec) != (meta.mtime, meta.mtime_nsec))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4758,7 +5057,6 @@ mod tests {
             first_upload_checksum_head: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
-            metadata_replacements: Default::default(),
             copy_tagging_unsupported: Default::default(),
             outage,
             source: None,

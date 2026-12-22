@@ -2986,8 +2986,9 @@ fn pending(domain: &Domain, json: bool, wait: bool, timeout: u64) -> Result<()> 
                 let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
                 for request in requests {
                     crate::output::command_human_stdout!(
-                        "{}\n{}\nNotification: {}\n",
+                        "{}\n{}\n{}\nNotification: {}\n",
                         request.id,
+                        request.expiry(std::time::SystemTime::now()),
                         request.description(domain, |word| if terminal {
                             format!("\x1b[2m{word}\x1b[0m")
                         } else {

@@ -11,10 +11,10 @@
 //! held here is refused, and the file fails as for any other write error.
 //!
 //! At most `MAX_HELD` files are held. Beyond that the one used least
-//! recently is let go, unless a connection is using it. A worker has at most
-//! three files in flight: the one it writes and up to two whose publication
-//! is in flight (`transfer::publication`). So what is let go is a file that
-//! failed and was not retried.
+//! recently is let go, unless a connection is using it. A worker normally
+//! writes one while publishing up to two others. Snapshot downloads can
+//! also prepare a second group of three, only for workers budgeted from
+//! the remaining space (`transfer::snapshot_overlap_workers`).
 //!
 //! Each connection also remembers the last few files its Finalize published
 //! (`REMEMBERED`), until one of them is held again or the copy's control
@@ -32,10 +32,9 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, MutexGuard};
 
-/// Files held at once: four for each worker connection a receiver serves
-/// (`server::MAX_WORKER_CONNECTIONS`), more than a worker has in flight.
+/// Files held at once across all connections of this receiver.
 /// Tests reach the bound with fewer.
-pub(super) const MAX_HELD: usize = if cfg!(test) { 16 } else { 1024 };
+pub(crate) const MAX_HELD: usize = if cfg!(test) { 16 } else { 1024 };
 
 /// A new scope for one copy's held files, in a process that serves several
 /// copies, which runs until `release`. Scope 0 is the copy of a process

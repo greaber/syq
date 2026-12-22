@@ -324,7 +324,7 @@ const CHECKED_COPY_CHUNK: u64 = 4 << 20;
 /// update that file in place, or stage it for publication, with the reason
 /// when the receiver would not change the file in place.
 enum PatchStep<'a> {
-    Kept(Option<(u64, u64)>),
+    Kept(KeptFile),
     Updated(Option<(u64, u64)>),
     Staged(
         Box<SmallPut>,
@@ -336,7 +336,7 @@ enum PatchStep<'a> {
 /// What keeping a file that a patch reproduces came to (`keep_open_small`).
 enum Keep {
     /// Kept, with this identity when the flags ask for it.
-    Kept(Option<(u64, u64)>),
+    Kept(KeptFile),
     /// It must be replaced, and why when the receiver refused to change its
     /// metadata in place.
     Replace(Option<ReplaceReason>),
@@ -1079,7 +1079,7 @@ impl FsOps {
                 condition,
                 keeping,
             )? {
-                keep::Keep::Kept(identity) => Keep::Kept(identity),
+                keep::Keep::Kept(file) => Keep::Kept(file),
                 keep::Keep::Replace(error) => Keep::Replace(vouch::replace_reason(&error)),
             },
         )
@@ -1103,7 +1103,7 @@ impl FsOps {
         }
         let mut results = vec![
             Ok(SmallPatched {
-                kept: false,
+                kept: None,
                 identity: None,
                 replaced: None,
             });
@@ -1119,16 +1119,16 @@ impl FsOps {
                     sources.push(source);
                     staged.push((position, replaced));
                 }
-                Ok(PatchStep::Kept(identity)) => {
+                Ok(PatchStep::Kept(file)) => {
                     results[position] = Ok(SmallPatched {
-                        kept: true,
-                        identity,
+                        kept: Some(file.metadata),
+                        identity: file.identity,
                         replaced: None,
                     })
                 }
                 Ok(PatchStep::Updated(identity)) => {
                     results[position] = Ok(SmallPatched {
-                        kept: false,
+                        kept: None,
                         identity,
                         replaced: None,
                     })
@@ -1142,7 +1142,7 @@ impl FsOps {
         {
             results[position] = result
                 .map(|identity| SmallPatched {
-                    kept: false,
+                    kept: None,
                     identity,
                     replaced,
                 })
@@ -1225,7 +1225,7 @@ impl FsOps {
                     )
                     .map_err(failed(true, false))?;
                 match kept {
-                    Keep::Kept(identity) => return Ok(PatchStep::Kept(identity)),
+                    Keep::Kept(file) => return Ok(PatchStep::Kept(file)),
                     Keep::Replace(declined) => replaced = replaced.or(declined),
                 }
             }
@@ -1349,9 +1349,8 @@ impl FsOps {
         })?;
         writing.bytes(written);
         drop(writing);
-        ensure_copy_length(file, patch.len)?;
         check_written_file(&target.root, Some(dev), file, &target.label)?;
-        let current = file.metadata()?;
+        let current = self.finish_update_length(target, file, file.metadata()?, patch.len)?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
         if patch.condition != TargetCondition::Any
             || target.root.link_counts_trusted_on(current.dev(), file)
@@ -2851,7 +2850,10 @@ mod tests {
         assert_eq!(
             results[0],
             Ok(SmallPatched {
-                kept: true,
+                kept: Some(MetadataOutcome {
+                    changed: flags::TIMES,
+                    kept: 0
+                }),
                 identity: None,
                 replaced: None
             })
@@ -2864,7 +2866,7 @@ mod tests {
         assert_eq!(
             results[1],
             Ok(SmallPatched {
-                kept: false,
+                kept: None,
                 identity: None,
                 replaced: None
             })
@@ -3730,7 +3732,7 @@ mod tests {
         assert_eq!(
             results[0],
             Ok(SmallPatched {
-                kept: true,
+                kept: Some(MetadataOutcome::default()),
                 identity: None,
                 replaced: None
             })
@@ -4903,7 +4905,7 @@ mod tests {
                 assert_eq!(
                     outcome,
                     Ok(SmallPatched {
-                        kept: false,
+                        kept: None,
                         identity: None,
                         replaced: None
                     }),
@@ -5351,7 +5353,7 @@ mod tests {
         assert!(matches!(
             ops.handle(&Request::PatchEnd { commit: true }),
             Response::PatchedBatch(outcome) if outcome == vec![Ok(SmallPatched {
-                kept: false,
+                kept: None,
                 identity: None, replaced: None
             })]
         ));

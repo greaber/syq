@@ -350,6 +350,43 @@ fn lists(requests: &[String]) -> Vec<&String> {
 }
 
 #[test]
+fn an_empty_prefix_suggests_a_separate_object_operand_without_an_extra_request() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let bucket = Bucket::start(&[("logs/note", "hello")], Faults::default());
+    for extra in [&[][..], &["--json"], &["--null"]] {
+        let args = [&["ls", "--on", "s3://bucket/logs/note"][..], extra].concat();
+        let out = bucket.find(temp.path(), &args);
+        assert!(
+            out.status.success() && out.stdout.is_empty(),
+            "{}",
+            output_text(&out)
+        );
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            text.contains("syq ls --on s3://bucket/logs note"),
+            extra.is_empty(),
+            "{text}"
+        );
+        assert_eq!(bucket.take(), ["LIST logs/note/ /"]);
+    }
+    let missing = Bucket::start(
+        &[],
+        Faults {
+            missing_bucket: true,
+            ..Faults::default()
+        },
+    );
+    let out = missing.find(temp.path(), &["ls", "--on", "s3://bucket"]);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.starts_with("syq: S3 list s3://bucket failed · bucket does not exist"),
+        "{text}"
+    );
+    assert_eq!(missing.take().len(), 1);
+}
+
+#[test]
 fn find_and_ls_need_only_listings_and_report_each_directory_once() {
     let temp = test_support::tempdir().unwrap();
     let bucket = Bucket::start(BUCKET, Faults::default());

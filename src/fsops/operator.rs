@@ -828,6 +828,22 @@ pub(super) fn hold_operator_control_path_for_test(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The caller names the path. For a missing or inaccessible path, keep
+/// the OS error (including its kind) and leave walk details to SYQ_DEBUG.
+pub(crate) fn path_lookup_error(error: anyhow::Error) -> anyhow::Error {
+    if !crate::output::debug()
+        && error.downcast_ref::<io::Error>().is_some_and(|cause| {
+            matches!(
+                cause.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            )
+        })
+    {
+        return error.downcast::<io::Error>().unwrap().into();
+    }
+    error
+}
+
 /// Open an existing operator-supplied input and retain the identity
 /// selected by the component walk. A namespace replacement after resolution
 /// is reported rather than followed.
@@ -838,7 +854,8 @@ pub(crate) fn open_operator_file_read(
     if path.ends_with(b"/") {
         bail!("operator file path has a trailing slash");
     }
-    let (path, selected) = resolve_operator_entry(path, symlink_policy, false, true, true)?;
+    let (path, selected) = resolve_operator_entry(path, symlink_policy, false, true, true)
+        .map_err(path_lookup_error)?;
     hold_operator_control_path_for_test(&path)?;
     match selected {
         PinnedPath::Leaf(leaf) => leaf.open_read(),

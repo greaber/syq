@@ -262,17 +262,15 @@ fn root_and_option_candidates_come_from_public_command_metadata() {
     assert_eq!(values(root_candidates(b"l")), vec![b"ls".to_vec()]);
     assert!(values(root_candidates(b"f")).contains(&b"find".to_vec()));
     for name in ["find", "ls"] {
-        let listing = public_command(name).unwrap();
         assert_eq!(
-            values(option_candidates(&listing, b"--ignore-f")),
-            vec![b"--ignore-from".to_vec()]
+            values(filesystem_command_candidates(name, &[], b"--ignore-f").unwrap()),
+            vec![b"--ignore-from".to_vec(), b"--ignore-from-fd".to_vec()]
         );
     }
-    let command = crate::cli::command_for_completion("cp").unwrap();
-    let options = values(option_candidates(&command, b"--coor"));
+    let options = values(filesystem_command_candidates("cp", &[], b"--coor").unwrap());
     assert_eq!(options, vec![b"--coordinate-at".to_vec()]);
     assert_eq!(
-        values(option_candidates(&command, b"--help-a")),
+        values(filesystem_command_candidates("cp", &[], b"--help-a").unwrap()),
         vec![b"--help-all".to_vec()]
     );
     assert!(values(root_candidates(b"--help-a")).contains(&b"--help-all".to_vec()));
@@ -350,6 +348,80 @@ fn native_option_looking_values_are_completed_as_options_unless_attached() {
         values(filesystem_command_candidates("cp", &[b"--src-dir".to_vec()], b"--i").unwrap());
     assert!(options.contains(&b"--ignore".to_vec()));
     assert!(options.contains(&b"--into".to_vec()));
+}
+
+#[test]
+fn initial_copy_menu_is_short_and_puts_valid_placements_first() {
+    for command in ["cp", "mv"] {
+        let options =
+            values(filesystem_command_candidates(command, &[b"project".to_vec()], b"--").unwrap());
+        assert_eq!(
+            &options[..3],
+            &[b"--into".to_vec(), b"--as".to_vec(), b"--to".to_vec()]
+        );
+        assert!(options.len() <= 15, "{options:?}");
+        assert!(options.contains(&b"--dry-run".to_vec()));
+        assert!(options.contains(&b"--help-all".to_vec()));
+        assert!(!options.contains(&b"--coordinate-at".to_vec()));
+        let sources = values(filesystem_command_candidates(command, &[], b"--").unwrap());
+        assert!(sources.contains(&b"--from".to_vec()));
+        assert!(!sources.contains(&b"--into".to_vec()));
+    }
+}
+
+#[test]
+fn short_prefixes_leave_room_for_advanced_placements() {
+    let options = |prefix| {
+        values(filesystem_command_candidates("cp", &[b"project".to_vec()], prefix).unwrap())
+    };
+    assert!(options(b"--a").contains(&b"--as-new".to_vec()));
+    assert!(options(b"--in").contains(&b"--integrity-checking".to_vec()));
+    assert_eq!(options(b"--int"), [b"--into".to_vec()]);
+}
+
+#[test]
+fn descriptor_input_offers_a_named_file_in_the_first_menu() {
+    for args in [
+        vec![b"--src-fd=0".to_vec()],
+        vec![b"--src-fd".to_vec(), b"0".to_vec()],
+    ] {
+        let options = values(filesystem_command_candidates("cp", &args, b"--").unwrap());
+        assert_eq!(options.first().unwrap(), b"--as");
+        assert!(!options.contains(&b"--into".to_vec()));
+    }
+}
+
+#[test]
+fn url_selects_a_single_source_for_local_copy() {
+    for source in [
+        "https://example.test/data",
+        "--from=http://example.test/data",
+    ] {
+        let args = [source.as_bytes().to_vec()];
+        let options = values(filesystem_command_candidates("cp", &args, b"--").unwrap());
+        assert_eq!(&options[..2], &[b"--into".to_vec(), b"--as".to_vec()]);
+        for forbidden in ["--to", "--from", "--srcs-in", "--prune", "--compare"] {
+            assert!(!options.iter().any(|name| name == forbidden.as_bytes()));
+        }
+        assert!(filesystem_command_candidates("cp", &args, b"")
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn every_public_copy_option_remains_reachable_by_name() {
+    for command in ["cp", "mv"] {
+        let mut meta = crate::cli::command_for_completion(command).unwrap();
+        meta.build();
+        let context = CompletionContext::default();
+        for arg in meta.get_arguments().filter(|arg| !arg.is_hide_set()) {
+            let Some(name) = arg.get_long() else { continue };
+            let flag = format!("--{name}").into_bytes();
+            let options = values(option_candidates(command, &meta, &context, &flag));
+            assert!(options.contains(&flag), "{command} --{name}");
+        }
+    }
 }
 
 #[test]

@@ -134,15 +134,24 @@ tells you to rerun with `--performance-tuning s3-requests=1`.
 
 ## Upload and download
 
+Preview uploading `photos` under `s3://backups/laptop/photos/`.
+
 ```sh
-syq cp photos --to s3://backups --into laptop
-syq cp --from s3://backups laptop/photos --into restored
+syq cp photos --to s3://backups --into laptop -nv
 ```
 
-The first command copies `photos` under `laptop/photos` in the bucket; the
-second downloads it into `restored/photos`. Add `--dry-run` to preview either
-copy. Use `--srcs-in` when you want a directory or prefix's contents instead
-of its name. See [Copy files](copy-files.md) for placement and filtering.
+Remove `-nv` to copy. A successful preview doesn't prove you can write
+to the bucket. A single-file upload can even preview successfully when
+the bucket doesn't exist.
+
+To download that directory into `restored/photos`, preview the reverse copy.
+
+```sh
+syq cp --from s3://backups laptop/photos --into restored -nv
+```
+
+Use `--srcs-in` for a directory or prefix's contents. See
+[Copy files](copy-files.md) for placement and filtering.
 
 To copy between buckets in the same service:
 
@@ -154,6 +163,38 @@ For removal examples, see [Remove files](remove.md#on-another-machine).
 Read [Versions and deletion](#versions-and-deletion) before deleting versioned
 objects.
 
+### One file or a prefix
+
+Choose one of these two placements. The path in a bucket URL is a
+**prefix**, even if it looks like a filename. This upload would create
+`s3://backups/final.txt/notes.txt`.
+
+```sh
+syq cp project/notes.txt --to s3://backups/final.txt -nv
+```
+
+To create exactly `s3://backups/final.txt`, put the key after `--as`.
+
+```sh
+syq cp project/notes.txt --to s3://backups --as final.txt -nv
+```
+
+To fetch one file from the [first project upload](index.md#send-the-same-project-elsewhere),
+separate the filename from the prefix. This would create `pulled/notes.txt`.
+
+```sh
+syq cp --from s3://backups/backup/project notes.txt --into pulled -nv
+```
+
+To check the whole upload, [`syq diff`](commands/diff.md) with
+`--compare hash` can use a digest stored with an object. Use
+`--compare hash,rehash` to read the current object bytes, which can incur
+download charges.
+
+```sh
+syq diff project --to s3://backups --into backup --compare hash,rehash
+```
+
 ## List objects
 
 [`syq find`](commands/find.md) lists keys as paths, and
@@ -164,6 +205,11 @@ syq ls --on s3://backups
 syq find --on s3://backups laptop/photos --long
 syq find --on s3://backups -C laptop --where 'path glob "photos/2026-*/**"'
 ```
+
+`syq ls --on s3://backups/typo` lists the prefix `typo/`, so a misspelling
+can give an empty listing and success. `syq ls --on s3://backups typo`
+looks up the name and reports a missing path if neither an object nor a
+directory exists.
 
 A `PATH` that ends with `/` names a prefix. Another `PATH` names the object
 with that key if there is one, and otherwise the `PATH/` prefix, as in
@@ -220,7 +266,12 @@ with one HEAD request for the bucket itself.
   place. Downloads restore symlinks and modification times, using the S3
   Last-Modified time when an object has no stored time; add
   `--copy-metadata=permissions,ownership` to restore permissions and ownership
-  too. Changing an existing object's metadata rewrites it; see
+  too. When updating an entry in place, the receiver keeps its current owner
+  or group if it lacks permission to set the stored one. If only the group
+  differs on a symlink, syq keeps the original link unless a replacement
+  can take the stored group. A replacement file can belong to the receiving
+  account. A mapping that explicitly sets an owner or group requires that
+  change to succeed. Changing an existing object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
@@ -300,9 +351,9 @@ lists no source at all.
 ### Copy a mapping between buckets
 
 A copy between buckets reads its [mapping](mappings.md) while it copies, from
-a file or from `--mapping -`. The memory it uses does not grow with the
-mapping's length, and it sends the source bucket no listing request, whichever
-service the source is.
+a file or from an open descriptor (`--mapping-fd 0` for stdin). The memory
+it uses does not grow with the mapping's length. Syq sends no listing request
+to the source bucket.
 
 Give each entry its object's `size` and no `kind`, and syq plans the copy
 from the mapping alone; any other entry costs an extra HEAD request. `--where`
@@ -335,16 +386,18 @@ syq cp --from s3://data -C logs --mapping part-0.ndjson --to r2://backup --into 
 ```
 
 The parts share nothing, so they can run at the same time or one after
-another. Give each part its own file name: copies between services that run
-on one machine with the same `--mapping` name, such as `-`, share one record
-of [unfinished large objects](#resume-a-copy-between-buckets), and only one
-of them at a time can use it. Mapping lines made from any other list with
-sizes, such as an S3 Inventory report, work the same way.
+another. Give each part its own mapping file. Otherwise identical copies
+between services on one machine share a record of
+[unfinished large objects](#resume-a-copy-between-buckets) when they use
+the same `--mapping` filename or both use `--mapping-fd`, even with different
+descriptor numbers. Only one copy at a time can use that record.
+Mapping lines made from any other list with sizes, such as an S3 Inventory
+report, work the same way.
 
 Syq reads a mapping file through once before it copies anything, so a
 malformed line refuses the run, and it checks a mapping of up to 65,536
 entries whole, as [other copies do](commands/map.md#mapping-restrictions). In
-a longer one, or one from `--mapping -` of more than 64 MiB, it notices two
+a longer one, or one over 64 MiB read from a descriptor or pipe, it notices two
 entries with the same destination, or an entry beneath another entry's file,
 only within 65,536 entries of each other; further apart, both are copied and
 the one copied last stays. A problem found after the copy has begun stops it:

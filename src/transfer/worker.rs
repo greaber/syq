@@ -1,5 +1,14 @@
 use super::*;
 
+mod snapshots;
+
+/// State of the final name when rechecking the source.
+pub(super) enum DestinationAtRecheck {
+    Unpublished,
+    Matched,
+    WrittenInPlace,
+}
+
 #[derive(Debug)]
 pub(super) enum SmallPutResult {
     Published(Option<(u64, u64)>),
@@ -215,7 +224,11 @@ impl Worker {
             let src = self
                 .src
                 .send_timing_ok(configure.clone(), "configure hashing")?;
-            let dst = self.dst.send_timing_ok(configure, "configure hashing")?;
+            let dst = if self.opts.ssh_channels.worker_control(self.id).is_some() {
+                self.opts.ssh_channels.setup.get().copied()
+            } else {
+                self.dst.send_timing_ok(configure, "configure hashing")?
+            };
             self.setup_latency = Some(SetupLatency { src, dst });
             self.settle_setup_latency();
             if self.progress.observations.enabled.load(Relaxed) {
@@ -239,6 +252,11 @@ impl Worker {
             // A prepared connection has sent its helper configuration before
             // the tuner can activate it or use its setup time as a forecast.
             self.gate.mark_ready(self.id);
+            // The control may already be sending. Whichever finishes last,
+            // this setup or Prepare, can now request the optional channel.
+            if self.id == 0 && self.opts.ssh_channels.whole_upload.load(Relaxed) {
+                self.sched.request_worker_count(SHARED_UPLOAD_WORKERS);
+            }
             drop(setup);
             let _working = self
                 .observation
@@ -248,7 +266,7 @@ impl Worker {
             if self.cached_clone_staging {
                 match self.dst.call(Request::Apply { ops: Vec::new() })? {
                     Response::Applied(errors) => {
-                        if let Some(error) = errors.into_iter().flatten().next() {
+                        if let Some(error) = errors.into_iter().find_map(Result::err) {
                             return Err(endpoint_error(error));
                         }
                     }
@@ -324,6 +342,12 @@ impl Worker {
     }
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
+        let mut first_item = true;
+        let upload_only = self
+            .opts
+            .ssh_channels
+            .worker_control(self.id)
+            .and_then(|_| self.sched.upload_with_companions());
         loop {
             if !self.gate.allowed(self.id) {
                 // A parked worker keeps no publication waiting, nor a range
@@ -348,7 +372,7 @@ impl Worker {
                 // Take further work while publications are in flight, but
                 // settle them before waiting for work or leaving: settling
                 // can queue a changed file again.
-                match self.sched.try_next() {
+                match self.sched.take(false, upload_only) {
                     Some(Item::Exit) | None => self.settle_between_items(true)?,
                     Some(item) => {
                         let Some(item) = self.take_own_login_before(item)? else {
@@ -365,15 +389,20 @@ impl Worker {
                     .observation
                     .as_ref()
                     .map(|a| a.span(crate::transfer_observations::Stage::AwaitingWork));
-                self.sched.try_next().unwrap_or_else(|| {
+                self.sched.take(false, upload_only).unwrap_or_else(|| {
                     // A worker waiting for work keeps no range read buffer.
                     self.src.release_read_buffer();
                     self.job_access = None;
-                    self.sched.next()
+                    self.sched
+                        .take(true, upload_only)
+                        .expect("waiting for work")
                 })
             };
             if matches!(item, Item::Exit) {
                 return Ok(());
+            }
+            if std::mem::take(&mut first_item) && self.sched.slow_batch_reads() {
+                self.batch_budget.start_with_one_file();
             }
             if self.job_access.is_none() {
                 self.job_access = self.sched.access_jobs();
@@ -582,7 +611,7 @@ impl Worker {
         }
     }
 
-    /// When planning a fresh SSH tree, a worker can outgrow the shared
+    /// With an SSH channel plan, a worker can outgrow the shared
     /// login even with small files. Otherwise it moves when it gets
     /// a file too large for a small-file batch.
     pub(super) fn needs_own_login(&self, item: &Item) -> bool {
@@ -634,7 +663,9 @@ impl Worker {
                 }
                 let progress = self.progress.clone();
                 let _copying = progress.copying_interval();
-                if self.look_ahead_hash(idx) {
+                if self.snapshot_candidate(idx) {
+                    self.snapshot_batch(idx)?;
+                } else if self.look_ahead_hash(idx) {
                     self.compare_whole_files(idx)?;
                 } else if self.compare_candidate(idx) {
                     self.compare_small_batch(idx)?;
@@ -647,13 +678,29 @@ impl Worker {
                     if let Some(upload) = &upload {
                         batch_bytes = batch_bytes.min(upload.window());
                     }
-                    let target = self
-                        .sched
-                        .begin_fast_batch(self.gate.active(), self.fast_batch_files);
+                    // A shared upload has at most one startup batch of
+                    // companions. Don't split it into more round trips for
+                    // senders that are still busy with the large file.
+                    let peers = if self.sched.is_upload_companion(idx) {
+                        1
+                    } else {
+                        self.gate.active()
+                    };
+                    let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
+                    // Share at most one normal write window across active
+                    // workers, even at high rates. A larger first file
+                    // still goes alone.
+                    if let Some(limit) = &self.bwlimit {
+                        let window = FAST_GROUP_BYTES
+                            * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
+                        let share = limit.burst_bytes().min(window) / peers.max(1) as u64;
+                        batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
+                    }
                     let mut batch = vec![idx];
-                    // Keep rate-limited batches to one file so a push can't
-                    // accumulate locally and then hit the network in a burst.
-                    if self.bwlimit.is_none() {
+                    // A worker-paced push must not accumulate data locally
+                    // and then hit the network in a burst.
+                    if self.bwlimit.is_none() || (self.opts.same_host && first_bytes < batch_bytes)
+                    {
                         batch.extend(self.sched.take_small_near(
                             idx,
                             fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
@@ -678,11 +725,10 @@ impl Worker {
                     let fast_result = self.fast_batch(&mut fast);
                     // A slower neighbour can start its own upload below.
                     drop(upload);
-                    // A dead transport's files go back in the queue before
-                    // their probes end, so the copy never looks finished
-                    // while they wait for another connection.
+                    // Local batches have already returned just the files
+                    // without replies. Remote batches retry as a whole.
                     let requeue = fast_result.is_err() && self.transport_dead();
-                    if requeue {
+                    if requeue && !self.opts.same_host {
                         for &i in &fast {
                             self.sched.requeue(i);
                         }
@@ -715,6 +761,21 @@ impl Worker {
                         }
                     }
                     for (position, &i) in slow.iter().enumerate() {
+                        if self.opts.same_host {
+                            // A previous neighbour can still have a Finalize
+                            // in flight. Settle it before preparing another
+                            // neighbour, which can truncate a file in place.
+                            let settled = self.settle_publications(true);
+                            if settled.is_err()
+                                || self.sched.is_aborted()
+                                || !self.gate.allowed(self.id)
+                            {
+                                for &pending in &slow[position..] {
+                                    self.sched.return_unstarted(Item::File(pending));
+                                }
+                                return settled;
+                            }
+                        }
                         if let Err(e) = self.handle_file(i) {
                             if self.transport_dead() {
                                 for &pending in &slow[position + 1..] {
@@ -756,7 +817,7 @@ impl Worker {
                     return Ok(());
                 }
                 if self.sched.range_done(&h) {
-                    self.publish(idx, false)?;
+                    self.publish(idx, None)?;
                 }
             }
             Item::Patch(patch) => {
@@ -933,7 +994,11 @@ impl Worker {
                 TargetCondition::Any | TargetCondition::Matches { .. }
             )
             && !self.inspects_destination(j)
-            && jobs.destination(idx).map_or_else(|| self.streams_new_file(j), |existing| {
+            && jobs.destination(idx).map_or_else(|| {
+                self.streams_new_file(j)
+                    && !self.split_new_upload(idx)
+                    && !self.opts.ssh_channels.split_download.load(Relaxed)
+            }, |existing| {
                 // An in-place file is written whether or not it is worth
                 // comparing first. On the same host without block reuse,
                 // the per-file path copies it in the kernel.
@@ -965,7 +1030,7 @@ impl Worker {
         let applied = change_ok(response, "put small batch").and_then(|response| match response {
             Response::Applied(applied) if applied.len() == sent.len() => Ok(applied
                 .into_iter()
-                .map(|e| e.map_or(Ok(None), Err))
+                .map(|e| e.map(|_| None))
                 .collect::<Vec<_>>()),
             Response::PublishedBatch(applied) if applied.len() == sent.len() => Ok(applied),
             other => bail!("unexpected response {other:?}"),
@@ -1000,6 +1065,16 @@ impl Worker {
             None => std::time::Instant::now(),
         };
         let valid = Self::record_small_batch_reply(&sent, response, results);
+        // A valid reply can still report a full destination. Stop local
+        // workers before refilling the window. Already issued writes drain
+        // and their individual results are reported as usual.
+        if self.opts.same_host
+            && sent
+                .iter()
+                .any(|&i| matches!(&results[i], Some(Err(e)) if capacity_os_kind(os_kind_of(e))))
+        {
+            self.sched.abort();
+        }
         self.settle_setup_latency();
         if self.adaptive_batches()
             && valid
@@ -1024,8 +1099,8 @@ impl Worker {
                     (bytes + jobs[idx].entry.size, files + 1)
                 });
             if files > 0 {
-                self.progress.add_bytes(bytes);
-                self.progress.add_tuning_files(files);
+                self.progress
+                    .credit_small_batch(bytes, files, self.sched.initial_batch(started));
             }
         }
         Ok(valid)
@@ -1039,6 +1114,11 @@ impl Worker {
     ) -> Result<()> {
         // Small files are read whole, never into a kept range buffer.
         self.src.release_read_buffer();
+        // Tracking waits for older Finalize replies anyway. Act on those
+        // replies before issuing a local batch or starting its neighbours.
+        if self.opts.same_host {
+            self.settle_publications(true)?;
+        }
         let early = self.dst.track_small_batches(self.progress.clone())?;
         let window = if self.compact_windows {
             2
@@ -1085,7 +1165,7 @@ impl Worker {
                 // A retired worker finishes its issued groups, but leaves the
                 // unread suffix available to peers instead of refilling the pipe.
                 while reads.len() < read_window {
-                    let started = std::time::Instant::now();
+                    let mut started = std::time::Instant::now();
                     if adaptive {
                         // Apply acknowledgments already queued by the reader
                         // before sizing more work. Waiting for a full write
@@ -1124,9 +1204,18 @@ impl Worker {
                     let Some(group) = next_group(limit) else {
                         break;
                     };
+                    // Reserve the entire read together. Per-file waits could
+                    // interleave across workers and release several groups at once.
+                    if self.bwlimit.is_some() {
+                        self.limit_read(jobs[group.clone()].iter().map(|job| job.entry.size).sum());
+                        if self.opts.same_host {
+                            // Time queued behind other workers on the rate
+                            // limiter says nothing about storage latency.
+                            started = std::time::Instant::now();
+                        }
+                    }
                     let mut requests = Vec::new();
                     for job in &jobs[group.clone()] {
-                        self.limit(job.entry.size);
                         requests.push(SmallRead {
                             path: job.src(),
                             source: self.source_reference(job),
@@ -1141,14 +1230,12 @@ impl Worker {
                     }
                     let count = requests.len();
                     if count > 0 {
-                        if let Err(error) = self.src.send(Request::ReadSmallBatch(requests)) {
-                            Self::fail_small_batch(results, group.clone(), &error);
-                            return Err(error);
-                        }
+                        self.sched
+                            .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)))?;
                     }
                     reads.push_back((group.clone(), count, started));
                 }
-                let Some((group, count, started)) = reads.pop_front() else {
+                let Some((group, count, mut started)) = reads.pop_front() else {
                     // Old writes can prevent refill before this window is full.
                     // Retire their replies and retry with the updated estimate.
                     if let Some(write) = writes.pop_front() {
@@ -1204,7 +1291,7 @@ impl Worker {
                     let block = match blocks.next() {
                         Some(Ok(block)) if block.data.len() as u64 == job.entry.size => Ok(block),
                         Some(Ok(_)) => Err(anyhow::anyhow!("block size mismatch on read")),
-                        Some(Err(error)) => Err(anyhow::anyhow!("read: {error}")),
+                        Some(Err(error)) => Err(endpoint_error(error).context("read")),
                         None => Err(anyhow::anyhow!("missing block in read small batch")),
                     };
                     let SmallBlock { data, hash, source } = match block {
@@ -1235,10 +1322,23 @@ impl Worker {
                     sent.push(idx);
                 }
                 if !puts.is_empty() {
-                    if let Err(error) = self.dst.send(Request::PutSmallBatch(puts)) {
-                        Self::fail_small_batch(results, sent, &error);
-                        return Err(error);
+                    if self.opts.same_host {
+                        if self.bwlimit.is_some() {
+                            let bytes = puts.iter().map(|put| put.data.len() as u64).sum();
+                            let waiting = std::time::Instant::now();
+                            self.limit_local_write(bytes);
+                            started += waiting.elapsed();
+                        }
+                        if self.sched.is_aborted() {
+                            break;
+                        }
                     }
+                    if let Some(scope) =
+                        early.as_ref().filter(|_| self.sched.initial_batch(started))
+                    {
+                        scope.mark_next_initial();
+                    }
+                    self.dst.send(Request::PutSmallBatch(puts))?;
                     writes.push_back((sent, started));
                 }
                 if writes.len() >= write_window
@@ -1428,10 +1528,12 @@ impl Worker {
             .fold((0, 0), |(bytes, files), (job, _)| {
                 (bytes + job.entry.size, files + 1)
             });
-        if let Err(error) = result {
+        // Keep confirmed local replies on disconnect, even if a peer
+        // aborts before the retry. Only files without replies go back.
+        if result.is_err() && !(self.opts.same_host && self.transport_dead()) {
             self.progress.bytes_done.fetch_sub(credited, Relaxed);
             self.progress.undo_tuning_files(credited_files);
-            return Err(error);
+            return result;
         }
         for ((idx, j), res) in batch.iter().zip(jobs.iter()).zip(results) {
             let Some(res) = res else {
@@ -1439,25 +1541,20 @@ impl Worker {
                 continue;
             };
             if let Err(e) = res {
-                if self.kept_by_policy(j, &e) {
+                // Only a destination reply can establish a policy skip.
+                // A failed source read never reached the destination.
+                let destination = ChangeFailed::is(&e);
+                if destination && self.kept_by_policy(j, &e) {
                     self.skip_kept(*idx, j);
                     continue;
                 }
-                let failure = FileFailure::of(&e, self.opts.failure_hint_at(&j.dst()));
-                // The receiver lists a publication it refused or failed; a
-                // file that could not be read never reached it.
-                let listing = if ChangeFailed::is(&e) {
+                let failure = CopyFailure::of(&e, self.opts.failure_hint_at(&j.dst()));
+                let listing = if destination {
                     crate::results::ReceiverListing::Listed
                 } else {
                     crate::results::ReceiverListing::Unlisted
                 };
-                self.progress.entry_error_classified(
-                    &format!("syq: {}: {}", j.rel(), failure.message),
-                    Some(failure.class),
-                    failure.os_kind,
-                    Some((j.rel_bytes(), listing)),
-                );
-                self.emit_file_result_failed(j, &failure, listing);
+                self.report_file_failure(j, &failure, listing);
                 self.sched.fail_file(*idx);
                 if capacity_os_kind(failure.os_kind) {
                     self.sched.abort();
@@ -1496,13 +1593,9 @@ impl Worker {
                 });
             }
             self.opts.settled_source_job(j, j.dst_entry.as_deref());
-            if self.opts.itemize {
-                self.progress.println(&self.opts.itemized_job(j, false));
-            } else if self.opts.verbose > 0 {
-                self.progress.println(j.rel());
-            }
+            self.report_completion(j, None);
         }
-        Ok(())
+        result
     }
 
     /// Update the next attempt while the caller still owns the file.
@@ -1534,13 +1627,9 @@ impl Worker {
             self.refresh_unpublished(idx, j, e);
             self.sched.requeue(idx);
         } else {
-            self.progress.error(&format!(
-                "syq: {}: source changed during transfer (or vanished)",
-                j.rel()
-            ));
-            self.emit_file_result_failed(
+            self.report_file_failure(
                 j,
-                &FileFailure {
+                &CopyFailure {
                     class: "io",
                     retryable: "yes",
                     os_kind: None,
@@ -1579,15 +1668,9 @@ impl Worker {
     pub(super) fn record_file_failure(&self, idx: usize, error: &anyhow::Error) {
         if self.sched.fail_file(idx) {
             let job = self.job(idx);
-            let failure = FileFailure::of(error, self.opts.failure_hint_at(&job.dst()));
+            let failure = CopyFailure::of(error, self.opts.failure_hint_at(&job.dst()));
             let listing = self.receiver_listing(idx, error);
-            self.progress.entry_error_classified(
-                &format!("syq: {}: {}", job.rel(), failure.message),
-                Some(failure.class),
-                failure.os_kind,
-                Some((job.rel_bytes(), listing)),
-            );
-            self.emit_file_result_failed(&job, &failure, listing);
+            self.report_file_failure(&job, &failure, listing);
             if capacity_os_kind(failure.os_kind) {
                 self.sched.abort();
             }
@@ -1616,6 +1699,7 @@ impl Worker {
         }
         self.sched.take_receiver_hold(idx);
         self.progress.files_total.fetch_sub(1, Relaxed);
+        self.progress.kept_existing.fetch_add(1, Relaxed);
         self.progress.files_excluded.fetch_add(1, Relaxed);
         if !self.opts.quiet {
             self.progress
@@ -1659,14 +1743,19 @@ impl Worker {
         }
     }
 
-    /// One failed-transfer result record; the error itself was already
-    /// counted and printed by the caller.
-    pub(super) fn emit_file_result_failed(
+    /// Count the error and describe the same failure in both results records.
+    fn report_file_failure(
         &self,
         job: &WorkerJob,
-        failure: &FileFailure,
+        failure: &CopyFailure,
         listing: crate::results::ReceiverListing,
     ) {
+        self.progress.entry_error_classified(
+            &format!("syq: {}: {}", job.rel(), failure.message),
+            Some(failure.class),
+            failure.os_kind,
+            Some((job.rel_bytes(), listing)),
+        );
         // Verification reports differences and inspection failures as errors,
         // never as a transfer operation that could be mistaken for a write.
         if self.opts.dry_run {
@@ -1762,7 +1851,7 @@ impl Worker {
         // The current file would be hashed even without look-ahead.
         for other in self
             .sched
-            .take_hash_peers(idx, self.gate.active(), count, budget)
+            .take_probe_peers(idx, self.gate.active(), count, budget)
         {
             if self.look_ahead_hash(other) {
                 files.push(other);
@@ -1795,7 +1884,7 @@ impl Worker {
                 // A worker can retire or another can join while earlier
                 // files are being handled. Each file has its own data window.
                 self.select_windows();
-                self.handle_with_hash(i, &mut hash)
+                self.handle_with_hash(i, &mut hash, false)
                     .or_else(|e| self.file_error(i, e))
             };
             // Preparation can choose another route before the source hashes
@@ -1812,13 +1901,14 @@ impl Worker {
     }
 
     pub(super) fn handle_file(&mut self, idx: usize) -> Result<()> {
-        self.handle_with_hash(idx, &mut None)
+        self.handle_with_hash(idx, &mut None, false)
     }
 
     fn handle_with_hash(
         &mut self,
         idx: usize,
         hash: &mut Option<crate::conn::PendingReply>,
+        snapshot_checked: bool,
     ) -> Result<()> {
         /// How the file is completed once planned.
         enum Plan {
@@ -1834,41 +1924,41 @@ impl Worker {
             Linked,
             /// A verified content match whose metadata is already applied:
             /// only the source check remains.
-            Matched,
+            Matched(MetadataOutcome),
         }
 
         let job = self.job(idx);
-        if job.compare_ranges {
+        if job.comparison != RangeComparison::Off {
             // A source-change retry chooses its policy again from current facts.
-            self.sched.jobs.lock().unwrap()[idx].compare_ranges = false;
+            self.sched.jobs.lock().unwrap()[idx].comparison = RangeComparison::Off;
         }
         let size = job.entry.size;
         let opts = self.opts.clone();
-        let _ = &opts;
+        let mut upload_piece = None;
 
         let planned: Result<Plan> = (|| {
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
                 anyhow::ensure!(
                     self.opts.if_exists != Some(crate::cli::IfExists::Error),
-                    "destination already exists: {} (--if-exists=error)",
-                    job.rel()
+                    CopyProblem::Conflict(format!(
+                        "destination already exists: {} (--if-exists=error)",
+                        self.opts.display_target(&job.dst())
+                    ))
                 );
                 let diff = self.diff_final_and_hold(&job)?;
                 anyhow::ensure!(
                     diff.ranges.is_empty() && diff.held_len == Some(size),
-                    "{}",
-                    self.opts.file_difference_message(job.rel())
+                    CopyProblem::Conflict(self.opts.file_difference_message(&job.dst()))
                 );
                 // A content-identical file the receiver will not keep is
                 // replaced below, as a changed file is.
                 if !job.replace {
-                    self.finish_matched_basis(idx, &job)?;
-                    return Ok(Plan::Matched);
+                    return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                 }
             }
 
-            if self.try_expected_match(idx, &job)? {
-                return Ok(Plan::Matched);
+            if let Some(outcome) = self.try_expected_match(idx, &job)? {
+                return Ok(Plan::Matched(outcome));
             }
 
             // A file a grouped comparison already found different, or could not
@@ -1886,14 +1976,14 @@ impl Worker {
             if checksum && self.opts.same_host && !reuse_blocks && size > 0 && !job.replace {
                 if let Some(existing) = final_file {
                     if existing.size() == size && self.matches_final_windows(&job)? {
-                        self.finish_matched_basis(idx, &job)?;
-                        return Ok(Plan::Matched);
+                        return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                     known_different = true;
                 }
             }
 
-            if opts.snapshots.enabled()
+            if !snapshot_checked
+                && opts.snapshots.enabled()
                 && !job.compare_per_file
                 && !self.sched.is_aborted()
                 && opts.expected_hashes_for(&job).is_none()
@@ -1909,28 +1999,12 @@ impl Worker {
                 {
                     let diff = self.diff_final_and_hold(&job)?;
                     if diff.ranges.is_empty() && diff.held_len == Some(size) {
-                        self.finish_matched_basis(idx, &job)?;
-                        return Ok(Plan::Matched);
+                        return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                 }
-                match self.try_snapshot(&job)? {
-                    SnapshotReply::Linked {
-                        dev,
-                        ino,
-                        partials_remain,
-                    } => {
-                        if partials_remain {
-                            self.progress
-                                .earlier_partials
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .insert(idx);
-                        }
-                        self.record_hardlink_identity(idx, &job, Some((dev, ino)))?;
-                        return Ok(Plan::Linked);
-                    }
-                    SnapshotReply::Unused => {}
-                    other => bail!("unexpected snapshot reply {other:?}"),
+                let reply = self.try_snapshot(&job)?;
+                if self.snapshot_linked(idx, &job, reply)? {
+                    return Ok(Plan::Linked);
                 }
             }
 
@@ -1968,7 +2042,7 @@ impl Worker {
                 // The one-worker automatic start was only a cheap direct
                 // copy probe. Restore the normal local worker count before
                 // exposing userspace ranges for an unsupported offload.
-                self.sched.request_direct_fallback();
+                self.sched.request_direct_fallback(idx);
             }
             let final_entry = job.dst_entry.as_deref();
             if let Some(f) = &final_entry {
@@ -1977,7 +2051,23 @@ impl Worker {
                 }
             }
             let final_is_file = final_entry.as_ref().is_some_and(|f| f.kind() == Kind::File);
-            let full = || if size > 0 { vec![(0, size)] } else { vec![] };
+            let split = job.attempt == 0
+                && (!reuse_blocks || !final_is_file)
+                && size > self.sched.min_split
+                && opts.ssh_channels.split_download.load(Relaxed);
+            let full = || {
+                if size == 0 {
+                    vec![]
+                } else if split {
+                    // This is a whole download, with no partial or blocks
+                    // to reuse. Split once, before either channel can read.
+                    // Give any trailing partial block to the second half.
+                    let middle = (size / opts.block).div_ceil(2) * opts.block;
+                    vec![(0, middle), (middle, size)]
+                } else {
+                    vec![(0, size)]
+                }
+            };
             // Unless --inplace was explicit, changed files are published
             // through a sidecar + atomic rename. Small new files normally take
             // the batched small-file path instead of reaching this worker path.
@@ -1992,8 +2082,7 @@ impl Worker {
                 if inplace && final_is_file && (reuse_blocks || (checksum && !known_different)) {
                     let diff = self.diff_final_and_hold(&job)?;
                     if diff.ranges.is_empty() && diff.held_len == Some(size) {
-                        self.finish_matched_basis(idx, &job)?;
-                        return Ok(Plan::Matched);
+                        return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                     // `--in-place=update`: a differing file the receiver will
                     // not update in place is replaced, from the file it
@@ -2040,7 +2129,7 @@ impl Worker {
             let inplace_ranges = inplace_diff.map(|diff| diff.ranges);
 
             if prepared.partial_size.is_some() || prepared.has_candidates || final_is_file {
-                self.sched.request_direct_fallback();
+                self.sched.request_direct_fallback(idx);
             }
             if inplace {
                 let ranges = if reuse_blocks {
@@ -2092,8 +2181,7 @@ impl Worker {
                 if final_entry.is_some_and(|entry| entry.size() == size)
                     && self.matches_final_windows(&job)?
                 {
-                    self.finish_matched_basis(idx, &job)?;
-                    return Ok(Plan::Matched);
+                    return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                 }
                 self.stage_comparison(idx, &job, true)?;
                 return Ok(Plan::Send(full()));
@@ -2109,8 +2197,7 @@ impl Worker {
                         let prefetched = hash.is_some();
                         let diff = self.diff_final_with_hash(&job, hash)?;
                         if diff.ranges.is_empty() && diff.held_len == Some(size) {
-                            self.finish_matched_basis(idx, &job)?;
-                            return Ok(Plan::Matched);
+                            return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                         }
                         // A data read here would queue behind the remaining
                         // source hashes while the destination is idle. Let
@@ -2131,8 +2218,7 @@ impl Worker {
             if final_is_file {
                 let diff = self.diff_final_and_hold(&job)?;
                 if diff.ranges.is_empty() && diff.held_len == Some(size) && !job.replace {
-                    self.finish_matched_basis(idx, &job)?;
-                    return Ok(Plan::Matched);
+                    return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                 }
                 if !self.whole_file_hashes(size) {
                     return Ok(Plan::Send(self.stage_large_file(idx, &job, true)?));
@@ -2148,12 +2234,41 @@ impl Worker {
             if prepared.has_candidates {
                 return Ok(Plan::Send(self.resume_ranges(idx, &job)?));
             }
+            // Only a new, whole upload can use these short refill ranges.
+            // Partials, comparisons and source-change retries keep their
+            // existing range boundaries.
+            if job.attempt == 0 && self.automatic_upload() {
+                if self.sched.shares_upload(idx) {
+                    // Limit the tuner before publishing the pieces, once
+                    // Prepare has ruled out a resume. A partial can still
+                    // restore the ordinary number of comparison workers.
+                    self.gate.limit_resources(SHARED_UPLOAD_WORKERS);
+                    opts.ssh_channels.whole_upload.store(true, Relaxed);
+                    if self.gate.ready_through(1) {
+                        self.sched.request_worker_count(SHARED_UPLOAD_WORKERS);
+                    }
+                    #[cfg(debug_assertions)]
+                    crate::fsops::test_race_barrier(
+                        "SYQ_TEST_SHARED_UPLOAD_READY_FILE",
+                        "SYQ_TEST_SHARED_UPLOAD_CONTINUE_FILE",
+                        "shared upload",
+                    )?;
+                    upload_piece = Some(2 << 20);
+                } else if opts.ssh_channels.upload_shared.get().is_some() {
+                    upload_piece = Some(self.sched.block);
+                }
+            }
             Ok(Plan::Send(full()))
         })();
 
         let plan = match planned {
             Ok(plan) => plan,
             Err(e) => {
+                if snapshot_checked && self.transport_dead() {
+                    // This individual copy already rejected its donor. Keep
+                    // that decision if Prepare itself lost its reply.
+                    self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
+                }
                 if self.end_failed_probe(idx, &e) {
                     return Ok(());
                 }
@@ -2170,27 +2285,25 @@ impl Worker {
                 self.sched.requeue_probed(idx);
                 return Ok(());
             }
-            Plan::Send(ranges) => (ranges, false),
-            Plan::Matched => (Vec::new(), true),
-            Plan::Linked => {
-                self.sched.ranges_ready(idx, vec![]);
-                job.done().store(size, Relaxed);
-                self.progress.bytes_total.fetch_sub(size, Relaxed);
-                self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-                return self.complete_file(job, false);
-            }
+            Plan::Send(ranges) => (ranges, None),
+            Plan::Matched(outcome) => (Vec::new(), Some(outcome)),
+            Plan::Linked => return self.complete_link(idx, job),
             Plan::Copied => {
                 self.sched.ranges_ready(idx, vec![]);
-                return self.publish(idx, false);
+                return self.publish(idx, None);
             }
         };
         let to_send: u64 = ranges.iter().map(|(o, e)| e - o).sum();
         job.done().store(size - to_send, Relaxed);
-        self.progress
-            .bytes_unchanged
-            .fetch_add(size - to_send, Relaxed);
+        // The first attempt already accounted for each byte it wrote
+        // or reused. A retry can find that same data at the final name.
+        if !job.wrote_in_place {
+            self.progress
+                .bytes_unchanged
+                .fetch_add(size - to_send, Relaxed);
+        }
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
-        match self.sched.ranges_ready(idx, ranges) {
+        match self.sched.start_ranges(idx, ranges, upload_piece) {
             Some(h) => {
                 let start = h.lock().unwrap().pos;
                 let mut credited = 0;
@@ -2205,7 +2318,7 @@ impl Worker {
                     return Ok(());
                 }
                 if self.sched.range_done(&h) {
-                    self.publish(idx, false)?;
+                    self.publish(idx, None)?;
                 }
             }
             None => self.publish(idx, matched)?,
@@ -2213,12 +2326,10 @@ impl Worker {
         Ok(())
     }
 
-    /// Link a matching snapshot file. Hash the source only when a candidate
-    /// has passed the metadata checks and the copy requires equal contents.
-    fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+    fn snapshot_plan(&self, job: &WorkerJob) -> SnapshotPlan {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
-        let mut plan = SnapshotPlan {
+        SnapshotPlan {
             size: job.entry.size,
             source_time: (job.entry.mtime, job.entry.mtime_nsec),
             meta,
@@ -2233,7 +2344,13 @@ impl Worker {
                 || (self.opts.protects_existing_contents() && job.dst_entry.is_some()),
             hash: None,
             source: (!self.opts.src_remote).then_some((job.entry.dev, job.entry.ino)),
-        };
+        }
+    }
+
+    /// Link a matching snapshot file. Hash the source only when a candidate
+    /// has passed the metadata checks and the copy requires equal contents.
+    fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+        let mut plan = self.snapshot_plan(job);
         let mut reply = self.snapshot_request(Request::TrySnapshot {
             path: job.dst(),
             plan: Box::new(plan.clone()),
@@ -2272,6 +2389,10 @@ impl Worker {
         if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
             return Ok(SnapshotReply::Unused);
         }
+        self.publish_snapshot(job)
+    }
+
+    fn publish_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
         // As in `publication_checks`: a source file this copy writes named
         // as one of this file's partials is not an earlier copy's.
         let dst = job.dst();
@@ -2587,10 +2708,9 @@ impl Worker {
             other => bail!("unexpected staging response {other:?}"),
         };
         let mut jobs = self.sched.jobs.lock().unwrap();
-        jobs[idx].compare_ranges = true;
-        jobs[idx].compare_final = compare_final;
+        jobs[idx].comparison = RangeComparison::from_basis(compare_final);
         drop(jobs);
-        self.sched.request_direct_fallback();
+        self.sched.request_direct_fallback(idx);
         Ok(())
     }
 
@@ -2773,6 +2893,11 @@ impl Worker {
         ))
     }
 
+    fn split_new_upload(&self, idx: usize) -> bool {
+        self.opts.ssh_channels.split_new_upload.load(Relaxed)
+            && !self.sched.is_upload_companion(idx)
+    }
+
     fn prepare_file(
         &mut self,
         idx: usize,
@@ -2782,13 +2907,25 @@ impl Worker {
         // The receiver creates an in-place file in its final mode and a
         // sidecar in its staged mode, the final bits, unless a group change
         // or an ACL keeps either private until finalize.
+        let mut flags = self.publication_flags(job);
+        let split_upload = self.split_new_upload(idx)
+            && job.dst_entry.is_none()
+            && !self.opts.snapshots.enabled()
+            && !self.opts.has_expected_for(job)
+            && self.streams_new_file(job);
+        if split_upload || self.opts.ssh_channels.split_download.load(Relaxed) {
+            // Keep the streamed patch's owner-only stage. With no mode
+            // requested, Prepare creates it privately. Finalize still
+            // receives the full publication flags and source mode.
+            flags &= !(flags::MODE | flags::RECEIVER_MODE);
+        }
         let sent = self.dst.call(Request::Prepare {
             path: job.dst(),
             size: job.entry.size,
             inplace: job.inplace,
             copy_id: self.copy_id(),
             mode: self.create_mode(job),
-            flags: self.publication_flags(job),
+            flags,
             acl: crate::fsops::has_acl(job.entry.inode_metadata.as_deref()),
             scanned: job.scanned,
             attempt: job.attempt,
@@ -3103,7 +3240,7 @@ impl Worker {
         };
         let idx = h.lock().unwrap().idx;
         let job = self.job(idx);
-        if job.compare_ranges {
+        if job.comparison != RangeComparison::Off {
             return self.transfer_comparing_range(&job, h, credited);
         }
         // An open stream can fill the kernel's socket queues even with
@@ -3194,7 +3331,7 @@ impl Worker {
         block: u64,
     ) -> Request {
         Request::HashWindow {
-            final_basis: job.compare_final,
+            final_basis: job.comparison == RangeComparison::Final,
             path: job.dst(),
             copy_id: self.copy_id(),
             off: start,
@@ -3309,6 +3446,58 @@ impl Worker {
         );
     }
 
+    /// Check the reply against its request before reserving bandwidth or
+    /// sending bytes. Both block types must cover exactly the requested range.
+    fn range_write_request(
+        &self,
+        job: &WorkerJob,
+        expected_off: u64,
+        expected_len: u64,
+        response: Response,
+    ) -> Result<Request> {
+        Ok(match response {
+            Response::Block { off, hash, data } => {
+                validate_range_reply(expected_off, expected_len, off, data.len())?;
+                Request::WriteRange {
+                    path: job.dst(),
+                    inplace: job.inplace,
+                    copy_id: self.copy_id(),
+                    attempt: job.attempt,
+                    off,
+                    hash,
+                    data,
+                }
+            }
+            Response::SparseBlock {
+                off,
+                len,
+                hash,
+                extents,
+            } => {
+                validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
+                Request::WriteSparseRange {
+                    path: job.dst(),
+                    inplace: job.inplace,
+                    copy_id: self.copy_id(),
+                    attempt: job.attempt,
+                    off,
+                    len,
+                    hash,
+                    extents,
+                }
+            }
+            other => bail!("unexpected response {other:?}"),
+        })
+    }
+
+    /// The caller collects the write reply.
+    fn send_range_write(&mut self, write: Request) -> Result<()> {
+        if let Some(buffer) = self.dst.send_recycling(write)? {
+            self.src.reuse_read_buffer(buffer);
+        }
+        Ok(())
+    }
+
     pub(super) fn transfer_range_pipeline(
         &mut self,
         job: &WorkerJob,
@@ -3323,6 +3512,16 @@ impl Worker {
             (range.idx, (range.pos < range.end).then_some(0), range.split)
         };
         let upload = self.upload_window();
+        // Keep the 16-deep window to 4 MiB per sender on the shared
+        // upload. The adaptive budget can still choose smaller requests.
+        let request_limit = if self.opts.ssh_channels.whole_upload.load(Relaxed)
+            && self.sched.shares_upload(idx)
+            && job.attempt == 0
+        {
+            block.min(256 << 10)
+        } else {
+            block
+        };
         let mut flights = vec![Some(RangeFlight::new(primary.clone()))];
         let mut pending_reads = std::collections::VecDeque::new();
         let mut pending_writes = std::collections::VecDeque::new();
@@ -3348,6 +3547,7 @@ impl Worker {
         });
         let mut slow = budget.below_range_start();
         let mut released = false;
+        let mut read_failed = false;
         let result = (|| -> Result<()> {
             loop {
                 if adaptive {
@@ -3411,7 +3611,7 @@ impl Worker {
                     let request = if adaptive {
                         // This worker may have learned its budget with fewer
                         // active peers, before compact windows were needed.
-                        budget.request_bytes().min(block)
+                        budget.request_bytes().min(request_limit)
                     } else {
                         block
                     };
@@ -3434,7 +3634,7 @@ impl Worker {
                     };
                     flight.pending += 1;
                     let started = std::time::Instant::now();
-                    self.limit(n);
+                    self.limit_read(n);
                     self.src.send(Request::ReadRange {
                         path: job.src(),
                         source: self.source_reference(job),
@@ -3466,45 +3666,14 @@ impl Worker {
                 };
 
                 let response = self.src.recv();
-                let n = match ok(response?, "read")? {
-                    Response::Block { off, hash, data } => {
-                        validate_range_reply(expected_off, expected_len, off, data.len())?;
-                        let n = data.len() as u64;
-                        if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
-                            path: job.dst(),
-                            inplace: job.inplace,
-                            copy_id: self.copy_id(),
-                            attempt: job.attempt,
-                            off,
-                            hash,
-                            data,
-                        })? {
-                            self.src.reuse_read_buffer(buffer);
-                        }
-                        n
-                    }
-                    Response::SparseBlock {
-                        off,
-                        len,
-                        hash,
-                        extents,
-                    } => {
-                        validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
-                        self.dst.send(Request::WriteSparseRange {
-                            path: job.dst(),
-                            inplace: job.inplace,
-                            copy_id: self.copy_id(),
-                            attempt: job.attempt,
-                            off,
-                            len,
-                            hash,
-                            extents,
-                        })?;
-                        u64::from(len)
-                    }
-                    other => bail!("unexpected response {other:?}"),
-                };
-                pending_writes.push_back((slot, n, started));
+                let response = ok(response?, "read").inspect_err(|_| read_failed = true)?;
+                let write = self.range_write_request(job, expected_off, expected_len, response)?;
+                self.limit_local_write(expected_len);
+                if self.local_write_cancelled() {
+                    break;
+                }
+                self.send_range_write(write)?;
+                pending_writes.push_back((slot, expected_len, started));
                 while pending_writes.len() >= write_window
                     || upload.as_ref().is_some_and(|upload| {
                         pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>() >= upload.window()
@@ -3548,7 +3717,13 @@ impl Worker {
                     );
                 },
             );
-            result.and(source_end).and(destination_end)
+            self.finish_download_read(
+                job,
+                read_failed,
+                result.and(source_end),
+                destination_end.is_ok(),
+            )
+            .and(destination_end)
         };
         self.range_budget = Some(budget);
         *credited += flights[0].as_ref().expect("primary share").credited;
@@ -3561,6 +3736,35 @@ impl Worker {
                 let done = self.sched.range_done(&flight.handle);
                 debug_assert!(!done);
             }
+        }
+        result
+    }
+
+    /// A source can shrink after comparison. As for a streamed patch,
+    /// check it again after all writes settle. Only an ordinary read
+    /// refusal can wait. A failed write, connection or validation cannot.
+    fn finish_download_read(
+        &self,
+        job: &WorkerJob,
+        read_failed: bool,
+        result: Result<()>,
+        writes_ok: bool,
+    ) -> Result<()> {
+        if read_failed
+            && writes_ok
+            && job.attempt == 0
+            && self.opts.ssh_channels.split_download.load(Relaxed)
+            && !self.transport_dead()
+        {
+            if let Err(error) = result {
+                self.opts
+                    .ssh_channels
+                    .download_read_error
+                    .lock()
+                    .unwrap()
+                    .get_or_insert(error);
+            }
+            return Ok(());
         }
         result
     }
@@ -3609,6 +3813,7 @@ impl Worker {
             return Err(error);
         }
         let mut sent = 0;
+        let mut read_failed = false;
         let result = (|| -> Result<()> {
             let mut expected = start;
             let mut announced_end = end;
@@ -3629,7 +3834,9 @@ impl Worker {
                 self.dst.check_streaming_writes()?;
                 let requested = (end - expected).min(block);
                 let policy = self.opts.hash_policy;
-                let claimed = match ok(self.src.recv()?, "read stream")? {
+                let claimed = match ok(self.src.recv()?, "read stream")
+                    .inspect_err(|_| read_failed = true)?
+                {
                     Response::Block {
                         off,
                         mut hash,
@@ -3658,6 +3865,9 @@ impl Worker {
                             break;
                         }
                         self.limit(claimed);
+                        if self.local_write_cancelled() {
+                            break;
+                        }
                         if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
                             path: job.dst(),
                             inplace: job.inplace,
@@ -3703,6 +3913,9 @@ impl Worker {
                             break;
                         }
                         self.limit(claimed);
+                        if self.local_write_cancelled() {
+                            break;
+                        }
                         self.dst.send(Request::WriteSparseRange {
                             path: job.dst(),
                             inplace: job.inplace,
@@ -3742,7 +3955,14 @@ impl Worker {
         let source_end = source_end.map(|discarded| {
             self.benchmark.stream_discarded_bytes += discarded;
         });
-        result.and(source_end).and(destination_end)
+        self.finish_download_read(
+            &job,
+            read_failed,
+            result,
+            destination_end.is_ok() && source_end.is_ok(),
+        )
+        .and(source_end)
+        .and(destination_end)
     }
 
     pub(super) fn retry_credited_range(&self, handle: &RangeHandle, start: u64, credited: u64) {
@@ -3774,6 +3994,31 @@ impl Worker {
     /// Pace `bytes` under `--bwlimit`, as `BandwidthLimit::wait` does, but
     /// stop waiting once the copy has failed.
     pub(super) fn limit(&self, bytes: u64) {
+        self.limit_read(bytes);
+        self.limit_local_write(bytes);
+    }
+
+    // Ranges and small batches reserve before reading. Other paths already
+    // pace at submission, so they check both clocks together in limit().
+    fn limit_read(&self, bytes: u64) {
+        self.pace(bytes, BandwidthLimit::reserve);
+    }
+
+    fn local_write_cancelled(&self) -> bool {
+        self.opts.same_host && self.bwlimit.is_some() && self.sched.is_aborted()
+    }
+
+    fn limit_local_write(&self, bytes: u64) {
+        if self.opts.same_host {
+            self.pace(bytes, BandwidthLimit::reserve_local_write);
+        }
+    }
+
+    fn pace(
+        &self,
+        bytes: u64,
+        reserve: impl FnOnce(&BandwidthLimit, std::time::Instant, u64) -> std::time::Instant,
+    ) {
         if let Some(limit) = &self.bwlimit {
             if bytes == 0 {
                 return;
@@ -3783,7 +4028,7 @@ impl Worker {
                 .as_ref()
                 .map(|a| a.span(crate::transfer_observations::Stage::Pacing));
             let now = std::time::Instant::now();
-            let at = limit.reserve(now, bytes);
+            let at = reserve(limit, now, bytes);
             if at > now {
                 self.sched.sleep_unless_aborted(at);
             }
@@ -3824,7 +4069,16 @@ impl Worker {
             copy_id: self.copy_id(),
             meta,
             flags: self.publication_flags(job),
-            scanned: job.scanned,
+            // A replacement patch with no seed looks up the current
+            // destination mode when publishing. Preserve that lookup if
+            // we delivered the same data in two ranges instead.
+            scanned: if matches!(job.scanned, crate::proto::ScannedDestination::File(_))
+                && self.opts.ssh_channels.split_download.load(Relaxed)
+            {
+                crate::proto::ScannedDestination::Unknown
+            } else {
+                job.scanned
+            },
             condition: job.target_condition,
             earlier_partials,
         }
@@ -3903,7 +4157,7 @@ impl Worker {
             "finalize-ready",
         )?;
         self.receiver_published(idx);
-        self.complete_file(job, false)
+        self.complete_file(job, None)
     }
 
     pub(super) fn contents_match(&mut self, job: &WorkerJob) -> Result<bool> {
@@ -3948,9 +4202,10 @@ impl Worker {
         &mut self,
         idx: usize,
         job: &WorkerJob,
-        destination_completed: bool,
+        destination: DestinationAtRecheck,
         now: Option<Entry>,
     ) -> Result<bool> {
+        let destination_completed = !matches!(destination, DestinationAtRecheck::Unpublished);
         let changed = source_changed(&job.entry, now.as_ref());
         if changed {
             // A retry is held to the same condition, which a file this
@@ -3971,6 +4226,7 @@ impl Worker {
                     self.progress.bytes_total.fetch_add(e.size, Relaxed);
                     j.entry = e.into();
                     j.attempt += 1;
+                    j.wrote_in_place |= matches!(destination, DestinationAtRecheck::WrittenInPlace);
                     jobs.done(idx).store(0, Relaxed);
                     if let Some(published) = published {
                         jobs.set_destination(idx, published);
@@ -3985,14 +4241,17 @@ impl Worker {
         Ok(true)
     }
 
-    pub(super) fn complete_file(&self, job: WorkerJob, matched: bool) -> Result<()> {
+    pub(super) fn complete_file(
+        &self,
+        job: WorkerJob,
+        matched: Option<MetadataOutcome>,
+    ) -> Result<()> {
         self.opts.settled_source_job(&job, job.dst_entry.as_deref());
-        if self.opts.itemize {
-            if let Some(line) = self.opts.itemized_completion(&job, matched) {
-                self.progress.println(&line);
-            }
-        }
-        if matched {
+        // A retry can match the bytes this copy already wrote. Count the
+        // transfer once, including its successful operation record.
+        let matched = matched.filter(|_| !job.wrote_in_place);
+        self.report_completion(&job, matched);
+        if matched.is_some() {
             // Every byte of a matched file was counted as unchanged.
             self.progress.files_total.fetch_sub(1, Relaxed);
             self.progress.files_unchanged.fetch_add(1, Relaxed);
@@ -4019,10 +4278,60 @@ impl Worker {
                 );
             }
         }
-        if !matched && self.opts.verbose > 0 && !self.opts.itemize {
-            self.progress.println(job.rel());
-        }
         Ok(())
+    }
+
+    /// The receiver may have repaired metadata even though every byte
+    /// matched. Only count updates the reply can confirm.
+    pub(super) fn report_completion(&self, job: &WorkerJob, matched: Option<MetadataOutcome>) {
+        let opts = &self.opts;
+        if let Some(outcome) = matched {
+            // A hard-link representative can reach the worker for metadata
+            // repair alone. try_expected_match then trusts the quick check.
+            // A protected destination or a declared digest requires checking
+            // the contents even when that same quick check would pass.
+            let quick = opts.hardlinks
+                && job.entry.nlink > 1
+                && !job.compared
+                && !opts.has_expected_for(job)
+                && self.quick_match(job);
+            if !quick {
+                self.progress.hash_matches.fetch_add(1, Relaxed);
+            }
+            let Some(destination) = job.dst_entry.as_deref() else {
+                return;
+            };
+            let inode_changed = outcome.changed == 0
+                && opts.inode_metadata_differs(job.rel_bytes(), &job.entry, destination);
+            if outcome == MetadataOutcome::default() && !inode_changed {
+                if opts.verbose > 0 && !opts.rsync_creation {
+                    self.progress.println(&format!(
+                        "skip {} ({})",
+                        self.opts.display_target(&job.dst()),
+                        if quick {
+                            opts.quick_match_reason()
+                        } else {
+                            "contents matched"
+                        }
+                    ));
+                }
+                return;
+            };
+            MetadataReport::confirmed(outcome, inode_changed)
+                .settled(opts, &self.progress, || opts.display_target(&job.dst()));
+        }
+        if opts.itemize {
+            self.progress
+                .println(&opts.itemized_job(job, matched.is_some()));
+        } else if matched.is_none() && opts.verbose > 0 {
+            if opts.rsync_creation {
+                self.progress.println(job.rel());
+            } else {
+                let target = opts.display_target(&job.dst());
+                self.progress
+                    .println(&format!("{} → {target}", opts.display_source(&job.src())));
+            }
+        }
     }
 
     // Keep digest reads in workers so one large file cannot stall directory
@@ -4031,26 +4340,33 @@ impl Worker {
     // endpoints regardless of matching metadata or an expected digest. A
     // hardlink representative without an expected digest is otherwise kept
     // on matching size and time alone, which --hash-or-copy does not trust.
-    pub(super) fn try_expected_match(&mut self, idx: usize, job: &WorkerJob) -> Result<bool> {
+    pub(super) fn try_expected_match(
+        &mut self,
+        idx: usize,
+        job: &WorkerJob,
+    ) -> Result<Option<MetadataOutcome>> {
         // A file known to differ (`FileJobData::compared`) is not kept.
-        if job.replace || job.compared {
-            return Ok(false);
+        // On an in-place retry the block comparison uses a synthetic
+        // entry. Its inode belongs to the source, so it cannot authorize
+        // a metadata repair. Compare against the actual receiver file.
+        if job.replace || job.compared || job.wrote_in_place {
+            return Ok(None);
         }
         let expected = self.opts.expected_hashes_for(job);
         if expected.is_none()
             && !(self.opts.hardlinks && job.entry.nlink > 1 && !self.opts.hash_or_copy)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(destination) = job.dst_entry.as_deref() else {
-            return Ok(false);
+            return Ok(None);
         };
         if self.opts.checksum
             || !self
                 .opts
                 .metadata_matches(job.rel_bytes(), &job.entry, destination)
         {
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(expected) = expected {
             match self.dst.call(Request::ValidateDigest {
@@ -4058,7 +4374,7 @@ impl Worker {
                 expected,
             })? {
                 Response::Ok => {}
-                Response::Err(_) | Response::EndpointError(_) => return Ok(false),
+                Response::Err(_) | Response::EndpointError(_) => return Ok(None),
                 other => bail!("unexpected response validating destination digest: {other:?}"),
             }
         }
@@ -4084,22 +4400,25 @@ impl Worker {
             })?,
             "update metadata after expected digest match",
         )?;
-        match response {
-            Response::Applied(results) if results.len() == 1 => {
-                if let Some(error) = &results[0] {
-                    // A refusal to change the file in place stays readable
-                    // for `replacing`.
-                    return Err(ChangeFailed::replying(
-                        "update metadata after expected digest match",
-                        error.clone(),
-                    ));
+        let outcome = match response {
+            Response::Applied(mut results) if results.len() == 1 => {
+                match results.pop().unwrap() {
+                    Ok(Applied::Metadata(outcome)) => outcome,
+                    Ok(Applied::Done) => bail!("receiver omitted file metadata outcome"),
+                    // A refusal stays readable for `replacing`.
+                    Err(error) => {
+                        return Err(ChangeFailed::replying(
+                            "update metadata after expected digest match",
+                            error,
+                        ))
+                    }
                 }
             }
             other => bail!("unexpected metadata response: {other:?}"),
-        }
+        };
         let (dev, ino, ..) = destination.identity();
         self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
-        Ok(true)
+        Ok(Some(outcome))
     }
 
     pub(super) fn validate_expected_destination(&mut self, job: &WorkerJob) -> Result<()> {
@@ -4115,17 +4434,23 @@ impl Worker {
         Ok(())
     }
 
+    // The planner handles ordinary quick matches. For files it sends to a
+    // worker (including hard-link representatives), handle_file compares
+    // protected contents before trying a quick match, even on replacement.
+    fn quick_match(&self, job: &WorkerJob) -> bool {
+        !self.opts.protects_existing_contents()
+            && self.opts.trusts_size_and_time()
+            && job.dst_entry.as_deref().is_some_and(|destination| {
+                self.opts
+                    .metadata_matches(job.rel_bytes(), &job.entry, destination)
+            })
+    }
+
     pub(super) fn preview_file(&mut self, idx: usize) -> Result<()> {
         let job = self.job(idx);
+        let quick = self.quick_match(&job);
         let result = match job.dst_entry.as_deref() {
-            Some(destination)
-                if self.opts.trusts_size_and_time()
-                    && self
-                        .opts
-                        .metadata_matches(job.rel_bytes(), &job.entry, destination) =>
-            {
-                Ok(true)
-            }
+            _ if quick => Ok(true),
             Some(destination)
                 if destination.kind() == Kind::File && destination.size() == job.entry.size =>
             {
@@ -4144,8 +4469,7 @@ impl Worker {
         let matched = contents_match && !job.replace;
         anyhow::ensure!(
             contents_match || !self.opts.protects_existing_contents() || job.dst_entry.is_none(),
-            "{}",
-            self.opts.file_difference_message(job.rel())
+            CopyProblem::Conflict(self.opts.file_difference_message(&job.dst()))
         );
         if self.opts.hardlinks && job.entry.nlink > 1 {
             self.opts.hardlink_completions.lock().unwrap().insert(
@@ -4160,7 +4484,10 @@ impl Worker {
                 },
             );
         }
-        let (bytes, reason) = if matched {
+        let (bytes, reason, metadata) = if matched {
+            if !quick {
+                self.progress.hash_matches.fetch_add(1, Relaxed);
+            }
             self.progress.files_total.fetch_sub(1, Relaxed);
             self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
             self.progress.files_unchanged.fetch_add(1, Relaxed);
@@ -4172,18 +4499,15 @@ impl Worker {
                 .dst_entry
                 .as_deref()
                 .expect("preview comparison has a destination");
-            if self
-                .opts
-                .metadata_fix_flags(job.rel_bytes(), &job.entry, destination)
-                == 0
-                && !self
-                    .opts
-                    .inode_metadata_differs(job.rel_bytes(), &job.entry, destination)
-            {
+            let Some(changes) =
+                self.opts
+                    .file_metadata_changes(job.rel_bytes(), &job.entry, destination)
+            else {
                 return Ok(());
-            }
-            self.opts.dry_run_metadata_files.fetch_add(1, Relaxed);
-            (None, "metadata_differs")
+            };
+            let report = changes.preview(&self.opts);
+            report.count(&self.progress);
+            (None, "metadata_differs", Some(report))
         } else {
             // A real copy would rewrite the file in its directory.
             self.opts
@@ -4198,10 +4522,16 @@ impl Worker {
                 } else {
                     "content_differs"
                 },
+                None,
             )
         };
-        if let Some(results) = self.progress.results_writer() {
+        if let Some(results) = self
+            .progress
+            .results_writer()
+            .filter(|_| metadata.is_none_or(MetadataReport::may_change))
+        {
             results.emit_trace(&crate::results::TraceRecord {
+                ownership_conditional: metadata.is_some_and(|report| report.unconfirmed),
                 action: "transfer_file",
                 dst: job.rel_bytes(),
                 src: job.src_rel(),
@@ -4224,18 +4554,15 @@ impl Worker {
             );
             self.progress.println(&line);
         } else if self.opts.verbose > 0 {
-            self.progress.println(&if matched {
-                format!(
-                    "update metadata {} (requested file metadata differs)",
-                    display(&job.dst())
-                )
+            self.progress.println(&if let Some(report) = metadata {
+                report.line(&self.opts.display_target(&job.dst()), "file", &self.opts)
             } else if contents_match {
                 format!(
                     "replace file {} (requested file metadata differs, and it cannot be changed in place)",
-                    display(&job.dst())
+                    self.opts.display_target(&job.dst())
                 )
             } else {
-                format!("update file {} (contents differ)", display(&job.dst()))
+                format!("update file {} (contents differ)", self.opts.display_target(&job.dst()))
             });
         }
         Ok(())

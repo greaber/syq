@@ -4,14 +4,19 @@ List the entries directly in a directory, on this machine, on an SSH server,
 or in an S3 bucket. `syq ls` is [`syq find`](find.md) with `--depth 1`, and
 takes the same options; `--depth N` lists `N` levels instead.
 
+Dotfiles are included. Use `-l` (`--long`) to see file types, readable
+sizes, modification times in UTC and symlink targets.
+
 ```sh
-syq ls
-syq ls --long photos
-syq ls --on s3://backups laptop/
+syq ls -l photos
 ```
 
-Without a `PATH`, `ls` lists the current directory, or the bucket's root on
-S3. A directory `PATH` lists what it holds; any other `PATH` lists only itself.
+Use `--on` to choose an SSH server or a bucket, for example
+`syq ls --on nas photos` or `syq ls --on s3://backups laptop/`.
+
+Without a `PATH`, `ls` lists the current directory, or the selected bucket
+or prefix on S3. A directory `PATH` lists what it holds. Any other `PATH`
+lists only itself.
 Paths print starting with each `PATH` as you gave it, and directories print
 without a trailing slash. On a terminal, `ls` escapes control characters in
 names and symlink targets. See [Output](find.md#output) for how to pass
@@ -44,6 +49,7 @@ syq ls [OPTIONS] [PATH]...
 | `-d, --depth <N>` | List N levels beneath each path instead of 1 |
 | `--ignore <PATTERN>` | Skip paths matching a gitignore-style pattern, with everything beneath them (repeatable) |
 | `--ignore-from <FILE>` | Read gitignore-style patterns from FILE (repeatable; applied in command-line order with --ignore) |
+| `--ignore-from-fd <FD>` | Read ignore patterns from an open local descriptor (0 for stdin or 3 and above). Repeat with distinct descriptors. Rules apply in command-line order with --ignore and --ignore-from. |
 | `--where <EXPR>` | List only entries, directories included, that match an expression |
 | `--sort <FIELD[:asc\|desc]>` | Sort matches by path, name, size, mtime or depth (default direction: asc) |
 | `--limit <N>` | Print at most N matches across all paths |

@@ -14,34 +14,81 @@ where they should land, preview the changes, and rerun interrupted copies to res
 
 ## Try a copy
 
-Start with a local directory named `project`. The same copy can go to a local
-folder, an SSH server, or an S3 bucket:
+Start in an empty directory on your computer. Make a small project with a
+file and an empty folder.
+
+```sh
+mkdir project project/empty && printf 'hello\n' > project/notes.txt
+```
+
+Preview the copy with `-n` (`--dry-run`). Adding `-v` lists the paths so you
+can check that both entries will land under `backup/project`.
+
+```sh
+syq cp project --into backup -nv
+```
+
+Remove `-nv` to copy. Run the same command again to see what syq skips.
 
 ```sh
 syq cp project --into backup
-syq cp project --to server --into backup
-syq cp project --to s3://backups --into backup
 ```
 
-Each command puts `project` inside `backup`. Replace `server` with an SSH
-hostname or alias you normally use, or `backups` with an existing bucket.
-A relative SSH destination starts in your home directory on that server.
-See [S3 setup](object-storage.md#s3-options) for credentials and other providers.
+By default, matching size and modification time are enough to skip a file.
+If the copy stops early, [rerun it to resume](copy-files.md#resume-an-interrupted-copy).
 
-`--from` and `--to` choose the source and destination machines or buckets.
-Without them, paths are local. `--into` puts selected names inside a directory;
-`--as` chooses an exact destination name.
-
-To copy the contents of `project` directly into `backup`, use `--srcs-in`:
+Inspect the result to see `notes.txt` and the directory `empty`.
 
 ```sh
-syq cp --srcs-in project --to server --into backup
+syq ls -l backup/project
 ```
 
-Use `--dry-run` to preview a summary without copying, or `--dry-run -v`
-to list the planned changes by path. Files already in the destination are
-updated when they differ, and other files there stay unless you add
-`--prune`.
+To check the contents, have [`syq diff`](commands/diff.md) read and hash the
+files on both sides. A match prints nothing and exits with status 0.
+
+```sh
+syq diff project --into backup --compare hash
+```
+
+Directories copy recursively. A trailing slash on `project/` makes no
+difference in `syq cp`. To put the contents directly in `backup`, preview
+`--srcs-in` instead.
+
+```sh
+syq cp --srcs-in project --into backup -nv
+```
+
+`--into` keeps the name, and `--as` chooses an exact path.
+[Try the interactive examples](copy-files.md#see-where-files-go) to see
+how placement changes the tree.
+
+For rsync's trailing slash rules, [`syq rsync -avhn project/ backup/`](rsync.md)
+previews a copy of the contents with readable sizes (`-h`). Use `--help`
+for help.
+
+## Send the same project elsewhere
+
+Before uploading a real project, check the preview. Syq includes dotfiles
+and directories such as `.env` and `.git` unless you
+[exclude them](copy-files.md#ignoring-paths).
+
+Add `--to nas` to put `backup/project` in your home directory on an SSH
+server. Replace `nas` with your SSH hostname or alias. Even a preview can
+[install syq on the server](install.md#automatic-installation-on-ssh-servers).
+
+```sh
+syq cp project --to nas --into backup -nv
+```
+
+Or replace `backups` with an [existing S3 bucket](object-storage.md#s3-options)
+to preview an upload under `s3://backups/backup/project/`.
+
+```sh
+syq cp project --to s3://backups --into backup -nv
+```
+
+Remove `-nv` to send the files. To fetch them instead, choose the source
+with [`--from`](copy-files.md#copy-over-the-network).
 
 <a id="already-use-rsync"></a>
 

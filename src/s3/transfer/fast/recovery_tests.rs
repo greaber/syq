@@ -368,6 +368,129 @@ async fn slow_read_recovery_preserves_contents_and_identity() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree() {
+    let size = SIZE - 13;
+    let bytes = data_sized(size);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let connector = Responses {
+        size,
+        fault: "ok",
+        requests: requests.clone(),
+    };
+    let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "1"]);
+    engine.client = Client::from_conf(
+        aws_sdk_s3::config::Builder::new()
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "fixture",
+            ))
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .http_client(http_client_fn(move |_, _| {
+                SharedHttpConnector::new(connector.clone())
+            }))
+            .build(),
+    );
+    let object = Object {
+        key: "object".into(),
+        size: size as u64,
+        etag: "\"fixture-v1\"".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    // Truncate the first response after crossing the recovery boundary.
+    let part = SIZE / 2;
+    let initial = ByteStream::from(vec![b'x'; part + 1]);
+    let mut chunks = Vec::new();
+    let mut tree = subtrees::Part::new(0, object.size);
+    let algorithm = HashAlgorithm::Blake3;
+    let (first, second) = engine
+        .download_fast_range_into(
+            &object,
+            DownloadSink::Memory(&mut chunks),
+            0,
+            object.size,
+            Some(initial),
+            None,
+            Some((algorithm, part as u64)),
+            Some(&mut tree),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap()[0].0, 0);
+    assert_eq!(chunks.concat(), bytes);
+    assert_eq!(first, Digest::hash_bytes(algorithm, &bytes[..part]).value);
+    assert_eq!(
+        second.unwrap(),
+        Digest::hash_bytes(algorithm, &bytes[part..]).value
+    );
+    assert_eq!(
+        subtrees::merge(&tree.finish(), object.size),
+        algorithm.hash(&bytes)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_added_bodies_can_enable_the_second_increase() {
+    let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
+    let ramp = RangeRamp::new(16);
+    let object = Object {
+        key: "object".into(),
+        size: 20 << 20,
+        etag: "\"fixture-v1\"".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    let chunk = bytes::Bytes::from(vec![b'x'; 1 << 20]);
+    // Even four complete slow responses cannot open sixteen readers.
+    // Two of the new readers must sustain the earlier rate.
+    assert!(!ramp.sampling(4));
+    for (index, (ms, slots)) in [
+        (10, 4),
+        (10, 8),
+        (10, 8),
+        (10, 8),
+        (20, 8),
+        (10, 8),
+        (20, 8),
+        (10, 16),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let index = index as u64;
+        assert!(ramp.sampling(index));
+        let delay = Duration::from_millis(ms);
+        let body = Body {
+            chunks: VecDeque::from(vec![chunk.clone(); 20]),
+            delay,
+            ready: Box::pin(tokio::time::sleep(delay)),
+            dropped: None,
+        };
+        engine
+            .download_fast_range_into(
+                &object,
+                DownloadSink::Memory(&mut Vec::new()),
+                0,
+                object.size,
+                Some(ByteStream::new(SdkBody::from_body_1_x(body))),
+                None,
+                None,
+                None,
+                Some((&ramp, index)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ramp.slots.available_permits(), slots);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn memory_sink_transport_retry_clears_flushed_batches() {
     // 20 fragments of 4 KiB (80 KiB <= 128 KiB inline limit) flush at least one
     // 16-slice batch into DownloadSink::Memory before the transport error hits.
@@ -659,6 +782,37 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     assert!(format!("{err:#}").contains("stalled"), "{err:#}");
     assert_eq!(started.elapsed(), client::BODY_IDLE_TIMEOUT);
     output.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn response_read_errors_are_distinct_from_file_and_request_errors() {
+    use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
+    use std::io::{Error, ErrorKind};
+    let classify = |error: anyhow::Error| failure_details(&error).unwrap();
+    // Read through the same adapter as the direct writer. It wraps the
+    // SDK byte stream error inside an io::Error.
+    let mut body = ByteStream::new(SdkBody::taken()).into_async_read();
+    let error = body.read(&mut [0]).await.unwrap_err();
+    assert_eq!(classify(error.into()), ("transport", "yes", None));
+    assert_eq!(
+        classify(Error::from(ErrorKind::PermissionDenied).into()),
+        ("io", "unknown", Some("permission_denied"))
+    );
+    let reset = ConnectorError::io(Box::new(Error::from(ErrorKind::ConnectionReset)));
+    let denied =
+        crate::s3::retry::Permanent::connector(anyhow::anyhow!("storage authorization expired"));
+    for (failure, retry) in [(reset, "unknown"), (denied, "no")] {
+        let error = client::get_error(SdkError::dispatch_failure(failure));
+        assert_eq!(classify(error), ("transport", retry, None));
+    }
+    let source = crate::s3::file_body::ReadFailure(Error::from(ErrorKind::PermissionDenied));
+    let failure = SdkError::dispatch_failure(ConnectorError::io(Box::new(source)));
+    assert_eq!(
+        classify(client::put_error(failure)),
+        ("io", "unknown", Some("permission_denied"))
+    );
+    let error = client::put_error(SdkError::construction_failure("invalid request"));
+    assert_eq!(classify(error), ("usage", "no", Some("invalid_input")));
 }
 
 /// A GET that fails in a way no resend can fix, such as an expired storage

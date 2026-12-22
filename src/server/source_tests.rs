@@ -268,6 +268,79 @@ fn read(source: Option<RegisteredPath>, length: u32) -> Request {
 }
 
 #[test]
+fn file_scans_require_an_ordinary_control_and_exact_regular_selections() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let file = dir.path().join("file");
+    fs::write(&file, b"data").unwrap();
+    let policy = source_policy(&file);
+    let mut restricted = SourceServer::new(policy.clone());
+    let registered = restricted.register(registration(&policy));
+    let request = Request::ScanFiles(vec![registered[0].selection.clone()]);
+    assert!(request.control_only());
+    assert!(!request.allowed_on_source_worker());
+    assert!(matches!(
+        restricted.control.request(request),
+        Response::Err(_)
+    ));
+    restricted.control.shutdown();
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let thread = std::thread::spawn(move || {
+        serve(
+            server.try_clone().unwrap(),
+            server,
+            ServeSession {
+                over_ssh: true,
+                ..ServeSession::new(DescriptorSessionSlot::default())
+            },
+        )
+    });
+    let mut control = Channel::new(client, thread);
+    assert!(matches!(
+        control.hello(ConnectionRole::Control),
+        Response::HelloOk { .. }
+    ));
+    let mut selections = policy;
+    selections
+        .selections
+        .extend(source_policy(dir.path()).selections);
+    let Response::SourceRootsRegistered(roots) = control.request(registration(&selections)) else {
+        panic!("source registration failed");
+    };
+    let exact = &roots[0].selection;
+    let directory = &roots[1].selection;
+    for rejected in [
+        vec![],
+        vec![exact.clone(); MAX_FILE_SCANS + 1],
+        vec![directory.clone()],
+        vec![directory.join(b"file").unwrap()],
+        vec![exact.join(b"extra").unwrap()],
+    ] {
+        assert!(matches!(
+            control.request(Request::ScanFiles(rejected)),
+            Response::Err(_)
+        ));
+    }
+    // A later refusal neither loses the first result nor sends the third.
+    let files = vec![exact.clone(), directory.clone(), exact.clone()];
+    assert!(matches!(control.request(Request::ScanFiles(files)),
+        Response::ScanBatch(batch) if batch.len() == 1 && batch[0].path.is_empty() && batch[0].size == 4));
+    assert!(matches!(
+        control.reader.read_msg::<Response>().unwrap(),
+        Response::ScanDone
+    ));
+    assert!(matches!(
+        control.reader.read_msg::<Response>().unwrap(),
+        Response::Err(_)
+    ));
+    assert!(matches!(
+        control.request(Request::ConfigureComparison),
+        Response::Ok
+    ));
+    control.shutdown();
+}
+
+#[test]
 fn approved_source_control_and_worker_confine_reads_hashes_stats_and_mutation() {
     let temporary = crate::test_support::tempdir().unwrap();
     let approved = temporary.path().join("approved");

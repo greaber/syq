@@ -1210,7 +1210,7 @@ pub(crate) fn upload_roots(
         .context("storage destination missing")?;
     let target = super::local::key_path(&target.path)?;
     let named = options.route == super::Route::Upload
-        && args.mapping.path.is_none()
+        && args.mapping.input.is_none()
         && args.native.target_existence == crate::cli::Existence::Any;
     if !named {
         return Ok(vec![target]);

@@ -753,7 +753,7 @@ fn pinned_s3_copy_checks_decoded_delegated_keys() {
             encoded,
             "--as=b3V0",
         ]);
-        super::parse_native_copy_with_env(&args, super::SourceProbe::AssumeFiles, &|name| {
+        super::parse_native_copy_with_env("cp", &args, super::SourceProbe::AssumeFiles, &|name| {
             (name == crate::s3::authorization::started::SIGNING_ENV)
                 .then(|| OsString::from("0123456789abcdef"))
         })
@@ -1756,8 +1756,8 @@ fn receiving_names_are_refused_where_no_receiving_machine_can_serve() {
             "cp",
             "--from",
             "@laptop",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--into",
             "copy",
         ],
@@ -1977,6 +1977,120 @@ fn selector_and_placement_tables_match_the_parser() {
     }
 }
 
+#[test]
+fn mapping_dash_is_a_filename_and_descriptors_are_explicit() {
+    use crate::mapping::MappingInput;
+    for spelling in [&["--mapping", "-"][..], &["--mapping=-"]] {
+        let args =
+            Args::parse_args(&argv(&[&["cp"], spelling, &["--into", "out"]].concat())).unwrap();
+        assert_eq!(args.mapping.input, Some(MappingInput::Path(b"-".to_vec())));
+    }
+    for spelling in [&["--mapping-fd", "0"][..], &["--mapping-fd=0"]] {
+        let args =
+            Args::parse_args(&argv(&[&["cp"], spelling, &["--into", "out"]].concat())).unwrap();
+        assert_eq!(
+            args.mapping.input,
+            Some(MappingInput::Descriptor(super::InputFd(0)))
+        );
+    }
+}
+
+#[test]
+fn native_descriptor_inputs_reject_invalid_numbers_and_conflicting_uses() {
+    for number in ["-3", "-0", "1", "2", "3x", "2147483648"] {
+        for option in ["--mapping-fd", "--ignore-from-fd"] {
+            let argument = format!("{option}={number}");
+            let words = if option == "--mapping-fd" {
+                vec![argument.as_str(), "--into", "out"]
+            } else {
+                vec!["tree", argument.as_str(), "--into", "out"]
+            };
+            assert!(parse_native_copy(&argv(&words)).is_err(), "{words:?}");
+        }
+    }
+    for words in [
+        &["--mapping-fd=4", "--mapping=-", "--into", "out"][..],
+        &["--mapping-fd=4", "--ignore", "tmp", "--into", "out"],
+        &["--mapping-fd=4", "--ignore-from=rules", "--into", "out"],
+        &["--mapping-fd=4", "--ignore-from-fd=5", "--into", "out"],
+        &["--mapping=map", "--ignore-from-fd=5", "--into", "out"],
+        &["--mapping-fd=4", "--stream-mapping-fd=4", "--into", "out"],
+        &["--mapping-fd=4", "--results-fd=4", "--into", "out"],
+        &["--mapping-fd=4", "--into", "out", "--prune-before"],
+        &["--mapping-fd=4", "--src-fd=4", "--as", "out"],
+        &["--mapping-fd=4", "--as-fd=4"],
+        &["--into", "out", "--mapping-fd=4"],
+        &[
+            "tree",
+            "--ignore-from-fd=4",
+            "--results-fd=4",
+            "--into",
+            "out",
+        ],
+        &[
+            "tree",
+            "--ignore-from-fd=4",
+            "--ignore-from-fd=4",
+            "--into",
+            "out",
+        ],
+        &["--src-fd=4", "--ignore-from-fd=4", "--as", "out"],
+        &["tree", "--ignore-from-fd=4", "--as-fd=4"],
+        &["--delegated-operands-b64", "--mapping=-", "--into", "b3V0"],
+        &[
+            "--delegated-operands-b64",
+            "--ignore-from=file",
+            "c3Jj",
+            "--into",
+            "b3V0",
+        ],
+    ] {
+        assert!(parse_native_copy(&argv(words)).is_err(), "{words:?}");
+    }
+}
+
+#[test]
+fn copy_reads_descriptor_ignore_lines_once_in_option_order() {
+    use std::{fs::File, io::Read, os::fd::AsRawFd};
+    let temp = crate::test_support::tempdir().unwrap();
+    let rules = temp.path().join("rules");
+    std::fs::write(&rules, "from-file\n").unwrap();
+    let first = temp.path().join("first");
+    std::fs::write(&first, "skip\n\u{feff}from-fd\r\n!keep\n").unwrap();
+    let mut first = File::open(first).unwrap();
+    first.read_exact(&mut [0; 5]).unwrap();
+    let second = File::open(&rules).unwrap();
+    let mut args = Args::parse_args(&argv(&[
+        "cp",
+        "tree",
+        "--ignore=first",
+        "--ignore-from-fd",
+        &first.as_raw_fd().to_string(),
+        "--ignore-from",
+        rules.to_str().unwrap(),
+        "--ignore=second",
+        &format!("--ignore-from-fd={}", second.as_raw_fd()),
+        "--into",
+        "out",
+    ]))
+    .unwrap();
+    assert!(args.selection.ignore_lines.is_empty());
+    args.read_copy_inputs().unwrap();
+    assert_eq!(
+        args.selection.ignore_lines,
+        [
+            "first",
+            "from-fd",
+            "!keep",
+            "from-file",
+            "second",
+            "from-file"
+        ]
+    );
+    assert!(!args.has_pending_ignore_inputs());
+    assert_eq!(first.read(&mut [0]).unwrap(), 0);
+}
+
 /// An attached value ends a variadic option, as in clap, so a `-` after it
 /// is the next positional argument, a path named `-`; after a detached
 /// value it would be another value, and is refused as before.
@@ -2090,7 +2204,8 @@ mod coordinator_argv_roundtrip {
         };
         reject_detached_dash_native_values(&remote_os[1..]).unwrap();
         let mut reparsed =
-            parse_native_copy_with_env(&remote_os[1..], SourceProbe::AssumeFiles, &env).unwrap();
+            parse_native_copy_with_env("cp", &remote_os[1..], SourceProbe::AssumeFiles, &env)
+                .unwrap();
         reparsed.read_copy_inputs().unwrap();
 
         assert_round_trip(
@@ -2273,7 +2388,7 @@ mod coordinator_argv_roundtrip {
                 },
             mapping:
                 state::MappingManifest {
-                    path: native_mapping,
+                    input: native_mapping,
                     contents: mapping_contents,
                     parsed: parsed_mapping,
                 },
@@ -2296,13 +2411,13 @@ mod coordinator_argv_roundtrip {
             output:
                 state::RunOutput {
                     results: native_results,
-                    results_fd: native_results_fd,
                     results_override,
                     relay_results,
                     results_token,
                     suppress_summary,
                     width,
                     plan_source_host,
+                    implicit_storage_prefix,
                 },
             route:
                 state::CopyRoute {
@@ -2491,7 +2606,14 @@ mod coordinator_argv_roundtrip {
         // 2. Topology-dependent fields.
         assert!(*delegated, "{}", ctx());
         if topology.mapping {
-            assert_eq!(native_mapping.as_deref(), Some(&b"-"[..]), "{}", ctx());
+            assert_eq!(
+                native_mapping.as_ref(),
+                Some(&crate::mapping::MappingInput::Descriptor(
+                    crate::cli::InputFd(0)
+                )),
+                "{}",
+                ctx()
+            );
         } else {
             assert!(native_mapping.is_none(), "{}", ctx());
             let expected_locations: Vec<Location> = original
@@ -2624,7 +2746,6 @@ mod coordinator_argv_roundtrip {
         assert!(native_find.is_none());
         assert!(mapping_contents.is_none());
         assert!(native_results.is_none());
-        assert!(native_results_fd.is_none());
         assert_eq!(*suppress_summary, topology.suppress_summary, "{}", ctx());
         assert_eq!(*relay_results, topology.relay_results, "{}", ctx());
         // A move's copy stays on the invoking machine; its coordinator gets
@@ -2662,6 +2783,10 @@ mod coordinator_argv_roundtrip {
         assert!(directive_stdin.is_none());
         assert!(width.is_none());
         assert!(plan_source_host.is_none());
+        assert!(
+            !*implicit_storage_prefix,
+            "delegated commands use explicit placement"
+        );
         assert!(requester_stdin.is_none());
         assert_eq!(
             storage_signing.as_deref(),
@@ -2706,6 +2831,7 @@ mod coordinator_argv_roundtrip {
 
     #[test]
     fn coordinator_arguments_round_trip_every_args_field_and_native_option() {
+        use std::os::fd::AsRawFd;
         let mut emitted_longs = BTreeSet::new();
         let mut saw_short_flags = BTreeSet::new();
         let mut record = |remote: Vec<String>| {
@@ -2723,7 +2849,7 @@ mod coordinator_argv_roundtrip {
 
         // 1. Primary SSH-to-SSH case (coordinator at source) with a full set
         // of non-default options, including non-UTF-8 and leading-dash paths
-        // and `--ignore-from` expansion.
+        // and ignore rules loaded from both a file and an inherited descriptor.
         let temp = crate::test_support::tempdir().unwrap();
         let ignore_file = temp.path().join("ignores.txt");
         std::fs::write(&ignore_file, "*.bak\n!keep.bak\n").unwrap();
@@ -2749,7 +2875,9 @@ mod coordinator_argv_roundtrip {
             "--ignore=-leading-dash",
             "--ignore-from",
         ]);
+        let ignore_input = std::fs::File::open(&ignore_file).unwrap();
         case1.push(ignore_file.into_os_string());
+        case1.push(format!("--ignore-from-fd={}", ignore_input.as_raw_fd()).into());
         case1.extend(os(&[
             "--copy-metadata=mtime,permissions,ownership,specials,hardlinks,acls,xattrs,atimes,crtimes",
             "--sparse",
@@ -2978,13 +3106,13 @@ mod coordinator_argv_roundtrip {
             },
         ));
 
-        // 8. Mapping forwarded on coordinator stdin (`--mapping=-`).
+        // 8. Mapping forwarded on coordinator stdin, independent of the local descriptor.
         record(round_trip_case(
             &os(&[
                 "cp",
                 "--from",
                 "hosta",
-                "--mapping=-",
+                "--mapping-fd=37",
                 "--to",
                 "hostb",
                 "--into",
@@ -3041,6 +3169,8 @@ mod coordinator_argv_roundtrip {
         let handled_outside: BTreeSet<String> = [
             // Lowered into other forwarded options above.
             "ignore-from",
+            "ignore-from-fd",
+            "mapping",
             "srcs",
             "src-dirs",
             "src-non-dirs",

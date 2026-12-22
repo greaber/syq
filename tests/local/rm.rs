@@ -219,6 +219,39 @@ fn native_rm_missing_selectors_succeed() {
 }
 
 #[test]
+fn removal_summary_counts_entries_and_missing_paths() {
+    let t = Tmp::new();
+    write(&t.path("file"), b"data");
+    for (args, action, missing) in [
+        (
+            vec!["-n", "file", "missing"],
+            "would remove 1 entry",
+            "1 path missing",
+        ),
+        (
+            vec!["file", "missing", "other"],
+            "removed 1 entry",
+            "2 paths missing",
+        ),
+        (vec!["file"], "removed 0 entries", "1 path missing"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .arg("rm")
+            .args(args)
+            .current_dir(&t.0)
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.starts_with(&format!("syq: {action} in ")),
+            "{stdout}"
+        );
+        assert!(stdout.ends_with(&format!(", {missing}\n")), "{stdout}");
+    }
+}
+
+#[test]
 fn native_rm_results_preserve_non_utf8_paths() {
     if !filesystem_accepts_non_utf8_names() {
         eprintln!("skipping: this filesystem rejects file names that are not valid UTF-8");

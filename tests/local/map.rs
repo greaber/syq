@@ -27,8 +27,8 @@ fn native_mapping_uses_root_without_following_manifest_symlinks() {
     let copied = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--root",
             &t.s("base"),
             "--into-new",
@@ -43,8 +43,8 @@ fn native_mapping_uses_root_without_following_manifest_symlinks() {
     let escaped = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--root",
             &t.s("base"),
             "--follow-src",
@@ -400,8 +400,8 @@ fn native_map_uses_the_common_source_follow_policy() {
     let copied = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--cwd",
             ".",
             "--into",
@@ -580,7 +580,7 @@ fn native_map_as_nested_path_round_trips_through_cp_mapping() {
     );
     let copied = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(&mapped.stdout),
     );
     assert!(
@@ -713,7 +713,16 @@ fn native_cp_mapping_renames_creates_ancestors_and_reads_stdin() {
     // Dry run writes nothing.
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-n", "-q"],
+        &[
+            "--mapping-fd",
+            "0",
+            "-C",
+            "src",
+            "--into",
+            "dst",
+            "-n",
+            "-q",
+        ],
         Some(manifest.as_bytes()),
     );
     assert!(
@@ -725,7 +734,7 @@ fn native_cp_mapping_renames_creates_ancestors_and_reads_stdin() {
     // Real run from stdin: renames, implicit 2024/07 ancestors, keeps extras.
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(manifest.as_bytes()),
     );
     assert!(
@@ -739,7 +748,7 @@ fn native_cp_mapping_renames_creates_ancestors_and_reads_stdin() {
     // Rerun converges cleanly.
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(manifest.as_bytes()),
     );
     assert!(out.status.success());
@@ -787,7 +796,7 @@ fn native_cp_mapping_entry_failures_are_partial_not_fatal() {
     );
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(manifest.as_bytes()),
     );
     assert_eq!(
@@ -811,7 +820,7 @@ fn native_cp_mapping_hard_refusals() {
     let refuse = |manifest: &str, needle: &str| {
         let out = syq_cp_in(
             &t.path(""),
-            &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+            &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
             Some(manifest.as_bytes()),
         );
         assert!(!out.status.success(), "expected refusal for {manifest:?}");
@@ -839,17 +848,21 @@ fn native_cp_mapping_hard_refusals() {
     // Parse-level grammar refusals.
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "src/x.txt", "--into", "dst"],
+        &["--mapping-fd", "0", "src/x.txt", "--into", "dst"],
         Some(b""),
     );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("replaces source selectors"));
-    let out = syq_cp_in(&t.path(""), &["--mapping", "-", "--as", "exact"], Some(b""));
+    let out = syq_cp_in(
+        &t.path(""),
+        &["--mapping-fd", "0", "--as", "exact"],
+        Some(b""),
+    );
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--as conflicts with --mapping"));
     let out = syq_cp_in(
         &t.path(""),
-        &["--prune", "--mapping", "-", "-C", "src", "--into", "dst"],
+        &["--prune", "--mapping-fd", "0", "-C", "src", "--into", "dst"],
         Some(b""),
     );
     assert!(!out.status.success());
@@ -869,8 +882,8 @@ fn native_mapping_names_never_inherit_operator_follow() {
         &t.path(""),
         &[
             "--follow",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -889,7 +902,7 @@ fn native_cp_mapping_end_to_end_map_pipeline() {
     let t = Tmp::new();
     write(&t.path("src/Berlin/IMG.JPG"), b"img");
     write(&t.path("src/Notes.TXT"), b"hello");
-    // syq map | (lowercase transform) | syq cp --mapping -
+    // syq map | (lowercase transform) | syq cp --mapping-fd 0
     let map_out = syq_map_in(&t.path(""), &["--srcs-in", "src"]);
     assert!(map_out.status.success());
     let transformed: String = String::from_utf8(map_out.stdout)
@@ -904,7 +917,7 @@ fn native_cp_mapping_end_to_end_map_pipeline() {
         .collect();
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "pub", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "pub", "-q"],
         Some(transformed.as_bytes()),
     );
     assert!(
@@ -1039,8 +1052,8 @@ fn native_cp_mapping_dry_run_implicit_ancestor_trace_has_no_src() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1087,8 +1100,8 @@ fn native_cp_mapping_ancestor_conflict_gets_failed_record() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1130,8 +1143,8 @@ fn native_cp_mapping_specials_are_visible_skips_not_failures() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1181,7 +1194,7 @@ fn native_cp_mapping_whole_manifest_preflight_writes_nothing() {
     manifest.push_str(&entry_line("b.txt", "same.txt", None));
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(manifest.as_bytes()),
     );
     assert!(!out.status.success());
@@ -1197,7 +1210,7 @@ fn native_cp_mapping_whole_manifest_preflight_writes_nothing() {
     );
     let out = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "dst", "-q"],
         Some(conflict.as_bytes()),
     );
     assert!(!out.status.success());
@@ -1214,8 +1227,8 @@ fn native_mapping_and_map_respect_typed_selectors() {
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--src-dir",
             "absent",
             "-C",
@@ -1254,20 +1267,6 @@ const DOC_JQ_DATE_PARTITION: &str = r#"select(.kind == "file")
         | .dst.value = (.mtime | gmtime | strftime("%Y/%m")) + "/" + .dst.value"#;
 
 const DOC_JQ_MIN_SIZE: &str = r#"select(.kind != "file" or .size >= 1048576)"#;
-
-const DOC_JQ_RETRY_GATE: &str = r#"if any(.[]; .schema != "syq.automation" or .schema_version != 4)
-        then "unsupported results schema for pathname retry" | halt_error
-        elif (.[-1].type? // "") != "result"
-        then "incomplete results stream (no terminal record)" | halt_error
-        elif (.[-1].status != "success" and .[-1].status != "partial")
-        then "run stopped early (status \(.[-1].status)); rerun it instead of retrying" | halt_error
-        else .[] | select(.type == "operation_result"
-                          and .disposition == "failed"
-                          and .retryable != "no")
-             | {src, dst, kind}
-               + (if has("expected_hash") then {expected_hash} else {} end)
-               + (if has("metadata") then {metadata} else {} end)
-        end"#;
 
 /// Assert the doc contains the complete invocation — flags included — that
 /// the test executes, so an undocumented flag can never make a broken
@@ -1315,7 +1314,7 @@ fn run_doc_pipeline(t: &Tmp, page: &str, program: &str, jq_args: &[&str], src: &
     );
     let cp = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", src, "--into", dst, "-q"],
+        &["--mapping-fd", "0", "-C", src, "--into", dst, "-q"],
         Some(&jq_out.stdout),
     );
     assert!(
@@ -1380,28 +1379,54 @@ fn map_reference_md_min_size_example_works_verbatim() {
     assert!(!t.path("big/sub/also-small.txt").exists());
 }
 
+const DOC_RETRY: &str =
+    r#"python3 retry_mapping.py --exit-code "$syq_status" big.ndjson r.ndjson retry.ndjson"#;
+const DOC_PREVIEW: &str =
+    "syq cp --mapping retry.ndjson -C src --into backup --dry-run -v --results preview.ndjson";
+
+// The SDK tests exercise the retry script. Here check that syq reports
+// precisely the identity and constraints a retry needs, including ownership.
+fn assert_mapping_failure(results: &[u8], entry: &serde_json::Value) {
+    let failures = std::str::from_utf8(results)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["type"] == "operation_result" && record["disposition"] == "failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let failed = &failures[0];
+    assert!(
+        matches!(failed["retryable"].as_str(), Some("yes" | "unknown")),
+        "{failed}"
+    );
+    for key in ["src", "dst", "kind", "expected_hash", "metadata"] {
+        assert_eq!(failed.get(key), entry.get(key), "{key} in {failed}");
+    }
+}
+
 #[test]
-fn automation_md_retry_gate_example_works_verbatim() {
+fn automation_md_retry_preview_example_works_verbatim() {
+    let doc = include_str!("../../docs/automation.md");
+    assert!(doc.contains(&format!("{DOC_RETRY} &&\n  {DOC_PREVIEW}")));
     let t = Tmp::new();
     write(&t.path("src/ok.txt"), b"ok");
-    let expected = serde_json::json!({
+    let mut missing: serde_json::Value =
+        serde_json::from_str(&entry_line("gone.txt", "g.txt", None)).unwrap();
+    missing["expected_hash"] = serde_json::json!({
         "algorithm": "md5",
         "value": "f2c67381db28fa11c59fe7a6df0f2587",
     });
-    let mut missing: serde_json::Value =
-        serde_json::from_str(&entry_line("gone.txt", "g.txt", None)).unwrap();
-    missing["expected_hash"] = expected.clone();
     missing["metadata"] = serde_json::json!({"mode": 0o640, "mtime": 123});
     let manifest = format!("{missing}\n{}", entry_line("ok.txt", "ok.txt", None));
     let cp = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
-            "dst",
+            "backup",
             "--results",
             "r1.ndjson",
             "-q",
@@ -1410,47 +1435,34 @@ fn automation_md_retry_gate_example_works_verbatim() {
     );
     assert_eq!(cp.status.code(), Some(23));
     let results = read(&t.path("r1.ndjson"));
-    assert_documented("automation.md", &["-cs"], DOC_JQ_RETRY_GATE);
-    // Complete partial stream: the gate passes and emits the retry entry.
-    let out = jq(DOC_JQ_RETRY_GATE, &["-cs"], &results);
-    assert!(out.status.success());
-    let retry: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one retry entry");
-    assert_eq!(retry["dst"]["value"], "g.txt");
-    assert_eq!(retry["expected_hash"], expected);
-    assert_eq!(retry["metadata"], missing["metadata"]);
-    // The emitted entry executes as a mapping after the source appears.
+    missing["kind"] = "file".into();
+    assert_mapping_failure(&results, &missing);
     write(&t.path("src/gone.txt"), b"late");
-    let cp = syq_cp_in(
-        &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "dst", "-q"],
-        Some(&out.stdout),
-    );
-    assert!(cp.status.success());
-    assert_eq!(read(&t.path("dst/g.txt")), b"late");
-    let meta = fs::metadata(t.path("dst/g.txt")).unwrap();
-    assert_eq!((meta.mode() & 0o7777, meta.mtime()), (0o640, 123));
-    // A callback cannot be reconstructed from pathname retry records.
-    let callbacks = String::from_utf8(results.clone())
+    write(&t.path("retry.ndjson"), missing.to_string().as_bytes());
+    let preview = DOC_PREVIEW
+        .strip_prefix("syq cp ")
         .unwrap()
-        .replace("\"schema_version\":4", "\"schema_version\":5");
-    let out = jq(DOC_JQ_RETRY_GATE, &["-cs"], callbacks.as_bytes());
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported results schema"));
-    // Truncated stream: refused.
-    let truncated: Vec<u8> = results
-        .split(|&b| b == b'\n')
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(&b'\n');
-    let out = jq(DOC_JQ_RETRY_GATE, &["-cs"], &truncated);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("incomplete results stream"));
-    // Aborted terminal record: refused with advice to rerun.
-    let mut aborted = truncated.clone();
-    aborted.extend_from_slice(b"\n{\"schema\":\"syq.automation\",\"schema_version\":4,\"type\":\"result\",\"status\":\"aborted\"}\n");
-    let out = jq(DOC_JQ_RETRY_GATE, &["-cs"], &aborted);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("run stopped early (status aborted)"));
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    assert_output_ok(&syq_cp_in(&t.path(""), &preview, None));
+    assert!(!t.path("backup/g.txt").exists());
+    // A separate, deliberate copy can use the reviewed manifest.
+    assert_output_ok(&syq_cp_in(
+        &t.path(""),
+        &[
+            "--mapping",
+            "retry.ndjson",
+            "-C",
+            "src",
+            "--into",
+            "backup",
+            "-q",
+        ],
+        None,
+    ));
+    assert_eq!(read(&t.path("backup/g.txt")), b"late");
+    let meta = fs::metadata(t.path("backup/g.txt")).unwrap();
+    assert_eq!((meta.mode() & 0o7777, meta.mtime()), (0o640, 123));
 }
 
 const DOC_JQ_DROP_SPECIALS: &str = r#"select(.kind != "special")"#;
@@ -1496,8 +1508,8 @@ fn native_cp_mapping_restores_only_reopened_implicit_parents() {
             let before = fs::metadata(t.path("dst/parent")).unwrap();
             let mut args = vec![
                 "--widen-dirs=all",
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "-C",
                 "src",
                 "--into",
@@ -1561,8 +1573,8 @@ fn native_cp_mapping_child_before_explicit_directory_is_order_independent() {
         let out = syq_cp_in(
             &t.path(""),
             &[
-                "--mapping",
-                "-",
+                "--mapping-fd",
+                "0",
                 "-C",
                 "src",
                 "--into",
@@ -1610,8 +1622,8 @@ fn native_cp_mapping_cross_chunk_directory_upgrade_emits_one_trace() {
         &[
             "-C",
             "src",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--into",
             "dst",
             "-n",
@@ -1642,8 +1654,8 @@ fn native_cp_mapping_cross_chunk_directory_upgrade_emits_one_trace() {
         &[
             "-C",
             "src",
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "--into",
             "dst",
             "--if-exists=keep",
@@ -1732,8 +1744,8 @@ fn native_mapping_destination_metadata_keeps_source_identity_and_repairs_attribu
     .join("\n");
     let args = [
         "--if-exists=update",
-        "--mapping",
-        "-",
+        "--mapping-fd",
+        "0",
         "-C",
         "src",
         "--into",
@@ -1805,8 +1817,8 @@ fn native_mapping_metadata_failures_keep_retry_intent_and_validate_before_writes
     let out = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",
@@ -1835,7 +1847,7 @@ fn native_mapping_metadata_failures_keep_retry_intent_and_validate_before_writes
         entry["metadata"] = metadata;
         let out = syq_cp_in(
             &t.path(""),
-            &["--mapping", "-", "-C", "src", "--into", "dst"],
+            &["--mapping-fd", "0", "-C", "src", "--into", "dst"],
             Some(entry.to_string().as_bytes()),
         );
         assert!(!out.status.success(), "{entry}");
@@ -1856,8 +1868,8 @@ fn native_mapping_metadata_repairs_link_fraction() {
         serde_json::from_str(&entry_line("link", "link", Some("symlink"))).unwrap();
     entry["metadata"] = serde_json::json!({"mtime":123,"mtime_nsec":456});
     let args = [
-        "--mapping",
-        "-",
+        "--mapping-fd",
+        "0",
         "-C",
         "src",
         "--into",
@@ -1884,8 +1896,8 @@ fn native_mapping_metadata_rejects_unapplied_ownership() {
     fs::create_dir(t.path("src/dir")).unwrap();
     fs::create_dir(t.path("dst/renamed-dir")).unwrap();
     let args = [
-        "--mapping",
-        "-",
+        "--mapping-fd",
+        "0",
         "-C",
         "src",
         "--into",
@@ -1898,7 +1910,7 @@ fn native_mapping_metadata_rejects_unapplied_ownership() {
         eprintln!("ownership denial requires a non-root test process");
         return;
     }
-    // Metadata-only failures must survive the documented retry filter, including
+    // Metadata-only failures must identify the complete mapping entry, including
     // renamed mappings and deferred directory metadata. Keep staged denial coverage.
     write(&t.path("dst/renamed-file"), b"content");
     set_mtime(&t.path("src/file"), 100);
@@ -1931,18 +1943,7 @@ fn native_mapping_metadata_rejects_unapplied_ownership() {
                 "{field} on {dst}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let retry = jq(DOC_JQ_RETRY_GATE, &["-cs"], &results);
-            assert_output_ok(&retry);
-            let entries: Vec<serde_json::Value> = String::from_utf8(retry.stdout)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            assert_eq!(
-                entries,
-                [entry],
-                "missing retry intent for {field} on {dst}"
-            );
+            assert_mapping_failure(&results, &entry);
         }
     }
 }
@@ -1963,7 +1964,7 @@ fn native_map_omits_optional_fields_and_preserves_nested_named_placement() {
     );
     let copied = syq_cp_in(
         &t.path(""),
-        &["-C", "src", "--mapping", "-", "--into", "dst", "-q"],
+        &["-C", "src", "--mapping-fd", "0", "--into", "dst", "-q"],
         Some(&output.stdout),
     );
     assert!(copied.status.success(), "{}", stderr_of(&copied));
@@ -2015,7 +2016,7 @@ fn mapping_where_selects_records_without_changing_output_fields() {
         .all(|entry| entry.as_object().unwrap().len() == 2));
     let copied = syq_cp_in(
         &t.path(""),
-        &["--mapping", "-", "-C", "src", "--into", "mapped"],
+        &["--mapping-fd", "0", "-C", "src", "--into", "mapped"],
         Some(&generated.stdout),
     );
     assert_output_ok(&copied);
@@ -2036,8 +2037,8 @@ fn mapping_where_selects_records_without_changing_output_fields() {
     let excluded = syq_cp_in(
         &t.path(""),
         &[
-            "--mapping",
-            "-",
+            "--mapping-fd",
+            "0",
             "-C",
             "src",
             "--into",

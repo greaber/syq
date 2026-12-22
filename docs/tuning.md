@@ -60,7 +60,7 @@ Use these keys for `syq cp` or `syq mv` with S3 endpoints.
 | `s3-requests` | Automatic | 1–65536 simultaneous data requests across objects per service |
 | `s3-objects` | Automatic | 1–65536 objects in progress, including preparation and finalization |
 | `s3-parts-per-object` | Automatic | 1–1024 simultaneous parts or ranges per object |
-| `s3-part-size` | 16 MiB for uploads and copies between services, 8 MiB for downloads, 256 MiB for copies inside one service; adjusted for some providers and fast links | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
+| `s3-part-size` | 16 MiB for uploads and copies between services, usually 8 MiB for downloads, 256 MiB for copies inside one service. Some providers and fast links use other sizes | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
 
 This example allows four uploads at a time, with up to eight parts per
 object and sixteen simultaneous requests across all four uploads.
@@ -88,6 +88,16 @@ requests at once and reduce how much data a failed request has to resend.
 Part size grows when needed to stay within S3's limit of 10,000 parts per
 upload. See [Retries](object-storage.md#retries).
 
+On low-latency links, syq can split a single download between 64 and
+256 MiB into four balanced ranges. Above 256 MiB it can start more reads
+if the first few spend much of their time waiting for data. This can use
+more memory and issue more GET requests. Use
+`--resource-limits s3-parts-per-object=N` to cap simultaneous reads.
+
+On high-latency links, automatic sizing can combine two 8 MiB parts in one
+request for downloads of 4 GiB or more. A retry can then transfer up to
+16 MiB, but a resumed download can still reuse either 8 MiB part independently.
+
 <a id="s3-streams"></a>
 
 For S3 streams, see [Descriptor copies](object-storage.md#descriptor-copies).
@@ -111,14 +121,42 @@ Filesystem listings have no tuning keys.
 ## Remembered connection counts
 
 Syq can use [tuning history](#inspect-tuning-history) from similar
-filesystem copies to choose a starting worker count. It keeps adjusting
-during the copy. `--resource-limits workers=N` caps the count, while
+filesystem copies to choose a starting worker count. It usually keeps
+adjusting during the copy. When syq reserves two shares for a single SSH
+update, it leaves that copy out of future recommendations. It keeps both
+workers active on downloads and can adjust the count on uploads.
+
+`--resource-limits workers=N` caps the count, while
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
 history off, set `SYQ_TUNING_CACHE` to an empty value.
 
 When data travels over SSH, several workers can share a login during one
-copy. To reuse connections across commands, see
-[Keep connections open](persistence.md).
+copy. On a high-latency connection, automatic tuning can use one login
+for a small update in either direction and start fewer workers when only
+a few files need copying. The workers still compare and transfer files
+in parallel. If the server limits channels per login, OpenSSH may report
+refused sessions and open separate logins. This can make the copy slightly
+slower.
+
+On high-latency connections, automatic tuning can also split the upload
+of a new file among up to three workers. One of them uses the channel
+that planned the copy. This also works when a few small files accompany
+the large one. If syq finds a partial file during setup, it uses the
+number of ranges available for comparison to decide how many more workers
+to start. Syq leaves these shared uploads out of future recommendations.
+
+Splitting a new upload can use more CPU and memory even when the link is
+too slow to save time. If the planning channel drops during the upload,
+[rerun the copy](copy-files.md#resume-an-interrupted-copy). The partial file
+can take up the full size of the file on disk even when only a few blocks
+have arrived.
+
+When you resume one upload into an existing directory over a high-latency
+connection, syq can give two workers separate parts of the file to compare
+from the start. This helps when the first worker would otherwise read too
+far ahead for the second to take a share.
+
+To reuse connections across commands, see [Keep connections open](persistence.md).
 
 ## Inspect tuning history
 
@@ -207,5 +245,8 @@ restart from the beginning. See
 [Resume an interrupted copy](copy-files.md#resume-an-interrupted-copy) for
 what a rerun can reuse.
 
-For large files, lowering `split-min-size` lets more workers share the work
-on one file. Raising it leaves larger pieces for each worker.
+Lowering `split-min-size` lets an idle worker take over a smaller part of a
+file. Raising it leaves larger pieces for each worker. With automatic tuning,
+syq can also divide work before transferring the data. When updating
+an existing directory over SSH, two workers can each download half of a
+48 MiB file even though neither could take 32 MiB from the other.

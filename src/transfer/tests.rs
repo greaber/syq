@@ -438,7 +438,9 @@ impl Conn for PipelineConn {
                 Request::PutSmallBatch(_) if state.reject_small_puts => {
                     Response::Err("denied".into())
                 }
-                Request::PutSmallBatch(puts) => Response::Applied(vec![None; puts.len()]),
+                Request::PutSmallBatch(puts) => {
+                    Response::Applied(vec![Ok(Applied::Done); puts.len()])
+                }
                 Request::StatMany { paths, .. } => Response::Stats(
                     paths
                         .iter()
@@ -602,7 +604,10 @@ fn pipeline_worker(
     streaming: bool,
 ) -> Worker {
     let opts = Arc::new(Opts {
+        source_base: None,
+        source_host: None,
         local_copy_fd_budget: true,
+        snapshot_overlap_workers: 0,
         local_range_workers: Default::default(),
         capacity: Default::default(),
         ssh_channels: Default::default(),
@@ -649,13 +654,13 @@ fn pipeline_worker(
         allow_sequential_nfs_fallback: false,
         src_remote: false,
         dst_remote: true,
+        destination_host: None,
         restricted_source: false,
         restricted_receiver: false,
         own_links: false,
         skips_unmet_conditions: false,
         unchecked_keep: false,
         dry_run: false,
-        dry_run_metadata_files: AtomicU64::new(0),
         quiet: true,
         verbose: 0,
         copy_id: [0; 16],
@@ -733,8 +738,7 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
     Arc::get_mut(&mut worker.opts).unwrap().same_host = true;
     assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     assert_eq!(compact.1, COMPACT_PATCH_BYTES);
-    // An older helper uses a single ordinary reply, still comparing
-    // every file needed for the write-only replacement fallback.
+    // Compact windows change the group budget but keep the per-file limit.
     assert_eq!(compact.0, normal.0);
     worker.gate = Gate::new(1);
     // Retiring peers cannot widen the pending read of this group.
@@ -910,7 +914,7 @@ fn a_worker_on_the_shared_ssh_login_logs_in_on_its_own_for_larger_files() {
     assert!(worker.needs_own_login(&Item::File(2)));
     assert!(!worker.needs_own_login(&Item::Finish {
         idx: 2,
-        matched: false
+        matched: None
     }));
 
     // A login of its own that fails makes the worker leave the shared login
@@ -1217,7 +1221,7 @@ fn only_the_worker_gives_its_own_login_the_workers_telemetry_actor() {
 
 #[test]
 fn roots_inside_matches_comparing_every_root() {
-    let mut roots: Vec<(PathBytes, ())> = [
+    let mut roots: Vec<PathBytes> = [
         "dst",
         "dst/a",
         "dst/a",
@@ -1230,7 +1234,7 @@ fn roots_inside_matches_comparing_every_root() {
         "/x",
     ]
     .into_iter()
-    .map(|path| (path.as_bytes().to_vec(), ()))
+    .map(|path| path.as_bytes().to_vec())
     .collect();
     roots.sort();
     for root in [
@@ -1246,8 +1250,8 @@ fn roots_inside_matches_comparing_every_root() {
         let root = root.as_bytes();
         let compared: Vec<_> = roots
             .iter()
-            .filter(|(path, _)| path != root && path_is_inside(path, root))
-            .map(|(path, _)| path.clone())
+            .filter(|path| path.as_slice() != root && path_is_inside(path, root))
+            .cloned()
             .collect();
         assert_eq!(roots_inside(&roots, root), compared, "{root:?}");
     }
@@ -1466,6 +1470,32 @@ fn captured_results(mut file: std::fs::File) -> String {
 }
 
 #[test]
+fn vanished_small_source_reports_one_consistent_failure() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"source", 4096));
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    let worker = pipeline_worker(&sched, &src, &dst, false);
+    let results = capture_results(&worker);
+    assert!(matches!(sched.next(), Item::File(0)));
+    worker.retry_changed_small(0, &worker.job(0), None);
+    assert!(sched.is_failed(0));
+    let records = captured_results(results);
+    let records: Vec<serde_json::Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["type"], "error");
+    assert_eq!(records[0]["class"], "io");
+    assert_eq!(records[1]["type"], "operation_result");
+    assert_eq!(records[1]["class"], records[0]["class"]);
+    assert_eq!(records[1]["os_kind"], records[0]["os_kind"]);
+    assert_eq!(records[1]["retryable"], "yes");
+}
+
+#[test]
 fn changed_source_exhausts_retries_without_publishing() {
     let sched = Arc::new(Sched::new(512, 8192));
     let mut job = pipeline_job(b"source", 4096);
@@ -1491,7 +1521,7 @@ fn changed_source_exhausts_retries_without_publishing() {
             .replies
             .push_back(Response::Stats(vec![Some(changed)]));
         worker
-            .publish(0, false)
+            .publish(0, None)
             .and_then(|()| worker.settle_publications(true))
             .unwrap();
         if attempt + 1 == MAX_ATTEMPTS {
@@ -1552,7 +1582,7 @@ fn a_source_replaced_by_a_symlink_fails_instead_of_being_copied_again() {
                 .replies
                 .push_back(Response::Stats(vec![Some(replaced)]));
             worker
-                .publish(0, false)
+                .publish(0, None)
                 .and_then(|()| worker.settle_publications(true))
                 .unwrap();
         }
@@ -1603,7 +1633,7 @@ fn a_refused_finalize_whose_sidecar_is_gone_is_verified_by_contents() {
             hash,
         ]);
         worker
-            .publish(0, false)
+            .publish(0, None)
             .and_then(|()| worker.settle_publications(true))
             .unwrap();
         let destination = dst.lock().unwrap();
@@ -1911,7 +1941,7 @@ fn a_lost_connection_queues_publications_in_flight_again() {
             Item::Exit => break,
         }
     }
-    assert_eq!(finishes, [(idx, false)]);
+    assert_eq!(finishes, [(idx, None)]);
 }
 
 /// A recheck whose reply arrives after the copy was cancelled publishes
@@ -2069,7 +2099,7 @@ fn cancelled_range_drains_without_reporting_or_publishing_an_innocent_file() {
     let mut worker = pipeline_worker(&sched, &src, &dst, false);
     worker.transfer_range(&range, &mut 0).unwrap();
     assert!(!sched.range_done(&range));
-    worker.publish(0, false).unwrap();
+    worker.publish(0, None).unwrap();
     assert!(worker.publications.is_empty());
     assert!(!sched.is_failed(0));
     assert!(src.lock().unwrap().replies.is_empty());
@@ -2489,6 +2519,7 @@ fn whole_file_groups_overlap_and_drain_both_endpoint_windows() {
                     .map(|file| {
                         (failure == "write-file" && group == 1 && file == 0)
                             .then(|| "injected file write error".into())
+                            .map_or(Ok(Applied::Done), Err)
                     })
                     .collect();
                 dst.lock()
@@ -2616,7 +2647,7 @@ fn small_batch_reports_acknowledged_bytes_and_rolls_back_uncertain_credit() {
                 dst.lock()
                     .unwrap()
                     .replies
-                    .push_back(Response::Applied(vec![None]));
+                    .push_back(Response::Applied(vec![Ok(Applied::Done)]));
             }
         }
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
@@ -2704,6 +2735,60 @@ fn small_batch_reports_acknowledged_bytes_and_rolls_back_uncertain_credit() {
 }
 
 #[test]
+fn only_successful_initial_batch_receipts_signal_the_tuner() {
+    use crate::tune::Meter;
+    for (early, rejected) in [(true, false), (true, true), (false, false), (false, true)] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        sched.scan_done();
+        sched.set_batch_start(1);
+        let source_sched = sched.clone();
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            answer: Some(Box::new(move |request| {
+                let Request::ReadSmallBatch(reads) = request else {
+                    panic!("expected a batch read");
+                };
+                assert_eq!(source_sched.take_batch_start(1), 0);
+                assert!(source_sched.slow_batch_reads());
+                Response::SmallBlocks(
+                    reads
+                        .iter()
+                        .map(|read| {
+                            let data = vec![42; read.len as usize];
+                            Ok(SmallBlock {
+                                source: Some(pipeline_job(&read.path, 8).data.entry.to_entry()),
+                                hash: content_digest(&data),
+                                data,
+                            })
+                        })
+                        .collect(),
+                )
+            })),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            auto_small_size: Some(8),
+            immediate_batch_receipts: early
+                .then(|| Arc::new(crate::conn::BatchReceipts::default())),
+            reject_small_puts: rejected,
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let jobs = [pipeline_snapshot(pipeline_job(b"file", 8))];
+        for initial in [true, false] {
+            let mut group = Some(0..1);
+            let mut results = [None];
+            worker
+                .transfer_small_batches(&jobs, |_| group.take(), &mut results)
+                .unwrap();
+            assert_eq!(results[0].as_ref().unwrap().is_ok(), !rejected);
+            assert_eq!(worker.progress.take_tuning_sample().1, initial && !rejected);
+            assert!(!worker.progress.take_tuning_sample().1);
+        }
+    }
+}
+
+#[test]
 fn small_batch_tuning_counts_empty_files_but_not_failed_publications() {
     use crate::tune::Meter;
     let sched = Arc::new(Sched::new(512, 8192));
@@ -2723,11 +2808,11 @@ fn small_batch_tuning_counts_empty_files_but_not_failed_publications() {
         .unwrap()
         .replies
         .push_back(Response::Applied(vec![
-            None,
-            Some(crate::fsops::wire_error(&anyhow::anyhow!(
+            Ok(Applied::Done),
+            Err(crate::fsops::wire_error(&anyhow::anyhow!(
                 "publication failed"
             ))),
-            None,
+            Ok(Applied::Done),
         ]));
     let mut results = vec![None, None, None];
     assert!(worker
@@ -2760,6 +2845,33 @@ fn small_batch_tuning_counts_empty_files_but_not_failed_publications() {
         2,
         "malformed replies earn no credit"
     );
+}
+
+#[test]
+fn a_small_source_read_failure_cannot_report_a_destination_policy_skip() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let mut job = pipeline_job(b"file", 512);
+    job.policy_condition = true;
+    sched.push_file(job);
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert_eq!(sched.begin_fast_batch(1, 1), 1);
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    src.lock()
+        .unwrap()
+        .replies
+        .push_back(Response::SmallBlocks(vec![Err(WireError {
+            message: "source read failed".into(),
+            io_kind: Some(WireIoKind::PermissionDenied),
+            raw_os_error: None,
+            condition_not_met: true,
+        })]));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    worker.fast_batch(&mut vec![0]).unwrap();
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+    assert_eq!(worker.progress.kept_existing.load(Relaxed), 0);
+    assert!(dst.lock().unwrap().requests.is_empty());
 }
 
 #[test]
@@ -2796,7 +2908,7 @@ fn later_batch_read_error_keeps_publications_and_requeues_unwritten_files() {
         dst.lock()
             .unwrap()
             .replies
-            .push_back(Response::Applied(vec![None]));
+            .push_back(Response::Applied(vec![Ok(Applied::Done)]));
     }
     src.lock()
         .unwrap()
@@ -2895,7 +3007,7 @@ fn same_machine_batches_reach_the_receiver_in_groups_idle_workers_can_take() {
             dst.lock()
                 .unwrap()
                 .replies
-                .push_back(Response::Applied(vec![None; files]));
+                .push_back(Response::Applied(vec![Ok(Applied::Done); files]));
         }
 
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
@@ -2965,7 +3077,7 @@ fn stolen_file_groups_are_excluded_from_results_and_transport_retries() {
             dst.lock()
                 .unwrap()
                 .replies
-                .push_back(Response::Applied(vec![None; 4]));
+                .push_back(Response::Applied(vec![Ok(Applied::Done); 4]));
         }
 
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
@@ -3062,7 +3174,7 @@ fn stalled_source_drains_read_ahead_before_claiming_more_file_groups() {
             dst.lock()
                 .unwrap()
                 .replies
-                .push_back(Response::Applied(vec![None]));
+                .push_back(Response::Applied(vec![Ok(Applied::Done)]));
         }
         let mut worker = pipeline_worker(&Arc::new(Sched::new(512, 8192)), &src, &dst, false);
         if adaptive {
@@ -3099,7 +3211,10 @@ fn empty_file_groups_only_request_metadata() {
     dst.lock()
         .unwrap()
         .replies
-        .push_back(Response::Applied(vec![None, None]));
+        .push_back(Response::Applied(vec![
+            Ok(Applied::Done),
+            Ok(Applied::Done),
+        ]));
     let mut worker = pipeline_worker(&Arc::new(Sched::new(512, 8192)), &src, &dst, false);
     let algorithm = crate::hashing::HashAlgorithm::Sha256;
     Arc::get_mut(&mut worker.opts)
@@ -3307,6 +3422,294 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
     sched.jobs.lock().unwrap()[idx].compare_per_file = true;
     assert!(!worker.fast_eligible(idx));
     assert!(!worker.compare_candidate(idx));
+}
+
+#[test]
+fn shared_ssh_upload_needs_time_and_room_for_three_senders() {
+    use crate::resources::Capacity;
+
+    let plan = SshChannels::default();
+    let capacity = Capacity::default();
+    assert!(!plan.can_lend_control(60 << 20, capacity));
+    for (ms, size, expected) in [
+        (69, 60 << 20, false),
+        (70, (24 << 20) - 1, false),
+        (70, 24 << 20, true),
+        (90, (64 << 20) - 4096, true),
+        (90, 64 << 20, true),
+        (130, (64 << 20) + 4096, true),
+        (130, 96 << 20, true),
+        (130, (96 << 20) + 1, false),
+    ] {
+        let plan = SshChannels::default();
+        plan.setup
+            .set(std::time::Duration::from_millis(ms))
+            .unwrap();
+        assert_eq!(plan.can_lend_control(size, capacity), expected);
+        let mut narrow = capacity;
+        narrow.narrow_ssh_window = true;
+        assert!(!plan.can_lend_control(size, narrow));
+        assert!(!plan.can_lend_control(size, Capacity::estimate(320 << 20, u64::MAX)));
+    }
+}
+
+#[test]
+fn single_ssh_updates_only_reserve_work_for_downloads_that_can_share_it() {
+    const MIB: u64 = 1 << 20;
+    for (download, size, limit, initial, split_patch, reserved) in [
+        (false, 8, 8, 1, false, false),
+        (false, 64, 8, 8, false, false),
+        (true, 32, 8, 1, false, false),
+        (true, 60, 8, 2, true, false),
+        (true, 64, 1, 1, false, false),
+        (true, 64, 8, 2, true, false),
+        (true, 68, 8, 2, false, true),
+        (true, 80, 8, 2, false, true),
+        (true, 96, 2, 2, false, false),
+        (true, 96, 8, 8, false, false),
+        (true, 128, 8, 8, false, false),
+    ] {
+        let size = size * MIB;
+        let sched = Arc::new(Sched::new(4 * MIB, 32 * MIB));
+        sched.push_file(pipeline_job(b"file", size));
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = download;
+        opts.dst_remote = !download;
+        assert_eq!(
+            opts.ssh_update_workers(&sched, limit, size, false),
+            (initial, split_patch || reserved)
+        );
+        assert_eq!(opts.ssh_channels.split_download.load(Relaxed), split_patch);
+        assert!(matches!(sched.next(), Item::File(0)));
+        let first = sched.ranges_ready(0, vec![(0, size)]).unwrap();
+        let end = first.lock().unwrap().end;
+        assert_eq!(end < size, reserved);
+        if reserved {
+            let Item::Range(other) = sched.next() else {
+                panic!("expected a second share")
+            };
+            let other = other.lock().unwrap();
+            assert_eq!((other.pos, other.end), (end, size));
+            assert!(end.abs_diff(size - end) <= sched.block);
+        }
+    }
+}
+
+#[test]
+fn missing_ssh_upload_reserves_only_the_split_at_risk_during_look_ahead() {
+    const MIB: u64 = 1 << 20;
+    for (size, ms, missing, limit, initial, reserved) in [
+        (64 * MIB - 4096, 90, true, 8, 1, false),
+        (64 * MIB, 69, true, 8, 8, false),
+        (64 * MIB, 70, true, 8, 2, true),
+        (64 * MIB + 4096, 90, true, 8, 2, true),
+        (64 * MIB, 90, false, 8, 8, false),
+        (64 * MIB, 90, true, 1, 1, false),
+        (72 * MIB - 4096, 130, true, 8, 2, true),
+        (72 * MIB, 130, true, 8, 8, false),
+        (72 * MIB + 4096, 130, true, 8, 8, false),
+        (96 * MIB, 130, true, 8, 8, false),
+    ] {
+        let sched = Arc::new(Sched::new(4 * MIB, 32 * MIB));
+        sched.push_file(pipeline_job(b"file", size));
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = false;
+        opts.dst_remote = true;
+        opts.capacity.set(Default::default()).unwrap();
+        opts.ssh_channels
+            .setup
+            .set(std::time::Duration::from_millis(ms))
+            .unwrap();
+        assert_eq!(
+            opts.ssh_update_workers(&sched, limit, size, missing),
+            (initial, reserved),
+            "{size}, {ms} ms"
+        );
+        assert!(!opts.ssh_channels.split_new_upload.load(Relaxed));
+        assert!(matches!(sched.next(), Item::File(0)));
+        let first = sched.ranges_ready(0, vec![(0, size)]).unwrap();
+        let end = first.lock().unwrap().end;
+        assert_eq!(end < size, reserved);
+        if reserved {
+            assert!(end >= sched.min_split && size - end >= sched.min_split);
+            let Item::Range(other) = sched.next() else {
+                panic!("expected a second comparison range")
+            };
+            let other = other.lock().unwrap();
+            assert_eq!((other.pos, other.end), (end, size));
+        }
+    }
+}
+
+#[test]
+fn single_ssh_update_defers_the_spare_until_a_partial_exposes_ranges() {
+    let block = 4 << 20;
+    let sched = Arc::new(Sched::new(block, 8 * block));
+    sched.push_file(pipeline_job(b"file", 3 * block));
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = false;
+    opts.dst_remote = true;
+    assert_eq!(
+        opts.ssh_update_workers(&sched, 8, 3 * block, false),
+        (1, false)
+    );
+    assert!(!sched.needs_worker_capacity());
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert!(!sched.needs_worker_capacity());
+    let first = sched
+        .ranges_ready(0, vec![(0, block), (2 * block, 3 * block)])
+        .unwrap();
+    assert!(sched.needs_worker_capacity());
+    assert!(matches!(sched.try_next(), Some(Item::Range(_))));
+    assert_eq!(first.lock().unwrap().end, block);
+}
+
+#[test]
+fn delayed_ssh_upload_uses_its_reserved_ranges_instead_of_one_patch() {
+    use std::time::Duration;
+
+    for (upload, reserved, delay_ms, patch) in [
+        (true, 2, Some(222), false),
+        (true, 2, Some(100), false),
+        (true, 2, Some(99), true),
+        (true, 2, Some(1), true),
+        (true, 2, None, true),
+        (true, 1, Some(222), true),
+        (true, 0, Some(222), true), // No reservation for TCP or a tree.
+        (false, 2, Some(222), true),
+    ] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let idx = sched.push_file(pipeline_job(b"file", 64 << 20));
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = sched.block;
+        opts.src_remote = !upload;
+        opts.dst_remote = upload;
+        if let Some(ms) = delay_ms {
+            opts.ssh_channels
+                .setup
+                .set(Duration::from_millis(ms))
+                .unwrap();
+        }
+        if reserved > 0 {
+            opts.reserve_ssh_ranges(&sched, reserved, 64 << 20);
+        }
+        assert!(matches!(sched.next(), Item::File(0)));
+        assert_eq!(worker.compare_candidate(idx), patch);
+        assert!(!worker.fast_eligible(idx));
+        if !patch {
+            let first = sched.ranges_ready(idx, vec![(0, 64 << 20)]).unwrap();
+            assert_eq!(first.lock().unwrap().end, 32 << 20);
+            let Item::Range(second) = sched.next() else {
+                panic!("second worker must have data ready")
+            };
+            let second = second.lock().unwrap();
+            assert_eq!((second.pos, second.end), (32 << 20, 64 << 20));
+        }
+    }
+}
+
+#[test]
+fn delayed_ssh_upload_balances_only_when_waiting_for_other_logins() {
+    use crate::resources::Capacity;
+    use std::time::Duration;
+
+    for (workers, narrow, delay, shared) in [
+        (1, true, Some(222), None),
+        (2, true, None, None),
+        (2, true, Some(99), None),
+        (2, true, Some(100), Some(1)),
+        (2, false, Some(222), None),
+        (4, true, Some(222), Some(1)),
+        (8, false, Some(222), Some(2)),
+    ] {
+        let plan = SshChannels::default();
+        if let Some(ms) = delay {
+            plan.setup.set(Duration::from_millis(ms)).unwrap();
+        }
+        let mut receiver = Capacity::default();
+        receiver.narrow_ssh_window = narrow;
+        plan.plan_upload(workers, Capacity::default().combine(receiver));
+        assert_eq!(plan.upload_shared.get().copied(), shared);
+        for id in 0..workers {
+            let shares = reuse_startup_ssh(id, true) && !plan.claim_upload_login(id);
+            assert_eq!(shares, id < shared.unwrap_or(2));
+        }
+        assert!(!plan.claim_upload_login(1), "worker restarted by the tuner");
+    }
+    let plan = SshChannels::default();
+    plan.setup.set(Duration::from_millis(222)).unwrap();
+    let mut constrained = Capacity::estimate(320 << 20, u64::MAX);
+    constrained.narrow_ssh_window = true;
+    assert!(constrained.workers() >= 2 && constrained.compact(2, 1));
+    plan.plan_upload(2, constrained);
+    assert!(plan.upload_shared.get().is_none());
+    assert!(!plan.claim_upload_login(1));
+}
+
+#[test]
+fn delayed_ssh_upload_stays_private_until_both_ranges_are_published() {
+    use std::os::unix::fs::MetadataExt;
+
+    // Scale down both ranges, keeping the real worker and receiver.
+    let block = 1 << 20;
+    // Keep each half above the pipeline's short-range refill limit.
+    let half = 5 * block;
+    let size = 2 * half;
+    let dir = crate::test_support::tempdir().unwrap();
+    let target = dir.path().join("file");
+    let sched = Arc::new(Sched::new(block, half));
+    let mut job = pipeline_job(b"file", size);
+    job.edit_paths(|paths| paths.dst = target.as_os_str().as_bytes().to_vec());
+    let entry = job.entry.to_entry();
+    sched.push_file(job);
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        answer: Some(Box::new(move |request| match request {
+            Request::ReadRange { off, len, .. } => {
+                let data = vec![7; len as usize];
+                Response::Block {
+                    off,
+                    hash: content_digest(&data),
+                    data: data.into(),
+                }
+            }
+            Request::StatMany { .. } => Response::Stats(vec![Some(entry.clone())]),
+            other => panic!("unexpected source request {other:?}"),
+        })),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.flags = flags::MODE;
+    opts.block = block;
+    opts.ssh_channels
+        .setup
+        .set(std::time::Duration::from_millis(222))
+        .unwrap();
+    opts.reserve_ssh_ranges(&sched, 2, size);
+    let mut receiver = crate::fsops::FsOps::test_destination(dir.path());
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request| receiver.handle(&request),
+        replies: Default::default(),
+    });
+    let partial = crate::fsops::partial_path(&target, &worker.copy_id()).unwrap();
+    worker.process_item(sched.next()).unwrap();
+    assert!(!target.exists());
+    assert_eq!(partial.metadata().unwrap().mode() & 0o777, 0o600);
+    worker.process_item(sched.next()).unwrap();
+    worker.settle_between_items(true).unwrap();
+    assert!(!partial.exists());
+    assert_eq!(target.metadata().unwrap().mode() & 0o777, 0o644);
+    assert!(std::fs::read(target).unwrap() == vec![7; size as usize]);
 }
 
 #[test]
@@ -3850,7 +4253,7 @@ fn mkdir_apply_error_preserves_endpoint_os_kind() {
         raw_os_error: Some(libc::ENOSPC),
         condition_not_met: false,
     };
-    let error = mkdir_apply_result(vec![None, Some(error)]).unwrap_err();
+    let error = mkdir_apply_result(vec![Ok(Applied::Done), Err(error)]).unwrap_err();
     assert_eq!(os_kind_of(&error), Some("no_space"));
     assert_eq!(format!("{error:#}"), "mkdir: destination is full");
 }
@@ -3891,6 +4294,49 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
     for id in [0, 1, 2, 63, 64, 128, 1000] {
         assert_eq!(reuse_startup_ssh(id, true), id < 2);
         assert_eq!(reuse_startup_ssh(id, false), id == 0);
+    }
+}
+
+#[test]
+fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
+    use crate::inode_metadata::Selection;
+
+    let plain = Selection::default();
+    let xattrs = Selection {
+        xattrs: true,
+        ..plain
+    };
+    let acls = Selection {
+        acls: true,
+        ..plain
+    };
+    let channels = SshChannels::default();
+    assert!(!channels.can_share_update(8, 8, 1, 0, plain));
+    for (micros, share) in [(29_999, false), (30_000, true)] {
+        let channels = SshChannels::default();
+        channels
+            .setup
+            .set(std::time::Duration::from_micros(micros))
+            .unwrap();
+        assert_eq!(channels.can_share_update(8, 8, 512 << 10, 0, plain), share);
+        assert_eq!(
+            channels.can_share_update(8, STREAMING_START_FILES - 1, 1, 1, plain),
+            share
+        );
+        assert_eq!(
+            channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES, plain),
+            share
+        );
+        assert!(!channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES + 1, plain));
+        assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, 0, plain));
+        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, 0, plain));
+        assert!(!channels.can_share_update(8, 1, 1, 0, plain));
+        assert_eq!(channels.can_share_update(8, 2, 1, 0, plain), share);
+        assert_eq!(channels.can_share_update(8, 7, 1, 0, plain), share);
+        assert!(!channels.can_share_update(16, 8, 1, 0, plain));
+        assert!(!channels.can_share_update(2, 8, 1, 0, plain));
+        assert!(!channels.can_share_update(8, 8, 1, 0, xattrs));
+        assert!(!channels.can_share_update(8, 8, 1, 0, acls));
     }
 }
 
@@ -4518,7 +4964,9 @@ fn large_small_file_batches_bound_long_path_frames_and_preserve_every_file() {
                         })
                         .collect(),
                 ),
-                Request::PutSmallBatch(puts) => Response::Applied(vec![None; puts.len()]),
+                Request::PutSmallBatch(puts) => {
+                    Response::Applied(vec![Ok(Applied::Done); puts.len()])
+                }
                 Request::StatMany { paths, .. } => Response::Stats(
                     paths
                         .iter()
@@ -4714,7 +5162,7 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
         if result.is_ok() {
             sched.ranges_ready(0, vec![]);
             worker
-                .publish(0, false)
+                .publish(0, None)
                 .and_then(|()| worker.settle_publications(true))
                 .unwrap();
         }
@@ -5041,8 +5489,7 @@ fn comparing_pull_pipelines_remote_reads_with_a_synchronous_destination() {
             let (sched, handle, job) = pipeline_ranges(&[(0, 8192)]);
             {
                 let mut jobs = sched.jobs.lock().unwrap();
-                jobs[0].compare_ranges = true;
-                jobs[0].compare_final = final_basis;
+                jobs[0].comparison = RangeComparison::from_basis(final_basis);
             }
             let src = Arc::new(Mutex::new(PipelineState {
                 latency: Some(std::time::Duration::from_millis(20)),
@@ -5164,7 +5611,7 @@ fn bandwidth_limited_remote_sources_compare_before_pacing_only_differing_reads()
             assert!(sched.finished());
             assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
             assert_eq!(worker.progress.bytes_done.load(Relaxed), 512);
-            assert!(!worker.job(0).compare_ranges);
+            assert_eq!(worker.job(0).comparison, RangeComparison::Off);
             let source = src.lock().unwrap();
             assert!(
                 matches!(
@@ -5291,7 +5738,7 @@ fn retiring_small_batch_stops_issuing_and_excludes_its_draining_traffic() {
             dst.lock()
                 .unwrap()
                 .replies
-                .push_back(Response::Applied(vec![None; 32]));
+                .push_back(Response::Applied(vec![Ok(Applied::Done); 32]));
         }
 
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
@@ -5376,7 +5823,7 @@ fn range_dispatch_excludes_retiring_workers_through_both_endpoint_drains() {
         for retire_at_source in [true, false] {
             let (sched, handle, job) = pipeline_ranges(&[(0, 16384), (32768, 33792)]);
             if path == "comparison" {
-                sched.jobs.lock().unwrap()[0].compare_ranges = true;
+                sched.jobs.lock().unwrap()[0].comparison = RangeComparison::Staged;
             }
             let gate = Gate::new(2);
             gate.mark_ready(0);
@@ -5442,7 +5889,7 @@ fn retired_dispatch_returns_unstarted_work_without_endpoint_requests() {
             "range" => Item::Range(sched.ranges_ready(0, vec![(0, 4096)]).unwrap()),
             _ => {
                 sched.ranges_ready(0, vec![]);
-                sched.requeue_finish(0, kind == "matched-finish");
+                sched.requeue_finish(0, (kind == "matched-finish").then(MetadataOutcome::default));
                 sched.next()
             }
         };
@@ -5476,7 +5923,7 @@ fn retired_dispatch_returns_unstarted_work_without_endpoint_requests() {
                 assert!(sched.range_done(&handle));
             }
             Item::Finish { idx: 0, matched } if kind.ends_with("finish") => {
-                assert_eq!(matched, kind == "matched-finish");
+                assert_eq!(matched.is_some(), kind == "matched-finish");
                 assert!(!sched.finished(), "claimed publication is still live");
                 sched.finish_done();
             }
@@ -5526,7 +5973,7 @@ fn publication_dispatch_excludes_retiring_workers_through_source_recheck() {
             worker.id = 1;
             worker.gate = gate.clone();
             worker.progress.files_total.store(1, Relaxed);
-            sched.requeue_finish(0, matched);
+            sched.requeue_finish(0, matched.then(MetadataOutcome::default));
             let item = sched.next();
             assert!(!sched.finished());
             worker.process_item(item).unwrap();
@@ -5572,7 +6019,7 @@ fn returned_last_publication_is_completed_by_the_remaining_worker() {
         sched.scan_done();
         assert!(matches!(sched.next(), Item::File(0)));
         sched.ranges_ready(0, vec![]);
-        sched.requeue_finish(0, matched);
+        sched.requeue_finish(0, matched.then(MetadataOutcome::default));
         let item = sched.next();
         let gate = Gate::new(2);
         gate.mark_ready(0);
@@ -5626,7 +6073,7 @@ fn publication_connection_failure_releases_claim_after_queuing_retry() {
         sched.scan_done();
         assert!(matches!(sched.next(), Item::File(0)));
         sched.ranges_ready(0, vec![]);
-        sched.requeue_finish(0, matched);
+        sched.requeue_finish(0, matched.then(MetadataOutcome::default));
         let src = Arc::new(Mutex::new(PipelineState {
             fail_receive: Some(1),
             ..Default::default()
@@ -6007,6 +6454,221 @@ fn received_batch_feedback_sizes_the_next_source_request() {
             dst.lock().unwrap().replies.is_empty(),
             "issued writes drained"
         );
+    }
+}
+
+#[test]
+fn local_capacity_error_survives_connection_loss_during_drain() {
+    // Keep confirmed results whether the abort is already known or a
+    // peer reports it later. A failed send is not a per-file reply.
+    for (quota, send_failure) in [(true, false), (false, false), (true, true)] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        for i in 0..3 * LOCAL_GROUP_FILES {
+            sched.push_file(pipeline_job(format!("file{i}").as_bytes(), 128));
+        }
+        sched.scan_done();
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(128),
+            ..Default::default()
+        }));
+        let mut reply = vec![None; LOCAL_GROUP_FILES];
+        reply[0] = quota.then_some(WireError {
+            message: "quota".into(),
+            io_kind: Some(WireIoKind::QuotaExceeded),
+            raw_os_error: None,
+            condition_not_met: false,
+        });
+        let dst = Arc::new(Mutex::new(PipelineState {
+            replies: [Response::Applied(
+                reply
+                    .into_iter()
+                    .map(|error| error.map_or(Ok(Applied::Done), Err))
+                    .collect(),
+            )]
+            .into(),
+            fail_send: send_failure.then_some(2),
+            fail_receive: Some(2),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.tuning = Default::default();
+        opts.same_host = true;
+        opts.dst_remote = false;
+        worker.fast_batch_files = FAST_BATCH_FILES;
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1 << 20)));
+        assert!(worker.process_item(sched.next()).is_err());
+        assert_eq!(sched.is_aborted(), quota);
+        assert_eq!(worker.progress.errors.load(Relaxed), u64::from(quota));
+        let completed = LOCAL_GROUP_FILES as u64 - u64::from(quota);
+        assert_eq!(worker.progress.files_done.load(Relaxed), completed);
+        assert_eq!(worker.progress.bytes_done.load(Relaxed), completed * 128);
+        if !quota {
+            // Only the two groups without replies should be retried.
+            let mut retry = std::collections::BTreeSet::new();
+            while let Item::File(i) = sched.next() {
+                assert!(retry.insert(i));
+                assert_eq!(sched.jobs.lock().unwrap().done(i).load(Relaxed), 0);
+                assert!(sched.ranges_ready(i, vec![]).is_none());
+            }
+            assert_eq!(retry.len(), 2 * LOCAL_GROUP_FILES);
+        }
+    }
+}
+
+#[test]
+fn capped_local_range_cancelled_on_read_submits_and_credits_neither_block_type() {
+    for sparse in [false, true] {
+        let (sched, range, job) = pipeline_ranges(&[(0, 512)]);
+        let hash = content_digest(&[0; 512]);
+        let reply = if sparse {
+            Response::SparseBlock {
+                off: 0,
+                len: 512,
+                hash,
+                extents: vec![],
+            }
+        } else {
+            Response::Block {
+                off: 0,
+                hash,
+                data: vec![0; 512].into(),
+            }
+        };
+        let src = Arc::new(Mutex::new(PipelineState {
+            replies: [reply].into(),
+            abort_on_receive: Some(sched.clone()),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.same_host = true;
+        opts.dst_remote = false;
+        opts.sparse = sparse;
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(4096)));
+        let mut credited = 0;
+        worker
+            .transfer_range_pipeline(&job, &range, &mut credited, 512, 1, 1)
+            .unwrap();
+        assert!(sched.is_aborted());
+        assert!(src.lock().unwrap().replies.is_empty());
+        assert!(dst.lock().unwrap().requests.is_empty());
+        assert_eq!(credited, 0);
+        assert_eq!(job.done().load(Relaxed), 0);
+        assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+    }
+}
+
+#[test]
+fn an_aborted_capped_local_stream_does_not_submit_the_claimed_block() {
+    let (sched, range, _) = pipeline_ranges(&[(0, 512)]);
+    let src = Arc::new(Mutex::new(PipelineState {
+        auto_ranges: true,
+        abort_on_receive: Some(sched.clone()),
+        abort_receive_number: Some(2),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_ranges: true,
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
+    worker.transfer_streaming_range(&range, &mut 0).unwrap();
+    assert!(sched.is_aborted());
+    assert!(dst.lock().unwrap().requests.is_empty());
+    assert!(src.lock().unwrap().replies.is_empty());
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 0);
+}
+
+#[test]
+fn a_stalled_local_batch_and_the_next_range_share_the_write_allowance() {
+    let (sched, range, _) = pipeline_ranges(&[(0, 512)]);
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        auto_small_size: Some(256),
+        latency: Some(std::time::Duration::from_millis(200)),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_small_size: Some(256),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    worker.bwlimit = Some(Arc::new(BandwidthLimit::new(4096)));
+    let jobs = [b"a", b"b"].map(|name| pipeline_snapshot(pipeline_job(name, 256)));
+    let mut group = Some(0..2);
+    worker
+        .transfer_small_batches(&jobs, |_| group.take(), &mut [None, None])
+        .unwrap();
+    for endpoint in [&src, &dst] {
+        let mut state = endpoint.lock().unwrap();
+        state.auto_small_size = None;
+        state.latency = None;
+        state.auto_ranges = true;
+    }
+    // The source stalled long enough to read another 512 bytes at once.
+    // The first write used the entire burst, so the second waits 125 ms.
+    worker.transfer_range(&range, &mut 0).unwrap();
+    let state = dst.lock().unwrap();
+    assert!(matches!(state.requests[0], Request::PutSmallBatch(_)));
+    assert!(matches!(state.requests[1], Request::WriteRange { .. }));
+    assert!(state.sent_at[1] - state.sent_at[0] >= std::time::Duration::from_millis(100));
+}
+
+#[test]
+fn paced_local_batches_share_one_burst_even_below_the_request_floor() {
+    // At 1 KiB/s the burst is 128 bytes, although individual requests
+    // can still carry 512. A file larger than its share goes alone.
+    for (local, workers, size, rate, expected) in [
+        (true, 1, 16, 1024, 8),
+        (true, 4, 16, 1024, 2),
+        (true, 4, 64, 1024, 1),
+        (false, 1, 16, 1024, 1),
+        // At high rates 32 workers share a single 4 MiB window.
+        (true, 32, 16 << 10, 1 << 30, 8),
+    ] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        for i in 0..32 * workers {
+            sched.push_file(pipeline_job(format!("file{i}").as_bytes(), size));
+        }
+        sched.scan_done();
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(size),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            auto_small_size: Some(size),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.tuning = Default::default();
+        opts.block = 4 << 20;
+        opts.same_host = local;
+        opts.dst_remote = !local;
+        worker.fast_batch_files = FAST_BATCH_FILES;
+        worker.gate = Gate::new(workers);
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(rate)));
+        worker.process_item(sched.next()).unwrap();
+        assert_eq!(worker.progress.files_done.load(Relaxed), expected);
+        assert_eq!(worker.benchmark.max_batch_bytes, expected * size);
+        // A peer cannot slip a reservation between files in one
+        // read, even when adaptive sizing splits a batch across reads.
+        let reads = src.lock().unwrap().requests.len();
+        if expected > 1 {
+            assert!(reads < expected as usize);
+        }
+        assert_eq!(worker.bwlimit.unwrap().reservations.load(Relaxed), reads);
     }
 }
 
@@ -7654,7 +8316,7 @@ fn matching_hashes_do_not_wait_for_rechecks_behind_the_window() {
                     refused: None,
                 }
             }
-            Request::FinishBasis { .. } => Response::Ok,
+            Request::FinishBasis { .. } => Response::BasisKept(KeptFile::default()),
             _ => panic!("unexpected destination request"),
         },
         replies: Default::default(),
@@ -10519,6 +11181,32 @@ fn start_rule(workers: usize, network_destination: bool) -> StartRule {
 }
 
 #[test]
+fn replacements_can_follow_new_files_but_not_per_file_comparisons() {
+    let sched = Sched::new(64, 128);
+    sched.push_file(crate::sched::tests::test_job(b"new", 4096));
+    let mut compared = crate::sched::tests::test_job(b"compare", 4096);
+    compared.dst_entry = Some(compared.entry.to_entry());
+    compared.data.compare_per_file = true;
+    sched.push_file(compared);
+    assert!(!has_batch_replacement(&sched.jobs.lock().unwrap(), 0));
+    let mut replaced = crate::sched::tests::test_job(b"replace", 4096);
+    replaced.dst_entry = Some(replaced.entry.to_entry());
+    sched.push_file(replaced);
+    assert!(has_batch_replacement(&sched.jobs.lock().unwrap(), 2));
+}
+
+#[test]
+fn learned_local_updates_start_at_most_one_worker_per_group() {
+    let files = STREAMING_START_FILES;
+    let bytes = (files * 4096) as u64;
+    for (workers, expected) in [(2, 2), (8, 8), (32, 8)] {
+        let rule = start_rule(workers, false);
+        assert_eq!(rule.learned_local_start(files, bytes), expected);
+        assert_eq!(rule.streaming(files, bytes, true), workers.min(4));
+    }
+}
+
+#[test]
 fn fast_destinations_keep_their_starting_counts() {
     const KIB: u64 = 1024;
     let rule = start_rule(32, false);
@@ -10836,7 +11524,7 @@ fn kept_small_files_are_listed_by_whoever_saw_them_fail() {
             let result = crate::proto::SmallCopyFileResult {
                 disposition,
                 error: Some("failed".into()),
-                repaired,
+                repair: repaired.then(MetadataOutcome::default),
             };
             assert_eq!(
                 super::kept_small_file_listing(&result),
@@ -10909,6 +11597,57 @@ fn summary_record(
 }
 
 #[test]
+fn terminal_copy_summary_distinguishes_changes_from_checks_and_skips() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let worker = pipeline_worker(&sched, &unused, &unused, true);
+    let p = &worker.progress;
+    let describe = |record: &crate::results::ResultRecord| {
+        summary::describe(
+            record,
+            Some(&summary::Details {
+                progress: p,
+                opts: &worker.opts,
+                target: "little.txt".into(),
+                container: None,
+            }),
+            0.008,
+            "",
+            "",
+            true,
+        )
+    };
+    assert_eq!(
+        describe(&summary_record(1, 6, 0, 0)),
+        "copied 1 file (6 B) → little.txt"
+    );
+    let checked = summary_record(0, 0, 1, 6);
+    assert_eq!(
+        describe(&checked),
+        "up to date · 1 file matched by size and modification time → little.txt"
+    );
+    p.metadata_updates.store(1, Relaxed);
+    let repaired = describe(&checked);
+    assert!(
+        repaired.starts_with("updated metadata on 1 entry"),
+        "{repaired}"
+    );
+    assert!(!repaired.contains("up to date"), "{repaired}");
+    p.metadata_updates.store(0, Relaxed);
+    let mut skipped = summary_record(0, 0, 0, 0);
+    skipped.files_excluded = 1;
+    p.kept_existing.store(1, Relaxed);
+    assert_eq!(describe(&skipped), "1 existing entry kept → little.txt");
+    p.kept_existing.store(0, Relaxed);
+    p.filtered.store(1, Relaxed);
+    assert_eq!(describe(&skipped), "1 entry filtered out → little.txt");
+    p.filtered.store(0, Relaxed);
+    let mut link = summary_record(0, 0, 0, 0);
+    link.symlinks_created = 1;
+    assert_eq!(describe(&link), "1 symlink created → little.txt");
+}
+
+#[test]
 fn the_summary_shows_reused_data_with_transferred_files_not_as_unchanged() {
     const MIB: u64 = 1 << 20;
     // A retry that reused 120 MiB inside the files it finished.
@@ -10932,12 +11671,12 @@ fn the_summary_shows_reused_data_with_transferred_files_not_as_unchanged() {
     let both = summary_record(1, MIB, 2, 10 * MIB);
     assert_eq!(
         transfer_summary_counts(&both, Some(2 * MIB), ""),
-        "transferred 1 files (1.00 MiB, plus 2.00 MiB reused), 8.00 MiB unchanged (2 files)"
+        "transferred 1 file (1.00 MiB, plus 2.00 MiB reused), 8.00 MiB unchanged (2 files)"
     );
     // The results alone cannot split them.
     assert_eq!(
         transfer_summary_counts(&both, None, ""),
-        "transferred 1 files (1.00 MiB), 10.0 MiB unchanged or reused (2 files unchanged)"
+        "transferred 1 file (1.00 MiB), 10.0 MiB unchanged or reused (2 files unchanged)"
     );
 }
 
@@ -10980,7 +11719,7 @@ fn a_copy_to_a_receiving_machine_says_where_its_files_are() {
     dst.path = b"/home/alice/new\nline\x1b[2J".to_vec();
     assert_eq!(
         received_at(&args, &dst, true),
-        " into @laptop:/home/alice/new\\nline\\u{1b}[2J"
+        " into @laptop:\"/home/alice/new\\nline\\u{1b}[2J\""
     );
     // A copy from a receiving machine comes here; its command names where.
     let mut here = dst.clone();
@@ -11035,8 +11774,7 @@ fn adaptive_comparison(
     let (sched, handle, job) = pipeline_ranges(&[(0, size)]);
     {
         let mut jobs = sched.jobs.lock().unwrap();
-        jobs[0].compare_ranges = true;
-        jobs[0].compare_final = final_basis;
+        jobs[0].comparison = RangeComparison::from_basis(final_basis);
     }
     let matching: std::collections::HashSet<u64> = (0..size)
         .step_by(512)
@@ -11835,5 +12573,455 @@ fn streaming_downloads_keep_exact_claims_without_buffered_file_ids() {
                 assert_eq!(seen.record(name, first), Contested);
             }
         }
+    }
+}
+
+fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
+    let sched = Arc::new(Sched::new(512, 8192));
+    for name in (b'a'..=b'p').take(files) {
+        sched.push_file(pipeline_job(&[name], 512));
+    }
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState {
+        defers: true,
+        answer: Some(Box::new(|request| match request {
+            Request::ReadRange {
+                source: Some(_),
+                off: 0,
+                len: 512,
+                path,
+                ..
+            } if path[0] >= b'c' => block_reply(),
+            Request::StatMany {
+                paths,
+                sources: Some(sources),
+                follow: false,
+            } if paths.len() == 1 && sources.len() == 1 => Response::Stats(vec![Some(
+                pipeline_job(&paths[0], 512).data.entry.to_entry(),
+            )]),
+            other => panic!("unexpected source request {other:?}"),
+        })),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        answer: Some(Box::new(|request| match request {
+            Request::TrySnapshotAhead { path, .. } => Response::Snapshot(if path[0] < b'c' {
+                SnapshotReply::Ready
+            } else {
+                SnapshotReply::Unused
+            }),
+            Request::PublishSnapshot { path, .. } => {
+                assert!(path[0] < b'c');
+                Response::Snapshot(SnapshotReply::Linked {
+                    dev: 1,
+                    ino: path[0].into(),
+                    partials_remain: false,
+                })
+            }
+            Request::Prepare { path, .. } if path[0] >= b'c' => prepared_reply(),
+            Request::WriteRange { path, .. } | Request::Finalize { path, .. }
+                if path[0] >= b'c' =>
+            {
+                Response::Ok
+            }
+            other => panic!("unexpected snapshot request {other:?}"),
+        })),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    opts.snapshots.link_dest.push("previous".into());
+    opts.snapshot_overlap_workers = snapshot_overlap_workers(1, 4096);
+    worker.fast_batch_files = 16;
+    worker
+        .progress
+        .bytes_total
+        .store(files as u64 * 512, Relaxed);
+    (sched, src, dst, worker)
+}
+
+#[test]
+fn snapshot_pull_overlaps_checks_and_reads_but_rechecks_each_miss_after_writing() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 1024);
+    let src = src.lock().unwrap();
+    assert_eq!(src.sent_at_receive[0], 2);
+    assert_eq!(src.requests.len(), 6);
+    assert_eq!(src.sent_at_receive[2], 4);
+    assert_eq!(src.sent_at_receive[4], 6);
+    for req in &src.requests[..2] {
+        assert!(matches!(req, Request::StatMany { paths, .. } if paths[0][0] < b'c'));
+    }
+    for (read, check) in src.requests[2..4].iter().zip(&src.requests[4..]) {
+        assert!(
+            matches!((read,check), (Request::ReadRange {path,..}, Request::StatMany {paths,..}) if *path == paths[0])
+        );
+    }
+    let dst = dst.lock().unwrap();
+    assert_eq!(dst.requests.len(), 12);
+    assert!(matches!(dst.requests[8], Request::WriteRange { .. }));
+    assert!(matches!(dst.requests[9], Request::WriteRange { .. }));
+    assert!(matches!(dst.requests[10], Request::Finalize { .. }));
+    assert!(matches!(dst.requests[11], Request::Finalize { .. }));
+}
+
+#[test]
+fn snapshot_pull_sends_next_reads_behind_checks_before_waiting() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
+    dst.lock().unwrap().peer = Some(src.clone());
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    let src = src.lock().unwrap();
+    let dst = dst.lock().unwrap();
+    // Two links, then three groups of three misses. No check waits
+    // behind a later read, and only three reads ever await a reply.
+    assert_eq!(src.requests.len(), 20);
+    assert_eq!(src.sent_at_receive[2], 5);
+    assert_eq!(src.sent_at_receive[5], 11);
+    assert_eq!(src.sent_at_receive[11], 17);
+    assert_eq!(src.sent_at_receive[17], 20);
+    let mut held = 0;
+    let mut peak = 0;
+    for (req, &sent) in dst.requests.iter().zip(&dst.peer_sent_at_receive) {
+        match req {
+            Request::Prepare { path, .. } => {
+                held += 1;
+                peak = peak.max(held);
+                let source = path.strip_suffix(b"-dst").unwrap();
+                assert!(!src.requests[..sent]
+                    .iter()
+                    .any(|r| matches!(r, Request::ReadRange {path,..} if path == source)));
+            }
+            Request::WriteRange { path, .. } => {
+                let source = path.strip_suffix(b"-dst").unwrap();
+                assert!(
+                    matches!(&src.requests[sent], Request::StatMany {paths,..} if paths[0] == source)
+                );
+            }
+            Request::Finalize { .. } => held -= 1,
+            _ => {}
+        }
+    }
+    assert_eq!((peak, held), (6, 0));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 11);
+}
+
+#[test]
+fn snapshot_pull_trailing_read_travels_with_the_previous_checks() {
+    let (sched, src, _, mut worker) = snapshot_pull_fixture(6);
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    let src = src.lock().unwrap();
+    // Two links, three reads and their checks, then one read and its check.
+    assert_eq!(src.requests.len(), 10);
+    assert_eq!(src.sent_at_receive[5], 9);
+    assert!(matches!(src.requests[8], Request::ReadRange { .. }));
+    assert!(matches!(src.requests[9], Request::StatMany { .. }));
+}
+
+#[test]
+fn snapshot_pull_keeps_one_group_when_stages_are_tight() {
+    assert_eq!(snapshot_overlap_workers(1, 0), 0);
+    assert_eq!(snapshot_overlap_workers(1, 63), 0);
+    assert_eq!(snapshot_overlap_workers(1, 64), 1);
+    // The test receiver holds at most 16 files, even with ample descriptors.
+    assert_eq!(snapshot_overlap_workers(3, u64::MAX), 1);
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(8);
+    Arc::get_mut(&mut worker.opts)
+        .unwrap()
+        .snapshot_overlap_workers = 0;
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(src.lock().unwrap().sent_at_receive[5], 8);
+    let mut held = 0;
+    for req in &dst.lock().unwrap().requests {
+        match req {
+            Request::Prepare { .. } => held += 1,
+            Request::Finalize { .. } => held -= 1,
+            _ => {}
+        }
+        assert!(held <= 3);
+    }
+    assert_eq!(held, 0);
+}
+
+#[test]
+fn snapshot_pull_full_destination_stops_at_the_next_group() {
+    for (kind, lost) in [
+        (WireIoKind::NoSpace, false),
+        (WireIoKind::QuotaExceeded, false),
+        (WireIoKind::QuotaExceeded, true),
+    ] {
+        let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
+        let mut answer = dst.lock().unwrap().answer.take().unwrap();
+        let mut prepares = 0;
+        dst.lock().unwrap().answer = Some(Box::new(move |request| {
+            if matches!(request, Request::Prepare { .. }) {
+                prepares += 1;
+                if prepares == 4 {
+                    return Response::EndpointError(WireError {
+                        message: "full destination".into(),
+                        io_kind: Some(kind),
+                        raw_os_error: None,
+                        condition_not_met: false,
+                    });
+                }
+            }
+            answer(request)
+        }));
+        if lost {
+            src.lock().unwrap().fail_receive = Some(6);
+        }
+        let result = worker.process_item(sched.next());
+        if lost {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("injected connection loss"));
+            worker.abandon_publications(&error);
+        } else {
+            result.unwrap();
+        }
+        assert!(sched.is_aborted());
+        assert_eq!(worker.progress.errors.load(Relaxed), 1);
+        assert_eq!(
+            worker.progress.files_done.load(Relaxed),
+            if lost { 2 } else { 5 }
+        );
+        let dst = dst.lock().unwrap();
+        assert_eq!(
+            dst.requests
+                .iter()
+                .filter(|r| matches!(r, Request::Prepare { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(src.lock().unwrap().requests.len(), 8);
+    }
+}
+
+#[test]
+fn snapshot_pull_abort_during_recheck_drains_the_next_reads() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
+    {
+        let mut src = src.lock().unwrap();
+        src.abort_on_receive = Some(sched.clone());
+        src.abort_receive_number = Some(6);
+    }
+    worker.run_inner().unwrap();
+    assert!(sched.is_aborted());
+    let src = src.lock().unwrap();
+    assert_eq!(src.requests.len(), 11);
+    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
+    let dst = dst.lock().unwrap();
+    assert!(!dst
+        .requests
+        .iter()
+        .any(|r| matches!(r, Request::Finalize { .. })));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 3 * 512);
+}
+
+#[test]
+fn snapshot_pull_disconnect_during_recheck_retries_only_unwritten_ranges() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(8);
+    src.lock().unwrap().fail_receive = Some(6);
+    let error = worker.process_item(sched.next()).unwrap_err();
+    assert!(error.to_string().contains("injected connection loss"));
+    worker.abandon_publications(&error);
+    assert_eq!(src.lock().unwrap().requests.len(), 11);
+    let (_, replacement, _, _) = snapshot_pull_fixture(0);
+    worker.src = Box::new(PipelineConn(replacement.clone()));
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    let replacement = replacement.lock().unwrap();
+    assert_eq!(
+        replacement
+            .requests
+            .iter()
+            .filter(|r| matches!(r, Request::ReadRange { .. }))
+            .count(),
+        3
+    );
+    let dst = dst.lock().unwrap();
+    for key in b'c'..=b'h' {
+        let mut ops = dst.requests.iter().filter(|r| match r {
+            Request::Prepare { path, .. }
+            | Request::WriteRange { path, .. }
+            | Request::Finalize { path, .. } => path[0] == key,
+            _ => false,
+        });
+        assert!(matches!(ops.next(), Some(Request::Prepare { .. })));
+        assert!(matches!(ops.next(), Some(Request::WriteRange { .. })));
+        assert!(matches!(ops.next(), Some(Request::Finalize { .. })));
+        assert!(ops.next().is_none());
+    }
+    assert_eq!(worker.progress.files_done.load(Relaxed), 8);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 6 * 512);
+}
+
+#[test]
+fn snapshot_pull_drains_after_abort_without_linking_or_reading_misses() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    src.lock().unwrap().abort_on_receive = Some(sched.clone());
+    worker.run_inner().unwrap();
+    assert!(sched.is_aborted());
+    let src = src.lock().unwrap();
+    assert_eq!(src.requests.len(), 2);
+    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
+    assert!(dst
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|r| matches!(r, Request::TrySnapshotAhead { .. })));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+}
+
+#[test]
+fn snapshot_pull_aborted_during_reads_drains_without_publishing_misses() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    {
+        let mut src = src.lock().unwrap();
+        src.abort_on_receive = Some(sched.clone());
+        src.abort_receive_number = Some(3);
+    }
+    worker.run_inner().unwrap();
+    assert!(sched.is_aborted());
+    let src = src.lock().unwrap();
+    assert_eq!(src.requests.len(), 4);
+    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
+    assert!(!dst
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .any(|r| matches!(r, Request::WriteRange { .. } | Request::Finalize { .. })));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
+}
+
+#[test]
+fn snapshot_pull_parking_during_discovery_keeps_link_eligibility() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    worker.gate = Gate::new(2);
+    worker.gate.mark_ready(0);
+    worker.gate.mark_ready(1);
+    worker.id = 1;
+    {
+        let mut dst = dst.lock().unwrap();
+        dst.gate_changes.push((1, worker.gate.clone(), 1));
+        let mut answer = dst.answer.take().unwrap();
+        dst.answer = Some(Box::new(move |request| match request {
+            Request::TrySnapshotAhead {
+                path,
+                reserved: None,
+                ..
+            } => Response::Snapshot(SnapshotReply::Shared((1, path[0].into()))),
+            other => answer(other),
+        }));
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert!(!worker.gate.allowed(1));
+    assert!(src.lock().unwrap().requests.is_empty());
+    worker.id = 0;
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
+}
+
+#[test]
+fn snapshot_pull_empty_miss_leaves_a_single_read_publication_deferred() {
+    let (sched, src, _, mut worker) = snapshot_pull_fixture(4);
+    sched.jobs.lock().unwrap()[3].entry.size = 0;
+    {
+        let mut src = src.lock().unwrap();
+        let mut answer = src.answer.take().unwrap();
+        src.answer = Some(Box::new(move |request| match &request {
+            Request::StatMany { paths, .. } if paths[0][0] == b'd' => {
+                Response::Stats(vec![Some(pipeline_job(b"d", 0).data.entry.to_entry())])
+            }
+            _ => answer(request),
+        }));
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(worker.publications.len(), 2);
+    worker.settle_publications(true).unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 512);
+}
+
+#[test]
+fn snapshot_pull_requeues_only_unfinished_probes_after_a_lost_reply() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    src.lock().unwrap().fail_receive = Some(2);
+    let first = sched.next();
+    assert!(worker.process_item(first).is_err());
+    let destination = dst.lock().unwrap();
+    let Some(Request::PublishSnapshot { path, .. }) = destination.requests.last() else {
+        panic!("one link should be complete")
+    };
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    for _ in 0..3 {
+        let Item::File(i) = sched.next() else {
+            panic!("expected unfinished file")
+        };
+        assert_ne!(&worker.job(i).dst(), path);
+        sched.ranges_ready(i, vec![]);
+    }
+    assert!(sched.finished());
+}
+
+#[test]
+fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    {
+        let mut src = src.lock().unwrap();
+        src.answer = None;
+        src.replies
+            .push_back(Response::Err("cannot stat source".into()));
+        src.replies.push_back(Response::Stats(vec![Some(
+            pipeline_job(b"b", 512).data.entry.to_entry(),
+        )]));
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert!(sched.finished());
+    let src = src.lock().unwrap();
+    let confirmed = match &src.requests[1] {
+        Request::StatMany { paths, .. } => &paths[0],
+        _ => panic!("expected second source check"),
+    };
+    let dst = dst.lock().unwrap();
+    assert_eq!(dst.requests.len(), 3);
+    assert!(
+        matches!(&dst.requests[2], Request::PublishSnapshot { path, .. }
+        if path.starts_with(confirmed))
+    );
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+}
+
+#[test]
+fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
+    let (_, _, _, worker) = snapshot_pull_fixture(4);
+    assert!(worker.snapshot_candidate(0));
+    for set in [
+        (|o: &mut Opts| o.checksum = true) as fn(&mut Opts),
+        |o| o.hash_or_copy = true,
+        |o| o.snapshots.dedupe = true,
+        |o| o.restricted_receiver = true,
+        |o| o.restricted_source = true,
+        |o| o.hardlinks = true,
+        |o| o.dst_remote = true,
+        |o| o.src_remote = false,
+    ] {
+        let (_, _, _, mut worker) = snapshot_pull_fixture(4);
+        set(Arc::get_mut(&mut worker.opts).unwrap());
+        assert!(!worker.snapshot_candidate(0));
     }
 }

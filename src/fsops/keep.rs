@@ -11,8 +11,8 @@ pub(crate) enum Handle {
     /// A descriptor the file was opened for reading or writing with.
     Open,
     /// A handle for the file's metadata only (`Root::open_metadata`):
-    /// `O_PATH` on Linux, for a file whose contents nothing read. It cannot
-    /// set times there.
+    /// `O_PATH` on Linux, for a file whose contents nothing read. Times
+    /// need `set_handle_times` there.
     Path,
 }
 
@@ -33,7 +33,7 @@ pub(crate) struct Keeping {
 /// What keeping an existing file came to.
 pub(crate) enum Keep {
     /// Kept, with its identity when `flags::REPORT_IDENTITY` asks for it.
-    Kept(Option<(u64, u64)>),
+    Kept(KeptFile),
     /// The receiver cannot vouch for changing its metadata in place: the
     /// `vouch::replace_required` error, which a caller returns or turns
     /// into a stage that replaces the file.
@@ -41,11 +41,11 @@ pub(crate) enum Keep {
 }
 
 impl Keep {
-    /// The identity of a file that had to be kept, or the error saying it
+    /// The outcome for a file that had to be kept, or the error saying it
     /// must be replaced.
-    pub(crate) fn required(self) -> Result<Option<(u64, u64)>> {
+    pub(crate) fn required(self) -> Result<KeptFile> {
         match self {
-            Keep::Kept(identity) => Ok(identity),
+            Keep::Kept(file) => Ok(file),
             Keep::Replace(error) => Err(error),
         }
     }
@@ -73,19 +73,22 @@ pub(crate) fn keep_existing(
     }
     #[cfg(debug_assertions)]
     fail_set_meta_for_test(place.label)?;
-    let set = set_meta_file_inner(
-        file,
-        keeping.handle,
-        meta,
-        flags,
-        current,
-        (false, true),
-        None,
-    );
-    match keeping.setting {
+    let set = match keeping.handle {
+        Handle::Path => set_handle_metadata(file, meta, flags, current, None),
+        Handle::Open => set_meta_file_inner(
+            file,
+            Handle::Open,
+            meta,
+            flags,
+            current,
+            (false, true),
+            None,
+        ),
+    };
+    let metadata = match keeping.setting {
         Some(doing) => set.with_context(|| format!("{doing} {}", place.label.display()))?,
         None => set?,
-    }
+    };
     if condition != TargetCondition::Any || keeping.recheck_any {
         require_rooted_named_identity_known(
             place.root,
@@ -95,7 +98,10 @@ pub(crate) fn keep_existing(
             condition,
         )?;
     }
-    Ok(Keep::Kept(known_identity(current, flags)))
+    Ok(Keep::Kept(KeptFile {
+        identity: known_identity(current, flags),
+        metadata,
+    }))
 }
 
 #[cfg(test)]

@@ -95,7 +95,7 @@ impl PinnedLeaf {
                 }
             }
             bail!(
-                "selected FIFO control input cannot be reopened through an exact descriptor on this platform; use --files-from - or --mapping -, or materialize ignore rules in a regular file"
+                "selected FIFO control input cannot be reopened through an exact descriptor on this platform; use a regular file, --mapping-fd 0 or --ignore-from-fd 0, or use --files-from - with syq rsync"
             );
         }
         anyhow::ensure!(

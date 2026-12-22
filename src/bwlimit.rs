@@ -88,6 +88,9 @@ const BURST: Duration = Duration::from_millis(125);
 pub struct BandwidthLimit {
     bytes_per_sec: u64,
     next: Mutex<Option<Instant>>,
+    local_writes: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    pub(crate) reservations: std::sync::atomic::AtomicUsize,
 }
 
 impl BandwidthLimit {
@@ -96,15 +99,22 @@ impl BandwidthLimit {
         Self {
             bytes_per_sec,
             next: Mutex::new(None),
+            local_writes: Mutex::new(None),
+            #[cfg(test)]
+            reservations: Default::default(),
         }
+    }
+
+    /// Idle credit, without the minimum request size for a single file.
+    pub(crate) fn burst_bytes(&self) -> u64 {
+        (self.bytes_per_sec as u128 * BURST.as_millis() / 1000).min(u64::MAX as u128) as u64
     }
 
     /// The largest request a capped local or filesystem descriptor copy
     /// sends: `BURST` of the rate, at least 512 bytes. This sizes requests; it does not bound
     /// bytes on the network.
     pub fn request_bytes(&self) -> u64 {
-        ((self.bytes_per_sec as u128 * BURST.as_millis() / 1000).min(u64::MAX as u128) as u64)
-            .max(512)
+        self.burst_bytes().max(512)
     }
 
     /// Reserve `bytes` of the shared budget and return when the caller may
@@ -115,9 +125,24 @@ impl BandwidthLimit {
     /// request. Synchronous callers sleep until the returned instant;
     /// asynchronous ones use their runtime's sleep.
     pub(crate) fn reserve(&self, now: Instant, bytes: u64) -> Instant {
+        #[cfg(test)]
+        self.reservations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.reserve_on(&self.next, now, bytes)
+    }
+
+    /// A slow local read can hold a whole burst while the shared allowance
+    /// refills. Bound submissions across local workers too, without charging
+    /// the copy twice. At low rates even a minimum-size request can exceed
+    /// one burst. Its excess was already waited out before reading.
+    pub(crate) fn reserve_local_write(&self, now: Instant, bytes: u64) -> Instant {
+        self.reserve_on(&self.local_writes, now, bytes.min(self.burst_bytes()))
+    }
+
+    fn reserve_on(&self, clock: &Mutex<Option<Instant>>, now: Instant, bytes: u64) -> Instant {
         let duration = Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
         let floor = now.checked_sub(BURST).unwrap_or(now);
-        let mut next = self.next.lock().unwrap();
+        let mut next = clock.lock().unwrap();
         let at = next.map_or(floor, |n| n.max(floor)) + duration;
         *next = Some(at);
         at
@@ -186,6 +211,28 @@ mod tests {
             limit.reserve(back, 128 << 10),
             later + Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn a_stalled_local_batch_cannot_release_two_bursts_together() {
+        let limit = BandwidthLimit::new(1024);
+        let start = Instant::now() + Duration::from_secs(1);
+        let ready = start + Duration::from_secs(1);
+        // Two workers each read half the allowance, then both stall.
+        for _ in 0..2 {
+            assert!(limit.reserve(start, 64) <= start);
+        }
+        for _ in 0..2 {
+            assert!(limit.reserve_local_write(ready, 64) <= ready);
+        }
+        // Another burst can be read now, but leaves at the shared rate.
+        assert_eq!(limit.reserve(ready, 128), ready);
+        assert_eq!(limit.reserve_local_write(ready, 128), ready + BURST);
+        // A 512-byte singleton pays the extra 375 ms only once.
+        let later = ready + Duration::from_secs(1);
+        let at = limit.reserve(later, 512);
+        assert_eq!(at, later + Duration::from_millis(375));
+        assert_eq!(limit.reserve_local_write(at, 512), at);
     }
 
     #[test]

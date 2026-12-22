@@ -63,6 +63,155 @@ fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o7777
 }
 
+fn files_with_different_permissions(t: &Tmp, dst: &str, contents: &[u8]) {
+    for (name, data, mode) in [("a", b"same".as_slice(), 0o644), (dst, contents, 0o600)] {
+        write(&t.path(name), data);
+        fs::set_permissions(t.path(name), fs::Permissions::from_mode(mode)).unwrap();
+        set_mtime(&t.path(name), 1_700_000_000);
+    }
+}
+
+/// An exact destination with no slash lives in the receiver's current
+/// directory. A permission change keeps the file unless it has other names
+/// or the filesystem cannot be trusted to report them.
+#[test]
+fn bare_destination_permission_change_matches_preview() {
+    for linked in [false, true] {
+        let t = Tmp::new();
+        files_with_different_permissions(&t, "b", b"same");
+        let dst = t.path("b");
+        let before = inode(&dst);
+        if linked {
+            fs::hard_link(&dst, t.path("outside")).unwrap();
+        }
+        let profile = syq_rooted::fs_caps::profile(&File::open(&dst).unwrap());
+        let replace = linked || !profile.link_counts_trusted;
+        for (flag, results) in [("-nv", "preview.jsonl"), ("-v", "copy.jsonl")] {
+            let out = syq_cp_in(
+                &t.0,
+                &[
+                    "a",
+                    "--as",
+                    "b",
+                    "--copy-metadata=permissions",
+                    flag,
+                    "--results",
+                    results,
+                ],
+                None,
+            );
+            assert_output_ok(&out);
+            let records = fs::read_to_string(t.path(results)).unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(records.lines().last().unwrap()).unwrap();
+            assert_eq!(result["files_transferred"], u64::from(replace), "{records}");
+            let preview = flag == "-nv";
+            if preview {
+                let trace = records
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .find(|record| record["type"] == "trace")
+                    .expect("preview of permission change");
+                assert_eq!(trace["reason"], "metadata_differs", "{records}");
+                assert_eq!(trace["bytes"].is_null(), !replace, "{records}");
+            }
+            assert_eq!(mode(&dst), if preview { 0o600 } else { 0o644 });
+            assert_eq!(inode(&dst) == before, preview || !replace);
+        }
+        if linked {
+            assert_eq!(inode(&t.path("outside")), before);
+            assert_eq!(mode(&t.path("outside")), 0o600);
+        }
+    }
+}
+
+/// When the receiver cannot rely on link counts, a preview must plan the
+/// replacement even for an exact file. That also means comparing contents
+/// before a protected replacement, despite the matching size and time.
+#[cfg(debug_assertions)]
+#[test]
+fn exact_file_preview_accounts_for_untrusted_link_counts() {
+    for (dst, option) in [
+        ("b", None),
+        ("b", Some("--in-place=update")),
+        ("sub/b", Some("--only-existing")),
+        ("sub/b", Some("--if-exists=error-if-different")),
+    ] {
+        let t = Tmp::new();
+        let protected = option == Some("--if-exists=error-if-different");
+        let contents = if protected { b"diff" } else { b"same" };
+        files_with_different_permissions(&t, dst, contents);
+        let before = inode(&t.path(dst));
+        for (flag, results) in [("-nv", "preview.jsonl"), ("-v", "copy.jsonl")] {
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .current_dir(&t.0)
+                .args(["cp", flag, "--copy-metadata=permissions"])
+                .args(option)
+                .args(["a", "--as", dst, "--results", results])
+                .env("SYQ_TEST_UNTRUSTED_LINK_COUNTS", "1")
+                .run()
+                .unwrap();
+            let records = fs::read_to_string(t.path(results)).unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(records.lines().last().unwrap()).unwrap();
+            if protected {
+                assert_eq!(out.status.code(), Some(23), "{records}");
+                assert_eq!(result["errors"], 1, "{records}");
+            } else {
+                assert_output_ok(&out);
+                assert_eq!(result["files_transferred"], 1, "{records}");
+                assert_eq!(result["bytes_transferred"], 4, "{records}");
+            }
+            if option == Some("--in-place=update") {
+                assert_eq!(
+                    result["replaced_not_in_place"]["untrusted_filesystem"], 1,
+                    "{records}"
+                );
+            }
+            let kept = protected || flag == "-nv";
+            assert_eq!(mode(&t.path(dst)), if kept { 0o600 } else { 0o644 });
+            assert_eq!(inode(&t.path(dst)) == before, kept);
+            assert_eq!(read(&t.path(dst)), contents);
+        }
+    }
+}
+
+/// Root must check the group a new hard-link representative would get.
+/// The receiver already saw that directory when it checked the owner.
+#[cfg(debug_assertions)]
+#[test]
+fn bare_hardlink_representative_uses_the_receivers_parent_group() {
+    let t = Tmp::new();
+    for name in ["a", "b"] {
+        write(&t.path(name), b"same");
+        set_mtime(&t.path(name), 1_700_000_000);
+    }
+    fs::hard_link(t.path("a"), t.path("alias")).unwrap();
+    let before = inode(&t.path("b"));
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .args(["cp", "--rsh"])
+        .arg(fake_rsh(&t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--no-tcp"])
+        .args([
+            "--copy-metadata=hardlinks",
+            "a",
+            "--to",
+            "fake",
+            "--as",
+            "b",
+        ])
+        .env("SYQ_TEST_OWN_UID", "0")
+        .env("FAKE_REMOTE_HOME", &t.0)
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(inode(&t.path("b")), before);
+}
+
 /// A planted hard link to a file outside the destination never sees a
 /// metadata-only change: whether the copy finds the file unchanged by its
 /// size and time, or compares it and finds its contents match, it gives the
@@ -275,6 +424,250 @@ fn a_symlink_or_fifo_whose_metadata_differs_is_created_again() {
     assert!(fifo.file_type().is_fifo());
     assert_eq!(fifo.mode() & 0o7777, 0o600);
     assert_ne!(fifo.ino(), fifo_before);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkChange {
+    Keep,
+    Conditional,
+    Publish,
+    AccessTime,
+}
+
+/// Check the action and final count as well as the human summary.
+fn copy_link(t: &Tmp, source: &Path, remote: bool, args: &[&str], expected: LinkChange) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.arg("cp").arg("--src-non-dir").arg(source);
+    if remote {
+        command
+            .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
+            .arg(fake_ssh(t))
+            .args(["--to", "host"])
+            .env("FAKE_REMOTE_HOME", t.path("home"))
+            .env("FAKE_REMOTE_BIN", t.path("bin"))
+            .env("FAKE_RSH_LOG", t.path("ssh.log"));
+    }
+    let results = t.path("results");
+    let output = command
+        .arg("--as")
+        .arg(t.path("dst/link"))
+        .arg("--copy-metadata=ownership")
+        .args(args)
+        .arg("--results")
+        .arg(&results)
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let records = fs::read_to_string(&results).unwrap();
+    fs::remove_file(results).unwrap();
+    let records: Vec<serde_json::Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let preview = args.contains(&"-nv");
+    let created = expected == LinkChange::Publish;
+    let changes: Vec<_> = records
+        .iter()
+        .filter(|r| r["action"] == "create_symlink")
+        .collect();
+    let trace_atime = preview && expected == LinkChange::AccessTime;
+    let conditional = preview && expected == LinkChange::Conditional;
+    assert_eq!(
+        changes.len(),
+        usize::from(created || trace_atime || conditional),
+        "{text}\n{records:?}"
+    );
+    if trace_atime || conditional {
+        assert_eq!(changes[0]["reason"], "metadata_differs");
+        assert_eq!(changes[0]["dst"]["value"], "");
+        assert_eq!(changes[0]["ownership_conditional"] == true, conditional);
+    }
+    let result = records.last().unwrap();
+    if conditional {
+        assert_eq!(result["metadata_updates"], 0);
+    }
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["symlinks_created"], u64::from(created), "{text}");
+    assert_eq!(
+        text.contains(if preview {
+            "changes: 1 symlink"
+        } else {
+            "1 symlink created"
+        }),
+        created,
+        "{text}"
+    );
+    text
+}
+
+#[test]
+fn matching_symlink_is_kept_when_ownership_cannot_be_restored() {
+    use std::os::unix::fs::symlink;
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        return;
+    }
+    // A readable system link supplies a foreign owner without privileges.
+    let Some((source, src)) = ["/usr/bin/sh", "/usr/bin/vi", "/var"]
+        .into_iter()
+        .map(Path::new)
+        .find_map(|path| {
+            let m = path.symlink_metadata().ok()?;
+            (m.is_symlink() && m.uid() != uid).then_some((path, m))
+        })
+    else {
+        return;
+    };
+    for remote in [false, true] {
+        let t = Tmp::new();
+        let link = t.path("dst/link");
+        fs::create_dir(t.path("dst")).unwrap();
+        symlink("different", &link).unwrap();
+        copy_link(&t, source, remote, &["-v"], LinkChange::Publish);
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            fs::read_link(source).unwrap()
+        );
+        let before = link.symlink_metadata().unwrap();
+        for flag in ["-nv", "-v", "-v"] {
+            let expected = if flag == "-nv" && (remote || before.gid() != src.gid()) {
+                LinkChange::Conditional
+            } else {
+                LinkChange::Keep
+            };
+            let text = copy_link(&t, source, remote, &[flag], expected);
+            assert!(!text.contains("replace symlink"), "{text}");
+            if flag == "-v" {
+                assert!(text.contains("owner kept on 1 entry"), "{text}");
+                assert_eq!(
+                    text.contains("group kept on 1 entry"),
+                    before.gid() != src.gid(),
+                    "{text}"
+                );
+            }
+            let after = link.symlink_metadata().unwrap();
+            assert_eq!(
+                (after.ino(), after.uid(), after.gid()),
+                (before.ino(), before.uid(), before.gid())
+            );
+            assert_eq!(
+                (after.mtime(), after.mtime_nsec()),
+                (before.mtime(), before.mtime_nsec())
+            );
+            assert_eq!(listing(&t.path("dst")), ["link"]);
+        }
+        set_mtime(&link, src.mtime() - 10);
+        copy_link(
+            &t,
+            source,
+            remote,
+            &["-nv", "--copy-metadata=mtime"],
+            LinkChange::Publish,
+        );
+        assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+        copy_link(
+            &t,
+            source,
+            remote,
+            &["-v", "--copy-metadata=mtime"],
+            LinkChange::Publish,
+        );
+        let repaired = link.symlink_metadata().unwrap();
+        assert_ne!(repaired.ino(), before.ino());
+        assert_eq!(repaired.mtime(), src.mtime());
+        copy_link(
+            &t,
+            source,
+            remote,
+            &["-v", "--copy-metadata=mtime"],
+            LinkChange::Keep,
+        );
+        assert_eq!(link.symlink_metadata().unwrap().ino(), repaired.ino());
+    }
+}
+
+#[test]
+fn a_matching_symlink_is_replaced_once_for_an_available_group() {
+    use std::os::unix::fs::{lchown, symlink};
+    let Some(group) = another_group() else { return };
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let source = t.path("src");
+    let link = t.path("dst/link");
+    for path in [&source, &link] {
+        symlink("dangling", path).unwrap();
+        set_mtime(path, 1_700_000_000);
+    }
+    lchown(&source, None, Some(group)).unwrap();
+    lchown(&link, None, Some(unsafe { libc::getegid() })).unwrap();
+    let before = link.symlink_metadata().unwrap();
+    for remote in [false, true] {
+        let preview = copy_link(&t, &source, remote, &["-nv"], LinkChange::Conditional);
+        assert!(preview.contains("subject to permissions"), "{preview}");
+    }
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+    copy_link(&t, &source, true, &["-v"], LinkChange::Publish);
+    let repaired = link.symlink_metadata().unwrap();
+    assert_eq!(repaired.gid(), group);
+    assert_ne!(repaired.ino(), before.ino());
+    copy_link(&t, &source, true, &["-v"], LinkChange::Keep);
+    assert_eq!(link.symlink_metadata().unwrap().ino(), repaired.ino());
+}
+
+#[test]
+fn restoring_a_symlink_access_time_accepts_a_truncated_mtime() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let link = t.path("dst/link");
+    let source = t.path("source");
+    for path in [&source, &link] {
+        std::os::unix::fs::symlink("missing", path).unwrap();
+    }
+    let before = link.symlink_metadata().unwrap();
+    // The destination keeps whole seconds. A separate access-time repair
+    // must not force a replacement for the discarded fraction.
+    for flag in ["-nv", "-v"] {
+        set_mtime(&link, 1_700_000_000);
+        let times = [
+            libc::timespec {
+                tv_sec: 1_600_000_000,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: 1_700_000_000,
+                tv_nsec: 123_456_000,
+            },
+        ];
+        let name = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    name.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
+            0
+        );
+        let text = copy_link(
+            &t,
+            &source,
+            false,
+            &[flag, "--copy-metadata=mtime,atimes"],
+            LinkChange::AccessTime,
+        );
+        if flag == "-nv" {
+            assert!(text.contains("1 metadata-only entry"), "{text}");
+        } else {
+            assert!(text.contains("updated metadata on 1 entry"), "{text}");
+            assert_eq!(link.symlink_metadata().unwrap().atime(), 1_600_000_000);
+        }
+        let after = link.symlink_metadata().unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!((after.mtime(), after.mtime_nsec()), (1_700_000_000, 0));
+    }
 }
 
 /// With `-H`, a group whose metadata changes is not changed through the

@@ -112,7 +112,7 @@ mod proto_tests {
         let shared = Budget::with_limit(MEMORY_LIMIT);
         let counted = [
             Response::PatchedBatch(vec![Ok(SmallPatched {
-                kept: false,
+                kept: None,
                 identity: None,
                 replaced: None,
             })]),

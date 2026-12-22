@@ -957,18 +957,18 @@ impl FsOps {
                     if looks_only {
                         return Ok(Preparation::default());
                     }
-                    ensure_copy_length(&held.file, size).with_context(|| {
-                        format!("resize confined file {}", target.label.display())
-                    })?;
+                    if held.created {
+                        ensure_copy_length(&held.file, size).with_context(|| {
+                            format!("resize confined file {}", target.label.display())
+                        })?;
+                    }
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
                     (held.file, held.in_use)
                 }
-                Some(InplaceOutput::Updated(file, in_use)) => {
-                    ensure_copy_length(&file, size).with_context(|| {
-                        format!("resize confined file {}", target.label.display())
-                    })?;
-                    (file, in_use)
-                }
+                // Prepare can run ahead of another file's failure. Keep the
+                // old bytes and length until writes arrive. The declared
+                // size still bounds every range, including on a retry.
+                Some(InplaceOutput::Updated(file, in_use)) => (file, in_use),
                 Some(InplaceOutput::Created {
                     file,
                     in_use,
@@ -1056,7 +1056,10 @@ impl FsOps {
             });
         };
         if let Some(old_size) = basis_size {
-            if old_size > size {
+            // A retry can write directly into the held sidecar without
+            // seeding it. Give sparse stages their full length as on first
+            // creation: a trailing hole need not write anything at EOF.
+            if old_size > size || (self.sparse && old_size < size) {
                 self.set_copy_length(&file, size)?;
             }
         } else {
@@ -1247,7 +1250,7 @@ impl FsOps {
         meta: &Meta,
         flags: u8,
         condition: TargetCondition,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<KeptFile> {
         let (held, target) = self.take_held_basis(path, copy_id)?;
         require_open_target(&held.file, &held.label, condition)?;
         // A content-identical file is kept only when the receiver can vouch
@@ -1292,7 +1295,10 @@ impl FsOps {
                 condition,
             )?;
         }
-        published_identity(&held.file, flags)
+        Ok(KeptFile {
+            identity: published_identity(&held.file, flags)?,
+            metadata: MetadataOutcome::default(),
+        })
     }
 
     #[cfg(test)]
@@ -1962,8 +1968,7 @@ impl FsOps {
         self.uncache_rooted(&destination_root, &target.relative);
         let (mut target_relative, mut target_label) =
             (target.relative.clone(), target.label.clone());
-        // The bytes at the start of the output that hold old contents until
-        // the copy writes over them: an in-place file's, within its new length.
+        // Old bytes must be overwritten even where the source has holes.
         let mut old_len = 0;
         // Whether this copy created the file it writes in place, rather
         // than updating an existing one (`--in-place=update`).
@@ -2003,18 +2008,15 @@ impl FsOps {
                         target_label.display()
                     );
                 }
-                // Never empty the file before its new contents are written:
-                // a copy that fails part way, or a destination that refuses
-                // these writes, then leaves the earlier attempt's data
-                // rather than nothing. Only bytes past the new end go now,
-                // which also lets a clone of a shorter, unaligned source
-                // replace the rest.
-                if metadata.len() > size {
+                // Only shorten our own earlier creation here. A refused
+                // offload can still hand an existing file back to Prepare
+                // without ever having written to it.
+                if created_inplace && metadata.len() > size {
                     file.set_len(size).with_context(|| {
                         format!("shorten confined file {}", target_label.display())
                     })?;
                 }
-                old_len = metadata.len().min(size);
+                old_len = metadata.len();
             }
             file
         } else {
@@ -2089,14 +2091,41 @@ impl FsOps {
             && source_fs.file_system_type == destination_fs.file_system_type
             && (destination_fs.file_system_type == fs_caps::BTRFS_SUPER_MAGIC
                 || destination_fs.file_system_type == libc::OVERLAYFS_SUPER_MAGIC as u32);
-        let cloned = (local_read_ahead || self.sparse || clone_before_pacing)
+        // A partial last block can be cloned at EOF but not over the
+        // interior of a longer file. Share the complete blocks and write
+        // just the tail, leaving the old length until Finalize.
+        let clone_len = if !created_inplace && old_len > size {
+            // Use the source's I/O size as an alignment hint, including
+            // the record size on ZFS.
+            let block = source_metadata.blksize().max(1);
+            size - size % block
+        } else {
+            size
+        };
+        // On ZFS copy_file_range otherwise copies the entire unaligned
+        // file into a longer one, even when whole records can be shared.
+        let clone_records = clone_len < size
+            && source_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC
+            && destination_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC;
+        let cloned = (local_read_ahead
+            || self.sparse
+            || clone_before_pacing
+            || (clone_records && source_key == destination_key))
             && !userspace_fallback
-            && crate::local_copy::try_clone(&s, &d, size);
+            && clone_len > 0
+            && crate::local_copy::try_clone(&s, &d, clone_len);
         #[cfg(debug_assertions)]
-        if cloned && size > 0 {
-            record_test_event("SYQ_TEST_COPY_LOCAL_CLONES", format_args!("clone {size}"))?;
+        if cloned {
+            record_test_event(
+                "SYQ_TEST_COPY_LOCAL_CLONES",
+                format_args!("clone {clone_len}"),
+            )?;
         }
-        userspace_fallback |= self.sparse && !cloned;
+        userspace_fallback |= if cloned {
+            clone_len < size
+        } else {
+            self.sparse
+        };
         // Keep server-side copies and successful clones intact. A buffered
         // local copy can consume just as much cache as a remote write.
         let mut pace = if inplace
@@ -2126,7 +2155,12 @@ impl FsOps {
                     &mut source_offset,
                     d.as_raw_fd(),
                     &mut destination_offset,
-                    if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
+                    if clone_records && size - remaining < clone_len {
+                        // ZFS can also share records between datasets in
+                        // one pool via copy_file_range. Send the partial
+                        // last record in a separate call.
+                        (clone_len - (size - remaining)) as usize
+                    } else if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
                         remaining.min(writeback::LOCAL_STEP) as usize
                     } else if read_ahead.is_some() || pace.is_some() {
                         remaining.min(crate::read_ahead::BLOCK) as usize
@@ -2217,8 +2251,9 @@ impl FsOps {
             if cross_fs && previously_ranged {
                 reserve_stream_space(&d, destination_fs, size)?;
             }
-            // The fallback copies from the beginning even if the kernel
-            // already copied a prefix.
+            // Keep every complete block of a successful clone. A refused
+            // offload still restarts from the beginning.
+            let start = if cloned { clone_len } else { 0 };
             if let Some(p) = pace.take() {
                 p.finish(&d)?;
                 pace = writeback::Local::new(destination_fs.file_system_type);
@@ -2228,19 +2263,19 @@ impl FsOps {
                     }
                 }
             }
-            let mut prepared = preparation.range(&s, 0..size);
+            let mut prepared = preparation.range(&s, start..size);
             let mut source = &s;
             let mut destination = &d;
-            source.seek(SeekFrom::Start(0))?;
-            destination.seek(SeekFrom::Start(0))?;
+            source.seek(SeekFrom::Start(start))?;
+            destination.seek(SeekFrom::Start(start))?;
             let nfs_read = cross_fs && nfs_read;
-            let block = if nfs_read {
-                size.min(1 << 20) as usize
+            let mut remaining = size - start;
+            let block = if nfs_read || cloned {
+                remaining.min(1 << 20) as usize
             } else {
                 1 << 20
             };
             let mut buffer = vec![0u8; block];
-            let mut remaining = size;
             while remaining > 0 {
                 let want = remaining.min(buffer.len() as u64) as usize;
                 let before = prepared
@@ -2268,7 +2303,7 @@ impl FsOps {
                 }
                 progress.advance(size - remaining + n as u64)?;
                 #[cfg(debug_assertions)]
-                if remaining == size {
+                if remaining == size - start {
                     test_race_barrier(
                         "SYQ_TEST_COPY_LOCAL_WRITTEN_FILE",
                         "SYQ_TEST_COPY_LOCAL_CONTINUE_FILE",
@@ -2283,7 +2318,9 @@ impl FsOps {
                 prepared.advance_copy(size - remaining, prepare, nfs_read);
             }
             drop(prepared);
-            ensure_copy_length(&d, size)?;
+            if created_inplace {
+                ensure_copy_length(&d, size)?;
+            }
         }
         if let Some(p) = pace {
             p.finish(&d)?;
@@ -2614,7 +2651,7 @@ impl FsOps {
         &mut self,
         reads: &[R],
         mut convert: impl FnMut(&Self, &R, Vec<u8>, ContentDigest) -> T,
-    ) -> Result<Vec<std::result::Result<T, String>>> {
+    ) -> Result<Vec<std::result::Result<T, WireError>>> {
         let total: u64 = reads.iter().map(|read| u64::from(read.len())).sum();
         if total > MAX_READ_BYTES {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
@@ -2631,7 +2668,7 @@ impl FsOps {
                 };
                 result
                     .map(|(data, hash)| convert(self, read, data, hash))
-                    .map_err(|error| errstr(&error))
+                    .map_err(|error| wire_error(&error))
             })
             .collect();
         self.recheck_small_sources(reads, &mut blocks)?;
@@ -2640,10 +2677,10 @@ impl FsOps {
 
     /// Attach to each source read without error its metadata, rechecked
     /// after every file of the batch was read.
-    fn recheck_small_sources<R: SmallSourceRead, T: SmallSourceResult>(
+    fn recheck_small_sources<R: SmallSourceRead, T: SmallSourceResult, E: std::fmt::Debug>(
         &mut self,
         reads: &[R],
-        blocks: &mut [std::result::Result<T, String>],
+        blocks: &mut [std::result::Result<T, E>],
     ) -> Result<()> {
         #[cfg(debug_assertions)]
         test_race_barrier(
@@ -3386,7 +3423,7 @@ impl FsOps {
         flags: u8,
         condition: TargetCondition,
         expected: Option<&crate::hashing::ExpectedHashes>,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<KeptFile> {
         if let Some(expected) = expected {
             Self::verify_expected_file(
                 &self.held_basis.as_ref().context("no retained basis")?.file,
@@ -3518,6 +3555,40 @@ impl FsOps {
         result
     }
 
+    /// Finish an existing in-place update after checking its writes. A
+    /// sparse write can leave a trailing hole beyond EOF. Keep an old
+    /// suffix until now, then trim it before checking hashes or applying
+    /// metadata. Both need the file at its final length.
+    pub(super) fn finish_update_length(
+        &self,
+        target: &RootedTarget,
+        file: &File,
+        current: fs::Metadata,
+        size: u64,
+    ) -> Result<fs::Metadata> {
+        if current.len() == size {
+            return Ok(current);
+        }
+        anyhow::ensure!(
+            current.len() > size || self.sparse,
+            "incomplete in-place write to {}",
+            target.label.display()
+        );
+        // Checking the writes can block. Read the name and link count
+        // together afterwards, immediately before resizing.
+        let named = target.root.metadata(&target.relative)?;
+        anyhow::ensure!(
+            (named.dev, named.ino) == (current.dev(), current.ino())
+                && named.nlink == 1
+                && named.len == current.len(),
+            "destination {} changed during update",
+            target.label.display()
+        );
+        file.set_len(size)
+            .with_context(|| format!("resize confined file {}", target.label.display()))?;
+        Ok(file.metadata()?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finalize_held(
         &mut self,
@@ -3531,20 +3602,11 @@ impl FsOps {
         expected: Option<&crate::hashing::ExpectedHashes>,
     ) -> Result<Option<(u64, u64)>> {
         if inplace {
-            // The descriptor Prepare opened carries the metadata read then,
-            // before the writes; the condition check, the metadata step and
-            // the identity use it instead of a read after the data, which an
-            // NFS client answers with a request. A file opened without that
-            // read is read as before.
             self.uncache_rooted(&target.root, &target.relative);
             let (file, opened, created) = (held.file, held.opened, held.created);
-            // The file is read at most once here. A fingerprint condition
-            // holds the file's ctime as it is now, after the writes, so that
-            // condition needs fresh metadata; every other condition, the
-            // final identity check and the
-            // reported identity are satisfied by the metadata read at the
-            // open, since writes change neither device nor inode. The
-            // metadata step uses the open-time read when there is one.
+            // Reuse a new file's creation metadata to save a stat on NFS.
+            // An existing file needs its current size and link count, and
+            // a fingerprint condition needs the ctime after the writes.
             // The copy created the file exclusively at its name, so a
             // condition that the name be free was met then.
             let condition = match condition {
@@ -3552,12 +3614,15 @@ impl FsOps {
                 condition => condition,
             };
             let fingerprint = matches!(condition, TargetCondition::MatchesFingerprint { .. });
-            let current = match &opened {
+            let mut current = match &opened {
                 Some(opened) if !fingerprint && created => opened.clone(),
                 _ => file.metadata()?,
             };
             require_open_target_known(&current, &target.label, condition)?;
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
+            if !created {
+                current = self.finish_update_length(target, &file, current, held.declared)?;
+            }
             if let Some(expected) = expected {
                 Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;
             }
@@ -3797,6 +3862,16 @@ impl FsOps {
             return Response::EndpointError(wire_error(&error));
         }
         self.existence_only_where_numbers_mislead(req);
+        // A failed or changed source can leave a donor unpublished. Release
+        // it before any unrelated work or the first lookup of the next group.
+        if !self.snapshot_links.is_empty()
+            && !matches!(
+                req,
+                Request::TrySnapshotAhead { first: false, .. } | Request::PublishSnapshot { .. }
+            )
+        {
+            self.snapshot_links.clear();
+        }
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_FAIL_BLOCK_COMPARISON").is_some()
             && matches!(
@@ -3917,14 +3992,27 @@ impl FsOps {
                 .check_operator_directory_ancestry(checks, shared_suffixes, *access)
                 .map(Response::DirectoryRelations),
             Request::ReceiverUser => Ok(Response::ReceiverUser(crate::rooted::own_uid())),
-            Request::NewFileOwner { path, probe } => {
+            Request::NewFileOwner {
+                path,
+                probe,
+                check_link_counts,
+            } => {
+                let mut parent_group = None;
+                let mut untrusted_links_on = None;
                 let owner = self
                     .rooted_destination_target(path)
                     .ok()
                     .flatten()
                     .and_then(|target| {
                         let directory = target.root.open_directory(&target.relative).ok()?;
-                        let dev = directory.metadata().ok()?.dev();
+                        let metadata = directory.metadata().ok()?;
+                        parent_group = Some((metadata.gid(), metadata.mode()));
+                        let dev = metadata.dev();
+                        if *check_link_counts
+                            && !target.root.link_counts_trusted_on(dev, &directory)
+                        {
+                            untrusted_links_on = Some(dev);
+                        }
                         if *probe {
                             target.root.created_owner_in(&target.relative, dev)
                         } else {
@@ -3935,6 +4023,8 @@ impl FsOps {
                     owner,
                     group: unsafe { libc::getegid() },
                     directory_group: !cfg!(target_os = "linux"),
+                    parent_group,
+                    untrusted_links_on,
                 }))
             }
             Request::PrepareDestinationPath {
@@ -4160,7 +4250,13 @@ impl FsOps {
                 len,
                 refused,
             }),
-            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan),
+            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan, false, None),
+            Request::TrySnapshotAhead {
+                path,
+                plan,
+                reserved,
+                ..
+            } => self.try_snapshot(path, plan, true, *reserved),
             Request::PublishSnapshot {
                 path,
                 remove_partials,
@@ -4182,7 +4278,7 @@ impl FsOps {
                     *condition,
                     expected_hash.as_ref(),
                 )
-                .map(publication_response),
+                .map(Response::BasisKept),
             Request::StageBasis {
                 path,
                 copy_id,
@@ -4370,7 +4466,10 @@ impl FsOps {
                     Ok(Response::PublishedBatch(results))
                 } else {
                     Ok(Response::Applied(
-                        results.into_iter().map(Result::err).collect(),
+                        results
+                            .into_iter()
+                            .map(|r| r.map(|_| Applied::Done))
+                            .collect(),
                     ))
                 }
             }
@@ -4502,6 +4601,7 @@ impl FsOps {
             Request::BindStream(_)
             | Request::Hello { .. }
             | Request::Scan { .. }
+            | Request::ScanFiles(_)
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::NativeRemove { .. }
@@ -4521,9 +4621,9 @@ impl FsOps {
         };
         let mut response = r.unwrap_or_else(|error| Response::EndpointError(wire_error(&error)));
         match (&*req, &mut response) {
-            (Request::Apply { ops }, Response::Applied(errors)) => {
-                for (op, error) in ops.iter().zip(errors) {
-                    if let Some(error) = error {
+            (Request::Apply { ops }, Response::Applied(results)) => {
+                for (op, result) in ops.iter().zip(results) {
+                    if let Err(error) = result {
                         let access =
                             if matches!(op, Op::SetMeta { .. } | Op::SetFileMetaIfSame { .. }) {
                                 0o100
@@ -4567,9 +4667,9 @@ impl FsOps {
             (Request::CopyLocal { dst, inplace, .. }, Response::EndpointError(error)) => {
                 self.annotate_permission_failure(dst, if *inplace { 0o100 } else { 0o300 }, error)
             }
-            (Request::PutSmallBatch(puts), Response::Applied(errors)) => {
-                for (put, error) in puts.iter().zip(errors) {
-                    if let Some(error) = error {
+            (Request::PutSmallBatch(puts), Response::Applied(results)) => {
+                for (put, result) in puts.iter().zip(results) {
+                    if let Err(error) = result {
                         self.annotate_permission_failure(&put.path, 0o300, error);
                     }
                 }
@@ -5440,6 +5540,7 @@ pub(crate) fn set_replacement_meta_file(
         (false, true),
         replaced,
     )
+    .map(drop)
 }
 
 pub(super) fn set_meta_file_known(
@@ -5457,6 +5558,7 @@ pub(super) fn set_meta_file_known(
         (false, true),
         None,
     )
+    .map(drop)
 }
 
 /// Set a written file's metadata from the metadata read when it was created.
@@ -5478,6 +5580,7 @@ pub(super) fn set_meta_written_file(
         (false, false),
         None,
     )
+    .map(drop)
 }
 
 /// Give an existing file `--in-place=update` wrote its final metadata,
@@ -5525,6 +5628,7 @@ pub(super) fn set_meta_file_for_publication(
         (true, true),
         replaced,
     )
+    .map(drop)
 }
 
 /// The same from the metadata read when it was created
@@ -5545,6 +5649,7 @@ pub(super) fn set_meta_written_file_for_publication(
         (true, false),
         replaced,
     )
+    .map(drop)
 }
 
 /// Apply `meta` under `flags` to the file `f` refers to, whose metadata
@@ -5563,7 +5668,7 @@ pub(super) fn set_meta_file_inner(
     current: &fs::Metadata,
     (before_publication, times_current): (bool, bool),
     replaced: Option<Replaced>,
-) -> Result<()> {
+) -> Result<MetadataOutcome> {
     use std::os::unix::io::AsRawFd;
     // macOS mode and ACL must change together. Keep private staging
     // permissions until publication instead of opening a mode-only window.
@@ -5588,7 +5693,7 @@ pub(super) fn set_meta_file_inner(
         bail!("metadata-only O_PATH repair does not support timestamp changes");
     }
     // Owner first: chown clears setuid/setgid, so final mode follows it.
-    let owner_changed =
+    let mut outcome =
         apply_owner_if_changed(flags, meta, current.uid(), current.gid(), |uid, gid| {
             if path_handle {
                 chown_path_handle(f, uid, gid)
@@ -5596,6 +5701,7 @@ pub(super) fn set_meta_file_inner(
                 std::os::unix::fs::fchown(f, uid, gid)
             }
         })?;
+    let owner_changed = outcome.changed != 0;
     if owner_changed {
         super::access_changed(f);
     }
@@ -5613,6 +5719,7 @@ pub(super) fn set_meta_file_inner(
             || current.mtime() != meta.mtime
             || current.mtime_nsec() as u32 != meta.mtime_nsec)
     {
+        outcome.changed |= flags::TIMES;
         let ts = [
             timespec(0, libc::UTIME_OMIT as u32),
             timespec(meta.mtime, meta.mtime_nsec),
@@ -5621,6 +5728,12 @@ pub(super) fn set_meta_file_inner(
         if r != 0 {
             return Err(io::Error::last_os_error().into());
         }
+    }
+    // Compare with the original permissions, before applying a Linux
+    // ACL temporarily narrows them. Restoring set-ID bits after a chown
+    // is not a separate mode change.
+    if flags & flags::MODE != 0 && current.mode() & 0o7777 != mode & 0o7777 {
+        outcome.changed |= flags::MODE;
     }
     // A Linux ACL before the mode (see `apply_acls`).
     let narrowed = crate::inode_metadata::apply_acls(
@@ -5653,7 +5766,8 @@ pub(super) fn set_meta_file_inner(
         )
     } else {
         crate::inode_metadata::apply_after_acls(f, meta.inode_metadata.as_deref(), mode)
-    }
+    }?;
+    Ok(outcome)
 }
 
 /// Change the owner and group of the file an `O_PATH` handle refers to.
@@ -5680,42 +5794,46 @@ fn chown_path_handle(f: &File, uid: Option<u32>, gid: Option<u32>) -> io::Result
 }
 
 /// Apply only ownership fields whose requested values differ from the
-/// metadata already observed. Returns whether a chown ran, since it may clear
-/// set-id mode bits that a following chmod must restore.
+/// metadata already observed. A successful chown may clear set-ID bits
+/// that a following chmod must restore. A denied best-effort group change
+/// leaves the group alone, independently of any skipped owner.
 pub(super) fn apply_owner_if_changed(
     flags: u8,
     meta: &Meta,
     current_uid: u32,
     current_gid: u32,
     chown: impl Fn(Option<u32>, Option<u32>) -> io::Result<()>,
-) -> Result<bool> {
-    let uid = if flags & flags::OWNER != 0
-        && (is_superuser() || flags & flags::REQUIRE_OWNER != 0)
-        && current_uid != meta.uid
-    {
-        Some(meta.uid)
-    } else {
-        None
-    };
-    let gid = if flags & flags::GROUP != 0 && current_gid != meta.gid {
-        Some(meta.gid)
-    } else {
-        None
-    };
+) -> Result<MetadataOutcome> {
+    let mut outcome = MetadataOutcome::default();
+    let owner = flags & flags::OWNER != 0 && current_uid != meta.uid;
+    let group = flags & flags::GROUP != 0 && current_gid != meta.gid;
+    let uid = (owner && (is_superuser() || flags & flags::REQUIRE_OWNER != 0)).then_some(meta.uid);
+    let gid = group.then_some(meta.gid);
+    if owner && uid.is_none() {
+        outcome.kept |= flags::OWNER;
+    }
     if uid.is_none() && gid.is_none() {
-        return Ok(false);
+        return Ok(outcome);
     }
     match chown(uid, gid) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            if uid.is_some() {
+                outcome.changed |= flags::OWNER;
+            }
+            if group {
+                outcome.changed |= flags::GROUP;
+            }
+        }
         Err(e)
             if e.kind() == io::ErrorKind::PermissionDenied
                 && uid.is_none()
                 && flags & flags::REQUIRE_GROUP == 0 =>
         {
-            Ok(false)
+            outcome.kept |= flags::GROUP;
         }
-        Err(e) => Err(e.into()),
+        Err(e) => return Err(e.into()),
     }
+    Ok(outcome)
 }
 
 // Read from the completed descriptor, never from its mutable published name.

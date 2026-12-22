@@ -43,13 +43,16 @@ syq exec [OPTIONS] --on <@NAME> -- <PROGRAM>...
 Every command needs approval on the laptop, even when copies are approved
 automatically. Review the program, arguments, requesting server, and working
 directory before you approve it. If the desktop prompt is missing or truncated,
-answer from a terminal on the laptop:
+review the pending request in a terminal on the laptop.
 
 ```sh
 syq persist receive pending
-syq persist receive approve REQUEST_ID
-syq persist receive deny REQUEST_ID
 ```
+
+Use its ID in one of these commands.
+
+- Approve once with `syq persist receive approve REQUEST_ID`.
+- Refuse with `syq persist receive deny REQUEST_ID`.
 
 A request expires after five minutes. Approved commands run with your full
 user permissions: the receiving `--root` and copy limits do not restrict them.

@@ -2196,6 +2196,10 @@ fn serve(
     }
     if method == "GET" {
         if let Some((status, body)) = match fault {
+            "single-get-denied" => Some((403, &b""[..])),
+            "single-get-missing" => Some((404, &b""[..])),
+            "single-get-timeout" => Some((408, &b""[..])),
+            "single-get-conflict" => Some((409, &b""[..])),
             "single-get-throttle-always" => Some((429, &b""[..])),
             "single-get-transient-always" => Some((503, &b""[..])),
             "single-get-timeout-code-always" => Some((
@@ -2216,7 +2220,9 @@ fn serve(
         reply(&mut socket, 404, &[], b"", false);
         return;
     }
-    let size = if fault == "single-swap" {
+    let size = if fault == "prefix-recovery-balanced" {
+        65 << 20
+    } else if fault == "single-swap" {
         // Above the 128 KiB inline single-GET buffer so `.partial` exists while streaming.
         256 * 1024
     } else if fault.starts_with("single")
@@ -2309,10 +2315,17 @@ fn serve(
                     false,
                 );
             } else {
-                let listing = format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/file</Key><Size>{size}</Size></Contents></ListBucketResult>");
+                let extra = if fault == "prefix-recovery-mixed" {
+                    format!("<Contents><Key>data/linked</Key><Size>{size}</Size></Contents>")
+                } else {
+                    String::new()
+                };
+                let listing = format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/file</Key><Size>{size}</Size></Contents>{extra}</ListBucketResult>");
                 reply(&mut socket, 200, &[], listing.as_bytes(), false);
             }
             return;
+        } else if fault == "prefix-recovery-mixed" && path == "/bucket/data/linked" {
+            assert_eq!(method, "HEAD");
         } else {
             assert_eq!(path, "/bucket/data/file");
             assert!(
@@ -2396,7 +2409,7 @@ fn serve(
         "Content-Range".into(),
         format!("bytes {start}-{end}/{size}"),
     ));
-    if fault == "etag" {
+    if fault == "etag" || (fault == "later-etag" && start > 0) {
         fields[0].1 = "\"different\"".into();
     }
     let mut body = data[start..=end].to_vec();
@@ -2928,6 +2941,47 @@ fn s3_prefix_multipart_download_starts_ranges_without_an_object_head() {
 }
 
 #[test]
+fn s3_local_replacement_bytes_do_not_hide_resumed_ranges() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("prefix-recovery-mixed");
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--srcs-in",
+        "data",
+        "--integrity-checking=transfer=blake3",
+        "--copy-metadata=permissions",
+        "--into",
+        "download",
+    ];
+    let root = temp.path();
+    std::fs::create_dir(root.join("download")).unwrap();
+    // The failed transfer leaves all ranges of 'file' ready to reuse.
+    let first = server.cp(root, &[&args[..], &["--ignore", "linked"]].concat());
+    assert!(!first.status.success(), "{}", output_text(&first));
+    let linked = root.join("download/linked");
+    std::fs::write(&linked, vec![b'x'; SIZE]).unwrap();
+    std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&linked, root.join("outside")).unwrap();
+    let retry = server.cp(
+        root,
+        &[&args[..], &["--results", "results.jsonl", "--stats"]].concat(),
+    );
+    let text = output_text(&retry);
+    assert!(retry.status.success(), "{text}");
+    assert!(
+        text.contains("6.00 MiB reused") && text.contains("1 file replacement"),
+        "{text}"
+    );
+    assert!(!text.contains("B/s"), "{text}");
+    assert_eq!(
+        parsed_results(root).last().unwrap()["bytes_transferred"],
+        SIZE
+    );
+}
+
+#[test]
 fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
     for existing in [false, true] {
         for fault in ["prefix-recovery-all", "prefix-recovery-first"] {
@@ -2987,6 +3041,66 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
             );
         }
     }
+}
+
+#[test]
+fn s3_multipart_download_keeps_verified_balanced_ranges_on_an_unbalanced_retry() {
+    use std::os::unix::fs::FileExt;
+    let server = Server::start("prefix-recovery-balanced");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dest = temp.path().join("download");
+    std::fs::create_dir(&dest).unwrap();
+    let copy = || {
+        let mut cmd = server.command_with_part_size(temp.path(), 0, false);
+        cmd.args([
+            "--s3-endpoint",
+            &server.address,
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "data",
+            "--integrity-checking=transfer=blake3",
+            "--into",
+            "download",
+            "--resource-limits=s3-requests=1",
+        ]);
+        cmd
+    };
+    // Produce the balanced layout deterministically, independent of LIST
+    // latency. The fixture fails final verification on the first attempt.
+    let first = copy()
+        .arg("--performance-tuning=s3-part-size=17M")
+        .capture_output()
+        .unwrap();
+    assert!(!first.status.success(), "{}", output_text(&first));
+    let (path, mut saved) = recovery_record(temp.path());
+    assert_eq!(saved["part_size"], 17 << 20);
+    assert_eq!(saved["parts"].as_object().unwrap().len(), 4);
+    saved["parts"].as_object_mut().unwrap().remove("1").unwrap();
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let partial = dest.join(
+        Path::new(saved["partial"].as_str().unwrap())
+            .file_name()
+            .unwrap(),
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(partial)
+        .unwrap()
+        .write_all_at(b"damaged", 17 << 20)
+        .unwrap();
+
+    // One request slot disables balancing, so only checkpoint reuse can
+    // give us the same boundaries and just the missing 17 MiB range.
+    server.requests.store(0, Ordering::Relaxed);
+    let retry = copy().capture_output().unwrap();
+    assert!(retry.status.success(), "{}", output_text(&retry));
+    let bytes = std::fs::read(dest.join("file")).unwrap();
+    assert_eq!(bytes.len(), 65 << 20);
+    assert!(bytes.iter().all(|&b| b == b'x'));
+    // Discovery HEAD and LIST, identity HEAD, one GET, final HEAD.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 5);
+    assert!(!path.exists());
 }
 
 /// A download writes only files it created: the partial an earlier run
@@ -3516,14 +3630,14 @@ fn s3_verbose_preview_keeps_copy_and_prune_names_on_one_line() {
         (
             "ok",
             vec!["data", "--as", "two\nlines"],
-            r#"would copy "two\nlines""#,
+            r#"would copy s3://bucket/data → "two\nlines""#,
             "transfer_file",
             "two\nlines",
         ),
         (
             "prefix-ok",
             vec!["--srcs-in", "data", "--into", "download", "--prune"],
-            r#"would delete "old\tfile""#,
+            r#"would delete "download/old\tfile""#,
             "delete",
             "old\tfile",
         ),
@@ -4409,7 +4523,72 @@ fn s3_prune_reports_delete_failure_and_rejects_outside_listing() {
             serde_json::from_str(records.lines().last().unwrap()).unwrap();
         assert_eq!(result["deletions_planned"], planned);
         assert_eq!(result["deletions_completed"], 0);
+        if fault == "prune-denied" {
+            let records: Vec<serde_json::Value> = records
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let error = records.iter().find(|r| r["type"] == "error").unwrap();
+            let failed = records.iter().find(|r| r["action"] == "delete").unwrap();
+            for record in [error, failed] {
+                assert_eq!(record["class"], "io");
+                assert_eq!(record["os_kind"], "permission_denied");
+            }
+            assert_eq!(failed["disposition"], "failed");
+            assert_eq!(failed["retryable"], "no");
+            assert_eq!(failed["dst"]["value"], "mirror/extra");
+        }
     }
+}
+
+#[test]
+fn s3_preview_names_blocked_keys_without_sending_delete() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("empty")).unwrap();
+    let server = Server::start("prune-denied");
+    let output = server.cp(
+        temp.path(),
+        &[
+            "--srcs-in",
+            "empty",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "mirror",
+            "--prune",
+            "--max-delete",
+            "0",
+            "-nq",
+            "--results-fd",
+            "1",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(25),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    let records: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records[0]["prune_before"], false);
+    assert_eq!(records[0]["max_delete"], 0);
+    let blocked: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "blocked_deletion")
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert!(blocked[0]["dst"]["value"]
+        .as_str()
+        .unwrap()
+        .starts_with("mirror/"));
+    assert_eq!(blocked[0]["class"], "safety_limit");
+    assert!(!records.iter().any(|r| r["action"] == "delete"));
+    assert_eq!(records.last().unwrap()["deletions_blocked"], 1);
 }
 
 #[test]
@@ -4447,6 +4626,18 @@ fn s3_prune_limit_refuses_without_sending_delete() {
     assert_eq!(result["deletions_planned"], 1);
     assert_eq!(result["deletions_blocked"], 1);
     assert_eq!(result["deletions_completed"], 0);
+    let blocked = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|r| r["action"] == "delete")
+        .unwrap();
+    assert_eq!(blocked["disposition"], "blocked");
+    assert_eq!(blocked["class"], "safety_limit");
+    assert_eq!(blocked["retryable"], "no");
+    assert!(blocked["message"]
+        .as_str()
+        .unwrap()
+        .contains("--max-delete 0"));
 }
 
 #[test]
@@ -4603,6 +4794,107 @@ fn s3_head_failure_reports_http_status_without_a_response_body() {
         "{}",
         output_text(&output)
     );
+}
+
+#[test]
+fn s3_mapping_get_failures_have_matching_retry_details() {
+    for (fault, class, os, retry, count) in [
+        ("single-get-throttle-once", "transport", None, "yes", 1),
+        ("single-get-timeout", "transport", None, "yes", 2),
+        ("single-get-missing", "io", Some("not_found"), "unknown", 2),
+        ("single-get-conflict", "conflict", None, "unknown", 2),
+        (
+            "single-get-denied",
+            "io",
+            Some("permission_denied"),
+            "no",
+            2,
+        ),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let mapping = ["first", "second"]
+            .map(|name| {
+                let path = serde_json::json!({"encoding": "utf-8", "value": name});
+                serde_json::json!({"src": path, "dst": path}).to_string()
+            })
+            .join("\n");
+        std::fs::write(temp.path().join("mapping"), mapping).unwrap();
+        let output = server
+            .command_with_retries(temp.path(), 0)
+            .args([
+                "--s3-endpoint",
+                &server.address,
+                "--mapping",
+                "mapping",
+                "--from",
+                "s3://bucket",
+                "--into",
+                ".",
+                "--results",
+                "results.jsonl",
+            ])
+            .capture_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        let records = parsed_results(temp.path());
+        let last = records.last().unwrap();
+        assert_eq!(last["errors"], count, "{records:?}");
+        assert_eq!(last["files_transferred"], 2 - count);
+        let error = records.iter().find(|r| r["type"] == "error").unwrap();
+        let failure = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(error["class"], class, "{records:?}");
+        assert_eq!(failure["class"], error["class"]);
+        assert_eq!(failure["os_kind"], error["os_kind"]);
+        assert_eq!(failure["os_kind"].as_str(), os);
+        assert_eq!(failure["retryable"], retry);
+        assert_eq!(failure["src"], failure["dst"]);
+    }
+}
+
+#[test]
+fn interrupted_and_changed_s3_downloads_allow_a_fresh_attempt() {
+    for (fault, retry) in [
+        ("single-truncated", "yes"),
+        ("etag", "unknown"),
+        ("later-etag", "unknown"),
+    ] {
+        let server = Server::start(fault);
+        let temp = crate::test_support::tempdir().unwrap();
+        let output = server
+            .command_with_retries(temp.path(), 0)
+            .args([
+                "--s3-endpoint",
+                &server.address,
+                "--from",
+                "s3://bucket",
+                "data",
+                "--as",
+                "download",
+                "--results",
+                "results.jsonl",
+            ])
+            .capture_output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "{fault}: {}",
+            output_text(&output)
+        );
+        let records = parsed_results(temp.path());
+        let failed = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failed["class"], "transport", "{fault}: {records:?}");
+        assert_eq!(failed["retryable"], retry, "{fault}: {records:?}");
+        assert_eq!(failed["os_kind"], serde_json::Value::Null);
+        assert!(!temp.path().join("download").exists());
+    }
 }
 
 #[test]
@@ -4963,6 +5255,12 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{fault}");
+        if fault == "remove-outside" {
+            assert!(output_text(&output).contains("Removed 0 entries, 0 paths missing, 1 error\n"));
+        }
+        if fault == "remove-mixed" {
+            assert!(output_text(&output).contains("Removed 1 entry, 0 paths missing, 2 errors\n"));
+        }
         let records = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../schemas/automation.schema.json")).unwrap();
@@ -4995,7 +5293,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             assert_eq!(marker["attempts"], 0);
             assert_eq!(marker["retryable"], "unknown");
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("S3 removal preserved 1 delete markers"));
+            assert!(stderr.contains("S3 removal preserved 1 delete marker because"));
             assert!(!stderr.contains("delete marker preserved because"));
             assert_eq!(marker["disposition"], "failed");
             assert!(marker["message"].as_str().unwrap().contains("preserved"));
@@ -5502,7 +5800,7 @@ fn s3_remove_batches_are_concurrent_and_preserve_markers_after_late_failure() {
             assert_eq!(marker["attempts"], 0);
             assert_eq!(marker["retryable"], "unknown");
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("S3 removal preserved 1 delete markers"));
+            assert!(stderr.contains("S3 removal preserved 1 delete marker because"));
             assert!(!stderr.contains("delete marker preserved because"));
         }
     }
@@ -6455,6 +6753,41 @@ fn server_copy_rejects_content_hash_options_before_requests() {
 }
 
 #[test]
+fn server_copy_source_preconditions_allow_fresh_inspection() {
+    for fault in ["server-copy-fails", "server-copy-multipart-fails"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let output = server.cp(
+            temp.path(),
+            &[
+                "--from",
+                "s3://source",
+                "original",
+                "--to",
+                "s3://destination",
+                "--as",
+                "copied",
+                "--results",
+                "results.jsonl",
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "{fault}: {}",
+            output_text(&output)
+        );
+        let records = parsed_results(temp.path());
+        let failed = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failed["class"], "conflict", "{fault}: {records:?}");
+        assert_eq!(failed["retryable"], "unknown", "{fault}: {records:?}");
+    }
+}
+
+#[test]
 fn server_copy_never_reads_or_relays_object_contents() {
     for fault in [
         "server-copy",
@@ -7397,6 +7730,294 @@ fn download_directory_skips_an_owner_the_user_cannot_set() {
     );
 }
 
+#[test]
+fn s3_a_retained_owner_and_group_are_not_metadata_updates() {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let server = Server::start("copy-root-marker-foreign");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    let before = std::fs::metadata(&dir).unwrap();
+    for verbose in ["-nv", "-v", "-v"] {
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--copy-metadata=ownership",
+                "--from",
+                "s3://source",
+                "--src-dir",
+                "data",
+                "--as",
+                "output",
+                verbose,
+            ],
+        );
+        let text = output_text(&out);
+        assert!(out.status.success(), "{text}");
+        let after = std::fs::metadata(&dir).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        let action = if verbose == "-nv" {
+            "ownership depends on permissions for 1 object"
+        } else {
+            "kept existing ownership on 1 object"
+        };
+        assert!(text.contains(action), "{text}");
+        assert!(
+            !text.contains("update metadata")
+                && !text.contains("updated metadata")
+                && !text.contains("metadata update"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn s3_a_temporarily_widened_directory_reports_only_permanent_mode_changes() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let server = Server::start("copy-root-marker-owned");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    for (verbose, expected_mode, changed) in [
+        ("-nv", 0o555, true),
+        ("-v", 0o755, true),
+        ("-v", 0o755, false),
+    ] {
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--copy-metadata=permissions",
+                "--widen-dirs=all",
+                "--from",
+                "s3://source",
+                "--src-dir",
+                "data",
+                "--as",
+                "output",
+                verbose,
+            ],
+        );
+        let text = output_text(&out);
+        assert!(out.status.success(), "{text}");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().mode() & 0o777,
+            expected_mode,
+            "{text}"
+        );
+        let action = if verbose == "-nv" {
+            "would update metadata"
+        } else {
+            "updated metadata"
+        };
+        assert_eq!(text.contains(action), changed, "{text}");
+    }
+
+    // Restoring the original read-only mode after granting temporary
+    // write access must not be reported as a permanent change either.
+    let entry = serde_json::json!({"src":{"encoding":"utf-8","value":"data"},
+        "dst":{"encoding":"utf-8","value":"output"}, "kind":"dir",
+        "metadata":{"mode":0o555}});
+    std::fs::write(temp.path().join("mapping"), entry.to_string()).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = server.cp(
+        temp.path(),
+        &[
+            "--mapping",
+            "mapping",
+            "--widen-dirs=all",
+            "--from",
+            "s3://source",
+            "--into",
+            ".",
+            "-v",
+        ],
+    );
+    let mode = std::fs::metadata(&dir).unwrap().mode() & 0o777;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = output_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(mode, 0o555, "{text}");
+    assert!(
+        text.contains("directory exists") && !text.contains("updated metadata"),
+        "{text}"
+    );
+}
+
+#[test]
+fn s3_quiet_results_distinguish_a_real_marker_repair_from_child_writes() {
+    let server = Server::start("copy-root-marker-owned");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+    for changed in [false, true] {
+        let start = if changed {
+            time + std::time::Duration::from_secs(60)
+        } else {
+            time
+        };
+        for flag in ["-nq", "-q"] {
+            std::fs::write(dir.join("extra"), b"remove").unwrap();
+            std::fs::File::open(&dir)
+                .unwrap()
+                .set_modified(start)
+                .unwrap();
+            let out = server.cp(
+                temp.path(),
+                &[
+                    "--copy-metadata=mtime",
+                    "--from",
+                    "s3://source",
+                    "--src-dir",
+                    "data",
+                    "--as",
+                    "output",
+                    "--prune-before",
+                    "--results-fd",
+                    "1",
+                    flag,
+                ],
+            );
+            assert!(out.status.success(), "{}", output_text(&out));
+            let result: serde_json::Value = serde_json::from_str(
+                std::str::from_utf8(&out.stdout)
+                    .unwrap()
+                    .lines()
+                    .last()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(result["metadata_updates"], u64::from(changed), "{result}");
+            assert_eq!(dir.join("extra").exists(), flag == "-nq");
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().modified().unwrap(),
+                if flag == "-nq" { start } else { time }
+            );
+        }
+    }
+}
+
+#[test]
+fn restoring_a_marker_time_after_writing_a_child_is_not_a_permanent_change() {
+    let server = Server::start("copy-root-marker-owned");
+    for order in ["", "--prune", "--prune-before", "child-first"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let dir = temp.path().join("output");
+        std::fs::create_dir(&dir).unwrap();
+        if order.starts_with("--prune") {
+            std::fs::write(dir.join("extra"), b"remove").unwrap();
+        }
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        for verbose in ["-nv", "-v"] {
+            let mut args = vec!["--copy-metadata=mtime", "--from", "s3://source", verbose];
+            if order == "child-first" {
+                let entries = [
+                    ("data/child", "output/child", "file"),
+                    ("data", "output", "dir"),
+                ]
+                .map(|(src, dst, kind)| {
+                    serde_json::json!({
+                        "src":{"encoding":"utf-8","value":src},
+                        "dst":{"encoding":"utf-8","value":dst},
+                        "kind":kind
+                    })
+                    .to_string()
+                });
+                std::fs::write(temp.path().join("mapping"), entries.join("\n")).unwrap();
+                args.extend([
+                    "--mapping",
+                    "mapping",
+                    "--into",
+                    ".",
+                    "--resource-limits=s3-objects=1",
+                ]);
+            } else {
+                args.extend(["--src-dir", "data", "--as", "output"]);
+                if !order.is_empty() {
+                    args.push(order);
+                }
+            }
+            let out = server.cp(temp.path(), &args);
+            let text = output_text(&out);
+            assert!(out.status.success(), "{text}");
+            assert_eq!(std::fs::metadata(&dir).unwrap().modified().unwrap(), time);
+            assert_eq!(dir.join("child").exists(), verbose == "-v");
+            assert_eq!(
+                dir.join("extra").exists(),
+                verbose == "-nv" && order.starts_with("--prune")
+            );
+            let target = if order == "child-first" {
+                "./output"
+            } else {
+                "output"
+            };
+            assert!(
+                text.contains(&format!("skip {target} · directory exists")),
+                "{order}: {text}"
+            );
+            assert!(text.contains("1 matched · directory exists"), "{text}");
+            assert!(!text.contains("metadata update"), "{text}");
+        }
+        assert_eq!(std::fs::read(dir.join("child")).unwrap(), b"data");
+    }
+}
+
+#[test]
+fn s3_directory_updates_are_reported_only_after_application() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let server = Server::start("copy-root-marker-owned");
+    for (field, value) in [("mtime", 123), ("uid", foreign_owner().0)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("output")).unwrap();
+        let entry = serde_json::json!({"src":{"encoding":"utf-8","value":"data"},
+            "dst":{"encoding":"utf-8","value":"output"}, "kind":"dir",
+            "metadata":{field:value}});
+        std::fs::write(temp.path().join("mapping"), entry.to_string()).unwrap();
+        let out = server.cp(
+            temp.path(),
+            &[
+                "--mapping",
+                "mapping",
+                "--from",
+                "s3://source",
+                "--into",
+                ".",
+                "-v",
+                "--results",
+                "results.jsonl",
+            ],
+        );
+        let text = output_text(&out);
+        let applied = field == "mtime";
+        assert_eq!(out.status.success(), applied, "{text}");
+        assert_eq!(text.contains("updated metadata"), applied, "{text}");
+        assert_eq!(
+            text.contains("Updated metadata on 1 object"),
+            applied,
+            "{text}"
+        );
+        assert_eq!(text.contains("Copy incomplete"), !applied, "{text}");
+        // The v0.12.0 operation record precedes finalization even on failure.
+        let records = parsed_results(temp.path());
+        assert!(
+            records
+                .iter()
+                .any(|r| r["action"] == "create_directory" && r["disposition"] == "succeeded"),
+            "{records:?}"
+        );
+    }
+}
+
 /// An owner or group a mapping names for a downloaded directory must be
 /// applied: when the user may not give it, the copy fails, as it does for
 /// a file.
@@ -7685,6 +8306,12 @@ fn s3_mapping_metadata_dry_run_reports_repairs_on_unchanged_download() {
         let records = parsed_results(temp.path());
         let traces: Vec<_> = records.iter().filter(|r| r["type"] == "trace").collect();
         assert_eq!(traces.len(), usize::from(expect_trace), "{records:?}");
+        let summary = match (dry_run, expect_trace) {
+            (true, true) => "Would update metadata on 1 object",
+            (false, _) => "Updated metadata on 1 object",
+            (true, false) => "Up to date",
+        };
+        assert!(output_text(&out).contains(summary), "{}", output_text(&out));
         if expect_trace {
             assert_eq!(traces[0]["reason"], "metadata_differs");
             assert_eq!(traces[0]["src"], entry["src"]);

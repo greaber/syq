@@ -9,22 +9,32 @@ it lands, and what happens to files already there.
 syq cp project --into backup
 ```
 
-This copies `project` to `backup/project`. Files already in the destination
-are updated when their contents differ, and files the copy doesn't include
-are left alone.
+This copies the whole directory to `backup/project`. By default, syq skips
+regular files whose size and modification time match, even if the bytes
+differ. It updates other files and leaves extra names alone.
+
+To check the result, [compare the two trees](commands/diff.md) with the
+same placement. This reads the files on both sides to check their contents.
+A match prints nothing and exits with status 0.
+
+```sh
+syq diff project --into backup --compare hash
+```
 
 <a id="more-options"></a>
 
-See [`syq cp`](commands/cp.md) for every option, or run `syq cp --help`. To
+See [`syq cp`](commands/cp.md) for every option, or run `syq cp --help-all`. To
 move files instead, use [`syq mv`](commands/mv.md), which takes the same
 arguments.
 
 ## Download a URL
 
 ```sh
-syq cp https://example.org/data.csv --as data.csv
+syq cp https://example.org/data.csv --as report.csv -nv
 ```
 
+Substitute your URL. The preview contacts the server and shows the local
+name (`report.csv`) and size when known. Remove `-nv` to download.
 Use `--into DIR` to keep the filename from the URL. The file gets the
 server's Last-Modified time, and a file the download replaces keeps its
 permissions, except set-ID bits. Syq follows up to ten redirects, but refuses
@@ -71,25 +81,32 @@ name you choose.
   </div>
 </div>
 
-Note to rsync users: trailing slashes don't matter in `syq cp`. `syq rsync`
-keeps rsync's slash rules.
+In `syq cp`, a trailing slash on a local or SSH path doesn't select the
+contents or force the destination to be a directory. For rsync's slash
+rules, use [`syq rsync`](rsync.md).
 
 ## Copy over the network
 
-Use `--to` to send files, or `--from` to fetch them:
+Preview a copy to `backup/project` in your home directory on the SSH
+server `nas`. Check the list before sending a working tree. It includes
+hidden entries such as `.git` and `.env` unless you
+[ignore them](#ignoring-paths). Even a preview can
+[install syq on the server](install.md#automatic-installation-on-ssh-servers).
 
 ```sh
-# Copy project to /backup/project on server.
-syq cp project --to server --into /backup
-
-# Fetch /data/a and /data/b from server into ./data/a and ./data/b here.
-syq cp --from server -C /data --src a --src b --into ./data
+syq cp project --to nas --into backup -nv
 ```
 
-`-C DIR` (`--cwd DIR`) says where to find the sources: in the second example,
-`/data` on the server. Without `--into` or `--as`, `--to server` puts files in
-your home directory there, and `--from server` puts them in your current
-directory.
+To fetch the same directory into `restore/project` here, put the server
+after `--from`. Remove `-nv` from either command to run it.
+
+```sh
+syq cp --from nas -C backup project --into restore -nv
+```
+
+`-C DIR` (`--cwd DIR`) sets the source directory, here `backup` on `nas`.
+Without `--into` or `--as`, `--to nas` puts files in your home directory
+there, and `--from nas` puts them in your current directory.
 
 Write a server as `[USER@]HOST[:PORT]`, for example `alice@server:2222`.
 Enclose IPv6 addresses in brackets and quote the argument for your shell,
@@ -121,13 +138,18 @@ compare its effect on CPU use and copy speed.
 
 ## Progress
 
-In a terminal, syq shows a progress bar with speed and an estimated finish
-time. When the copy ends, it prints a summary of copied and skipped files and
-any errors, and a timing line that splits the total into setup, planning,
-transfer, and finalization. Add `-v` to list the copied paths, or
-`--no-progress` to hide the bar. When output is redirected, `--progress` shows
-the bar and the timing line, and `--stats` prints the timing line. See
-[Speed](speed.md) to investigate a slow copy.
+In a terminal, a short copy shows a brief summary with the destination.
+Add `-v` to see individual paths. A copy can change permissions or create
+a link or directory without transferring any file data.
+
+Longer copies also show a progress bar when stderr is a terminal and
+`TERM` isn't `dumb`. Use `--no-progress` to hide it or `--progress` to
+request it even when stderr is redirected.
+
+For a slow filesystem copy, add `--stats` to see time spent in setup,
+planning, transfer and finalization. Explicit `--progress` also prints
+these timings. See [Speed](speed.md) for diagnostics and
+[Automation results](automation.md) for scripts.
 
 ## Choose a destination
 
@@ -158,23 +180,28 @@ As a destination, an rclone mount needs rclone's `--vfs-cache-mode writes` or
 
 ## Choose which existing files to update
 
-By default, syq copies missing files and updates existing files whose contents
-differ. Existing directories remain containers. To protect existing files, or
-update only older ones, choose another policy with `--if-exists`:
+Syq copies missing files and uses existing directories as containers.
+Choose how to handle existing files with `--if-exists`.
 
 | Value | Existing files |
 |---|---|
-| `error-if-different` | Accept matching contents; reject differences |
+| `error-if-different` | Reject differences detected by the selected comparison |
 | `error` | Reject every existing file, including identical files |
 | `keep` | Leave contents and metadata alone |
 | `update` (default) | Update differing contents and apply requested metadata |
 | `update-if-older` | Keep newer destinations; otherwise update differing contents |
 
-By default, a file counts as unchanged when its size and modification time
-match. Use [`--compare`](#check-file-contents) to choose another comparison.
-`error-if-different` compares contents before rejecting a file whose time
-differs, so it accepts identical files, except between S3 buckets (see
-[Copies between S3 buckets](object-storage.md#copies-between-s3-buckets)).
+`error-if-different` normally accepts a file with the same size and
+modification time. When only the time differs, it checks contents before
+rejecting the file, except [between S3 buckets](object-storage.md#copies-between-s3-buckets).
+Use [`--compare hash`](#check-file-contents) to detect changes that preserve
+both size and time.
+
+When [preserving hard links](#hard-links-acls-and-extended-attributes),
+`error-if-different` checks contents at the first selected name for each
+multiply linked source file. It also checks contents before replacing a file
+to apply metadata. Both checks apply even with `--compare size` and in previews.
+
 `--as-new` and `--into-new` check only the destination you name; `--if-exists`
 applies to every entry the copy writes.
 
@@ -245,38 +272,48 @@ and how symlinks in these paths are treated.
 
 ## Preview changes
 
-Add `--dry-run -v` to list planned changes without copying or deleting files.
-Include `--compare hash` to compare file contents during the preview:
+Use `-n` (`--dry-run`) to preview without copying or deleting files. Add
+`-v` to list the paths and `--compare hash` to compare file contents.
 
 ```sh
-syq cp --dry-run -v --srcs-in project --into backup
+syq cp -nv --compare hash project --into backup
 ```
 
-A dry run can still install syq on the server; see
-[Automatic installation on SSH servers](install.md#automatic-installation-on-ssh-servers).
+A preview can still [install syq on an SSH server](install.md#automatic-installation-on-ssh-servers)
+and writes any [results file](automation.md#writing-results) you request.
+It can't guarantee that every source can be read or the destination written.
+To copy while keeping existing files, use `--if-exists keep`.
 
 ## Mirror a directory
 
-Use `--prune` to remove destination entries that are absent from the source:
+Use `--prune` to delete extra destination entries after a successful copy.
+**Check the deletion boundary first.** These previews differ by one option.
+
+With a named directory, only extras inside **`backup/build`** can be
+deleted. A file such as `backup/notes.txt` stays.
 
 ```sh
-syq cp --prune --max-delete 100 --srcs-in build --into-existing deploy
+syq cp -nv --prune build --into backup
 ```
 
-This makes the contents of `deploy` match `build`: it copies changes, then
-removes extras. Preview with `--dry-run -v` first. If more than 100 removals
-are planned, or reading the source or copying fails, syq deletes nothing.
+With `--srcs-in`, pruning reaches **all of `backup`**, including
+`backup/notes.txt` if there's no `build/notes.txt`.
+
+```sh
+syq cp -nv --prune --srcs-in build --into backup
+```
+
+To limit deletions, add `--max-delete`. Here `deploy` must already exist.
+
+```sh
+syq cp -nv --prune --max-delete 100 --srcs-in build --into-existing deploy
+```
+
+Remove `-nv` only after checking the paths. If more than 100 removals are
+planned, syq blocks **all** deletions and exits with status 25. Use
+`-nv` to see which paths were blocked. With `--prune`, files may already
+have been copied or updated. A scan or copy error also prevents pruning.
 Ignored paths are kept.
-
-Placement decides where pruning happens. Compare:
-
-```sh
-# Mirror build inside backup/build; leave the rest of backup alone.
-syq cp --prune build --into backup
-
-# Mirror build directly inside backup; remove extras throughout backup.
-syq cp --prune --srcs-in build --into backup
-```
 
 To free space first, use `--prune-before`. It removes extras after syq has
 listed the source but before copying. If the copy then fails, the extras stay
@@ -300,12 +337,28 @@ See [expressions](expressions.md) for fields and operators.
 
 ## Ignoring paths
 
-```sh
-# Use the project's existing ignore rules.
-syq cp --ignore-from .gitignore --srcs-in project --into backup
+From the directory containing `project`, preview a copy using the project's
+ignore file. `--ignore-from` reads that one file. Syq doesn't look for
+nested `.gitignore` files or automatically skip `.git` or other dotfiles.
 
-# Skip node_modules and object files.
-syq cp --ignore node_modules --ignore '*.o' --srcs-in project --into backup
+```sh
+syq cp -nv --ignore-from project/.gitignore --srcs-in project --into backup
+```
+
+Use `--ignore-from-fd 0` to read patterns from standard input. You can mix
+`--ignore`, `--ignore-from`, and `--ignore-from-fd` in command-line order.
+For example, this preview includes `keep.o` even though the first rule
+excludes object files.
+
+```sh
+printf '%s\n' '*.o' '!keep.o' | syq cp -nv --ignore-from-fd 0 --srcs-in project --into backup
+```
+
+Alternatively, skip only `node_modules` and object files. This command
+doesn't apply the project's ignore file.
+
+```sh
+syq cp -nv --ignore node_modules --ignore '*.o' --srcs-in project --into backup
 ```
 
 Patterns use gitignore syntax and match paths relative to each selected source
@@ -328,13 +381,20 @@ Ignored directories are not scanned. To keep part of one, include the parent:
 
 ```sh
 # Skip other logs, but copy logs/keep and its contents.
-syq cp --ignore 'logs/*' --ignore '!logs/keep/' --srcs-in project --into backup
+syq cp -nv --ignore 'logs/*' --ignore '!logs/keep/' --srcs-in project --into backup
 ```
 
 ## Resume an interrupted copy
 
-Rerun the same command to reuse completed files and matching data in
-partial files. For example, if the connection drops while copying a new
+If an ordinary copy stops, rerun the same command. If you used `--results`,
+give it a fresh filename for each attempt. There's no `--resume` option.
+Leave partial files in place so syq can reuse matching data as well as
+completed files. A preview can show the full size of a missing file before
+syq knows how much it can reuse. Check `bytes_unchanged` in the
+[final result](automation.md#result) to see how much data the receiver
+already had.
+
+For example, if the connection drops while copying a new
 file to or from a server, syq can keep a partial file once it has written
 at least 1 MiB. Smaller files may start over. If the source is missing at
 the final check, syq reports a failure and can leave even a complete file
@@ -394,18 +454,29 @@ directory and room for a second copy. Use `--in-place` when that cost matters:
 - `--in-place=new` writes new files directly at their final names, which
   saves a temporary name and a rename for each one; existing files are still
   replaced as usual. Readers can see a file before it's complete, and an
-  interruption leaves it incomplete until a rerun finishes it.
+  interruption can leave it incomplete.
 - `--in-place=update` also updates existing files where they are, writing
   only the changed parts, so a small change to a large file needs no second
   copy.
   Anyone who has the file open, or opens it during the copy, can read the new
-  contents, and an interruption leaves a mix of old and new contents until a
-  rerun finishes it. Nothing else should write to the file during the copy.
+  contents, and an interruption can leave a mix of old and new contents.
+  Nothing else should write to the file during the copy.
   `syq rsync --inplace` does the same.
 
 ```sh
 syq cp --in-place=update disk.img --to server --into /vm
 ```
+
+Even a shrinking file can need free space. If syq has to write data into a
+hole in a sparse file, it may need to allocate blocks before it can safely
+shorten the file.
+
+After a failed or interrupted in-place copy, retry with `syq cp --compare hash`
+or `syq rsync --checksum`. An incomplete file can already have the source's
+size and modification time. By default, `syq cp` can skip such a file.
+So can `syq rsync` with `-t` or `-a`, and with
+[`--remove-source-files`](rsync-compat.md#remove-source-files) it can then
+delete the source.
 
 Syq writes into an existing file only when doing so gives nobody access to
 the new contents that an ordinary copy wouldn't. It replaces other files as
@@ -473,7 +544,11 @@ For archival copies on Linux or macOS:
 
 ```sh
 syq cp --copy-metadata=permissions,ownership,specials,hardlinks,acls,xattrs --srcs-in source --into backup
-# The rsync-compatible spelling:
+```
+
+Or use rsync syntax.
+
+```sh
 syq rsync -aHAX --numeric-ids source/ backup/
 ```
 
@@ -509,15 +584,22 @@ follows paths given to options such as `--ignore-from`. None of them follows a
 link another user made in a shared sticky directory such as `/tmp`; see
 [Which symlinks are followed?](security.md#which-symlinks-are-followed).
 
+Preview copying the directory `current-project` points to as `backup/current-project`.
+
 ```sh
-# Copy the directory current-project points to as backup/current-project.
-syq cp --follow-src current-project --into backup
+syq cp -nv --follow-src current-project --into backup
+```
 
-# Copy the link current-project itself.
-syq cp --src-non-dir current-project --into backup
+Or copy the link itself.
 
-# Put project inside the directory that backup points to.
-syq cp project --follow-dst --into backup
+```sh
+syq cp -nv --src-non-dir current-project --into backup
+```
+
+If `backup` is a link, put `project` inside the directory it points to.
+
+```sh
+syq cp -nv project --follow-dst --into backup
 ```
 
 `--as PATH` names the entry to replace, so `--follow-dst` only applies to its
@@ -549,14 +631,17 @@ you don't want with `--ignore` or `--where`, or split the copy.
 
 ## Shell pipelines and file descriptors
 
-Use `--src-fd 0` to read bytes from standard input, or `--as-fd 1`
-to send a file's contents to another program:
+Use `--src-fd 0` to read bytes from standard input. For example, save
+generated data directly on the server.
 
 ```sh
-# Save generated data directly on the server.
 python make_report.py | syq cp --src-fd 0 --to server --as report.csv
+```
 
-# Feed a remote file to a local program.
+Use `--as-fd 1` to feed a remote file to a local program. Only the file
+bytes go to stdout.
+
+```sh
 syq cp --from server report.csv --as-fd 1 | python analyze_report.py
 ```
 

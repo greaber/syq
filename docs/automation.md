@@ -1,16 +1,21 @@
 # Automation results
 
-To drive syq from a script, have `syq cp`, `syq rm`, or `syq clean-partials`
-write a stream of JSON records alongside their human output:
+`syq cp`, `syq rm` and `syq clean-partials` write results as one JSON record
+per line (NDJSON). Use `--results FILE` for a new file or `--results-fd 1`
+for stdout. With results on stdout, human messages go to stderr. Keep the
+two streams separate.
 
 ```sh
-syq cp --srcs-in project --into backup --results copy.ndjson
-syq rm --src-dir old-output --results removal.ndjson
+syq cp project --into backup -n --results-fd 1
 ```
 
-Each line is one JSON record. **Require a final `result` record before trusting
-completion.** EOF without one means the outcome is unknown, even if no error
-record appeared.
+**Check the final `result` record and the exit code.** If the stream ends
+without a result, the outcome is unknown. A refused run can still copy files.
+Before running the copy, check the preview's paths and any deletion limits.
+
+For listings and comparisons, use `--json`. [`ls` and `find`](commands/find.md#output)
+write paths as UTF-8 strings. [`diff`](commands/diff.md) and the results
+stream use [tagged paths](#record-envelope) that can also hold raw bytes.
 
 The [JSON Schema](https://github.com/greaber/syq/blob/master/schemas/automation.schema.json)
 gives exact field shapes, and the
@@ -19,28 +24,49 @@ show complete runs. For mapping manifests, see [Mapping format](commands/map.md#
 The last sections describe the JSON that the `syq persist` status,
 pending-request, and permission commands print.
 
+## Files and open descriptors
+
+Use a filename with `--mapping`, `--ignore-from`, or `--results`. To use an
+already open stream, append `-fd` to the option and give its number. This
+preview reads a mapping from stdin and writes one result record per line
+to stdout.
+
+```sh
+syq map --srcs-in project | syq cp -n -C project --mapping-fd 0 --into backup --results-fd 1
+```
+
+For mapping and ignore inputs, use a blocking descriptor, either 0 (stdin)
+or a number above 2. Syq reads from the current position on the machine where
+you start the command. Use a separate descriptor for each stream. If you have
+no rules, omit the ignore option or supply an empty stream. A closed descriptor
+is an error. A filename of `-` is literal in native syq commands.
+`syq rsync` follows rsync's conventions.
+
 <a id="the-channel"></a>
 
 ## Writing results
 
-`--results FILE` creates a new file and refuses an existing one, so use a new
-name for each run and keep it outside the trees being copied or removed. For a
-pipe or another open descriptor above 2, use `--results-fd N`:
+Choose one output. HTTP downloads do not support result streams.
+
+- `--results FILE` creates a new file, even for previews. Choose a fresh
+  name outside the trees being copied or removed. Syq follows symlinks in
+  the path only with `--follow`. `--results=-` creates a file named `-`.
+- `--results-fd N` writes to an open file descriptor. Choose `1` for stdout
+  or a number above 2 for a separate stream. If `--as-fd 1` sends file data
+  to stdout, send results elsewhere, for example with
+  `--results-fd 3 3>run.ndjson`. The shell opens that file and can overwrite it.
 
 ```sh
-syq cp project --into backup --results-fd 3 3>copy.ndjson
+syq cp project --into backup -nv --results copy.ndjson
 ```
-
-Syq follows a symlink in the `--results` path only with `--follow`. Human
-stdout and stderr are not part of this contract.
 
 Results are written on the machine where you run syq, also for remote removal
 and for copies between two servers. In a
 [restricted copy between servers](remote-reference.md#results-from-the-destination),
 the destination runs a restricted receiver, which reports its own changes,
 including the ones it refused or failed. `clean-partials` writes
-[removal records](#removal-records). `--results` can't be combined with
-`--detach`.
+[removal records](#removal-records). A detached copy can't return
+a result stream.
 
 If writing the stream fails, syq warns and stops writing it, but the copy or
 removal can continue. Once the stream is open, a completed run or a fatal
@@ -95,6 +121,15 @@ plus `prune` and `mapping` for copies. Each endpoint has a role and kind
 `host: "s3://BUCKET"`; none include credentials, headers, ports, or command
 arguments. Removal has one source endpoint however many selectors it has.
 
+When `prune` is true, `prune_before` tells you when syq can delete extras.
+With `true`, it can delete them before copying, even if a later copy fails.
+With `false`, syq waits for transfers to finish without errors. On a
+filesystem, applying directory metadata can still fail after deletions
+and leave a partial copy. `max_delete` gives the caller's
+limit when specified. An approving machine can set a lower limit. Older
+records can omit both fields. Record sequence alone doesn't tell you the
+order in which a live run will change files.
+
 ### `progress`
 
 About once a second, for progress displays rather than accounting: bytes,
@@ -107,7 +142,7 @@ A copy that finishes transferring always emits a final progress record.
 
 ### `trace`
 
-In a dry run, one record for each change a live run would make: action,
+In a dry run, one record for each planned change, with its action,
 destination, source for mapping entries, kind and bytes where applicable, and a
 `reason`: `destination_missing`, `type_differs`, `content_differs`,
 `metadata_differs`, or `destination_only`.
@@ -118,6 +153,27 @@ size-and-time check. A `transfer_file` trace has no `bytes` when only metadata
 would change in place, but has them when syq would
 [replace the file](commands/cp.md#how-syq-changes-existing-files-and-directories)
 to change its metadata; that file counts as transferred.
+
+In filesystem and S3 previews, `ownership_conditional: true` means the receiver
+has to try an ownership change to find out whether it can apply it. For
+example, a `create_symlink` trace with `metadata_differs` can describe a
+link that syq will replace only if it can set the requested group. The
+preview lists the path without counting that possible replacement.
+
+A separate access-time repair on a matching link can use the same action
+and reason. An in-place repair counts toward `metadata_updates` and leaves
+`symlinks_created` unchanged.
+
+A directory copied to an exact path with `--as` uses an empty destination
+path for that directory itself. A separate destination directory created
+for `--into` appears in the totals.
+
+### `blocked_deletion`
+
+When a preview exceeds a deletion limit, syq lists each blocked `dst` and
+its `kind` with `class: "safety_limit"`. These entries have no delete trace.
+The limit blocks the entire deletion pass. Check `deletions_blocked` even
+if the command also reported a copy error.
 
 ### `operation_result`
 
@@ -135,6 +191,10 @@ An outcome for a completed copy change or a failed mapping entry.
 | `metadata` | Explicit destination attributes from the mapping, when supplied; preserve them in retry mappings |
 | `retryable` | On failures: `yes`, `no`, or `unknown` |
 | `class`, `os_kind`, `message` | Error details where available |
+
+A live deletion blocked by `--max-delete` has `disposition: "blocked"`,
+`class: "safety_limit"` and `retryable: "no"`. Check the paths in a
+preview before changing the limit.
 
 A file that failed its [payload check](integrity-checking.md#payload-checks)
 has `class: "integrity"` and, where the record has the field,
@@ -221,6 +281,12 @@ given where known. Classes are `io`, `transport`, `conflict`, `integrity`,
 `permission_denied`, `already_exists`, `invalid_input`, `no_space`,
 `quota_exceeded`, `read_only`, and `other`.
 
+For example, a file in the way of a destination directory is a `conflict`.
+Check the intended placement before retrying. An `io` error with
+`os_kind: "permission_denied"` calls for checking access on the named
+machine. A blocked deletion needs a change to the selection or the limit.
+Review the paths before raising a limit.
+
 A restricted receiver's refusals use `class: "safety_limit"` and name
 the refused path, or the receiver when the request named none. An error with
 `diagnostic_for`, a destination path, is not counted in `errors`: it explains
@@ -258,6 +324,17 @@ each unchanged file, plus the parts of transferred files syq reused, such as
 matching blocks or a partial file from an interrupted copy. So
 `bytes_unchanged` can be nonzero while `files_unchanged` is zero.
 
+Two optional fields help distinguish a no-op from a copy with no file data
+to transfer. A missing field means the information is unavailable.
+
+- `metadata_updates` counts entries with metadata-only changes, planned in
+  a preview or confirmed in a live copy. An existing file can also count
+  as unchanged because its contents matched. A request to change ownership
+  that depends on permissions alone does not count in a preview.
+- `container_created` is true when a filesystem copy creates the destination
+  directory named by `--into`, even for an empty selection. It is separate
+  from `directories_created`, which counts entries in the copy.
+
 With `--in-place=update`, `replaced_not_in_place` counts the existing files syq
 replaced instead of updating them in place, by reason: `not_regular`,
 `other_names`, `untrusted_filesystem`, `owner`, `privileges`,
@@ -270,7 +347,9 @@ describe planned work, not committed changes. `files_excluded` counts
 ignore-rule skips; an ignored directory counts once, without its contents.
 
 Through a restricted receiver, the totals of what changed come from
-the receiver, and `errors` counts the error records in the stream.
+the receiver, and `errors` counts the error records in the stream. Live
+copies between servers using that receiver omit `metadata_updates` and
+`container_created` when the receiver cannot confirm them.
 
 Removal terminals have `mode: "rm"` and totals for selectors, resolved and
 missing selectors, planned, removed, already-absent, and failed entries. A live
@@ -396,30 +475,48 @@ permission doesn't close a connection that already authenticated. See
 
 ## Retry failed mapping entries
 
-To retry the failed entries of a mapping copy, turn their records into a new
-manifest, keeping `src`, `dst`, `kind`, and any `expected_hash` and `metadata`.
-Do this only after a terminal `success` or `partial`; otherwise some entries may
-have no record, so rerun the original copy.
+Keep the original manifest, the fresh results file and the **actual exit
+code** together. In a shell, save `syq_status=$?` immediately after `syq cp`.
+If the shell exits on failure, start with `syq_status=0` and append
+`|| syq_status=$?` to the copy command. A missing terminal record, a mismatch
+with the exit code or a stopped or refused run leaves no reliable subset
+to retry.
 
-```bash
-set -o pipefail
-syq cp --mapping big.ndjson -C src --to nas --into /data --results r.ndjson
-jq -cs 'if any(.[]; .schema != "syq.automation" or .schema_version != 4)
-        then "unsupported results schema for pathname retry" | halt_error
-        elif (.[-1].type? // "") != "result"
-        then "incomplete results stream (no terminal record)" | halt_error
-        elif (.[-1].status != "success" and .[-1].status != "partial")
-        then "run stopped early (status \(.[-1].status)); rerun it instead of retrying" | halt_error
-        else .[] | select(.type == "operation_result"
-                          and .disposition == "failed"
-                          and .retryable != "no")
-             | {src, dst, kind}
-               + (if has("expected_hash") then {expected_hash} else {} end)
-               + (if has("metadata") then {metadata} else {} end)
-        end' r.ndjson \
-  | syq cp --mapping - -C src --to nas --into /data
+For a partial pathname copy (exit 23), install the [Python SDK](python.md)
+and save [retry_mapping.py](https://github.com/greaber/syq/blob/master/sdk/python/examples/retry_mapping.py).
+It prepares a new manifest without running syq. It checks every failure
+against the original source and destination paths, kind, expected hash and
+destination metadata. It keeps the original order and optional fields.
+If you omitted the kind, the script leaves it out. A failed lookup can
+report a file before syq knows the source type. Check the type in the
+preview after restoring access to the source.
+
+For example, suppose the original copy used `--mapping big.ndjson -C src
+--into backup --results r.ndjson`. After investigating the errors and
+fixing their causes, prepare the retry and preview it. Use fresh filenames
+in a private directory outside the copy trees. The script uses temporary
+space there to check for repeated destinations and needs hard link support
+to publish the finished file without overwriting an existing one.
+
+```sh
+python3 retry_mapping.py --exit-code "$syq_status" big.ndjson r.ndjson retry.ndjson &&
+  syq cp --mapping retry.ndjson -C src --into backup --dry-run -v --results preview.ndjson
 ```
 
-The filter skips non-retryable entries; fix the underlying errors before
-retrying. Records from a restricted receiver carry no source paths, so
-retry the original mapping instead.
+The script stops if a failure is marked `retryable: "no"`, lacks a source
+(for example a restricted receiver's report), has conflicting outcomes or
+leaves any error unaccounted for. For example, an S3 result can include
+a prefix absent from the mapping. The script requires an exact path
+match and stops if adding prefixes to another entry could produce the
+same source and destination.
+
+`unknown` means you must judge whether another attempt makes sense.
+If the script stops, inspect the whole run
+and preview the original mapping again. Never pipe a partial list into a
+live copy.
+
+Check the preview's exit code and final result. A successful preview
+still leaves the failed entries to copy. Before a live retry, review the
+entries and reuse the original endpoints, source base, destination and
+copy options. Results alone cannot reconstruct these. Never prune from
+a subset. Use a fresh results file for each attempt.

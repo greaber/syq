@@ -40,7 +40,7 @@ env:
 
 jobs:
   check:
-    # scripts/branch-status.py identifies a check by its job name. It keeps
+    # scripts/dispatched_checks.py identifies a check by its job name. It keeps
     # `github` from when the provider was a choice, so reruns of earlier
     # checks still match them.
     name: check (${{ inputs.runner }}, github${{ inputs.label && format(', {0}', inputs.label) || '' }})

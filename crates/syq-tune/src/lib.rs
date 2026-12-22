@@ -135,6 +135,9 @@ pub trait WorkSource: Send + Sync {
     fn is_aborted(&self) -> bool;
     fn finished(&self) -> bool;
     fn take_worker_count_request(&self) -> usize;
+    fn take_batch_start(&self, _active: usize) -> usize {
+        0
+    }
     fn needs_worker_capacity(&self) -> bool;
     fn abort(&self);
 }
@@ -194,7 +197,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 15;
+pub const POLICY_VERSION: u32 = 17;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -639,6 +642,7 @@ pub struct Policy {
     tick: usize,
     wall_clock: bool,
     last_observation: Option<(usize, f64)>,
+    empty_start: bool,
     // Compare each indicator against the cleanest recent window for that
     // indicator. RTT, marks and loss need not reach their minima together.
     congestion_windows: VecDeque<(usize, CongestionSignal)>,
@@ -679,6 +683,7 @@ impl Policy {
             tick: 0,
             wall_clock: false,
             last_observation: None,
+            empty_start: false,
             congestion_windows: VecDeque::new(),
             last_congestion_rejection: None,
             comparisons: 0,
@@ -1240,6 +1245,7 @@ impl Policy {
         self.record(self.n, score);
         match self.state {
             State::Initial => {
+                self.empty_start |= score == 0.0 && self.n < self.max;
                 if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
                     self.begin(Direction::Down, score, congestion);
                 }
@@ -1772,6 +1778,10 @@ pub trait Meter: Send + Sync {
     }
     fn bytes(&self) -> u64;
     fn files(&self) -> u64;
+    /// Sample counters together with any slow startup publication since the last sample.
+    fn take_tuning_sample(&self) -> ((u64, u64), bool) {
+        ((self.bytes(), self.files()), false)
+    }
     fn set_active(&self, n: usize);
     /// Allow a shorter first measurement on an SSH transfer only when no
     /// part of it uses TCP data sockets. Mixed routes still need an ordinary
@@ -1809,7 +1819,7 @@ impl Observations {
         meter.reset_congestion();
         Self {
             start: Instant::now(),
-            last: (meter.bytes(), meter.files()),
+            last: meter.take_tuning_sample().0,
             supplied: gate.measurement_ready(active)
                 && sched.tuning_work(active, 0, FILE_CREDIT).parallel,
             last_rate: None,
@@ -1832,12 +1842,24 @@ impl Observations {
             return None;
         }
         let active = policy.active();
-        let now = (meter.bytes(), meter.files());
+        let (now, published) = meter.take_tuning_sample();
+        // A straggler can report an entire original group even after a clean
+        // baseline. Never attribute that burst to the additional workers.
+        let initial_batch = published
+            && policy.empty_start
+            && matches!(
+                policy.state,
+                State::Initial
+                    | State::Explore {
+                        direction: Direction::Up,
+                        ..
+                    }
+            );
         let work = sched.tuning_work(active, 0, FILE_CREDIT);
         let settled = gate.measurement_ready(active);
         let supplied = work.parallel && settled;
         let rate = activity_rate(self.last, now, elapsed.as_secs_f64());
-        let usable = self.supplied && supplied && rate.is_some();
+        let usable = self.supplied && supplied && rate.is_some() && !initial_batch;
         let base = (active == policy.n).then(|| policy.probe_base()).flatten();
         let score = if let Some(rate) = rate.filter(|_| usable) {
             self.last_rate = Some(rate);
@@ -1861,6 +1883,8 @@ impl Observations {
                 "active_workers_settling"
             } else if rate.is_none() {
                 "counter_regressed"
+            } else if initial_batch {
+                "initial_batch_published"
             } else if !usable {
                 "work_limited"
             } else {
@@ -1950,6 +1974,13 @@ pub fn run_with_interval<S: WorkSource>(
         // offload, skip the measurement ramp and restore the ordinary local
         // starting count before userspace ranges become the bottleneck.
         let requested = sched.take_worker_count_request().min(policy.max);
+        let batch_start = if observations.supplied && policy_start.elapsed() >= poll {
+            sched.take_batch_start(active).min(policy.max)
+        } else {
+            0
+        };
+        let restore_batch = batch_start > requested;
+        let requested = requested.max(batch_start);
         if requested > active {
             short_ssh_probe = false;
             policy = Policy {
@@ -1962,12 +1993,23 @@ pub fn run_with_interval<S: WorkSource>(
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
                 ..Policy::new(requested, policy.min, policy.max)
             };
+            let reason = if restore_batch {
+                policy.history.insert(0, active);
+                "local_batch_backlog"
+            } else {
+                "direct_copy_needs_userspace_transfer"
+            };
             if crate::output::debug() {
-                crate::output::diagnostic!("syq: tune: {active} -> {requested} workers (direct copy needs userspace transfer)");
+                let detail = if restore_batch {
+                    "local batch reads still busy"
+                } else {
+                    "direct copy needs userspace transfer"
+                };
+                crate::output::diagnostic!("syq: tune: {active} -> {requested} workers ({detail})");
             }
             active = requested;
             policy.advance_time(policy_start.elapsed(), sample);
-            trace.transition(&policy, "direct_copy_needs_userspace_transfer");
+            trace.transition(&policy, reason);
             gate.set_connect_target(requested);
             for id in gate.begin_warming(requested) {
                 spawn(id);

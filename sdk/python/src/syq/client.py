@@ -514,11 +514,12 @@ def _append_path_option(
 def _insert_mapping_option(
     argv: list[Argument], index: int, value: Argument
 ) -> None:
-    arguments: list[Argument] = []
+    # The bundled CLI can predate --mapping-fd. Both spellings of a bare
+    # dash read stdin on those builds, even when the SDK supplied a path.
     if value == "-" or value == b"-":
-        arguments.extend(("--mapping", value))
-    else:
-        _append_path_option(arguments, "--mapping", value)
+        value = "./-"
+    arguments: list[Argument] = []
+    _append_path_option(arguments, "--mapping", value)
     argv[index:index] = arguments
 
 

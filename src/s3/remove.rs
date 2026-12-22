@@ -624,8 +624,9 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 } else {
                     if !markers.is_empty() {
                         progress.error(&format!(
-                            "S3 removal preserved {} delete markers because selected data versions could not all be removed; resolve those failures before retrying the purge",
-                            markers.len()
+                            "S3 removal preserved {} {} because selected data versions could not all be removed. Resolve those failures before retrying the purge.",
+                            markers.len(),
+                            if markers.len() == 1 { "delete marker" } else { "delete markers" }
                         ));
                     }
                     for entry in markers {
@@ -696,19 +697,19 @@ pub(super) fn run(args: Args) -> Result<i32> {
     kept.report(args.quiet);
     if !args.quiet {
         progress.println(&format!(
-            "{} {} entries, {} missing selectors, {} errors",
+            "{} {}, {}, {}",
             if args.dry_run {
                 "Would remove"
             } else {
                 "Removed"
             },
-            if args.dry_run {
+            crate::rm::entry_count(if args.dry_run {
                 summary.entries_planned
             } else {
                 summary.entries_removed
-            },
-            summary.selectors_missing,
-            summary.errors
+            }),
+            crate::rm::missing_paths(summary.selectors_missing),
+            crate::rm::error_count(summary.errors)
         ));
     }
     Ok(summary.exit_code)

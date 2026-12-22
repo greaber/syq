@@ -142,7 +142,9 @@ pub(super) fn marked_permanent(error: &ConnectorError) -> bool {
     })
 }
 
-fn causes(error: &ConnectorError) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+pub(super) fn causes(
+    error: &ConnectorError,
+) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
     std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |e| {
         e.source()
     })

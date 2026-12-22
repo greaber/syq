@@ -181,6 +181,88 @@ fn copy_local_disk_exdev_preserves_range_controls() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
+    for limit in ["1M", "0"] {
+        let t = Tmp::new();
+        // The largest file leads the first group. The existing neighbour
+        // needs per-file preparation, which would truncate it in place.
+        write(&t.path("src/late-error"), &[1; 8192]);
+        write(&t.path("src/existing"), &[2; 4096]);
+        write(&t.path("dst/existing"), &[3; 16384]);
+        for i in 0..384 {
+            write(&t.path(&format!("src/f{i}")), &[4; 128]);
+        }
+        let out = compat_command()
+            .args([
+                "-a",
+                "--inplace",
+                "--no-progress",
+                &format!("--bwlimit={limit}"),
+                "--performance-tuning=workers=1,batch-files=1024",
+                &t.s("src/"),
+                &t.s("dst/"),
+            ])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error")
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(stderr_of(&out).contains("late-error"), "{out:?}");
+        assert!(read(&t.path("dst/existing")) == [3; 16384], "limit={limit}");
+        // Only the four 64-file groups already in the write window may
+        // finish. One slot in the first group belongs to late-error.
+        let published = (0..384)
+            .filter(|i| t.path(&format!("dst/f{i}")).exists())
+            .count();
+        assert!(
+            (1..4 * 64).contains(&published),
+            "limit={limit}: {published} published"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn local_batch_waits_for_an_earlier_publication_failure_before_inplace_updates() {
+    for before_batch in [true, false] {
+        let t = Tmp::new();
+        write(&t.path("src/new"), &[2; 8192]);
+        if before_batch {
+            // Too large for a whole-file request at 1 MiB/s. The receiver
+            // reports ENOSPC in the Finalize deferred until the batch.
+            write(&t.path("src/late-error"), &vec![1; 140 << 10]);
+        } else {
+            // The first slow neighbour of the same batch fails to finalize.
+            write(&t.path("src/late-error"), &[1; 6144]);
+            write(&t.path("dst/late-error"), &[5; 12288]);
+        }
+        write(&t.path("src/existing"), &[3; 4096]);
+        write(&t.path("dst/existing"), &[4; 16384]);
+        let out = compat_command()
+            .args([
+                "-a",
+                "--inplace",
+                "--no-progress",
+                "--resource-limits=workers=1,bandwidth=1M",
+                &t.s("src/"),
+                &t.s("dst/"),
+            ])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error")
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(stderr_of(&out).contains("late-error"), "{out:?}");
+        assert_eq!(t.path("dst/new").exists(), !before_batch);
+        assert!(
+            read(&t.path("dst/existing")) == [4; 16384],
+            "before_batch={before_batch}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn streaming_capacity_failure_keeps_completed_files_and_reports_abort() {
     let t = Tmp::new();
     for index in 0..6000 {

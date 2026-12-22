@@ -13,12 +13,9 @@ use anyhow::{bail, ensure, Context, Result};
 use futures_util::{stream, StreamExt};
 use manifest::{Endpoint, Entry};
 use serde_json::Value;
-use std::{
-    io::Read,
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering::Relaxed},
+    Arc,
 };
 
 /// The run's totals: its pathname phase's, then each callback entry's.
@@ -124,25 +121,7 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
 }
 
 fn read_manifest(args: &Args) -> Result<manifest::Manifest> {
-    let mut contents = Vec::new();
-    let path = args
-        .mapping
-        .path
-        .as_deref()
-        .context("missing stream mapping manifest")?;
-    if path == b"-" {
-        std::io::stdin().read_to_end(&mut contents)?;
-    } else {
-        crate::fsops::open_operator_file_read(
-            path,
-            if args.native.follow {
-                crate::proto::OperatorSymlinkPolicy::FollowAll
-            } else {
-                crate::proto::OperatorSymlinkPolicy::Refuse
-            },
-        )?
-        .read_to_end(&mut contents)?;
-    }
+    let contents = crate::mapping::read_input(args)?;
     let manifest = manifest::parse(&contents)?;
     validate(args, &manifest)?;
     Ok(manifest)

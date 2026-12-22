@@ -7,15 +7,19 @@ buckets. For examples, start with [Copy files](../copy-files.md).
 syq cp --srcs-in project --to server --into backup --dry-run -v
 ```
 
-Put the source options (`--from`, `-C` or `--root`, `--src-fd`, selectors,
-and `--mapping`) before `--to` and the placement option. In scripts,
-`SYQ_CP_OPTIONS` adds arguments; see [environment variables](../environment.md).
+Put source options such as `--from`, `-C`, `--root`, `--src-fd`, `--mapping`,
+`--mapping-fd`, and source selectors before `--to` and the placement option.
+For a name that starts with a dash, use `./-receipt` or `--src=-receipt`.
+Read a mapping from stdin with `--mapping-fd 0`. Both `--mapping -` and
+`--mapping=-` read a file named `-`.
+
+For [NDJSON results](../automation.md#writing-results), use `--results-fd 1` for stdout
+or `--results FILE` for a new file. `SYQ_CP_OPTIONS` adds arguments through
+the [environment](../environment.md).
 
 <!-- CLI: cp -->
 ```text
-syq cp [OPTIONS] SOURCE... [PLACEMENT]
-syq cp [OPTIONS] --src-fd FD --as PATH
-syq cp [OPTIONS] SOURCE --as-fd FD
+syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 ```
 
 <a id="sources-and-selection"></a>
@@ -38,6 +42,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | `--where <EXPR>` | Copy only the non-directory entries that match a source expression; directories are not filtered |
 | `--ignore <PATTERN>` | Skip paths matching a gitignore-style pattern (repeatable) |
 | `--ignore-from <FILE>` | Read gitignore-style patterns from FILE (repeatable; applied in command-line order with --ignore) |
+| `--ignore-from-fd <FD>` | Read ignore patterns from an open local descriptor (0 for stdin or 3 and above). Repeat with distinct descriptors. Rules apply in command-line order with --ignore and --ignore-from. |
 | `[PATH]...` | Named source objects (shorthand for --src) |
 
 <a id="destination-placement"></a>
@@ -54,7 +59,8 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 | `--as <PATH>` | Copy one named source to exactly PATH; a symlink at PATH is not followed |
 | `--as-new <PATH>` | Like --as, but PATH must not exist |
 | `--as-existing <PATH>` | Like --as, but PATH must already exist |
-| `--mapping <FILE>` | Copy the entries of a local NDJSON mapping file (`-` reads stdin) instead of selecting sources; src paths are relative to -C and dst paths to the --into directory. Cannot be combined with --ignore or --ignore-from |
+| `--mapping <FILE>` | Copy entries from a local NDJSON mapping file instead of selecting sources. src paths are relative to -C and dst paths to the --into directory. Cannot be combined with ignore rules. For stdin use --mapping-fd 0 |
+| `--mapping-fd <FD>` | Like --mapping, reading once from an open local descriptor at its current position (0 for stdin or 3 and above) |
 
 <a id="copy-policy-and-filtering"></a>
 
@@ -150,8 +156,8 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 
 | Argument / option | Meaning |
 |---|---|
-| `--results <FILE>` | Write the machine-readable NDJSON result stream to FILE (created fresh; an existing file is refused) |
-| `--results-fd <FD>` | Write the result stream to an inherited file descriptor the caller opened (e.g. `--results-fd 3 3>run.ndjson`); must be above 2 |
+| `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
+| `--results-fd <FD>` | Write NDJSON results to an open descriptor. Use 1 for stdout (messages go to stderr) or a descriptor above 2 for a separate stream |
 | `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
 | `-v, --verbose...` | List files with -v; show connection details with -vv |
 | `-q, --quiet` | Suppress non-error messages |
@@ -190,9 +196,10 @@ see [existing-file policies](../copy-files.md#choose-which-existing-files-to-upd
 and, before retrying a failed copy,
 [resuming a copy](../copy-files.md#resume-an-interrupted-copy).
 
-`error-if-different` compares the contents of a file whose time differs before
-rejecting it; between S3 buckets it compares metadata instead (see
-[Copies between S3 buckets](../object-storage.md#copies-between-s3-buckets)).
+`error-if-different` uses the selected comparison. By default, matching size
+and modification time suffice. When only the time differs, syq compares
+contents before rejecting the file. [Between S3 buckets](../object-storage.md#copies-between-s3-buckets)
+it uses stored metadata.
 A file rejected for its contents keeps its metadata too.
 
 `--in-place` cannot be combined with `--if-exists=keep` or `update-if-older`,
@@ -228,6 +235,30 @@ setgid, and sticky bits are copied only with `--copy-metadata=permissions`.
 Ownership and ACL entries are copied as numeric IDs (UUIDs for macOS ACLs), not
 translated to account names, so on another host they apply to whichever
 account has that ID there.
+
+With `--copy-metadata=ownership`, an unprivileged receiver keeps the owner
+when updating an entry in place. It tries to set the group and can keep the
+old group if permission is denied. A replacement can belong to the receiving
+account. If an owner or group must match,
+[set it in a mapping](map.md#mapping-format).
+The copy fails for that entry if the receiver can't apply it.
+
+For existing files and directories, `owner kept` or `group kept` means the
+receiver left that field unchanged even though the requested value differed.
+Syq counts an entry once if any metadata changed. For example, changing only
+the group counts as an update, as does changing permissions while keeping
+the owner. If the receiver kept both the owner and group and nothing else
+changed, the entry doesn't count as an update.
+
+If a symlink already points to the right target and only ownership differs,
+syq keeps the original link when it can't apply either change. The receiver
+can check the group on a temporary symlink before replacing the original.
+This check needs write access to the parent directory and can change its
+modification time.
+
+A preview can mark ownership changes as subject to permissions. It also
+predicts which files the receiver can update in place. If the receiver
+can't verify that it's safe, it replaces the file instead.
 
 By default, a new `--into` directory, and any missing directory above an
 `--into` or `--as` target, gets the mode `mkdir` would give it: `0777` limited

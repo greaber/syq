@@ -79,6 +79,11 @@ pub(super) fn serve(
             reply(socket, 200, &fields, b"", true)
         }
         "HEAD" => reply(socket, 404, &[], b"", true),
+        "GET" if case == "from-server-report" && query.contains("list-type=2") => reply(
+            socket, 200, &[],
+            format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>stored/object</Key><Size>{}</Size></Contents></ListBucketResult>", OBJECT.len()).as_bytes(),
+            false,
+        ),
         "GET" if query.contains("list-type=2") => reply(
             socket,
             200,
@@ -257,7 +262,10 @@ fn a_server_uploads_with_urls_this_machine_signed() {
     assert!(requests.contains("PUT /bucket/backup/sub/b"), "{requests}");
     // The server's results and summary arrive here, and say where it ran.
     let text = output_text(&output);
-    assert!(text.contains("Copied 2 files"), "{text}");
+    assert!(
+        text.contains("Uploaded 3 objects (13 B) → s3://bucket/backup/"),
+        "{text}"
+    );
     assert!(
         text.contains("this machine signs its storage requests"),
         "{text}"
@@ -391,6 +399,62 @@ fn named_files_alone_are_checked_one_by_one() {
 }
 
 #[test]
+fn s3_coordinator_paths_include_the_server_and_source_base() {
+    let lab = Lab::start("report");
+    let upload = lab.run(&[
+        "--from",
+        "server",
+        "-C",
+        "dataset",
+        "sub/b",
+        "--to",
+        "s3://bucket",
+        "--as",
+        "note",
+        "-nv",
+    ]);
+    let text = output_text(&upload);
+    assert!(upload.status.success(), "{text}");
+    assert!(
+        text.contains("would copy server:dataset/sub/b → s3://bucket/note"),
+        "{text}"
+    );
+
+    std::fs::create_dir(lab.path("server-home/restored")).unwrap();
+    std::fs::write(lab.path("server-home/restored/a\nb"), b"extra").unwrap();
+    for (flags, copy, delete) in [
+        ("-nv", "would copy", "would delete"),
+        ("-v", "copied", "deleted"),
+    ] {
+        let download = lab.run(&[
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "stored",
+            "--to",
+            "server",
+            "--into",
+            "restored",
+            "--prune",
+            flags,
+        ]);
+        let text = output_text(&download);
+        assert!(download.status.success(), "{text}");
+        assert!(
+            text.contains(&format!(
+                "{copy} s3://bucket/stored/object → server:restored/object"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(r#"{delete} server:"restored/a\nb""#)),
+            "{text}"
+        );
+        assert!(text.contains("1 object (25 B) → server:restored"), "{text}");
+    }
+}
+
+#[test]
 fn a_server_downloads_with_urls_this_machine_signed() {
     let lab = Lab::start("ok");
     let output = lab.run(&[
@@ -416,7 +480,7 @@ fn a_dry_run_signs_and_sends_no_write() {
     let lab = Lab::start("ok");
     let output = lab.run(&[UPLOAD, &["--dry-run", "--prune"]].concat());
     assert!(output.status.success(), "{}", output_text(&output));
-    assert!(output_text(&output).contains("Would copy 2 files"));
+    assert!(output_text(&output).contains("Would upload 3 objects (13 B) → s3://bucket/backup/"));
     let requests = lab.requests();
     assert!(!requests.is_empty());
     assert!(
@@ -604,7 +668,8 @@ fn options_these_copies_cannot_honor_are_refused() {
     for (options, message) in [
         (&["--detach"][..], "--detach is not supported for copies between an SSH server and S3"),
         (&["--auth-from", "ssh"], "S3 authorization requires --auth-from @NAME"),
-        (&["--mapping", "manifest"], "--mapping and --stream-mapping-fd are not supported for copies between an SSH server and S3"),
+        (&["--mapping", "manifest"], "--mapping, --mapping-fd and --stream-mapping-fd cannot be used between an SSH server and S3"),
+        (&["--mapping-fd", "0"], "--mapping, --mapping-fd and --stream-mapping-fd cannot be used between an SSH server and S3"),
         (&["--coordinate-at", "dst"], "--coordinate-at is not supported for S3 copies"),
         (&["--peer-auth", "broker"], "--peer-auth is not supported for S3 copies"),
         (&["--no-tcp"], "--no-tcp is not supported for S3 copies"),

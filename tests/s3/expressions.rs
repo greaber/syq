@@ -198,6 +198,58 @@ impl Drop for ExpressionServer {
 }
 
 #[test]
+fn download_copy_if_uses_the_directory_time_before_pruning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = Server::start("copy-root-marker-owned");
+    for (condition, selected) in [
+        ("src.mtime > dst.mtime", true),
+        ("src.mtime < dst.mtime", false),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let dir = temp.path().join("output");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(dir.join("extra"), b"remove").unwrap();
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+        let args = [
+            "--from",
+            "s3://source",
+            "--src-dir",
+            "data",
+            "--as",
+            "output",
+            "--prune-before",
+            "--copy-if",
+            condition,
+            "--copy-metadata=permissions",
+            "-q",
+        ];
+        let mut preview = args.to_vec();
+        preview.extend(["-n", "--results", "results.jsonl"]);
+        let out = server.cp(temp.path(), &preview);
+        assert!(out.status.success(), "{}", output_text(&out));
+        let records = parsed_results(temp.path());
+        assert_eq!(
+            records.last().unwrap()["metadata_updates"],
+            u64::from(selected)
+        );
+        assert!(dir.join("extra").exists());
+        let out = server.cp(temp.path(), &args);
+        assert!(out.status.success(), "{}", output_text(&out));
+        assert!(!dir.join("extra").exists());
+        assert_eq!(
+            dir.metadata().unwrap().permissions().mode() & 0o777,
+            if selected { 0o755 } else { 0o700 },
+            "{condition}"
+        );
+    }
+}
+
+#[test]
 fn listing_fields_select_without_object_heads() {
     for options in [
         vec!["--where", "src.size > 1B"],

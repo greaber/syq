@@ -1,6 +1,85 @@
 use super::*;
 
 #[test]
+fn missing_sources_name_the_base_and_failed_path_without_walk_details() {
+    let t = Tmp::new();
+    write(&t.path("project/notes"), b"notes");
+    for (args, path) in [
+        (&["--root", "absent", "notes"][..], "--root absent"),
+        (&["-C", "absent", "notes"][..], "--cwd absent"),
+        (
+            &["-C", "project", "notes", "missing"][..],
+            "project/missing",
+        ),
+        (&["--srcs-in", "bad\nname"][..], r#""bad\nname""#),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .env_remove("SYQ_DEBUG")
+            .arg("cp")
+            .args(args)
+            .args(["--into", "out", "--dry-run"])
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.starts_with(&format!(
+                "syq: local source: {path}: No such file or directory"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+    let debug = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .env("SYQ_DEBUG", "1")
+        .args(["cp", "absent", "--into", "out"])
+        .run()
+        .unwrap();
+    assert!(
+        stderr_of(&debug).contains("inspect a path component"),
+        "{debug:?}"
+    );
+    assert!(!t.path("out").exists());
+}
+
+#[test]
+fn unreadable_ignore_and_mapping_inputs_name_the_file_and_cause() {
+    let t = Tmp::new();
+    write(&t.path("project/notes"), b"notes");
+    write(&t.path("bad-rules"), &[0xff]);
+    for (option, path, cause) in [
+        ("--ignore-from", ".gitignore", "No such file or directory"),
+        ("--ignore-from", "bad-rules", "UTF-8"),
+        ("--ignore-from", "project", "directory"),
+        ("--mapping", "missing.ndjson", "No such file or directory"),
+        ("--mapping", "project", "directory"),
+    ] {
+        let ignore = option == "--ignore-from";
+        let mut args = vec![option, path];
+        if ignore {
+            args.extend(["--srcs-in", "project"]);
+        }
+        let results = format!("{path}.ndjson");
+        args.extend(["--into", "out", "--results", &results]);
+        let out = syq_cp_in(&t.0, &args, None);
+        let stderr = stderr_of(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(if ignore { 2 } else { 1 }),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{option} {path}: ")) && stderr.contains(cause),
+            "{stderr}"
+        );
+        assert_eq!(t.path(&results).exists(), !ignore, "{stderr}");
+        assert!(!t.path("out").exists());
+    }
+}
+
+#[test]
 fn native_hyphen_prefixed_selector_values_require_equals() {
     let t = Tmp::new();
     write(&t.path("base/-/file"), b"literal hyphen directory");
@@ -348,7 +427,7 @@ fn native_named_symlinks_are_refused_together_and_map_writes_nothing() {
     fs::remove_dir_all(t.path("out")).unwrap();
 
     // syq map checks every selector before writing any entry, so a pipeline
-    // into `syq cp --mapping -` never gets a partial mapping.
+    // into `syq cp --mapping-fd 0` never gets a partial mapping.
     for (selectors, expected) in [
         (vec!["a", "current"], "--src-non-dir current"),
         (vec!["a", "missing"], "missing"),
@@ -595,7 +674,7 @@ fn dry_run_does_not_apply_metadata_repairs() {
         "{out}"
     );
     assert!(
-        out.contains("4 B in 1 file with unchanged content"),
+        out.contains("4 B in 1 file matched by size and modification time"),
         "{out}"
     );
 
@@ -1286,6 +1365,164 @@ fn ignore_from_strips_bom_and_hyphen_patterns_work() {
 }
 
 #[test]
+fn verbose_same_file_skip_reports_only_identity() {
+    let t = Tmp::new();
+    write(&t.path("folder/a"), b"keep");
+    let out = syq_cp_in(&t.0, &["folder/a", "--into", "folder", "-v"], None);
+    assert_output_ok(&out);
+    assert!(stderr_of(&out).contains("same file"), "{}", stderr_of(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("matched"), "{stdout}");
+    assert_eq!(read(&t.path("folder/a")), b"keep");
+}
+
+#[test]
+fn verbose_prune_previews_name_blocked_paths_without_planning_deletions() {
+    let t = Tmp::new();
+    write(&t.path("work/todo"), b"new data");
+    write(&t.path("save/work/todo"), b"old");
+    write(&t.path("save/work/extra/a"), b"a");
+    write(&t.path("save/work/extra/b"), b"b");
+    write(&t.path("save/outside"), b"outside");
+    for prune in ["--prune", "--prune-before"] {
+        let results = format!("plan{prune}.ndjson");
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "-nv",
+                prune,
+                "--max-delete=1",
+                "work",
+                "--into",
+                "save",
+                "--results",
+                &results,
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(25), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        for path in ["extra/a", "extra/b", "extra/"] {
+            let line = format!("would delete save/work/{path} (blocked)");
+            assert!(stdout.lines().any(|l| l == line), "{stdout}");
+        }
+        assert!(
+            stdout.contains("3 entries planned; blocked by --max-delete 1"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Will delete"), "{stdout}");
+        assert!(!stdout.contains("after a successful copy"), "{stdout}");
+        assert!(
+            stdout
+                .trim_end()
+                .ends_with("Preview refused · 3 deletions blocked"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("outside"), "{stdout}");
+        assert_eq!(read(&t.path("save/work/todo")), b"old");
+        assert_eq!(listing(&t.path("save/work/extra")), ["a", "b"]);
+        let records = fs::read_to_string(t.path(&results)).unwrap();
+        let mut lines = records
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+        let terminal = lines.next_back().unwrap();
+        assert_eq!(terminal["status"], "refused");
+        assert_eq!(terminal["deletions_blocked"], 3);
+        assert_eq!(terminal["deletions_completed"], 0);
+        assert!(!lines.any(|v| v["action"] == "delete"), "{records}");
+    }
+}
+
+#[test]
+fn verbose_copy_and_prune_distinguish_escapes_in_names() {
+    let t = Tmp::new();
+    for name in ["a\nb", r"a\nb"] {
+        write(&t.path(&format!("src/{name}")), b"new");
+        write(&t.path(&format!("save/src/old/{name}")), b"old");
+    }
+    for mode in ["-nv", "-v"] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[mode, "--prune", "src", "--into", "save"],
+            None,
+        );
+        assert_output_ok(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        for shown in [r"a\nb", r"a\\nb"] {
+            if mode == "-nv" {
+                assert!(
+                    stdout.contains(&format!(
+                        "create file \"save/src/{shown}\" (destination missing)"
+                    )),
+                    "{stdout}"
+                );
+                assert!(
+                    stdout.contains(&format!(
+                        "delete \"save/src/old/{shown}\" (destination only)"
+                    )),
+                    "{stdout}"
+                );
+            } else {
+                assert!(
+                    stdout.contains(&format!("deleting \"save/src/old/{shown}\"")),
+                    "{stdout}"
+                );
+            }
+        }
+        assert!(!stdout.contains("a\nb"), "{stdout}");
+    }
+    assert!(!t.path("save/src/old").exists());
+    for name in ["a\nb", r"a\nb"] {
+        assert_eq!(read(&t.path(&format!("save/src/{name}"))), b"new");
+    }
+}
+
+#[test]
+fn verbose_pruning_includes_the_remote_host_and_destination() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    fs::create_dir(t.path("src")).unwrap();
+    write(&t.path("save/src/extra"), b"old");
+    let remote = format!("fake:{}", t.s("save"));
+    for mode in ["-nv", "-v"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", mode, "--prune", "--rsh"])
+            .arg(&rsh)
+            .args([
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--no-tcp",
+                "--no-progress",
+                &t.s("src"),
+                "--to",
+                "fake",
+                "--into",
+                &t.s("save"),
+            ])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        if mode == "-nv" {
+            assert!(
+                stdout.contains(&format!("delete {remote}/src/extra (destination only)")),
+                "{stdout}"
+            );
+            assert!(stdout.contains("changes: 1 deletion"), "{stdout}");
+        } else {
+            assert!(
+                stdout.contains(&format!("deleting {remote}/src/extra")),
+                "{stdout}"
+            );
+        }
+        assert_eq!(t.path("save/src/extra").exists(), mode == "-nv");
+    }
+}
+
+#[test]
 fn delete_removes_extras_and_protects_ignored() {
     let t = Tmp::new();
     write(&t.path("src/a"), b"a");
@@ -1311,15 +1548,17 @@ fn delete_removes_extras_and_protects_ignored() {
     ]);
     assert!(out.status.success());
     let so = String::from_utf8_lossy(&out.stdout);
-    for l in [
-        "delete c (destination only)",
-        "delete extra/x/y (destination only)",
-        "delete extra/x/ (destination only)",
-        "delete extra/ (destination only)",
-        "delete keep/gone (destination only)",
-        "delete dangling (destination only)",
-    ] {
-        assert!(so.contains(l), "missing {l:?} in {so}");
+    let extras = [
+        "c",
+        "extra/x/y",
+        "extra/x/",
+        "extra/",
+        "keep/gone",
+        "dangling",
+    ];
+    for path in extras {
+        let line = format!("delete {path} (destination only)");
+        assert!(so.lines().any(|l| l == line), "missing {line:?} in {so}");
     }
     assert!(!so.contains("k.log"), "{so}");
     assert!(!so.contains("delete keep/ (destination only)"), "{so}");
@@ -1327,11 +1566,8 @@ fn delete_removes_extras_and_protects_ignored() {
         so.contains("deletions: 6 entries planned after a successful copy"),
         "{so}"
     );
-    assert!(
-        stderr_of(&out).contains("not deleting keep/"),
-        "{}",
-        stderr_of(&out)
-    );
+    let kept = format!("not deleting {}/keep/", t.s("dst"));
+    assert!(stderr_of(&out).contains(&kept), "{}", stderr_of(&out));
     assert!(t.path("dst/c").exists() && t.path("dst/extra/x/y").exists());
 
     let out = syq(&[
@@ -1351,9 +1587,13 @@ fn delete_removes_extras_and_protects_ignored() {
     assert_eq!(read(&t.path("dst/a")), b"a");
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(so.contains("6 deleted"), "{so}");
+    for path in extras {
+        let line = format!("deleting {path}");
+        assert!(so.lines().any(|l| l == line), "missing {line:?} in {so}");
+    }
     // keep/ stays because it holds a protected file: reported, not an error.
     let se = stderr_of(&out);
-    assert!(se.contains("not deleting keep/"), "{se}");
+    assert!(se.contains(&kept), "{se}");
 }
 
 #[test]
@@ -1630,7 +1870,7 @@ fn delete_never_removes_paths_the_source_has_but_skips() {
     write(&t.path("src2/big"), b"bb");
     let so = run_ok(&["-a", "--max-size", "1", &t.s("src2/"), &t.s("dst2")]);
     assert!(
-        so.contains("transferred 0 files") && so.contains(", 1 dirs created"),
+        so.contains("transferred 0 files") && so.contains(", 1 dir created"),
         "{so}"
     );
 }
@@ -1933,6 +2173,11 @@ fn max_delete_refuses_everything_past_the_limit() {
         &t.s("dst"),
     ]);
     assert_eq!(out.status.code(), Some(25), "{}", stderr_of(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("5 deletions blocked by --max-delete 3, nothing deleted"),
+        "{stdout}"
+    );
     assert!(
         stderr_of(&out).contains("5 deletions planned"),
         "{}",
@@ -2305,6 +2550,55 @@ fn native_only_new_preserves_existing_directory_metadata() {
 }
 
 #[test]
+fn early_pruning_keeps_the_directory_time_accepted_by_the_preview() {
+    let t = Tmp::new();
+    for dir in ["src/sub", "dst/sub"] {
+        fs::create_dir_all(t.path(dir)).unwrap();
+    }
+    write(&t.path("dst/old"), b"remove");
+    write(&t.path("dst/sub/old"), b"remove");
+    for dir in ["src", "src/sub"] {
+        File::open(t.path(dir))
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::new(10, 123_456_789),
+                ),
+            )
+            .unwrap();
+    }
+    for dir in ["dst", "dst/sub"] {
+        set_mtime(&t.path(dir), 10);
+    }
+    for dry in [true, false] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "src",
+                "--as",
+                "dst",
+                "--copy-metadata=mtime",
+                "--prune-before",
+                "--results-fd",
+                "1",
+                if dry { "-nq" } else { "-q" },
+            ],
+            None,
+        );
+        assert_output_ok(&out);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(result["metadata_updates"], 0, "{stdout}");
+        for dir in ["dst", "dst/sub"] {
+            let stat = fs::metadata(t.path(dir)).unwrap();
+            assert_eq!((stat.mtime(), stat.mtime_nsec()), (10, 0), "{dir}");
+            assert_eq!(t.path(dir).join("old").exists(), dry);
+        }
+    }
+}
+
+#[test]
 fn directory_dry_run_uses_destination_timestamp_precision() {
     for (source_ns, destination_ns, differs) in [
         (123_456_789, 120_000_000, false),
@@ -2341,6 +2635,33 @@ fn directory_dry_run_uses_destination_timestamp_precision() {
         assert_output_ok(&out);
         let stderr = String::from_utf8_lossy(&out.stdout);
         assert_eq!(stderr.contains("metadata"), differs, "{stderr}");
+
+        // Finalization must use the same precision, even if it has to
+        // restore the directory time after creating a child.
+        for write_child in [false, true] {
+            if write_child {
+                write(&t.path("src/sub/child"), b"new");
+                File::open(t.path("src/sub"))
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::new(10, source_ns),
+                    ))
+                    .unwrap();
+            }
+            let live = syq_cp_in(
+                &t.path(""),
+                &["src", "--as", "dst", "--copy-metadata=mtime"],
+                None,
+            );
+            assert_output_ok(&live);
+            let after = fs::metadata(t.path("dst/sub")).unwrap();
+            assert_eq!(after.mtime(), 10);
+            assert_eq!(
+                after.mtime_nsec(),
+                i64::from(if differs { source_ns } else { destination_ns })
+            );
+            assert_eq!(t.path("dst/sub/child").exists(), write_child);
+        }
     }
 }
 

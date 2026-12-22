@@ -405,6 +405,117 @@ fn completion_respects_conflicts_selection_modes_and_source_order() {
 }
 
 #[test]
+fn copy_completion_prioritizes_placement_and_keeps_advanced_options_by_prefix() {
+    let t = Tmp::new();
+    for command in ["cp", "mv"] {
+        assert_completion_candidates(&t, &["syq", command, "project", "--int"], &["--into"]);
+        assert_completion_candidates(
+            &t,
+            &["syq", command, "project", "--into-"],
+            &["--into-existing", "--into-new"],
+        );
+        assert_completion_candidates(
+            &t,
+            &["syq", command, "project", "--inte"],
+            &["--integrity-checking"],
+        );
+        for placement in ["--into", "--as", "--into-new", "--as-existing"] {
+            let attached = format!("{placement}=backup");
+            for prefix in ["--into", "--as"] {
+                assert_completion_candidates(
+                    &t,
+                    &["syq", command, "project", &attached, prefix],
+                    &[],
+                );
+                assert_completion_candidates(
+                    &t,
+                    &["syq", command, "project", placement, "backup", prefix],
+                    &[],
+                );
+            }
+        }
+        assert_completion_candidates(&t, &["syq", command, "a", "b", "--as"], &[]);
+        assert_completion_candidates(&t, &["syq", command, "--srcs-in", "tree", "--as"], &[]);
+    }
+    assert_completion_candidates(&t, &["syq", "cp", "--mapping", "plan", "--as"], &[]);
+    assert_completion_candidates(&t, &["syq", "cp", "--src-fd=0", "--into"], &[]);
+    assert_completion_candidates(&t, &["syq", "cp", "file", "--src-f"], &[]);
+    assert_completion_candidates(&t, &["syq", "diff", "file", "other", "--into"], &[]);
+    for prefix in ["--into", "--as"] {
+        assert_completion_candidates(
+            &t,
+            &["syq", "cp", "file", "--to=s3://bucket/backup", prefix],
+            &[],
+        );
+    }
+    assert_completion_candidates(&t, &["syq", "cp", "--from=s3://bucket/tree", "--as"], &[]);
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--from=s3://bucket/tree", "file", "--as"],
+        &["--as"],
+    );
+}
+
+#[test]
+fn completion_suppresses_repeats_without_losing_values_or_repeatable_flags() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("backup")).unwrap();
+    assert_completion_candidates(&t, &["syq", "cp", "file", "--into", "ba"], &["backup/"]);
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "file", "--into=backup", "--into", "ba"],
+        &[],
+    );
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "file", "--into", "backup", "--into=ba"],
+        &[],
+    );
+    assert_completion_candidates(&t, &["syq", "cp", "-nv", "--dry"], &[]);
+    assert_completion_candidates(&t, &["syq", "cp", "-nv", "--verb"], &["--verbose"]);
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--ignore=*.tmp", "--ignore"],
+        &["--ignore", "--ignore-from", "--ignore-from-fd"],
+    );
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--srcs-in", "backup", "--srcs-i"],
+        &["--srcs-in"],
+    );
+    assert_completion_candidates(&t, &["syq", "ls", "--long", "-l"], &[]);
+    assert_completion_candidates(&t, &["syq", "ls", "--print0", "--null"], &[]);
+    assert_completion_candidates(
+        &t,
+        &["syq", "persist", "connect", "--timeout=5", "--time"],
+        &[],
+    );
+}
+
+#[test]
+fn completion_repeats_ignore_descriptors_and_keeps_mappings_exclusive() {
+    let t = Tmp::new();
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--ignore-from-fd", "3", "--ignore"],
+        &["--ignore", "--ignore-from", "--ignore-from-fd"],
+    );
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--ignore-from-fd", "3", "--mapping"],
+        &[],
+    );
+    for prefix in ["--mapping", "--ignore", "--src", "--as", "--pru"] {
+        assert_completion_candidates(&t, &["syq", "cp", "--mapping-fd", "0", prefix], &[]);
+    }
+    assert_completion_candidates(
+        &t,
+        &["syq", "cp", "--mapping-fd", "0", "--into"],
+        &["--into"],
+    );
+}
+
+#[test]
 fn completion_attached_value_ends_a_variadic_option() {
     // As in clap, `--src-dirs=tree` takes one value, so the next word is a
     // source; `--src-dirs tree` keeps taking directories.
@@ -469,7 +580,7 @@ fn completion_bash_repeated_tabs_accept_option_fragments() {
         ("syq -h", "-h", ""),
         ("syq help", "help", "help"),
         ("syq --version", "--version", "--version"),
-        ("syq cp --", "--", "--coordinate-at"),
+        ("syq cp --", "--", "--dry-run"),
         ("syq cp --co", "--co", "--coordinate-at"),
         ("syq cp --coordinate-at=sr", "sr", "src"),
         ("syq cp -- --help", "--help", "--help"),
