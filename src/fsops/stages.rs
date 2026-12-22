@@ -129,7 +129,7 @@ pub(super) struct Held {
     pub(super) declared: u64,
     /// Shared with each connection that caches a descriptor of the file,
     /// which is then not let go to make room.
-    in_use: Arc<()>,
+    in_use: crate::write_gate::InUse,
     used: u64,
 }
 
@@ -144,7 +144,7 @@ impl Held {
 pub(super) struct Got {
     pub(super) file: File,
     pub(super) relative: RelativePath,
-    pub(super) in_use: Arc<()>,
+    pub(super) in_use: crate::write_gate::InUse,
     /// This copy created the file, as `Held::created`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) created: bool,
@@ -286,7 +286,7 @@ pub(super) fn hold(
     opened: Option<fs::Metadata>,
     created: bool,
     declared: u64,
-) -> io::Result<Arc<()>> {
+) -> io::Result<crate::write_gate::InUse> {
     let scope = target.scope;
     let held = hold_if(
         target.key(),
@@ -337,9 +337,9 @@ fn hold_if(
     created: bool,
     declared: u64,
     allowed: impl FnOnce(&Registry) -> bool,
-) -> io::Result<Option<Arc<()>>> {
+) -> io::Result<Option<crate::write_gate::InUse>> {
     let file = file.try_clone()?;
-    let in_use = Arc::new(());
+    let in_use = crate::write_gate::InUse::default();
     let mut released = Vec::new();
     {
         let mut registry = registry();

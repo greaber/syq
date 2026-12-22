@@ -1,4 +1,8 @@
 //! Cancel every S3 request and streaming response.
+use aws_sdk_s3::{
+    error::SdkError,
+    operation::abort_multipart_upload::{AbortMultipartUploadError, AbortMultipartUploadOutput},
+};
 use aws_smithy_runtime_api::client::{
     http::{
         http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
@@ -30,12 +34,36 @@ struct State {
 /// does not answer.
 pub(super) const ABORT_GRACE: Duration = Duration::from_secs(5);
 
-/// Whether `request` aborts a multipart upload: S3 has no other `DELETE`
-/// that names an upload.
-fn aborts_upload(request: &HttpRequest) -> bool {
-    request.method() == "DELETE"
-        && url::Url::parse(request.uri())
-            .is_ok_and(|url| url.query_pairs().any(|(key, _)| key == "uploadId"))
+/// The longest that the SDK waits between two attempts: its own longest backoff,
+/// and five seconds more if the server asks for them. The limit it sets for
+/// loading credentials is longer, at least twice the time a connection may take.
+const LONGEST_BACKOFF: Duration = Duration::from_secs(25);
+
+tokio::task_local! {
+    /// Present while the current task aborts a multipart upload.
+    static ABORTING: ();
+}
+
+/// Abort multipart upload `id` of `key`. Cancellation ends all other requests
+/// and their waits at once, but leaves this one `ABORT_GRACE`.
+pub(super) fn abort_upload(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    id: &str,
+) -> impl Future<Output = Result<AbortMultipartUploadOutput, SdkError<AbortMultipartUploadError>>> {
+    let abort = client
+        .abort_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(id)
+        .send();
+    ABORTING.scope((), abort)
+}
+
+/// How long the current task's request may go on after cancellation, if at all.
+fn grace() -> Option<Duration> {
+    ABORTING.try_with(|()| ABORT_GRACE).ok()
 }
 
 #[derive(Debug, Default)]
@@ -103,9 +131,8 @@ impl Cancellation {
         body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
     ) -> HttpConnectorFuture {
-        let grace = aborts_upload(&request).then_some(ABORT_GRACE);
         let request = send(request);
-        let mut stop: Stop = Box::pin(self.clone().stopped(grace));
+        let mut stop: Stop = Box::pin(self.clone().stopped(grace()));
         HttpConnectorFuture::new(async move {
             let header_wait = async {
                 match header_timeout {
@@ -185,19 +212,24 @@ impl HttpConnector for Connector {
 /// The SDK's sleeps, such as its retry backoff, for a client this cancels.
 /// A request that was refused may be sent again before or after that time,
 /// when its turn comes.
-/// After cancellation none lasts past the abort grace, so an abort that the
-/// server asks to retry later cannot hold up cancellation; its next attempt
-/// is then refused.
+/// Cancellation ends them, and the next attempt is then refused at once. Only
+/// an abort still waits as long as it should, but not past its grace, so one
+/// that the server asks to retry later cannot hold up cancellation.
+/// Credentials that are being loaded get the grace as well: all requests share
+/// them, so an abort may need them, and any other would load them again.
 #[derive(Debug)]
 pub(in crate::s3) struct Sleep(pub Arc<Cancellation>);
 impl aws_sdk_s3::config::AsyncSleep for Sleep {
     fn sleep(&self, duration: Duration) -> aws_sdk_s3::config::Sleep {
-        let stopped = self.0.clone().stopped(Some(ABORT_GRACE));
+        let loads_credentials = duration > LONGEST_BACKOFF;
+        let grace = loads_credentials.then_some(ABORT_GRACE).or_else(grace);
+        let stopped = self.0.clone().stopped(grace);
         let sleep = super::tuning::back_off(duration);
         aws_sdk_s3::config::Sleep::new(async move {
             tokio::select! {
-                () = sleep => {}
+                biased;
                 () = stopped => {}
+                () = sleep => {}
             }
         })
     }

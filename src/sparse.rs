@@ -7,6 +7,11 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
 };
 
+#[cfg(target_os = "macos")]
+mod growth;
+#[cfg(target_os = "macos")]
+pub(crate) use growth::Growth;
+
 /// Smallest read length worth probing with `SEEK_DATA`/`SEEK_HOLE`.
 pub(crate) const MIN_SPARSE_PROBE_BYTES: u64 = 4096;
 /// Maximum number of data spans on the wire and in the source read plan.
@@ -254,68 +259,148 @@ impl HoleWrite {
         Self::WriteZeros
     }
 
-    /// Return the bytes filled with writes, excluding allocated or punched gaps.
-    pub(crate) fn writer(self, file: &File) -> impl FnMut(u64, u64) -> io::Result<u64> + '_ {
-        #[cfg(target_os = "linux")]
-        let mut remainder = XFS_TRANSITION / 2;
-        move |offset, len| {
+    pub(crate) fn writer(self, file: &File) -> RangeWriter<'_> {
+        RangeWriter {
+            file,
+            mode: self,
             #[cfg(target_os = "linux")]
-            if matches!(self, Self::AllocateZeros { xfs: true })
-                && xfs_write_zeros(len, &mut remainder)
-            {
-                return write_hole_at(file, offset, len, Self::WriteZeros);
-            }
-            write_hole_at(file, offset, len, self)
+            remainder: XFS_TRANSITION / 2,
+            #[cfg(target_os = "macos")]
+            pending: None,
+            #[cfg(target_os = "macos")]
+            old_len: None,
+            #[cfg(target_os = "macos")]
+            growth: None,
         }
     }
 }
 
-fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<u64> {
-    let end = offset
-        .checked_add(len)
-        .filter(|end| *end <= i64::MAX as u64)
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
-    if len == 0 {
-        return Ok(0);
-    }
-    let zeros = || write_zeros_at(file, offset, len).map(|()| len);
-    match mode {
-        HoleWrite::WriteZeros => return zeros(),
-        #[cfg(target_os = "linux")]
-        HoleWrite::AllocateZeros { .. } => {
-            // ZERO_RANGE allocates holes, clears old in-place bytes, and grows
-            // EOF if needed. Ordinary preallocation alone cannot clear data.
-            return match crate::fsops::fallocate_at(
-                file,
-                libc::FALLOC_FL_ZERO_RANGE,
-                offset as i64,
-                len as i64,
-            ) {
-                Err(e) if extent_unsupported(&e) => zeros(),
-                result => result.map(|()| 0),
-            };
+/// One ordered request, including both its wire gaps and its scanned extents.
+pub(crate) struct RangeWriter<'a> {
+    file: &'a File,
+    mode: HoleWrite,
+    #[cfg(target_os = "linux")]
+    remainder: u64,
+    #[cfg(target_os = "macos")]
+    pending: Option<std::ops::Range<u64>>,
+    #[cfg(target_os = "macos")]
+    old_len: Option<u64>,
+    #[cfg(target_os = "macos")]
+    growth: Option<(&'a Growth, u64)>,
+}
+
+impl RangeWriter<'_> {
+    /// Clear old bytes before writing past them. On macOS even a trailing
+    /// hole beyond EOF must be punched, both for delayed allocation and
+    /// to propagate an error if the volume doesn't support sparse files.
+    fn clear(&mut self, start: u64, end: u64) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.old_len.is_none() {
+            self.old_len = Some(self.file.metadata()?.len());
         }
-        HoleWrite::Punch => {}
+        punch(self.file, start, end - start)?;
+        #[cfg(target_os = "macos")]
+        {
+            // Adjacent holes can come from several all-zero extents.
+            // Remember only blocks we have actually cleared.
+            match &mut self.pending {
+                Some(range) if range.end == start => range.end = end,
+                _ => self.pending = Some(start..end),
+            }
+        }
+        Ok(())
     }
-    let block = block_size(file)?;
-    let aligned_start = offset
-        .checked_next_multiple_of(block)
-        .unwrap_or(end)
-        .min(end);
-    let aligned_end = end - (end % block);
-    if aligned_end <= aligned_start {
-        return zeros();
+
+    /// APFS can allocate the preceding hole even if a write at or beyond
+    /// EOF only partly succeeds. Try to release it before returning.
+    fn finish_write(&mut self, result: io::Result<()>) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let pending = self.take_pending();
+            // Always attempt cleanup, preserving any original write error.
+            if let Some((growth, generation)) = self.growth {
+                return result.and(growth.after_write(self.file, generation, pending));
+            }
+            if let Some(range) = pending {
+                return result.and(punch(self.file, range.start, range.end - range.start));
+            }
+        }
+        result
     }
-    if aligned_start > offset {
-        write_zeros_at(file, offset, aligned_start - offset)?;
+
+    #[cfg(target_os = "macos")]
+    fn take_pending(&mut self) -> Option<std::ops::Range<u64>> {
+        self.pending
+            .take()
+            .filter(|hole| self.old_len.is_some_and(|len| hole.end >= len))
     }
-    if aligned_start < punch_limit(file)? {
-        punch(file, aligned_start, aligned_end - aligned_start)?;
+
+    /// Return the bytes filled with writes, excluding allocated or punched gaps.
+    pub(crate) fn gap(&mut self, offset: u64, len: u64) -> io::Result<u64> {
+        let file = self.file;
+        let end = offset
+            .checked_add(len)
+            .filter(|end| *end <= i64::MAX as u64)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
+        if len == 0 {
+            return Ok(0);
+        }
+        #[cfg(target_os = "linux")]
+        let zeros = || write_zeros_at(file, offset, len).map(|()| len);
+        match self.mode {
+            HoleWrite::WriteZeros => {
+                self.finish_write(write_zeros_at(file, offset, len))?;
+                return Ok(len);
+            }
+            #[cfg(target_os = "linux")]
+            HoleWrite::AllocateZeros { xfs } => {
+                if xfs && xfs_write_zeros(len, &mut self.remainder) {
+                    return zeros();
+                }
+                // ZERO_RANGE allocates holes, clears old in-place bytes, and grows
+                // EOF if needed. Ordinary preallocation alone cannot clear data.
+                return match crate::fsops::fallocate_at(
+                    file,
+                    libc::FALLOC_FL_ZERO_RANGE,
+                    offset as i64,
+                    len as i64,
+                ) {
+                    Err(e) if extent_unsupported(&e) => zeros(),
+                    result => result.map(|()| 0),
+                };
+            }
+            HoleWrite::Punch => {}
+        }
+        let block = block_size(file)?;
+        let aligned_start = offset
+            .checked_next_multiple_of(block)
+            .unwrap_or(end)
+            .min(end);
+        let aligned_end = end - (end % block);
+        if aligned_end <= aligned_start {
+            self.finish_write(write_zeros_at(file, offset, len))?;
+            return Ok(len);
+        }
+        if aligned_start > offset {
+            self.finish_write(write_zeros_at(file, offset, aligned_start - offset))?;
+        }
+        if aligned_start < punch_limit(file)? {
+            self.clear(aligned_start, aligned_end)?;
+        }
+        if end > aligned_end {
+            self.finish_write(write_zeros_at(file, aligned_end, end - aligned_end))?;
+        }
+        Ok(len - (aligned_end - aligned_start))
     }
-    if end > aligned_end {
-        write_zeros_at(file, aligned_end, end - aligned_end)?;
+
+    pub(crate) fn write_plan(&mut self, plan: &Planned<'_>) -> io::Result<u64> {
+        let file = self.file;
+        plan.apply_with(self, |data, offset| file.write_all_at(data, offset))
     }
-    Ok(len - (aligned_end - aligned_start))
+
+    pub(crate) fn write_data(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
+        self.finish_write(self.file.write_all_at(data, offset))
+    }
 }
 
 /// `clear_existing` is false only for a newly created or truncated output. Old
@@ -327,6 +412,26 @@ pub(crate) fn write_at(
     clear_existing: bool,
 ) -> io::Result<()> {
     plan(file, data, offset, clear_existing)?.apply(file)
+}
+
+/// A private, sequential stream has only one possible gap to carry
+/// between pieces. Even if the prefix is extended with set_len, APFS
+/// can allocate its trailing hole when the next piece writes data.
+#[cfg(target_os = "macos")]
+pub(crate) fn append_piece(
+    file: &File,
+    data: &[u8],
+    offset: u64,
+    trailing: &mut Option<std::ops::Range<u64>>,
+) -> io::Result<()> {
+    let plan = plan(file, data, offset, false)?;
+    file.set_len(offset + data.len() as u64)?;
+    let mut writer = HoleWrite::Punch.writer(file);
+    writer.old_len = Some(offset);
+    writer.pending = trailing.take();
+    writer.write_plan(&plan)?;
+    *trailing = writer.take_pending();
+    Ok(())
 }
 
 /// One sparse write, planned: the requests that store `data` at `offset`,
@@ -406,18 +511,18 @@ impl Planned<'_> {
     }
 
     pub(crate) fn apply_counted(&self, file: &File) -> io::Result<u64> {
-        self.apply_with(file, |data, offset| file.write_all_at(data, offset))
+        HoleWrite::Punch.writer(file).write_plan(self)
     }
 
     fn apply_with(
         &self,
-        file: &File,
+        writer: &mut RangeWriter<'_>,
         write: impl Fn(&[u8], u64) -> io::Result<()>,
     ) -> io::Result<u64> {
         // Ranges do not overlap and the output can only grow during the
         // writes. One length check covers all holes in this request.
         let limit = if self.requests.iter().any(|r| matches!(r, Request::Punch(_))) {
-            punch_limit(file)?
+            punch_limit(writer.file)?
         } else {
             0
         };
@@ -425,13 +530,14 @@ impl Planned<'_> {
         for request in &self.requests {
             match request {
                 Request::Write(range) => {
-                    write(&self.data[range.clone()], self.offset + range.start as u64)?;
+                    let result = write(&self.data[range.clone()], self.offset + range.start as u64);
+                    writer.finish_write(result)?;
                     written += range.len() as u64;
                 }
                 Request::Punch(range) => {
                     let offset = self.offset + range.start as u64;
                     if offset < limit {
-                        punch(file, offset, range.len() as u64)?;
+                        writer.clear(offset, offset + range.len() as u64)?;
                     }
                 }
             }
@@ -515,6 +621,30 @@ fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<u64> {
+        mode.writer(file).gap(offset, len)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sparse_prefix_keeps_its_received_length_across_zero_pieces() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let path = directory.path().join("prefix");
+        let file = File::create(&path).unwrap();
+        let mut trailing = None;
+        let mut expected = Vec::new();
+        let mut first = vec![0; 1 << 20];
+        first[..4].copy_from_slice(b"head");
+        for piece in [&first[..], &vec![0; 1 << 20], b"tail"] {
+            append_piece(&file, piece, expected.len() as u64, &mut trailing).unwrap();
+            expected.extend_from_slice(piece);
+            assert_eq!(file.metadata().unwrap().len(), expected.len() as u64);
+        }
+        file.sync_all().unwrap();
+        assert!(file.metadata().unwrap().blocks() * 512 < expected.len() as u64 / 4);
+        assert!(std::fs::read(path).unwrap() == expected);
+    }
 
     #[test]
     fn unaligned_sparse_updates_clear_old_bytes_without_touching_neighbors() {
@@ -634,7 +764,7 @@ mod tests {
             [Request::Write(_), Request::Punch(_)]
         ));
         let error = planned
-            .apply_with(&file, |_, _| {
+            .apply_with(&mut HoleWrite::Punch.writer(&file), |_, _| {
                 Err(io::Error::from_raw_os_error(libc::ENOSPC))
             })
             .unwrap_err();
@@ -680,6 +810,83 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read(path).unwrap(), [1; 4096]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_later_write_failure_does_not_leave_an_earlier_gap_allocated() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = File::create(&path).unwrap();
+        let block = block_size(&file).unwrap();
+        let mut writer = HoleWrite::Punch.writer(&file);
+        file.write_all_at(b"head", 0).unwrap();
+        let first = 2 << 20;
+        writer.gap(4, first - 4).unwrap();
+        let data = vec![1; block as usize];
+        let earlier = plan(&file, &data, first, true).unwrap();
+        writer.write_plan(&earlier).unwrap();
+        let second = first * 2;
+        writer.gap(first + block, second - first - block).unwrap();
+        let later = plan(&file, b"tail", second, true).unwrap();
+        let error = later
+            .apply_with(&mut writer, |_, _| {
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        file.sync_all().unwrap();
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.len(), first + block);
+        assert!(meta.blocks() * 512 < meta.len() / 4);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"head");
+        assert!(bytes[4..first as usize].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[first as usize..], data);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_partial_write_failure_releases_the_preceding_gap() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = File::create(&path).unwrap();
+        file.write_all_at(b"head", 0).unwrap();
+        let end = 2 << 20;
+        let mut writer = HoleWrite::Punch.writer(&file);
+        writer.gap(4, end - 4).unwrap();
+        let block = block_size(&file).unwrap() as usize;
+        let data = vec![1; block * 2];
+        let error = plan(&file, &data, end, true)
+            .unwrap()
+            .apply_with(&mut writer, |bytes, offset| {
+                file.write_all_at(&bytes[..block], offset)?;
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        file.sync_all().unwrap();
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.len(), end + block as u64);
+        assert!(meta.blocks() * 512 < meta.len() / 4);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"head");
+        assert!(bytes[4..end as usize].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[end as usize..], &data[..block]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_trailing_hole_still_reports_a_refused_punch_past_eof() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"head").unwrap();
+        // A read-only descriptor rejects the punch even on APFS.
+        let file = File::open(&path).unwrap();
+        let block = block_size(&file).unwrap();
+        assert!(write_at(&file, &vec![0; block as usize], block, true).is_err());
+        assert!(write_hole_at(&file, block, block, HoleWrite::Punch).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"head");
     }
 
     #[test]
@@ -984,7 +1191,7 @@ mod tests {
             .write(true)
             .open(directory.path().join("gaps"))
             .unwrap();
-        let mut write_gap = HoleWrite::dense(&file).writer(&file);
+        let mut writer = HoleWrite::dense(&file).writer(&file);
         for size in [
             ZEROS.len() - 1,
             ZEROS.len(),
@@ -997,12 +1204,12 @@ mod tests {
                 let mut expected = vec![0x5a; start + size + 8];
                 set_len(&file, 0).unwrap();
                 file.write_all_at(&expected, 0).unwrap();
-                write_gap(start as u64, size as u64).unwrap();
+                writer.gap(start as u64, size as u64).unwrap();
                 expected[start..start + size].fill(0);
                 assert!(std::fs::read(directory.path().join("gaps")).unwrap() == expected);
 
                 set_len(&file, start as u64).unwrap();
-                write_gap(start as u64, size as u64).unwrap();
+                writer.gap(start as u64, size as u64).unwrap();
                 expected.truncate(start + size);
                 assert!(std::fs::read(directory.path().join("gaps")).unwrap() == expected);
             }

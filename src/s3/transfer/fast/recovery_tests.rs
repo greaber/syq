@@ -955,6 +955,48 @@ async fn response_read_errors_are_distinct_from_file_and_request_errors() {
     assert_eq!(classify(error), ("usage", "no", Some("invalid_input")));
 }
 
+/// A range waits before it is requested again, but not once the copy is
+/// cancelled.
+#[tokio::test(start_paused = true)]
+async fn cancellation_ends_the_wait_before_a_range_is_requested_again() {
+    #[derive(Debug, Clone)]
+    struct Busy;
+    impl HttpConnector for Busy {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let mut response = HttpResponse::new(503.try_into().unwrap(), SdkBody::empty());
+            response.headers_mut().insert("retry-after", "20");
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+    let object = Object {
+        key: "object".into(),
+        size: SIZE as u64,
+        etag: "fixture".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    let dir = crate::test_support::tempdir().unwrap();
+    let file = Arc::new(std::fs::File::create_new(dir.path().join("object")).unwrap());
+    file.set_len(SIZE as u64).unwrap();
+    let output = writer::Writer::with_readback(file, SIZE as u64, false).unwrap();
+    let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "3"]);
+    engine.client = crate::s3::client::throttling_tests::client(Busy);
+    let range =
+        engine.download_fast_range(&object, &output, 0, SIZE as u64, None, None, None, None);
+    tokio::pin!(range);
+    let waited = tokio::time::timeout(Duration::from_secs(10), &mut range).await;
+    assert!(waited.is_err());
+    let cancelled = Instant::now();
+    engine
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    engine.cancel_wake.notify_waiters();
+    assert!(range.await.is_err());
+    assert_eq!(cancelled.elapsed(), Duration::ZERO);
+}
+
 /// A GET that fails in a way no resend can fix, such as an expired storage
 /// authorization, ends at once; a reset connection is still retried.
 #[tokio::test(start_paused = true)]
