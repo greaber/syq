@@ -415,8 +415,10 @@ impl Planned<'_> {
         #[cfg(target_os = "macos")]
         {
             let end = self.offset + self.data.len() as u64;
-            if end > file.metadata()?.len() {
-                set_len(file, end)?;
+            if !self.data.is_empty() && end > file.metadata()?.len() {
+                // In-place ranges can now extend the file concurrently.
+                // As in write_hole_at, never truncate a later range.
+                file.write_all_at(&self.data[self.data.len() - 1..], end - 1)?;
             }
         }
         let mut written = 0;

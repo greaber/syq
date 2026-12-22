@@ -957,18 +957,18 @@ impl FsOps {
                     if looks_only {
                         return Ok(Preparation::default());
                     }
-                    ensure_copy_length(&held.file, size).with_context(|| {
-                        format!("resize confined file {}", target.label.display())
-                    })?;
+                    if held.created {
+                        ensure_copy_length(&held.file, size).with_context(|| {
+                            format!("resize confined file {}", target.label.display())
+                        })?;
+                    }
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
                     (held.file, held.in_use)
                 }
-                Some(InplaceOutput::Updated(file, in_use)) => {
-                    ensure_copy_length(&file, size).with_context(|| {
-                        format!("resize confined file {}", target.label.display())
-                    })?;
-                    (file, in_use)
-                }
+                // Prepare can run ahead of another file's failure. Keep the
+                // old bytes and length until writes arrive. The declared
+                // size still bounds every range, including on a retry.
+                Some(InplaceOutput::Updated(file, in_use)) => (file, in_use),
                 Some(InplaceOutput::Created {
                     file,
                     in_use,
@@ -1962,8 +1962,7 @@ impl FsOps {
         self.uncache_rooted(&destination_root, &target.relative);
         let (mut target_relative, mut target_label) =
             (target.relative.clone(), target.label.clone());
-        // The bytes at the start of the output that hold old contents until
-        // the copy writes over them: an in-place file's, within its new length.
+        // Old bytes must be overwritten even where the source has holes.
         let mut old_len = 0;
         // Whether this copy created the file it writes in place, rather
         // than updating an existing one (`--in-place=update`).
@@ -2003,18 +2002,15 @@ impl FsOps {
                         target_label.display()
                     );
                 }
-                // Never empty the file before its new contents are written:
-                // a copy that fails part way, or a destination that refuses
-                // these writes, then leaves the earlier attempt's data
-                // rather than nothing. Only bytes past the new end go now,
-                // which also lets a clone of a shorter, unaligned source
-                // replace the rest.
-                if metadata.len() > size {
+                // Only shorten our own earlier creation here. A refused
+                // offload can still hand an existing file back to Prepare
+                // without ever having written to it.
+                if created_inplace && metadata.len() > size {
                     file.set_len(size).with_context(|| {
                         format!("shorten confined file {}", target_label.display())
                     })?;
                 }
-                old_len = metadata.len().min(size);
+                old_len = metadata.len();
             }
             file
         } else {
@@ -2089,12 +2085,38 @@ impl FsOps {
             && source_fs.file_system_type == destination_fs.file_system_type
             && (destination_fs.file_system_type == fs_caps::BTRFS_SUPER_MAGIC
                 || destination_fs.file_system_type == libc::OVERLAYFS_SUPER_MAGIC as u32);
+        // A partial last block can be cloned at EOF but not over the
+        // interior of a longer file. Share the complete blocks and write
+        // just the tail, leaving the old length until Finalize.
+        let clone_len = if !created_inplace && old_len > size {
+            // Use the source's I/O size as an alignment hint (including
+            // ZFS records). Bound the tail like the userspace copy buffer.
+            let block = source_metadata.blksize().clamp(1, 1 << 20);
+            size - size % block
+        } else {
+            size
+        };
         let cloned = (local_read_ahead || self.sparse || clone_before_pacing)
             && !userspace_fallback
-            && crate::local_copy::try_clone(&s, &d, size);
+            && clone_len > 0
+            && crate::local_copy::try_clone(&s, &d, clone_len);
+        if cloned && clone_len < size {
+            let mut tail = vec![0; (size - clone_len) as usize];
+            s.read_exact_at(&mut tail, clone_len)
+                .with_context(|| format!("read {}", source_label.display()))?;
+            if self.sparse {
+                crate::sparse::write_at(&d, &tail, clone_len, true)
+            } else {
+                d.write_all_at(&tail, clone_len)
+            }
+            .with_context(|| format!("write {}", target_label.display()))?;
+        }
         #[cfg(debug_assertions)]
-        if cloned && size > 0 {
-            record_test_event("SYQ_TEST_COPY_LOCAL_CLONES", format_args!("clone {size}"))?;
+        if cloned {
+            record_test_event(
+                "SYQ_TEST_COPY_LOCAL_CLONES",
+                format_args!("clone {clone_len}"),
+            )?;
         }
         userspace_fallback |= self.sparse && !cloned;
         // Keep server-side copies and successful clones intact. A buffered
@@ -2283,7 +2305,9 @@ impl FsOps {
                 prepared.advance_copy(size - remaining, prepare, nfs_read);
             }
             drop(prepared);
-            ensure_copy_length(&d, size)?;
+            if created_inplace {
+                ensure_copy_length(&d, size)?;
+            }
         }
         if let Some(p) = pace {
             p.finish(&d)?;
@@ -3531,20 +3555,11 @@ impl FsOps {
         expected: Option<&crate::hashing::ExpectedHashes>,
     ) -> Result<Option<(u64, u64)>> {
         if inplace {
-            // The descriptor Prepare opened carries the metadata read then,
-            // before the writes; the condition check, the metadata step and
-            // the identity use it instead of a read after the data, which an
-            // NFS client answers with a request. A file opened without that
-            // read is read as before.
             self.uncache_rooted(&target.root, &target.relative);
             let (file, opened, created) = (held.file, held.opened, held.created);
-            // The file is read at most once here. A fingerprint condition
-            // holds the file's ctime as it is now, after the writes, so that
-            // condition needs fresh metadata; every other condition, the
-            // final identity check and the
-            // reported identity are satisfied by the metadata read at the
-            // open, since writes change neither device nor inode. The
-            // metadata step uses the open-time read when there is one.
+            // Reuse a new file's creation metadata to save a stat on NFS.
+            // An existing file needs its current size and link count, and
+            // a fingerprint condition needs the ctime after the writes.
             // The copy created the file exclusively at its name, so a
             // condition that the name be free was met then.
             let condition = match condition {
@@ -3552,12 +3567,38 @@ impl FsOps {
                 condition => condition,
             };
             let fingerprint = matches!(condition, TargetCondition::MatchesFingerprint { .. });
-            let current = match &opened {
+            let mut current = match &opened {
                 Some(opened) if !fingerprint && created => opened.clone(),
                 _ => file.metadata()?,
             };
             require_open_target_known(&current, &target.label, condition)?;
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
+            // Only cut an existing file after its ranges and their write
+            // check succeeded. Sparse writes can also leave a trailing hole
+            // beyond EOF. Establish the final length before checking hashes
+            // and applying metadata, both through this same descriptor.
+            if !created && current.len() != held.declared {
+                anyhow::ensure!(
+                    current.len() > held.declared || self.sparse,
+                    "incomplete in-place write to {}",
+                    target.label.display()
+                );
+                anyhow::ensure!(
+                    current.nlink() == 1,
+                    "destination {} changed during update",
+                    target.label.display()
+                );
+                require_rooted_named_identity_known(
+                    &target.root,
+                    &target.relative,
+                    &target.label,
+                    &current,
+                    condition,
+                )?;
+                file.set_len(held.declared)
+                    .with_context(|| format!("resize confined file {}", target.label.display()))?;
+                current = file.metadata()?;
+            }
             if let Some(expected) = expected {
                 Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;
             }
