@@ -240,9 +240,11 @@ account. If an owner or group must match,
 The copy fails for that entry if the receiver can't apply it.
 
 For a local or SSH copy, `owner kept` means the receiver left the owner
-alone. `ownership unconfirmed` means syq can't tell from the reply whether
-the requested ownership took effect. That request alone doesn't count as a
-metadata update. A permissions change to the same entry still counts.
+alone. When syq marks ownership or a group change as unconfirmed, it can't
+tell from the reply whether the request took effect. That request alone
+doesn't count as a metadata update. A permissions change to the same entry
+still counts. Previews predict which files the receiver can update in place.
+If the receiver can't verify that it's safe, it replaces the file instead.
 
 By default, a new `--into` directory, and any missing directory above an
 `--into` or `--as` target, gets the mode `mkdir` would give it: `0777` limited

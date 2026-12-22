@@ -80,7 +80,11 @@ impl MetadataReport {
                 line.push_str(" (owner kept)");
             }
             if self.unconfirmed {
-                line.push_str(" (ownership unconfirmed)");
+                line.push_str(if self.owner_kept {
+                    " (group change unconfirmed)"
+                } else {
+                    " (ownership unconfirmed)"
+                });
             }
             line
         } else if self.owner_kept {
@@ -112,7 +116,7 @@ impl MetadataReport {
 
 /// A real permission or time change and a skipped owner can affect the same
 /// entry. Only the former contributes to the number of metadata updates.
-pub(super) fn ownership_notes(p: &Progress, preview: bool, parts: &mut Vec<String>) {
+pub(super) fn ownership_notes(p: &Progress, opts: &Opts, parts: &mut Vec<String>) {
     let kept = p.owners_kept.load(Relaxed);
     if kept > 0 {
         parts.push(format!(
@@ -122,10 +126,11 @@ pub(super) fn ownership_notes(p: &Progress, preview: bool, parts: &mut Vec<Strin
     }
     let unknown = p.metadata_unconfirmed.load(Relaxed);
     if unknown > 0 {
-        let what = if preview {
-            "ownership subject to permissions"
-        } else {
-            "ownership unconfirmed"
+        let what = match (opts.dry_run, opts.dst_remote) {
+            (true, true) => "ownership subject to permissions",
+            (true, false) => "group change subject to permissions",
+            (false, true) => "ownership unconfirmed",
+            (false, false) => "group change unconfirmed",
         };
         parts.push(format!(
             "{what} on {}",

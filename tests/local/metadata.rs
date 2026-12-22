@@ -2693,6 +2693,12 @@ fn an_unprivileged_owner_request_is_not_a_confirmed_update() {
     ] {
         let text = copy(extra);
         assert!(text.contains("owner kept on 1 entry"), "{text}");
+        if !extra.contains(&"-n") && fs::metadata(&dst).unwrap().gid() != src.gid() {
+            assert!(
+                text.contains("group change unconfirmed on 1 entry"),
+                "{text}"
+            );
+        }
         assert!(
             !text.contains("updated metadata") && !text.contains("metadata-only entry"),
             "{text}"

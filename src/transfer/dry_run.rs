@@ -168,7 +168,7 @@ pub(super) fn print_dry_run_summary(
         }
     }
     let mut notes = Vec::new();
-    metadata_report::ownership_notes(progress, true, &mut notes);
+    metadata_report::ownership_notes(progress, opts, &mut notes);
     for note in notes {
         crate::output::human_stdout!("  {note}");
     }
