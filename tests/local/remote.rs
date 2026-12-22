@@ -1645,13 +1645,20 @@ fn single_ssh_download_shares_whole_files_but_keeps_matching_blocks() {
 #[cfg(debug_assertions)]
 #[test]
 fn single_ssh_download_rechecks_before_publishing_or_retrying() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use Target::*;
 
-    for (existing, shrink, fail_read) in [
-        (true, false, false),
-        (true, true, false),
-        (false, true, false),
-        (true, false, true),
+    enum Target {
+        Regular,
+        Link,
+        Missing,
+    }
+    for (target, shrink, fail_read) in [
+        (Regular, false, false),
+        (Regular, true, false),
+        (Missing, true, false),
+        (Regular, false, true),
+        (Link, false, false),
     ] {
         let t = Tmp::new();
         let src = t.path("src/file");
@@ -1660,7 +1667,10 @@ fn single_ssh_download_rechecks_before_publishing_or_retrying() {
         write(&src, &data);
         set_mtime(&src, 1_700_000_000);
         write(&t.path("dst/other"), b"keep");
-        if existing {
+        if matches!(target, Link) {
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+            symlink("other", &dst).unwrap();
+        } else if matches!(target, Regular) {
             write(&dst, &vec![3; data.len()]);
             set_mtime(&dst, 1_600_000_000);
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).unwrap();
@@ -1675,7 +1685,11 @@ fn single_ssh_download_rechecks_before_publishing_or_retrying() {
             .arg(env!("CARGO_BIN_EXE_syq"))
             .args(["-rt", "--syq-no-tcp", "--no-progress"])
             .arg(format!("host:{}", src.display()))
-            .arg(if existing { dst.clone() } else { t.path("dst") })
+            .arg(if matches!(target, Regular) {
+                dst.clone()
+            } else {
+                t.path("dst")
+            })
             .env("SYQ_TUNING_CACHE", "")
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
@@ -1693,7 +1707,13 @@ fn single_ssh_download_rechecks_before_publishing_or_retrying() {
         let partials = partial_files(&t.path("dst"));
         assert_eq!(partials.len(), 1);
         assert_eq!(mode(&partials[0]), 0o600);
-        if existing {
+        if matches!(target, Link) {
+            // A regular file appearing after the scan must not grant
+            // other users access to the private replacement.
+            write(&t.path("new"), b"public");
+            fs::set_permissions(t.path("new"), fs::Permissions::from_mode(0o644)).unwrap();
+            fs::rename(t.path("new"), &dst).unwrap();
+        } else if matches!(target, Regular) {
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
         }
         if shrink {
@@ -1718,9 +1738,10 @@ fn single_ssh_download_rechecks_before_publishing_or_retrying() {
             assert!(read(&dst) == read(&src));
             assert!(partial_files(&t.path("dst")).is_empty());
         }
-        if existing {
+        if !matches!(target, Missing) {
             assert_eq!(mode(&dst), 0o600);
         }
+        assert_eq!(read(&t.path("dst/other")), b"keep");
     }
 }
 

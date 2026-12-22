@@ -621,10 +621,10 @@ pub struct Opts {
 
 impl Opts {
     /// One file left after scanning an existing tree. Below two minimum
-    /// shares, another login cannot steal work. The first two channels
-    /// can already use the control login, so give both a share of a
-    /// whole download once it exceeds one minimum. Leave plans needing
-    /// additional logins to the normal scheduler.
+    /// shares, another login cannot steal work. The first two workers
+    /// can normally share the control login, so give both a share of a
+    /// whole download once it exceeds one minimum. Leave larger plans
+    /// to the normal scheduler.
     fn ssh_update_workers(&self, sched: &Sched, limit: usize, size: u64) -> usize {
         if size <= sched.min_split || (!self.src_remote && size / sched.min_split < 2) {
             sched.defer_spare_until_ranges();

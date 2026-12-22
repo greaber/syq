@@ -1989,6 +1989,7 @@ impl Worker {
             }
             let final_is_file = final_entry.as_ref().is_some_and(|f| f.kind() == Kind::File);
             let split = job.attempt == 0
+                && (!reuse_blocks || !final_is_file)
                 && size > self.sched.min_split
                 && opts.ssh_channels.split_download.load(Relaxed);
             let full = || {
@@ -1997,7 +1998,8 @@ impl Worker {
                 } else if split {
                     // This is a whole download, with no partial or blocks
                     // to reuse. Split once, before either channel can read.
-                    let middle = (size / 2).div_ceil(opts.block) * opts.block;
+                    // Give any trailing partial block to the second half.
+                    let middle = (size / opts.block).div_ceil(2) * opts.block;
                     vec![(0, middle), (middle, size)]
                 } else {
                     vec![(0, size)]
@@ -3916,7 +3918,7 @@ impl Worker {
             // A replacement patch with no seed looks up the current
             // destination mode when publishing. Preserve that lookup if
             // we delivered the same data in two ranges instead.
-            scanned: if job.dst_entry.is_some()
+            scanned: if matches!(job.scanned, crate::proto::ScannedDestination::File(_))
                 && self.opts.ssh_channels.split_download.load(Relaxed)
             {
                 crate::proto::ScannedDestination::Unknown
