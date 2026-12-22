@@ -520,6 +520,25 @@ fn held_contents_shorter_than_a_chunk_do_not_use_the_pool() {
     );
 }
 
+/// A copy that has ended waits for one read of each part at most, however
+/// large the parts are.
+#[test]
+fn hashing_asks_before_each_read_whether_to_go_on() {
+    use std::cell::Cell;
+    let temp = crate::test_support::tempdir().unwrap();
+    let opened = opened(temp.path(), &patterned(4 * CHUNK));
+    let (asked, read) = (Cell::new(0), Cell::new(0));
+    let go_on = || {
+        asked.set(asked.get() + 1);
+        anyhow::ensure!(asked.get() < 3, "stopped");
+        Ok(())
+    };
+    let each = |bytes: &[u8]| read.set(read.get() + bytes.len());
+    let error = opened.scan(0, 4 * CHUNK as u64, go_on, each).unwrap_err();
+    assert_eq!(error.to_string(), "stopped");
+    assert_eq!(read.get(), 2 * CHUNK);
+}
+
 /// Content-MD5 reads the range through the opened file and fails once the
 /// source no longer matches what was selected.
 #[test]
@@ -530,7 +549,9 @@ fn content_md5_reads_the_opened_range_and_checks_the_source() {
     let opened = opened(temp.path(), &data);
     let range = CHUNK + 3..data.len();
     assert_eq!(
-        opened.md5(range.start as u64, range.len() as u64).unwrap(),
+        opened
+            .md5(range.start as u64, range.len() as u64, || Ok(()))
+            .unwrap(),
         crate::s3::checksum::Algorithm::Md5
             .digest(&data[range.clone()])
             .unwrap()
@@ -542,7 +563,7 @@ fn content_md5_reads_the_opened_range_and_checks_the_source() {
         .write_all_at(b"changed", 0)
         .unwrap();
     let error = opened
-        .md5(range.start as u64, range.len() as u64)
+        .md5(range.start as u64, range.len() as u64, || Ok(()))
         .unwrap_err();
     assert!(error.is::<crate::s3::local::SourceChanged>(), "{error:#}");
 }

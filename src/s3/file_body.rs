@@ -140,16 +140,19 @@ impl Opened {
         })
     }
     /// Pass `length` bytes from `offset` to `each`, failing if the source no
-    /// longer matches what was selected once they are read.
+    /// longer matches what was selected once they are read. `go_on` can end this
+    /// before each read with an error.
     fn scan(
         &self,
         offset: u64,
         length: u64,
-        mut each: impl FnMut(&[u8]) -> anyhow::Result<()>,
+        go_on: impl Fn() -> anyhow::Result<()>,
+        mut each: impl FnMut(&[u8]),
     ) -> anyhow::Result<()> {
         let mut buffer = scratch();
         let mut done = 0;
         while done < length {
+            go_on()?;
             let n = buffer.len().min((length - done) as usize);
             self.file
                 .read_exact_at(&mut buffer[..n], offset + done)
@@ -157,22 +160,24 @@ impl Opened {
                     std::io::ErrorKind::UnexpectedEof => self.source.changed(),
                     _ => e.into(),
                 })?;
-            each(&buffer[..n])?;
+            each(&buffer[..n]);
             done += n as u64;
         }
         self.source.check(&self.file)
     }
     /// The Content-MD5 of `length` bytes from `offset`.
-    pub fn md5(&self, offset: u64, length: u64) -> anyhow::Result<String> {
+    pub fn md5(
+        &self,
+        offset: u64,
+        length: u64,
+        go_on: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<String> {
         let mut hash = super::checksum::Algorithm::Md5.hasher().unwrap();
-        self.scan(offset, length, |bytes| {
-            hash.update(bytes);
-            Ok(())
-        })?;
+        self.scan(offset, length, go_on, |bytes| hash.update(bytes))?;
         Ok(hash.finish())
     }
     /// The hash that a body of `length` bytes from `offset` would leave in its
-    /// [`SentHash`]. `go_on` can end the read early with an error.
+    /// [`SentHash`].
     pub fn blake3(
         &self,
         offset: u64,
@@ -180,10 +185,8 @@ impl Opened {
         go_on: impl Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<String> {
         let mut hash = blake3::Hasher::new();
-        self.scan(offset, length, |bytes| {
-            go_on()?;
+        self.scan(offset, length, go_on, |bytes| {
             hash.update(bytes);
-            Ok(())
         })?;
         Ok(hash.finalize().to_hex().to_string())
     }

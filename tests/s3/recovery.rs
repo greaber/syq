@@ -78,7 +78,8 @@ pub(super) fn serve_upload(
     }
     if fault == "recovery-upload-early" && method == "PUT" {
         // Accept a part that has hardly begun to arrive. Closing the socket
-        // at once could reset the connection before the answer is read.
+        // would reset the connection, maybe before the answer is read, so its
+        // test says when the copy has ended.
         reply(
             socket,
             200,
@@ -86,7 +87,11 @@ pub(super) fn serve_upload(
             b"",
             false,
         );
-        return thread::sleep(Duration::from_millis(500));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !gate.1.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        return;
     }
     let mut body = vec![0; length];
     socket.read_exact(&mut body).unwrap();
@@ -625,14 +630,16 @@ fn a_part_accepted_before_it_was_sent_fails_the_upload() {
     let server = Server::start("recovery-upload-early");
     // Far more than the sockets between them can hold.
     let source = std::fs::File::create(temp.path().join("source")).unwrap();
-    source.set_len(100 << 20).unwrap();
+    source.set_len(128 << 20).unwrap();
     let output = server
         .command_with_part_size(temp.path(), 0, false)
         .args(["--performance-tuning", "s3-part-size=64M"])
+        .args(["--resource-limits", "s3-requests=1"])
         .args(["--s3-endpoint", &server.address])
         .args(["source", "--to", "s3://bucket", "--as", "object"])
         .capture_output()
         .unwrap();
+    server.gate.1.store(true, Ordering::SeqCst);
     let text = output_text(&output);
     assert_eq!(output.status.code(), Some(23), "{text}");
     assert!(text.contains("before all of it was sent"), "{text}");

@@ -2189,7 +2189,7 @@ impl Engine {
                 .send(
                     async {
                         let body = request_payload(payload.as_ref(), &source).await?;
-                        content_md5(&body, 0, size).await
+                        content_md5(&body, 0, size, self.go_on(None)).await
                     },
                     |content_md5| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
@@ -2364,7 +2364,7 @@ impl Engine {
                         };
                         let (output, sent) = request
                             .send(
-                                content_md5(payload, offset, length),
+                                content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5| async move {
                                     self.check_cancelled()?;
                                     let sent = unread.then(super::file_body::SentHash::default);
@@ -2495,6 +2495,22 @@ impl Engine {
         }
         Ok(Outcome::Copied(size))
     }
+    /// Tells a long read of what this copy would send, for an upload of which
+    /// a part may have `failed`, whether it is still wanted.
+    fn go_on(
+        &self,
+        failed: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> impl Fn() -> Result<()> + Send + 'static {
+        let (cancelled, failed) = (self.cancelled.clone(), failed.cloned());
+        move || {
+            anyhow::ensure!(!cancelled.load(Relaxed), "S3 copy cancelled");
+            anyhow::ensure!(
+                !failed.as_ref().is_some_and(|failed| failed.load(Relaxed)),
+                "another part of this S3 upload failed"
+            );
+            Ok(())
+        }
+    }
     /// The hash of a part that an earlier run has sent, as the file has it now.
     async fn part_hash(
         &self,
@@ -2505,21 +2521,15 @@ impl Engine {
     ) -> Result<String> {
         static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PART_CHECKS);
         let turn = CHECKS.acquire().await?;
+        let go_on = self.go_on(Some(failed));
+        go_on()?;
         let Payload::File(opened) = request_payload(payload, source).await? else {
             bail!("a file sent in parts is not held in memory");
         };
-        let (cancelled, failed) = (self.cancelled.clone(), failed.clone());
         tokio::task::spawn_blocking(move || {
             // The read goes on if the copy no longer waits for it.
             let _turn = turn;
-            opened.blake3(offset, length, || {
-                anyhow::ensure!(!cancelled.load(Relaxed), "S3 copy cancelled");
-                anyhow::ensure!(
-                    !failed.load(Relaxed),
-                    "another part of this S3 upload failed"
-                );
-                Ok(())
-            })
+            opened.blake3(offset, length, go_on)
         })
         .await?
     }
@@ -5104,7 +5114,12 @@ fn upload_identity(
 
 /// Content-MD5 for a destination that requires upload checksums. Only such
 /// destinations pay for this separate read of a file not held in memory.
-async fn content_md5(payload: &Payload, offset: u64, length: u64) -> Result<String> {
+async fn content_md5(
+    payload: &Payload,
+    offset: u64,
+    length: u64,
+    go_on: impl Fn() -> Result<()> + Send + 'static,
+) -> Result<String> {
     let opened = match payload {
         Payload::Held(held) => {
             debug_assert_eq!((offset, length), (0, held.size()));
@@ -5114,7 +5129,7 @@ async fn content_md5(payload: &Payload, offset: u64, length: u64) -> Result<Stri
         }
         Payload::File(opened) => opened.clone(),
     };
-    tokio::task::spawn_blocking(move || opened.md5(offset, length)).await?
+    tokio::task::spawn_blocking(move || opened.md5(offset, length, go_on)).await?
 }
 
 fn hash_range(file: &File, offset: u64, length: u64, algorithm: HashAlgorithm) -> Result<String> {
@@ -5602,6 +5617,40 @@ mod tests {
         assert!(engine.tuning.retain_upload_file().is_none());
         drop(retained);
         assert!(engine.tuning.retain_upload_file().is_some());
+    }
+
+    /// Its storage may be slow, so a file is not opened for an upload that has
+    /// ended.
+    #[tokio::test]
+    async fn an_ended_upload_checks_no_more_parts() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("source");
+        std::fs::write(&path, b"selected").unwrap();
+        let engine = engine(&[
+            "cp",
+            path.to_str().unwrap(),
+            "--to",
+            "s3://bucket",
+            "--as",
+            "object",
+        ]);
+        let source = local::upload_plan(&engine.args)
+            .unwrap()
+            .sources
+            .pop()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let failed = Arc::default();
+        let check = || async {
+            let hash = engine.part_hash(None, &source, (0, 8), &failed).await;
+            hash.unwrap_err().to_string()
+        };
+        let missing = check().await;
+        assert!(missing.contains("source"), "{missing}");
+        failed.store(true, Relaxed);
+        assert_eq!(check().await, "another part of this S3 upload failed");
+        engine.cancelled.store(true, Relaxed);
+        assert_eq!(check().await, "S3 copy cancelled");
     }
 
     #[test]

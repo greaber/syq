@@ -193,9 +193,10 @@ syq cp --from s3://backups/backup/project notes.txt --into pulled -nv
 ```
 
 To check the whole upload, [`syq diff`](commands/diff.md) with
-`--compare hash` can use a digest stored with an object. Use
-`--compare hash,rehash` to read the current object bytes, which can incur
-download charges.
+`--compare hash` can use a hash stored with an object, and downloads objects
+[without one](integrity-checking.md#comparison), such as most large files. Use
+`--compare hash,rehash` to read the current bytes of every object. Downloads
+can incur charges.
 
 ```sh
 syq diff project --to s3://backups --into backup --compare hash,rehash
@@ -333,11 +334,11 @@ costs and require restoring an archived object first.
 Syq compares objects without downloading them. With `--compare size`, regular
 objects of the same size count as unchanged. With a digest such as
 `--compare hash` (BLAKE3), matching objects need a stored hash of that
-algorithm at both ends. Syq stores one with
-[large uploads](integrity-checking.md#comparison) only when you ask for it.
-For `--compare sha256`, matching full-object SHA-256 checksums from the
-provider also count. Otherwise syq copies the object again, or reports an error
-with `--if-exists=error-if-different`. Server-side copies do not support
+algorithm at both ends; large files that syq uploaded
+[may have none](integrity-checking.md#comparison). For `--compare sha256`,
+matching full-object SHA-256 checksums from the provider also count. Otherwise
+syq copies the object again, or reports an error with
+`--if-exists=error-if-different`. Server-side copies do not support
 `--hash-or-copy`, payload checks, or expected hashes.
 
 ### Large prefixes
