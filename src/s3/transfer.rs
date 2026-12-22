@@ -909,6 +909,9 @@ impl Engine {
                             }
                             error
                         });
+                        if matches!(result, Ok(Outcome::Skipped(_))) {
+                            engine.progress.bytes_skipped.fetch_add(job.size, Relaxed);
+                        }
                         engine.settle(
                             job.key.as_bytes(),
                             &job.path,
@@ -3872,10 +3875,10 @@ impl Engine {
                 .iter()
                 .any(|digest| digest.algorithm == HashAlgorithm::Blake3);
         let workers = self.part_workers();
-        let output = match super::writer::Writer::with_readback(
+        let output = match self.download_writer(
             file.clone(),
             object.size,
-            !part_size.is_multiple_of(4096)
+            !part_size.is_multiple_of(super::writer::direct_alignment())
                 || digests
                     .iter()
                     .any(|digest| !stream_blake3 || digest.algorithm != HashAlgorithm::Blake3),
@@ -4085,6 +4088,21 @@ impl Engine {
         state.clear()?;
         Ok(downloaded(object.size))
     }
+    fn download_writer(
+        &self,
+        file: Arc<std::fs::File>,
+        size: u64,
+        readback: bool,
+    ) -> Result<super::writer::Writer> {
+        let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        // A move removes the source next. Do not leave more of what is then
+        // the only copy unwritten than necessary.
+        Ok(if self.args.copy_policy.moving {
+            writer.without_page_cache()
+        } else {
+            writer
+        })
+    }
     fn download_digests(&self, metadata: &Metadata, expected: Option<&Digest>) -> Vec<Digest> {
         let mut digests = expected.cloned().into_iter().collect::<Vec<_>>();
         if self.args.hashing.transfer_integrity {
@@ -4284,8 +4302,7 @@ impl Engine {
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
         let mut cleanup = PartialCleanup::new(root, partial.clone(), identity);
-        let output =
-            super::writer::Writer::with_readback(file.clone(), object.size, digests.len() > 1)?;
+        let output = self.download_writer(file.clone(), object.size, digests.len() > 1)?;
         let copied = self
             .download_fast_range(
                 object,

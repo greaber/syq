@@ -288,7 +288,7 @@ fn request(before: u64, bytes: u64, piece: Piece, level: Pace, allowance: u64) -
     }
 }
 
-fn page_size() -> u64 {
+pub(crate) fn page_size() -> u64 {
     static PAGE: OnceLock<u64> = OnceLock::new();
     *PAGE.get_or_init(|| {
         // SAFETY: this reads a process-independent system parameter.
@@ -543,6 +543,18 @@ pub(crate) fn write_out(file: &File, offset: u64, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Any error that Linux has met while writing the file to the disk by itself
+/// and not reported yet. It reports one to whoever waits for any part.
+pub(crate) fn check_written(file: &File) -> io::Result<()> {
+    // SAFETY: the file stays open for the whole call.
+    match unsafe {
+        libc::sync_file_range(file.as_raw_fd(), 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
+    } {
+        0 => Ok(()),
+        _ => optional(Err(io::Error::last_os_error())),
+    }
+}
+
 fn release_pages(file: &File, offset: u64, len: u64) {
     // SAFETY: the descriptor stays open. Use this only on our own
     // unpublished stages. The kernel can ignore this advice.
@@ -561,6 +573,20 @@ mod tests {
     use super::*;
     use std::io::{Seek, Write};
     use std::os::fd::OwnedFd;
+
+    #[test]
+    fn a_range_is_written_out_and_checked_where_that_is_possible() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[1; 10_000]).unwrap();
+        write_out(&file, 0, 10_000).unwrap();
+        write_out(&file, 4096, 1).unwrap();
+        check_written(&file).unwrap();
+        // A pipe has nothing to write out, which is no disk error.
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let pipe = File::from(OwnedFd::from(writer));
+        write_out(&pipe, 0, 1).unwrap();
+        check_written(&pipe).unwrap();
+    }
 
     #[test]
     fn only_measured_linux_file_systems_are_paced() {

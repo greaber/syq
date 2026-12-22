@@ -109,6 +109,12 @@ impl DownloadSink<'_> {
     fn direct(&self, left: u64) -> bool {
         matches!(self, Self::Writer(writer) if writer.direct(left))
     }
+    fn range(&self) -> Option<writer::Counted> {
+        match self {
+            Self::Writer(writer) => writer.range(),
+            Self::Memory(_) => None,
+        }
+    }
     async fn write(&mut self, bytes: bytes::Bytes, offset: u64) -> Result<()> {
         match self {
             Self::Writer(writer) => writer.write(bytes, offset).await,
@@ -615,9 +621,11 @@ impl Engine {
             DownloadSink::Memory(_) => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
+        // The object can have grown since it was planned.
+        let left = |done| self.progress.bytes_left().max(object.size - offset - done);
         // Settled for all attempts. Direct writes need an alignment that an
         // interrupted buffered attempt can leave.
-        let direct = output.direct(self.progress.bytes_left());
+        let direct = output.direct(left(0));
         loop {
             self.check_cancelled()?;
             let unsent = attempt == 0 && initial.is_none();
@@ -723,6 +731,7 @@ impl Engine {
                         }
                     }
                 };
+                let _range = output.range();
                 if !direct {
                     let mut body = body;
                     loop {
@@ -798,7 +807,6 @@ impl Engine {
                     DownloadSink::Writer(writer) => *writer,
                     DownloadSink::Memory(_) => unreachable!("memory sink is never direct"),
                 };
-                let _range = writer.direct_range();
                 let mut body = body.into_async_read();
                 let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
@@ -829,7 +837,7 @@ impl Engine {
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
                     buffer = writer
-                        .write_block(buffer, offset + done, padded, self.progress.bytes_left())
+                        .write_block(buffer, offset + done, padded, left(done))
                         .await?;
                     done += want as u64;
                     observe(done, waited);

@@ -112,7 +112,8 @@ impl Capacity {
     }
 
     /// All the memory available now, if known. The startup sample stops at
-    /// what the estimates below can use.
+    /// what the estimates below can use, and does not see the limits of the
+    /// first version of cgroups.
     #[cfg(target_os = "linux")]
     pub(crate) fn available_memory() -> Option<u64> {
         linux::available_memory()
@@ -543,8 +544,21 @@ mod linux {
     }
 
     pub(super) fn available_memory() -> Option<u64> {
+        let membership = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        if in_old_memory_cgroup(&membership) {
+            return None;
+        }
         let (bytes, hierarchy) = resources();
         available_within(bytes, hierarchy)
+    }
+
+    /// Whether a memory controller of cgroup v1 can limit this process.
+    fn in_old_memory_cgroup(membership: &str) -> bool {
+        membership.lines().any(|line| {
+            let mut fields = line.splitn(3, ':').skip(1);
+            let controllers = fields.next().unwrap_or_default();
+            controllers.split(',').any(|name| name == "memory") && fields.next() != Some("/")
+        })
     }
 
     fn available_within(
@@ -695,6 +709,15 @@ mod linux {
         .unwrap();
         assert_eq!(available_within(host, hierarchy()), Some(1536));
         assert_eq!(available_within(Some(1000), hierarchy()), Some(1000));
+        for (membership, limited) in [
+            ("0::/user.slice", false),
+            ("4:memory:/\n0::/user.slice", false),
+            ("5:cpu,cpuacct:/a\n4:memory:/docker/1f\n0::/", true),
+            ("3:hugetlb,memory:/a:b", true),
+            ("3:name=memory:/a", false),
+        ] {
+            assert_eq!(in_old_memory_cgroup(membership), limited, "{membership}");
+        }
     }
 
     #[test]

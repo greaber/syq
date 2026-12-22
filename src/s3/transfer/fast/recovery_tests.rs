@@ -788,8 +788,8 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     output.finish().await.unwrap();
 }
 
-/// Other ranges finish while this one is under way, and it is retried before
-/// that. No block may be lost or written twice in different ways.
+/// Other ranges finish while this one is under way, before or after its
+/// connection breaks. Every block has to end up where the last attempt put it.
 #[tokio::test(start_paused = true)]
 async fn a_range_moves_to_the_page_cache_between_blocks_and_after_a_retry() {
     const MIB: usize = 1 << 20;
@@ -827,25 +827,6 @@ async fn a_range_moves_to_the_page_cache_between_blocks_and_after_a_retry() {
             &bytes[i * MIB..(i + 1) * MIB],
         ))
     };
-    let dir = crate::test_support::tempdir().unwrap();
-    let create = |name| Arc::new(std::fs::File::create_new(dir.path().join(name)).unwrap());
-    let size = bytes.len() as u64;
-    let output = writer::Writer::with_readback(create("cached"), size, false)
-        .unwrap()
-        .with_direct(create("direct"))
-        .with_cache_room(8 * MIB as u64);
-    let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "1"]);
-    engine
-        .progress
-        .bytes_total
-        .store(size + 10 * MIB as u64, Relaxed);
-    let retried = Arc::new(Mutex::new(Some(Steps(VecDeque::from([
-        block(0),
-        block(1),
-        Step::Others(engine.progress.clone()),
-        block(2),
-        block(3),
-    ])))));
     #[derive(Clone)]
     struct Retried(Arc<Mutex<Option<Steps>>>);
     impl std::fmt::Debug for Retried {
@@ -865,51 +846,82 @@ async fn a_range_moves_to_the_page_cache_between_blocks_and_after_a_retry() {
             HttpConnectorFuture::ready(Ok(response))
         }
     }
-    let connector = Retried(retried);
-    engine.client = Client::from_conf(
-        aws_sdk_s3::config::Builder::new()
-            .behavior_version_latest()
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                "test", "test", None, None, "fixture",
-            ))
-            .http_client(http_client_fn(move |_, _| {
-                SharedHttpConnector::new(connector.clone())
-            }))
-            .build(),
-    );
-    let object = Object {
-        key: "object".into(),
-        size,
-        etag: "fixture".into(),
-        version: None,
-        metadata: None,
-        checksums: Default::default(),
-        mtime: 0,
-    };
-    let first = Steps(VecDeque::from([block(0), Step::Fail]));
-    let hash = engine
-        .download_fast_range(
-            &object,
-            &output,
-            0,
+    for broken_after_the_move in [false, true] {
+        let dir = crate::test_support::tempdir().unwrap();
+        let create = |name| Arc::new(std::fs::File::create_new(dir.path().join(name)).unwrap());
+        let size = bytes.len() as u64;
+        let output = writer::Writer::with_readback(create("cached"), size, false)
+            .unwrap()
+            .with_direct(create("direct"))
+            .with_cache_room(8 * MIB as u64);
+        let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "1"]);
+        engine
+            .progress
+            .bytes_total
+            .store(size + 10 * MIB as u64, Relaxed);
+        let others = || Step::Others(engine.progress.clone());
+        let (first, retried) = if broken_after_the_move {
+            (
+                vec![block(0), others(), block(1), Step::Fail],
+                vec![block(0), block(1), block(2), block(3)],
+            )
+        } else {
+            (
+                vec![block(0), Step::Fail],
+                vec![block(0), block(1), others(), block(2), block(3)],
+            )
+        };
+        let connector = Retried(Arc::new(Mutex::new(Some(Steps(retried.into())))));
+        engine.client = Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "fixture",
+                ))
+                .http_client(http_client_fn(move |_, _| {
+                    SharedHttpConnector::new(connector.clone())
+                }))
+                .build(),
+        );
+        let object = Object {
+            key: "object".into(),
             size,
-            Some(ByteStream::new(SdkBody::from_body_1_x(first))),
-            None,
-            Some(HashAlgorithm::Blake3),
-            None,
-        )
-        .await
-        .unwrap();
-    output.finish().await.unwrap();
-    assert_eq!(
-        hash,
-        Digest::hash_bytes(HashAlgorithm::Blake3, &bytes).value
-    );
-    let read = |name| std::fs::read(dir.path().join(name)).unwrap();
-    let (direct, cached) = (read("direct"), read("cached"));
-    assert!(direct == bytes[..2 * MIB]);
-    assert!(cached[..2 * MIB].iter().all(|&b| b == 0) && cached[2 * MIB..] == bytes[2 * MIB..]);
+            etag: "fixture".into(),
+            version: None,
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 0,
+        };
+        let first = Steps(first.into());
+        let hash = engine
+            .download_fast_range(
+                &object,
+                &output,
+                0,
+                size,
+                Some(ByteStream::new(SdkBody::from_body_1_x(first))),
+                None,
+                Some(HashAlgorithm::Blake3),
+                None,
+            )
+            .await
+            .unwrap();
+        output.finish().await.unwrap();
+        assert_eq!(
+            hash,
+            Digest::hash_bytes(HashAlgorithm::Blake3, &bytes).value
+        );
+        let read = |name| std::fs::read(dir.path().join(name)).unwrap();
+        let (direct, cached) = (read("direct"), read("cached"));
+        let moved = if broken_after_the_move { MIB } else { 2 * MIB };
+        assert!(direct == bytes[..moved]);
+        if broken_after_the_move {
+            assert!(cached == bytes);
+        } else {
+            assert!(cached[..moved].iter().all(|&b| b == 0) && cached[moved..] == bytes[moved..]);
+        }
+    }
 }
 
 #[tokio::test]
