@@ -59,8 +59,6 @@ struct MarkerMetadata {
     update_source: Option<String>,
 }
 
-/// Only for reporting a requested marker time. Never use an earlier
-/// observation to decide what to write or which entry to change.
 #[derive(Clone, Copy)]
 struct DirectoryTime {
     identity: (u64, u64),
@@ -76,9 +74,19 @@ impl From<crate::rooted::RootMetadata> for DirectoryTime {
     }
 }
 
+impl DirectoryTime {
+    fn for_directory(&self, current: crate::rooted::RootMetadata) -> Option<(i64, u32)> {
+        (self.identity == (current.dev, current.ino)).then_some(self.mtime)
+    }
+}
+
 /// The directories of one download.
 struct Directories {
+    /// Only for reporting a requested marker time. A child write can
+    /// populate this even when no pruning took place.
     original_times: HashMap<Vec<u8>, OnceLock<Option<DirectoryTime>>>,
+    /// For --copy-if, only the parents of successful early deletions.
+    pruned_times: OnceLock<HashMap<Vec<u8>, DirectoryTime>>,
     /// Marker metadata, applied once the descendants are written.
     metadata: Mutex<Vec<MarkerMetadata>>,
     /// Planned directory markers. A marker's metadata reaches its directory
@@ -108,6 +116,7 @@ impl Directories {
         }
         Ok(Self {
             original_times,
+            pruned_times: OnceLock::new(),
             metadata: Mutex::new(Vec::new()),
             markers,
             created: Default::default(),
@@ -117,14 +126,19 @@ impl Directories {
     /// Reuse the directory lookup from the prune walk or the marker itself.
     /// Early pruning may be the first operation to change a directory.
     fn observe_time(&self, path: &[u8], current: crate::rooted::RootMetadata) -> (i64, u32) {
-        if let Some(first) = self.original_times.get(path) {
-            if let Some(saved) = first.get_or_init(|| Some(current.into())) {
-                if saved.identity == (current.dev, current.ino) {
-                    return saved.mtime;
-                }
-            }
-        }
-        (current.mtime, current.mtime_nsec)
+        self.original_times
+            .get(path)
+            .and_then(|first| first.get_or_init(|| Some(current.into())).as_ref())
+            .and_then(|saved| saved.for_directory(current))
+            .unwrap_or((current.mtime, current.mtime_nsec))
+    }
+
+    fn time_before_pruning(
+        &self,
+        path: &[u8],
+        current: crate::rooted::RootMetadata,
+    ) -> Option<(i64, u32)> {
+        self.pruned_times.get()?.get(path)?.for_directory(current)
     }
 
     /// A mapping or a concurrent job may write a child before its marker
@@ -3051,6 +3065,12 @@ impl Engine {
             let mut file = existing
                 .map(crate::expression::file_from_root)
                 .unwrap_or_default();
+            if let Some(time) = existing
+                .filter(|m| m.is_dir())
+                .and_then(|m| directories.time_before_pruning(path.as_bytes(), m))
+            {
+                file.mtime = Some(time);
+            }
             if file.kind == Some(crate::proto::Kind::Symlink) {
                 file.link_target = Some(root.read_link(&path)?.into());
             }
