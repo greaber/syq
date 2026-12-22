@@ -345,6 +345,11 @@ impl Worker {
         // Scheduler methods acquire its lock before inspecting range handles.
         let idx = handle.lock().unwrap().idx;
         let mut sizes = self.comparison_sizes();
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event(
+            "SYQ_TEST_COMPARISON_REQUESTS",
+            format_args!("{} {}", self.id, sizes.destination_requests),
+        )?;
         let mut flow = Flow::default();
         let result = self.compare_flow(job, handle, idx, &mut sizes, &mut flow, credited);
         if result.as_ref().is_err_and(|e| e.is::<RangeReplyMismatch>()) {

@@ -3313,6 +3313,35 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
 }
 
 #[test]
+fn shared_ssh_upload_needs_time_and_room_for_three_senders() {
+    use crate::resources::Capacity;
+
+    let plan = SshChannels::default();
+    let capacity = Capacity::default();
+    assert!(!plan.can_lend_control(60 << 20, capacity));
+    for (ms, size, expected) in [
+        (69, 60 << 20, false),
+        (70, (24 << 20) - 1, false),
+        (70, 24 << 20, true),
+        (90, (64 << 20) - 4096, true),
+        (90, 64 << 20, true),
+        (130, (64 << 20) + 4096, true),
+        (130, 96 << 20, true),
+        (130, (96 << 20) + 1, false),
+    ] {
+        let plan = SshChannels::default();
+        plan.setup
+            .set(std::time::Duration::from_millis(ms))
+            .unwrap();
+        assert_eq!(plan.can_lend_control(size, capacity), expected);
+        let mut narrow = capacity;
+        narrow.narrow_ssh_window = true;
+        assert!(!plan.can_lend_control(size, narrow));
+        assert!(!plan.can_lend_control(size, Capacity::estimate(320 << 20, u64::MAX)));
+    }
+}
+
+#[test]
 fn single_ssh_updates_only_reserve_work_for_downloads_that_can_share_it() {
     const MIB: u64 = 1 << 20;
     for (download, size, limit, initial, split_patch, reserved) in [

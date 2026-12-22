@@ -2370,14 +2370,14 @@ impl Sched {
     /// After probing a file: register its ranges. Returns the handle for the
     /// first range (already marked in flight) or None if nothing to transfer.
     pub fn ranges_ready(&self, idx: usize, ranges: Vec<(u64, u64)>) -> Option<RangeHandle> {
-        self.start_ranges(idx, ranges, false)
+        self.start_ranges(idx, ranges, None)
     }
 
     pub fn start_ranges(
         &self,
         idx: usize,
         mut ranges: Vec<(u64, u64)>,
-        balance_upload: bool,
+        upload_piece: Option<u64>,
     ) -> Option<RangeHandle> {
         let mut g = self.inner.lock().unwrap();
         g.probing -= 1;
@@ -2388,15 +2388,15 @@ impl Sched {
         // makes balanced stealing impossible.
         if workers > 1 && g.files.is_empty() && ranges.len() == 1 {
             let (start, end) = ranges[0];
-            // While independent SSH logins open, let the first workers
-            // refill their pipelines one block at a time. Bound the queue
-            // to 16 pieces per worker. Longer ranges can be stolen from
-            // normally once they contain two minimum shares.
-            let pieces = end.div_ceil(self.block);
-            if balance_upload && start == 0 && pieces <= 16 * workers {
+            // While SSH channels or independent logins open, let the first
+            // workers refill their pipelines. Count the senders, not the
+            // pieces, and bound the queue to 16 pieces per worker.
+            if let Some(piece) =
+                upload_piece.filter(|&n| start == 0 && end.div_ceil(n) <= 16 * workers)
+            {
                 g.upload_workers = Some(workers as usize);
-                ranges = (0..pieces)
-                    .map(|i| (i * self.block, ((i + 1) * self.block).min(end)))
+                ranges = (0..end.div_ceil(piece))
+                    .map(|i| (i * piece, ((i + 1) * piece).min(end)))
                     .collect();
             } else if start.is_multiple_of(self.block) {
                 // Ordinary reservations preserve the minimum split size.

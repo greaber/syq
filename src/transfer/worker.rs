@@ -215,7 +215,11 @@ impl Worker {
             let src = self
                 .src
                 .send_timing_ok(configure.clone(), "configure hashing")?;
-            let dst = self.dst.send_timing_ok(configure, "configure hashing")?;
+            let dst = if self.opts.ssh_channels.worker_control(self.id).is_some() {
+                self.opts.ssh_channels.setup.get().copied()
+            } else {
+                self.dst.send_timing_ok(configure, "configure hashing")?
+            };
             self.setup_latency = Some(SetupLatency { src, dst });
             self.settle_setup_latency();
             if self.progress.observations.enabled.load(Relaxed) {
@@ -239,6 +243,11 @@ impl Worker {
             // A prepared connection has sent its helper configuration before
             // the tuner can activate it or use its setup time as a forecast.
             self.gate.mark_ready(self.id);
+            // The control may already be sending. Whichever finishes last,
+            // this setup or Prepare, can now request the optional channel.
+            if self.id == 0 && self.opts.ssh_channels.whole_upload.load(Relaxed) {
+                self.sched.request_worker_count(SHARED_UPLOAD_WORKERS);
+            }
             drop(setup);
             let _working = self
                 .observation
@@ -1852,7 +1861,7 @@ impl Worker {
         }
         let size = job.entry.size;
         let opts = self.opts.clone();
-        let mut balance_upload = false;
+        let mut upload_piece = None;
 
         let planned: Result<Plan> = (|| {
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
@@ -2175,9 +2184,27 @@ impl Worker {
             // Only a new, whole upload can use these short refill ranges.
             // Partials, comparisons and source-change retries keep their
             // existing range boundaries.
-            balance_upload = job.attempt == 0
-                && opts.ssh_channels.upload_shared.get().is_some()
-                && self.automatic_upload();
+            if job.attempt == 0 && self.automatic_upload() {
+                if opts.ssh_channels.upload_control.get().is_some() {
+                    // Limit the tuner before publishing the pieces, once
+                    // Prepare has ruled out a resume. A partial can still
+                    // restore the ordinary number of comparison workers.
+                    self.gate.limit_resources(SHARED_UPLOAD_WORKERS);
+                    opts.ssh_channels.whole_upload.store(true, Relaxed);
+                    if self.gate.ready_through(1) {
+                        self.sched.request_worker_count(SHARED_UPLOAD_WORKERS);
+                    }
+                    #[cfg(debug_assertions)]
+                    crate::fsops::test_race_barrier(
+                        "SYQ_TEST_SHARED_UPLOAD_READY_FILE",
+                        "SYQ_TEST_SHARED_UPLOAD_CONTINUE_FILE",
+                        "shared upload",
+                    )?;
+                    upload_piece = Some(2 << 20);
+                } else if opts.ssh_channels.upload_shared.get().is_some() {
+                    upload_piece = Some(self.sched.block);
+                }
+            }
             Ok(Plan::Send(full()))
         })();
 
@@ -2220,7 +2247,7 @@ impl Worker {
             .bytes_unchanged
             .fetch_add(size - to_send, Relaxed);
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
-        match self.sched.start_ranges(idx, ranges, balance_upload) {
+        match self.sched.start_ranges(idx, ranges, upload_piece) {
             Some(h) => {
                 let start = h.lock().unwrap().pos;
                 let mut credited = 0;
@@ -3365,6 +3392,14 @@ impl Worker {
             (range.idx, (range.pos < range.end).then_some(0), range.split)
         };
         let upload = self.upload_window();
+        // Keep the 16-deep window to 4 MiB per sender on the shared
+        // upload. The adaptive budget can still choose smaller requests.
+        let request_limit = if self.opts.ssh_channels.whole_upload.load(Relaxed) && job.attempt == 0
+        {
+            block.min(256 << 10)
+        } else {
+            block
+        };
         let mut flights = vec![Some(RangeFlight::new(primary.clone()))];
         let mut pending_reads = std::collections::VecDeque::new();
         let mut pending_writes = std::collections::VecDeque::new();
@@ -3454,7 +3489,7 @@ impl Worker {
                     let request = if adaptive {
                         // This worker may have learned its budget with fewer
                         // active peers, before compact windows were needed.
-                        budget.request_bytes().min(block)
+                        budget.request_bytes().min(request_limit)
                     } else {
                         block
                     };

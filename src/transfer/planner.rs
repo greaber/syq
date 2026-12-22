@@ -1,10 +1,28 @@
 use super::*;
 
+/// The planner alone uses the destination during the scan and finalization.
+/// Between those phases a worker may own it, after all lookups have settled.
+pub(super) struct DestinationControl<'a>(pub(super) &'a mut Option<Box<dyn Conn>>);
+
+impl std::ops::Deref for DestinationControl<'_> {
+    type Target = dyn Conn;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().expect("planner owns the destination")
+    }
+}
+
+impl std::ops::DerefMut for DestinationControl<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_deref_mut().expect("planner owns the destination")
+    }
+}
+
 pub(super) struct Planner<'a> {
     /// Bounded parent cache, only for newly created rsync leaves without -p.
     pub(super) directory_expression_sources: std::collections::HashMap<PathBytes, PathBytes>,
     pub(super) unselected_dirs: std::collections::HashSet<PathBytes>,
-    pub(super) dst: &'a mut dyn Conn,
+    pub(super) dst: DestinationControl<'a>,
     pub(super) sched: &'a Sched,
     pub(super) progress: &'a Progress,
     pub(super) opts: &'a Opts,
@@ -620,6 +638,56 @@ impl Drop for Planner<'_> {
 }
 
 impl Planner<'_> {
+    /// Called after planning a fresh, automatic upload on a private SSH
+    /// login. If the control is lost we cannot use it to restore permissions.
+    /// Keep such obligations, and more complex publication, on the usual path.
+    pub(super) fn lend_upload_control(
+        &mut self,
+        jobs: &crate::sched::Jobs,
+        available: usize,
+        capacity: crate::resources::Capacity,
+    ) -> bool {
+        let job = &jobs[0];
+        let opts = self.opts;
+        if available < SHARED_UPLOAD_WORKERS
+            || jobs.multiple_files()
+            || jobs.destination(0).is_some()
+            || !self.directory_restorations.is_empty()
+            // An already-open control may have a smaller reply queue.
+            || self.dst.reply_queue().unwrap_or(0) < crate::transfer_tuning::COMPARE_REQUESTS
+            || !opts.ssh_channels.can_lend_control(job.entry.size, capacity)
+            || opts.snapshots.enabled()
+            || opts.has_expected_for(job)
+            || opts.protects_existing_contents()
+            || opts.source_removals.is_some()
+            || job.inplace
+            || job.compare_per_file
+            || job.compared
+            || job.attempt != 0
+            || !matches!(job.target_condition, TargetCondition::Any)
+        {
+            return false;
+        }
+        let control = self.dst.0.take().expect("planning owns the control");
+        opts.ssh_channels
+            .upload_control
+            .set(Mutex::new(Some(control)))
+            .unwrap_or_else(|_| unreachable!("one upload plan"));
+        true
+    }
+
+    /// All workers have joined. Only a clean return permits finalization.
+    /// A failed worker may have left unread replies. Its error has already
+    /// been reported and no directory modes need restoring in this case.
+    pub(super) fn recover_upload_control(&mut self) {
+        if let Some(control) = self.opts.ssh_channels.upload_control.get() {
+            *self.dst.0 = control.lock().unwrap().take();
+            if self.dst.0.is_none() {
+                self.sched.abort();
+            }
+        }
+    }
+
     pub(super) fn record_fresh_entry(
         &mut self,
         dst: &[u8],
@@ -2194,13 +2262,14 @@ impl Planner<'_> {
                         .filter(|_| is_destination_root)
                         .unwrap_or(NEW_DIRECTORY_MODE),
                 };
-                let (selection, created) = create_operator_directory(self.dst, condition, mode)
-                    .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))
-                    .map_err(|error| with_failure_hint(self.opts, error))?;
+                let (selection, created) =
+                    create_operator_directory(&mut *self.dst, condition, mode)
+                        .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))
+                        .map_err(|error| with_failure_hint(self.opts, error))?;
                 if is_destination_root && !created {
                     self.adopt_existing_root(&root, &selection);
                 }
-                let anchor = activate_control_destination(self.dst, selection, root.clone())?;
+                let anchor = activate_control_destination(&mut *self.dst, selection, root.clone())?;
                 if is_destination_root && created {
                     self.progress.container_created.store(true, Relaxed);
                     self.mutation_root_condition = TargetCondition::Matches {
@@ -2218,8 +2287,13 @@ impl Planner<'_> {
                 } else {
                     self.root_source_mode.unwrap_or(NEW_DIRECTORY_MODE)
                 };
-                let created = mkdir_root(self.dst, (&root, &self.shown_dst_root), condition, mode)
-                    .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))?;
+                let created = mkdir_root(
+                    &mut *self.dst,
+                    (&root, &self.shown_dst_root),
+                    condition,
+                    mode,
+                )
+                .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))?;
                 self.progress.container_created.store(true, Relaxed);
                 self.mutation_root_condition = target_identity(&created);
             }
@@ -4072,7 +4146,7 @@ impl Planner<'_> {
                 self.progress
                     .println(&format!("{}/", display(&self.dst_root)));
             }
-            let created = stat_many(self.dst, vec![self.dst_root.clone()], false)?
+            let created = stat_many(&mut *self.dst, vec![self.dst_root.clone()], false)?
                 .pop()
                 .flatten()
                 .filter(|entry| entry.kind == Kind::Dir)
@@ -5191,7 +5265,7 @@ impl Planner<'_> {
             // its own walk, so its patterns apply and nothing is deleted twice.
             let nested = roots_inside(&roots, &root);
             // Not there yet (a dry run into a new destination): nothing to delete.
-            if stat_one(self.dst, &root, false)?.is_none() {
+            if stat_one(&mut *self.dst, &root, false)?.is_none() {
                 continue;
             }
             // --delete-excluded: walk without the patterns, so ignored paths
@@ -5280,7 +5354,7 @@ impl Planner<'_> {
                     unreadable.iter().map(|(path, _)| path.clone()).collect();
                 if unreadable.is_empty()
                     || widen_directory_batch(
-                        self.dst,
+                        &mut *self.dst,
                         self.opts,
                         self.progress,
                         &mut self.directory_restorations,
@@ -5389,7 +5463,7 @@ impl Planner<'_> {
                 } else {
                     std::collections::HashMap::new()
                 };
-            let aliases = lookup_prune_aliases(self.dst, &walk)?;
+            let aliases = lookup_prune_aliases(&mut *self.dst, &walk)?;
             let mut shielded = walk.shielded;
             let recovery_parents = walk.recovery_parents;
             for entry in walk.entries {
@@ -5818,12 +5892,16 @@ impl Planner<'_> {
             let inspected = if strict_preview {
                 self.inspect_preview(lookup)?
             } else {
-                inspect_destination_paths(self.dst, lookup, "inspect destination for --copy-if")?
+                inspect_destination_paths(
+                    &mut *self.dst,
+                    lookup,
+                    "inspect destination for --copy-if",
+                )?
             };
             if preserve && inspected.iter().any(Option::is_some) {
                 // Strict lookup supplies expression fields. Rich preservation
                 // still uses the existing metadata capture request.
-                let captured = stat_many(self.dst, paths, false)?;
+                let captured = stat_many(&mut *self.dst, paths, false)?;
                 anyhow::ensure!(
                     captured.len() == inspected.len(),
                     "destination stat count changed"
@@ -5853,7 +5931,7 @@ impl Planner<'_> {
         } else if strict_preview && preserve {
             // One rich lookup, as an ordinary preview makes. Only the paths it
             // did not find need the strict one, to tell a denial from absence.
-            let mut captured = stat_many(self.dst, paths.clone(), false)?;
+            let mut captured = stat_many(&mut *self.dst, paths.clone(), false)?;
             let missing: Vec<usize> = (0..captured.len())
                 .filter(|&index| captured[index].is_none())
                 .collect();
@@ -5870,7 +5948,7 @@ impl Planner<'_> {
             // error rather than a missing file.
             self.inspect_preview(paths)?
         } else {
-            stat_many(self.dst, paths, false)?
+            stat_many(&mut *self.dst, paths, false)?
         };
         self.progress
             .observe_destination_devices(entries.iter().flatten());
@@ -5902,7 +5980,7 @@ impl Planner<'_> {
         let reported = &mut self.access_reported;
         let progress = self.progress;
         let entries = inspect_tolerating_denials(
-            self.dst,
+            &mut *self.dst,
             &lookups,
             &self.dst_root,
             &mut self.blocked_directory_paths,
@@ -6375,7 +6453,7 @@ impl Planner<'_> {
         parents.push(parent.clone());
         parents.sort_unstable();
         parents.dedup();
-        let mut stats = stat_many(self.dst, parents.clone(), false)
+        let mut stats = stat_many(&mut *self.dst, parents.clone(), false)
             .unwrap_or_default()
             .into_iter();
         for path in parents {
@@ -6511,7 +6589,7 @@ impl Planner<'_> {
         access: u32,
     ) -> Result<()> {
         widen_directory_batch(
-            self.dst,
+            &mut *self.dst,
             self.opts,
             self.progress,
             &mut self.directory_restorations,
