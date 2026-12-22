@@ -23,9 +23,6 @@ struct Edge {
 struct PooledInference {
     runs: Vec<(i64, f64, Vec<Edge>)>,
     newest_for_count: BTreeMap<usize, i64>,
-    /// The newest run for which a count was a good one, or else the newest one
-    /// that measured it, and which of both it is.
-    examples: BTreeMap<usize, (i64, bool)>,
 }
 
 struct PreparedSystem {
@@ -67,11 +64,6 @@ fn above_floor_penalty(nf: f64, floor: f64, profile: crate::TransportProfile) ->
     }
 }
 
-/// A count is a good one for a run if it reached at least this share of the
-/// run's best speed. More workers have to be faster by about 7% for every
-/// doubling to be recommended instead.
-const GOOD_SHARE: f64 = 0.85;
-
 impl PooledInference {
     fn push_run(&mut self, run: i64, decay: f64, evidence: RunEvidence) {
         let edges = evidence.edges();
@@ -81,22 +73,6 @@ impl PooledInference {
         for edge in &edges {
             self.newest_for_count.entry(edge.a).or_insert(run);
             self.newest_for_count.entry(edge.b).or_insert(run);
-        }
-        let mut speeds = BTreeMap::<usize, f64>::new();
-        for &(workers, _, rate) in &evidence.segments {
-            let speed = speeds.entry(workers).or_default();
-            *speed = speed.max(rate);
-        }
-        // Runs come newest first. But one that found another count much better,
-        // on storage that has become slow, says little about the speed that
-        // speaks for this count.
-        let best = speeds.values().copied().fold(0.0, f64::max);
-        for (workers, speed) in speeds {
-            let good = speed >= best * GOOD_SHARE;
-            let example = self.examples.entry(workers).or_insert((run, good));
-            if good && !example.1 {
-                *example = (run, true);
-            }
         }
         self.runs.push((run, decay, edges));
     }
@@ -384,13 +360,14 @@ pub(super) fn starting_count(
         // Seek to the beginning of this run's bounded tail, then replay it in
         // sequence order. Older runs remain unread once we have 32 comparisons.
         let mut measurements = db.prepare(&format!(
-            "SELECT segment,workers,seconds,rate,usable FROM measurements
+            "SELECT sequence,segment,workers,seconds,rate,usable FROM measurements
              WHERE run=?1 AND sequence>=COALESCE((SELECT sequence FROM measurements
                  WHERE run=?1 ORDER BY sequence DESC LIMIT 1 OFFSET {}),0)
              ORDER BY sequence",
             OBSERVATION_LIMIT - 1
         ))?;
         let mut pooled = PooledInference::default();
+        let mut local = Vec::new();
         let today = day();
         while let Some(row) = runs.next()? {
             if !row.get::<_, bool>(2)? {
@@ -401,31 +378,38 @@ pub(super) fn starting_count(
             let mut evidence = RunEvidence::default();
             let mut rows = measurements.query([run])?;
             while let Some(row) = rows.next()? {
+                evidence.sequence = row.get(0)?;
                 evidence.push(Observation {
-                    segment: row.get(0)?,
-                    workers: row.get::<_, u32>(1)? as usize,
-                    seconds: row.get(2)?,
-                    rate: row.get(3)?,
-                    usable: row.get(4)?,
+                    segment: row.get(1)?,
+                    workers: row.get::<_, u32>(2)? as usize,
+                    seconds: row.get(3)?,
+                    rate: row.get(4)?,
+                    usable: row.get(5)?,
                 });
             }
             evidence.finish_segment();
             let age = today.saturating_sub(when).max(0) as f64;
             let decay = 2.0_f64.powf(-age / 7.0);
             if decay > 0.0 {
+                if profile == crate::TransportProfile::Local {
+                    local.push((run, evidence.clone()));
+                }
                 pooled.push_run(run, decay, evidence);
                 if pooled.runs.len() == 32 {
                     break;
                 }
             }
         }
-        let examples = std::mem::take(&mut pooled.examples);
         if let Some(mut hint) = pooled.solve(specific, default_start, profile) {
-            // Over a network, speed changes for reasons that say nothing about
-            // the count.
-            if profile == crate::TransportProfile::Local && hint.workers > default_start {
-                hint.speed = (examples.get(&hint.workers))
-                    .and_then(|&(run, _)| last_speed(db, run, hint.workers));
+            // Only a count above the usual start can turn out too high. A run
+            // that would have recommended another one, on storage that has
+            // become slow, says little about the speed that speaks for this.
+            if hint.workers > default_start {
+                hint.speed = local.iter().find_map(|(run, evidence)| {
+                    let (rate, span) =
+                        evidence.best_segment(hint.workers, default_start, profile)?;
+                    speed_of(db, *run, rate, span)
+                });
             }
             return Ok(Some(hint));
         }
@@ -433,31 +417,32 @@ pub(super) fn starting_count(
     Ok(None)
 }
 
-/// How fast a run last was with a count, over about ten seconds. Only the full
-/// records of its measurements tell bytes and files apart.
-fn last_speed(db: &Connection, run: i64, workers: usize) -> Option<super::Speed> {
+/// Split the speed of a segment into bytes and files, by what arrived in the
+/// last of its observations. Only their full records tell these apart.
+fn speed_of(
+    db: &Connection,
+    run: i64,
+    rate: f64,
+    (first, last): (i64, i64),
+) -> Option<super::Speed> {
     let mut records = db
-        .prepare(&format!(
+        .prepare(
             "SELECT data FROM measurements JOIN events USING (run,sequence)
-             WHERE run=?1 AND workers=?2 AND usable
-             AND sequence>=COALESCE((SELECT sequence FROM measurements
-                 WHERE run=?1 ORDER BY sequence DESC LIMIT 1 OFFSET {}),0)
+             WHERE run=?1 AND sequence BETWEEN ?2 AND ?3 AND rate>0
              ORDER BY sequence DESC LIMIT 20",
-            OBSERVATION_LIMIT - 1
-        ))
+        )
         .ok()?;
-    let mut records = records.query(params![run, workers as i64]).ok()?;
-    let mut sums = [0.0; 3];
+    let mut records = records.query(params![run, first, last]).ok()?;
+    let (mut bytes, mut files) = (0.0, 0.0);
     while let Some(record) = records.next().ok()? {
         let record: Value = serde_json::from_str(record.get_ref(0).ok()?.as_str().ok()?).ok()?;
-        for (sum, name) in sums.iter_mut().zip(["bytes", "files", "seconds"]) {
-            *sum += record["data"][name].as_f64()?;
-        }
+        bytes += record["data"]["bytes"].as_f64()?;
+        files += record["data"]["files"].as_f64()?;
     }
-    let [bytes, files, seconds] = sums;
-    (seconds > 0.0).then(|| super::Speed {
-        bytes: bytes / seconds,
-        files: files / seconds,
+    let activity = bytes + files * crate::FILE_CREDIT as f64;
+    (activity > 0.0).then(|| super::Speed {
+        bytes: rate * bytes / activity,
+        files: rate * files / activity,
     })
 }
 
@@ -553,9 +538,14 @@ impl Observation {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RunEvidence {
     segments: Vec<(usize, f64, f64)>,
+    /// The place in the history of the next observation, and of the first and
+    /// the last one of every segment.
+    sequence: i64,
+    span: Option<(i64, i64)>,
+    spans: Vec<(i64, i64)>,
     current: Option<(i64, usize)>,
     current_rate: Option<f64>,
     reference: f64,
@@ -585,6 +575,9 @@ impl RunEvidence {
             let mean = self.total_activity / self.total_secs;
             self.segments.push((workers, self.total_secs, mean));
             self.current_rate = Some(mean);
+        }
+        if let Some(span) = (self.span.take()).filter(|_| self.spans.len() < self.segments.len()) {
+            self.spans.push(span);
         }
         self.recent.clear();
         self.total_secs = 0.0;
@@ -623,6 +616,8 @@ impl RunEvidence {
             self.finish_segment();
             return;
         }
+        let first = self.span.map_or(self.sequence, |span| span.0);
+        self.span = Some((first, self.sequence));
         self.recent
             .push_back((observation.rate, observation.seconds));
         self.total_secs += observation.seconds;
@@ -638,6 +633,23 @@ impl RunEvidence {
                 self.current_rate = Some(rate);
             }
         }
+    }
+
+    /// The best segment at the count that this run alone would recommend, if
+    /// that is the given one: its speed, and its observations.
+    fn best_segment(
+        &self,
+        workers: usize,
+        default_start: usize,
+        profile: crate::TransportProfile,
+    ) -> Option<(f64, (i64, i64))> {
+        let mut alone = PooledInference::default();
+        alone.push_run(0, 1.0, self.clone());
+        let recommended = alone.solve(false, default_start, profile)?.workers;
+        (self.segments.iter().zip(&self.spans))
+            .filter(|(segment, _)| segment.0 == workers && workers == recommended)
+            .map(|(segment, &span)| (segment.2, span))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     fn edges(&self) -> Vec<Edge> {
@@ -1377,19 +1389,21 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_has_the_speed_of_a_run_for_which_its_count_was_good() {
+    fn a_hint_has_the_speed_of_a_run_that_recommends_the_same_count() {
         let temp = crate::test_support::tempdir().unwrap();
         let path = temp.path().join("history.sqlite");
         let key = super::super::tests::key("a");
-        // Runs whose files are of 10 bytes, as many a second as given.
-        let copy = |speeds: &[(usize, f64)]| {
+        // Copies of files of 10 bytes, with so many a second. Every count is
+        // measured twice, or as often as given.
+        let copy = |speeds: &[(usize, f64, usize)]| {
             let writer = super::super::tests::recorder(&path);
             writer.context(&key);
             writer.event("start", json!({"automatic":true}));
             writer.event("learning_context", context()["data"].clone());
-            for &(n, files) in speeds {
-                for _ in 0..2 {
-                    let mut data = observation(n, files, true)["data"].clone();
+            for &(n, files, times) in speeds {
+                for _ in 0..times {
+                    let rate = files * (10.0 + crate::FILE_CREDIT as f64);
+                    let mut data = observation(n, rate, true)["data"].clone();
                     data["files"] = json!(2.5 * files);
                     data["bytes"] = json!(25.0 * files);
                     writer.event("observation", data);
@@ -1400,26 +1414,29 @@ mod tests {
         };
         let hint = |writer: &Recorder, profile| {
             let hint = writer.starting_count(&key, false, 1, profile).unwrap();
-            let speed = hint.speed.map(|speed| (speed.files, speed.bytes));
+            let speed = (hint.speed).map(|speed| (speed.files.round(), speed.bytes.round()));
             (hint.run, hint.workers, speed)
         };
         use crate::TransportProfile::{Local, Ssh};
         // Twice as many workers are too little faster to be recommended.
         for (run, fast) in [(1, 100.0), (2, 200.0), (3, 300.0)] {
-            let writer = copy(&[(8, 0.5 * fast), (16, fast), (32, 1.04 * fast)]);
+            let writer = copy(&[(8, 0.5 * fast, 2), (16, fast, 2), (32, 1.04 * fast, 2)]);
             let speed = Some((fast, 10.0 * fast));
             assert_eq!(hint(&writer, Local), (run, 16, speed));
         }
-        // Storage has become slow, and 8 workers are better now. One such copy
-        // does not outweigh the others, and is no measure for 16 workers.
-        let slow = copy(&[(16, 10.0), (8, 12.0)]);
+        // Storage has become slow, and 8 workers do as well as 16. One such
+        // copy does not outweigh the others, and is no measure for 16.
+        let slow = copy(&[(16, 10.0, 2), (8, 10.0, 2)]);
         assert_eq!(hint(&slow, Local), (4, 16, Some((300.0, 3000.0))));
+        // A pause at the end makes a run slower, but not meaningless.
+        let paused = copy(&[(8, 50.0, 2), (16, 400.0, 20), (16, 0.0, 20)]);
+        assert_eq!(hint(&paused, Local), (5, 16, Some((200.0, 2000.0))));
         // Over a network, speed is not looked up.
-        assert_eq!(hint(&slow, Ssh), (4, 16, None));
+        assert_eq!(hint(&slow, Ssh), (5, 16, None));
         // Without the full records there is only the count.
         let db = Connection::open(&path).unwrap();
         db.execute("DROP TABLE events", []).unwrap();
-        assert_eq!(hint(&slow, Local), (4, 16, None));
+        assert_eq!(hint(&slow, Local), (5, 16, None));
     }
 
     #[test]
