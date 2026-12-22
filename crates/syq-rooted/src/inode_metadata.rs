@@ -306,7 +306,12 @@ thread_local! {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use std::{ffi::CString, io, os::unix::fs::MetadataExt};
+    use std::{
+        ffi::{CStr, CString},
+        io,
+        os::{fd::AsRawFd, unix::fs::MetadataExt},
+        sync::OnceLock,
+    };
     const ACCESS: &[u8] = b"system.posix_acl_access";
     const DEFAULT: &[u8] = b"system.posix_acl_default";
     const ATTRIBUTE_LIMIT: usize = 65536;
@@ -431,6 +436,74 @@ mod platform {
         crate::access_changed(file);
         Ok(())
     }
+    /// `listxattrat(2)` of `leaf` in `directory`, a symlink's own attributes
+    /// included.
+    ///
+    /// # Safety
+    /// The call writes at most `len` bytes to `buffer`.
+    unsafe fn listxattrat(
+        directory: libc::c_int,
+        leaf: &CStr,
+        buffer: *mut libc::c_void,
+        len: usize,
+    ) -> isize {
+        // One number on every architecture (asm-generic/unistd.h), which the
+        // libc crate does not name on most of them.
+        const NUMBER: libc::c_long = 465;
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        libc::syscall(NUMBER, directory, leaf.as_ptr(), flags, buffer, len) as isize
+    }
+
+    /// Whether this process can list attributes by name: Linux 6.13 added
+    /// the call, and a container's system call filter can refuse it.
+    pub(super) fn lists_by_name() -> bool {
+        static LISTS: OnceLock<bool> = OnceLock::new();
+        *LISTS.get_or_init(|| {
+            // SAFETY: a length of zero only asks for the list's size.
+            let size = unsafe { listxattrat(libc::AT_FDCWD, c"/", std::ptr::null_mut(), 0) };
+            size >= 0 || missing(&io::Error::last_os_error())
+        })
+    }
+
+    fn names_at(directory: &File, leaf: &CStr) -> Option<Vec<u8>> {
+        if !lists_by_name() {
+            return None;
+        }
+        // SAFETY: `read_bytes` passes a buffer and its length.
+        match read_bytes(|buffer, len| unsafe {
+            listxattrat(directory.as_raw_fd(), leaf, buffer, len)
+        }) {
+            Ok(names) => Some(names),
+            Err(error) => missing(&error).then(Vec::new),
+        }
+    }
+
+    pub(super) fn capture_unopened(
+        directory: &File,
+        leaf: &CStr,
+        selection: Selection,
+        symlink: bool,
+    ) -> Option<InodeMetadata> {
+        let privileged = unsafe { libc::geteuid() == 0 };
+        let names = names_at(directory, leaf)?;
+        let unread = names.split(|b| *b == 0).all(|name| {
+            let acl = name.starts_with(b"system.");
+            name.is_empty()
+                || !(selection.acls && acl || selection.xattrs && selected(name, privileged))
+        });
+        unread.then(|| InodeMetadata {
+            acls: (selection.acls && !symlink).then_some(PosixAcls {
+                access: None,
+                default: None,
+            }),
+            xattrs: selection.xattrs.then(|| ExtendedAttributes {
+                privileged,
+                values: Vec::new(),
+            }),
+            ..Default::default()
+        })
+    }
+
     pub(super) fn capture(file: &File, selection: Selection) -> Result<InodeMetadata> {
         let before = file.metadata()?;
         let attribute_names = names(file)?;
@@ -775,6 +848,56 @@ mod platform {
     mod tests {
         use super::*;
 
+        /// Reading an entry by name gives what opening it gives, and leaves
+        /// to `capture` every entry that has something to read or changed.
+        #[test]
+        fn an_unopened_entry_reads_as_an_opened_one_or_is_left_to_it() {
+            let dir = crate::test_support::tempdir().unwrap();
+            let directory = File::open(dir.path()).unwrap();
+            let selection = Selection {
+                acls: true,
+                xattrs: true,
+                atimes: true,
+                ..Default::default()
+            };
+            for name in ["plain", "labelled", "changed"] {
+                std::fs::write(dir.path().join(name), b"data").unwrap();
+            }
+            std::fs::create_dir(dir.path().join("directory")).unwrap();
+            std::os::unix::fs::symlink("labelled", dir.path().join("link")).unwrap();
+            let labelled = File::open(dir.path().join("labelled")).unwrap();
+            write(&labelled, b"user.syq", Some(b"1")).unwrap();
+            let seen = |name: &CStr| crate::metadata_at(directory.as_raw_fd(), name).unwrap();
+            let unopened = |name: &CStr, seen| {
+                super::super::capture_unopened(&directory, name, selection, &seen)
+            };
+
+            // Where the kernel lists by name, ordinary entries need no more.
+            // A host's own labels, such as SELinux's, do when root asks.
+            let listed = names_at(&directory, c"plain");
+            for name in [c"plain", c"directory", c"link"] {
+                let path = dir.path().join(name.to_str().unwrap());
+                let opened = std::os::unix::fs::OpenOptionsExt::custom_flags(
+                    std::fs::OpenOptions::new().read(true),
+                    libc::O_PATH | libc::O_NOFOLLOW,
+                )
+                .open(path)
+                .unwrap();
+                let expected = super::super::capture(&opened, selection, seen(name).atime);
+                match unopened(name, seen(name)) {
+                    Some(metadata) => assert_eq!(metadata, *expected.unwrap().unwrap()),
+                    None => assert!(listed.as_ref().is_none_or(|names| !names.is_empty())),
+                }
+            }
+            assert_eq!(unopened(c"labelled", seen(c"labelled")), None);
+            assert_eq!(unopened(c"missing", seen(c"plain")), None);
+            // Whatever moves the change time may have changed an attribute.
+            let before = seen(c"changed");
+            let mut earlier = before;
+            earlier.ctime -= 1;
+            assert_eq!(unopened(c"changed", earlier), None);
+        }
+
         #[test]
         fn xattr_changes_lists_removals_then_differences_among_those_considered() {
             let dir = crate::test_support::tempdir().unwrap();
@@ -899,6 +1022,44 @@ pub fn capture(
     );
     Ok(Some(Box::new(metadata)))
 }
+
+/// `capture` of the entry `leaf` in `directory`, without opening it, when its
+/// attribute list shows nothing that has to be read and the entry is still
+/// the one `seen` describes. Most entries are like that, and threads that
+/// open many files at once mostly wait for the process's descriptor table.
+/// `None` leaves the entry, and reporting what is wrong with it, to `capture`.
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_unopened(
+    directory: &File,
+    leaf: &std::ffi::CStr,
+    selection: Selection,
+    seen: &crate::rooted::RootMetadata,
+) -> Option<InodeMetadata> {
+    use std::os::fd::AsRawFd;
+    if selection.crtimes {
+        return None;
+    }
+    let mut metadata = platform::capture_unopened(directory, leaf, selection, seen.is_symlink())?;
+    let now = crate::rooted::metadata_at(directory.as_raw_fd(), leaf).ok()?;
+    metadata.atime = selection.atimes.then_some(seen.atime);
+    ((now.dev, now.ino, now.ctime, now.ctime_nsec)
+        == (seen.dev, seen.ino, seen.ctime, seen.ctime_nsec))
+        .then_some(metadata)
+}
+
+/// Whether reading an entry's ACLs and extended attributes has to open it
+/// even when it has none.
+pub fn capture_opens_every_entry() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !platform::lists_by_name()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Permissions available to new entries: a POSIX default ACL takes precedence
 /// over umask, just as it does for ordinary kernel file creation.
 pub fn default_permissions(directory: &File) -> Result<u32> {

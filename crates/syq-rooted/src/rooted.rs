@@ -1715,6 +1715,21 @@ impl Root {
         crate::inode_metadata::default_permissions(&directory)
     }
 
+    /// `inode_metadata::capture_unopened` for the entry at `path`. `held`
+    /// keeps the last parent open for the next name in the same directory.
+    #[cfg(target_os = "linux")]
+    pub fn unopened_inode_metadata(
+        &self,
+        path: &RelativePath,
+        selection: crate::inode_metadata::Selection,
+        seen: &RootMetadata,
+        held: &mut Option<HeldParent>,
+    ) -> Option<crate::inode_metadata::InodeMetadata> {
+        let (parent, leaf) = self.hold_parent(path, held).ok()?;
+        let leaf = component_cstring(leaf);
+        crate::inode_metadata::capture_unopened(&parent.directory, &leaf, selection, seen)
+    }
+
     fn hold_parent<'a, 'p>(
         &self,
         path: &'p RelativePath,
@@ -3453,8 +3468,9 @@ impl std::ops::Deref for DirectoryHandle<'_> {
     }
 }
 
-/// A directory `Root::receiver_file_mode` keeps open between names, with
-/// the permissions its default ACL lets new entries have, once read.
+/// A directory `Root::receiver_file_mode` or `Root::unopened_inode_metadata`
+/// keeps open between names, with the permissions its default ACL lets new
+/// entries have, once read.
 pub struct HeldParent {
     root: (u64, u64),
     components: Vec<u8>,

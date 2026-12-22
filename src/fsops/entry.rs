@@ -1,4 +1,5 @@
 use super::*;
+use crate::rooted::HeldParent;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry {
@@ -206,11 +207,18 @@ impl FsOps {
         if !self.inode_preservation.any() {
             return Ok(());
         }
-        let captured = self.capture_in_parallel(entries, PAR_MIN, |entry| {
+        let network = match source {
+            Some(source) => self
+                .registered_source_handle(source)?
+                .root
+                .on_network_file_system(),
+            None => self.destination_on_network(),
+        };
+        let captured = self.capture_in_parallel(entries, PAR_MIN, network, |held, entry| {
             let path = join(root, &entry.path);
             let reference = source.map(|s| s.join(&entry.path)).transpose()?;
             let follow = follow_root && entry.path.is_empty();
-            self.entry_metadata(&path, reference.as_ref(), follow, entry)
+            self.entry_metadata(&path, reference.as_ref(), follow, entry, held)
         });
         for (entry, metadata) in entries.iter_mut().zip(captured) {
             entry.inode_metadata = metadata?;
@@ -221,21 +229,45 @@ impl FsOps {
     /// `capture` for each of `items`, on the metadata pool from `minimum`
     /// items: reading ACLs, extended attributes and birth times waits on the
     /// filesystem for each file, as the stats before it do. Access times
-    /// alone come from those stats and need no threads.
+    /// alone come from those stats and need no threads. `capture` can keep a
+    /// parent directory open for the next item of its thread's share.
     fn capture_in_parallel<T: Sync>(
         &self,
         items: &[T],
         minimum: usize,
-        capture: impl Fn(&T) -> Result<CapturedMetadata> + Sync,
+        network: bool,
+        capture: impl Fn(&mut Option<HeldParent>, &T) -> Result<CapturedMetadata> + Sync,
     ) -> Vec<Result<CapturedMetadata>> {
         let reads_files = self.inode_preservation.acls
             || self.inode_preservation.xattrs
             || self.inode_preservation.crtimes;
-        parallel_map_from(
-            if reads_files { minimum } else { usize::MAX },
-            items,
-            capture,
-        )
+        let threads = if !reads_files || items.len() < minimum {
+            1
+        } else if network || !crate::inode_metadata::capture_opens_every_entry() {
+            PAR_THREADS
+        } else {
+            // Threads that open files on local storage mostly wait for the
+            // process's descriptor table. More of them take little less time
+            // and several times the CPU time.
+            8
+        };
+        let shares: Vec<_> = items.chunks(items.len().div_ceil(threads).max(1)).collect();
+        parallel_map_from(2, &shares, |share| {
+            let mut held = None;
+            share
+                .iter()
+                .map(|item| capture(&mut held, item))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn destination_on_network(&self) -> bool {
+        self.destination_root
+            .as_ref()
+            .is_some_and(|root| root.on_network_file_system())
     }
 
     /// The inode metadata this copy preserves of `entry`, found at `path`.
@@ -245,6 +277,7 @@ impl FsOps {
         source: Option<&RegisteredPath>,
         follow: bool,
         entry: &Entry,
+        held: &mut Option<HeldParent>,
     ) -> Result<CapturedMetadata> {
         if !self.inode_preservation.any() {
             return Ok(None);
@@ -260,11 +293,27 @@ impl FsOps {
                 ..Default::default()
             })));
         }
-        let file = if let Some(source) = source {
-            let target = self.registered_source_target(source)?;
-            target.root.open_metadata(&target.relative)?
-        } else if let Some(target) = self.rooted_destination_target(path)? {
-            target.root.open_metadata(&target.relative)?
+        let rooted = if let Some(source) = source {
+            let handle = self.registered_source_handle(source)?;
+            Some((&handle.root, RelativePath::new(source.relative())?))
+        } else if let Some(root) = &self.destination_root {
+            Some((root, RelativePath::new(path)?))
+        } else {
+            None
+        };
+        let file = if let Some((root, relative)) = rooted {
+            #[cfg(target_os = "linux")]
+            if let Some(metadata) = root.unopened_inode_metadata(
+                &relative,
+                self.inode_preservation,
+                &root_metadata_from_entry(entry),
+                held,
+            ) {
+                return Ok(Some(Box::new(metadata)));
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = held;
+            root.open_metadata(&relative)?
         } else {
             #[cfg(target_os = "linux")]
             {
@@ -302,11 +351,19 @@ impl FsOps {
         let found: Vec<usize> = (0..entries.len())
             .filter(|&index| entries[index].is_some())
             .collect();
+        let network = match sources {
+            Some(sources) => sources.iter().any(|source| {
+                self.registered_source_handle(source)
+                    .is_ok_and(|handle| handle.root.on_network_file_system())
+            }),
+            None => self.destination_on_network(),
+        };
         let captured = {
             let entries = &*entries;
-            self.capture_in_parallel(&found, minimum, |&index| {
+            self.capture_in_parallel(&found, minimum, network, |held, &index: &usize| {
                 let entry = entries[index].as_ref().expect("selected above");
-                self.entry_metadata(&paths[index], sources.map(|s| &s[index]), follow, entry)
+                let source = sources.map(|s| &s[index]);
+                self.entry_metadata(&paths[index], source, follow, entry, held)
             })
         };
         for (index, metadata) in found.into_iter().zip(captured) {
@@ -342,16 +399,22 @@ impl FsOps {
         let used = AtomicUsize::new(*bytes);
         let captured = {
             let entries = &*entries;
-            self.capture_in_parallel(&(0..entries.len()).collect::<Vec<_>>(), minimum, |&index| {
-                let Some(entry) = &entries[index] else {
-                    return Ok(None);
-                };
-                anyhow::ensure!(used.load(Ordering::Relaxed) <= LIMIT, "reply is full");
-                let metadata = self.entry_metadata(&paths[index], None, false, entry)?;
-                let size = metadata.as_ref().map_or(0, |m| m.size_hint());
-                used.fetch_add(size, Ordering::Relaxed);
-                Ok(metadata)
-            })
+            let all: Vec<_> = (0..entries.len()).collect();
+            self.capture_in_parallel(
+                &all,
+                minimum,
+                self.destination_on_network(),
+                |held, &index: &usize| {
+                    let Some(entry) = &entries[index] else {
+                        return Ok(None);
+                    };
+                    anyhow::ensure!(used.load(Ordering::Relaxed) <= LIMIT, "reply is full");
+                    let metadata = self.entry_metadata(&paths[index], None, false, entry, held)?;
+                    let size = metadata.as_ref().map_or(0, |m| m.size_hint());
+                    used.fetch_add(size, Ordering::Relaxed);
+                    Ok(metadata)
+                },
+            )
         };
         *bytes = used.into_inner();
         if *bytes > LIMIT {
@@ -411,6 +474,26 @@ impl FsOps {
         };
         self.capture_found(paths, sources, follow, minimum, &mut entries)?;
         Ok(entries)
+    }
+}
+
+/// What a scan or lookup saw of `entry`, as the filesystem reported it.
+#[cfg(target_os = "linux")]
+fn root_metadata_from_entry(entry: &Entry) -> RootMetadata {
+    RootMetadata {
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        nlink: entry.nlink,
+        len: entry.size,
+        mtime: entry.mtime,
+        mtime_nsec: entry.mtime_nsec,
+        atime: entry.atime,
+        ctime: entry.ctime,
+        ctime_nsec: entry.ctime_nsec,
+        uid: entry.uid,
+        gid: entry.gid,
+        rdev: entry.rdev,
     }
 }
 
