@@ -213,16 +213,29 @@ def connection(port):
 
 
 def changed_during_comparison(s3):
+    # The remote half runs the same executable without storage credentials.
+    # The ssh command ends in the shell command for the server.
+    ssh = Path(TEMP, 'ssh')
+    ssh.write_text("""#!/bin/sh
+for arg do
+    if [ "$arg" = "-O" ]; then exit 1; fi
+done
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+exec /bin/sh -c "$arg"
+""")
+    ssh.chmod(0o700)
+    ENV['PATH'] = TEMP + os.pathsep + ENV['PATH']
     key = 'moving/source'
-    OBJECTS[key] = b'first'
-    ON_GET[key] = (key, b'later')
     target = Path(TEMP, 'target')
-    target.write_bytes(b'local')
-    os.utime(target, (10, 10))
-    run(['mv', '--from', 's3://bucket', *s3, '--src-non-dir', key, '--as', 'target'],
-        success=False)
-    assert OBJECTS[key] == b'later'
-    assert target.read_bytes() == b'local'
+    for destination in ([], ['--to', 'server', '--syq-path', SYQ]):
+        OBJECTS[key] = b'first'
+        ON_GET[key] = (key, b'later')
+        target.write_bytes(b'local')
+        os.utime(target, (10, 10))
+        run(['mv', '--from', 's3://bucket', *s3, '--src-non-dir', key,
+             *destination, '--as', 'target'], success=False)
+        assert OBJECTS[key] == b'later'
+        assert target.read_bytes() == b'local'
 
 
 def mv_case(s3):
