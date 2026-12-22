@@ -236,7 +236,7 @@ fn leave_a_long_final_comparison_to_delivery_and_keep_the_confirmed_count() {
     assert!(!copy.growth.preparing());
     assert!(!copy.policy.measured());
     assert_eq!(copy.policy.observe(100.0), 32);
-    assert!(copy.growth.last_comparison(&copy.policy));
+    assert!(copy.growth.delivery_comparison(&copy.policy));
     copy.policy.activated();
     copy.growth.before_score(&mut copy.policy);
     assert_eq!(copy.policy.observe(30.0), 16);
@@ -287,7 +287,7 @@ fn defer_the_last_long_comparison_at_a_lower_worker_limit() {
     assert_eq!(copy.window(10, 10), None);
     assert!(!copy.growth.preparing());
     assert_eq!(copy.policy.observe(100.0), 16);
-    assert!(copy.growth.last_comparison(&copy.policy));
+    assert!(copy.growth.delivery_comparison(&copy.policy));
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn recovery_with_a_long_backlog_reopens_the_final_delivery_probe() {
     assert_eq!(copy.window(9, 9), Some("local_reads_recovered"));
     assert!(!copy.growth.preparing());
     assert_eq!(copy.policy.observe(100.0), 16);
-    assert!(copy.growth.last_comparison(&copy.policy));
+    assert!(copy.growth.delivery_comparison(&copy.policy));
     copy.policy.activated();
     copy.growth.before_score(&mut copy.policy);
     assert_eq!(copy.policy.observe(30.0), 8);
@@ -369,6 +369,72 @@ fn a_collapsed_trial_checks_for_contention_before_retrying_growth() {
 }
 
 #[test]
+fn a_collapse_with_few_new_receipts_checks_half_the_original_count() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    copy.work.batches.worker(4).unwrap().issued(1);
+    copy.work.batches.worker(4).unwrap().published(1);
+    assert_eq!(copy.window(2, 0), Some("local_read_retreat"));
+    assert_eq!(copy.policy.n, 4);
+    copy.gate.set_active(4);
+    copy.policy.activated();
+    assert_eq!(copy.policy.observe(100.0), 2);
+    assert!(copy.growth.delivery_comparison(&copy.policy));
+    copy.policy.activated();
+    assert_eq!(copy.policy.observe(50.0), 4);
+    assert!(!copy.growth.delivery_comparison(&copy.policy));
+}
+
+#[test]
+fn an_opening_burst_does_not_prevent_one_retry_after_the_readers_drain() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    // The added workers deliver, but the total drops from 40/s to 24/s.
+    assert_eq!(copy.window(3, 3), Some("local_read_retreat"));
+    assert_eq!(copy.policy.n, 4);
+    copy.gate.set_active(4);
+    copy.policy.activated();
+    copy.poll();
+    assert_eq!(copy.window(6, 6), Some("local_reads_recovered"));
+    copy.connect();
+    copy.activate();
+    assert_eq!(copy.window(2, 2), Some("local_read_retreat"));
+    copy.gate.set_active(4);
+    copy.policy.activated();
+    copy.poll();
+    assert_eq!(copy.window(10, 10), None);
+    assert!(!copy.growth.preparing());
+}
+
+#[test]
+fn recovery_needs_half_the_opening_rate_and_a_drained_writer() {
+    for backlog in [false, true] {
+        let mut copy = Copy::new();
+        copy.propose();
+        copy.activate();
+        if backlog {
+            copy.work.batches.worker(0).unwrap().issued(9);
+        }
+        assert_eq!(copy.window(1, 1), Some("local_read_retreat"));
+        copy.gate.set_active(4);
+        copy.policy.activated();
+        copy.poll();
+        copy.work
+            .batches
+            .worker(0)
+            .unwrap()
+            .published(usize::from(backlog) * 9);
+        assert_eq!(copy.window(5, 5), None);
+        assert_eq!(
+            copy.window(6, 6),
+            (!backlog).then_some("local_reads_recovered")
+        );
+    }
+}
+
+#[test]
 fn an_interrupted_first_trial_retries_once_only_after_the_read_rate_returns() {
     let mut copy = Copy::new();
     copy.propose();
@@ -379,8 +445,7 @@ fn an_interrupted_first_trial_retries_once_only_after_the_read_rate_returns() {
     copy.policy.activated();
     assert_eq!(copy.poll(), None);
     assert_eq!(copy.window(5, 5), None);
-    assert_eq!(copy.window(7, 7), None);
-    assert_eq!(copy.window(8, 8), Some("local_reads_recovered"));
+    assert_eq!(copy.window(7, 7), Some("local_reads_recovered"));
     copy.connect();
     copy.activate();
     assert_eq!(copy.window(0, 0), Some("local_read_retreat"));
@@ -392,26 +457,25 @@ fn an_interrupted_first_trial_retries_once_only_after_the_read_rate_returns() {
 }
 
 #[test]
-fn only_an_interrupted_trial_can_reopen_after_rollback() {
-    for interrupted in [true, false] {
+fn flat_trials_need_a_pause_or_receipts_from_the_new_workers_to_retry() {
+    for (interrupted, receipts) in [(true, 0), (false, 0), (false, 5)] {
         let mut copy = Copy::new();
         copy.propose();
         copy.activate();
-        // Both trials give the same weak scores. Only one goes an
-        // entire poll with no read completions.
+        // All trials give the same weak read scores.
         if interrupted {
             copy.at += Duration::from_millis(250);
             assert_eq!(copy.poll(), None);
             copy.at -= Duration::from_millis(250);
         }
-        assert_eq!(copy.window(4, 4), None);
-        assert_eq!(copy.window(5, 5), Some("local_read_retreat"));
+        assert_eq!(copy.window(4, receipts), None);
+        assert_eq!(copy.window(5, receipts), Some("local_read_retreat"));
         copy.gate.set_active(4);
         copy.policy.activated();
         copy.poll();
         assert_eq!(
             copy.window(10, 10),
-            interrupted.then_some("local_reads_recovered")
+            (interrupted || receipts > 0).then_some("local_reads_recovered")
         );
     }
 }

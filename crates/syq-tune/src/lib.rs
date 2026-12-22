@@ -2033,7 +2033,7 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
             immediate && gate.ready_through(policy.n),
         );
-        let required = if local.last_comparison(&policy) {
+        let required = if local.delivery_comparison(&policy) {
             let work = sched.tuning_work(policy.n, 0, FILE_CREDIT);
             if work.queued_files + work.unread_batch_files >= 6 * policy.n {
                 // Leave two delivery windows and setup for the comparison.

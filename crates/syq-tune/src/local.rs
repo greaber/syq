@@ -364,7 +364,7 @@ impl Growth {
             Phase::Start if ample && elapsed < 2 * TRIAL => return None,
             _ => Decision::Finish,
         };
-        self.apply(policy, decision, snapshot, window.rate, ample, defer)
+        self.apply(policy, decision, snapshot, window, ample, defer)
     }
 
     fn apply(
@@ -372,11 +372,12 @@ impl Growth {
         policy: &mut Policy,
         decision: Decision,
         snapshot: Snapshot,
-        rate: f64,
+        window: Window,
         ample: bool,
         defer: bool,
     ) -> Option<&'static str> {
         let n = policy.active;
+        let rate = window.rate;
         match decision {
             Decision::Grow => {
                 if matches!(self.phase, Phase::Trial { .. }) {
@@ -421,25 +422,28 @@ impl Growth {
                 None
             }
             Decision::Retreat => {
-                // Always roll back a loss. If all readers paused during
-                // the first trial, allow one retry when the original count
-                // is clear of the collapse threshold. Short windows can
-                // straddle a burst even at a constant underlying rate.
-                let recovery = match self.phase {
-                    Phase::Trial {
-                        base,
-                        interrupted: true,
-                        ..
-                    } if !self.resumed && self.confirmed.is_none() && snapshot.outstanding <= n => {
-                        Some(COLLAPSE * base)
-                    }
-                    _ => None,
+                let Phase::Trial {
+                    base, interrupted, ..
+                } = self.phase
+                else {
+                    unreachable!()
                 };
+                let first = !self.resumed && self.confirmed.is_none() && window.outstanding <= n;
                 let reason = self.retreat(policy);
-                if let Some(threshold) = recovery {
-                    self.phase = Phase::Watch { threshold };
+                if first && (interrupted || window.participating) {
+                    // A pause or an opening burst can make a short trial
+                    // look flat. Allow one retry if a fresh window at the
+                    // original count sustains over half the opening rate.
+                    self.phase = Phase::Watch {
+                        threshold: base / 2.0,
+                    };
+                } else if first && rate < COLLAPSE * base {
+                    // The new readers barely delivered. Once the original
+                    // count has a fresh score, check for contention below it.
+                    policy.local_discovery = true;
+                    policy.due[Direction::Down.index()] = policy.tick + 1;
+                    self.delivery_target = Some(policy.n.div_ceil(2).max(policy.min));
                 }
-                // Otherwise let ordinary backoff favor fewer workers.
                 let up = Direction::Up.index();
                 policy.fails[up] += 1;
                 policy.due[up] = policy.tick + policy.retry_after(Direction::Up);
@@ -511,16 +515,10 @@ impl Growth {
         policy.set_candidate(target)
     }
 
-    pub(super) fn last_comparison(&self, policy: &Policy) -> bool {
+    pub(super) fn delivery_comparison(&self, policy: &Policy) -> bool {
         self.delivery_target == Some(policy.n)
             && policy.comparisons == 0
-            && matches!(
-                policy.state,
-                State::Explore {
-                    direction: Direction::Up,
-                    ..
-                }
-            )
+            && matches!(policy.state, State::Explore { .. })
     }
 
     pub(super) fn before_score(&mut self, policy: &mut Policy) {
