@@ -217,6 +217,15 @@ fn directory_selection_bypasses_where_but_not_copy_if() {
 }
 
 #[test]
+fn destination_mtime_is_distinct_from_source_and_service_times() {
+    let update = |s| Policy::compile(None, Some(s)).unwrap();
+    assert!(update("not dst.exists or src.mtime > dst.mtime").uses_destination_mtime());
+    assert!(!update("src.mtime > dst.s3_last_modified").uses_destination_mtime());
+    assert!(!update("dst.s3_last_modified is null").uses_source_s3_time());
+    assert!(update("src.s3_last_modified is null").uses_source_s3_time());
+}
+
+#[test]
 fn service_time_is_distinct_and_available_from_listing() {
     let facts = Facts::S3Listing {
         size: 4,

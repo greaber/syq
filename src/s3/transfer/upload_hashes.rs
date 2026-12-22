@@ -51,6 +51,39 @@ pub(super) fn bytes<'a>(
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod batch;
+
+pub(super) fn file(
+    source: &super::Source,
+    file: &std::fs::File,
+    part_size: u64,
+    request: Algorithm,
+    part_checksums: Algorithm,
+    whole: HashAlgorithm,
+    comparison: Option<ComparisonAlgorithm>,
+) -> Result<Hashes> {
+    use std::os::unix::fs::FileExt;
+    let size = source.meta.len;
+    let open = |end| {
+        Ok(move |buffer: &mut [u8], offset| {
+            file.read_exact_at(buffer, offset)?;
+            if offset + buffer.len() as u64 == end {
+                source.check(file)?;
+            }
+            Ok(())
+        })
+    };
+    debug_assert!(request == Algorithm::None || request == part_checksums);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if batch::matches_request(request, part_checksums, whole, comparison) {
+        if let Some(engine) = batch::for_file(file, size, part_size) {
+            return batch::hash(size, part_size, engine, comparison.is_some(), open);
+        }
+    }
+    ranges(size, part_size, part_checksums, whole, comparison, open)
+}
+
 // Keep the small-file path to one read for every algorithm. Large files read
 // parts in parallel for any request checksums and for BLAKE3, whose subtrees can
 // reuse that read when each part starts at a BLAKE3 chunk boundary. Other whole
