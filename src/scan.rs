@@ -787,7 +787,7 @@ fn look_up_together<'a, T: Sync, R: Send + 'a>(
     items: &'a [T],
     look_up: impl Fn(&T) -> Result<R> + Sync + 'a,
 ) -> impl Iterator<Item = Result<R>> + 'a {
-    let found = crate::fsops::parallel_map_from(minimum, items, &look_up);
+    let found = crate::fsops::look_up_from(minimum, items, &look_up);
     found.into_iter().zip(items).map(move |(found, item)| {
         found.or_else(|error| {
             if crate::resources::exhausted(&error) {
@@ -1152,7 +1152,7 @@ mod tests {
         limits.rlim_cur = 128;
         crate::fsops::set_nofile_limits(&limits).unwrap();
         // The pool of lookups starts before its threads find nothing to open.
-        crate::fsops::parallel_map_from(1, &[(); 64], |_| std::thread::yield_now());
+        crate::fsops::look_up_from(1, &[(); 64], |_| std::thread::yield_now());
         let mut others = Vec::new();
         while let Ok(other) = File::open("/dev/null") {
             others.push(other);

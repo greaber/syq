@@ -7466,10 +7466,91 @@ fn short_destination_batches_run_in_parallel_only_on_a_network_filesystem() {
         .unwrap()
         .assume_network_file_system_for_test();
     assert_eq!(minimum(&mut network, 3), 2);
-    // A long batch runs in parallel anyway.
+    // A long batch runs in parallel anyway, but only there from the start.
     assert_eq!(minimum(&mut ops, 40), PAR_MIN);
-    assert_eq!(minimum(&mut network, 40), PAR_MIN);
+    assert_eq!(minimum(&mut network, 40), 2);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_metadata_pool_starts_only_for_what_takes_a_while() {
+    let start = POOL_START;
+    let starts = |spent, done, left| starts_pool(Duration::ZERO, spent, done, left);
+    // The first ones show that the rest take as long as starting it.
+    assert!(starts(start / 100, 10, 1000));
+    assert!(!starts(start / 100, 10, 999));
+    assert!(!starts(start / 100, 7, 4096));
+    // One that takes a while is enough, but not a wait before it.
+    assert!(starts(start / 4, 1, 4));
+    assert!(!starts(start / 4, 1, 3));
+    assert!(!starts(start, 1, 1));
+    assert!(!starts(start, 0, 4096));
+    // Many short batches come to as much as a long one, but the pool does not
+    // help with one that takes no time.
+    assert!(starts_pool(start / 2, start / 100, 10, 500));
+    assert!(!starts_pool(start / 2, start / 100, 10, 499));
+    assert!(starts_pool(start, start / 100, 10, 250));
+    assert!(!starts_pool(start, start / 100, 10, 249));
+    // Where the first ones took no time and the rest do, it starts after as
+    // long as starting it takes.
+    for (cached, slow, each) in [(800, 200, 100), (160, 32, 500), (28, 4, 6000)] {
+        let each = Duration::from_micros(each);
+        let spent = |done: u32| {
+            Duration::from_micros(done.min(cached).into()) + each * done.saturating_sub(cached)
+        };
+        let all = cached + slow;
+        let alone =
+            (0..all).find(|&done| starts(spent(done), done as usize, (all - done) as usize));
+        let alone = alone.expect("the pool starts");
+        assert!(alone > cached && spent(alone) < start + each, "{alone}");
+    }
+    // The calling thread does the first ones, each once and in order, and
+    // leaves the rest.
+    let items: Vec<usize> = (0..100).collect();
+    for most in [0, 1, 40, 99, 100, 101] {
+        let mut calls = 0;
+        let count = |&item: &usize| {
+            calls += 1;
+            (item, calls)
+        };
+        let (done, rest) = map_until(|done, left| done == most && left > 0, &items, count);
+        let here = most.min(items.len());
+        assert!(done.into_iter().eq((0..here).map(|item| (item, item + 1))));
+        assert_eq!(rest, &items[here..]);
+    }
+}
+
+/// The calling thread and then the pool look a slow batch up, each item once
+/// and in order.
+#[test]
+fn a_slow_batch_goes_from_the_calling_thread_to_the_pool() {
+    const CHILD_ENV: &str = "SYQ_TEST_COLD_METADATA_POOL_CHILD";
+    const TEST_NAME: &str = "fsops::tests::a_slow_batch_goes_from_the_calling_thread_to_the_pool";
+    // Other tests of this process may start the pool.
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .status_guarded()
+            .unwrap();
+        assert!(status.success(), "cold metadata pool subprocess failed");
+        return;
+    }
+    assert!(METADATA_POOL.get().is_none());
+    let items: Vec<usize> = (0..100).collect();
+    let caller = std::thread::current().id();
+    let found = look_up_from(PAR_MIN, &items, |&item| {
+        std::thread::sleep(POOL_START / 6);
+        (item, std::thread::current().id())
+    });
+    assert!(found.iter().map(|(item, _)| item).eq(&items));
+    let alone = found.iter().take_while(|(_, thread)| *thread == caller);
+    let alone = alone.count();
+    assert!((1..=2).contains(&alone), "{alone}");
+    assert!(found[alone..].iter().all(|(_, thread)| *thread != caller));
+    // Once it runs, even lookups that take no time go there.
+    let found = look_up_from(PAR_MIN, &items, |_| std::thread::current().id());
+    assert!(!found.contains(&caller));
 }
 
 #[test]
@@ -7681,6 +7762,7 @@ fn inode_metadata_reads_share_the_pool_in_request_order() {
 
 #[test]
 fn read_sources_are_rechecked_on_the_reading_thread() {
+    metadata_pool().expect("the metadata pool starts");
     let temporary = crate::test_support::tempdir().unwrap();
     let count = 2 * PAR_MIN;
     for index in 0..count {
