@@ -429,8 +429,11 @@ impl Seen {
             .end()
             .saturating_sub(*sent.start())
             .saturating_add(2 * SKEW);
-        // One that took longer is asked about once, as is one before which no
-        // response told the time.
+        // No response has told the time yet.
+        if *sent.start() == i64::MIN {
+            return;
+        }
+        // One that took longer is asked about once.
         if let Ok(span @ ..=60) = u8::try_from(span) {
             let when = (sent.end() + SKEW, span);
             self.add(etag, Record::new(key, (size, etag), when, Some(stored)));
@@ -633,7 +636,9 @@ mod tests {
         seen.learn(&object("no clock", "1", NOW), i64::MIN);
         seen.learn(&object("no etag", "", NOW), NOW + SETTLED);
         seen.uploaded("no etag", 4, None, &metadata(8), NOW..=NOW);
-        seen.uploaded("no clock", 4, Some("1"), &metadata(8), i64::MIN..=NOW);
+        for end in [i64::MIN, NOW] {
+            seen.uploaded("no clock", 4, Some("1"), &metadata(8), i64::MIN..=end);
+        }
         seen.uploaded("slow", 4, Some("1"), &metadata(8), NOW..=NOW + 600);
         assert!(seen.learned.lock().unwrap().is_empty());
         // Nor is anything where it cannot be saved.

@@ -98,7 +98,10 @@ impl Engine {
             bucket: self.options.bucket.as_str().into(),
             divides: false,
         };
-        if let Err(error) = read(&store, prefix, &keys, seen).await {
+        let requests = self
+            .destination_listing_concurrency()
+            .clamp(1, client::LISTING_REQUESTS);
+        if let Err(error) = read(&store, prefix, &keys, seen, requests).await {
             // The copy itself reports a destination that cannot be listed.
             self.progress.warning(&format!(
                 "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
@@ -119,15 +122,28 @@ impl Engine {
             })
     }
     /// Take the files whose objects a listing has shown to need nothing out
-    /// of `plan`.
+    /// of `plan`, which this puts in key order.
     pub(super) fn take_unchanged(&self, plan: &mut Vec<Source>) -> Vec<Source> {
         let Some(seen) = self.seen.get().filter(|seen| !seen.is_empty()) else {
             return Vec::new();
         };
-        plan.extract_if(.., |source| {
-            self.upload_matches(source, |key, m| seen.current(key, m))
-        })
-        .collect()
+        let same = |source: &Source| self.upload_matches(source, |key, m| seen.current(key, m));
+        // A plan can hold millions of files: move the smaller part of it.
+        let mut kept = 0;
+        for index in 0..plan.len() {
+            if !same(&plan[index]) {
+                plan.swap(kept, index);
+                kept += 1;
+            }
+        }
+        let unchanged = if kept <= plan.len() / 2 {
+            let rest = plan.drain(..kept).collect();
+            std::mem::replace(plan, rest)
+        } else {
+            plan.split_off(kept)
+        };
+        plan.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        unchanged
     }
     pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
         let transfer = &self.args.transfer;
@@ -204,8 +220,14 @@ impl Engine {
 }
 
 /// Read the pages under `prefix` that would show `keys`, which are sorted,
-/// and note in `seen` what they do show.
-async fn read(store: &impl Store, prefix: &str, keys: &[&str], seen: &Seen) -> Result<()> {
+/// and note in `seen` what they do show. Sends `requests` at a time.
+async fn read(
+    store: &impl Store,
+    prefix: &str,
+    keys: &[&str],
+    seen: &Seen,
+    requests: usize,
+) -> Result<()> {
     // These list in no useful order, and refuse to start after a key.
     if store.slash_only() {
         return walk(store, prefix, None, keys, seen).await;
@@ -213,7 +235,7 @@ async fn read(store: &impl Store, prefix: &str, keys: &[&str], seen: &Seen) -> R
     let pages = keys.len().saturating_sub(ROOM).div_ceil(PAGE - ROOM);
     stream::iter(keys.chunks(keys.len().div_ceil(pages.max(1))))
         .map(|keys| walk(store, prefix, Some(predecessor(keys[0])), keys, seen))
-        .buffer_unordered(client::LISTING_REQUESTS)
+        .buffer_unordered(requests)
         .try_collect()
         .await
 }

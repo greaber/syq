@@ -715,9 +715,15 @@ impl Engine {
             if self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
             }
-            let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
-                self.known(i, &plan[i].key)
-            })?;
+            // With nothing left to copy, a worker count that the files would
+            // not allow is still refused, before anything is pruned.
+            let workers = if plan.is_empty() {
+                self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
+            } else {
+                self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
+                    self.known(i, &plan[i].key)
+                })?
+            };
             self.progress
                 .files_total
                 .store((plan.len() + unchanged.len()) as u64, Relaxed);
@@ -2240,10 +2246,11 @@ impl Engine {
             metadata_update: _,
         } = prepared;
         let _interval = self.progress.copying_interval();
-        let sending = self.tuning.service_clock();
+        let mut sending = self.tuning.service_clock();
         let etag = if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
+            sending = self.tuning.service_clock();
             let sent = self
                 .upload_request(&source.key, None, algorithm, checksum, &slot)
                 .send(

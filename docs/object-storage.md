@@ -290,8 +290,10 @@ with one HEAD request for the bucket itself.
 
   A repeated copy therefore doesn't notice an object that someone else
   replaces after syq has listed it, or that the listing doesn't show as
-  replaced yet; the next copy does. Nor does it report an unchanged object
-  that you may no longer read. `--compare hash`, `--copy-if`, any
+  replaced yet; the next copy does. If someone else stores the same contents
+  with other metadata within seconds of syq's own upload, later copies can
+  miss that too. A repeated copy doesn't report an unchanged object that you
+  may no longer read. `--compare hash`, `--copy-if`, any
   `--if-exists` other than `update`, `syq mv`, `--auth-from` and copies
   between buckets don't use what syq remembers. To make one copy check every
   object, delete `~/.cache/syq/s3-seen/`, which holds 64 bytes per object.

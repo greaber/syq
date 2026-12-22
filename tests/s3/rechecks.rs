@@ -99,7 +99,11 @@ fn answer(mut socket: TcpStream, state: &State) {
         socket.read_exact(&mut body).unwrap();
     }
     let now = state.clock.load(Ordering::Relaxed);
-    let date = ("Date".to_owned(), http_date(now));
+    // Without a clock, objects are from its start and responses have no date.
+    let (now, date) = match now {
+        i64::MIN => (START, ("X-No-Date".to_owned(), String::new())),
+        now => (now, ("Date".to_owned(), http_date(now))),
+    };
     let mut objects = state.objects.lock().unwrap();
     let list = query.contains_key("list-type");
     let copied = headers.get("x-amz-copy-source");
@@ -543,6 +547,44 @@ fn a_changed_size_is_noticed_at_an_unchanged_time() {
         ];
         store.cp(&[&args[..], option].concat());
         assert_eq!(std::fs::read(&copy).unwrap(), b"contents 4", "{option:?}");
+    }
+}
+
+/// A request count or worker count that a copy of these files refuses is
+/// refused before pruning, also when none of them has changed.
+#[test]
+fn an_impossible_worker_count_is_refused_before_pruning() {
+    let store = uploaded(20);
+    let extra = store.state.objects.lock().unwrap()["backup/tree/00001"].clone();
+    let key = "backup/tree/extra".to_owned();
+    store.state.objects.lock().unwrap().insert(key, extra);
+    let args = ["--srcs-in", "tree", "--to", "s3://bucket", "--into"];
+    let prune = ["backup/tree", "--prune-before", "--prune"];
+    let workers = ["--performance-tuning", "s3-objects=4097"];
+    let output = store.run(&[&args[..], &prune, &workers].concat());
+    let text = output_text(&output);
+    assert!(
+        text.contains("exceeds the available small-upload capacity"),
+        "{text}"
+    );
+    assert!(!store
+        .state
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|asked| asked.starts_with("POST")));
+}
+
+/// Without a `Date`, nothing tells how old an object is.
+#[test]
+fn a_service_without_a_clock_is_asked_about_each_file() {
+    let store = Store::new();
+    store.state.clock.store(i64::MIN, Ordering::Relaxed);
+    store.files(20);
+    store.upload(&[]);
+    for _ in 0..2 {
+        assert_eq!(asked(&store.upload(&[]), "HEAD"), 20);
     }
 }
 
