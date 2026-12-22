@@ -3499,7 +3499,7 @@ fn missing_ssh_upload_reserves_only_the_split_at_risk_during_look_ahead() {
             .unwrap();
         assert_eq!(
             opts.ssh_update_workers(&sched, limit, size, missing),
-            (initial, false),
+            (initial, reserved),
             "{size}, {ms} ms"
         );
         assert!(!opts.ssh_channels.split_new_upload.load(Relaxed));

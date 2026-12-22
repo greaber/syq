@@ -708,7 +708,7 @@ impl Opts {
     /// shares, another login cannot steal work. The first two workers
     /// can normally share the control login, so give both a share of a
     /// whole download once it exceeds one minimum. Return the initial
-    /// count and whether to keep both shares active instead of probing.
+    /// count and whether to keep both reserved shares active.
     fn ssh_update_workers(
         &self,
         sched: &Sched,
@@ -735,10 +735,10 @@ impl Opts {
                     .get()
                     .is_some_and(|&capacity| self.ssh_channels.can_lend_control(size, capacity))
             {
-                // Use the same cost limits as a fresh upload, but keep
-                // both workers reconnectable and the tuner active.
+                // Use the cost limits of a fresh upload. Both workers
+                // have ordinary, reconnectable channels.
                 sched.reserve_initial_ranges(2);
-                return (2, false);
+                return (2, true);
             }
             return (limit, false);
         }
@@ -4326,7 +4326,7 @@ fn run_transfer(
         }
     };
     let tuner: Mutex<Option<std::thread::JoinHandle<tune::Policy>>> = Mutex::new(None);
-    let steady_ssh_download = std::cell::Cell::new(false);
+    let reserved_ssh_update = std::cell::Cell::new(false);
     let spawn_workers = |initial: usize,
                          refine_start: Option<usize>,
                          profile: tune::TransportProfile| {
@@ -4350,10 +4350,12 @@ fn run_transfer(
             );
             let n0 = gate.active();
             let maximum_workers = maximum_workers.min(gate.resource_limit());
-            let policy = if steady_ssh_download.get() {
-                // Both shares can already be in flight. Probing down would
-                // discard read-ahead and teach the route a file-size limit.
-                tune::Policy::new(n0, n0, n0)
+            let policy = if reserved_ssh_update.get() {
+                // Probing down can discard read-ahead on either share.
+                // A whole upload can still expose smaller ranges once
+                // Prepare rules out a partial. Allow it to grow as usual.
+                let max = if opts.src_remote { n0 } else { maximum_workers };
+                tune::Policy::new(n0, n0.min(max), max)
             } else if refine_start == Some(n0) {
                 tune::Policy::refine(n0, tune::MIN, maximum_workers)
             } else {
@@ -6523,14 +6525,14 @@ fn run_transfer(
                                 && !job.inplace
                                 && !job.compared
                                 && dst_ep.private_ssh_login().is_some();
-                            let (workers, steady) = opts.ssh_update_workers(
+                            let (workers, reserved) = opts.ssh_update_workers(
                                 &sched,
                                 initial,
                                 file_bytes,
                                 may_resume_upload,
                             );
                             initial = workers;
-                            steady_ssh_download.set(steady);
+                            reserved_ssh_update.set(reserved);
                         }
                     }
                     // We haven't measured removals, hard links or
@@ -6765,11 +6767,11 @@ fn run_transfer(
             initial,
             &tune::endpoint_info(&src_ep),
             &tune::endpoint_info(&dst_ep),
-            // A count selected under a shared upload's ceiling must not
-            // become the starting count for other copies on the same route.
+            // A count constrained by this file's ranges must not become
+            // the starting count for other copies on the same route.
             autotune
                 && args.transfer.tuning_options.is_none()
-                && !steady_ssh_download.get()
+                && !reserved_ssh_update.get()
                 && opts.ssh_channels.upload_control.get().is_none(),
         );
     }
