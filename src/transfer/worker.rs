@@ -4407,7 +4407,7 @@ impl Worker {
             self.progress.println(&line);
         } else if self.opts.verbose > 0 {
             self.progress.println(&if let Some(report) = metadata {
-                report.line(&self.opts.display_target(&job.dst()), "file", true)
+                report.line(&self.opts.display_target(&job.dst()), "file", &self.opts)
             } else if contents_match {
                 format!(
                     "replace file {} (requested file metadata differs, and it cannot be changed in place)",

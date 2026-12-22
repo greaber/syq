@@ -1555,11 +1555,10 @@ impl FsOps {
         // its payload instead (`same` but not `unchanged`).
         let mut matched_content: Vec<Option<(RootedTarget, File)>> =
             (0..request.files.len()).map(|_| None).collect();
-        let mut same: Vec<bool> = unchanged
-            .iter()
-            .zip(&replace)
-            .map(|(unchanged, replace)| *unchanged || *replace)
-            .collect();
+        // A quick match that needs replacement still has to pass the
+        // protected content check. Keep its publication condition separate
+        // from the evidence that the payload actually matches.
+        let mut same = unchanged.clone();
         for (i, file) in request.files.iter().enumerate() {
             if (request.reuse_block_size.is_none()
                 && request.if_exists != crate::cli::IfExists::ErrorIfDifferent)
@@ -1684,9 +1683,10 @@ impl FsOps {
                 .zip(matched_content)
                 .enumerate()
                 .map(|(i, (((file, destination), item), matched_content))| {
-                    // A matching file the receiver would not keep is replaced:
-                    // that file, and no other.
-                    let replaced = destination.as_ref().filter(|_| same[i]).map(|stat| {
+                    // Retain the identity guard on a replacement even if a
+                    // byte comparison superseded the initial quick match.
+                    let guard = replace[i] || same[i];
+                    let replaced = destination.as_ref().filter(|_| guard).map(|stat| {
                         TargetCondition::Matches {
                             dev: stat.dev,
                             ino: stat.ino,

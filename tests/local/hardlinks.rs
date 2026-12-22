@@ -1679,3 +1679,87 @@ fn kept_representatives_with_xattrs_keep_their_attributes_and_recheck_changes() 
         identity(&t.path("dst/g0000.link"))
     );
 }
+
+#[test]
+fn small_ssh_upload_does_not_replace_a_protected_link_on_a_quick_match() {
+    for identical in [false, true] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        let source = t.path("src");
+        let target = t.path("dst");
+        let alias = t.path("outside");
+        let old = if identical { b"yes" } else { b"no!" };
+        write(&source, b"yes");
+        write(&target, old);
+        fs::hard_link(&target, &alias).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+        for path in [&target, &source] {
+            set_mtime(path, 1_000_000_000);
+        }
+        let before = identity(&target);
+        for (flag, results) in [("-nv", "preview"), ("-v", "live")] {
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args([
+                    "cp",
+                    "--no-tcp",
+                    "--syq-path",
+                    env!("CARGO_BIN_EXE_syq"),
+                    "--rsh",
+                ])
+                .arg(&ssh)
+                .arg(&source)
+                .args(["--to", "host", "--as"])
+                .arg(&target)
+                .args([
+                    "--copy-metadata=permissions",
+                    "--if-exists=error-if-different",
+                    flag,
+                    "--results",
+                ])
+                .arg(t.path(results))
+                .env("FAKE_REMOTE_HOME", t.path("home"))
+                .env("FAKE_REMOTE_BIN", t.path("bin"))
+                .env("FAKE_RSH_LOG", t.path("ssh.log"))
+                .run()
+                .unwrap();
+            let code = if identical { 0 } else { 23 };
+            assert_eq!(out.status.code(), Some(code), "{flag} {out:?}");
+            let records: Vec<serde_json::Value> = fs::read_to_string(t.path(results))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let summary = records.last().unwrap();
+            assert_eq!(summary["type"], "result");
+            assert_eq!(summary["exit_code"], code);
+            if !identical {
+                assert!(
+                    stderr_of(&out).contains("destination contents differ"),
+                    "{out:?}"
+                );
+                assert_eq!(summary["files_transferred"], 0);
+                let operations: Vec<_> = records
+                    .iter()
+                    .filter(|r| r["type"] == "operation_result")
+                    .map(|r| r["disposition"].as_str().unwrap())
+                    .collect();
+                if flag == "-v" {
+                    assert_eq!(operations, ["failed"]);
+                } else {
+                    assert!(operations.is_empty());
+                }
+            }
+            let replaced = identical && flag == "-v";
+            assert_eq!(identity(&target) != before, replaced);
+            assert_eq!(
+                fs::metadata(&target).unwrap().mode() & 0o777,
+                if replaced { 0o644 } else { 0o600 }
+            );
+            assert_eq!(identity(&alias), before);
+            assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(read(&alias), old);
+            assert_eq!(read(&target), old);
+        }
+    }
+}

@@ -2693,6 +2693,9 @@ fn an_unprivileged_owner_request_is_not_a_confirmed_update() {
     ] {
         let text = copy(extra);
         assert!(text.contains("owner kept on 1 entry"), "{text}");
+        if extra.contains(&"-n") {
+            assert!(!text.contains("unconfirmed"), "{text}");
+        }
         if !extra.contains(&"-n") && fs::metadata(&dst).unwrap().gid() != src.gid() {
             assert!(
                 text.contains("group change unconfirmed on 1 entry"),
@@ -2764,7 +2767,7 @@ fn small_upload_repairs_do_not_name_an_unknown_field() {
     }
     fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(t.path("dst"), fs::Permissions::from_mode(0o644)).unwrap();
-    let run = || {
+    let run = |metadata: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_syq"))
             .args([
                 "cp",
@@ -2777,7 +2780,7 @@ fn small_upload_repairs_do_not_name_an_unknown_field() {
             .arg(t.path("src"))
             .args(["--to", "host", "--as"])
             .arg(t.path("dst"))
-            .args(["--copy-metadata=permissions,mtime,ownership", "-v"])
+            .args([metadata, "-v"])
             .env("FAKE_REMOTE_HOME", t.path("home"))
             .env("FAKE_REMOTE_BIN", t.path("bin"))
             .env("FAKE_RSH_LOG", t.path("ssh.log"))
@@ -2786,9 +2789,12 @@ fn small_upload_repairs_do_not_name_an_unknown_field() {
         assert_output_ok(&out);
         String::from_utf8(out.stdout).unwrap()
     };
-    for time in [1_000_000_000, 1_100_000_000] {
+    for (time, metadata) in [
+        (1_000_000_000, "--copy-metadata=permissions,ownership"),
+        (1_100_000_000, "--copy-metadata=mtime,ownership"),
+    ] {
         set_mtime(&t.path("src"), time);
-        let text = run();
+        let text = run(metadata);
         assert!(
             text.contains("metadata change unconfirmed on 1 entry"),
             "{text}"
@@ -2796,7 +2802,7 @@ fn small_upload_repairs_do_not_name_an_unknown_field() {
         assert!(!text.contains("ownership unconfirmed"), "{text}");
         assert_eq!(permission_bits(&t.path("dst")), 0o600);
         assert_eq!(fs::metadata(t.path("dst")).unwrap().mtime(), time);
-        let rerun = run();
+        let rerun = run(metadata);
         assert!(!rerun.contains("unconfirmed"), "{rerun}");
     }
 }
@@ -2809,6 +2815,18 @@ fn a_group_change_can_succeed_without_field_confirmation() {
     fs::create_dir(t.path("dst")).unwrap();
     std::os::unix::fs::chown(t.path("src"), None, Some(group)).unwrap();
     std::os::unix::fs::chown(t.path("dst"), None, Some(unsafe { libc::getegid() })).unwrap();
+    let preview = syq_cp_in(
+        &t.0,
+        &["src", "--as", "dst", "--copy-metadata=ownership", "-nv"],
+        None,
+    );
+    assert_output_ok(&preview);
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        text.contains("group change subject to permissions for dst/")
+            && !text.contains("unconfirmed"),
+        "{text}"
+    );
     for first in [true, false] {
         let out = syq_cp_in(
             &t.0,
@@ -2825,4 +2843,27 @@ fn a_group_change_can_succeed_without_field_confirmation() {
         assert!(!text.contains("owner kept"), "{text}");
         assert_eq!(fs::metadata(t.path("dst")).unwrap().gid(), group);
     }
+}
+
+#[test]
+fn an_itemized_owner_difference_is_explained_when_the_owner_will_be_kept() {
+    let source = "/usr/bin/true";
+    let Ok(src) = fs::symlink_metadata(source) else {
+        return;
+    };
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 || !src.is_file() || src.uid() == uid {
+        return;
+    }
+    let t = Tmp::new();
+    let target = t.s("copy");
+    assert_output_ok(&syq(&["-t", source, &target]));
+    let out = syq(&["-toni", source, &target]);
+    assert_output_ok(&out);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(".f....o...."), "{text}");
+    assert!(
+        text.contains("owner kept on 1 entry") && !text.contains("changes: none"),
+        "{text}"
+    );
 }

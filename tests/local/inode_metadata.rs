@@ -1676,3 +1676,59 @@ fn link_dest_does_not_link_a_file_with_attributes_a_copy_would_not_have() {
     assert_eq!(attr(&tree.path("dst/tagged"), "user.secret"), None);
     assert_eq!(read(&tree.path("dst/tagged")), b"content");
 }
+
+#[test]
+fn widened_directory_compares_the_original_acl_and_keeps_real_changes() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = Tmp::new();
+    write(&t.path("src/sub/child"), b"new data");
+    let dst = t.path("dest/sub");
+    fs::create_dir_all(&dst).unwrap();
+    let access = "system.posix_acl_access";
+    for dir in [t.path("src/sub"), dst.clone()] {
+        set_attr(&dir, access, &acl(4, 5));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o550)).unwrap();
+    }
+    for change in [false, true] {
+        let source = t.path("src/sub");
+        if change {
+            set_attr(&source, access, &acl(5, 5));
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o550)).unwrap();
+        }
+        let wanted = attr(&source, access).unwrap();
+        for flag in ["-nv", "-v", "-v"] {
+            let before = attr(&dst, access).unwrap();
+            let out = syq_cp_in(
+                &t.0,
+                &[
+                    "src",
+                    "--as",
+                    "dest",
+                    "--copy-metadata=acls",
+                    "--widen-dirs=all",
+                    flag,
+                ],
+                None,
+            );
+            assert_output_ok(&out);
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(
+                text.contains("metadata dest/sub/"),
+                before != wanted,
+                "{text}"
+            );
+            assert_eq!(
+                attr(&dst, access).unwrap(),
+                if flag == "-nv" {
+                    before
+                } else {
+                    wanted.clone()
+                }
+            );
+            assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o777, 0o550);
+        }
+    }
+    assert_eq!(read(&dst.join("child")), b"new data");
+}

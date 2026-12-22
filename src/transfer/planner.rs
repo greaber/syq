@@ -3016,7 +3016,7 @@ impl Planner<'_> {
                             self.progress.println(&report.line(
                                 &opts.display_target(&dst_path),
                                 "file",
-                                true,
+                                opts,
                             ));
                         }
                         return;
@@ -4367,6 +4367,11 @@ impl Planner<'_> {
                 {
                     original = d.clone();
                     original.mode = (d.mode & !0o7777) | (saved.mode & 0o7777);
+                    // On Linux chmod also changed the access ACL's owner
+                    // entry. Compare it as it was before widening.
+                    if let Some(inode) = &mut original.inode_metadata {
+                        inode.resolve_mode(original.mode);
+                    }
                     &original
                 } else {
                     d
@@ -4448,7 +4453,7 @@ impl Planner<'_> {
                         self.progress.println(&report.line(
                             &opts.display_directory(p),
                             "directory",
-                            true,
+                            opts,
                         ));
                     }
                 }

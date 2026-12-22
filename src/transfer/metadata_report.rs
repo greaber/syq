@@ -42,7 +42,10 @@ impl MetadataReport {
         Self {
             updated: other || changed & !(flags::OWNER | flags::GROUP) != 0 || local_root,
             owner_kept: optional_owner && !remote && !local_root,
-            unconfirmed: optional_group || (optional_owner && remote),
+            // An owner change sent to chown makes denial of that whole
+            // call fatal, including a group requested alongside it.
+            unconfirmed: (optional_owner && remote)
+                || (optional_group && !local_root && changed & flags::REQUIRE_OWNER == 0),
         }
     }
 
@@ -84,9 +87,9 @@ impl MetadataReport {
         }
     }
 
-    pub(super) fn line(self, target: &str, kind: &str, preview: bool) -> String {
-        if self.updated {
-            let mut line = if preview {
+    pub(super) fn line(self, target: &str, kind: &str, opts: &Opts) -> String {
+        let mut line = if self.updated {
+            let mut line = if opts.dry_run {
                 format!("update metadata {target} (requested {kind} metadata differs)")
             } else {
                 format!("updated metadata {target}")
@@ -94,37 +97,27 @@ impl MetadataReport {
             if self.owner_kept {
                 line.push_str(" (owner kept)");
             }
-            if self.unconfirmed {
-                line.push_str(if self.owner_kept {
-                    " (group change unconfirmed)"
-                } else {
-                    " (ownership unconfirmed)"
-                });
-            }
             line
         } else if self.owner_kept {
-            let action = if preview {
+            let action = if opts.dry_run {
                 "keep existing owner"
             } else {
                 "kept existing owner"
             };
-            let group = if self.unconfirmed {
-                " (group change unconfirmed)"
-            } else {
-                ""
-            };
-            format!("{action} {target}{group}")
-        } else if preview {
-            format!("request ownership change {target} (depends on receiver permissions)")
+            format!("{action} {target}")
         } else {
-            format!("requested metadata {target} (ownership unconfirmed)")
+            return format!("{} for {target}", ownership_status(opts));
+        };
+        if self.unconfirmed {
+            line.push_str(&format!(" ({})", ownership_status(opts)));
         }
+        line
     }
 
     pub(super) fn settled(self, opts: &Opts, progress: &Progress, target: impl FnOnce() -> String) {
         self.count(progress);
         if opts.verbose > 0 && !opts.rsync_creation {
-            progress.println(&self.line(&target(), "", false));
+            progress.println(&self.line(&target(), "", opts));
         }
     }
 }
@@ -148,15 +141,19 @@ pub(super) fn ownership_notes(p: &Progress, opts: &Opts, parts: &mut Vec<String>
     }
     let unknown = p.ownership_unconfirmed.load(Relaxed);
     if unknown > 0 {
-        let what = match (opts.dry_run, opts.dst_remote) {
-            (true, true) => "ownership subject to permissions",
-            (true, false) => "group change subject to permissions",
-            (false, true) => "ownership unconfirmed",
-            (false, false) => "group change unconfirmed",
-        };
+        let what = ownership_status(opts);
         parts.push(format!(
             "{what} on {}",
             count_label(unknown, "entry", "entries")
         ));
+    }
+}
+
+fn ownership_status(opts: &Opts) -> &'static str {
+    match (opts.dry_run, opts.dst_remote) {
+        (true, true) => "ownership subject to permissions",
+        (true, false) => "group change subject to permissions",
+        (false, true) => "ownership unconfirmed",
+        (false, false) => "group change unconfirmed",
     }
 }

@@ -163,6 +163,8 @@ pub(super) fn print_dry_run_summary(
     } else if progress.errors.load(Relaxed) == 0 && progress.deletions_blocked.load(Relaxed) == 0 {
         if progress.ownership_unconfirmed.load(Relaxed) > 0 {
             crate::output::human_stdout!("  changes: ownership may change");
+        } else if opts.itemize && progress.owners_kept.load(Relaxed) > 0 {
+            crate::output::human_stdout!("  changes: itemized owner differences will be skipped");
         } else {
             crate::output::human_stdout!("  changes: none");
         }
