@@ -114,10 +114,10 @@ pub(super) struct Worker {
     /// The worker can move off the shared SSH login as the copy grows.
     pub(super) on_shared_login: bool,
     /// The login of its own that a worker on the shared login opens.
+    pub(super) own_login: OwnLogin,
     /// Set if one side is the control connection, lent after planning:
     /// whether that is the source.
     pub(super) lent: Option<bool>,
-    pub(super) own_login: OwnLogin,
     /// That login failed: the worker ends its shared sessions and logs in
     /// again through the worker loop, as every later connection does.
     pub(super) leaving_shared_login: bool,

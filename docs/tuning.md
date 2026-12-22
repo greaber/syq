@@ -145,10 +145,10 @@ history off, set `SYQ_TUNING_CACHE` to an empty value.
 With automatic tuning, a small copy between this machine and a server
 usually opens no further connections. One worker copies the files over the
 connection that planned the copy, and `--stats` reports no data connections.
-Small means up to 128 new files or updates to 16, with a few hundred KiB of
-data at most and less when data would travel over TCP. Copies from or to a
-network filesystem keep their workers, since each file can take a while
-there.
+Small means up to 128 files, of which up to 16 replace existing ones, with a
+few hundred KiB of data at most and less when data would travel over TCP. On
+Linux, copies from or to a network filesystem keep their workers, since each
+file can take a while there.
 
 When a larger copy's data travels over SSH, several workers can share a login
 during the copy. Those of a small update usually do, in either direction, and fewer

@@ -395,18 +395,23 @@ fn filesystem_hint(file: &File) -> Option<FilesystemHint> {
         return None;
     }
     #[cfg(target_os = "linux")]
-    let kind = file_system.facts().kind.to_string();
+    let (kind, network) = {
+        let facts = file_system.facts();
+        (facts.kind.to_string(), facts.network)
+    };
     #[cfg(target_os = "macos")]
-    let kind = String::from_utf8_lossy(file_system.kind()).into_owned();
+    let (kind, network) = (
+        String::from_utf8_lossy(file_system.kind()).into_owned(),
+        false,
+    );
     let mut hasher = blake3::Hasher::new();
     hasher.update(kind.as_bytes());
     hasher.update(fsid);
-    let device = file.metadata().ok()?.dev();
     Some(FilesystemHint {
         identity: hasher.finalize().to_hex().to_string(),
         kind,
-        device,
-        network: on_network_file_system(file, device),
+        device: file.metadata().ok()?.dev(),
+        network,
     })
 }
 

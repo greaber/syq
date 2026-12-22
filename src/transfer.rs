@@ -240,17 +240,13 @@ const SMALL_UPDATE_BYTES: u64 = 512 << 10;
 
 /// The most that one worker copies over the control connection instead of
 /// opening a session of its own, which takes three round trips and starts
-/// processes on both machines. New small files would have had one worker
-/// anyway, but an update up to eight, which matters once each file waits for
-/// storage. A network filesystem always gets its workers: with 5 ms for each
-/// operation there, one took 18 s to update 128 files and eight 7 s.
-fn control_copy_files(fresh_destination: bool) -> usize {
-    if fresh_destination {
-        STARTUP_BATCH_FILES
-    } else {
-        2 * tune::START_SSH
-    }
-}
+/// processes on both machines.
+const CONTROL_COPY_FILES: usize = STARTUP_BATCH_FILES;
+
+/// The most of them that can replace files. New small files would have had
+/// one worker anyway, but these up to eight, which matters once each file
+/// waits for storage.
+const CONTROL_COPY_REPLACEMENTS: usize = 2 * tune::START_SSH;
 
 /// How much file data that worker may copy. A new TCP stream takes several
 /// round trips to carry more, and at some size other workers save as many.
@@ -263,6 +259,25 @@ fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
         (false, true) => SMALL_UPDATE_BYTES,
         (false, false) => SMALL_UPDATE_BYTES / 2,
     }
+}
+
+/// Whether one worker on the control connection suits these jobs, each small
+/// enough for a batch (`batch_limit`).
+fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, bytes: u64) -> bool {
+    jobs.planned_size().1 <= bytes
+        && (0..jobs.len()).all(|idx| jobs[idx].entry.size <= batch_limit)
+        && (0..jobs.len())
+            .filter(|&idx| jobs.destination(idx).is_some())
+            .count()
+            <= CONTROL_COPY_REPLACEMENTS
+}
+
+/// Whether a source's filesystem may be a network one, where each file takes a
+/// while and several workers save time: with 5 ms for each operation, one
+/// took 18 s to update 128 files and eight 7 s. FUSE and some NFS mounts
+/// cannot be identified at all.
+fn may_be_network(filesystem: Option<&FilesystemHint>) -> bool {
+    filesystem.is_none_or(|filesystem| filesystem.network)
 }
 
 // One already-open control channel and the two ordinary startup channels.
@@ -5166,6 +5181,10 @@ fn run_transfer(
     let network_destination = initial_destination_filesystem
         .as_ref()
         .is_some_and(|info| info.network);
+    // Unknown when it was not looked up, as under --existing.
+    let maybe_network_destination = initial_destination_filesystem
+        .as_ref()
+        .is_none_or(|info| info.network);
     let fresh_capacity = initial_destination_filesystem.and_then(|info| {
         (fresh_destination && args.dry_run).then_some(FreshCapacityPlan {
             device: info.device,
@@ -5900,12 +5919,12 @@ fn run_transfer(
         && bwlimit.is_none()
         // The control restores the directories on the way at the end.
         && !destination_path_prepared
-        && !network_destination
+        && !maybe_network_destination
         && !source_roots
             .get()
             .expect("source roots registered")
             .iter()
-            .any(|root| root.filesystem.as_ref().is_some_and(|fs| fs.network));
+            .any(|root| may_be_network(root.filesystem.as_ref()));
     #[cfg(debug_assertions)]
     let may_copy_on_control =
         may_copy_on_control && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
@@ -5915,7 +5934,7 @@ fn run_transfer(
             // Even on a local network, planning takes some milliseconds and
             // starting a session's processes takes more.
             2 * round_trip.unwrap_or_default() + std::time::Duration::from_millis(10),
-            control_copy_files(fresh_destination),
+            CONTROL_COPY_FILES,
             control_copy_bytes(opts.src_remote, tcp),
         );
     }
@@ -6600,7 +6619,7 @@ fn run_transfer(
                 progress.error("syq: destination root is missing and cannot be anchored");
                 sched.abort();
             } else {
-                let (multiplex_small_files, all_shared_batches, file_jobs, file_bytes) = {
+                let (multiplex_small_files, suits_control, file_jobs, file_bytes) = {
                     let jobs = sched.jobs.lock().unwrap();
                     // Releasing an earlier batch must not make an unsuitable
                     // tree share one login just because the tail is small.
@@ -6622,19 +6641,25 @@ fn run_transfer(
                         sched.set_batch_start(0);
                     }
                     let (files, bytes) = jobs.planned_size();
-                    let batched =
-                        (0..jobs.len()).all(|idx| jobs[idx].entry.size <= streaming_batch_limit);
-                    (share, batched, files, bytes)
+                    let suits_control = suits_control_copy(
+                        &jobs,
+                        streaming_batch_limit,
+                        control_copy_bytes(opts.src_remote, all_remote_endpoints_use_tcp),
+                    );
+                    (share, suits_control, files, bytes)
                 };
                 let lent = may_copy_on_control
-                    && all_shared_batches
-                    && file_bytes
-                        <= control_copy_bytes(opts.src_remote, all_remote_endpoints_use_tcp)
+                    && suits_control
                     && st.lend_small_copy_control(&mut src_ctl);
                 if lent {
                     // Workers waiting to connect end, and a tuner that has
                     // started for them adds no more.
                     gate.limit_resources(1);
+                    if args.verbose >= 2 && !args.quiet {
+                        crate::output::diagnostic!(
+                            "syq: small copy: one worker sends the files on the control connection"
+                        );
+                    }
                     for id in gate.begin_warming(1) {
                         spawn_worker(id);
                     }

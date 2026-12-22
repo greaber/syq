@@ -2705,15 +2705,22 @@ fn a_small_plan_is_copied_on_the_control_connection() {
         (true, 100, 129, false),
         (false, 100, 16, true),
         (true, 100, 17, true),
+        (true, 100, 18, true),
     ] {
-        for update in [false, true] {
-            // Updates of more files keep several workers.
-            let on_control = on_control && (!update || files <= 16);
-            let context = format!("pull={pull} {files} files of {size}, update={update}");
+        // Into a new directory, beside other files, or over most of them.
+        for (existing, update) in [(false, false), (true, false), (true, true)] {
+            // More replacements keep several workers.
+            let on_control = on_control && (!update || files <= 17);
+            let context = format!(
+                "pull={pull} {files} files of {size}, existing={existing}, update={update}"
+            );
             let t = Tmp::new();
             let ssh = fake_ssh(&t);
             for i in 0..files {
                 write(&t.path(&format!("src/d{}/f{i}", i % 3)), &prng(size, i));
+            }
+            if existing {
+                write(&t.path("dst/kept"), b"kept");
             }
             if update {
                 // One new file, and all others changed.
@@ -2724,7 +2731,6 @@ fn a_small_plan_is_copied_on_the_control_connection() {
                     );
                     set_mtime(&t.path(&format!("dst/d{}/f{i}", i % 3)), 1);
                 }
-                write(&t.path("dst/kept"), b"kept");
             }
             let out = small_plan_copy(&t, &ssh, pull).run().unwrap();
             assert_output_ok(&out);
@@ -2806,6 +2812,8 @@ fn a_small_plan_needs_no_tcp_workers() {
                 .env("XDG_CONFIG_HOME", t.path("config"))
                 .env("XDG_CACHE_HOME", t.path("cache"))
                 .env("SYQ_TEST_REQUIRE_TCP", "1")
+                // Workers wait for planning in proportion to this.
+                .env("SYQ_TEST_SSH_SETUP_MS", "90")
                 .env("SYQ_TEST_WORKER_EVENTS", t.path("events"))
                 .run()
                 .unwrap();
@@ -2833,14 +2841,21 @@ fn a_small_plan_needs_no_tcp_workers() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_small_plan_keeps_its_workers_on_a_network_filesystem() {
-    for pull in [false, true] {
+    // --existing does not look up the destination's filesystem.
+    for (pull, existing) in [(false, false), (true, false), (false, true), (true, true)] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         for i in 0..4 {
             write(&t.path(&format!("src/new-{}/f{i}", i % 3)), &prng(5000, i));
         }
         write(&t.path("dst/other"), b"kept");
+        if existing {
+            for i in 0..4 {
+                write(&t.path(&format!("dst/new-{}/f{i}", i % 3)), b"old");
+            }
+        }
         let out = small_plan_copy(&t, &rsh, pull)
+            .args(existing.then_some("--existing"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
             .run()
@@ -2850,12 +2865,12 @@ fn a_small_plan_keeps_its_workers_on_a_network_filesystem() {
             assert_eq!(
                 read(&t.path(&format!("dst/new-{}/f{i}", i % 3))),
                 prng(5000, i),
-                "pull={pull}"
+                "pull={pull} existing={existing}"
             );
         }
         assert!(
             !String::from_utf8_lossy(&out.stdout).contains("connections: none"),
-            "pull={pull}: {out:?}"
+            "pull={pull} existing={existing}: {out:?}"
         );
     }
 }

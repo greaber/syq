@@ -13056,3 +13056,16 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         assert!(!worker.snapshot_candidate(0));
     }
 }
+
+#[test]
+fn an_unidentified_source_filesystem_may_be_a_network_mount() {
+    let hint = |network| FilesystemHint {
+        identity: String::new(),
+        kind: "ext".into(),
+        device: 1,
+        network,
+    };
+    assert!(!may_be_network(Some(&hint(false))));
+    assert!(may_be_network(Some(&hint(true))));
+    assert!(may_be_network(None));
+}
