@@ -2,7 +2,7 @@
 //! (`include/uapi/linux/fuse.h`), each request answered when `model` says.
 
 use crate::model::{mix, Kind, Model, Spec, KINDS};
-use crate::tree::{Body, Children, Content, Node, Tree};
+use crate::tree::{Body, Children, Content, FileSet, Node, Tree};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
@@ -65,6 +65,14 @@ fn wall_clock() -> (u64, u32) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     (time.as_secs(), time.subsec_nanos())
+}
+
+impl Node {
+    /// Note a change made by a request that finishes now.
+    fn change(&mut self) {
+        self.changed = wall_clock();
+        self.touched = now();
+    }
 }
 
 struct Request {
@@ -227,10 +235,9 @@ impl Volume {
     }
 
     fn touch(&mut self, directory: u64) {
-        let now = wall_clock();
         if let Some(node) = self.tree.nodes.get_mut(&directory) {
-            node.modified = now;
-            node.changed = now;
+            node.change();
+            node.modified = node.changed;
         }
     }
 
@@ -239,7 +246,9 @@ impl Volume {
         if children.get(name).is_some() {
             return Err(libc::EEXIST);
         }
-        let id = (self.tree).put(parent, name, Node::new(body, mode, wall_clock()));
+        let mut node = Node::new(body, mode, wall_clock());
+        node.change();
+        let id = self.tree.put(parent, name, node);
         self.touch(parent);
         Ok(id)
     }
@@ -258,7 +267,7 @@ impl Volume {
         self.tree.children(parent).unwrap().remove(name);
         let node = self.tree.nodes.get_mut(&id).unwrap();
         node.links = node.links.saturating_sub(1);
-        node.changed = wall_clock();
+        node.change();
         self.touch(parent);
         Ok(())
     }
@@ -282,7 +291,7 @@ impl Volume {
             self.tree.children(from).unwrap().remove(names.0);
         }
         (self.tree.children(to).ok_or(libc::ENOTDIR)?).insert(names.1, moved);
-        self.tree.nodes.get_mut(&moved).unwrap().changed = wall_clock();
+        self.tree.nodes.get_mut(&moved).unwrap().change();
         self.touch(from);
         self.touch(to);
         Ok(Vec::new())
@@ -291,7 +300,6 @@ impl Volume {
     fn set_attributes(&mut self, request: &Request) -> Reply {
         let valid = request.u32(0);
         let set = |bit: u32| valid & (1 << bit) != 0;
-        let now = wall_clock();
         let node = (self.tree.nodes.get_mut(&request.node)).ok_or(libc::ENOENT)?;
         if set(0) {
             node.mode = (node.mode & libc::S_IFMT) | (request.u32(68) & 0o7777);
@@ -307,14 +315,14 @@ impl Volume {
                 return Err(libc::EISDIR);
             };
             content.bytes().resize(request.u64(16) as usize, 0);
-            node.modified = now;
+            node.modified = wall_clock();
         }
         if set(8) {
-            node.modified = now;
+            node.modified = wall_clock();
         } else if set(5) {
             node.modified = (request.u64(40), request.u32(60));
         }
-        node.changed = now;
+        node.change();
         self.attribute_reply(request.node)
     }
 
@@ -428,7 +436,9 @@ impl Volume {
                 if self.child(node, name).is_ok() {
                     return Err(libc::EEXIST);
                 }
-                (self.tree.nodes.get_mut(&target).ok_or(libc::ENOENT)?).links += 1;
+                let linked = self.tree.nodes.get_mut(&target).ok_or(libc::ENOENT)?;
+                linked.links += 1;
+                linked.change();
                 self.tree.children(node).unwrap().insert(name, target);
                 self.touch(node);
                 self.entry(target)
@@ -468,8 +478,8 @@ impl Volume {
                     bytes.resize(offset + data.len(), 0);
                 }
                 bytes[offset..offset + data.len()].copy_from_slice(data);
-                file.modified = wall_clock();
-                file.changed = file.modified;
+                file.change();
+                file.modified = file.changed;
                 let mut out = (data.len() as u32).to_le_bytes().to_vec();
                 out.extend([0; 4]);
                 Ok(out)
@@ -655,6 +665,22 @@ impl Mounted {
         }
         volume.model = None;
         std::mem::take(&mut volume.load)
+    }
+}
+
+impl Mounted {
+    /// When each file of the set was last changed at its final name, if a
+    /// request ever did. Asking the server leaves its clients' caches alone,
+    /// which watching the mount would not.
+    pub fn arrivals(&self, files: &FileSet) -> Vec<Option<u64>> {
+        let mut volume = self.volume.lock().unwrap();
+        (0..files.count())
+            .map(|index| {
+                let file = files.file(index, 0);
+                let node = volume.tree.find(&file.directory, &file.name)?;
+                (node.touched > 0).then_some(node.touched)
+            })
+            .collect()
     }
 }
 

@@ -8,8 +8,9 @@ import bisect
 import math
 
 FIXED = (2, 4, 8, 16, 32, 64, 128, 256)
-# Which of them to run first. `untried` then closes in on the best.
-FIRST = (8, 32, 128)
+# A few of them, spread out: where to start looking for the best, and what the
+# search makes do with.
+FEW = (8, 32, 128)
 # A difference has to pass both to count. Virtual time charges nothing for
 # computing, so a real copy can differ by a tenth of a second or two.
 RELATIVE, SECONDS = 0.05, 0.25
@@ -41,21 +42,33 @@ def seconds(results):
     return [result["elapsed_s"] for result in results]
 
 
-def untried(runs):
-    """The counts beside the best one so far that have not been run. Without
-    any, no other count is better: past the best, every doubling only adds
-    workers that the storage cannot use."""
-    if not any(count in runs for count in FIXED):
-        return list(FIRST)
-    best = FIXED.index(best_fixed(runs))
-    return [count for count in FIXED[max(0, best - 1):best + 2] if count not in runs]
+def untried(runs, changing=False):
+    """The fixed counts still to run before the best one is known. Storage
+    that stays the same gets faster with more workers until it is full, and
+    then no faster, so the best is beside whatever comes close to it. When
+    storage changes during the copy any count may happen to suit it."""
+    tried = {count for count in FIXED if count in runs}
+    if changing or not tried:
+        return [count for count in (FIXED if changing else FEW) if count not in tried]
+    times = {count: seconds(runs[count])[0] for count in tried}
+    close = [FIXED.index(count) for count, time in times.items()
+             if time <= 1.1 * min(times.values())]
+    beside = {FIXED[index] for place in close for index in (place - 1, place + 1)
+              if 0 <= index < len(FIXED)}
+    return sorted(beside - tried)
 
 
 def best_fixed(runs):
-    """The fewest workers whose typical time is within 3% of the shortest."""
-    times = {count: typical(seconds(runs[count])) for count in FIXED if count in runs}
+    """The fewest workers within 3% of the shortest time, in the first draw,
+    which every count has."""
+    times = {count: seconds(runs[count])[0] for count in FIXED if count in runs}
     least = min(times.values())
     return min(count for count, time in times.items() if time <= least * 1.03)
+
+
+def stopped(result):
+    """Whether the copy ran into the time limit instead of finishing."""
+    return bool(result.get("failure", {}).get("timed_out"))
 
 
 def compare(base, new):
@@ -67,7 +80,15 @@ def compare(base, new):
     slower = sum(r > 1 + RELATIVE / 2 for r in ratios)
     faster = sum(r < 1 - RELATIVE / 2 for r in ratios)
     most = len(ratios) * 2 / 3
-    if ratio > 1 + RELATIVE and moved > SECONDS and slower >= most:
+    ends = {(stopped(a), stopped(b)) for a, b in zip(base, new)}
+    if (False, True) in ends:
+        verdict = "worse"
+    elif (True, True) in ends:
+        # Equal times would say nothing here but that both hit the limit.
+        verdict = "unfinished"
+    elif (True, False) in ends:
+        verdict = "better"
+    elif ratio > 1 + RELATIVE and moved > SECONDS and slower >= most:
         verdict = "worse"
     elif ratio < 1 / (1 + RELATIVE) and moved > SECONDS and faster >= most:
         verdict = "better"
@@ -174,8 +195,8 @@ def losses(automatic, fixed, best, dials):
 
 def judge(situation, runs, base, new=None):
     """Everything the report says about one situation. `runs` maps a fixed
-    count or a build's name to one result per draw. The fixed counts may have
-    fewer draws: they vary little from one to the next."""
+    count or a build's name to one result per draw. Fixed counts other than
+    the best may have fewer draws, and then stand for the rest of them."""
     best = best_fixed(runs)
     draws = len(runs[base])
     fixed = {count: [runs[count][draw % len(runs[count])] for draw in range(draws)]
@@ -193,8 +214,9 @@ def judge(situation, runs, base, new=None):
                          situation.dials) for draw, result in enumerate(results)]
         out["builds"][build] = {
             "s": typical(seconds(results)), "behind": typical(ratios), "worst": max(ratios),
-            "first_s": middle([(result["arrived_s"] or [result["elapsed_s"]])[0]
-                               for result in results]),
+            "stopped": sum(map(stopped, results)),
+            "first_s": middle([result["arrived_s"][0] for result in results])
+                       if all(result["arrived_s"] for result in results) else None,
             "peak_mb": max(sum(cost(result, role, "peak_kb") for role in ROLES)
                            for result in results) / 1024,
             # As shares of the best fixed time, so long copies do not drown

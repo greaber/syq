@@ -3,7 +3,8 @@
 //! `wind-tunnel guest PLAN RESULTS` is the first process of the virtual
 //! machine that `scripts/wind-tunnel.py` boots, where waiting takes no real
 //! time. `wind-tunnel native PLAN RESULTS` runs the same plan in real time,
-//! in a user and mount namespace of its own.
+//! in namespaces of its own. Either way it can write nowhere on the host but
+//! in RESULTS.
 
 mod far;
 mod fuse;
@@ -54,6 +55,42 @@ fn unmount(target: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Make everything this process sees read-only, except what is below `kept`.
+/// The mounts are its own namespace's, so the host notices nothing.
+fn seal(kept: &Path) -> io::Result<()> {
+    let set = |path: &Path, flags: libc::c_int, set: u64, clear: u64| -> io::Result<()> {
+        let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: the attributes are plain data and outlive the call, as the
+        // path does.
+        let result = unsafe {
+            let mut attributes: libc::mount_attr = std::mem::zeroed();
+            attributes.attr_set = set;
+            attributes.attr_clr = clear;
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                flags,
+                &attributes,
+                std::mem::size_of_val(&attributes),
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    bind(kept, kept)?;
+    set(
+        Path::new("/"),
+        libc::AT_RECURSIVE,
+        libc::MOUNT_ATTR_RDONLY,
+        0,
+    )?;
+    set(kept, 0, 0, libc::MOUNT_ATTR_RDONLY)
 }
 
 /// Bring up the interface that syq reaches its local receiver through. It
@@ -127,6 +164,7 @@ fn main() {
             let work = Path::new(results).join("work");
             std::fs::create_dir_all(&work)
                 .and_then(|()| start_loopback())
+                .and_then(|()| seal(Path::new(results)))
                 .and_then(|()| mount("work", &work.display().to_string(), "tmpfs", ""))
                 .and_then(|()| run_plan(Path::new(plan), &work, Path::new(results)))
         }

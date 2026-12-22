@@ -9,13 +9,10 @@ import json
 import math
 from typing import NamedTuple
 
-from wind_tunnel import judge, situations
+from wind_tunnel import evaluate, judge, situations
 
 # What counts as a find: this many times as long, and this many seconds more.
 TIMES, SECONDS = 1.25, 0.5
-# Fixed counts to hold a build against while searching. Each candidate costs a
-# copy with every one of them.
-YARDSTICK = (8, 32, 128)
 
 
 class Find(NamedTuple):
@@ -41,11 +38,11 @@ class Hunt:
         self.seen = {}
 
     def measure(self, candidates, draws=1, label="copies searched"):
-        """The typical ratio of each candidate, or 0 when it is too small a
-        difference in seconds to matter."""
+        """The typical ratio of each candidate, or 0 when the difference in
+        seconds is too small to matter or it was not the situation it says."""
         chosen = [situations.Situation(key(dials), "", dials) for dials in candidates]
         base, new = self.runs.base, self.runs.new
-        yardstick = [base] if new else YARDSTICK
+        yardstick = [base] if new else judge.FEW
         self.runs.add([(situation, arm, draws)
                        for situation in {situation.name: situation for situation in chosen}.values()
                        for arm in (new or base, *yardstick)], label)
@@ -56,7 +53,9 @@ class Hunt:
                 *(judge.seconds(self.runs.of(situation, arm)[:draws]) for arm in yardstick))]
             ratio = judge.typical([a / b for a, b in zip(tested, against)])
             more = judge.typical(tested) - judge.typical(against)
-            ratios.append(ratio if more > SECONDS else 0.0)
+            strayed = any(evaluate.strayed(situation, self.runs.of(situation, build))
+                          for build in (base, new) if build)
+            ratios.append(ratio if more > SECONDS and not strayed else 0.0)
         return ratios
 
     def worst(self, count, each=3):

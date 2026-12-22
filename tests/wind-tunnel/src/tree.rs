@@ -113,6 +113,9 @@ pub struct Node {
     /// Modification and change times: seconds, nanoseconds.
     pub modified: (u64, u32),
     pub changed: (u64, u32),
+    /// When a request last changed it, on the clock copies are timed with.
+    /// Zero for what a tree was filled with.
+    pub touched: u64,
 }
 
 impl Node {
@@ -130,6 +133,7 @@ impl Node {
             gid: 0,
             modified,
             changed: modified,
+            touched: 0,
         }
     }
 }
@@ -191,6 +195,13 @@ pub struct Tree {
 }
 
 impl Tree {
+    /// The node at a path of two names.
+    pub fn find(&mut self, directory: &str, name: &str) -> Option<&Node> {
+        let parent = self.children(ROOT)?.get(directory.as_bytes())?;
+        let node = self.children(parent)?.get(name.as_bytes())?;
+        self.nodes.get(&node)
+    }
+
     pub fn new() -> Self {
         let root = Node::new(
             Body::Directory(Children::default()),

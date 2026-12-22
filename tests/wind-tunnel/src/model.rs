@@ -303,6 +303,8 @@ impl Model {
                     let (_, job) = self.current.take().unwrap();
                     finished(clock, job.id);
                     self.share(clock);
+                    // Channels may have opened at this very moment.
+                    self.admit(clock);
                     continue;
                 }
             }
@@ -440,6 +442,20 @@ mod tests {
             ..latency(10.0)
         };
         assert_eq!(elapsed(opened, 100, 100, 0), 25 * MS);
+        // The first request leaves the shared part just as channels open. The
+        // third must start then, not when the second makes room at 14 ms.
+        let together = Spec {
+            channels: 1,
+            shared_request: 5e6,
+            schedule: vec![Change {
+                at: 12 * MS,
+                speed: 1.0,
+                shared_speed: 1.0,
+                channels: 2,
+            }],
+            ..latency(7.0)
+        };
+        assert_eq!(elapsed(together, 3, 3, 0), 24 * MS);
     }
 
     #[test]

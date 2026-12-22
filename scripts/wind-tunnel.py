@@ -6,6 +6,7 @@ compare  Run the known situations. Say where a change helps and hurts, and how
 search   Hunt for the situations that treat a build worst, and simplify them.
 real     Repeat situations in real time on this machine, with the builds users
          run. Say how well virtual time predicted them, and what they cost.
+         Leaves out those with a second machine.
 list     Describe the known situations.
 
 A build is a Git revision, a syq executable, or `worktree` for this checkout
@@ -44,8 +45,11 @@ def choose(names):
     chosen = []
     for name in names:
         if name.startswith("{"):
-            dials = ast.literal_eval(name)
-            chosen.append(situations.Situation(name, situations.words(dials), dials))
+            try:
+                dials = ast.literal_eval(name)
+                chosen.append(situations.Situation(name, situations.words(dials), dials))
+            except (SyntaxError, ValueError) as error:
+                raise ToolError(f"cannot run {name}: {error}") from error
         elif name in known:
             chosen.append(known[name])
         else:
@@ -62,8 +66,10 @@ def compare(options):
     about = f"{base.name}, {base.revision}."
     if new:
         about = f"Before: {base.revision}. After: {new.name}, {new.revision}."
-    about += (f" {len(judged)} situations, {options.draws} draws each, run as real copies in "
-              "virtual time. Every copied byte was checked.")
+    draws = "1 draw" if options.draws == 1 else f"{options.draws} draws"
+    about += (f" {len(judged)} situations, {draws} each, run as real copies in "
+              "virtual time. The best fixed count is out of "
+              f"{', '.join(map(str, judge.FIXED[:-1]))} and {judge.FIXED[-1]}.")
     print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")
@@ -81,7 +87,7 @@ def real(options):
     virtual = evaluate.Runs(machine.Tunnel(options.jobs), *builds(options))
     virtual.add([(situation, build, options.draws) for situation in both
                  for build in (virtual.base, virtual.new) if build], "automatic copies")
-    virtual.sweep(both)
+    virtual.sweep(both, options.draws)
     best = {situation.name: judge.best_fixed(virtual.results[situation.name])
             for situation in both}
     actual = evaluate.Runs(machine.Tunnel(options.jobs and max(1, options.jobs // 4), real=True),

@@ -56,6 +56,7 @@ PLACES = {
 }
 FAR = ("nfs", "ssh", "tcp")
 SERVED_ONLY = ("jitter", "stragglers", "at_once", "requests_per_s", "crowd")
+LIMITS = ("at_once", "requests_per_s", "link_mb_s", "crowd")
 
 
 class Situation(NamedTuple):
@@ -65,10 +66,37 @@ class Situation(NamedTuple):
 
 
 def full(dials):
+    """Every dial. Refuses a setting that would be described but not run."""
     unknown = set(dials) - set(CALM)
     if unknown:
         raise ValueError(f"no such dial: {', '.join(sorted(unknown))}")
-    return CALM | dials
+    s = CALM | dials
+    if s["place"] not in ("mount", "disk"):
+        idle = [dial for dial in SERVED_ONLY if s[dial] != CALM[dial]]
+        if s["place"] == "memory":
+            idle += [dial for dial in ("link_mb_s", "change") if s[dial]]
+        if idle:
+            raise ValueError(f"{s['place']} has no {' or '.join(idle)}")
+        if s["place"] != "nfs" and s["slow"] == "both":
+            raise ValueError(f"{s['place']} can be slow on one side only")
+    change = s["change"]
+    if change and change["by"] == 0 and not change.get("for_s"):
+        raise ValueError("a pause has to end")
+    if change and change.get("of") == "capacity" and not limited(s):
+        raise ValueError("nothing limits the capacity that would change")
+    if s["earlier"] and any(dial not in LIMITS or value for dial, value in lifted(s).items()):
+        raise ValueError("earlier copies can differ only in lacking a limit")
+    return s
+
+
+def limited(s):
+    """Whether requests share anything that can run out."""
+    return any(s.get(dial) for dial in LIMITS)
+
+
+def lifted(s):
+    """The limits that earlier copies did not have, as dials."""
+    return {dial: value for dial, value in s["earlier"].items() if dial != "copies"}
 
 
 def number(value):
@@ -158,8 +186,7 @@ def words(dials):
     if machine:
         more.append(f"the machine has {' and '.join(machine)}")
     if s["earlier"]:
-        before = {dial: value for dial, value in s["earlier"].items() if dial != "copies"}
-        when = "just like it ran before" if not before else "ran before it had these limits"
+        when = "ran before it had these limits" if lifted(s) else "just like it ran before"
         more.append(f"{s['earlier']['copies']} copies {when}")
     return ". ".join([text] + [part[0].upper() + part[1:] for part in more]) + "."
 
@@ -218,8 +245,7 @@ def cases(dials, seed, workers):
     s = full(dials)
     steps = [s]
     if s["earlier"] and workers is None:
-        before = {dial: value for dial, value in s["earlier"].items() if dial != "copies"}
-        steps = [s | before] * s["earlier"]["copies"] + [s]
+        steps = [s | lifted(s)] * s["earlier"]["copies"] + [s]
     out = []
     for version, step in enumerate(steps, 1):
         server = ["far"] if s["place"] in ("ssh", "tcp") else []
@@ -462,8 +488,7 @@ def repair(dials):
         s["files"] = int(tidy(max(1, room / each)))
     if s.get("at_once"):
         s["at_once"] = max(1, round(s["at_once"]))
-    limited = any(s.get(dial) for dial in ("at_once", "requests_per_s", "link_mb_s", "crowd"))
-    if s.get("change") and not limited and s["change"].get("of") == "capacity":
+    if s.get("change") and s["change"].get("of") == "capacity" and not limited(s):
         s["change"] = s["change"] | {"of": "all"}
     if s.get("change") and s["change"]["by"] == 0:
         # A pause has to end, and stops everything alike.

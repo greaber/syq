@@ -7,8 +7,10 @@ description: How to judge a change to syq's automatic worker counts with scripts
 
 `scripts/wind-tunnel.py` runs the real `syq` binary in a small virtual machine
 whose clock skips every wait. Copies that would take minutes against slow
-storage finish in seconds, and a result repeats exactly however busy the
-machine is. Only what syq does can make two builds differ.
+storage finish in seconds, and it does not matter how busy the machine is.
+Copies from slow storage repeat exactly. Copies to it, or over a network, can
+differ by up to about 3% between identical builds, so a difference counts only
+from 5%.
 
 ```sh
 scripts/wind-tunnel.py compare                 # this checkout against where its branch started
@@ -23,14 +25,17 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
 
 ## Working on the tuner
 
-1. Run `compare` on the branch as it is. Results are kept under
-   `target/wind-tunnel`, so later runs only repeat the build that changed.
+1. Run `compare` on the branch as it is. Results are kept in
+   `target/wind-tunnel/results`, so later runs only repeat the build that
+   changed. Delete that directory to run everything again.
 2. After each change run `compare`, and `search` before calling it done. A
    change that helps the known situations often hurts one nobody listed.
 3. Explain every situation that got slower. Its chart shows the worker count
    and the files arriving, before and after.
 4. Repeat the ones that matter with `real` before claiming a speedup or a
-   regression. That also gives CPU time and memory for the pull request.
+   regression. That also gives the coordinator's and the receiver's CPU time
+   and peak memory. It cannot run NFS, SSH or TCP situations. Those need a
+   real second machine.
 5. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`.
 
 ## The simulator beside it

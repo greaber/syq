@@ -5,12 +5,12 @@ use crate::fuse::{now, Load, Mounted};
 use crate::model::{Change, Spec, KINDS};
 use crate::tree::{pattern, FileSet, Tree};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -145,37 +145,71 @@ fn write_files(path: &Path, files: &FileSet, version: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Files whose contents or modification time are not the copied version's,
-/// and entries that should not be there.
+/// Files that are not the copied version's regular file with its contents and
+/// modification time, and entries that should not be there.
 fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> {
-    let (mut wrong, mut found) = (0, 0);
+    let (mut wrong, mut extra) = (0, 0);
+    let (mut directories, mut names) = (HashSet::new(), HashSet::new());
     let (mut expected, mut bytes) = (Vec::new(), Vec::new());
     for index in 0..files.count() {
         let file = files.file(index, version);
+        let name = Path::new(&file.directory).join(&file.name);
         let mut right = || -> io::Result<bool> {
-            let mut copied = fs::File::open(path.join(&file.directory).join(&file.name))?;
+            let mut copied = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path.join(&name))?;
             let metadata = copied.metadata()?;
             expected.resize(file.size as usize, 0);
             pattern(file.seed, 0, &mut expected);
             bytes.resize(metadata.len() as usize, 0);
             copied.read_exact(&mut bytes)?;
-            Ok(bytes == expected && metadata.mtime() as u64 == file.modified.0)
+            Ok(metadata.is_file()
+                && bytes == expected
+                && metadata.mtime() as u64 == file.modified.0)
         };
         wrong += u64::from(!right().unwrap_or(false));
+        directories.insert(PathBuf::from(file.directory));
+        names.insert(name);
     }
     // A failed copy may not have created the destination.
-    for directory in fs::read_dir(path).into_iter().flatten() {
-        let directory = directory?.path();
-        found += if directory.is_dir() {
-            fs::read_dir(directory)?.count() as u64
-        } else {
-            1
-        };
+    let mut unread = vec![PathBuf::new()];
+    while let Some(directory) = unread.pop() {
+        for entry in fs::read_dir(path.join(&directory)).into_iter().flatten() {
+            let entry = entry?;
+            let name = directory.join(entry.file_name());
+            let kind = entry.file_type()?;
+            extra += u64::from(
+                !(kind.is_dir() && directories.contains(&name)
+                    || kind.is_file() && names.contains(&name)),
+            );
+            if kind.is_dir() {
+                unread.push(name);
+            }
+        }
     }
-    Ok((wrong, found.saturating_sub(files.count())))
+    Ok((wrong, extra))
 }
 
-/// Notes when each file reaches its final name, as a user would see it.
+/// Seconds from `start` until each percent of the files had arrived, or
+/// nothing if some never did.
+fn arrival_curve(times: Vec<Option<u64>>, start: u64) -> Value {
+    let mut arrived: Vec<u64> = match times.into_iter().collect() {
+        Some(arrived) => arrived,
+        None => return Value::Null,
+    };
+    arrived.sort_unstable();
+    let last = arrived.len() - 1;
+    (0..=100)
+        .map(|percent| {
+            let at = arrived[(last * percent).div_ceil(100)];
+            json!(at.saturating_sub(start) as f64 / 1e9)
+        })
+        .collect()
+}
+
+/// Notes when each file reaches its final name in a directory of this
+/// machine's own, where watching costs the copy nothing.
 struct Arrivals {
     times: Arc<Mutex<(Vec<Option<u64>>, bool)>>,
     /// Closing the pipe's other end stops the thread.
@@ -215,25 +249,16 @@ impl Arrivals {
         })
     }
 
-    /// Seconds from `start` until each percent of the files had arrived, or
-    /// nothing if some never did.
-    fn finish(self, start: u64) -> Value {
+    /// When each file arrived. None of them count if events were lost.
+    fn finish(self) -> Vec<Option<u64>> {
         drop(self.running);
         let _ = self.thread.join();
-        let (times, complete) = &*self.times.lock().unwrap();
-        let mut arrived: Vec<u64> = times
-            .iter()
-            .flatten()
-            .map(|at| at.saturating_sub(start))
-            .collect();
-        arrived.sort_unstable();
-        if !complete || arrived.is_empty() || arrived.len() < times.len() {
-            return Value::Null;
+        let (times, complete) = std::mem::take(&mut *self.times.lock().unwrap());
+        if complete {
+            times
+        } else {
+            vec![None; times.len()]
         }
-        let last = arrived.len() - 1;
-        (0..=100)
-            .map(|percent| json!(arrived[(last * percent).div_ceil(100)] as f64 / 1e9))
-            .collect()
     }
 }
 
@@ -514,7 +539,12 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         .stdout(fs::File::create(work.join("stdout"))?)
         .stderr(fs::File::create(work.join("stderr"))?);
 
-    let arrivals = Arrivals::watch(&trees.destination.path, &files)?;
+    let destination = &trees.destination;
+    // Storage this program serves can say itself what arrived and when.
+    let watched = match destination.mount {
+        None => Some(Arrivals::watch(&destination.path, &files)?),
+        Some(_) => None,
+    };
     let started = now();
     trees.start(started);
     let mut child = command.spawn()?;
@@ -529,9 +559,13 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
     }
     let status = child.wait()?;
     let costs = costs(&work.join("costs"));
-    let (source, destination) = (trees.source.stop(elapsed), trees.destination.stop(elapsed));
-    let arrived = arrivals.finish(started);
-    let (wrong, extra) = verify(&trees.destination.path, &files, version)?;
+    let (source_load, destination_load) = (trees.source.stop(elapsed), destination.stop(elapsed));
+    let arrived = match (&destination.mount, watched) {
+        (Some((mount, _)), _) => mount.arrivals(&files),
+        (None, Some(watched)) => watched.finish(),
+        (None, None) => unreachable!("a plain destination is watched"),
+    };
+    let (wrong, extra) = verify(&destination.path, &files, version)?;
     if let Some(trace) = case["trace"].as_str() {
         let export = program(case, work)
             .args(["tuning-cache", "export"])
@@ -542,10 +576,10 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
     let mut result = json!({
         "elapsed_s": elapsed as f64 / 1e9,
         "correct": correct,
-        "arrived_s": arrived,
+        "arrived_s": arrival_curve(arrived, started),
         "costs": costs,
-        "source": source,
-        "destination": destination,
+        "source": source_load,
+        "destination": destination_load,
     });
     if !correct {
         let last = |name: &str| {

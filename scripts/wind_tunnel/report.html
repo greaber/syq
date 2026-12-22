@@ -166,7 +166,8 @@ function details() {
     const card = element("div", {class: "card", id: row.name});
     const change = row.change;
     const verdict = !change ? "" : {worse: `▲ slower: ${times(change.ratio)} as long`,
-      mixed: `▲ up to ${times(change.worst)} as long in one draw`, better: `▼ faster: ${times(1 / change.ratio)} as fast`,
+      mixed: `▲ up to ${times(change.worst)} as long in one draw`,
+      unfinished: "stopped at the time limit both before and after", better: `▼ faster: ${times(1 / change.ratio)} as fast`,
       same: "no real difference"}[change.verdict];
     card.append(element("div", {class: "head"}, element("h3", {}, row.title),
       element("span", {class: "verdict"}, verdict)), element("p", {class: "quiet"}, row.words));

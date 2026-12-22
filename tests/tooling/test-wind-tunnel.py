@@ -19,6 +19,8 @@ def result(elapsed, workers=None, curve=None):
             "trace": workers and {"start": "default", "workers": workers, "decisions": []}}
 
 
+STOPPED = result(situations.LIMIT_S) | {"correct": False, "arrived_s": None,
+                                        "failure": {"timed_out": True}}
 # Storage that serves ten requests a second each, up to 32 at once.
 STEADY = {count: 100 / min(count, 32) for count in judge.FIXED}
 
@@ -62,6 +64,17 @@ class Judging(unittest.TestCase):
             self.assertEqual(judge.best_fixed(runs), best)
             self.assertLess(len(runs), len(judge.FIXED))
 
+    def test_sweep_looks_beside_every_count_that_comes_close(self):
+        # 32 is fastest of the first three, but the best is beside 128.
+        curve = {8: 30, 16: 20, 32: 10, 64: 10, 128: 10.5, 256: 7}
+        runs = {count: [result(curve[count])] for count in judge.FEW}
+        self.assertEqual(judge.untried(runs), [16, 64, 256])
+
+    def test_sweep_tries_every_count_when_the_storage_changes(self):
+        runs = {count: [result(10)] for count in judge.FEW}
+        self.assertEqual(sorted(judge.untried(runs, changing=True) + list(runs)),
+                         list(judge.FIXED))
+
     def test_time_lost_is_put_down_to_its_cause(self):
         causes = {
             "climbing": [(0, 4), (5, 32)],
@@ -104,6 +117,27 @@ class Judging(unittest.TestCase):
         # One bad draw of three is worth a look, and is not hidden by a mean.
         self.assertEqual(verdict([10, 10, 10], [9, 9, 14]), "mixed")
 
+    def test_copies_that_never_end_are_never_called_no_difference(self):
+        done = result(10)
+        for before, after, verdict in (([STOPPED], [STOPPED], "unfinished"),
+                                       ([done, done, done], [done, done, STOPPED], "worse"),
+                                       ([STOPPED, STOPPED], [STOPPED, done], "unfinished"),
+                                       ([STOPPED, done], [STOPPED, STOPPED], "worse"),
+                                       ([done, done, STOPPED], [done, done, done], "better")):
+            self.assertEqual(judge.compare(before, after)["verdict"], verdict)
+        situation = situations.Situation("steady", "Steady", {"files": 1000})
+        runs = self.runs(steady_copy([(0, 32)])) | {"other": [STOPPED]}
+        runs = {name: found * 2 for name, found in runs.items()}
+        runs["third"] = [runs["build"][0], STOPPED]
+        for after, cell in (("other", "over 3000 s"), ("third", "over 3000 s in 1 of 2")):
+            judged = [judge.judge(situation, runs, "build", after)]
+            self.assertIn(cell, report.changes(judged, "build", after))
+            self.assertIn(cell, report.details(judged, ["build", after]))
+        judged = [judge.judge(situation, runs | {"same": runs["other"]}, "other", "same")]
+        self.assertIn("Stopped at the time limit both before and after in 1\n  Steady",
+                      report.changes(judged, "other", "same"))
+        self.assertIn("stopped at the time limit in 1", report.headline(judged))
+
     def test_judging_and_reporting_cover_a_whole_comparison(self):
         situation = situations.Situation("steady", "Steady", {"files": 1000})
         runs = self.runs(steady_copy([(0, 8)])) | {"other": [steady_copy([(0, 32)])]}
@@ -131,9 +165,18 @@ class Situations(unittest.TestCase):
                 json.dumps(cases)
                 self.assertEqual(cases[-1]["automatic"], workers is None)
 
-    def test_unknown_dials_are_refused(self):
-        with self.assertRaises(ValueError):
-            situations.full({"flies": 3})
+    def test_dials_that_would_not_do_what_they_say_are_refused(self):
+        for dials in ({"flies": 3},
+                      {"place": "nfs", "stragglers": 0.1},
+                      {"place": "ssh", "at_once": 4},
+                      {"place": "ssh", "slow": "both"},
+                      {"place": "memory", "link_mb_s": 10},
+                      {"change": {"at_s": 1, "by": 0}},
+                      {"change": {"at_s": 1, "by": 0.5, "of": "capacity"}},
+                      {"earlier": {"copies": 1, "files": 5}},
+                      {"earlier": {"copies": 1, "crowd": [8, 0.5]}}):
+            with self.assertRaises(ValueError, msg=dials):
+                situations.full(dials)
 
     def test_drawn_situations_stay_affordable_and_repairing_settles(self):
         rng = random.Random(7)
@@ -203,8 +246,8 @@ class FakeRuns(evaluate.Runs):
     def add(self, wanted, _label):
         for situation, build, draws in wanted:
             runs = self.of(situation, build)
-            runs += [result(self.rule(situations.full(situation.dials), build.name))
-                     for _ in range(draws - len(runs))]
+            took = self.rule(situations.full(situation.dials), evaluate.name_of(build))
+            runs += [result(took) for _ in range(draws - len(runs))]
 
 
 class Evaluating(unittest.TestCase):
@@ -234,9 +277,34 @@ class Evaluating(unittest.TestCase):
             runs.add([(situation, runs.base, draws)])
         self.assertEqual(Tunnel.seeds, [1, 2, 3])
 
+    def test_the_best_count_gets_as_many_draws_as_the_builds(self):
+        runs = FakeRuns(lambda dials, count: 10 * 2 ** abs(math.log2(count / 16)))
+        situation = situations.Situation("one", "One", {"files": 10})
+        runs.sweep([situation], 3)
+        draws = {count: len(found) for count, found in runs.results["one"].items()}
+        self.assertEqual(draws.pop(16), 3)
+        self.assertEqual(set(draws.values()), {1})
+
+    def test_a_copy_that_fell_back_from_tcp_is_not_passed_off_as_one_over_tcp(self):
+        class Tunnel:
+            transports = ["Ssh", "Local"]
+
+            def run(self, copies, _label):
+                trace = {"start": None, "transports": self.transports, "workers": [],
+                         "decisions": []}
+                return [result(3) | {"trace": trace if copy.cases[-1]["automatic"] else None}
+                        for copy in copies]
+        base = machine.Build("base", "", None)
+        dials = {"files": 10, "place": "tcp", "link_mb_s": 10}
+        situation = situations.Situation("one", "One", dials)
+        with self.assertRaisesRegex(ToolError, "did not go over TCP"):
+            evaluate.compare(Tunnel(), [situation], 1, base, None)
+        self.assertEqual(Hunt(evaluate.Runs(Tunnel(), base), None).measure([dials]), [0])
+        Tunnel.transports = ["Local", "EncryptedTcp"]
+        self.assertEqual(len(evaluate.compare(Tunnel(), [situation], 1, base, None)), 1)
+
     def test_a_copy_that_never_ends_is_a_result_but_a_wrong_one_is_not(self):
-        stopped = result(3000) | {"correct": False, "failure": {"timed_out": True}}
-        self.assertEqual(judge.seconds(self.add(stopped)["base"]), [3000, 3000])
+        self.assertEqual(judge.seconds(self.add(STOPPED)["base"]), [3000, 3000])
         wrong = result(3) | {"correct": False, "failure": {"timed_out": False}}
         for outcome in (wrong, {"error": "the machine stopped"}):
             with self.assertRaises(ToolError):
@@ -272,13 +340,16 @@ class Traces(unittest.TestCase):
             json.dumps({"type": "schema"}),
             event(1, 0, "workers_start", active=2),
             event(2, 10, "starting_count", reason="history", workers=8),
+            event(2, 20, "context", key={"source_transport": "Local",
+                                         "destination_transport": "EncryptedTcp"}),
             event(2, 1_000, "workers_start", active=8, workers=8),
             event(2, 2_000_000, "transition", reason="candidate_ready", active=16, requested=16),
             event(2, 3_000_000, "transition", reason="other", active=16, requested=16),
             event(2, 4_000_000, "decision", reason="hold", active=16, requested=16),
         ])
         self.assertEqual(machine.condense(export), {
-            "start": "history", "workers": [[0.001, 8], [2.0, 16]],
+            "start": "history", "transports": ["Local", "EncryptedTcp"],
+            "workers": [[0.001, 8], [2.0, 16]],
             "decisions": [[2.0, "candidate_ready", 16], [3.0, "other", 16], [4.0, "hold", 16]]})
         self.assertIsNone(machine.condense(""))
 

@@ -4,8 +4,9 @@ from pathlib import Path
 
 from wind_tunnel import judge, situations
 
-HEADINGS = {"worse": "Slower", "mixed": "Slower in some draws", "better": "Faster",
-            "same": "No real difference"}
+HEADINGS = {"worse": "Slower", "mixed": "Slower in some draws",
+            "unfinished": "Stopped at the time limit both before and after",
+            "better": "Faster", "same": "No real difference"}
 
 
 def times(ratio):
@@ -14,6 +15,14 @@ def times(ratio):
 
 def span(value):
     return f"{value:.1f} s" if value < 100 else f"{value:.0f} s"
+
+
+def lasted(build):
+    """How long a build's copies took, or that some had to be stopped."""
+    if not build["stopped"]:
+        return span(build["s"])
+    text, draws = f"over {situations.LIMIT_S} s", len(build["elapsed_s"])
+    return text if build["stopped"] == draws else f"{text} in {build['stopped']} of {draws}"
 
 
 def table(rows):
@@ -31,23 +40,25 @@ def changes(judged, base, new):
         if not chosen:
             continue
         chosen.sort(key=lambda entry: -abs(entry["change"]["ratio"] - 1))
-        if verdict == "same":
+        if verdict in ("same", "unfinished"):
             names = ", ".join(entry["title"] for entry in chosen)
             parts.append(f"{heading} in {len(chosen)}\n  {names}")
             continue
         rows = []
         for entry in chosen:
-            before, after = (entry["builds"][build]["s"] for build in (base, new))
+            before, after = (lasted(entry["builds"][build]) for build in (base, new))
             ratio = entry["change"]["worst"] if verdict == "mixed" else entry["change"]["ratio"]
             if verdict == "better":
                 note = f"{times(1 / ratio)} as fast"
             else:
                 note = f"{times(ratio)} as long" + (" at worst" if verdict == "mixed" else "")
-            rows.append((entry["title"], span(before), "→", span(after), note))
+            rows.append((entry["title"], before, "→", after, note))
         parts.append(f"{heading} in {len(chosen)}\n{table(rows)}")
     late = []
     for entry in judged:
         before, after = (entry["builds"][build]["first_s"] for build in (base, new))
+        if None in (before, after):
+            continue
         if after > 1.25 * before and after - before > judge.SECONDS:
             late.append((entry["title"], span(before), "→", span(after)))
     if late:
@@ -82,7 +93,7 @@ def details(judged, builds):
     rows = [("", "best fixed count", *names)]
     for entry in judged:
         rows.append((entry["title"], f"{span(entry['best_s'])} with {entry['best']}",
-                     *(f"{span(entry['builds'][build]['s'])} ({times(entry['builds'][build]['behind'])})"
+                     *(f"{lasted(entry['builds'][build])} ({times(entry['builds'][build]['behind'])})"
                        for build in builds)))
     return table(rows)
 
@@ -93,6 +104,8 @@ def headline(judged):
     text = f"Faster in {counts['better']} situations, slower in {counts['worse']}"
     if counts["mixed"]:
         text += f", slower in some draws of {counts['mixed']}"
+    if counts["unfinished"]:
+        text += f", stopped at the time limit in {counts['unfinished']}"
     return f"{text}, no real difference in {counts['same']}"
 
 
@@ -119,7 +132,8 @@ def finds(found, new):
         return "Nothing found."
     lines = []
     for number, find in enumerate(found, 1):
-        against = "before the change" if new else "with the best fixed count tried"
+        few = situations.listed([str(count) for count in judge.FEW])
+        against = "before the change" if new else f"with the best of {few} workers"
         lines.append(f"{number}. {times(find.ratio)} as long as {against}\n"
                      f"   {situations.words(find.dials)}\n   {find.dials}")
     return "\n".join(lines)
