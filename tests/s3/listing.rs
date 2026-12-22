@@ -1614,7 +1614,12 @@ fn diff_streams_byte_order_across_pages_and_parallel_shards() {
 fn explicit_download_directories_share_the_first_listing_round() {
     let temp = crate::test_support::tempdir().unwrap();
     let bucket = Bucket::start(
-        &[("left/a", "a"), ("left/b", "b"), ("right/c", "c")],
+        &[
+            ("left/a", "a"),
+            ("left/b", "b"),
+            ("right/c", "c"),
+            ("third/d", "d"),
+        ],
         Faults {
             page: Some(1),
             wait_for_pair: true,
@@ -1632,11 +1637,11 @@ fn explicit_download_directories_share_the_first_listing_round() {
                 "left",
                 "--srcs-in",
                 "right",
+                "--src-dir",
+                "third",
                 "--into",
                 "restore",
                 "--dry-run",
-                "--performance-tuning",
-                "s3-requests=4",
             ],
             ordered,
         );
@@ -1646,7 +1651,7 @@ fn explicit_download_directories_share_the_first_listing_round() {
             "{} {requests:?}",
             output_text(&output)
         );
-        for key in ["left", "right"] {
+        for key in ["left", "right", "third"] {
             assert_eq!(
                 requests
                     .iter()
@@ -1659,10 +1664,13 @@ fn explicit_download_directories_share_the_first_listing_round() {
             .into_iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
+        // The third directory gets a chance to reuse a connection, even
+        // with room to start all three together.
+        assert_eq!(pages.last(), Some(&"LIST third/"), "{requests:?}");
         pages.sort_unstable();
         assert_eq!(
             pages,
-            ["LIST left/", "LIST left/", "LIST right/"],
+            ["LIST left/", "LIST left/", "LIST right/", "LIST third/"],
             "{requests:?}"
         );
     }
@@ -1672,7 +1680,12 @@ fn explicit_download_directories_share_the_first_listing_round() {
 fn a_conflicting_directory_stops_the_whole_download_before_file_reads() {
     let temp = crate::test_support::tempdir().unwrap();
     let bucket = Bucket::start(
-        &[("left/a", "a"), ("right", "object"), ("right/b", "b")],
+        &[
+            ("left/a", "a"),
+            ("right", "object"),
+            ("right/b", "b"),
+            ("third/d", "d"),
+        ],
         Faults::default(),
     );
     let output = bucket.run(
@@ -1685,6 +1698,8 @@ fn a_conflicting_directory_stops_the_whole_download_before_file_reads() {
             "left",
             "--src-dir",
             "right",
+            "--src-dir",
+            "third",
             "--into",
             "restore",
         ],
@@ -1692,6 +1707,11 @@ fn a_conflicting_directory_stops_the_whole_download_before_file_reads() {
     );
     let requests = bucket.take();
     assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("right"),
+        "{}",
+        output_text(&output)
+    );
     assert!(requests.iter().any(|s| s == "HEAD right"), "{requests:?}");
     assert!(
         !requests

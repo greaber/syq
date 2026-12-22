@@ -2657,8 +2657,11 @@ impl Engine {
             .source_listing_concurrency()
             .min(client::LISTING_REQUESTS)
             .min(self.tuning.request_limit());
-        let ahead = (width >= 4
-            && locations.len() > 1
+        // Keep at least two rounds so the tuner can measure a response on
+        // a warm connection. Counting only new TLS handshakes can turn a
+        // local download into many more, smaller range requests.
+        let pairs = (width / 2).min(locations.len().div_ceil(2));
+        let ahead = (pairs >= 2
             && !self.options.route.between_buckets()
             && self.authorization.is_none()
             && !self.args.copy_policy.moving
@@ -2731,7 +2734,7 @@ impl Engine {
             Ok::<_, anyhow::Error>((selector, exact, copy_source, None))
         });
         let selectors = if ahead.is_some() {
-            directory_checks(checks, width / 2).left_stream()
+            directory_checks(checks, pairs).left_stream()
         } else {
             stream::iter(checks).buffered(32).right_stream()
         };
