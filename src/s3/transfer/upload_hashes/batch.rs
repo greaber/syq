@@ -21,7 +21,13 @@ pub(super) fn matches_request(
     request == Algorithm::None
         && part_checksums == Algorithm::Md5
         && whole == HashAlgorithm::Blake3
-        && comparison.is_none()
+        && comparison.is_none_or(|algorithm| algorithm == ComparisonAlgorithm::Hash(whole))
+}
+
+fn enough_groups(parts: u64, lanes: usize, workers: usize) -> bool {
+    // Trade some thread parallelism for vectorization, but keep enough
+    // full groups for at least half the workers. Short tails run separately.
+    lanes >= 8 && parts / lanes as u64 >= workers.div_ceil(2) as u64
 }
 
 pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Md5Many> {
@@ -29,10 +35,11 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Md5Many
         return None;
     }
     let engine = Md5Many::new();
-    // Leave at least one full group for every worker on large machines.
-    if engine.lanes() < 8
-        || size / part_size / (engine.lanes() as u64) < rayon::current_num_threads() as u64
-    {
+    if !enough_groups(
+        size / part_size,
+        engine.lanes(),
+        rayon::current_num_threads(),
+    ) {
         return None;
     }
     // A syscall filter could kill the process on an unfamiliar syscall.
@@ -92,6 +99,7 @@ pub(super) fn hash<R>(
     size: u64,
     part_size: u64,
     engine: Md5Many,
+    compare_blake3: bool,
     open: impl Fn(u64) -> Result<R> + Sync,
 ) -> Result<Hashes>
 where
@@ -150,9 +158,10 @@ where
         checksums.push(checksum);
         pieces.extend(subtrees);
     }
+    let whole = Digest::from_hash(HashAlgorithm::Blake3, &subtrees::merge(&pieces, size)).value;
     Ok(Hashes {
-        whole: Digest::from_hash(HashAlgorithm::Blake3, &subtrees::merge(&pieces, size)).value,
-        comparison: None,
+        comparison: compare_blake3.then(|| whole.clone()),
+        whole,
         concurrent: true,
         checksums,
     })
@@ -164,7 +173,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn only_ordinary_md5_without_comparison_qualifies() {
+    fn ordinary_md5_can_reuse_the_whole_blake3_for_comparison() {
         use Algorithm::{Md5, Sha256};
         let ordinary = Algorithm::None;
         let blake = HashAlgorithm::Blake3;
@@ -173,12 +182,59 @@ mod tests {
         assert!(!matches_request(Sha256, Sha256, blake, None));
         assert!(!matches_request(ordinary, Algorithm::None, blake, None));
         assert!(!matches_request(ordinary, Md5, HashAlgorithm::Sha256, None));
-        assert!(!matches_request(
+        assert!(matches_request(
             ordinary,
             Md5,
             blake,
             Some(ComparisonAlgorithm::Hash(blake))
         ));
+        for comparison in [
+            ComparisonAlgorithm::Hash(HashAlgorithm::Sha256),
+            ComparisonAlgorithm::Hash(HashAlgorithm::Md5),
+            ComparisonAlgorithm::Hash(HashAlgorithm::Xxh3),
+            ComparisonAlgorithm::Crc64Nvme,
+        ] {
+            assert!(!matches_request(ordinary, Md5, blake, Some(comparison)));
+        }
+        assert!(!matches_request(
+            Md5,
+            Md5,
+            blake,
+            Some(ComparisonAlgorithm::Hash(blake))
+        ));
+    }
+
+    #[test]
+    fn require_full_groups_for_at_least_half_the_workers() {
+        for lanes in [8, 16] {
+            for workers in [1usize, 4, 5, 8, 16, 96] {
+                let minimum = (lanes * workers.div_ceil(2)) as u64;
+                assert!(enough_groups(minimum, lanes, workers));
+                assert!(!enough_groups(minimum - 1, lanes, workers));
+            }
+        }
+        assert!(!enough_groups(512, 4, 4));
+    }
+
+    #[test]
+    fn comparison_matches_the_serial_hash_of_all_parts_including_the_tail() {
+        let engine = Md5Many::new();
+        let part = 128 * 1024;
+        let data: Vec<_> = (0..engine.lanes() * part + 37)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let hashes = hash(data.len() as u64, part as u64, engine, true, |_| {
+            Ok(|buffer: &mut [u8], offset| {
+                let start = offset as usize;
+                buffer.copy_from_slice(&data[start..start + buffer.len()]);
+                Ok(())
+            })
+        })
+        .unwrap();
+        let expected = blake3::hash(&data).to_hex().to_string();
+        assert_eq!(hashes.whole, expected);
+        assert_eq!(hashes.comparison.as_ref(), Some(&expected));
+        assert_eq!(hashes.checksums.len(), engine.lanes() + 1);
     }
 
     #[test]
@@ -203,7 +259,7 @@ mod tests {
         for size in [group + 1, group + part + 65_591, 2 * group - 1, 2 * group] {
             let bytes = &data[..size];
             let checked = Mutex::new(Vec::new());
-            let hashes = hash(size as u64, part as u64, engine, |end| {
+            let hashes = hash(size as u64, part as u64, engine, false, |end| {
                 let mut next = (end - 1) / part as u64 * part as u64;
                 let checked = &checked;
                 Ok(move |buffer: &mut [u8], offset| {
@@ -243,7 +299,7 @@ mod tests {
         let engine = Md5Many::new();
         let full = engine.lanes() as u64 * 1024;
         for size in [full, full + 1] {
-            let result = hash(size, 1024, engine, |end| {
+            let result = hash(size, 1024, engine, false, |end| {
                 Ok(move |buffer: &mut [u8], offset| {
                     buffer.fill(0);
                     anyhow::ensure!(
