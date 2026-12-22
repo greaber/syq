@@ -1388,8 +1388,8 @@ impl Budget {
         drop(place);
         self.publish(&mut state, before, now);
     }
-    /// End pauses and quiet rounds, which no answer does, for as long as there
-    /// are any.
+    /// End pauses, rests and quiet rounds, which no answer does, for as long as
+    /// there are any.
     async fn keep_time(budget: std::sync::Weak<Self>, earlier: Arc<Notify>) {
         while let Some(at) = budget.upgrade().and_then(|budget| budget.tick()) {
             tokio::select! {
@@ -1411,6 +1411,8 @@ impl Budget {
                 state.apply(change, now);
             }
         }
+        // The task is awake, and need not be told.
+        state.alarm = None;
         self.publish(&mut state, before, now);
         state.alarm = state.wake(now);
         state.alarm

@@ -882,6 +882,7 @@ async fn files_with_a_limit_of_their_own_are_copied_about_as_fast_as_it_allows()
             assert_eq!(copied.failed, 0);
             let best = (files / count / most) as f64 * ROUND_TRIP.as_secs_f64();
             late += usize::from(copied.seconds > best + 4.0);
+            assert!(copied.seconds < best + 20.0, "{copied:?}, best {best}");
         }
         // The last file can be refused just as the limit is back where it was,
         // and wait a backoff out.
