@@ -155,7 +155,7 @@ enum Phase {
     Trial {
         base: f64,
         last_progress: (Instant, usize),
-        interrupted: bool,
+        paused_or_delivered: bool,
     },
     Watch {
         threshold: f64,
@@ -310,7 +310,7 @@ impl Growth {
         // Look for a whole poll without progress across *all* readers.
         if let Phase::Trial {
             last_progress,
-            interrupted,
+            paused_or_delivered,
             ..
         } = &mut self.phase
         {
@@ -318,7 +318,7 @@ impl Growth {
             if reads != last_progress.1 {
                 *last_progress = (now, reads);
             } else if now.duration_since(last_progress.0) >= super::tuning_poll(super::SAMPLE) {
-                *interrupted = true;
+                *paused_or_delivered = true;
             }
         }
         let elapsed = now.duration_since(start.at);
@@ -413,8 +413,16 @@ impl Growth {
                 })
             }
             Decision::Confirm => {
-                if let Phase::Trial { base, .. } = self.phase {
-                    self.first_gain = Some(rate / base);
+                if let Phase::Trial {
+                    base,
+                    paused_or_delivered,
+                    ..
+                } = &mut self.phase
+                {
+                    // A quiet confirmation window doesn't undo receipts
+                    // from the same workers in the first window.
+                    *paused_or_delivered |= window.participating;
+                    self.first_gain = Some(rate / *base);
                 } else {
                     self.phase = Phase::RetryStart;
                 }
@@ -423,14 +431,16 @@ impl Growth {
             }
             Decision::Retreat => {
                 let Phase::Trial {
-                    base, interrupted, ..
+                    base,
+                    paused_or_delivered,
+                    ..
                 } = self.phase
                 else {
                     unreachable!()
                 };
                 let first = !self.resumed && self.confirmed.is_none() && window.outstanding <= n;
                 let reason = self.retreat(policy);
-                if first && (interrupted || window.participating) {
+                if first && (paused_or_delivered || window.participating) {
                     // A pause or an opening burst can make a short trial
                     // look flat. Allow one retry if a fresh window at the
                     // original count sustains over half the opening rate.
@@ -509,7 +519,7 @@ impl Growth {
         self.phase = Phase::Trial {
             base,
             last_progress: (now, snapshot.files.iter().map(|(r, _)| r).sum()),
-            interrupted: false,
+            paused_or_delivered: false,
         };
         self.start = Some(snapshot);
         policy.set_candidate(target)

@@ -379,11 +379,28 @@ fn a_collapse_with_few_new_receipts_checks_half_the_original_count() {
     assert_eq!(copy.policy.n, 4);
     copy.gate.set_active(4);
     copy.policy.activated();
+    assert!(copy.policy.exclude_initial_receipt());
+    assert_eq!(copy.policy.observe(0.0), 4);
+    assert_eq!(copy.policy.observe(0.0), 4);
     assert_eq!(copy.policy.observe(100.0), 2);
     assert!(copy.growth.delivery_comparison(&copy.policy));
     copy.policy.activated();
+    assert!(copy.policy.exclude_initial_receipt());
     assert_eq!(copy.policy.observe(50.0), 4);
     assert!(!copy.growth.delivery_comparison(&copy.policy));
+}
+
+#[test]
+fn a_quiet_confirmation_does_not_erase_the_new_workers_receipts() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    assert_eq!(copy.window(5, 5), None);
+    assert_eq!(copy.window(2, 0), Some("local_read_retreat"));
+    copy.gate.set_active(4);
+    copy.policy.activated();
+    copy.poll();
+    assert_eq!(copy.window(8, 8), Some("local_reads_recovered"));
 }
 
 #[test]

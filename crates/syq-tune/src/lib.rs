@@ -1160,7 +1160,29 @@ impl Policy {
         true
     }
 
+    // After an early read trial rolls back, the first delivery comparison
+    // can go down. It needs the same clean, positive baseline as growth.
+    fn first_local_comparison(&self) -> bool {
+        self.filter_initial_receipts && self.local_discovery && self.comparisons == 0
+    }
+
+    fn exclude_initial_receipt(&self) -> bool {
+        self.first_local_comparison()
+            || (self.filter_initial_receipts
+                && matches!(
+                    self.state,
+                    State::Initial
+                        | State::Explore {
+                            direction: Direction::Up,
+                            ..
+                        }
+                ))
+    }
+
     fn begin_due_probe(&mut self, base: f64, congestion: Option<CongestionSignal>) {
+        if self.first_local_comparison() && base <= 0.0 {
+            return;
+        }
         let down = self.due[Direction::Down.index()] <= self.tick && self.n > self.min;
         let up = self.due[Direction::Up.index()] <= self.tick && self.n < self.max;
         // Up is the deterministic tie-break. It is a prior, not an invariant:
@@ -1836,17 +1858,8 @@ impl Observations {
         let active = policy.active();
         let (now, published) = meter.take_tuning_sample();
         // A straggler can report an entire original group even after a clean
-        // baseline. Never attribute that burst to the additional workers.
-        let initial_batch = published
-            && policy.filter_initial_receipts
-            && matches!(
-                policy.state,
-                State::Initial
-                    | State::Explore {
-                        direction: Direction::Up,
-                        ..
-                    }
-            );
+        // baseline. Don't attribute that burst to the new worker count.
+        let initial_batch = published && policy.exclude_initial_receipt();
         let work = sched.tuning_work(active, 0, FILE_CREDIT);
         let settled = gate.measurement_ready(active);
         let supplied = work.parallel && settled;
