@@ -506,8 +506,9 @@ python3 retry_mapping.py --exit-code "$syq_status" big.ndjson r.ndjson retry.ndj
 The script stops if a failure is marked `retryable: "no"`, lacks a source
 (for example a restricted receiver's report), has conflicting outcomes or
 leaves any error unaccounted for. For example, an S3 result can include
-a bucket prefix absent from the mapping. The script requires an exact
-path match and never strips prefixes.
+a prefix absent from the mapping. The script requires an exact path
+match and stops if adding prefixes to another entry could produce the
+same source and destination.
 
 `unknown` means you must judge whether another attempt makes sense.
 If the script stops, inspect the whole run

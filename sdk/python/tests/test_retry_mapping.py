@@ -94,6 +94,29 @@ class RetryMappingTests(unittest.TestCase):
                                            dict(last, seq=3), self.result))
             self.reject()
 
+    def test_s3_prefixes_cannot_select_another_mapping_entry(self):
+        def path(name):
+            return {"encoding": "utf-8", "value": name}
+
+        source = {"role": "source", "kind": "s3", "host": "s3://bucket"}
+        header = dict(self.header, endpoints=[source, self.header["endpoints"][1]])
+        # Under --from s3://bucket/tree --into out, the failed entry's
+        # reported paths happen to be another entry's original paths.
+        second = dict(self.entry, src=path("tree/missing.txt"), dst=path("out/missing.txt"))
+        failed = self.failure | second
+        success = dict(self.success, src=path("tree/tree/missing.txt"), dst=path("out/out/missing.txt"))
+        self.results.write_text(ndjson(header, self.error, failed, success, self.result))
+        for order in [(self.entry, second), (second, self.entry)]:
+            self.manifest.write_text(ndjson(*order))
+            self.reject()
+
+        # The same basename alone is not ambiguous. Both paths must agree.
+        other = dict(self.entry, src=path("other.txt"))
+        self.results.write_text(ndjson(header, self.error, failed, self.success | other, self.result))
+        self.manifest.write_text(ndjson(other, second))
+        prepare(self.manifest, self.results, 23, self.output)
+        self.assertEqual(json.loads(self.output.read_text()), second)
+
     def test_missing_source_reported_as_file_cannot_be_a_parent(self):
         child = {"encoding": "utf-8", "value": "missing.txt/child"}
         self.results.write_text(ndjson(
