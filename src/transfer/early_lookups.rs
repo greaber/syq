@@ -283,7 +283,7 @@ impl Planner<'_> {
     /// Take and drop the reply to a lookup that will not be used.
     pub(super) fn discard_early_lookup(&mut self, mut early: EarlyLookup) {
         early.discard_reply(
-            self.dst,
+            &mut *self.dst,
             self.opts.inode_preservation.any(),
             &mut self.early_lookups.rich_batch_deferred,
             "discarded",
@@ -296,7 +296,7 @@ impl Planner<'_> {
     pub(super) fn withdraw_early_lookups(&mut self) {
         for early in &mut self.early_lookups.shown {
             early.discard_reply(
-                self.dst,
+                &mut *self.dst,
                 self.opts.inode_preservation.any(),
                 &mut self.early_lookups.rich_batch_deferred,
                 "withdrawn",
