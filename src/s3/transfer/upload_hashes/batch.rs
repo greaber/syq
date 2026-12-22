@@ -37,18 +37,35 @@ impl Plan<'_> {
     }
 }
 
-pub(super) fn matches_request(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Mode {
+    BatchMd5,
+    Sequential,
+}
+
+pub(super) fn mode(
+    size: u64,
+    part_size: u64,
     request: Algorithm,
     part_checksums: Algorithm,
     whole: HashAlgorithm,
     comparison: Option<ComparisonAlgorithm>,
-) -> bool {
-    // Only ordinary uploads add Content-MD5 to an otherwise unchecked
-    // request. Delegated uploads keep their authorization checksum path.
-    request == Algorithm::None
-        && part_checksums == Algorithm::Md5
-        && whole == HashAlgorithm::Blake3
-        && comparison.is_none_or(|algorithm| algorithm == ComparisonAlgorithm::Hash(whole))
+) -> Option<Mode> {
+    // Delegated uploads keep their authorization checksum path. Additional
+    // comparison algorithms can also require a separate concurrent pass.
+    if part_size != 16 << 20
+        || size / part_size < 16
+        || request != Algorithm::None
+        || whole != HashAlgorithm::Blake3
+        || comparison.is_some_and(|algorithm| algorithm != ComparisonAlgorithm::Hash(whole))
+    {
+        return None;
+    }
+    match part_checksums {
+        Algorithm::Md5 => Some(Mode::BatchMd5),
+        Algorithm::None => Some(Mode::Sequential),
+        Algorithm::Sha256 => None,
+    }
 }
 
 fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
@@ -61,32 +78,18 @@ fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
 }
 
 pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_>> {
-    if part_size != 16 << 20 || size / part_size < 16 {
-        return None;
-    }
     let engine = Md5Many::new();
     let width = group_width(
         size / part_size,
         engine.lanes(),
         rayon::current_num_threads(),
     )?;
-    // fstatfs itself can cost a server round trip on a network mount.
-    let id = syq_rooted::btrfs::fdinfo_mount_id(file)?;
-    let mounts = BufReader::new(File::open("/proc/self/mountinfo").ok()?);
-    let mount = local_mount(mounts, id)?;
+    let mount = source_mount(file)?;
     let probe = can_probe();
     if probe && cached(file, size) {
         return Some(Plan::cached(engine, width));
     }
-    // A guest can see a network volume as a PCIe device. Decline this
-    // optimization when CPUID reports a hypervisor. As with the queue
-    // attributes below, this is a performance hint, not a guarantee.
-    if mount == LocalMount::CacheOnly || std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 {
-        return None;
-    }
-    let dev = file.metadata().ok()?.dev();
-    let device = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
-    allows_scattered_reads(Path::new(&device)).then_some(Plan {
+    local_nvme(file, mount).then_some(Plan {
         engine,
         width,
         reads: if probe {
@@ -95,6 +98,47 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_
             Reads::OnDemand
         },
     })
+}
+
+fn source_mount(file: &File) -> Option<LocalMount> {
+    // fstatfs itself can cost a server round trip on a network mount.
+    let id = syq_rooted::btrfs::fdinfo_mount_id(file)?;
+    let mounts = BufReader::new(File::open("/proc/self/mountinfo").ok()?);
+    local_mount(mounts, id)
+}
+
+fn local_nvme(file: &File, mount: LocalMount) -> bool {
+    // A guest can see a network volume as a PCIe device. Decline this
+    // optimization when CPUID reports a hypervisor. As with the queue
+    // attributes below, this is a performance hint, not a guarantee.
+    if mount == LocalMount::CacheOnly || std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 {
+        return false;
+    }
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let dev = meta.dev();
+    let device = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
+    allows_scattered_reads(Path::new(&device))
+}
+
+// The ordinary BLAKE3 reader consumes each part in order. A larger
+// kernel read-ahead window can keep that worker supplied without more
+// reads in user space. Limit the hint to the preparation pass since the
+// upload may keep this descriptor and send parts in a different order.
+pub(super) fn sequential<T>(file: &File, read: impl FnOnce() -> T) -> T {
+    if !can_probe() || !source_mount(file).is_some_and(|mount| local_nvme(file, mount)) {
+        return read();
+    }
+    // SAFETY: this is a live descriptor for the whole call. Neither hint
+    // changes the file or replaces any checked reads.
+    let advise = |mode| unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, mode) };
+    if advise(libc::POSIX_FADV_SEQUENTIAL) != 0 {
+        return read();
+    }
+    let result = read();
+    advise(libc::POSIX_FADV_NORMAL);
+    result
 }
 
 fn disk(device: &Path) -> PathBuf {
@@ -382,35 +426,43 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn ordinary_md5_can_reuse_the_whole_blake3_for_comparison() {
-        use Algorithm::{Md5, Sha256};
-        let ordinary = Algorithm::None;
-        let blake = HashAlgorithm::Blake3;
-        assert!(matches_request(ordinary, Md5, blake, None));
-        assert!(!matches_request(Md5, Md5, blake, None));
-        assert!(!matches_request(Sha256, Sha256, blake, None));
-        assert!(!matches_request(ordinary, Algorithm::None, blake, None));
-        assert!(!matches_request(ordinary, Md5, HashAlgorithm::Sha256, None));
-        assert!(matches_request(
-            ordinary,
-            Md5,
-            blake,
-            Some(ComparisonAlgorithm::Hash(blake))
-        ));
-        for comparison in [
-            ComparisonAlgorithm::Hash(HashAlgorithm::Sha256),
-            ComparisonAlgorithm::Hash(HashAlgorithm::Md5),
-            ComparisonAlgorithm::Hash(HashAlgorithm::Xxh3),
-            ComparisonAlgorithm::Crc64Nvme,
-        ] {
-            assert!(!matches_request(ordinary, Md5, blake, Some(comparison)));
+    fn ordinary_uploads_can_reuse_the_whole_blake3_for_comparison() {
+        use Algorithm::{Md5, None as Plain, Sha256};
+        use ComparisonAlgorithm::Hash;
+        use HashAlgorithm::Blake3;
+        let select =
+            |request, parts, whole, cmp| mode(256 << 20, 16 << 20, request, parts, whole, cmp);
+        assert_eq!(select(Sha256, Sha256, Blake3, None), None);
+        assert_eq!(select(Plain, Sha256, Blake3, None), None);
+        for (parts, expected) in [(Md5, Mode::BatchMd5), (Plain, Mode::Sequential)] {
+            for cmp in [None, Some(Hash(Blake3))] {
+                assert_eq!(select(Plain, parts, Blake3, cmp), Some(expected));
+                assert_eq!(select(Md5, parts, Blake3, cmp), None);
+                assert_eq!(select(Sha256, parts, Blake3, cmp), None);
+            }
+            assert_eq!(select(Plain, parts, HashAlgorithm::Sha256, None), None);
+            for cmp in [
+                Hash(HashAlgorithm::Sha256),
+                Hash(HashAlgorithm::Md5),
+                Hash(HashAlgorithm::Xxh3),
+                ComparisonAlgorithm::Crc64Nvme,
+            ] {
+                assert_eq!(select(Plain, parts, Blake3, Some(cmp)), None);
+            }
         }
-        assert!(!matches_request(
-            Md5,
-            Md5,
-            blake,
-            Some(ComparisonAlgorithm::Hash(blake))
-        ));
+    }
+
+    #[test]
+    fn read_optimizations_require_large_files_with_standard_parts() {
+        use Algorithm::{Md5, None as Plain};
+        use HashAlgorithm::Blake3;
+        for checksum in [Plain, Md5] {
+            let select = |size, part| mode(size, part, Plain, checksum, Blake3, None);
+            assert!(select(256 << 20, 16 << 20).is_some());
+            assert_eq!(select((256 << 20) - 1, 16 << 20), None);
+            assert_eq!(select(512 << 20, 8 << 20), None);
+            assert_eq!(select(512 << 20, 32 << 20), None);
+        }
     }
 
     #[test]

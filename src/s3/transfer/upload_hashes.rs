@@ -75,13 +75,18 @@ pub(super) fn file(
         })
     };
     debug_assert!(request == Algorithm::None || request == part_checksums);
+    let read = || ranges(size, part_size, part_checksums, whole, comparison, open);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if batch::matches_request(request, part_checksums, whole, comparison) {
-        if let Some(plan) = batch::for_file(file, size, part_size) {
-            return batch::hash(size, part_size, plan, comparison.is_some(), open);
+    match batch::mode(size, part_size, request, part_checksums, whole, comparison) {
+        Some(batch::Mode::BatchMd5) => {
+            if let Some(plan) = batch::for_file(file, size, part_size) {
+                return batch::hash(size, part_size, plan, comparison.is_some(), open);
+            }
         }
+        Some(batch::Mode::Sequential) => return batch::sequential(file, read),
+        None => {}
     }
-    ranges(size, part_size, part_checksums, whole, comparison, open)
+    read()
 }
 
 // Keep the small-file path to one read for every algorithm. Large files read
