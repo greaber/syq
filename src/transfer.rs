@@ -5898,8 +5898,11 @@ fn run_transfer(
         && opts.src_remote != opts.dst_remote;
     let fresh_ssh = automatic_ssh && fresh_destination;
     // Fresh copies open separate logins only as they grow. So do updates on
-    // a local network, all at once (`SHARED_UPDATE_BYTES`).
-    let gradual_ssh = automatic_ssh && (fresh_destination || opts.ssh_channels.nearby());
+    // a local network, all at once (`SHARED_UPDATE_BYTES`). An update that
+    // only adds small files shares one login on any link, whatever its size.
+    let gradual_ssh = |adds_small_files: bool| {
+        automatic_ssh && (fresh_destination || (opts.ssh_channels.nearby() && !adds_small_files))
+    };
     let plan_channels = |initial, files, bytes, eligible: bool| {
         if eligible && files > 1 {
             opts.ssh_channels.update.store(!fresh_destination, Relaxed);
@@ -5976,16 +5979,7 @@ fn run_transfer(
             } else {
                 streaming_connections
             };
-            if plan_channels(
-                initial,
-                files,
-                bytes,
-                gradual_ssh && !matches!(streaming_profile, tune::TransportProfile::Tcp),
-            ) {
-                if streaming_all_shareable.replace(false) {
-                    share_ssh_logins(false);
-                }
-            } else if streaming_all_shareable.get() {
+            if streaming_all_shareable.get() {
                 let jobs = sched.jobs.lock().unwrap();
                 let shareable = (streaming_checked_sharing.get()..jobs.len())
                     .all(|idx| shares_ssh_login(&opts, &jobs, idx));
@@ -5995,6 +5989,16 @@ fn run_transfer(
                     streaming_all_shareable.set(false);
                     share_ssh_logins(false);
                 }
+            }
+            if plan_channels(
+                initial,
+                files,
+                bytes,
+                gradual_ssh(streaming_all_shareable.get())
+                    && !matches!(streaming_profile, tune::TransportProfile::Tcp),
+            ) && streaming_all_shareable.replace(false)
+            {
+                share_ssh_logins(false);
             }
             if !workers_started.get() {
                 if streaming_all_shareable.get() {
@@ -6488,7 +6492,7 @@ fn run_transfer(
                         streaming_worker_hint.get(),
                         file_jobs,
                         file_bytes,
-                        gradual_ssh && !all_remote_endpoints_use_tcp,
+                        gradual_ssh(multiplex_small_files) && !all_remote_endpoints_use_tcp,
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                 } else {
@@ -6635,7 +6639,8 @@ fn run_transfer(
                         initial,
                         file_jobs,
                         file_bytes,
-                        (gradual_ssh && !all_remote_endpoints_use_tcp) || share_update,
+                        (gradual_ssh(multiplex_small_files) && !all_remote_endpoints_use_tcp)
+                            || share_update,
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {

@@ -2019,7 +2019,8 @@ exec /bin/sh -c "$1"
 #[cfg(debug_assertions)]
 #[test]
 fn updates_leave_no_ssh_login_unauthenticated() {
-    const SMALL: usize = 4 << 10;
+    // Eight files of 64 KiB are the largest small update.
+    const SMALL: usize = 64 << 10;
     const LARGE: usize = 1 << 20;
     const HUGE: usize = 4 << 20;
     let automatic = "--resource-limits=workers=4";
@@ -2035,6 +2036,7 @@ fn updates_leave_no_ssh_login_unauthenticated() {
         ("1", LARGE, automatic, true, "--delete", false),
         // These still log workers in separately.
         ("1", HUGE, automatic, false, "", true),
+        ("60", SMALL + 1, automatic, false, "", true),
         ("2", LARGE, automatic, false, "", true),
         ("60", LARGE, automatic, true, "--delete", true),
         ("1", LARGE, fixed, false, "", true),
@@ -2071,6 +2073,35 @@ fn updates_leave_no_ssh_login_unauthenticated() {
         assert_eq!(count("begun") > 0, separate, "{case:?}: {out:?}");
         assert_eq!(count("authenticated"), count("begun"), "{case:?}: {out:?}");
     }
+}
+
+/// An update that only adds small files shares one login however many bytes
+/// they hold, on a local network too.
+#[cfg(debug_assertions)]
+#[test]
+fn additions_past_the_limit_for_updates_still_share_the_login() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(64 << 10, 9584);
+    // Just over 30 MiB, and enough files to start while planning.
+    for i in 0..520 {
+        write(&t.path(&format!("src/{i}")), &contents);
+    }
+    write(&t.path("dst/already-there"), b"kept");
+    let out = delayed_upload_command(&t, &ssh)
+        .arg("--resource-limits=workers=4")
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .env("SYQ_TEST_SSH_SETUP_MS", "1")
+        .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    for i in 0..520 {
+        assert!(read(&t.path(&format!("dst/{i}"))) == contents);
+    }
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    assert!(!log.contains("ControlPath=none"), "{log}");
 }
 
 /// A bandwidth-limited worker that is still logging in also watches for the
