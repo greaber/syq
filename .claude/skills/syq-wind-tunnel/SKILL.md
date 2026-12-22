@@ -45,10 +45,13 @@ of its own.
 
 | History | Without | With |
 | --- | --- | --- |
-| fits | `sim:independent` | `sim:repeat` |
-| was learned on faster storage | `sim:contention` | `sim:stale-high/2`, then `/3` |
+| fits | `sim:random-468` | `sim:random-468,random-468` |
+| was learned on faster storage | `sim:random-410` | `sim:random-468,random-410` |
+| fits again after that | `sim:random-468` | `sim:random-468,random-410,random-468` |
 | was learned on slower storage | `sim:independent` | `sim:stale-low/2`, then `/3` |
-| fits again after a bad patch | `sim:independent` | `sim:stale-high/2,independent` |
+
+The simulator's `stale-high` shows the same as the second row, but is unsteady.
+Give it `--draws 9`.
 
 The first run builds a kernel, which needs `flex` and `bison`, or `nix` to
 fetch them. It runs on x86-64 Linux without root, at idle priority.
