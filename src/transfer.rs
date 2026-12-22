@@ -264,7 +264,9 @@ fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
 /// Whether one worker on the control connection suits these jobs, each small
 /// enough for a batch (`batch_limit`).
 fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, bytes: u64) -> bool {
-    jobs.planned_size().1 <= bytes
+    // Look at each only where there are few.
+    jobs.len() <= CONTROL_COPY_FILES
+        && jobs.planned_size().1 <= bytes
         && (0..jobs.len()).all(|idx| jobs[idx].entry.size <= batch_limit)
         && (0..jobs.len())
             .filter(|&idx| jobs.destination(idx).is_some())
@@ -6514,16 +6516,18 @@ fn run_transfer(
         scan_err.get_or_insert(error);
     }
     // One that failed sends nothing.
-    let needs_no_route = scan_err.is_some() || st.collision || {
-        let jobs = sched.jobs.lock().unwrap();
-        suits_control_copy(
-            &jobs,
-            streaming_batch_limit,
-            control_copy_bytes(opts.src_remote, true),
-        ) && st.can_lend_small_copy_control()
+    let needs_no_route = || {
+        scan_err.is_some() || st.collision || {
+            let jobs = sched.jobs.lock().unwrap();
+            suits_control_copy(
+                &jobs,
+                streaming_batch_limit,
+                control_copy_bytes(opts.src_remote, true),
+            ) && st.can_lend_small_copy_control()
+        }
     };
     if transport_setup.get().is_none()
-        && !(small_before_route && needs_no_route && route_unanswered())
+        && !(small_before_route && route_unanswered() && needs_no_route())
     {
         settle_route()?;
     }

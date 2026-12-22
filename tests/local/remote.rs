@@ -2920,6 +2920,7 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
 }
 
 /// A copy that would have used TCP says once that it could not.
+#[cfg(debug_assertions)]
 #[test]
 fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
     for (size, reported) in [(100, 0), (40 << 10, 1)] {
@@ -2957,6 +2958,7 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
 }
 
 /// `ssh -G` runs `Match exec` commands, which can get stuck.
+#[cfg(debug_assertions)]
 #[test]
 fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
     let t = Tmp::new();
@@ -2969,7 +2971,9 @@ fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
     executable(&ssh, script.replacen("#!/bin/sh\n", &lookup, 1).as_bytes());
     write(&t.path("src/file"), b"contents");
     fs::create_dir(t.path("tmp")).unwrap();
-    let child = compat_command()
+    // The copy ends only once the lookup runs.
+    let (planned, proceed) = (t.path("planned"), t.path("proceed"));
+    let mut child = compat_command()
         .arg("-e")
         .arg(&ssh)
         .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
@@ -2982,19 +2986,26 @@ fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("TMPDIR", t.path("tmp"))
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &planned)
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", &proceed)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .start()
         .unwrap();
+    wait_for_confinement_marker(&mut child, &planned, "the planned copy");
+    let mut lookup = 0;
+    wait_for("the lookup", std::time::Duration::from_secs(4), || {
+        let pid = fs::read_to_string(t.path("lookup")).unwrap_or_default();
+        lookup = pid.trim().parse::<libc::pid_t>().unwrap_or_default();
+        lookup > 0
+    });
+    release_confinement_barrier(&proceed);
     // Less than the lookup's own limit.
     let out = wait_for_child_output(child, std::time::Duration::from_secs(4));
     assert_output_ok(&out);
     assert_eq!(read(&t.path("dst/file")), b"contents");
-    if let Ok(pid) = fs::read_to_string(t.path("lookup")) {
-        let pid: libc::pid_t = pid.trim().parse().unwrap();
-        // SAFETY: signal 0 only asks whether the process exists.
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "lookup {pid} is left");
-    }
+    // SAFETY: signal 0 only asks whether the process exists.
+    assert_eq!(unsafe { libc::kill(lookup, 0) }, -1, "{lookup} is left");
     assert_eq!(listing(&t.path("tmp")), [""; 0]);
 }
 

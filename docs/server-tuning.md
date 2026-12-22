@@ -14,7 +14,7 @@ sudo ufw allow from <trusted-client-address> to any port 47600:47699 proto tcp
 ```
 
 Allow the range in any cloud firewall too. When TCP is blocked, copies that
-would use it fall back to SSH and say so. Very small ones always use SSH.
+would use it fall back to SSH and say so. Very small ones usually need no TCP.
 `syq cp -vv` shows which one a copy used. On Linux, syq also uses IP over
 InfiniBand (IPoIB) addresses.
 
