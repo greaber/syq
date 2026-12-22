@@ -35,13 +35,12 @@ Cutting a release, creating/pushing a release tag, approving a publication deplo
 - Rely on exit status or structured output rather than parsing prose.
 - **SSH in tmux:** If SSH auth or signing fails inside a tmux session, refresh forwarded agent vars with `scripts/tmux-ssh.sh <cmd>...` (or `source scripts/tmux-ssh.sh`) before assuming a host or agent is unreachable.
 
-## Compatibility before implementation
+## Compatibility
 
-Before changing any persistent state or external interface—helper wire protocol, enrollment/receiver state, signed grants/redemption records, receipts, resume identities, preferences, caches, automation output, CLI/SDK surfaces, release manifests/updaters, doc URLs, or serialized/CLI/SDK/URL/signing-domain renames:
-- Check released artifacts/tags (not just current tests) for producer, consumer, lifetime, and supported baseline; don't turn a prior no-users exception into a permanent exemption.
-- Analyze new-reads-old, old-after-upgrade, and shared-host coexistence (exact helper pinning covers only exchanges that enforce it before interpreting incompatible bytes).
-- Choose preservation, migration, safe cache invalidation, or explicit rejection with recovery (a version bump alone is not a migration). Never reset replay protection or reinterpret signed authority.
-- For compatibility-sensitive changes, test against an unchanged old fixture or old binary (don't just regenerate fixtures) and name the baseline and result in the PR description. Persistent shared files stay readable by newer versions unless the user explicitly approves a break.
+Backward compatibility is a low priority while syq has few users. Prefer a simple implementation and a short migration. Keep compatibility where the benefit to users justifies the cost. Revisit this guidance as adoption grows.
+
+- **Internal transfer messages are private to one build.** Both peers check the exact build identity before decoding them. Change requests, replies and tests together without supporting older helpers. Remove fallbacks and frozen payloads kept only for that purpose. Keep tests that reject mismatched builds before decoding. If a change breaks the protocol of a release still named in `Cargo.toml`, set `src/incompatible-release.txt` to that tag so these sources cannot claim its identity.
+- **Across builds,** check actual callers of public interfaces, saved data, shared hosts and exchanges before identity verification. Explain the impact and recovery path for real breaks, including unreadable shared files, and get approval before merging them. Test upgrade behavior you rely on with an unchanged released fixture or binary. Protect user data. Never reset replay protection or reinterpret signed authority.
 
 ## Public repository and release secrets
 
