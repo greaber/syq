@@ -197,7 +197,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 17;
+pub const POLICY_VERSION: u32 = 18;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -963,6 +963,49 @@ impl Policy {
                 State::Explore { from, base, direction: Direction::Up, .. }
                     if from.checked_mul(STARTUP_STEP) == Some(self.active)
                         && base > 0.0 && score >= 1.5 * base)
+    }
+
+    // When the failed doubling and the first full measurement after
+    // rollback both show the same sharp drop, a recovering link can
+    // make fewer workers look faster. Prefer the normal upward retry
+    // if there is enough work to wait for it and still run a full probe.
+    fn defer_ssh_reduction(
+        &mut self,
+        rate: f64,
+        sample: Duration,
+        can_wait: impl FnOnce(usize, u64) -> bool,
+    ) {
+        let down = Direction::Down.index();
+        let up = Direction::Up.index();
+        if !self.ssh_discovery
+            || !matches!(self.state, State::Hold)
+            || self.fails[up] != 1
+            || self.due[down] >= self.due[up]
+            || self.tick >= self.due[up]
+        {
+            return;
+        }
+        let Some((higher, previous)) = self.last_observation else {
+            return;
+        };
+        if self.n >= 2
+            && self.n.checked_mul(STARTUP_STEP) == Some(higher)
+            && higher <= SSH_TAIL_PROBE_LIMIT
+            && previous > 0.0
+            && rate > 0.0
+            && previous.min(rate) >= 0.8 * previous.max(rate)
+            && self.points.get(&self.n).is_some_and(|baseline| {
+                self.tick.saturating_sub(baseline.measured_at) <= EVIDENCE_MAX_AGE
+                    && previous.max(rate) < 0.5 * baseline.score
+            })
+        {
+            let samples = (self.due[up] - self.tick) as f64 + MEASUREMENT_SAMPLES;
+            let needed = activity_for_samples(Some(rate), higher, sample, samples);
+            if can_wait(higher, needed) {
+                // Up wins a tie without moving its deadline.
+                self.due[down] = self.due[up];
+            }
+        }
     }
 
     fn probe_activity(&self, rate: Option<f64>, sample: Duration, ready_growth: bool) -> u64 {
@@ -1850,6 +1893,8 @@ pub trait Meter: Send + Sync {
     /// Allow a shorter first measurement on an SSH transfer only when no
     /// part of it uses TCP data sockets. Mixed routes still need an ordinary
     /// congestion window, including a TCP connection to a local receiver.
+    /// This also lets the tuner wait before trying fewer workers when a
+    /// full measurement after rollback confirms the same sharp slowdown.
     fn allows_short_ssh_sample(&self) -> bool {
         false
     }
@@ -2232,6 +2277,12 @@ pub fn run_with_interval<S: WorkSource>(
                     continue;
                 };
                 let score = evidence::Score { rate, ..score };
+                policy.defer_ssh_reduction(score.rate, sample, |workers, needed| {
+                    score.seconds >= sample.as_secs_f64()
+                        && congestion.is_none()
+                        && meter.allows_short_ssh_sample()
+                        && sched.work_left_for(workers, needed, FILE_CREDIT)
+                });
                 short_ssh_probe = policy.ssh_discovery
                     && matches!(policy.state, State::Initial)
                     && score.seconds < sample.as_secs_f64();
