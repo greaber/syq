@@ -416,6 +416,7 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
             Some((algorithm, part as u64)),
             Some(&mut tree),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -482,6 +483,7 @@ async fn only_added_bodies_can_enable_the_second_increase() {
                 None,
                 None,
                 Some((&ramp, index)),
+                None,
             )
             .await
             .unwrap();
