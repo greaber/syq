@@ -1814,7 +1814,7 @@ impl Engine {
             bail!("file exceeds the S3 multipart size limit");
         }
         if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
-            part_size = self.resumable_part(&source.key, size, part_size)?;
+            part_size = self.resumable_part(&source.key, size, part_size);
         }
         let algorithm = Algorithm::for_upload(
             self.options.endpoint.as_deref(),
@@ -2316,16 +2316,18 @@ impl Engine {
     /// The part size to upload `key` with: that of an interrupted upload to
     /// go on with, or else `planned`. The automatic size depends on the rest
     /// of the batch, which may have changed since.
-    fn resumable_part(&self, key: &str, size: u64, planned: u64) -> Result<u64> {
-        if !self.options.automatic_part_size {
-            return Ok(planned);
+    fn resumable_part(&self, key: &str, size: u64, planned: u64) -> u64 {
+        #[derive(Deserialize)]
+        struct Recorded {
+            part_size: u64,
         }
-        let state = State::open(&self.identity(key, "upload"))?;
-        let saved: Option<UploadState> = state.load()?;
-        Ok(saved
-            .map(|old| old.part_size)
+        if !self.options.automatic_part_size {
+            return planned;
+        }
+        State::peek(&self.identity(key, "upload"))
+            .map(|old: Recorded| old.part_size)
             .filter(|&part| super::tuning::automatic_upload_part(part, size))
-            .unwrap_or(planned))
+            .unwrap_or(planned)
     }
     async fn prepare_multipart(
         &self,

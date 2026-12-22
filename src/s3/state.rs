@@ -35,6 +35,22 @@ impl State {
             }
         }
     }
+    /// What the record of `identity` says, if it can be read, without taking
+    /// its lock or creating anything. This is a hint for planning: `load`
+    /// decides, under the lock, what a transfer goes on with.
+    pub fn peek<T: DeserializeOwned>(identity: &[u8]) -> Option<T> {
+        Self::peek_at(&crate::user_dirs::cache_dir()?.join("syq/s3"), identity)
+    }
+    fn peek_at<T: DeserializeOwned>(path: &std::path::Path, identity: &[u8]) -> Option<T> {
+        let record = format!("{}.json", record_name(identity));
+        let file = Root::open(path)
+            .ok()?
+            .open_regular_read(&RelativePath::new(record.as_bytes()).ok()?)
+            .ok()?;
+        let mut text = Vec::new();
+        file.take(MAX_RECORD).read_to_end(&mut text).ok()?;
+        serde_json::from_slice(&text).ok()
+    }
     fn open_at(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
         match PersistentState::open(path, identity) {
             Ok(state) => Ok(Self::new(Some(state))),
@@ -184,6 +200,11 @@ pub(super) fn lock_record(root: &Root, name: &str, busy: &str) -> Result<LockFil
     Ok(lock)
 }
 
+const MAX_RECORD: u64 = 16 * 1024 * 1024;
+fn record_name(identity: &[u8]) -> String {
+    blake3::hash(identity).to_hex().to_string()
+}
+
 struct PersistentState {
     directory: std::path::PathBuf,
     root: Arc<Root>,
@@ -193,7 +214,7 @@ struct PersistentState {
 impl PersistentState {
     fn open(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
         let root = private_directory(&path)?;
-        let name = blake3::hash(identity).to_hex().to_string();
+        let name = record_name(identity);
         let lock = lock_record(
             &root,
             &name,
@@ -235,11 +256,11 @@ impl PersistentState {
                 self.directory.join(format!("{}.json", self.name)).display()
             ))
         };
-        if m.len() > 16 * 1024 * 1024 {
+        if m.len() > MAX_RECORD {
             return Err(invalid().into());
         }
         let mut text = Vec::new();
-        file.take(16 * 1024 * 1024 + 1).read_to_end(&mut text)?;
+        file.take(MAX_RECORD + 1).read_to_end(&mut text)?;
         match serde_json::from_slice(&text) {
             Ok(value) => Ok(Some(value)),
             Err(error) => Err(anyhow::Error::new(error).context(invalid())),
@@ -304,6 +325,27 @@ mod tests {
         assert!(!state.has_record());
         state.clear().unwrap();
         assert_eq!(std::fs::read(blocked).unwrap(), b"not a directory");
+    }
+
+    #[test]
+    fn peeking_reads_a_held_record_and_creates_nothing() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let peek = |identity: &[u8]| State::peek_at::<serde_json::Value>(&cache, identity);
+        assert_eq!(peek(b"upload"), None);
+        assert!(!cache.exists());
+        let state = State::open_at(cache.clone(), b"upload").unwrap();
+        let entries = || std::fs::read_dir(&cache).unwrap().count();
+        let before = entries();
+        assert_eq!(peek(b"upload"), None);
+        let record = serde_json::json!({"part_size": 7});
+        state.save(&record).unwrap();
+        // Another copy's lock does not matter to a hint.
+        assert_eq!(peek(b"upload"), Some(record));
+        assert_eq!(peek(b"other"), None);
+        assert_eq!(entries(), before + 1);
+        std::fs::write(cache.join(format!("{}.json", record_name(b"upload"))), b"{").unwrap();
+        assert_eq!(peek(b"upload"), None);
     }
 
     #[test]
