@@ -4310,33 +4310,37 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
         acls: true,
         ..plain
     };
-    let channels = SshChannels::default();
-    assert!(!channels.can_share_update(8, 8, 1, 0, plain));
-    for (micros, share) in [(29_999, false), (30_000, true)] {
+    for (micros, adjacent) in [
+        (None, false),
+        (Some(4_999), true),
+        (Some(5_000), false),
+        (Some(29_999), false),
+        (Some(30_000), false),
+    ] {
         let channels = SshChannels::default();
-        channels
-            .setup
-            .set(std::time::Duration::from_micros(micros))
-            .unwrap();
-        assert_eq!(channels.can_share_update(8, 8, 512 << 10, 0, plain), share);
-        assert_eq!(
-            channels.can_share_update(8, STREAMING_START_FILES - 1, 1, 1, plain),
-            share
-        );
-        assert_eq!(
-            channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES, plain),
-            share
-        );
+        if let Some(micros) = micros {
+            channels
+                .setup
+                .set(std::time::Duration::from_micros(micros))
+                .unwrap();
+        }
+        let nearby = micros.is_some_and(|micros| micros < 30_000);
+        assert_eq!(channels.nearby(), nearby);
+        assert_eq!(channels.adjacent(), adjacent);
+        assert!(channels.can_share_update(8, 8, 512 << 10, 0, plain));
+        assert!(channels.can_share_update(8, STREAMING_START_FILES - 1, 1, 1, plain));
+        assert!(channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES, plain));
         assert!(!channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES + 1, plain));
         assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, 0, plain));
         assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, 0, plain));
-        assert!(!channels.can_share_update(8, 1, 1, 0, plain));
-        assert_eq!(channels.can_share_update(8, 2, 1, 0, plain), share);
-        assert_eq!(channels.can_share_update(8, 7, 1, 0, plain), share);
+        assert!(channels.can_share_update(8, 1, 1, 0, plain));
+        assert!(channels.can_share_update(8, 7, 1, 0, plain));
         assert!(!channels.can_share_update(16, 8, 1, 0, plain));
-        assert!(!channels.can_share_update(2, 8, 1, 0, plain));
-        assert!(!channels.can_share_update(8, 8, 1, 0, xattrs));
-        assert!(!channels.can_share_update(8, 8, 1, 0, acls));
+        assert!(channels.can_share_update(2, 8, 1, 0, plain));
+        assert!(!channels.can_share_update(1, 8, 1, 0, plain));
+        // Attributes can outweigh small files on a delayed link.
+        assert_eq!(channels.can_share_update(8, 8, 1, 0, xattrs), nearby);
+        assert_eq!(channels.can_share_update(8, 8, 1, 0, acls), nearby);
     }
 }
 

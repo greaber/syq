@@ -3970,7 +3970,7 @@ fn ending_worker_setups_ends_a_login_in_progress_and_later_retry_waits() {
     spec.rsh = vec![script.to_string_lossy().into_owned()];
     let setups = std::sync::Arc::new(WorkerSetups::default());
     let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    setups.set_ended({
+    setups.watch_copy(std::time::Instant::now(), {
         let ended = ended.clone();
         move || ended.load(std::sync::atomic::Ordering::SeqCst)
     });
@@ -4066,6 +4066,75 @@ fn ending_worker_setups_ends_a_login_in_progress_and_later_retry_waits() {
     canceller.join().unwrap();
     assert!(started_file.exists(), "the login did not start again");
     assert!(result.is_err_and(|error| error.is::<SetupCancelled>()));
+}
+
+/// sshd penalizes an address whose connections close before they
+/// authenticate, so ending a copy must not kill a login that can still finish.
+#[test]
+fn a_login_under_way_when_the_copy_ends_still_authenticates() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| temporary.path().join(name);
+    // The login finishes only once the copy has ended.
+    crate::test_support::write_executable(
+        &path("ssh"),
+        "#!/bin/sh\ncd \"${0%/*}\"\ntrap 'touch killed; exit 143' TERM\ntouch started\n\
+         until [ -e ended ]; do sleep 0.02; done\ntouch authenticated\n",
+        0o700,
+    );
+    let mut spec = RemoteSpec::local_receiver(true);
+    spec.local_process = false;
+    spec.rsh = vec![path("ssh").to_string_lossy().into_owned()];
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A copy that began a while ago has shown how long its server takes.
+    let began = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    setups.watch_copy(began, {
+        let ended = ended.clone();
+        move || ended.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let ending = {
+        let (setups, started, marker) = (setups.clone(), path("started"), path("ended"));
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !started.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Every worker that leaves says again that the copy has ended.
+            setups.cancel();
+            setups.cancel();
+            std::fs::write(marker, "").unwrap();
+        })
+    };
+    let result = spec.connect_retried(
+        false,
+        true,
+        ConnectionRole::SourceWorker {
+            roots: Vec::new(),
+            send_budget: None,
+        },
+        false,
+        false,
+        Some(&setups),
+    );
+    ending.join().unwrap();
+    assert!(result.is_err_and(|error| error.is::<SetupCancelled>()));
+    assert!(path("authenticated").exists());
+    assert!(!path("killed").exists());
+}
+
+#[test]
+fn a_copy_waits_for_logins_no_longer_than_it_ran_within_bounds() {
+    let ms = std::time::Duration::from_millis;
+    for (elapsed, patience) in [
+        (ms(0), ms(1000)),
+        (ms(999), ms(1000)),
+        (ms(2500), ms(2500)),
+        (ms(10_001), ms(10_000)),
+        (ms(3_600_000), ms(10_000)),
+    ] {
+        assert_eq!(login_patience(elapsed), patience, "{elapsed:?}");
+    }
 }
 
 #[test]

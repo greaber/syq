@@ -1362,10 +1362,11 @@ impl Sched {
         &self.worker_setups
     }
 
-    /// Let the worker setups ask this scheduler whether the copy has ended.
-    pub fn watch_worker_setups(self: &Arc<Self>) {
+    /// Let the worker setups of a copy that `began` before it logged in ask
+    /// this scheduler whether it has ended.
+    pub fn watch_worker_setups(self: &Arc<Self>, began: Instant) {
         let sched = Arc::downgrade(self);
-        self.worker_setups.set_ended(move || {
+        self.worker_setups.watch_copy(began, move || {
             sched
                 .upgrade()
                 .is_none_or(|sched| sched.is_aborted() || sched.finished())
@@ -1384,7 +1385,7 @@ impl Sched {
     }
 
     /// Once the copy has finished or failed, a worker connection still being
-    /// set up can never be used. End those setups rather than wait for them.
+    /// set up can never be used. End those setups.
     fn end_unneeded_worker_setups(&self) {
         if self.is_aborted() || self.finished() {
             self.worker_setups.cancel();
