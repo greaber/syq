@@ -3378,9 +3378,8 @@ impl Planner<'_> {
     }
 
     /// An existing link or special entry needs no content copy, but an explicit
-    /// metadata request still applies: the entry is created again with it,
-    /// in place of the old one, since syq changes no existing entry's
-    /// metadata in place but a directory's or a file's it can vouch for.
+    /// metadata request still applies. A symlink can keep its identity for
+    /// an access-time repair or an ownership change the receiver cannot make.
     fn plan_explicit_leaf_metadata(
         &mut self,
         path: &PathBytes,
@@ -3401,29 +3400,78 @@ impl Planner<'_> {
         if flags == 0 && source.inode_metadata.is_none() {
             return;
         }
-        let meta = self.opts.metadata_for(rel, source);
+        let symlink = source.kind == Kind::Symlink;
+        let mut meta = self.opts.metadata_for(rel, source);
+        let current = destination.meta();
         // Explicit nanoseconds must be attempted even if preservation's quick
         // comparison would tolerate truncation by the destination filesystem.
-        let time_differs = link_times
-            && requested.is_some_and(|r| r.mtime.is_some())
-            && (meta.mtime, meta.mtime_nsec) != (destination.mtime, destination.mtime_nsec);
+        let time_differs = flags & flags::TIMES != 0
+            && if requested.is_some_and(|r| r.mtime.is_some()) {
+                (meta.mtime, meta.mtime_nsec) != (current.mtime, current.mtime_nsec)
+            } else {
+                metadata_mtime_differs(&meta, &current, self.opts.two_second_mtimes())
+            };
+        // The receiver compares exact times. A group or access-time request
+        // must not turn tolerated truncation into a reason to replace a link.
+        if symlink && !time_differs && flags & flags::TIMES != 0 {
+            (meta.mtime, meta.mtime_nsec) = (current.mtime, current.mtime_nsec);
+        }
         // Comparing a symlink target can change its access time after the
         // destination stat. Even matching captured times need restoration.
-        let restore_link_atime = source.kind == Kind::Symlink
-            && link_times
-            && self.opts.inode_preservation.atimes
-            && !self.opts.dry_run;
-        let differs = time_differs
-            || metadata_differs(
-                &meta,
-                &destination.meta(),
-                flags,
-                self.opts.two_second_mtimes(),
-            );
+        let restore_link_atime =
+            symlink && link_times && self.opts.inode_preservation.atimes && !self.opts.dry_run;
+        let atime_differs = link_times
+            && meta
+                .inode_metadata
+                .as_ref()
+                .and_then(|m| m.atime)
+                .is_some_and(|atime| {
+                    Some(atime) != current.inode_metadata.as_ref().and_then(|m| m.atime)
+                });
+        let other = time_differs
+            || (flags & flags::MODE != 0 && meta.mode & 0o7777 != current.mode & 0o7777)
+            || meta
+                .inode_metadata
+                .as_ref()
+                .is_some_and(|m| m.differs_besides_atime(current.inode_metadata.as_deref()));
+        let ownership = meta.ownership_changes(flags, current.uid, current.gid);
+        let differs = other || atime_differs || ownership != 0;
         if !differs && !restore_link_atime {
             return;
         }
-        let symlink = source.kind == Kind::Symlink;
+        // A best-effort group requires confirmation from the staged link.
+        // Preview it as conditional, like other ownership changes. An owner
+        // request made as root and explicit mapping fields must succeed.
+        if symlink
+            && self.opts.dry_run
+            && !other
+            && ownership & (flags::REQUIRE_OWNER | flags::REQUIRE_GROUP) == 0
+            && !(ownership & flags::OWNER != 0
+                && !self.opts.dst_remote
+                && crate::fsops::is_superuser())
+        {
+            let report = MetadataReport::new(ownership, atime_differs, self.opts.dst_remote);
+            report.count(self.progress);
+            if atime_differs {
+                self.emit_trace("create_symlink", rel, "symlink", None, "metadata_differs");
+            }
+            if self.opts.itemize {
+                self.progress.println(&self.opts.itemized(
+                    Update::Attributes,
+                    source,
+                    Some(destination),
+                    rel,
+                    false,
+                ));
+            } else if self.opts.verbose > 0 {
+                self.progress.println(&report.line(
+                    &self.opts.display_target(path),
+                    "symlink",
+                    self.opts,
+                ));
+            }
+            return;
+        }
         self.note_directory_change(path, true);
         if self.opts.dry_run {
             if symlink {
@@ -3466,6 +3514,11 @@ impl Planner<'_> {
         });
         ops.names.push(QueuedLeafOp {
             itemized,
+            kept_itemized: (symlink && self.opts.itemize && differs).then(|| {
+                self.opts
+                    .itemized(Update::Attributes, source, Some(destination), rel, false)
+            }),
+            atime_differs,
             dst_rel: rel.to_vec(),
             action: if symlink {
                 "create_symlink"
@@ -3474,9 +3527,6 @@ impl Planner<'_> {
             },
             kind: if symlink { "symlink" } else { "special" },
             name: format!("{shown} (metadata)"),
-            // Restoring a link's access time that may not have changed is
-            // reported only when it fails.
-            quiet: !differs,
         });
         // The receiver leaves an entry that already holds this metadata as
         // it is, as when only a link's access time needed restoring and it
@@ -3649,7 +3699,8 @@ impl Planner<'_> {
             } else {
                 rel
             },
-            quiet: false,
+            kept_itemized: None,
+            atime_differs: false,
             itemized: opts
                 .itemize
                 .then(|| opts.itemized(Update::Local, &e, dst_entry.as_ref(), &dst_rel, false)),
@@ -4895,7 +4946,8 @@ impl Planner<'_> {
         let opts = self.opts;
         let conditions: Vec<TargetCondition> = ops.iter().map(op_condition).collect();
         let paths: Vec<PathBytes> = ops.iter().map(|op| apply_path(op).to_vec()).collect();
-        let errs = self.apply(ops)?;
+        let results = self.apply_results(ops)?;
+        let errs: Vec<_> = results.iter().map(|r| r.as_ref().err().cloned()).collect();
         let capacity_error = first_capacity_error(&errs);
         let kept = self.kept_by_policy(&paths, &conditions, &errs);
         // One op per item: the creation, which carries its metadata.
@@ -4913,7 +4965,17 @@ impl Planner<'_> {
                 }
                 continue;
             }
-            if queued.quiet && error.is_none() {
+            if let Ok(Applied::Metadata(outcome)) = results[i] {
+                // A retained link is not a creation. Only a difference
+                // visible before reading the destination counts as a repair.
+                MetadataReport::confirmed(outcome, queued.atime_differs).settled(
+                    opts,
+                    self.progress,
+                    || opts.display_target(&paths[i]),
+                );
+                if let Some(line) = &queued.kept_itemized {
+                    self.progress.println(line);
+                }
                 continue;
             }
             let os_kind = error.as_ref().and_then(wire_os_kind);
@@ -7530,10 +7592,12 @@ pub(super) struct QueuedLeafOp {
     pub(super) action: &'static str,
     pub(super) kind: &'static str,
     pub(super) name: String,
-    /// Report the operation only if it fails.
-    pub(super) quiet: bool,
     /// With -i, the line listing it once it succeeds.
     pub(super) itemized: Option<String>,
+    /// A link retained by the receiver has an attribute line instead.
+    kept_itemized: Option<String>,
+    /// Whether the link's access time differed before the target lookup.
+    atime_differs: bool,
 }
 
 /// The container-relative spelling of a full destination path; None for the

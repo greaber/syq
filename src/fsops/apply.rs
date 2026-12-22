@@ -284,12 +284,35 @@ fn apply_one_rooted(
             let existing = existing_leaf(target, replacement, MODE_SYMLINK, meta, *flags, |_| {
                 Ok(target.root.read_link(&target.relative)? == *link)
             })?;
-            let Some((meta, flags)) = existing.settle(meta, *flags)? else {
-                return Ok(Applied::Done);
-            };
-            root.publish_symlink(path, link, replacement, |directory, name| {
-                set_new_leaf_metadata(root, directory, name, MODE_SYMLINK, &meta, flags)
-            })
+            if let ExistingLeaf::Keep { current, kept, .. } = &existing {
+                // A new link may inherit a group the receiver cannot set.
+                // When that is the only reason to replace it, publish only
+                // if the staged link actually got the requested group.
+                if kept & flags::GROUP != 0 {
+                    let (meta, flags) = existing.creation_metadata(meta, *flags);
+                    if root.try_replace_symlink_with_group(
+                        path,
+                        link,
+                        (current.dev(), current.ino()),
+                        meta.gid,
+                        new_symlink_metadata(root, &meta, flags),
+                    )? {
+                        return Ok(Applied::Done);
+                    }
+                }
+                existing.restore_atime(meta.mode)?;
+                return Ok(Applied::Metadata(MetadataOutcome {
+                    changed: 0,
+                    kept: *kept,
+                }));
+            }
+            let (meta, flags) = existing.creation_metadata(meta, *flags);
+            root.publish_symlink(
+                path,
+                link,
+                replacement,
+                new_symlink_metadata(root, &meta, flags),
+            )
         }
         Op::Mknod {
             mode,
@@ -305,9 +328,11 @@ fn apply_one_rooted(
                 existing_leaf(target, replacement, file_type, meta, *flags, |current| {
                     Ok(current.rdev() == *rdev)
                 })?;
-            let Some((meta, flags)) = existing.settle(meta, *flags)? else {
+            if matches!(existing, ExistingLeaf::Keep { .. }) {
+                existing.restore_atime(meta.mode)?;
                 return Ok(Applied::Done);
-            };
+            }
+            let (meta, flags) = existing.creation_metadata(meta, *flags);
             // A node created again starts with the permissions it ends with.
             let mode = if flags & flags::MODE != 0 {
                 file_type | (meta.mode & 0o7777)
@@ -436,62 +461,61 @@ fn leaf_replacement(
     })
 }
 
-/// Whether the symlink a matched replacement would replace already holds
-/// everything the new one would: its target and the metadata `flags`
-/// selects, as when only its access time was to be restored and it had
-/// not changed. It is then left as it is. ACLs, extended attributes and
-/// birth times are not compared here.
 /// What the existing symlink or node of type `file_type` that `replacement`
 /// names needs to hold `meta` under `flags` (`existing_leaf`).
 enum ExistingLeaf {
-    /// Nothing: it already holds them.
-    Holds,
-    /// Only its access time, restored in place through this handle of it,
-    /// as on any file (`fsops::vouch`).
-    AccessTime(File, crate::inode_metadata::Timestamp),
+    /// Keep it unless a new symlink gets a different requested group.
+    /// Restore access time through the old handle only if it stays.
+    Keep {
+        current: fs::Metadata,
+        kept: u8,
+        atime: Option<(File, crate::inode_metadata::Timestamp)>,
+    },
     /// To be created again, keeping the permissions, owner and group the
     /// copy does not select: these.
-    Recreate { mode: u32, uid: u32, gid: u32 },
+    Recreate(fs::Metadata),
     /// Created with what the request gives: there is no existing entry to
     /// keep anything of.
     New,
 }
 
 impl ExistingLeaf {
-    /// Restore an access time in place, and return the metadata and flags
-    /// to create the entry with, if it is to be created.
-    fn settle(self, meta: &Meta, flags: u8) -> Result<Option<(Meta, u8)>> {
-        match self {
-            Self::Holds => Ok(None),
-            Self::AccessTime(handle, atime) => {
-                let metadata = crate::inode_metadata::InodeMetadata {
-                    atime: Some(atime),
-                    ..Default::default()
-                };
-                crate::inode_metadata::apply_after_acls(&handle, Some(&metadata), meta.mode)?;
-                Ok(None)
-            }
-            Self::New => Ok(Some((meta.clone(), flags))),
-            Self::Recreate { mode, uid, gid } => {
-                let mut meta = meta.clone();
-                let mut flags = flags;
-                if flags & flags::MODE == 0 {
-                    meta.mode = (meta.mode & !0o7777) | mode;
-                    flags = (flags & !flags::RECEIVER_MODE) | flags::MODE;
-                }
-                // Only root can keep another account's owner; a group is kept
-                // where the receiving account may give it.
-                if flags & flags::OWNER == 0 && is_superuser() {
-                    meta.uid = uid;
-                    flags |= flags::OWNER;
-                }
-                if flags & flags::GROUP == 0 {
-                    meta.gid = gid;
-                    flags |= flags::GROUP;
-                }
-                Ok(Some((meta, flags)))
-            }
+    fn restore_atime(&self, mode: u32) -> Result<()> {
+        if let Self::Keep {
+            atime: Some((handle, atime)),
+            ..
+        } = self
+        {
+            let metadata = crate::inode_metadata::InodeMetadata {
+                atime: Some(*atime),
+                ..Default::default()
+            };
+            crate::inode_metadata::apply_after_acls(handle, Some(&metadata), mode)?;
         }
+        Ok(())
+    }
+
+    fn creation_metadata(&self, meta: &Meta, mut flags: u8) -> (Meta, u8) {
+        let mut meta = meta.clone();
+        let current = match self {
+            Self::New => return (meta, flags),
+            Self::Recreate(current) | Self::Keep { current, .. } => current,
+        };
+        if flags & flags::MODE == 0 {
+            meta.mode = (meta.mode & !0o7777) | (current.mode() & 0o7777);
+            flags = (flags & !flags::RECEIVER_MODE) | flags::MODE;
+        }
+        // Only root can keep another account's owner; a group is kept
+        // where the receiving account may give it.
+        if flags & flags::OWNER == 0 && is_superuser() {
+            meta.uid = current.uid();
+            flags |= flags::OWNER;
+        }
+        if flags & flags::GROUP == 0 {
+            meta.gid = current.gid();
+            flags |= flags::GROUP;
+        }
+        (meta, flags)
     }
 }
 
@@ -510,23 +534,22 @@ fn existing_leaf(
     let crate::rooted::LeafReplacement::Same { dev, ino } = replacement else {
         return Ok(ExistingLeaf::New);
     };
-    let Ok(handle) = target.root.open_metadata(&target.relative) else {
-        return Ok(ExistingLeaf::New);
+    let symlink = file_type == MODE_SYMLINK;
+    let handle = match target.root.open_metadata(&target.relative) {
+        Ok(handle) => handle,
+        // A matched link must be inspected before we can decide whether
+        // it needs replacing. A device node may not allow opening at all.
+        Err(error) if symlink => return Err(error),
+        Err(_) => return Ok(ExistingLeaf::New),
     };
     let current = handle.metadata()?;
     if file_type_bits(current.mode()) != file_type || (current.dev(), current.ino()) != (dev, ino) {
         // Publication refuses to replace it (`LeafReplacement::Same`).
         return Ok(ExistingLeaf::New);
     }
-    let kept = ExistingLeaf::Recreate {
-        mode: current.mode() & 0o7777,
-        uid: current.uid(),
-        gid: current.gid(),
-    };
     if !same_contents(&current)? {
-        return Ok(kept);
+        return Ok(ExistingLeaf::Recreate(current));
     }
-    let symlink = file_type == MODE_SYMLINK;
     // A symlink's times are not set where the filesystem would set its
     // target's instead (`Profile::symlink_times`).
     let link_times = !symlink
@@ -534,18 +557,16 @@ fn existing_leaf(
             .root
             .known_profile(current.dev())
             .is_none_or(|profile| profile.symlink_times);
-    let owner = flags & flags::OWNER != 0
-        && (is_superuser() || flags & flags::REQUIRE_OWNER != 0)
-        && current.uid() != meta.uid;
-    let group = flags & flags::GROUP != 0 && current.gid() != meta.gid;
+    let ownership = meta.ownership_changes(flags, current.uid(), current.gid());
     let mode = flags & flags::MODE != 0
         && !(symlink && cfg!(target_os = "linux"))
         && current.mode() & 0o7777 != meta.mode & 0o7777;
     let times = flags & flags::TIMES != 0
         && link_times
         && (current.mtime(), current.mtime_nsec() as u32) != (meta.mtime, meta.mtime_nsec);
-    if owner
-        || group
+    if ownership & (flags::REQUIRE_OWNER | flags::REQUIRE_GROUP) != 0
+        || (ownership & flags::OWNER != 0 && is_superuser())
+        || (ownership & flags::GROUP != 0 && !symlink)
         || mode
         || times
         || crate::inode_metadata::would_change_besides_atime(
@@ -554,22 +575,19 @@ fn existing_leaf(
             meta.mode,
         )?
     {
-        return Ok(kept);
+        return Ok(ExistingLeaf::Recreate(current));
     }
-    match meta
+    let atime = meta
         .inode_metadata
         .as_deref()
         .and_then(|inode| inode.atime)
         .filter(|_| link_times)
-    {
-        Some(atime)
-            if (current.atime(), current.atime_nsec() as u32)
-                != (atime.seconds, atime.nanoseconds) =>
-        {
-            Ok(ExistingLeaf::AccessTime(handle, atime))
-        }
-        _ => Ok(ExistingLeaf::Holds),
-    }
+        .map(|atime| (handle, atime));
+    Ok(ExistingLeaf::Keep {
+        current,
+        kept: ownership,
+        atime,
+    })
 }
 
 /// The step that gives a new symlink, before `Root::publish_symlink`

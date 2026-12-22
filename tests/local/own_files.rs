@@ -371,6 +371,236 @@ fn a_symlink_or_fifo_whose_metadata_differs_is_created_again() {
     assert_ne!(fifo.ino(), fifo_before);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkChange {
+    Keep,
+    Publish,
+    AccessTime,
+}
+
+/// Check the action and final count as well as the human summary.
+fn copy_link(t: &Tmp, source: &Path, remote: bool, args: &[&str], expected: LinkChange) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.arg("cp").arg("--src-non-dir").arg(source);
+    if remote {
+        command
+            .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
+            .arg(fake_ssh(t))
+            .args(["--to", "host"])
+            .env("FAKE_REMOTE_HOME", t.path("home"))
+            .env("FAKE_REMOTE_BIN", t.path("bin"))
+            .env("FAKE_RSH_LOG", t.path("ssh.log"));
+    }
+    let results = t.path("results");
+    let output = command
+        .arg("--as")
+        .arg(t.path("dst/link"))
+        .arg("--copy-metadata=ownership")
+        .args(args)
+        .arg("--results")
+        .arg(&results)
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let records = fs::read_to_string(&results).unwrap();
+    fs::remove_file(results).unwrap();
+    let records: Vec<serde_json::Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let preview = args.contains(&"-nv");
+    let created = expected == LinkChange::Publish;
+    let changes: Vec<_> = records
+        .iter()
+        .filter(|r| r["action"] == "create_symlink")
+        .collect();
+    let trace_atime = preview && expected == LinkChange::AccessTime;
+    assert_eq!(
+        changes.len(),
+        usize::from(created || trace_atime),
+        "{text}\n{records:?}"
+    );
+    if trace_atime {
+        assert_eq!(changes[0]["reason"], "metadata_differs");
+    }
+    let result = records.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["symlinks_created"], u64::from(created), "{text}");
+    assert_eq!(
+        text.contains(if preview {
+            "changes: 1 symlink"
+        } else {
+            "1 symlink created"
+        }),
+        created,
+        "{text}"
+    );
+    text
+}
+
+#[test]
+fn matching_symlink_is_kept_when_ownership_cannot_be_restored() {
+    use std::os::unix::fs::symlink;
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        return;
+    }
+    // A readable system link supplies a foreign owner without privileges.
+    let Some((source, src)) = ["/usr/bin/sh", "/usr/bin/vi", "/var"]
+        .into_iter()
+        .map(Path::new)
+        .find_map(|path| {
+            let m = path.symlink_metadata().ok()?;
+            (m.is_symlink() && m.uid() != uid).then_some((path, m))
+        })
+    else {
+        return;
+    };
+    for remote in [false, true] {
+        let t = Tmp::new();
+        let link = t.path("dst/link");
+        fs::create_dir(t.path("dst")).unwrap();
+        symlink("different", &link).unwrap();
+        copy_link(&t, source, remote, &["-v"], LinkChange::Publish);
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            fs::read_link(source).unwrap()
+        );
+        let before = link.symlink_metadata().unwrap();
+        for flag in ["-nv", "-v", "-v"] {
+            let text = copy_link(&t, source, remote, &[flag], LinkChange::Keep);
+            assert!(!text.contains("replace symlink"), "{text}");
+            if flag == "-v" {
+                assert!(text.contains("owner kept on 1 entry"), "{text}");
+                assert_eq!(
+                    text.contains("group kept on 1 entry"),
+                    before.gid() != src.gid(),
+                    "{text}"
+                );
+            }
+            let after = link.symlink_metadata().unwrap();
+            assert_eq!(
+                (after.ino(), after.uid(), after.gid()),
+                (before.ino(), before.uid(), before.gid())
+            );
+            assert_eq!(
+                (after.mtime(), after.mtime_nsec()),
+                (before.mtime(), before.mtime_nsec())
+            );
+            assert_eq!(listing(&t.path("dst")), ["link"]);
+        }
+        set_mtime(&link, src.mtime() - 10);
+        copy_link(
+            &t,
+            source,
+            remote,
+            &["-nv", "--copy-metadata=mtime"],
+            LinkChange::Publish,
+        );
+        assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+        copy_link(
+            &t,
+            source,
+            remote,
+            &["-v", "--copy-metadata=mtime"],
+            LinkChange::Publish,
+        );
+        let repaired = link.symlink_metadata().unwrap();
+        assert_ne!(repaired.ino(), before.ino());
+        assert_eq!(repaired.mtime(), src.mtime());
+        copy_link(
+            &t,
+            source,
+            remote,
+            &["-v", "--copy-metadata=mtime"],
+            LinkChange::Keep,
+        );
+        assert_eq!(link.symlink_metadata().unwrap().ino(), repaired.ino());
+    }
+}
+
+#[test]
+fn a_matching_symlink_is_replaced_once_for_an_available_group() {
+    use std::os::unix::fs::{lchown, symlink};
+    let Some(group) = another_group() else { return };
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let source = t.path("src");
+    let link = t.path("dst/link");
+    for path in [&source, &link] {
+        symlink("dangling", path).unwrap();
+        set_mtime(path, 1_700_000_000);
+    }
+    lchown(&source, None, Some(group)).unwrap();
+    lchown(&link, None, Some(unsafe { libc::getegid() })).unwrap();
+    let before = link.symlink_metadata().unwrap();
+    let preview = copy_link(&t, &source, true, &["-nv"], LinkChange::Keep);
+    assert!(preview.contains("subject to permissions"), "{preview}");
+    assert_eq!(link.symlink_metadata().unwrap().ino(), before.ino());
+    copy_link(&t, &source, true, &["-v"], LinkChange::Publish);
+    let repaired = link.symlink_metadata().unwrap();
+    assert_eq!(repaired.gid(), group);
+    assert_ne!(repaired.ino(), before.ino());
+    copy_link(&t, &source, true, &["-v"], LinkChange::Keep);
+    assert_eq!(link.symlink_metadata().unwrap().ino(), repaired.ino());
+}
+
+#[test]
+fn restoring_a_symlink_access_time_accepts_a_truncated_mtime() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("dst")).unwrap();
+    let link = t.path("dst/link");
+    let source = t.path("source");
+    for path in [&source, &link] {
+        std::os::unix::fs::symlink("missing", path).unwrap();
+    }
+    let before = link.symlink_metadata().unwrap();
+    // The destination keeps whole seconds. A separate access-time repair
+    // must not force a replacement for the discarded fraction.
+    for flag in ["-nv", "-v"] {
+        set_mtime(&link, 1_700_000_000);
+        let times = [
+            libc::timespec {
+                tv_sec: 1_600_000_000,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: 1_700_000_000,
+                tv_nsec: 123_456_000,
+            },
+        ];
+        let name = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    name.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
+            0
+        );
+        let text = copy_link(
+            &t,
+            &source,
+            false,
+            &[flag, "--copy-metadata=mtime,atimes"],
+            LinkChange::AccessTime,
+        );
+        if flag == "-nv" {
+            assert!(text.contains("1 metadata-only entry"), "{text}");
+        } else {
+            assert!(text.contains("updated metadata on 1 entry"), "{text}");
+            assert_eq!(link.symlink_metadata().unwrap().atime(), 1_600_000_000);
+        }
+        let after = link.symlink_metadata().unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!((after.mtime(), after.mtime_nsec()), (1_700_000_000, 0));
+    }
+}
+
 /// With `-H`, a group whose metadata changes is not changed through the
 /// names it has: its representative is replaced, the group's other names
 /// are linked to the new file, and a name outside the copy keeps the old

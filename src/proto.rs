@@ -639,6 +639,19 @@ impl Meta {
     pub(crate) fn size_hint(&self) -> usize {
         64 + self.inode_metadata.as_ref().map_or(0, |m| m.size_hint())
     }
+
+    /// Selected ownership differences, retaining a mapping's requirement
+    /// only for the corresponding field.
+    pub(crate) fn ownership_changes(&self, flags: u8, uid: u32, gid: u32) -> u8 {
+        let mut changes = 0;
+        if flags & flags::OWNER != 0 && self.uid != uid {
+            changes |= flags::OWNER | (flags & flags::REQUIRE_OWNER);
+        }
+        if flags & flags::GROUP != 0 && self.gid != gid {
+            changes |= flags::GROUP | (flags & flags::REQUIRE_GROUP);
+        }
+        changes
+    }
 }
 
 /// Which parts of a `Meta` to apply.

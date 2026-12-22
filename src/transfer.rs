@@ -898,12 +898,7 @@ impl Opts {
         if flags & flags::MODE != 0 && source.mode & 0o7777 != destination.mode() & 0o7777 {
             changes |= flags::MODE;
         }
-        if flags & flags::OWNER != 0 && source.uid != destination.uid() {
-            changes |= flags::OWNER | (flags & flags::REQUIRE_OWNER);
-        }
-        if flags & flags::GROUP != 0 && source.gid != destination.gid() {
-            changes |= flags::GROUP | (flags & flags::REQUIRE_GROUP);
-        }
+        changes |= source.ownership_changes(flags, destination.uid(), destination.gid());
         if self
             .mapping_metadata
             .get(path)
@@ -7841,13 +7836,16 @@ fn metadata_differs(source: &Meta, destination: &Meta, flags: u8, two_second: bo
         || (flags & flags::MODE != 0 && source.mode & 0o7777 != destination.mode & 0o7777)
         || (flags & flags::OWNER != 0 && source.uid != destination.uid)
         || (flags & flags::GROUP != 0 && source.gid != destination.gid)
-        || (flags & flags::TIMES != 0
-            && if two_second {
-                !two_second_mtime_matches(source.mtime, destination.mtime)
-            } else {
-                source.mtime != destination.mtime
-                    || !destination_fraction_matches(source.mtime_nsec, destination.mtime_nsec)
-            })
+        || (flags & flags::TIMES != 0 && metadata_mtime_differs(source, destination, two_second))
+}
+
+fn metadata_mtime_differs(source: &Meta, destination: &Meta, two_second: bool) -> bool {
+    if two_second {
+        !two_second_mtime_matches(source.mtime, destination.mtime)
+    } else {
+        source.mtime != destination.mtime
+            || !destination_fraction_matches(source.mtime_nsec, destination.mtime_nsec)
+    }
 }
 
 /// FAT stores an even number of seconds: Linux and macOS round a written

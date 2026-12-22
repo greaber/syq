@@ -6998,6 +6998,68 @@ fn existence_authority_with_results(
 }
 
 #[test]
+fn restricted_results_count_only_published_symlinks() {
+    use proto::flags;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let link = target.join("kept");
+    std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+    let before = link.symlink_metadata().unwrap();
+    let (secret, policy) = results_recipient();
+    let mut authority = existence_authority_with_results(&root, &policy, 60_000);
+    authority.rules.copy.options.atimes = true;
+    authority.rules.copy.options.preserve_owner = true;
+    authority.rules.copy.options.preserve_group = true;
+    let mut reader = start_results(&authority, secret);
+    let mut ownership = 0;
+    if !crate::fsops::is_superuser() {
+        ownership |= flags::OWNER;
+        if std::os::unix::fs::lchown(&link, None, Some(0))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            ownership |= flags::GROUP;
+        }
+    }
+    let keep = Op::Symlink {
+        path: path_bytes(&link),
+        target: b"elsewhere".to_vec(),
+        condition: proto::TargetCondition::Matches {
+            dev: before.dev(),
+            ino: before.ino(),
+        },
+        meta: proto::Meta {
+            inode_metadata: Some(Box::new(crate::inode_metadata::InodeMetadata {
+                atime: Some(crate::inode_metadata::Timestamp {
+                    seconds: 1_600_000_000,
+                    nanoseconds: 0,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+        flags: ownership,
+    };
+    let response = execute(
+        &authority,
+        Request::Apply {
+            ops: vec![keep, symlink_op(&target.join("fresh"))],
+        },
+    )
+    .unwrap();
+    assert!(all_applied(&response), "{response:?}");
+    let after = link.symlink_metadata().unwrap();
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.atime(), 1_600_000_000);
+    assert_eq!(after.mtime(), before.mtime());
+    let results = finish_results(&authority, &mut reader);
+    assert_eq!(results.totals.symlinks_created, 1);
+    assert_eq!(results.changes().len(), 1);
+    assert!(results.has("create_symlink", b"fresh", "succeeded"));
+}
+
+#[test]
 fn results_report_confirmed_changes_and_end_the_grant() {
     let temporary = crate::test_support::tempdir().unwrap();
     let root = temporary.path().join("root");

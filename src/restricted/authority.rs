@@ -1644,6 +1644,13 @@ impl RestrictedAuthority {
         let outcome_wire =
             |index: usize| operation_failure(response, index).and_then(|(_, wire)| wire);
         let failed = |index: usize| outcome_error(index).is_some();
+        // A matched symlink can be kept (with at most its access time
+        // restored). That gives the grant no new name and creates no link
+        // for its results to count.
+        let kept_in_place = |index: usize| {
+            matches!(response, proto::Response::Applied(results)
+                if matches!(results.get(index), Some(Ok(proto::Applied::Metadata(_)))))
+        };
         // A change the receiver declined to make in place, because only a
         // replacement may change that file's metadata (`fsops::vouch`), is
         // not a failure: the copy replaces the file, and the results report
@@ -1659,7 +1666,7 @@ impl RestrictedAuthority {
             self.settled.notify_all();
         }
         for creation in creations {
-            if creation.persist && !failed(creation.index) {
+            if creation.persist && !failed(creation.index) && !kept_in_place(creation.index) {
                 state.created.insert(creation.path);
             }
         }
@@ -1791,6 +1798,9 @@ impl RestrictedAuthority {
                     path,
                     change,
                 } => {
+                    if matches!(change, Change::CreateSymlink) && kept_in_place(index) {
+                        continue;
+                    }
                     let creation = matches!(
                         change,
                         Change::PublishFile { .. }
