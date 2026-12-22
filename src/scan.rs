@@ -1133,6 +1133,9 @@ mod tests {
             .iter()
             .map(|e| RootDirectoryEntry::from_name(e.name.clone(), None))
             .collect();
+        // One found to be ignored only after others that sort behind it.
+        let mut late = hinted.clone();
+        late[1].file_type = None;
         let run = |entries: Vec<RootDirectoryEntry>| {
             let Contents::Listed {
                 entries,
@@ -1175,6 +1178,7 @@ mod tests {
         );
         assert_eq!(run(hinted), expected);
         assert_eq!(run(unknown), expected);
+        assert_eq!(run(late), expected);
     }
 
     #[test]
