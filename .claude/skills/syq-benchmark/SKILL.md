@@ -60,8 +60,10 @@ before the process exits, or compare enough samples to see the clusters.
 When new code replaces or bypasses an existing path, first list what the
 existing path does for performance and resource use: preallocation, cloning
 or in-kernel copies, read-ahead and access hints, request sizes, memory bounds
-and batching. Either carry each one over, or measure the cases it was meant to
-help and show that the new path does not regress them. Measure on the kinds of
+and batching. Either carry each one over, or
+measure the cases it was meant to help. Quantify any regressions and apply the
+performance rules in `PRINCIPLES.md` and the resource and cost rules in
+`AGENTS.md`. Measure on the kinds of
 system those choices target, such as filesystems with and without cloning
 (XFS or btrfs against ext4), network filesystems, and slow and fast links. A
 choice that only matters elsewhere is invisible on the development machine's
