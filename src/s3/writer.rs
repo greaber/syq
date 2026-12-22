@@ -97,6 +97,8 @@ impl Writer {
             let file = self.file.clone();
             // Queue at most 1 MiB per destination, including when parallel
             // ranges send larger batches. Chunks can share SDK allocations.
+            // Blocks of ranges that changed over are not limited by this, but
+            // each range has only one.
             let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
             tokio::spawn(async move {
                 let mut error = None;
