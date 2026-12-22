@@ -825,7 +825,8 @@ impl Engine {
                         fragments.clear();
                         batch_size = 0;
                         output.reset();
-                        slot.back_off(
+                        self.back_off(
+                            &slot,
                             retry_delay.unwrap_or_else(|| crate::s3::retry::delay(attempt, false)),
                         )
                         .await;

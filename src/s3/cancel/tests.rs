@@ -341,6 +341,53 @@ async fn multipart_aborts_still_go_out_for_a_while_after_cancellation() {
     server.abort();
 }
 
+/// A service can ask for a long wait before the next attempt. Cancellation
+/// ends it: a request is not sent again, and an abort goes out at once.
+#[tokio::test(start_paused = true)]
+async fn cancellation_ends_waits_between_attempts() {
+    #[derive(Clone, Debug, Default)]
+    struct Busy(Arc<Mutex<Vec<String>>>);
+    impl HttpConnector for Busy {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let sent = self.0.clone();
+            HttpConnectorFuture::new(async move {
+                sent.lock().unwrap().push(request.method().to_owned());
+                let body = aws_smithy_types::body::SdkBody::empty();
+                let mut response = aws_smithy_runtime_api::client::orchestrator::HttpResponse::new(
+                    429.try_into().unwrap(),
+                    body,
+                );
+                response.headers_mut().insert("retry-after", "20");
+                Ok(response)
+            })
+        }
+    }
+    let service = Busy::default();
+    let cancellation = Arc::new(Cancellation::default());
+    let sdk =
+        crate::s3::client::throttling_tests::cancellable(service.clone(), cancellation.clone());
+    let head = sdk.head_object().bucket("bucket").key("key").send();
+    let abort = sdk
+        .abort_multipart_upload()
+        .bucket("bucket")
+        .key("key")
+        .upload_id("upload")
+        .send();
+    tokio::pin!(head, abort);
+    let both = async { tokio::join!(&mut head, &mut abort) };
+    let waited = tokio::time::timeout(Duration::from_secs(1), both).await;
+    assert!(waited.is_err());
+    assert_eq!(*service.0.lock().unwrap(), ["HEAD", "DELETE"]);
+
+    let cancelled = tokio::time::Instant::now();
+    cancellation.cancel();
+    assert!(head.await.is_err());
+    assert_eq!(cancelled.elapsed(), Duration::ZERO);
+    assert!(abort.await.is_err());
+    assert_eq!(cancelled.elapsed(), ABORT_GRACE);
+    assert_eq!(*service.0.lock().unwrap(), ["HEAD", "DELETE", "DELETE"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn response_body_times_out_when_idle_but_not_when_paced_or_trickling() {
     use aws_smithy_runtime_api::client::orchestrator::HttpResponse;

@@ -1237,20 +1237,11 @@ impl Engine {
             .customize()
             .config_override(client::long_response_timeouts())
             .send();
-        // The SDK's retry waits outlast cancellation by the abort grace;
-        // stop at cancellation itself, so that the abort still fits in it.
-        let cancelled = self.cancel_wake.notified();
-        tokio::pin!(cancelled);
-        cancelled.as_mut().enable();
-        self.check_cancelled()?;
-        tokio::select! {
-            result = slot.run(complete) => result.map(drop).map_err(|error| Stopped {
-                transient: retryable(&error),
-                error: client::request_error("S3 CompleteMultipartUpload", error)
-                    .context("complete multipart upload"),
-            }),
-            () = cancelled => Err(anyhow::anyhow!("S3 copy cancelled").into()),
-        }
+        slot.run(complete).await.map(drop).map_err(|error| Stopped {
+            transient: retryable(&error),
+            error: client::request_error("S3 CompleteMultipartUpload", error)
+                .context("complete multipart upload"),
+        })
     }
 
     /// Write one part, then give up its room in memory.
