@@ -2,18 +2,20 @@
 //! a rerun can tell from the listing alone that a file has not changed.
 //!
 //! A listing gives an object's size, ETag and Last-Modified time, but not the
-//! metadata stored with it, which holds the source file's time. Where a copy
-//! compares only contents and the time stands for them, that needs no more
-//! than the ETag: it changes whenever an object's contents do. So an object
-//! that a listing shows with the ETag and size of the one last seen, and with
-//! its Last-Modified time too, holds the same contents.
+//! metadata stored with it: the source file's time, and whether it was a file
+//! or a symlink. Every write of an object gives it a new Last-Modified time,
+//! so an object listed with all three as they were when it was read is still
+//! that object. HEAD reports whole seconds, though, and an object could be
+//! written, read and written again within one. So an object is remembered only
+//! if it was at least [`SETTLED`] seconds old, by the service's own clock,
+//! when it was read.
 //!
-//! A copy that also has to match a time, mode or owner needs the metadata
-//! itself, which can change alone. Every write of an object gives it a new
-//! Last-Modified time, but in whole seconds, all that HEAD reports: an object
-//! could be written, read and written again within one. So for these copies
-//! the object must have been at least [`SETTLED`] seconds old, by the
-//! service's clock, when it was read.
+//! The response to an upload gives the ETag, but no time. A listed object
+//! with that ETag has the contents this machine uploaded. If it was also
+//! written while the upload ran, it is almost surely that upload: another
+//! client would have to write the same bytes at the same moment. That is
+//! enough for a copy that needs only the contents to match, and not for one
+//! that also matches a stored time, mode or owner.
 //!
 //! The records are a cache. Without them, or when they cannot be read or
 //! written, a copy asks about each object as it otherwise would.
@@ -26,7 +28,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicU8, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::SystemTime,
@@ -36,9 +38,9 @@ use std::{
 /// its Last-Modified time to tell it from any later one. More than the clocks
 /// of one service's machines may differ.
 const SETTLED: i64 = 10;
-/// How far an upload's Last-Modified time may be, in seconds, from the
-/// service's clock when it answered.
-const UPLOADING: u64 = 60;
+/// Seconds by which an upload's Last-Modified time may lie outside the time
+/// from just before its request to its response, by the service's clock.
+const SKEW: i64 = 2;
 /// Days after which a record that no copy used is dropped.
 const KEEP_DAYS: u16 = 90;
 /// Fewer objects than this are not worth a listing, which costs about as
@@ -46,6 +48,9 @@ const KEEP_DAYS: u16 = 90;
 pub(super) const FEW: usize = 12;
 const MAGIC: &[u8; 16] = b"syq s3 seen v1\n\0";
 const RECORD: usize = 64;
+
+const SAME: u8 = 1;
+const CHANGED: u8 = 2;
 
 /// An object's size and ETag, in 12 bytes.
 type Tag = [u8; 12];
@@ -55,16 +60,6 @@ fn tag(size: u64, etag: &str) -> Tag {
     // Some services quote ETags in responses to HEAD but not in listings.
     hash.update(etag.trim_matches('"').as_bytes());
     hash.finalize().as_bytes()[..12].try_into().unwrap()
-}
-
-/// How well the object's Last-Modified time is known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Known {
-    /// It was uploaded about then; the response did not say when.
-    About,
-    Exactly,
-    /// And no later object at the key can have the same.
-    Settled,
 }
 
 fn key_id(key: &str) -> [u8; 16] {
@@ -80,6 +75,7 @@ fn today() -> u16 {
 struct Record {
     key: [u8; 16],
     tag: Tag,
+    /// The object's Last-Modified time, or the latest it can be.
     modified: i64,
     mtime: i64,
     nsec: u32,
@@ -88,19 +84,15 @@ struct Record {
     gid: u32,
     /// The last day a copy used this.
     day: u16,
-    known: Known,
+    /// How much earlier an upload's Last-Modified time can be. 0 for an
+    /// object that was read.
+    span: u8,
     kind: ObjectKind,
-    /// Whether the object has metadata stored by syq. Otherwise `mtime` is
-    /// its Last-Modified time.
+    /// Whether the object has metadata stored by syq.
     stored: bool,
 }
 impl Record {
-    fn new(
-        key: &str,
-        tag: Tag,
-        (modified, known): (i64, Known),
-        stored: Option<&Metadata>,
-    ) -> Self {
+    fn new(key: &str, tag: Tag, (modified, span): (i64, u8), stored: Option<&Metadata>) -> Self {
         Self {
             key: key_id(key),
             tag,
@@ -111,7 +103,7 @@ impl Record {
             uid: stored.map_or(0, |m| m.uid),
             gid: stored.map_or(0, |m| m.gid),
             day: today(),
-            known,
+            span,
             kind: stored.map_or(ObjectKind::File, |m| m.kind),
             stored: stored.is_some(),
         }
@@ -121,11 +113,8 @@ impl Record {
         let (Some(etag), Some((modified, _))) = (&entry.etag, entry.last_modified) else {
             return false;
         };
-        let slack = match self.known {
-            Known::About => UPLOADING,
-            _ => 0,
-        };
-        modified.abs_diff(self.modified) <= slack && tag(entry.size, etag) == self.tag
+        (self.modified - i64::from(self.span)..=self.modified).contains(&modified)
+            && tag(entry.size, etag) == self.tag
     }
     /// The object as the request described it, without what only a request
     /// can tell: its ETag, version, and stored hash or checksums. It can show
@@ -147,7 +136,7 @@ impl Record {
                 hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
             }),
             checksums: Default::default(),
-            mtime: self.mtime,
+            mtime: self.modified,
         }
     }
     fn encode(&self) -> [u8; RECORD] {
@@ -163,10 +152,7 @@ impl Record {
             &self.modified.to_le_bytes(),
             &self.mtime.to_le_bytes(),
             &self.day.to_le_bytes(),
-            &[
-                self.known as u8,
-                self.kind as u8 | u8::from(self.stored) << 7,
-            ],
+            &[self.span, self.kind as u8 | u8::from(self.stored) << 7],
         ] {
             rest.write_all(field).expect("the fields fill a record");
         }
@@ -185,11 +171,7 @@ impl Record {
             modified: time(44),
             mtime: time(52),
             day: u16::from_le_bytes(bytes[60..62].try_into().unwrap()),
-            known: match bytes[62] {
-                0 => Known::About,
-                1 => Known::Exactly,
-                _ => Known::Settled,
-            },
+            span: bytes[62],
             kind: match bytes[63] & 0x7f {
                 0 => ObjectKind::File,
                 1 => ObjectKind::Dir,
@@ -200,6 +182,16 @@ impl Record {
     }
 }
 
+/// Far more records than the copy has files.
+#[derive(Debug)]
+struct Large;
+impl std::fmt::Display for Large {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("many more records than files")
+    }
+}
+impl std::error::Error for Large {}
+
 struct Place {
     directory: PathBuf,
     root: Arc<Root>,
@@ -209,7 +201,8 @@ impl Place {
     fn path(&self) -> Result<RelativePath> {
         RelativePath::new(self.name.as_bytes())
     }
-    fn read(&self) -> Result<Vec<u8>> {
+    /// The records, if there are no more than `most`.
+    fn read(&self, most: usize) -> Result<Vec<u8>> {
         let path = self.path()?;
         if self.root.metadata_optional(&path)?.is_none() {
             return Ok(Vec::new());
@@ -220,6 +213,10 @@ impl Place {
             found.nlink() == 1 && found.uid() == unsafe { libc::geteuid() },
             "not a private file owned by this user"
         );
+        let most = most.saturating_mul(RECORD).saturating_add(1 << 20);
+        if found.len() > most as u64 {
+            return Err(Large.into());
+        }
         // A copy that learns nothing new does not write the file.
         if age(&found) > KEEP_DAYS / 2 {
             let _ = file.set_modified(SystemTime::now());
@@ -241,12 +238,11 @@ impl Place {
         Ok(bytes)
     }
     fn write(&self, records: impl Iterator<Item = Record>) -> Result<()> {
-        let temporary = RelativePath::new(format!("{}.tmp", self.name).as_bytes())?;
-        // Left by a copy that was killed, or another one's that is saving
-        // now: that one then fails to move its file into place.
-        if self.root.metadata_optional(&temporary)?.is_some() {
-            self.root.unlink(&temporary)?;
-        }
+        // Another copy may be saving at the same time. The last one counts.
+        let mut random = [0; 8];
+        getrandom::fill(&mut random)?;
+        let random = u64::from_le_bytes(random);
+        let temporary = RelativePath::new(format!("{random:016x}.tmp").as_bytes())?;
         let file = self.root.create_file(&temporary, 0o600)?;
         let written = (|| {
             let mut hash = blake3::Hasher::new();
@@ -270,14 +266,17 @@ impl Place {
         }
         written.map(|_| ())
     }
-    /// Remove the records of prefixes that no copy has used for long.
+    /// Remove the records of prefixes that no copy has used for long, and
+    /// what a copy that was killed while saving left.
     fn expire(&self) {
         for entry in std::fs::read_dir(&self.directory)
             .into_iter()
             .flatten()
             .flatten()
         {
-            let old = |found: std::fs::Metadata| found.is_file() && age(&found) > KEEP_DAYS;
+            let partial = entry.file_name().as_encoded_bytes().ends_with(b".tmp");
+            let days = if partial { 1 } else { KEEP_DAYS };
+            let old = |found: std::fs::Metadata| found.is_file() && age(&found) > days;
             if entry.metadata().is_ok_and(old) {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -298,38 +297,43 @@ pub(super) struct Seen {
     place: Option<Place>,
     /// Encoded, in the order of their keys' hashes.
     old: Vec<u8>,
-    used: Box<[AtomicBool]>,
-    /// Whether a listing has shown the object of each record as it was.
-    current: Box<[AtomicBool]>,
+    /// What listings have shown of the object of each record: nothing,
+    /// [`SAME`] or [`CHANGED`].
+    current: Box<[AtomicU8]>,
     learned: Mutex<Vec<Record>>,
 }
 impl Seen {
-    /// What is remembered about the objects of `bucket` under `prefix`.
-    pub fn open(endpoint: Option<&str>, bucket: &str, prefix: &str) -> Self {
-        let identity = format!("{}\n{bucket}\n{prefix}", endpoint.unwrap_or("AWS"));
+    /// What is remembered about the objects of `bucket` that copies under
+    /// `names` saw. A copy of `plan` files leaves far larger records alone:
+    /// reading and saving them would take longer than they save.
+    pub fn open(endpoint: Option<&str>, bucket: &str, names: &str, plan: Option<usize>) -> Self {
+        let identity = format!("{}\n{bucket}\n{names}", endpoint.unwrap_or("AWS"));
         let directory = crate::user_dirs::cache_dir().map(|base| base.join("syq/s3-seen"));
-        Self::open_at(directory, &identity)
+        Self::open_at(directory, &identity, plan)
     }
-    fn open_at(directory: Option<PathBuf>, identity: &str) -> Self {
-        let place = directory.and_then(|directory| {
+    #[cfg(test)]
+    pub fn open_in(directory: &std::path::Path, identity: &str) -> Self {
+        Self::open_at(Some(directory.join("seen")), identity, None)
+    }
+    fn open_at(directory: Option<PathBuf>, identity: &str, plan: Option<usize>) -> Self {
+        let most = plan.map_or(usize::MAX, |plan| plan.saturating_mul(32));
+        let mut place = directory.and_then(|directory| {
             Some(Place {
                 root: state::private_directory(&directory).ok()?,
                 name: blake3::hash(identity.as_bytes()).to_hex().to_string(),
                 directory,
             })
         });
-        let old = place
-            .as_ref()
-            .and_then(|place| place.read().ok())
-            .unwrap_or_default();
-        let flags = || {
-            (0..old.len() / RECORD)
-                .map(|_| AtomicBool::new(false))
-                .collect()
+        let old = match place.as_ref().map(|place| place.read(most)) {
+            Some(Ok(old)) => old,
+            Some(Err(error)) if error.is::<Large>() => {
+                place = None;
+                Vec::new()
+            }
+            _ => Vec::new(),
         };
         Self {
-            used: flags(),
-            current: flags(),
+            current: (0..old.len() / RECORD).map(|_| AtomicU8::new(0)).collect(),
             place,
             old,
             learned: Mutex::default(),
@@ -339,7 +343,7 @@ impl Seen {
         self.old.is_empty()
     }
     fn len(&self) -> usize {
-        self.used.len()
+        self.current.len()
     }
     fn at(&self, index: usize) -> &[u8] {
         &self.old[index * RECORD..][..RECORD]
@@ -361,66 +365,68 @@ impl Seen {
         None
     }
     /// The object last seen at `key`, taking its size from the caller
-    /// ([`Record::object`]). With `metadata`, only if its metadata cannot
-    /// have changed without a listing showing it.
+    /// ([`Record::object`]). With `metadata`, only if a listing can show that
+    /// its metadata is still the same too.
     pub fn object(&self, key: &str, size: u64, metadata: bool) -> Option<Object> {
         let record = Record::decode(self.at(self.find(key)?));
-        (!metadata || record.known == Known::Settled).then(|| record.object(key, size))
+        (!metadata || record.span == 0).then(|| record.object(key, size))
     }
     /// Note what a listing shows. Returns whether the object is still the
     /// one last seen at its key.
     pub fn listed(&self, entry: &super::listing::engine::Entry) -> bool {
-        let same = self
-            .find(&entry.key)
-            .filter(|&index| Record::decode(self.at(index)).shows(entry));
-        if let Some(index) = same {
-            self.current[index].store(true, Relaxed);
-            self.used[index].store(true, Relaxed);
-        }
-        same.is_some()
+        let Some(index) = self.find(&entry.key) else {
+            return false;
+        };
+        let same = Record::decode(self.at(index)).shows(entry);
+        // Of two pages that show different objects, one is out of date.
+        self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
+        same
     }
     /// [`Self::object`], if a listing has shown that it is still there.
     pub fn current(&self, key: &str, size: u64, metadata: bool) -> Option<Object> {
-        self.current[self.find(key)?]
-            .load(Relaxed)
-            .then(|| self.object(key, size, metadata))?
+        let same = self.current[self.find(key)?].load(Relaxed) == SAME;
+        same.then(|| self.object(key, size, metadata))?
     }
-    /// Remember what a request reported about `object`. `clock` is the
-    /// service's time before the request was sent.
+    /// Remember what a request reported about `object`, if a later object at
+    /// its key would look different in a listing. `clock` is the service's
+    /// time before the request was sent.
     pub fn learn(&self, object: &Object, clock: i64) {
         // No service omits the time; without it there is nothing to compare.
-        if object.mtime == 0 {
-            return;
+        if object.mtime != 0 && clock >= object.mtime.saturating_add(SETTLED) {
+            let tag = tag(object.size, &object.etag);
+            let when = (object.mtime, 0);
+            self.add(
+                &object.etag,
+                Record::new(&object.key, tag, when, object.metadata.as_ref()),
+            );
         }
-        let known = if clock >= object.mtime.saturating_add(SETTLED) {
-            Known::Settled
-        } else {
-            Known::Exactly
-        };
-        let tag = tag(object.size, &object.etag);
-        self.add(Record::new(
-            &object.key,
-            tag,
-            (object.mtime, known),
-            object.metadata.as_ref(),
-        ));
     }
-    /// Remember an object this copy has just uploaded. `clock` is the
-    /// service's time in its response.
+    /// Remember an object this copy has just uploaded, `sent` within these
+    /// times by the service's clock.
     pub fn uploaded(
         &self,
         key: &str,
         size: u64,
         etag: Option<&str>,
         stored: &Metadata,
-        clock: i64,
+        sent: std::ops::RangeInclusive<i64>,
     ) {
-        if let Some(etag) = etag.filter(|_| clock > 0) {
-            let when = (clock, Known::About);
-            self.add(Record::new(key, tag(size, etag), when, Some(stored)));
+        let etag = etag.unwrap_or_default();
+        let span = sent
+            .end()
+            .saturating_sub(*sent.start())
+            .saturating_add(2 * SKEW);
+        // One that took minutes is asked about once, as is one before which
+        // no response told the time.
+        if let Ok(span) = u8::try_from(span) {
+            let when = (sent.end() + SKEW, span);
+            self.add(etag, Record::new(key, tag(size, etag), when, Some(stored)));
         }
     }
-    fn add(&self, record: Record) {
+    fn add(&self, etag: &str, record: Record) {
+        if self.place.is_none() || etag.trim_matches('"').is_empty() {
+            return;
+        }
         let known = self
             .find_id(record.key)
             .map(|index| Record::decode(self.at(index)));
@@ -450,12 +456,12 @@ impl Seen {
         let mut old = (0..self.len())
             .map(|index| {
                 let record = Record::decode(self.at(index));
-                match self.used[index].load(Relaxed) {
-                    true => Record {
+                match self.current[index].load(Relaxed) {
+                    SAME => Record {
                         day: today,
                         ..record
                     },
-                    false => record,
+                    _ => record,
                 }
             })
             .filter(|record| record.day.saturating_add(KEEP_DAYS) >= today)
@@ -528,7 +534,7 @@ mod tests {
         seen.save();
     }
     fn open(directory: &std::path::Path) -> Seen {
-        Seen::open_at(Some(directory.join("seen")), "a prefix")
+        Seen::open_at(Some(directory.join("seen")), "a prefix", None)
     }
 
     #[test]
@@ -538,31 +544,28 @@ mod tests {
         assert!(seen.is_empty());
         seen.learn(&object("a", "1", NOW), NOW + SETTLED);
         seen.learn(&object("b", "old", NOW), NOW + SETTLED);
-        seen.uploaded("b", 4, Some("new"), &metadata(8), NOW + 100);
+        seen.uploaded("b", 4, Some("new"), &metadata(8), NOW + 100..=NOW + 103);
         save(&seen);
 
         let seen = open(temp.path());
         assert!(seen.object("c", 4, false).is_none());
         let a = seen.object("a", 4, true).unwrap();
-        assert_eq!((a.size, a.metadata), (4, Some(metadata(-5))));
-        // The time of an upload is known only roughly, and says nothing of
-        // metadata replaced since.
+        assert_eq!((a.size, a.mtime), (4, NOW));
+        assert_eq!(a.metadata, Some(metadata(-5)));
+        // An upload's exact time is unknown, so its stored metadata could
+        // have been replaced since.
         assert!(seen.object("b", 4, true).is_none());
-        assert!(!seen.listed(&entry("b", "old", NOW)));
-        assert!(seen.current("b", 4, false).is_none());
-        assert!(seen.listed(&entry("b", "new", NOW + 97)));
-        let b = seen.current("b", 4, false).unwrap();
-        assert_eq!(b.metadata, Some(metadata(8)));
+        assert_eq!(
+            seen.object("b", 4, false).unwrap().metadata,
+            Some(metadata(8))
+        );
 
         // Another copy adds to them.
-        seen.learn(&object("c", "2", NOW), NOW);
-        save(&seen);
+        seen.learn(&object("c", "2", NOW), NOW + SETTLED);
+        seen.save();
         let seen = open(temp.path());
         assert_eq!(seen.len(), FEW + 3);
-        assert!(seen.object("a", 4, true).is_some());
-        // An object just written can be written again within the second.
-        assert!(seen.object("c", 4, true).is_none());
-        assert!(seen.object("c", 4, false).is_some());
+        assert!(seen.object("a", 4, true).is_some() && seen.object("c", 4, true).is_some());
     }
 
     #[test]
@@ -570,12 +573,18 @@ mod tests {
         let temp = crate::test_support::tempdir().unwrap();
         let seen = open(temp.path());
         seen.learn(&object("a", "1", NOW), NOW + SETTLED);
-        seen.uploaded("b", 4, Some("1"), &metadata(8), NOW);
-        seen.uploaded("no etag", 4, None, &metadata(8), NOW);
-        seen.uploaded("no date", 4, Some("1"), &metadata(8), i64::MIN);
+        seen.uploaded("b", 4, Some("1"), &metadata(8), NOW..=NOW + 3);
         save(&seen);
-        let seen = open(temp.path());
-        assert_eq!(seen.len(), FEW + 2);
+        let shows = |entry: Entry| {
+            let seen = open(temp.path());
+            let same = seen.listed(&entry);
+            assert_eq!(seen.current(&entry.key, 4, false).is_some(), same);
+            same
+        };
+        assert!(shows(entry("a", "1", NOW)));
+        for modified in [NOW - SKEW, NOW, NOW + 3 + SKEW] {
+            assert!(shows(entry("b", "1", modified)), "{modified}");
+        }
         let larger = Entry {
             size: 5,
             ..entry("a", "1", NOW)
@@ -587,16 +596,55 @@ mod tests {
         for other in [
             entry("a", "2", NOW),
             entry("a", "1", NOW + 1),
-            entry("b", "1", NOW + 61),
-            entry("b", "1", NOW - 61),
+            entry("b", "1", NOW - SKEW - 1),
+            entry("b", "1", NOW + 3 + SKEW + 1),
             larger,
             timeless,
         ] {
-            assert!(!seen.listed(&other), "{other:?}");
+            assert!(!shows(other.clone()), "{other:?}");
         }
-        assert!(seen.current("a", 4, false).is_none());
+        // Once a listing has shown another object, an older page of it
+        // cannot take that back.
+        let seen = open(temp.path());
         assert!(seen.listed(&entry("a", "1", NOW)));
-        assert!(seen.current("a", 4, false).is_some());
+        assert!(!seen.listed(&entry("a", "2", NOW + 1)));
+        assert!(seen.listed(&entry("a", "1", NOW)));
+        assert!(seen.current("a", 4, false).is_none());
+    }
+
+    #[test]
+    fn what_a_listing_could_not_tell_apart_is_not_remembered() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = open(temp.path());
+        // Too new, or by a clock that no response has told yet.
+        seen.learn(&object("new", "1", NOW), NOW + SETTLED - 1);
+        seen.learn(&object("no clock", "1", NOW), i64::MIN);
+        seen.learn(&object("no etag", "", NOW), NOW + SETTLED);
+        seen.uploaded("no etag", 4, None, &metadata(8), NOW..=NOW);
+        seen.uploaded("no clock", 4, Some("1"), &metadata(8), i64::MIN..=NOW);
+        seen.uploaded("slow", 4, Some("1"), &metadata(8), NOW..=NOW + 600);
+        assert!(seen.learned.lock().unwrap().is_empty());
+        // Nor is anything where it cannot be saved.
+        let seen = Seen::open_at(None, "a prefix", None);
+        seen.learn(&object("a", "1", NOW), NOW + SETTLED);
+        assert!(seen.learned.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_small_copy_leaves_far_larger_records_alone() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = open(temp.path());
+        for i in 0..(1 << 20) / RECORD + 1000 {
+            seen.learn(&object(&format!("{i}"), "1", NOW), NOW + SETTLED);
+        }
+        seen.save();
+        let small = |plan| Seen::open_at(Some(temp.path().join("seen")), "a prefix", Some(plan));
+        let seen = small(20);
+        assert!(seen.is_empty());
+        seen.learn(&object("a", "1", NOW), NOW + SETTLED);
+        save(&seen);
+        assert!(!small(1000).is_empty());
+        assert!(open(temp.path()).object("a", 4, true).is_none());
     }
 
     #[test]
@@ -617,15 +665,17 @@ mod tests {
             file.set_modified(days(age)).unwrap();
             path
         };
-        let (old, recent) = (other("old", 91), other("recent", 80));
+        let gone = [other("old", 91), other("killed.tmp", 2)];
+        let kept = [other("recent", 80), other("saving.tmp", 0)];
 
         let seen = open(temp.path());
         assert!(seen.listed(&entry("used", "1", NOW)));
         seen.learn(&object("new", "1", NOW), NOW + SETTLED);
-        save(&seen);
+        seen.save();
         let seen = open(temp.path());
         assert!(seen.object("used", 4, true).is_some());
         assert!(seen.object("unused", 4, true).is_none());
-        assert!(!old.exists() && recent.exists());
+        assert!(gone.iter().all(|path| !path.exists()));
+        assert!(kept.iter().all(|path| path.exists()));
     }
 }

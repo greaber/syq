@@ -26,6 +26,8 @@ struct State {
     log: Mutex<Vec<String>>,
     /// List keys in the opposite of byte order.
     reversed: bool,
+    /// Refuse a listing that starts after a key.
+    from_start_only: AtomicBool,
 }
 
 /// A small service that stores what it is sent.
@@ -37,6 +39,8 @@ struct Store {
     temp: tempfile::TempDir,
     /// Whether syq takes the service to list in byte order, in debug builds.
     divides: &'static str,
+    /// What the last copy printed.
+    said: Mutex<String>,
 }
 
 const START: i64 = 1_790_000_000;
@@ -119,6 +123,10 @@ fn answer(mut socket: TcpStream, state: &State) {
             let most: usize = text("max-keys").parse().unwrap_or(1000);
             let mut keys: Vec<_> = objects.keys().filter(|k| k.starts_with(&prefix)).collect();
             let mut after = text("start-after");
+            if !after.is_empty() && state.from_start_only.load(Ordering::Relaxed) {
+                let text = b"<Error><Code>InvalidArgument</Code></Error>";
+                return reply(&mut socket, 400, &[date], text, false);
+            }
             if state.reversed {
                 keys.reverse();
             } else {
@@ -224,6 +232,7 @@ impl Store {
             clock: START.into(),
             log: Mutex::default(),
             reversed,
+            from_start_only: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -253,6 +262,7 @@ impl Store {
             worker: Some(worker),
             temp: test_support::tempdir().unwrap(),
             divides: "0",
+            said: Mutex::default(),
         }
     }
     fn path(&self, name: &str) -> std::path::PathBuf {
@@ -296,6 +306,7 @@ impl Store {
             output_text(&output),
             self.state.log.lock().unwrap()
         );
+        *self.said.lock().unwrap() = output_text(&output);
         let mut counts = BTreeMap::new();
         for request in self.state.log.lock().unwrap().iter() {
             let kind = request.split(' ').next().unwrap().to_owned();
@@ -390,12 +401,15 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
             only_lists(&again);
             assert!(asked(&again, "LIST") <= 4, "{again:?}");
         }
-        // Where the order of a listing is known, it also shows what is new.
-        std::fs::write(store.path("tree/00005x"), "new").unwrap();
+        // New files are checked as in any other copy: where the order of a
+        // listing is known, it shows them absent.
+        for name in ["tree/00005x", "tree/00005y"] {
+            std::fs::write(store.path(name), "new").unwrap();
+        }
         let again = store.upload(&[]);
-        assert_eq!(asked(&again, "PUT"), 1, "{again:?}");
-        assert!(asked(&again, "HEAD") <= 1, "{again:?}");
-        assert!(divides == "0" || asked(&again, "HEAD") == 0, "{again:?}");
+        assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
+        let most = if divides == "1" { 0 } else { 2 };
+        assert!(asked(&again, "HEAD") <= most, "{again:?}");
     }
 }
 
@@ -434,17 +448,52 @@ fn an_unordered_listing_costs_requests_and_nothing_else() {
     assert!(asked(&again, "HEAD") <= 1101, "{again:?}");
 }
 
+/// Listing where expected files are is only a shortcut.
+#[test]
+fn a_service_that_refuses_the_shortcut_gets_a_request_for_each_file() {
+    let store = uploaded(1000);
+    store.state.from_start_only.store(true, Ordering::Relaxed);
+    let again = store.upload(&[]);
+    assert_eq!(asked(&again, "HEAD"), 1000, "{again:?}");
+    assert_eq!(asked(&again, "PUT"), 0, "{again:?}");
+}
+
+/// A few files among many others.
+#[test]
+fn a_small_upload_into_a_large_prefix_reads_one_page() {
+    let store = uploaded(20);
+    let other = store.state.objects.lock().unwrap()["backup/tree/00001"].clone();
+    let others = (0..3000).map(|i| (format!("backup/a{i:05}"), other.clone()));
+    store.state.objects.lock().unwrap().extend(others);
+    let again = store.upload(&[]);
+    only_lists(&again);
+    assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
+}
+
+/// Another client stores the same bytes without syq's metadata.
+#[test]
+fn an_upload_restores_metadata_that_another_client_dropped() {
+    let store = uploaded(100);
+    store.wait(10);
+    let now = store.state.clock.load(Ordering::Relaxed);
+    store.edit("backup/tree/00007", |object| {
+        object.modified = now;
+        object.metadata.clear();
+    });
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+    assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), "1700000007");
+}
+
 #[test]
 fn an_upload_notices_what_changed_on_either_side() {
     let store = uploaded(100);
-    store.wait(5);
+    store.wait(10);
     replace_two(&store);
     std::fs::write(store.path("tree/00003"), "changed").unwrap();
-    // The same contents at another time are compared, and need nothing. Nor
-    // does an object whose stored time alone was replaced.
+    // The same contents at another time are compared, and need nothing.
     set_time(&store.path("tree/00004"), 1_600_000_000);
     let again = store.upload(&[]);
-    assert!((3..=4).contains(&asked(&again, "HEAD")), "{again:?}");
+    assert_eq!(asked(&again, "HEAD"), 4, "{again:?}");
     assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
     assert_eq!(asked(&again, "COPY"), 0, "{again:?}");
     assert_eq!(store.stored("backup/tree/00008", "syq-mtime"), "1700000008");
@@ -499,6 +548,7 @@ fn stricter_uploads_still_ask_about_each_object() {
 #[test]
 fn a_damaged_or_missing_cache_costs_only_requests() {
     let store = uploaded(100);
+    store.wait(10);
     let directory = store.path("cache/syq/s3-seen");
     let record = || {
         let entry = std::fs::read_dir(&directory).unwrap().next().unwrap();
@@ -520,6 +570,7 @@ fn a_damaged_or_missing_cache_costs_only_requests() {
 #[test]
 fn an_upload_that_prunes_uses_its_complete_listing() {
     let store = uploaded(100);
+    store.wait(10);
     let args = ["--srcs-in", "tree", "--to", "s3://bucket", "--into"];
     let prune = [&args[..], &["backup/tree", "--prune"]].concat();
     // The first run knows nothing of this destination.
@@ -530,6 +581,7 @@ fn an_upload_that_prunes_uses_its_complete_listing() {
 #[test]
 fn a_rerun_of_a_download_needs_only_the_listing() {
     let store = uploaded(100);
+    store.wait(10);
     assert_eq!(asked(&store.download(), "GET"), 100);
     let again = store.download();
     assert_eq!(asked(&again, "GET"), 0, "{again:?}");
@@ -556,9 +608,37 @@ fn a_rerun_recognizes_what_other_tools_uploaded() {
     for object in store.state.objects.lock().unwrap().values_mut() {
         object.metadata.clear();
     }
+    store.wait(10);
     store.download();
     assert_eq!(time(&store.path("out/00001")), START);
     let again = store.download();
     assert_eq!(asked(&again, "GET"), 0, "{again:?}");
     assert_eq!(asked(&again, "HEAD"), 1, "{again:?}");
+}
+
+/// A condition on the service's time means that time, also where nothing is
+/// asked.
+#[test]
+fn a_rerun_filters_by_the_time_of_the_object() {
+    let store = uploaded(100);
+    store.wait(10);
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--src-dir",
+        "backup/tree",
+        "--as",
+        "out",
+    ];
+    // The files are from 2023, the objects from 2026.
+    let filter = [
+        "--where",
+        "src.s3_last_modified > timestamp('2025-01-01T00:00:00Z')",
+    ];
+    let args = [&args[..], &filter].concat();
+    assert_eq!(asked(&store.cp(&args), "GET"), 100);
+    let again = store.cp(&args);
+    assert!(asked(&again, "HEAD") <= 1, "{again:?}");
+    let said = store.said.lock().unwrap();
+    assert!(said.contains("100 matched"), "{said}");
 }

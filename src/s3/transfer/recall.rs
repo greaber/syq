@@ -1,0 +1,267 @@
+//! Finding unchanged files from the listing and what earlier copies learned
+//! ([`Seen`]), before the rest of a copy looks at them.
+//!
+//! An upload reads just the pages where the objects it expects would be, and
+//! takes the files whose objects it finds there out of its plan. Only what a
+//! page shows counts, so the order in which a service lists does not matter:
+//! in another order than bytes, some pages show nothing useful. A key that
+//! no page shows, or a page that cannot be read, leaves its files in the
+//! plan, for the copy to check as it otherwise would.
+//!
+//! A download lists its source anyway, and looks at the records as it goes.
+use super::super::{
+    admission::{parallel, Concurrency},
+    client,
+    listing::{self, engine::Store},
+    local::{self, Source},
+    report::{MatchBasis, Outcome},
+    seen::{Seen, FEW},
+    Route,
+};
+use super::{discovery::predecessor, Download, Engine, Object, ObjectKind};
+use crate::cli::{CopyCompare, IfExists, Location};
+use crate::proto::flags;
+use anyhow::Result;
+use futures_util::{stream, StreamExt, TryStreamExt};
+use std::sync::{atomic::Ordering::Relaxed, Arc};
+
+/// Expected keys between the starts of two pages read at once: fewer than a
+/// page holds, so that some other keys among them do not cost another page.
+const PAGE: usize = 950;
+/// Files opened at once to check that they are still the ones planned.
+const CHECKS: usize = 64;
+
+impl Engine {
+    /// Whether this copy can tell from what an earlier one learned, and the
+    /// listing, that an object needs nothing. Only where that takes the
+    /// metadata stored with it and no more: not its contents, nor a policy
+    /// that judges what is there.
+    fn remembers(&self) -> bool {
+        self.authorization.is_none()
+            && !self.args.copy_policy.moving
+            && !self.args.checksum
+            && !self.args.hashing.transfer_integrity
+            && !self.args.update
+            && !self.args.existing
+            && !self.args.ignore_existing
+            && self.args.selection.expressions.update.is_none()
+            && matches!(
+                self.args.copy_policy.if_exists,
+                None | Some(IfExists::Update)
+            )
+            && self.options.source_version.is_none()
+    }
+    /// Whether an object whose contents match can still need other metadata.
+    fn matches_metadata(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
+        self.args.matching_meta_flags() | explicit.map_or(0, |m| m.apply_flags()) != 0
+    }
+    fn open_seen(&self, names: &str, plan: Option<usize>) -> Seen {
+        let endpoint = self.options.endpoint.as_deref();
+        Seen::open(endpoint, &self.options.bucket, names, plan)
+    }
+    /// Remember what a request reported. `clock` is the service's time
+    /// before the request was sent.
+    pub(super) fn learn(&self, object: &Object, clock: i64) {
+        if let Some(seen) = self.seen.get() {
+            seen.learn(object, clock);
+        }
+    }
+
+    /// Look for the objects that an upload expects to need nothing.
+    pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<()> {
+        if !self.remembers() || plan.len() < FEW {
+            return Ok(());
+        }
+        let prefix = &self.destination_prefixes()?[0];
+        let seen = self
+            .seen
+            .get_or_init(|| self.open_seen(prefix, Some(plan.len())));
+        // Pruning lists the whole destination, which shows them too.
+        if seen.is_empty() || self.args.delete {
+            return Ok(());
+        }
+        let mut keys: Vec<&str> = plan
+            .iter()
+            .filter(|source| self.upload_matches(source, |key, size, m| seen.object(key, size, m)))
+            .map(|source| source.key.as_str())
+            .collect();
+        if keys.len() < FEW {
+            return Ok(());
+        }
+        keys.sort_unstable();
+        let store = listing::S3 {
+            client: self.client.clone(),
+            bucket: self.options.bucket.as_str().into(),
+            divides: false,
+        };
+        if let Err(error) = read(&store, prefix, &keys, seen).await {
+            // The copy itself reports a destination that cannot be listed.
+            self.progress.warning(&format!(
+                "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
+            ));
+        }
+        Ok(())
+    }
+    /// Whether the object that `find` gives for `source` needs nothing from it.
+    fn upload_matches(
+        &self,
+        source: &Source,
+        find: impl FnOnce(&str, u64, bool) -> Option<Object>,
+    ) -> bool {
+        source.expected_hash.is_none()
+            && find(
+                &source.key,
+                source.object_size(),
+                self.matches_metadata(source.metadata),
+            )
+            .is_some_and(|object| {
+                self.upload_contents_match(source, object.size, &object)
+                    && self.upload_requested_metadata_matches(source, &object)
+            })
+    }
+    /// Take the files whose objects a listing has shown to need nothing out
+    /// of `plan`.
+    pub(super) fn take_unchanged(&self, plan: &mut Vec<Source>) -> Vec<Source> {
+        let Some(seen) = self.seen.get().filter(|seen| !seen.is_empty()) else {
+            return Vec::new();
+        };
+        plan.extract_if(.., |source| {
+            self.upload_matches(source, |key, size, m| seen.current(key, size, m))
+        })
+        .collect()
+    }
+    pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
+        let workers = Concurrency {
+            objects: CHECKS,
+            ready: usize::MAX,
+            requests: None,
+        };
+        parallel(sources, workers, |source| {
+            let engine = self.clone();
+            async move {
+                engine.check_cancelled()?;
+                let kind = source.kind();
+                // Both check that the source is still the one planned, and
+                // that it can be read, as for any other unchanged file.
+                let checked = match kind {
+                    ObjectKind::File => source.open().map(drop),
+                    _ => source.bytes().map(drop),
+                };
+                let result = checked.map(|()| {
+                    let size = source.object_size();
+                    engine.progress.bytes_unchanged.fetch_add(size, Relaxed);
+                    let basis = MatchBasis::quick(kind, engine.args.copy_policy.compare);
+                    Outcome::Matched(basis)
+                });
+                engine.settle(&source.label, &source.key, kind, &result, None);
+                Ok(())
+            }
+        })
+        .await
+    }
+
+    /// Open the records for the download of `locations`.
+    pub(super) fn recall_downloads(&self, base: &str, locations: &[Location]) {
+        if self.remembers() && self.options.route == Route::Download {
+            self.seen.get_or_init(|| {
+                let names = locations
+                    .iter()
+                    .map(|location| String::from_utf8_lossy(&location.path));
+                let names: Vec<_> = std::iter::once(base.into()).chain(names).collect();
+                self.open_seen(&names.join("\n"), None)
+            });
+        }
+    }
+    /// The listed object of `job`, from what is remembered about it, if that
+    /// shows that the existing file or directory needs nothing from it.
+    pub(super) fn unchanged_download(
+        &self,
+        job: &Download,
+        existing: Option<crate::rooted::RootMetadata>,
+    ) -> Option<Object> {
+        let existing = existing.filter(|_| job.mapping.is_none())?;
+        let seen = self.seen.get()?;
+        let object = seen.current(&job.key, job.size, self.matches_metadata(None))?;
+        let selected = self.args.matching_meta_flags();
+        let time = (existing.mtime, existing.mtime_nsec);
+        let same = match object.kind() {
+            // The directory gets its marker's metadata once it is filled.
+            ObjectKind::Dir => existing.is_dir(),
+            ObjectKind::Symlink => false,
+            ObjectKind::File => {
+                let (stored, kept) = match &object.metadata {
+                    // A file whose metadata must change can need its object's
+                    // contents, which takes what only a request reports.
+                    Some(metadata) => (
+                        (metadata.mtime, metadata.nsec),
+                        local::metadata_change(
+                            metadata,
+                            selected,
+                            existing.mode,
+                            time,
+                            (existing.uid, existing.gid),
+                            None,
+                        ) == local::MetadataChange::None,
+                    ),
+                    None => ((object.mtime, 0), selected & !flags::TIMES == 0),
+                };
+                let sizes_do = self.args.copy_policy.compare == CopyCompare::Size
+                    && selected & flags::TIMES == 0;
+                existing.is_file()
+                    && existing.len == job.size
+                    && kept
+                    && (time == stored || sizes_do)
+            }
+        };
+        same.then_some(object)
+    }
+}
+
+/// Read the pages under `prefix` that would show `keys`, which are sorted,
+/// and note in `seen` what they do show.
+async fn read(store: &impl Store, prefix: &str, keys: &[&str], seen: &Seen) -> Result<()> {
+    // These list in no useful order, and refuse to start after a key.
+    if store.slash_only() {
+        return walk(store, prefix, None, keys, seen).await;
+    }
+    stream::iter(keys.chunks(PAGE))
+        .map(|keys| walk(store, prefix, Some(predecessor(keys[0])), keys, seen))
+        .buffer_unordered(client::LISTING_REQUESTS)
+        .try_collect()
+        .await
+}
+
+/// List `prefix` from `after` for as long as that costs less than asking
+/// about each of `keys`.
+async fn walk(
+    store: &impl Store,
+    prefix: &str,
+    after: Option<String>,
+    keys: &[&str],
+    seen: &Seen,
+) -> Result<()> {
+    let mut missing = keys.len();
+    let mut token: Option<String> = None;
+    for _ in 0..keys.len().div_ceil(FEW) {
+        let start = after.as_deref().filter(|_| token.is_none());
+        let page = store.page(prefix, false, token.as_deref(), start).await?;
+        let mut found = 0;
+        for entry in &page.entries {
+            let expected = keys.binary_search(&entry.key.as_str()).is_ok();
+            found += usize::from(seen.listed(entry) && expected);
+        }
+        missing = missing.saturating_sub(found);
+        // Where a listing starts after a key, it goes on in some order.
+        let passed = after.is_some()
+            && (found < FEW
+                || page.entries.last().map(|entry| entry.key.as_str()) >= keys.last().copied());
+        if missing == 0 || passed || page.next.is_none() || page.next == token {
+            break;
+        }
+        token = page.next;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

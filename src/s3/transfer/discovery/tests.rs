@@ -173,7 +173,6 @@ async fn at_copy_start(bucket: &Bucket, prefix: &str, plan: &[String]) -> Discov
         decisions: walk.decisions,
         reach: vec![reach],
         waits: true,
-        matched: Arc::default(),
         tasks: Vec::new(),
     }
 }
@@ -326,7 +325,6 @@ async fn keys_outside_every_named_prefix_are_decided_at_once() {
         decisions,
         reach: vec![reach],
         waits: true,
-        matched: Arc::default(),
         tasks: Vec::new(),
     };
     let at = |key: &str| plan.iter().position(|planned| planned == key).unwrap();
@@ -371,7 +369,6 @@ async fn keys_the_listing_has_not_decided_are_presigned() {
         decisions: discovery.decisions.clone(),
         reach: vec![reach],
         waits: true,
-        matched: Arc::default(),
         tasks: Vec::new(),
     };
     assert_eq!(
@@ -1348,7 +1345,6 @@ async fn in_another_order_no_key_waits_for_the_listing() {
         decisions: Arc::new(Decisions::new(2)),
         reach: vec![reach],
         waits: false,
-        matched: Arc::default(),
         tasks: Vec::new(),
     };
     let lookup = discovery.lookup(1);
@@ -1441,7 +1437,6 @@ async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
         decisions: decisions.clone(),
         reach: vec![reach],
         waits: false,
-        matched: Arc::default(),
         tasks: Vec::new(),
     };
     assert!(engine.discovery.set(discovery).is_ok());

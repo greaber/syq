@@ -18,9 +18,8 @@ use super::super::authorization::Unsigned;
 pub(super) use super::super::client::shows_empty;
 use super::super::listing::{
     self,
-    engine::{Entry, Page, Store},
+    engine::{Page, Store},
 };
-use super::super::seen::Seen;
 use crate::cli::{Args, IfExists};
 use crate::progress::Progress;
 use anyhow::{ensure, Result};
@@ -112,7 +111,7 @@ pub(super) enum Listed {
 
 /// About how many HEAD requests a LIST request costs: S3 bills LIST at about
 /// twelve times a HEAD.
-const LIST_COST: usize = super::super::seen::FEW;
+const LIST_COST: usize = 12;
 
 /// Planned keys a page must decide to be worth requesting. LIST is billed
 /// about [`LIST_COST`] times a HEAD, and a worker waiting for the page could
@@ -129,10 +128,6 @@ pub(super) const BACKGROUND_KEYS: usize = KEYS_PER_PAGE;
 /// once share the prefixes in turn, so earlier ones are decided first.
 /// Pruning's complete listings of those prefixes use the same bound.
 pub(super) const LISTINGS: usize = 16;
-
-/// Planned keys between the starts of two pages read at once: fewer than a
-/// page holds, so that some other keys among them do not cost another page.
-const PAGE: usize = 950;
 
 /// Pages' worth of shortfall allowed before the listing stops, so one sparse
 /// stretch does not end a listing that pays for itself overall.
@@ -153,10 +148,6 @@ const ABSENT: u64 = u64::MAX - 1;
 pub(super) struct Keys {
     text: String,
     ends: Vec<usize>,
-    /// Which of the planned keys, by plan position, may need nothing: their
-    /// objects matched when they were last seen. Empty without any.
-    matched: Arc<[bool]>,
-    seen: Option<Arc<Seen>>,
 }
 impl Keys {
     pub fn new<'a>(keys: impl Iterator<Item = Cow<'a, str>>) -> Self {
@@ -166,24 +157,7 @@ impl Keys {
             text.push_str(&key);
             ends.push(text.len());
         }
-        Self {
-            text,
-            ends,
-            matched: Arc::default(),
-            seen: None,
-        }
-    }
-    pub fn remembering(self, seen: Arc<Seen>, matched: Arc<[bool]>) -> Self {
-        Self {
-            matched,
-            seen: Some(seen),
-            ..self
-        }
-    }
-    /// Note a listed object. Returns whether it is a planned key's and still
-    /// the one last seen there.
-    fn listed(&self, entry: &Entry) -> bool {
-        self.seen.as_ref().is_some_and(|seen| seen.listed(entry))
+        Self { text, ends }
     }
     fn len(&self) -> usize {
         self.ends.len()
@@ -403,9 +377,6 @@ struct Walk {
     /// Continues the listing from there, unless the last page decided so few
     /// planned keys that the next request should skip to the next one.
     token: Option<String>,
-    /// Look only for expected objects. A listed object is there whatever the
-    /// order of the listing, so this needs no particular one.
-    present_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -439,7 +410,6 @@ impl Walk {
             shortfall: 0,
             passed: String::new(),
             token: None,
-            present_only: false,
         }
     }
     /// Start listing the next segment. Returns whether there is one. The
@@ -458,10 +428,7 @@ impl Walk {
     /// Request the next page and record what it decides. Returns whether
     /// another page is worth requesting.
     async fn page(&mut self, store: &impl Store) -> Result<bool> {
-        debug_assert!(
-            store.divides() || self.present_only,
-            "absence from a page needs byte order"
-        );
+        debug_assert!(store.divides(), "absence from a page needs byte order");
         if self.decisions.withdrawn.load(Relaxed) {
             return Ok(false);
         }
@@ -494,32 +461,7 @@ impl Walk {
                 "S3 listing returned a key outside the requested prefix"
             );
         }
-        let in_order = in_key_order(&page, after);
-        if self.present_only {
-            let mut saved = 0;
-            for entry in &page.entries {
-                if let Some(index) = self.keys.find(&entry.key) {
-                    saved += usize::from(self.keys.listed(entry));
-                    self.decisions.store(index, entry.size);
-                }
-            }
-            let last = page.entries.last().map(|entry| entry.key.as_str());
-            // Continue only where the next page can hold more of this range.
-            let more = in_order && page.next.is_some();
-            while self.decided < end && last.is_some_and(|last| self.keys.get(self.decided) <= last)
-            {
-                self.decided += 1;
-            }
-            if !more || self.decided == end || saved < KEYS_PER_PAGE {
-                // Nothing further is learned about this range.
-                self.decided = end;
-                return Ok(self.next_segment());
-            }
-            self.passed = last.unwrap_or(after).to_owned();
-            self.token = page.next;
-            return Ok(true);
-        }
-        if !in_order {
+        if !in_key_order(&page, after) {
             self.decisions.withdrawn.store(true, Relaxed);
             return Ok(false);
         }
@@ -539,10 +481,7 @@ impl Walk {
             }
             while listed.next_if(|entry| entry.key.as_str() < key).is_some() {}
             let size = match listed.peek() {
-                Some(entry) if entry.key == key => {
-                    self.keys.listed(entry);
-                    entry.size
-                }
+                Some(entry) if entry.key == key => entry.size,
                 // The listing cannot show a key outside its prefix.
                 _ if key.starts_with(prefix.as_str()) => ABSENT,
                 _ => UNKNOWN,
@@ -621,7 +560,6 @@ impl Walk {
                     // Every planned key beneath the prefix is in the range.
                     if let Some(index) = self.keys.find(&entry.key) {
                         // A key listed twice still counts once.
-                        self.keys.listed(entry);
                         if self.decisions.sizes[index].swap(entry.size, Relaxed) == UNKNOWN {
                             found += 1;
                         }
@@ -710,8 +648,6 @@ pub(super) struct Discovery {
     /// Whether a key waits for the listing to reach it. Otherwise a key the
     /// listing has not decided yet is unknown.
     waits: bool,
-    /// Which keys wait for it in any case ([`Keys::matched`]).
-    matched: Arc<[bool]>,
     tasks: Vec<tokio::task::AbortHandle>,
 }
 impl Discovery {
@@ -732,40 +668,11 @@ impl Discovery {
         // `divides` says only whether these listings may rely on byte order.
         let bucket = options.bucket.as_str();
         let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), bucket);
-        let matched = keys.matched.clone();
-        let expected = matched.iter().filter(|matched| **matched).count();
-        let worthwhile = expected >= LIST_COST;
-        let present_only = listing::lists_in_key_order(bucket) && !divides;
-        // Such pages show no key absent, where a complete listing of a small
-        // prefix does. With fewer than half of the keys expected, that could
-        // cost more requests for new keys than it saves.
-        let ahead = keys.len() > PAGE && 2 * expected >= keys.len();
-        if present_only && !(worthwhile && ahead) {
-            return Self::start_unordered(client, bucket, segments, keys, worthwhile, progress)
-                .await;
+        if listing::lists_in_key_order(bucket) && !divides {
+            return Self::start_unordered(client, bucket, segments, keys, progress).await;
         }
-        // Read ahead where most of the plan is likely to be there: a page
-        // starts at every so many planned keys, and leaves room for others.
-        let segments = if worthwhile {
-            segments
-                .into_iter()
-                .flat_map(|Segment { prefix, range }| {
-                    let end = range.end;
-                    range.step_by(PAGE).map(move |start| Segment {
-                        prefix: prefix.clone(),
-                        range: start..end.min(start + PAGE),
-                    })
-                })
-                .collect()
-        } else {
-            segments
-        };
         let decisions = Arc::new(Decisions::new(keys.len()));
-        let listings = segments.len().min(if worthwhile {
-            super::super::client::LISTING_REQUESTS
-        } else {
-            LISTINGS
-        });
+        let listings = segments.len().min(LISTINGS);
         let listed = segments
             .iter()
             .enumerate()
@@ -785,7 +692,6 @@ impl Discovery {
                 let mut walk =
                     Walk::new(segments.cloned().collect(), keys.clone(), decisions.clone());
                 walk.saves_head = saves_head;
-                walk.present_only = present_only;
                 walk
             })
             .collect();
@@ -829,7 +735,6 @@ impl Discovery {
             decisions,
             reach,
             waits: true,
-            matched,
             tasks,
         })
     }
@@ -845,7 +750,6 @@ impl Discovery {
         bucket: &str,
         segments: Vec<Segment>,
         keys: Keys,
-        worthwhile: bool,
         progress: Arc<Progress>,
     ) -> Result<Self> {
         let decisions = Arc::new(Decisions::new(keys.len()));
@@ -853,30 +757,12 @@ impl Discovery {
             .iter()
             .map(|segment| (segment.range.clone(), 0))
             .collect();
-        let matched = keys.matched.clone();
         let mut walk = Walk::new(segments, Arc::new(keys), decisions.clone());
         let store = listing::S3 {
             client,
             bucket: bucket.into(),
             divides: false,
         };
-        if worthwhile {
-            // The copy waits for this listing anyway, so it needs no shorter
-            // request first.
-            walk.whole(&store, PAGES_BEFORE_COPY, 2).await?;
-            let (_, reach) = watch::channel(Reach {
-                decided: walk.decided,
-                finished: true,
-            });
-            return Ok(Self {
-                listed,
-                decisions,
-                reach: vec![reach],
-                waits: false,
-                matched,
-                tasks: Vec::new(),
-            });
-        }
         // A destination that cannot be listed still fails the copy here, from
         // one short request. When the prefix holds at most one object, that
         // request lists it completely.
@@ -928,7 +814,6 @@ impl Discovery {
             decisions,
             reach: vec![reach],
             waits: false,
-            matched,
             tasks,
         })
     }
@@ -948,13 +833,12 @@ impl Discovery {
         let reach = self.reach(index).cloned();
         let decisions = self.decisions.clone();
         let waits = self.waits;
-        let matched = self.matched.get(index).copied().unwrap_or(false);
         async move {
             // A key no listing reaches need not wait for one.
             let Some(mut reach) = reach else {
                 return Listed::Unknown;
             };
-            if !waits && !matched {
+            if !waits {
                 // A complete listing of a prefix records its absences only
                 // once complete, and a listed key is present: what is
                 // recorded holds before the other prefixes are listed.
