@@ -5,7 +5,10 @@ use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1550,12 +1553,16 @@ impl Sched {
         if !work.scan_done {
             return 0;
         }
-        let target = self.batch_start.swap(0, Relaxed);
-        if target == 0 || self.batch_readers.load(Relaxed) <= active / 2 {
-            return 0;
+        // The scan may have disarmed the request. Only the tuner consumes
+        // it after scan_done. Publish slow reads before clearing the request
+        // so a worker taking its first batch cannot miss both signals.
+        let target = self.batch_start.load(Relaxed);
+        let slow = target != 0 && self.batch_readers.load(Relaxed) > active / 2;
+        if slow {
+            self.slow_batch_reads.get_or_init(Instant::now);
         }
-        self.slow_batch_reads.get_or_init(Instant::now);
-        if target <= active {
+        self.batch_start.store(0, Release);
+        if !slow || target <= active {
             return 0;
         }
         target.min((work.queued_files + work.unread_batch_files) / 8)
@@ -1568,7 +1575,7 @@ impl Sched {
     /// A local read submits the whole group synchronously. Get the first
     /// replacement back before committing to a full group on unknown storage.
     pub fn start_with_one_file(&self, replacing: bool) -> bool {
-        self.slow_batch_reads() || (replacing && self.batch_start.load(Relaxed) != 0)
+        (replacing && self.batch_start.load(Acquire) != 0) || self.slow_batch_reads()
     }
 
     pub fn initial_batch(&self, started: Instant) -> bool {

@@ -2007,14 +2007,24 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
             immediate && gate.ready_through(policy.n),
         );
-        if observations.strong_batch_gain && active.checked_mul(STARTUP_STEP) == Some(policy.n) {
-            // Leave a window at the current rate to detect a slowdown, plus
-            // two files per worker: one being read and one still available
-            // so the scheduler can report parallel work at the last poll.
+        let batch_growth = observations.strong_batch_gain
+            && active.checked_mul(STARTUP_STEP) == Some(policy.n)
+            && matches!(
+                policy.state,
+                State::Explore {
+                    direction: Direction::Up,
+                    ..
+                }
+            );
+        if batch_growth {
+            // Leave a window to detect a slowdown and another for groups in
+            // flight. At low rates allow at least one issued file and one
+            // runnable file per worker in that second window.
             let window = activity_for_samples(policy.probe_base(), policy.n, sample, 1.0);
-            let reserve = (policy.n as u64).saturating_mul(2 * FILE_CREDIT);
+            let reserve = window.max((policy.n as u64).saturating_mul(2 * FILE_CREDIT));
             required = required.min(window.saturating_add(reserve));
         }
+        let connecting_batch = batch_growth && !gate.ready_through(policy.n);
         if policy.n != active
             && matches!(policy.state, State::Explore { .. })
             && !trace.enough_work_for(sched.as_ref(), policy.n, required)
@@ -2086,6 +2096,12 @@ pub fn run_with_interval<S: WorkSource>(
                 }
             }
             if policy.n < active || gate.ready_through(policy.n) {
+                if connecting_batch {
+                    // Even synchronous setup can drain the reserve. Recheck
+                    // admission with the connected workers before activation.
+                    ready_growth = true;
+                    continue;
+                }
                 let reason = if policy.n < active {
                     "decrease_activated"
                 } else {

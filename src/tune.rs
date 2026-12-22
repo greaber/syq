@@ -306,9 +306,10 @@ mod integration_tests {
     }
 
     #[test]
-    fn slow_local_growth_leaves_work_to_reject_a_stalled_probe() {
+    fn slow_local_growth_leaves_work_to_reject_a_slower_probe() {
         struct Flow {
             sched: Arc<Sched>,
+            probe_reads: AtomicUsize,
             start: Instant,
             reads: AtomicUsize,
             joined: AtomicBool,
@@ -322,8 +323,15 @@ mod integration_tests {
                     self.sched.abort();
                 }
                 if self.joined.load(Relaxed) {
-                    // A fresh counter baseline is taken on activation.
-                    return 0;
+                    // Snapshot on activation, then two polls at 60% of the
+                    // baseline. Readers replace the work they finish.
+                    let poll = self.probe_reads.fetch_add(1, Relaxed);
+                    if (1..=2).contains(&poll) {
+                        for _ in 0..60 {
+                            assert!(matches!(self.sched.next(), crate::sched::Item::File(_)));
+                        }
+                    }
+                    return 60 * poll.min(2) as u64;
                 }
                 // 100 files per 10 ms window, including on a delayed poll.
                 self.start.elapsed().as_micros() as u64 / 100
@@ -331,8 +339,9 @@ mod integration_tests {
             fn set_active(&self, n: usize) {
                 if n == 32 {
                     self.joined.store(true, Relaxed);
-                    // Each joining reader claims its first file, then stalls.
-                    for _ in 0..16 {
+                    // The new readers each claim one file and the original
+                    // sixteen take groups of three.
+                    for _ in 0..64 {
                         assert!(matches!(self.sched.next(), crate::sched::Item::File(_)));
                     }
                 } else if self.joined.load(Relaxed) {
@@ -341,13 +350,13 @@ mod integration_tests {
             }
         }
 
-        // 120 files cover a window but leave too little parallel work.
-        // 200 include the reserve but fall short of the normal three windows.
+        // 180 files cover a window but run out during this slowdown.
+        // 240 include the reserve but fall short of the normal three windows.
         for (slow, remaining, drain, expected) in [
-            (true, 200, false, true),
-            (true, 120, false, false),
-            (false, 200, false, false),
-            (true, 200, true, false),
+            (true, 240, false, true),
+            (true, 180, false, false),
+            (false, 240, false, false),
+            (true, 240, true, false),
         ] {
             let sched = Arc::new(Sched::new(32 << 20, 128 << 20));
             for i in 0..remaining {
@@ -370,6 +379,7 @@ mod integration_tests {
             }
             let flow = Arc::new(Flow {
                 sched: sched.clone(),
+                probe_reads: Default::default(),
                 start: Instant::now(),
                 reads: Default::default(),
                 joined: Default::default(),
@@ -385,13 +395,15 @@ mod integration_tests {
                         for _ in 0..80 {
                             assert!(matches!(sched.next(), crate::sched::Item::File(_)));
                         }
-                    } else {
-                        gate.mark_ready(id);
                     }
+                    gate.mark_ready(id);
                 },
                 Duration::from_millis(10),
             );
             assert_eq!(flow.joined.load(Relaxed), expected);
+            if drain {
+                assert!(gate.ready_through(32));
+            }
             assert!(policy.active() < 32);
         }
     }
