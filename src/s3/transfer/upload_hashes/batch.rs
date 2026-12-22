@@ -265,12 +265,13 @@ fn cached(file: &File, size: u64) -> bool {
     }
 }
 
-// Request at most one window per lane in each round. At 64 KiB per
-// read this overlaps the next window with the second half of this one.
+// Cover the current read and the following one. Eight lanes consume a
+// full window per round, so they need two windows at the start. Sixteen
+// lanes read half a window and keep the same overlap with one initial hint.
 const WINDOW: u64 = 128 << 10;
 
-fn next_window(next: &mut u64, offset: u64, length: u64) -> Option<(u64, u64)> {
-    if *next >= length || *next >= offset + WINDOW {
+fn next_window(next: &mut u64, offset: u64, step: usize, length: u64) -> Option<(u64, u64)> {
+    if *next >= length || *next >= offset + 2 * step as u64 {
         return None;
     }
     let start = *next;
@@ -367,7 +368,7 @@ where
             let mut offset = 0;
             while offset < length {
                 if let Some(file) = prefetch {
-                    if let Some((at, len)) = next_window(&mut next, offset, length) {
+                    while let Some((at, len)) = next_window(&mut next, offset, step, length) {
                         for (start, _, _) in &parts {
                             advise(file, start + at, len);
                         }
@@ -620,14 +621,15 @@ mod tests {
                 let mut next = 0;
                 let mut covered = 0;
                 for offset in (0..length).step_by(step) {
-                    if let Some((at, len)) = next_window(&mut next, offset, length) {
+                    let through = (offset + 2 * step as u64).min(length);
+                    while let Some((at, len)) = next_window(&mut next, offset, step, length) {
                         assert_eq!(covered, at);
-                        assert!(at >= offset && at < offset + WINDOW);
+                        assert!(at >= offset && at < through);
                         assert!((1..=WINDOW).contains(&len));
                         covered += len;
                         assert!(covered <= length);
                     }
-                    assert!(covered >= (offset + step as u64).min(length));
+                    assert!(covered >= through);
                 }
                 assert_eq!(covered, length);
             }
