@@ -2,10 +2,13 @@
 //!
 //! Every connection (control or data) begins each direction with a plain-byte
 //! preamble containing a fixed magic string and the sender's build identity.
-//! Only after that identity matches do frames begin. Frames are
-//! `u32 len | u8 codec | payload`: 0 is raw postcard, 1 is Zstd, and 2 is
-//! an LZ4 block prefixed by its decoded u32 little-endian size. Each direction
-//! selects compression independently; readers accept all three representations.
+//! Readers reject a different build before decoding frames. Request and
+//! response layouts, including variant indexes, are private to the build.
+//!
+//! Each frame is `u32 len | u8 codec | payload`. Codec 0 is raw postcard,
+//! 1 is Zstd, and 2 is an LZ4 block prefixed by its decoded u32 little-endian
+//! size. Each direction selects compression independently. Readers accept
+//! all three representations.
 
 mod payload;
 pub use payload::{FrameBuffer, Payload};
@@ -1538,7 +1541,6 @@ pub enum WireRequest<Data> {
         #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
         paths: Vec<PathBytes>,
     },
-    // Append new variants: released completion payloads retain their indexes.
     ConfigureHashing(crate::hashing::HashPolicy),
     ValidateDigest {
         path: PathBytes,

@@ -735,8 +735,7 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
     Arc::get_mut(&mut worker.opts).unwrap().same_host = true;
     assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     assert_eq!(compact.1, COMPACT_PATCH_BYTES);
-    // An older helper uses a single ordinary reply, still comparing
-    // every file needed for the write-only replacement fallback.
+    // Compact windows change the group budget but keep the per-file limit.
     assert_eq!(compact.0, normal.0);
     worker.gate = Gate::new(1);
     // Retiring peers cannot widen the pending read of this group.
