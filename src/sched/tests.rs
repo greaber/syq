@@ -2606,7 +2606,7 @@ fn destination_names_count_the_jobs_planned_for_each_linked_file() {
 #[test]
 fn a_requeued_probe_never_lets_the_copy_look_finished() {
     let sched = Arc::new(Sched::new(64, 128));
-    sched.watch_worker_setups(Instant::now());
+    sched.watch_worker_setups();
     let idx = sched.push_file(test_job(b"file", 4096));
     sched.release_preflighted_work();
     sched.scan_done();

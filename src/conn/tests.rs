@@ -3970,7 +3970,7 @@ fn ending_worker_setups_ends_a_login_in_progress_and_later_retry_waits() {
     spec.rsh = vec![script.to_string_lossy().into_owned()];
     let setups = std::sync::Arc::new(WorkerSetups::default());
     let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    setups.watch_copy(std::time::Instant::now(), {
+    setups.set_ended({
         let ended = ended.clone();
         move || ended.load(std::sync::atomic::Ordering::SeqCst)
     });
@@ -4086,9 +4086,9 @@ fn a_login_under_way_when_the_copy_ends_still_authenticates() {
     spec.rsh = vec![path("ssh").to_string_lossy().into_owned()];
     let setups = std::sync::Arc::new(WorkerSetups::default());
     let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // A copy that began a while ago has shown how long its server takes.
-    let began = std::time::Instant::now() - std::time::Duration::from_secs(10);
-    setups.watch_copy(began, {
+    // The longest wait, so that a busy machine has time for the login.
+    setups.set_round_trip(std::time::Duration::from_secs(1));
+    setups.set_ended({
         let ended = ended.clone();
         move || ended.load(std::sync::atomic::Ordering::SeqCst)
     });
@@ -4124,17 +4124,48 @@ fn a_login_under_way_when_the_copy_ends_still_authenticates() {
 }
 
 #[test]
-fn a_copy_waits_for_logins_no_longer_than_it_ran_within_bounds() {
+fn a_copy_waits_for_logins_for_a_time_that_suits_its_link() {
     let ms = std::time::Duration::from_millis;
-    for (elapsed, patience) in [
-        (ms(0), ms(1000)),
-        (ms(999), ms(1000)),
-        (ms(2500), ms(2500)),
-        (ms(10_001), ms(10_000)),
-        (ms(3_600_000), ms(10_000)),
+    for (round_trip, patience) in [
+        (ms(0), ms(2000)),
+        (ms(30), ms(2600)),
+        (ms(400), ms(10_000)),
+        (ms(60_000), ms(10_000)),
     ] {
-        assert_eq!(login_patience(elapsed), patience, "{elapsed:?}");
+        assert_eq!(login_patience(round_trip), patience, "{round_trip:?}");
     }
+}
+
+/// A copy can end just as a login starts, and a worker can leave its login to
+/// a thread that nothing joins. Closing the setups accounts for both.
+#[test]
+fn closing_a_copys_setups_ends_a_login_left_behind() {
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn_guarded()
+        .unwrap();
+    let pid = child.id();
+    let login = setups.begin().unwrap();
+    let starting = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        login.started(pid, false);
+        login
+    });
+    let started = std::time::Instant::now();
+    drop(CloseSetups(setups.clone()));
+    assert!(started.elapsed() >= login_patience(std::time::Duration::ZERO));
+    // Stop watching the process before reaping it.
+    drop(starting.join().unwrap());
+    let status = child.wait().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM)
+    );
+    // A copy that has returned starts no login.
+    assert!(setups
+        .begin()
+        .is_err_and(|error| error.is::<SetupCancelled>()));
 }
 
 #[test]

@@ -4333,11 +4333,24 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
         assert!(!channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES + 1, plain));
         assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, 0, plain));
         assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, 0, plain));
-        assert!(channels.can_share_update(8, 1, 1, 0, plain));
-        assert!(channels.can_share_update(8, 7, 1, 0, plain));
-        assert!(!channels.can_share_update(16, 8, 1, 0, plain));
-        assert!(channels.can_share_update(2, 8, 1, 0, plain));
+        for (workers, files) in [(8, 1), (8, 7), (16, 8), (2, 8)] {
+            assert!(channels.can_share_update(workers, files, 1, 0, plain));
+        }
         assert!(!channels.can_share_update(1, 8, 1, 0, plain));
+        for (workers, files, shared, separate) in [
+            (8, 64, 8, 8),
+            (16, 12, 8, 12),
+            (12, 8, 8, 8),
+            (8, 2, 2, 2),
+            (8, 1, 1, 1),
+        ] {
+            let start =
+                |share, automatic| channels.small_update_workers(workers, files, share, automatic);
+            assert_eq!(start(true, true), shared);
+            assert_eq!(start(true, false), shared);
+            assert_eq!(start(false, true), if adjacent { 1 } else { separate });
+            assert_eq!(start(false, false), separate);
+        }
         // Attributes can outweigh small files on a delayed link.
         assert_eq!(channels.can_share_update(8, 8, 1, 0, xattrs), nearby);
         assert_eq!(channels.can_share_update(8, 8, 1, 0, acls), nearby);
@@ -4392,6 +4405,23 @@ fn short_ssh_copies_count_files_awaiting_directory_creation() {
     progress.files_total.store(32, Relaxed);
     channels.plan(8, 32, 160 << 20, || unreachable!());
     assert_eq!(channels.shared(&progress), 3);
+}
+
+#[test]
+fn updates_open_separate_logins_past_thirty_mebibytes_however_many_files() {
+    for files in [8, 4000] {
+        let progress = Progress::new(false, false, None);
+        let channels = SshChannels::default();
+        channels
+            .setup
+            .set(std::time::Duration::from_millis(1))
+            .unwrap();
+        channels.update.store(true, Relaxed);
+        for (bytes, shared) in [((30 << 20) - 1, 8), (30 << 20, 7), (64 << 20, 2)] {
+            channels.plan(8, files, bytes, || UPDATE_LOGIN_STEP);
+            assert_eq!(channels.shared(&progress), shared, "{files} {bytes}");
+        }
+    }
 }
 
 #[test]

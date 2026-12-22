@@ -261,6 +261,8 @@ struct SshChannels {
     upload_login_attempted: AtomicBool,
     setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
+    /// Many short jobs do not raise the step of an update.
+    update: AtomicBool,
     initial: std::sync::atomic::AtomicUsize,
     next_slot: std::sync::atomic::AtomicUsize,
     // The tuner can retire a worker and start its ID again. Only the
@@ -285,15 +287,34 @@ impl SshChannels {
         // never start streaming. ACLs and xattrs can outweigh the file
         // contents on a delayed link.
         workers > 1
-            // Short plans can start one worker per file. For larger
-            // updates keep the learned count, even if it exceeds eight.
-            && (files >= workers || files < tune::START_SSH)
             && files < STREAMING_START_FILES
             // Each download worker receives every registered source root,
             // even for unchanged files. Keep that list to one startup batch.
             && remote_roots <= STARTUP_BATCH_FILES
             && bytes <= 512 << 10
             && (self.nearby() || !(metadata.acls || metadata.xattrs))
+    }
+
+    /// How many of `workers` a small update starts. None of its files is
+    /// large enough to split, so no more than one for each. `share` says
+    /// whether they can all use the copy's login.
+    fn small_update_workers(
+        &self,
+        workers: usize,
+        files: usize,
+        share: bool,
+        automatic: bool,
+    ) -> usize {
+        if share {
+            workers.min(files).min(tune::START_SSH)
+        } else if automatic && self.adjacent() {
+            // Even the first worker logs in, as when a kept-open connection
+            // carries only the control session. The update would end with
+            // its other logins under way, and then wait for them.
+            1
+        } else {
+            workers.min(files)
+        }
     }
 
     /// On a link this short an update can end while its separate logins are
@@ -440,7 +461,8 @@ impl SshChannels {
         // of data while another login opens. Count up to 16 jobs per
         // starter, including those waiting for directory creation.
         // A few large files still benefit from independent connections.
-        let step = self.setup.get().map_or(step, |setup| {
+        let setup = self.setup.get().filter(|_| !self.update.load(Relaxed));
+        let step = setup.map_or(step, |setup| {
             let micros = setup.as_micros().clamp(1_000, 16_000) as u64;
             let slots = workers.max(1) as u64;
             let files = self
@@ -3889,7 +3911,8 @@ fn run_transfer(
     };
     let opts = Arc::new(opts);
     let sched = Arc::new(Sched::new(block, opts.tuning.split_min_size(block)));
-    sched.watch_worker_setups(t0);
+    sched.watch_worker_setups();
+    let _close_setups = crate::conn::CloseSetups(sched.worker_setups().clone());
 
     // Workers connect on their own threads once the control connections are
     // up: everything waits on those, so they must never compete with worker
@@ -4650,6 +4673,7 @@ fn run_transfer(
                 .setup
                 .set(time)
                 .expect("one control setup");
+            sched.worker_setups().set_round_trip(time);
         }
     }
     let mut pending_tcp_setups = Vec::new();
@@ -5876,6 +5900,7 @@ fn run_transfer(
         fresh_ssh || (automatic_ssh && opts.ssh_channels.nearby() && !endpoints.narrow_ssh_window);
     let plan_channels = |initial, files, bytes, eligible: bool| {
         if eligible && files > 1 {
+            opts.ssh_channels.update.store(!fresh_destination, Relaxed);
             opts.ssh_channels.plan(initial, files, bytes, || {
                 let step = endpoints.ssh_login_step();
                 if fresh_destination {
@@ -6603,16 +6628,13 @@ fn run_transfer(
                     let share_update = small_update
                         && src_ep.first_worker_needs_no_login()
                         && dst_ep.first_worker_needs_no_login();
-                    if share_update {
-                        // No file in this plan is large enough to split.
-                        // Avoid logging in workers that cannot get a job.
-                        initial = initial.min(file_jobs);
-                    } else if small_update && autotune && opts.ssh_channels.adjacent() {
-                        // Even the first worker logs in, as when a kept-open
-                        // connection carries only the control session. The
-                        // update would end with its other logins under way,
-                        // and then wait for them.
-                        initial = 1;
+                    if small_update {
+                        initial = opts.ssh_channels.small_update_workers(
+                            initial,
+                            file_jobs,
+                            share_update,
+                            autotune,
+                        );
                     }
                     let planned = plan_channels(
                         initial,

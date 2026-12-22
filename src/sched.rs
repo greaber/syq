@@ -1362,11 +1362,10 @@ impl Sched {
         &self.worker_setups
     }
 
-    /// Let the worker setups of a copy that `began` before it logged in ask
-    /// this scheduler whether it has ended.
-    pub fn watch_worker_setups(self: &Arc<Self>, began: Instant) {
+    /// Let the worker setups ask this scheduler whether the copy has ended.
+    pub fn watch_worker_setups(self: &Arc<Self>) {
         let sched = Arc::downgrade(self);
-        self.worker_setups.watch_copy(began, move || {
+        self.worker_setups.set_ended(move || {
             sched
                 .upgrade()
                 .is_none_or(|sched| sched.is_aborted() || sched.finished())
