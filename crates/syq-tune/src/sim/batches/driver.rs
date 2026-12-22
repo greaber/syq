@@ -199,7 +199,7 @@ struct Trial {
     case: String,
     seed: u64,
     limit: usize,
-    fixed: Vec<usize>,
+    workers: Vec<usize>,
     copies: Vec<Spec>,
 }
 
@@ -225,7 +225,7 @@ fn evaluate() {
         let temp = (t.copies.len() > 1).then(|| crate::test_support::tempdir().unwrap());
         let path = temp.as_ref().map(|d| d.path().join("history.sqlite"));
         for (index, spec) in t.copies.iter().enumerate() {
-            for workers in std::iter::once(0).chain(t.fixed.iter().copied()) {
+            for &workers in &t.workers {
                 let metrics = run(spec, t.seed, workers, t.limit, path.as_deref());
                 let row = serde_json::json!({"case":t.case,"seed":t.seed,"copy":index+1,
                     "workers":workers,"policy":POLICY_VERSION,"metrics":metrics});

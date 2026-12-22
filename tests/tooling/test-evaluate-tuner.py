@@ -155,8 +155,19 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual([r for part in chunks for r in part], list(evaluate.trials(config)))
         for part in chunks:
             self.assertLessEqual(len(part), 64)
-            work = sum(sum(c["files"] for c in r["copies"]) * 8 for r in part)
+            work = sum(sum(c["files"] for c in r["copies"]) * len(r["workers"]) for r in part)
             self.assertLessEqual(work, 3_000_000)
+
+    def test_dense_sweep_keeps_history_and_runs_each_count_once(self):
+        copies = [dict(files=16384)] * 3
+        config = dict(seeds=[7], workers=list(range(1, 257)), limit=256, cases={"repeat": copies})
+        counts = []
+        for part in evaluate.chunks(config):
+            self.assertLessEqual(sum(len(r["workers"]) * 3 * 16384 for r in part), 3_000_000)
+            for r in part:
+                self.assertEqual(r["copies"], copies)
+                counts.extend(r["workers"])
+        self.assertEqual(counts, list(range(257)))
 
 
 class CopyTests(unittest.TestCase):
@@ -202,6 +213,9 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(len(calls), 16)
         blocks = [(c[0], c[3]) for c in calls[::2]]
         self.assertEqual(blocks[:4], blocks[4:][::-1])
+        for a, b in zip(blocks[::2], blocks[1::2]):
+            self.assertNotEqual(a[0], b[0])
+            self.assertEqual(a[1], b[1])
         self.assertEqual(len({c[7] for c in calls}), 8)
         for first, second in zip(calls[::2], calls[1::2]):
             self.assertEqual(first[7], second[7])
@@ -224,7 +238,9 @@ class CopyTests(unittest.TestCase):
 
     def test_balanced_case_requires_every_staged_write_delay(self):
         spec = tuner_cases.CALIBRATION["balanced-short"][0]
-        self.assertEqual(tuner_cases.simulated(spec)["write_us"], spec["stamp_us"])
+        model = tuner_cases.simulated(spec)
+        self.assertEqual(model["stamp_us"], spec["stamp_us"])
+        self.assertLess(model["write_us"], model["stamp_us"])
         lines = [
             '1 123.000010 pread64(3, ""..., 4096, 0) = 4096 (DELAYED) <0.000002>\n',
             '2 123.035020 utimensat(4, NULL, [...], 0) = 0 (DELAYED) <0.000003>\n',

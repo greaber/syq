@@ -23,6 +23,18 @@ fn first_output_is_before_receipt_and_setup_costs_time() {
 }
 
 #[test]
+fn metadata_for_the_whole_run_precedes_the_first_rename() {
+    let mut s = spec(16);
+    s.stamp_us = 35_000;
+    let result = run(&s, 1, 1, 32, None);
+    assert_eq!(
+        result.first_us,
+        s.setup_us + 16 * (s.read_us + s.stamp_us) + s.write_us
+    );
+    assert_eq!(result.elapsed_us, result.first_us + 15 * s.write_us);
+}
+
+#[test]
 fn read_write_and_straggler_draws_are_distinct_across_files_and_rounds() {
     let mut draws = std::collections::HashSet::new();
     for seed in 0..4 {

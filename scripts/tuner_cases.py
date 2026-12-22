@@ -124,8 +124,4 @@ def simulated(spec):
     # A slow publication in one directory can serialize across workers.
     if "write_us" in spec and "read_us" not in spec:
         defaults["write_slots"] = 2
-    # Staged writes can proceed in parallel before the directory turn.
-    if "stamp_us" in spec:
-        spec = spec.copy()
-        spec["write_us"] = spec.pop("stamp_us")
     return defaults | spec

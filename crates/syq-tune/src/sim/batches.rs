@@ -25,6 +25,8 @@ struct Spec {
     scan_gap_us: u64,
     read_us: u64,
     write_us: u64,
+    // Per-file metadata cost before a local run can begin publishing.
+    stamp_us: u64,
     read_slots: usize,
     write_slots: usize,
     read_bps: u64,
@@ -418,7 +420,18 @@ impl Transfer {
                     }
                     spec.read_end(self.now, delay)
                 }
-                Side::Write => self.now + spec.write_us * jitter / 100,
+                Side::Write => {
+                    // The single-directory calibration stages a whole local
+                    // run before its first rename. The remaining files then
+                    // pay only for their own publication.
+                    let group = self.workers[id].writes.front().unwrap();
+                    let staging = if file == group.first {
+                        spec.stamp_us * (group.end - group.first) as u64
+                    } else {
+                        0
+                    };
+                    self.now + staging + spec.write_us * jitter / 100
+                }
             };
             self.events.push(Reverse((at, Event::Served(side, id))));
         }

@@ -120,20 +120,28 @@ def plan(args):
 def trials(plan):
     for name, copies in plan["cases"].items():
         for seed in plan["seeds"]:
-            yield dict(case=name, copies=copies, seed=seed, limit=plan["limit"], fixed=plan["workers"])
+            yield dict(case=name, copies=copies, seed=seed, limit=plan["limit"],
+                       workers=[0, *plan["workers"]])
 
 
 def chunks(config):
     """Keep long multi-copy sequences well inside each nextest timeout."""
+    budget = 3_000_000
     batch = []
     files = 0
     for trial in trials(config):
-        work = sum(c["files"] for c in trial["copies"]) * (1 + len(trial["fixed"]))
-        if batch and (len(batch) == 64 or files + work > 3_000_000):
-            yield batch
-            batch, files = [], 0
-        batch.append(trial)
-        files += work
+        # A dense sweep can exceed the budget for a single seed. Each
+        # worker count is independent, but its history spans all copies.
+        size = sum(c["files"] for c in trial["copies"])
+        if size > budget:
+            raise ToolError(f"{trial['case']} exceeds the file budget for a single sequence")
+        for workers in itertools.batched(trial["workers"], budget // size):
+            work = size * len(workers)
+            if batch and (len(batch) == 64 or files + work > budget):
+                yield batch
+                batch, files = [], 0
+            batch.append(trial | {"workers": list(workers)})
+            files += work
     if batch:
         yield batch
 
@@ -167,14 +175,14 @@ def copies(args, config, binaries, log):
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, interrupted)
     for t in trials(config):
-        # A matched block has the same fixtures, CPUs and ceilings. Reverse
-        # successive blocks to counterbalance order within each pair of seeds.
-        order = list(itertools.product(binaries, [0, *t["fixed"]]))
+        # Keep the two revisions adjacent for each count, then reverse the
+        # whole block on the next seed to counterbalance order.
         offset = t["seed"] - args.seed
-        random.Random(args.seed + offset // 2).shuffle(order)
+        random.Random(args.seed + offset // 2).shuffle(t["workers"])
+        order = list(itertools.product(t["workers"], binaries))
         if offset % 2:
             order.reverse()
-        for variant, workers in order:
+        for workers, variant in order:
             with tempfile.TemporaryDirectory(dir=args.scratch) as root:
                 history = Path(root).resolve() / "history.sqlite" if len(t["copies"]) > 1 else None
                 for index, spec in enumerate(t["copies"], 1):
