@@ -4162,7 +4162,6 @@ impl Worker {
             let quick = opts.hardlinks
                 && job.entry.nlink > 1
                 && !job.compared
-                && !opts.protects_existing_contents()
                 && !opts.has_expected_for(job)
                 && self.quick_match(job);
             if !quick {
@@ -4292,8 +4291,12 @@ impl Worker {
         Ok(())
     }
 
+    // The planner handles ordinary quick matches. For files it sends to a
+    // worker (including hard-link representatives), handle_file compares
+    // protected contents before trying a quick match, even on replacement.
     fn quick_match(&self, job: &WorkerJob) -> bool {
-        self.opts.trusts_size_and_time()
+        !self.opts.protects_existing_contents()
+            && self.opts.trusts_size_and_time()
             && job.dst_entry.as_deref().is_some_and(|destination| {
                 self.opts
                     .metadata_matches(job.rel_bytes(), &job.entry, destination)
