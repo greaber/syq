@@ -532,35 +532,33 @@ fn optional(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Whether [`write_out`] and [`check_written`] know of all writes to the file.
-/// On overlayfs those reach a file of another filesystem, and NFS reports the
-/// failure of one write to the next.
+/// Whether [`write_out`] and [`check_written`] work and know of all writes to
+/// the file. On overlayfs those reach a file of another filesystem, and NFS
+/// reports the failure of one write to the next. A sandbox can refuse both.
 pub(crate) fn on_local_disk(file: &File) -> bool {
     use std::os::unix::fs::MetadataExt;
     file.metadata()
         .is_ok_and(|m| Target::on_file(file, m.dev()) == Some(Target::Disk))
+        && check_written(file).is_ok()
 }
 
-/// Write part of a file to the disk and wait for that part. A system that
-/// cannot is no error, but a disk that fails is.
+/// Write part of a file to the disk and wait for that part.
 pub(crate) fn write_out(file: &File, offset: u64, len: u64) -> io::Result<()> {
     let flags = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-    // SAFETY: the file stays open for the whole call.
-    if unsafe { libc::sync_file_range(file.as_raw_fd(), offset as _, len as _, flags) } != 0 {
-        return optional(Err(io::Error::last_os_error()));
-    }
-    Ok(())
+    sync_range(file, offset, len, flags)
 }
 
 /// Any error that Linux has met while writing the file to the disk by itself
 /// and not reported yet. It reports one to whoever waits for any part.
 pub(crate) fn check_written(file: &File) -> io::Result<()> {
+    sync_range(file, 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
+}
+
+fn sync_range(file: &File, offset: u64, len: u64, flags: libc::c_uint) -> io::Result<()> {
     // SAFETY: the file stays open for the whole call.
-    match unsafe {
-        libc::sync_file_range(file.as_raw_fd(), 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
-    } {
+    match unsafe { libc::sync_file_range(file.as_raw_fd(), offset as _, len as _, flags) } {
         0 => Ok(()),
-        _ => optional(Err(io::Error::last_os_error())),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -584,17 +582,17 @@ mod tests {
     use std::os::fd::OwnedFd;
 
     #[test]
-    fn a_range_is_written_out_and_checked_where_that_is_possible() {
+    fn a_range_is_written_out_and_checked_only_where_that_is_possible() {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&[1; 10_000]).unwrap();
         write_out(&file, 0, 10_000).unwrap();
         write_out(&file, 4096, 1).unwrap();
         check_written(&file).unwrap();
-        // A pipe has nothing to write out, which is no disk error.
         let (_reader, writer) = std::io::pipe().unwrap();
         let pipe = File::from(OwnedFd::from(writer));
-        write_out(&pipe, 0, 1).unwrap();
-        check_written(&pipe).unwrap();
+        write_out(&pipe, 0, 1).unwrap_err();
+        check_written(&pipe).unwrap_err();
+        assert!(!on_local_disk(&pipe));
     }
 
     #[test]

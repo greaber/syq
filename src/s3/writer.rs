@@ -5,7 +5,7 @@ use std::{
     fs::File,
     os::unix::fs::FileExt,
     sync::{
-        atomic::{AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -65,7 +65,7 @@ impl Writer {
     /// copy.
     #[cfg(test)]
     pub fn with_cache_room(mut self, bytes: u64) -> Self {
-        static BEHIND: DiskLoad = DiskLoad::new(CACHED);
+        static BEHIND: DiskLoad = DiskLoad::new(true);
         self.load = &BEHIND;
         self.cache_room = bytes;
         self
@@ -158,6 +158,11 @@ impl Writer {
     fn fits(&self, left: u64) -> bool {
         self.cache_room > 0 && left <= self.cache_room
     }
+    /// Whether some of the file can be in the page cache.
+    #[cfg(target_os = "linux")]
+    fn changed_over(&self) -> bool {
+        self.cache_room > 0 && self.load.behind()
+    }
     /// Always write directly where that is possible.
     pub fn without_page_cache(mut self) -> Self {
         self.cache_room = 0;
@@ -224,7 +229,7 @@ impl Writer {
     /// Have the disk start on a finished range of a file that changed over.
     pub fn write_back(&self, offset: u64, length: u64) {
         #[cfg(target_os = "linux")]
-        if self.cache_room > 0 && self.load.disk.load(Relaxed) == CACHED {
+        if self.changed_over() {
             self.writeback.start(&self.file, offset, length);
         }
         #[cfg(not(target_os = "linux"))]
@@ -250,7 +255,9 @@ impl Writer {
         self.flush().await?;
         if self.direct.is_some() {
             #[cfg(target_os = "linux")]
-            self.writeback.stop(&self.file).await?;
+            if self.changed_over() {
+                self.writeback.stop(&self.file).await?;
+            }
             self.file.set_len(self.size)?;
         }
         Ok(())
@@ -263,18 +270,13 @@ impl Writer {
 /// together, from when the rest of the copy fits in the page cache.
 pub(super) struct DiskLoad {
     load: std::sync::Mutex<Load>,
-    disk: AtomicU8,
+    /// Final, since no direct writes are left then to learn from.
+    behind: AtomicBool,
 }
-static DISK_LOAD: DiskLoad = DiskLoad::new(KEEPS_UP);
+static DISK_LOAD: DiskLoad = DiskLoad::new(false);
 /// Enough of 1 MiB each to keep a fast disk busy.
 const MOST_WRITES: u32 = 16;
 static DIRECT_WRITES: Semaphore = Semaphore::const_new(MOST_WRITES as usize);
-
-const KEEPS_UP: u8 = 0;
-const BEHIND: u8 = 1;
-/// The page cache is in use because of that. This is final, since no direct
-/// writes are left to learn from.
-const CACHED: u8 = 2;
 
 struct Load {
     /// Ranges under way, and direct writes that the disk has.
@@ -289,10 +291,11 @@ struct Load {
 }
 
 impl DiskLoad {
-    /// Long enough to even out the bursts in which ranges fill their blocks.
-    const WINDOW: Duration = Duration::from_millis(50);
+    /// Long enough to even out the bursts in which ranges fill their blocks,
+    /// and most short pauses of a disk.
+    const WINDOW: Duration = Duration::from_millis(100);
 
-    const fn new(disk: u8) -> Self {
+    const fn new(behind: bool) -> Self {
         Self {
             load: std::sync::Mutex::new(Load {
                 ranges: 0,
@@ -302,22 +305,19 @@ impl DiskLoad {
                 written: Duration::ZERO,
                 most: Duration::ZERO,
             }),
-            disk: AtomicU8::new(disk),
+            behind: AtomicBool::new(behind),
         }
     }
     /// Whether to use the page cache, for a copy that fits.
     fn behind(&self) -> bool {
-        match self.disk.compare_exchange(BEHIND, CACHED, Relaxed, Relaxed) {
-            Ok(_) => {
-                super::diagnostics::record(serde_json::json!({"phase": "download_page_cache"}));
-                true
-            }
-            Err(disk) => disk == CACHED,
-        }
+        self.behind.load(Relaxed)
     }
     fn change(&self, now: Instant, change: impl FnOnce(&mut Load)) {
         let mut load = self.load.lock().unwrap_or_else(|e| e.into_inner());
         let load = &mut *load;
+        if self.behind() {
+            return;
+        }
         // Another thread can have been here since this one took the time.
         let now = load.changed.map_or(now, |changed| changed.max(now));
         if let Some(changed) = load.changed.filter(|_| load.ranges > 0) {
@@ -329,11 +329,10 @@ impl DiskLoad {
         load.changed = Some(now);
         change(load);
         if load.window >= Self::WINDOW {
-            let (old, new) = match load.written > load.most * 3 / 4 {
-                true => (KEEPS_UP, BEHIND),
-                false => (BEHIND, KEEPS_UP),
-            };
-            let _ = self.disk.compare_exchange(old, new, Relaxed, Relaxed);
+            if load.written > load.most * 3 / 4 {
+                self.behind.store(true, Relaxed);
+                super::diagnostics::record(serde_json::json!({"phase": "download_page_cache"}));
+            }
             (load.window, load.written, load.most) = Default::default();
         }
     }
@@ -915,7 +914,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_block_that_waits_to_be_written_directly_follows_the_copy_to_the_page_cache() {
-        static LOAD: DiskLoad = DiskLoad::new(KEEPS_UP);
+        static LOAD: DiskLoad = DiskLoad::new(false);
         let dir = crate::test_support::tempdir().unwrap();
         let create = |name| Arc::new(File::create_new(dir.path().join(name)).unwrap());
         let mut writer = Writer::with_readback(create("cached"), 8192, false)
@@ -938,9 +937,18 @@ mod tests {
             _ = &mut waiting => panic!("wrote more directly than allowed at a time"),
             () = std::future::ready(()) => {}
         }
-        LOAD.disk.store(BEHIND, Relaxed);
+        #[cfg(target_os = "linux")]
+        let writes_back = || {
+            writer.write_back(0, 8192);
+            writer.writeback.task.lock().unwrap().is_some()
+        };
+        #[cfg(target_os = "linux")]
+        assert!(!writes_back());
+        LOAD.behind.store(true, Relaxed);
         drop(others);
         waiting.await.unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(writes_back());
         writer.finish().await.unwrap();
         let read = |name| std::fs::read(dir.path().join(name)).unwrap();
         assert_eq!(read("direct"), [1; 4096]);
@@ -950,35 +958,36 @@ mod tests {
     fn a_disk_is_behind_while_it_has_nearly_all_the_writes_it_is_given() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let load = DiskLoad::new(KEEPS_UP);
-        let mut now = 0;
         // So many ranges, and so many direct writes for so many of every 10 ms.
-        for (ranges, writes, writing, disk) in [
-            (4, 4, 1, KEEPS_UP),
-            (4, 4, 7, KEEPS_UP),
-            (4, 4, 8, BEHIND),
-            (4, 2, 10, KEEPS_UP),
-            (64, 16, 8, BEHIND),
-            (64, 11, 10, KEEPS_UP),
-            (64, 13, 10, BEHIND),
+        for (ranges, writes, writing, behind) in [
+            (4, 4, 1, false),
+            (4, 4, 7, false),
+            (4, 4, 8, true),
+            (4, 2, 10, false),
+            (64, 16, 8, true),
+            (64, 11, 10, false),
+            (64, 13, 10, true),
         ] {
-            load.change(at(now), |load| load.ranges = ranges);
-            for _ in 0..10 {
-                load.change(at(now), |load| load.writing = writes);
-                load.change(at(now + writing), |load| load.writing = 0);
-                now += 10;
-            }
-            load.change(at(now), |load| load.ranges = 0);
+            let load = DiskLoad::new(false);
             let name = format!("{writes} writes of {ranges} ranges for {writing} of 10 ms");
-            assert_eq!(load.disk.load(Relaxed), disk, "{name}");
-            // A pause between two files says nothing.
-            now += 1000;
+            let mut now = 0;
+            for _ in 0..2 {
+                load.change(at(now), |load| load.ranges = ranges);
+                for _ in 0..DiskLoad::WINDOW.as_millis() / 10 {
+                    load.change(at(now), |load| load.writing = writes);
+                    load.change(at(now + writing), |load| load.writing = 0);
+                    now += 10;
+                }
+                load.change(at(now), |load| load.ranges = 0);
+                // A pause between two files says nothing.
+                now += 1000;
+            }
+            assert_eq!(load.behind(), behind, "{name}");
+            // Once the page cache is in use, there are no direct writes.
+            load.change(at(now), |load| load.ranges = ranges);
+            load.change(at(now + 1000), |_| ());
+            assert_eq!(load.behind(), behind, "{name}, later");
         }
-        // Once the page cache is in use, there are no direct writes to wait for.
-        assert!(load.behind());
-        load.change(at(now), |load| load.ranges = 4);
-        load.change(at(now + 1000), |_| ());
-        assert!(load.behind());
     }
     /// Also one that is only met after the download has asked to stop.
     #[cfg(target_os = "linux")]
@@ -993,7 +1002,8 @@ mod tests {
             let file = Arc::new(File::create(dir.path().join("output")).unwrap());
             let writer = Writer::with_readback(file.clone(), 4, false)
                 .unwrap()
-                .with_direct(file);
+                .with_direct(file)
+                .with_cache_room(1);
             let (ranges, _) = mpsc::unbounded_channel();
             let mut stopped = writer.writeback.stopped.subscribe();
             let done = tokio::spawn(async move {

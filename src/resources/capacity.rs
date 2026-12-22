@@ -555,11 +555,10 @@ mod linux {
     /// Whether a memory controller of cgroup v1 can limit this process. Its
     /// path does not tell: a container can see its own limit as the root.
     fn in_old_memory_cgroup(membership: &str) -> bool {
-        let controllers = |line: &str| line.split(':').nth(1).map(str::to_owned);
         membership
             .lines()
-            .filter_map(controllers)
-            .any(|names| names.split(',').any(|name| name == "memory"))
+            .filter_map(|line| line.split(':').nth(1))
+            .any(|controllers| controllers.split(',').any(|name| name == "memory"))
     }
 
     fn available_within(

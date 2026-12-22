@@ -111,12 +111,6 @@ impl DownloadSink<'_> {
     fn direct(&self, left: u64) -> bool {
         matches!(self, Self::Writer(writer) if writer.direct(left))
     }
-    fn range(&self) -> Option<writer::Counted> {
-        match self {
-            Self::Writer(writer) => writer.range(),
-            Self::Memory(_) => None,
-        }
-    }
     async fn write(&mut self, bytes: bytes::Bytes, offset: u64) -> Result<()> {
         match self {
             Self::Writer(writer) => writer.write(bytes, offset).await,
@@ -769,7 +763,6 @@ impl Engine {
                         }
                     }
                 };
-                let _range = output.range();
                 if !direct {
                     let mut body = body;
                     loop {
@@ -845,6 +838,7 @@ impl Engine {
                     DownloadSink::Writer(writer) => *writer,
                     DownloadSink::Memory(_) => unreachable!("memory sink is never direct"),
                 };
+                let _range = writer.range();
                 let mut body = body.into_async_read();
                 let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
