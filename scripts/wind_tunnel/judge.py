@@ -16,6 +16,8 @@ FIXED = (2, 4, 8, 16, 32, 64, 128, 256)
 RELATIVE, SECONDS = 0.05, 0.25
 # A single draw counts as lost from here on.
 LOST = 1.1
+# The verdicts of a change that is slower, in most draws or in some.
+LOSSES = ("worse", "mixed")
 # A worker count is good enough at this share of the best one's speed.
 GOOD = 0.9
 

@@ -70,7 +70,7 @@ def choose(names, real=False):
             raise ToolError(f"no situation named {name}; see `scripts/wind-tunnel.py list`")
         if not chosen[-1].possible(real):
             raise ToolError(f"{name} needs a second machine, which only virtual time has" if real
-                            else f"{name} is all computing, which only `real` can time")
+                            else f"{name} has no slow storage, so only `real` can time it")
     return chosen or [situation for situation in everything() if situation.possible(real)]
 
 
@@ -84,9 +84,9 @@ def compare(options):
         about = f"Before: {base.revision}. After: {new.name}, {new.revision}."
     about += (f" {len(judged)} situations, run as real copies in virtual time: {options.draws} "
               f"of each kind, or {options.draws * situations.TIMINGS} where the storage changes "
-              "midway, at slightly different times. The best fixed count is out of "
-              f"{situations.listed([str(count) for count in judge.FIXED])}, and up to four in "
-              "between.")
+              "midway, at slightly different times. The best fixed count is the one that did best "
+              f"in the first draw, out of {situations.listed([str(count) for count in judge.FIXED])} "
+              "and up to four in between.")
     print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")
@@ -140,7 +140,7 @@ def scout(runs, options):
         simulated = False
         some = [simulator.find(f"random-{number}") for number in range(1, options.width + 1)]
         tried = dict(zip([situation.name for situation in some], evaluate.changes(runs, some, 1)))
-    worst = sorted((name for name in tried if tried[name]["verdict"] in ("worse", "mixed")),
+    worst = sorted((name for name in tried if tried[name]["verdict"] in judge.LOSSES),
                    key=lambda name: -tried[name]["worst"])
     chosen = simulator.different(simulator.find(name.removeprefix(simulator.PREFIX))
                                  for name in worst)[:2 * options.finds]
@@ -200,8 +200,10 @@ def main():
     options = parser.parse_args()
     if options.action != describe and (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         raise ToolError("copies run on x86-64 Linux only")
-    # Being asked to stop has to stop the machines too.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+    # Being asked to stop has to stop the machines too. `nohup` still works.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, lambda received, _: sys.exit(128 + received))
     options.action(options)
 
 

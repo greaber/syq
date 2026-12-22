@@ -275,17 +275,20 @@ class Judging(unittest.TestCase):
 
     def test_real_copies_say_whether_the_verdict_on_a_change_was_right(self):
         chosen = [situations.Situation(name, name.capitalize(), {"files": 10})
-                  for name in ("right", "wrong", "memory")]
+                  for name in ("right", "partly", "wrong", "memory")]
 
-        def runs(**seconds):
-            return {name: {"old": [result(10)], "new": [result(time)]}
-                    for name, time in seconds.items()}
-        text = report.reality(chosen, runs(right=20, wrong=10), runs(right=16, wrong=13, memory=5),
-                              ["old", "new"], {}, ("6.18.70", "6.18.2"))
+        def runs(**after):
+            return {name: {"old": [result(10)] * 3, "new": [result(time) for time in times]}
+                    for name, times in after.items()}
+        text = report.reality(
+            chosen, runs(right=[20] * 3, partly=[13] * 3, wrong=[10] * 3),
+            runs(right=[16] * 3, partly=[10, 10, 13], wrong=[13] * 3, memory=[5] * 3),
+            ["old", "new"], {}, ("6.18.70", "6.18.2"))
         self.assertRegex(text, r"Right +2\.0× as long +1\.60× as long")
+        self.assertRegex(text, r"Partly +1\.30× as long +1\.30× as long at worst, slower in 1 of 3 dr")
         self.assertRegex(text, r"Wrong +no real difference +1\.30× as long")
         self.assertRegex(text, r"Memory +– +2\.0× as fast")
-        self.assertIn("The two agree in 1 of 2.", text)
+        self.assertIn("The two agree in 2 of 3.", text)
 
 
 class Situations(unittest.TestCase):

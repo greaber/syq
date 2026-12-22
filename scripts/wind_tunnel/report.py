@@ -172,7 +172,7 @@ def scouted(tried, simulated, chosen, changes, runs):
         rows.append(row + ((f"simulator: {in_words(tried[situation.name])}",) if simulated else ()))
     text += "\nReal copies of the worst of each kind:\n" + table(rows)
     lost = [situation for situation, change in zip(chosen, changes)
-            if change["verdict"] in ("worse", "mixed")]
+            if change["verdict"] in judge.LOSSES]
     return "\n".join([text] + [f"\n{situation.name}\n  {situation.sentence()}"
                                for situation in lost])
 
@@ -243,7 +243,7 @@ def predicted(chosen, virtual, real, builds):
         if all(found):
             both += 1
             guess, truth = (judge.compare(*pair)["verdict"] for pair in found)
-            same += guess == truth
+            same += guess == truth or {guess, truth} == set(judge.LOSSES)
     return (f"What the change does, in virtual time and on this machine\n{table(rows)}\n"
             f"The two agree in {same} of {both}.")
 

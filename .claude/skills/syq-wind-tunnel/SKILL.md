@@ -34,7 +34,9 @@ anyway: compiling a revision runs its build scripts on this machine.
 
 A situation has a name from `list`. Every case of the simulator is one too:
 `sim:` and its name there, such as `sim:late-pause` or `sim:random-42`, runs it
-with the real program.
+with the real program. What a case charges for syq's own work is left out,
+since the real program does that itself: setting up workers, less than half a
+millisecond a file, and the simulator's usual bandwidth.
 
 The first run builds a kernel, which needs `flex` and `bison`, or `nix` to
 fetch them. It runs on x86-64 Linux without root, at idle priority.
