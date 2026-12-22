@@ -1408,11 +1408,15 @@ impl RemoteConn {
     fn receive_next_response(&mut self) -> Result<ReceivedResponse> {
         anyhow::ensure!(self.write_stream.is_none(), "streaming writes are active");
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(false));
-        let response = if let Some(stop) = &self.transport_stop {
+        // A login under way gets the time `WorkerSetups` gives it.
+        let stop = self
+            .transport_stop
+            .as_ref()
+            .filter(|_| self.worker_setup.is_none());
+        let response = if let Some(stop) = stop {
             let rx = self.rx.as_ref().context("response reader missing")?;
             loop {
-                // A login under way gets the time `WorkerSetups` gives it.
-                if self.worker_setup.is_none() && stop.upgrade().is_none_or(|s| s.is_aborted()) {
+                if stop.upgrade().is_none_or(|s| s.is_aborted()) {
                     if let Some(socket) = &self.tcp_socket {
                         let _ = socket.shutdown(std::net::Shutdown::Both);
                     }
@@ -1570,7 +1574,8 @@ impl Conn for RemoteConn {
     }
     fn send_expecting_ok(&mut self, req: Request, what: &'static str) -> Result<()> {
         let configure = matches!(req, Request::ConfigureTransferHashing(_));
-        let timed = configure.then(std::time::Instant::now);
+        let timed = (configure || matches!(req, Request::ConfigureHashing(_)))
+            .then(std::time::Instant::now);
         self.send(req)?;
         self.deferred.pending.push_back(Deferred::Ok {
             what,
@@ -2224,11 +2229,11 @@ fn end_login(pid: libc::pid_t, group: bool) {
 }
 
 /// How long a finished copy waits for logins it no longer needs. A login
-/// takes about seventeen round trips and the server's own time. One that is
-/// waiting for the user, or for a server that has stopped answering, gets no
-/// more.
+/// takes about seventeen round trips and the server's own time, which can be
+/// seconds where it looks keys up elsewhere. One that is waiting for the
+/// user, or for a server that has stopped answering, gets no more.
 fn login_patience(round_trip: std::time::Duration) -> std::time::Duration {
-    (std::time::Duration::from_secs(2) + round_trip.saturating_mul(20))
+    (std::time::Duration::from_secs(5) + round_trip.saturating_mul(20))
         .min(std::time::Duration::from_secs(10))
 }
 
@@ -2286,11 +2291,14 @@ impl WorkerSetups {
     /// The copy is returning. Its workers may have left logins under way on
     /// threads of their own (`transfer::worker::PendingLogin`), which nothing
     /// could end once this process exits: wait for them to finish or be ended.
+    /// One caught between `begin` and `started` counts too.
     fn close(self: &std::sync::Arc<Self>) {
         self.closed.store(true, Ordering::SeqCst);
         self.cancel();
         let state = self.state.lock().unwrap();
-        drop(self.wake.wait_while(state, |state| state.ending).unwrap());
+        let under_way =
+            |state: &mut SetupState| state.ending || state.logins.values().any(Option::is_none);
+        drop(self.wake.wait_while(state, under_way).unwrap());
     }
 
     /// Whether the copy has ended, as it says now.
@@ -2354,6 +2362,8 @@ impl SetupWatch {
         if self.setups.cancelled() {
             self.setups.end_slow_logins(&mut state);
         }
+        drop(state);
+        self.setups.wake.notify_all();
     }
 
     /// The connection is ready: from now on the copy keeps it, unless the
@@ -3360,6 +3370,8 @@ impl RemoteSpec {
         {
             Ok(reader) => reader,
             Err(error) => {
+                // The watcher may signal the child until the child is reaped.
+                drop(approved_login);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(crate::resources::allocation_error(error))

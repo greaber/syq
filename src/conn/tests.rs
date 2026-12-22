@@ -4127,9 +4127,9 @@ fn a_login_under_way_when_the_copy_ends_still_authenticates() {
 fn a_copy_waits_for_logins_for_a_time_that_suits_its_link() {
     let ms = std::time::Duration::from_millis;
     for (round_trip, patience) in [
-        (ms(0), ms(2000)),
-        (ms(30), ms(2600)),
-        (ms(400), ms(10_000)),
+        (ms(0), ms(5000)),
+        (ms(30), ms(5600)),
+        (ms(250), ms(10_000)),
         (ms(60_000), ms(10_000)),
     ] {
         assert_eq!(login_patience(round_trip), patience, "{round_trip:?}");
@@ -4147,14 +4147,17 @@ fn closing_a_copys_setups_ends_a_login_left_behind() {
         .unwrap();
     let pid = child.id();
     let login = setups.begin().unwrap();
+    let patience = login_patience(std::time::Duration::ZERO);
+    // Even one that takes longer to start than the wait for it is not
+    // forgotten, and gets as much time as any other from then on.
     let starting = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(patience + std::time::Duration::from_millis(200));
         login.started(pid, false);
         login
     });
     let started = std::time::Instant::now();
     drop(CloseSetups(setups.clone()));
-    assert!(started.elapsed() >= login_patience(std::time::Duration::ZERO));
+    assert!(started.elapsed() >= patience * 2);
     // Stop watching the process before reaping it.
     drop(starting.join().unwrap());
     let status = child.wait().unwrap();

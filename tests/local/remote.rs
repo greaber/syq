@@ -2084,12 +2084,12 @@ fn a_failed_bandwidth_limited_update_leaves_no_ssh_login_unauthenticated() {
         set_mtime(&t.path(&format!("dst/{i}")), 1);
     }
     let logins = t.path("logins");
-    // Let the logins finish well after the copy has failed, and well within
-    // the longest wait, which this setup time brings.
+    // Let the logins finish well after the copy has failed, and later than
+    // the shortest wait. This setup time brings the longest one.
     write(&t.path("held/gate"), b"");
     let gate = t.path("released/gate");
     let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(std::time::Duration::from_secs(7));
         write(&gate, b"");
     });
     let out = delayed_upload_command(&t, &ssh)
@@ -2121,8 +2121,9 @@ fn a_growing_copy_leaves_no_login_running_when_it_exits() {
     let t = Tmp::new();
     let ssh = fake_ssh_with_slow_worker_logins(&t);
     // The first planning batch holds 4,096 files. Planning then waits until
-    // every worker is on the copy's own login. Each large file that follows
-    // makes its worker log in separately, which never finishes.
+    // they have arrived and every worker is idle on the copy's own login.
+    // The large files that follow make workers log in separately, which
+    // never finishes. Only the first worker would not.
     let mut list: Vec<String> = (0..4096).map(|i| format!("f{i:04}")).collect();
     list.extend((0..8).map(|i| format!("large{i}")));
     for name in &list {
@@ -2151,12 +2152,21 @@ fn a_growing_copy_leaves_no_login_running_when_it_exits() {
         .start()
         .unwrap();
     wait_for(
-        "the workers to share the login",
-        std::time::Duration::from_secs(30),
+        "the small files to arrive over the shared login",
+        std::time::Duration::from_secs(60),
         || {
+            let arrived = fs::read_dir(t.path("dst")).map_or(0, |entries| {
+                entries
+                    .filter(|entry| {
+                        let name = entry.as_ref().unwrap().file_name();
+                        name.as_encoded_bytes().starts_with(b"f")
+                    })
+                    .count()
+            });
             child.try_wait().unwrap().is_some()
-                || fs::read_to_string(t.path("events"))
-                    .is_ok_and(|s| (0..4).all(|id| s.contains(&format!("connected {id} 0"))))
+                || (arrived == 4096
+                    && fs::read_to_string(t.path("events"))
+                        .is_ok_and(|s| (0..4).all(|id| s.contains(&format!("connected {id} 0")))))
         },
     );
     assert!(!logins.exists());

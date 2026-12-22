@@ -222,11 +222,12 @@ fn planned_ssh_channels(workers: usize, bytes: u64, step: u64) -> usize {
     limit - independent.min(limit.saturating_sub(2) as u64) as usize
 }
 
-/// The step for updates. While they compare files, separate logins open at
-/// no cost, so an update that sends much of its data soon gains from them.
-/// Sharing up to six steps (30 MiB) took no longer than waiting for logins
-/// even when every file was rewritten over loopback.
-const UPDATE_LOGIN_STEP: u64 = 5 << 20;
+/// Workers of a nearby update share one login up to this many bytes, and log
+/// in separately from there on. In virtual time over links of 2 to 28 ms,
+/// sharing 28 MiB was never slower and up to 23% faster, even when every byte
+/// was rewritten. With only some of the workers on the shared login, updates
+/// of 32 to 40 MiB took up to 43% longer than with none.
+const SHARED_UPDATE_BYTES: u64 = 30 << 20;
 
 // One already-open control channel and the two ordinary startup channels.
 // Keep the tuner from opening more logins for their short pipeline refills.
@@ -261,7 +262,8 @@ struct SshChannels {
     upload_login_attempted: AtomicBool,
     setup: std::sync::OnceLock<std::time::Duration>,
     step: std::sync::OnceLock<u64>,
-    /// Many short jobs do not raise the step of an update.
+    /// An update shares the login with all of its workers or with none but
+    /// the first two (`SHARED_UPDATE_BYTES`).
     update: AtomicBool,
     initial: std::sync::atomic::AtomicUsize,
     next_slot: std::sync::atomic::AtomicUsize,
@@ -297,7 +299,7 @@ impl SshChannels {
 
     /// How many of `workers` a small update starts. None of its files is
     /// large enough to split, so no more than one for each. `share` says
-    /// whether they can all use the copy's login.
+    /// whether they can use the copy's login, as eight at most do.
     fn small_update_workers(
         &self,
         workers: usize,
@@ -305,9 +307,9 @@ impl SshChannels {
         share: bool,
         automatic: bool,
     ) -> usize {
-        if share {
+        if share && automatic {
             workers.min(files).min(tune::START_SSH)
-        } else if automatic && self.adjacent() {
+        } else if !share && automatic && self.adjacent() {
             // Even the first worker logs in, as when a kept-open connection
             // carries only the control session. The update would end with
             // its other logins under way, and then wait for them.
@@ -400,7 +402,11 @@ impl SshChannels {
         } else {
             slots
         };
-        let extra = slots.saturating_sub(2);
+        let extra = if self.update.load(Relaxed) {
+            0
+        } else {
+            slots.saturating_sub(2)
+        };
         let initial = self.initial.load(Relaxed).min(tune::START_SSH);
         id < initial.min(self.shared(progress) + extra)
     }
@@ -457,12 +463,18 @@ impl SshChannels {
             .load(Relaxed)
             .max(progress.bytes_total.load(Relaxed));
         let workers = self.initial.load(Relaxed).min(tune::START_SSH);
+        if self.update.load(Relaxed) {
+            return if bytes < SHARED_UPDATE_BYTES {
+                workers.max(1)
+            } else {
+                workers.clamp(1, 2)
+            };
+        }
         // With many short jobs the first login can carry several windows
         // of data while another login opens. Count up to 16 jobs per
         // starter, including those waiting for directory creation.
         // A few large files still benefit from independent connections.
-        let setup = self.setup.get().filter(|_| !self.update.load(Relaxed));
-        let step = setup.map_or(step, |setup| {
+        let step = self.setup.get().map_or(step, |setup| {
             let micros = setup.as_micros().clamp(1_000, 16_000) as u64;
             let slots = workers.max(1) as u64;
             let files = self
@@ -4656,24 +4668,23 @@ fn run_transfer(
     // Source registration and destination inspection have now consumed both
     // setup replies, including a replacement control after a declined offer.
     let endpoints = src_ctl.capacity().combine(dst_ctl.capacity());
-    if opts.src_remote != opts.dst_remote {
-        let control = if opts.src_remote {
-            &mut src_ctl
-        } else {
-            &mut dst_ctl
-        };
-        if let Some(time) = control.take_timed_round_trip() {
-            #[cfg(debug_assertions)]
-            let time = std::env::var("SYQ_TEST_SSH_SETUP_MS")
-                .ok()
-                .and_then(|ms| ms.parse().ok())
-                .map(std::time::Duration::from_millis)
-                .unwrap_or(time);
+    let mut round_trip = None;
+    for control in [&mut src_ctl, &mut dst_ctl] {
+        round_trip = round_trip.max(control.take_timed_round_trip());
+    }
+    #[cfg(debug_assertions)]
+    let round_trip = std::env::var("SYQ_TEST_SSH_SETUP_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(std::time::Duration::from_millis)
+        .or(round_trip);
+    if let Some(time) = round_trip {
+        sched.worker_setups().set_round_trip(time);
+        if autotune && opts.src_remote != opts.dst_remote {
             opts.ssh_channels
                 .setup
                 .set(time)
                 .expect("one control setup");
-            sched.worker_setups().set_round_trip(time);
         }
     }
     let mut pending_tcp_setups = Vec::new();
@@ -5894,21 +5905,15 @@ fn run_transfer(
         && opts.src_remote != opts.dst_remote;
     let fresh_ssh = automatic_ssh && fresh_destination;
     // Fresh copies open separate logins only as they grow. So do updates on
-    // a nearby link, sooner (`UPDATE_LOGIN_STEP`), unless a narrow window
-    // limits the shared login there.
+    // a nearby link, all at once (`SHARED_UPDATE_BYTES`), unless a narrow
+    // window limits the shared login there.
     let gradual_ssh =
         fresh_ssh || (automatic_ssh && opts.ssh_channels.nearby() && !endpoints.narrow_ssh_window);
     let plan_channels = |initial, files, bytes, eligible: bool| {
         if eligible && files > 1 {
             opts.ssh_channels.update.store(!fresh_destination, Relaxed);
-            opts.ssh_channels.plan(initial, files, bytes, || {
-                let step = endpoints.ssh_login_step();
-                if fresh_destination {
-                    step
-                } else {
-                    step.min(UPDATE_LOGIN_STEP)
-                }
-            });
+            opts.ssh_channels
+                .plan(initial, files, bytes, || endpoints.ssh_login_step());
             true
         } else {
             false

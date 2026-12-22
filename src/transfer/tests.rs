@@ -4337,7 +4337,7 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
             assert!(channels.can_share_update(workers, files, 1, 0, plain));
         }
         assert!(!channels.can_share_update(1, 8, 1, 0, plain));
-        for (workers, files, shared, separate) in [
+        for (workers, files, shared, limit) in [
             (8, 64, 8, 8),
             (16, 12, 8, 12),
             (12, 8, 8, 8),
@@ -4347,9 +4347,10 @@ fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
             let start =
                 |share, automatic| channels.small_update_workers(workers, files, share, automatic);
             assert_eq!(start(true, true), shared);
-            assert_eq!(start(true, false), shared);
-            assert_eq!(start(false, true), if adjacent { 1 } else { separate });
-            assert_eq!(start(false, false), separate);
+            // A fixed count gives way only to the number of files.
+            assert_eq!(start(true, false), limit);
+            assert_eq!(start(false, true), if adjacent { 1 } else { limit });
+            assert_eq!(start(false, false), limit);
         }
         // Attributes can outweigh small files on a delayed link.
         assert_eq!(channels.can_share_update(8, 8, 1, 0, xattrs), nearby);
@@ -4408,7 +4409,7 @@ fn short_ssh_copies_count_files_awaiting_directory_creation() {
 }
 
 #[test]
-fn updates_open_separate_logins_past_thirty_mebibytes_however_many_files() {
+fn updates_share_the_login_with_every_worker_or_only_the_first_two() {
     for files in [8, 4000] {
         let progress = Progress::new(false, false, None);
         let channels = SshChannels::default();
@@ -4417,9 +4418,13 @@ fn updates_open_separate_logins_past_thirty_mebibytes_however_many_files() {
             .set(std::time::Duration::from_millis(1))
             .unwrap();
         channels.update.store(true, Relaxed);
-        for (bytes, shared) in [((30 << 20) - 1, 8), (30 << 20, 7), (64 << 20, 2)] {
-            channels.plan(8, files, bytes, || UPDATE_LOGIN_STEP);
+        let limit = SHARED_UPDATE_BYTES;
+        for (bytes, shared) in [(1, 8), (limit - 1, 8), (limit, 2), (u64::MAX, 2)] {
+            channels.plan(8, files, bytes, || 128 << 20);
             assert_eq!(channels.shared(&progress), shared, "{files} {bytes}");
+            // The others do not start on the shared login only to leave it.
+            assert!(channels.share_at_start(shared - 1, &progress));
+            assert!(!channels.share_at_start(shared, &progress));
         }
     }
 }
