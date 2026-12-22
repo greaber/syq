@@ -1508,7 +1508,15 @@ pub(super) async fn list(
     prefix: &str,
     concurrency: usize,
 ) -> Result<Listing> {
-    list_with_times(client, endpoint, bucket, prefix, None, concurrency, false).await
+    list_limited(
+        client,
+        endpoint,
+        bucket,
+        prefix,
+        concurrency,
+        ListOptions::default(),
+    )
+    .await
 }
 
 /// Like [`list`], as one of several listings that run at once. Their
@@ -1527,12 +1535,22 @@ pub(super) async fn list_sharing(
         endpoint,
         bucket,
         prefix,
-        None,
         concurrency,
-        false,
-        Some(slots),
+        ListOptions {
+            slots: Some(slots),
+            ..Default::default()
+        },
     )
     .await
+}
+
+#[derive(Default)]
+pub(super) struct ListOptions<'a> {
+    pub matcher: Option<&'a ignore::gitignore::Gitignore>,
+    pub retain_times: bool,
+    pub slots: Option<&'a tokio::sync::Semaphore>,
+    /// The first recursive page of this prefix, read ahead of its turn.
+    pub first: Option<super::listing::engine::Page>,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1545,39 +1563,20 @@ const LOOKAHEAD_PROBES: usize = 4;
 /// directory counts once however many objects it holds, as in a filesystem
 /// walk. The listing can then skip ignored directories without enumerating
 /// them.
-pub(super) async fn list_with_times(
+pub(super) async fn list_limited(
     client: &Client,
     endpoint: Option<&str>,
     bucket: &str,
     prefix: &str,
-    matcher: Option<&ignore::gitignore::Gitignore>,
     concurrency: usize,
-    retain_times: bool,
+    options: ListOptions<'_>,
 ) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
+    let ListOptions {
         matcher,
-        concurrency,
         retain_times,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn list_limited(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    matcher: Option<&ignore::gitignore::Gitignore>,
-    concurrency: usize,
-    retain_times: bool,
-    slots: Option<&tokio::sync::Semaphore>,
-) -> Result<Listing> {
+        slots,
+        first,
+    } = options;
     use super::listing::{
         self,
         engine::{self, Page, Prune, Store},
@@ -1594,6 +1593,7 @@ async fn list_limited(
         inner: listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
+        first: std::sync::Mutex<Option<Page>>,
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
     }
@@ -1614,6 +1614,13 @@ async fn list_limited(
             token: Option<&str>,
             start_after: Option<&str>,
         ) -> Result<Page> {
+            // The engine still validates, filters and orders the page.
+            // A retry or fallback starts a new listing.
+            if prefix == self.root && !delimiter && token.is_none() && start_after.is_none() {
+                if let Some(page) = self.first.lock().unwrap().take() {
+                    return Ok(page);
+                }
+            }
             let _slot = match self.slots {
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
@@ -1636,6 +1643,7 @@ async fn list_limited(
         },
         root: prefix,
         discovery_denied: AtomicBool::new(false),
+        first: std::sync::Mutex::new(first),
         slots,
     };
     let subtree = |key: &str, directory: bool| match exclusion(

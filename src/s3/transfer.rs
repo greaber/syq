@@ -414,6 +414,33 @@ impl DestinationListing {
     }
 }
 
+/// Finish both responses for every directory in a group before walking any
+/// of them. A paused LIST can otherwise fill the HTTP/2 connection window
+/// and block the very continuation that would let us resume reading it.
+/// Each walk then has its usual listing concurrency.
+fn directory_checks<T>(
+    checks: impl Iterator<Item = impl std::future::Future<Output = Result<T>>>,
+    pairs: usize,
+) -> impl futures_util::Stream<Item = Result<T>> {
+    stream::unfold(checks, move |mut checks| async move {
+        let mut group = stream::FuturesOrdered::from_iter(checks.by_ref().take(pairs));
+        if group.is_empty() {
+            return None;
+        }
+        let mut ready = Vec::with_capacity(group.len());
+        while let Some(result) = group.next().await {
+            let stop = result.is_err();
+            ready.push(result);
+            if stop {
+                // Finish earlier walks before reporting this error.
+                break;
+            }
+        }
+        Some((stream::iter(ready), checks))
+    })
+    .flatten()
+}
+
 impl Engine {
     fn display(&self) -> &super::CopyDisplay {
         self.progress.object_copy.as_deref().unwrap()
@@ -2667,42 +2694,115 @@ impl Engine {
             && self.same_storage_service();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
+        let directory = |selection| {
+            matches!(
+                selection,
+                SourceSelection::Contents | SourceSelection::Directory
+            )
+        };
+        let prefix_for = |key: &str| {
+            if key.is_empty() {
+                String::new()
+            } else {
+                format!("{key}/")
+            }
+        };
+        // For a download of several explicitly named directories, overlap
+        // their conflict checks and first LISTs. Leave the rest of each walk
+        // until its turn so we never buffer several entire directory trees.
+        let width = self
+            .source_listing_concurrency()
+            .min(client::LISTING_REQUESTS)
+            .min(self.tuning.request_limit());
+        // Keep at least two rounds so the tuner can measure a response on
+        // a warm connection. Counting only new TLS handshakes can turn a
+        // local download into many more, smaller range requests.
+        let pairs = (width / 2).min(locations.len().div_ceil(2));
+        let ahead = (pairs >= 2
+            && !self.options.route.between_buckets()
+            && self.authorization.is_none()
+            && !self.args.copy_policy.moving
+            && locations
+                .iter()
+                .all(|location| directory(location.selection)))
+        .then(|| super::listing::S3 {
+            client: self.source_client().clone(),
+            bucket: source_bucket.into(),
+            divides: super::listing::lists_in_byte_order(self.source_endpoint(), source_bucket),
+        });
+        let ahead = ahead.as_ref();
+        let check_prefix = async |key: &str| -> Result<()> {
+            if !key.is_empty()
+                && client::head(self.source_client(), source_bucket, key)
+                    .await?
+                    .is_some()
+            {
+                return Err(report::ObjectAtPrefix(key.to_owned()).into());
+            }
+            Ok(())
+        };
+        let list = async |prefix: &str, first| {
+            client::list_limited(
+                self.source_client(),
+                self.source_endpoint(),
+                source_bucket,
+                prefix,
+                self.source_listing_concurrency(),
+                client::ListOptions {
+                    matcher: matcher.as_ref(),
+                    retain_times: self.args.selection.expressions.uses_source_s3_time(),
+                    slots: None,
+                    first,
+                },
+            )
+            .await
+        };
         // Keep selector order for claims, but overlap bounded source metadata reads.
-        let mut selectors = stream::iter(selectors)
-            .map(|selector| async move {
-                self.check_cancelled()?;
-                let selector = selector?;
-                let prefix = self.args.mapping.input.is_none()
-                    && matches!(
-                        selector.2,
-                        SourceSelection::Contents | SourceSelection::Directory
-                    );
-                let mut copy_source = None;
-                let mut exact = None;
-                if !selector.0.is_empty() && !prefix {
-                    // A download compares the exact source with an existing
-                    // file; a server copy reads its checksums later if needed.
-                    let ask_checksums =
-                        !self.options.route.between_buckets() && self.uses_provider_checksums();
-                    let mut source = self.source_head(&selector.0, ask_checksums).await?;
-                    if source.is_none() && self.args.mapping.input.is_some() {
-                        source = self.source_head(&format!("{}/", selector.0), false).await?;
-                    }
-                    if self.options.route.between_buckets() {
-                        exact = source.as_ref().map(|(object, _)| object.clone());
-                        copy_source = source;
-                    } else {
-                        exact = source.map(|(object, _)| object);
-                    }
+        let checks = selectors.map(|selector| async move {
+            self.check_cancelled()?;
+            let selector = selector?;
+            let prefix = self.args.mapping.input.is_none() && directory(selector.2);
+            if let Some(store) = ahead {
+                let path = prefix_for(&selector.0);
+                let ((), first) = tokio::try_join!(
+                    check_prefix(&selector.0),
+                    super::listing::engine::read(store, &path, false, None)
+                )?;
+                return Ok((selector, None, None, Some(first)));
+            }
+            let mut copy_source = None;
+            let mut exact = None;
+            if !selector.0.is_empty() && !prefix {
+                // A download compares the exact source with an existing
+                // file; a server copy reads its checksums later if needed.
+                let ask_checksums =
+                    !self.options.route.between_buckets() && self.uses_provider_checksums();
+                let mut source = self.source_head(&selector.0, ask_checksums).await?;
+                if source.is_none() && self.args.mapping.input.is_some() {
+                    source = self.source_head(&format!("{}/", selector.0), false).await?;
                 }
-                Ok::<_, anyhow::Error>((selector, exact, copy_source))
-            })
-            .buffered(32);
+                if self.options.route.between_buckets() {
+                    exact = source.as_ref().map(|(object, _)| object.clone());
+                    copy_source = source;
+                } else {
+                    exact = source.map(|(object, _)| object);
+                }
+            }
+            Ok::<_, anyhow::Error>((selector, exact, copy_source, None))
+        });
+        let selectors = if ahead.is_some() {
+            directory_checks(checks, pairs).left_stream()
+        } else {
+            stream::iter(checks).buffered(32).right_stream()
+        };
+        tokio::pin!(selectors);
         while let Some(selector) = selectors.next().await {
+            self.check_cancelled()?;
             let (
                 (key, path, selection, declared_kind, expected_hash, metadata),
                 exact,
                 mut copy_source,
+                first,
             ) = selector?;
             let expression_root = if self.args.selection.expressions.active() {
                 key.clone()
@@ -2710,45 +2810,17 @@ impl Engine {
                 String::new()
             };
             let contents = selection == SourceSelection::Contents;
-            let directory = matches!(
-                selection,
-                SourceSelection::Contents | SourceSelection::Directory
-            );
-            let prefix = if key.is_empty() {
-                String::new()
-            } else {
-                format!("{key}/")
-            };
-            let exact = async {
-                let exact = if !key.is_empty() && directory && self.args.mapping.input.is_none() {
-                    client::head(self.source_client(), source_bucket, &key).await?
+            let prefix = prefix_for(&key);
+            let listed = if directory(selection) && self.args.mapping.input.is_none() {
+                if let Some(first) = first {
+                    Some(list(&prefix, Some(first)).await?)
                 } else {
-                    exact
-                };
-                if exact.is_some() && directory && self.args.mapping.input.is_none() {
-                    return Err(report::ObjectAtPrefix(key.clone()).into());
+                    // Start both reads, but validate both before transferring any files.
+                    let ((), listed) = tokio::try_join!(check_prefix(&key), list(&prefix, None))?;
+                    Some(listed)
                 }
-                Ok::<_, anyhow::Error>(exact)
-            };
-            // Explicit prefix selectors need both reads. Start the listing
-            // while checking for a conflicting object, but validate both
-            // results before any file transfer or publication can begin.
-            let (exact, listed) = if directory && self.args.mapping.input.is_none() {
-                let (exact, listed) = tokio::try_join!(
-                    exact,
-                    client::list_with_times(
-                        self.source_client(),
-                        self.source_endpoint(),
-                        source_bucket,
-                        &prefix,
-                        matcher.as_ref(),
-                        self.source_listing_concurrency(),
-                        self.args.selection.expressions.uses_source_s3_time(),
-                    )
-                )?;
-                (exact, Some(listed))
             } else {
-                (exact.await?, None)
+                None
             };
             let from_listing = self.args.mapping.input.is_none() && exact.is_none();
             if from_listing && selection != SourceSelection::File {
@@ -2810,18 +2882,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => {
-                            client::list_with_times(
-                                self.source_client(),
-                                self.source_endpoint(),
-                                source_bucket,
-                                &prefix,
-                                matcher.as_ref(),
-                                self.source_listing_concurrency(),
-                                self.args.selection.expressions.uses_source_s3_time(),
-                            )
-                            .await?
-                        }
+                        None => list(&prefix, None).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -5303,6 +5364,41 @@ mod tests {
                 ))
             })
         }
+    }
+
+    #[tokio::test]
+    async fn directory_checks_drain_the_group_before_any_continuation() {
+        // A ready first directory needs a continuation. A slower response
+        // in the same group could fill a shared HTTP/2 connection window.
+        let started = std::cell::Cell::new(0);
+        let release = tokio::sync::Notify::new();
+        let checks = (0..5).map(|i| {
+            let release = &release;
+            started.set(started.get() + 1);
+            async move {
+                match i {
+                    1 => release.notified().await,
+                    2 => bail!("third directory"),
+                    3 => std::future::pending().await,
+                    _ => {}
+                }
+                Ok(i)
+            }
+        });
+        let groups = directory_checks(checks, 2);
+        tokio::pin!(groups);
+        assert!(futures_util::poll!(groups.next()).is_pending());
+        assert_eq!(started.get(), 2);
+        release.notify_one();
+        assert_eq!(groups.next().await.unwrap().unwrap(), 0);
+        assert_eq!(groups.next().await.unwrap().unwrap(), 1);
+        assert_eq!(started.get(), 2);
+        // No need to wait for a later response on failure.
+        assert_eq!(
+            groups.next().await.unwrap().unwrap_err().to_string(),
+            "third directory"
+        );
+        assert_eq!(started.get(), 4);
     }
 
     /// Uploads wait in their slots for the first one's checksum HEAD, so that
