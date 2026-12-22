@@ -5348,6 +5348,32 @@ fn named_uploads_keep_possible_aliases_out_of_parallel_creations() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_uploads_check_nested_names_before_combining_trees() {
+    let t = Tmp::new();
+    write(&t.path("src/a/Photo/x/file"), b"first");
+    // On a case-insensitive source the two names would be one directory.
+    let other = if t.path("src/a/photo").exists() {
+        "é"
+    } else {
+        "photo"
+    };
+    write(&t.path(&format!("src/a/{other}/x/child")), b"second");
+    for i in 0..30 {
+        write(&t.path(&format!("src/b/sub/d{i}/file")), b"third");
+    }
+    write(&t.path("dst/keep"), b"keep");
+    let out = named_file_push(&t, &["a".into(), "b".into()])
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "5\n32\n");
+    assert_eq!(read(&t.path("dst/a/Photo/x/file")), b"first");
+    assert_eq!(read(&t.path(&format!("dst/a/{other}/x/child"))), b"second");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn named_uploads_stop_after_the_first_full_creation_request() {
     let t = Tmp::new();
     let names: Vec<_> = (0..66).map(|i| format!("d{i}")).collect();

@@ -2386,10 +2386,13 @@ impl Planner<'_> {
             && buffered.len() >= 2
             && self.can_replay_plain()
             && self.can_create_siblings()
-            && self.independent_siblings(buffered.as_slice())
+            && buffered
+                .as_slice()
+                .iter()
+                .all(|m| !m.dirs.is_empty() && m.plain_root())
         {
             let count = Self::replay_lookup_len(buffered.as_slice()).min(Self::MAX_NEW_ROOTS);
-            if count > 1 {
+            if count > 1 && self.independent_siblings(&buffered.as_slice()[..count]) {
                 self.apply_new_roots(&mut buffered, count)?;
                 self.destination_children_known_missing = false;
             }
@@ -2487,11 +2490,11 @@ impl Planner<'_> {
         count.max(1)
     }
 
-    /// The receiver may create siblings in parallel. Require whole
-    /// named trees with distinct names even on a case-insensitive volume.
-    /// Keep other spellings (including Unicode normalization and short
-    /// name aliases) on the ordered path. Bound the failure reply as well
-    /// as the request so all the mkdirs can fit in one Apply.
+    /// Combining trees can start parallel creation at any depth. Require
+    /// distinct directory paths even on case-insensitive volumes. Keep
+    /// other spellings (including Unicode normalization and short name
+    /// aliases) on the ordered path. Bound the failure reply as well as
+    /// the request so all the mkdirs can fit in one Apply.
     fn independent_siblings(&self, group: &[Mapped]) -> bool {
         let mut names = std::collections::HashSet::new();
         let mut reply_bytes = 0;
@@ -2500,17 +2503,20 @@ impl Planner<'_> {
                 return false;
             };
             mapped.dst_root == self.dst_root
-                && mapped.plain_root()
-                && !name.is_empty()
-                && !name.ends_with(b".")
-                && name
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
-                && names.insert(name.to_ascii_lowercase())
+                && !name.contains(&b'/')
                 && !self.created_dirs.contains(path)
-                && mapped.dirs.iter().all(|(p, _, e)| {
+                && mapped.dirs.iter().all(|(p, relative, e)| {
                     reply_bytes += crate::proto::failed_path_hint(p);
-                    reply_bytes <= crate::proto::METADATA_REPLY_BYTES && e.mode & 0o700 == 0o700
+                    reply_bytes <= crate::proto::METADATA_REPLY_BYTES
+                        && e.mode & 0o700 == 0o700
+                        && relative.split(|b| *b == b'/').all(|component| {
+                            !component.is_empty()
+                                && !component.ends_with(b".")
+                                && component
+                                    .iter()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+                        })
+                        && names.insert(relative.to_ascii_lowercase())
                 })
         })
     }
