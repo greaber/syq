@@ -34,6 +34,11 @@ struct State {
 /// does not answer.
 pub(super) const ABORT_GRACE: Duration = Duration::from_secs(5);
 
+/// The longest that the SDK waits between two attempts: its own longest backoff,
+/// and five seconds more if the server asks for them. The limit it sets for
+/// loading credentials is longer, at least twice the time a connection may take.
+const LONGEST_BACKOFF: Duration = Duration::from_secs(25);
+
 tokio::task_local! {
     /// Present while the current task aborts a multipart upload.
     static ABORTING: ();
@@ -210,16 +215,21 @@ impl HttpConnector for Connector {
 /// Cancellation ends them, and the next attempt is then refused at once. Only
 /// an abort still waits as long as it should, but not past its grace, so one
 /// that the server asks to retry later cannot hold up cancellation.
+/// Credentials that are being loaded get the grace as well: all requests share
+/// them, so an abort may need them, and any other would load them again.
 #[derive(Debug)]
 pub(in crate::s3) struct Sleep(pub Arc<Cancellation>);
 impl aws_sdk_s3::config::AsyncSleep for Sleep {
     fn sleep(&self, duration: Duration) -> aws_sdk_s3::config::Sleep {
-        let stopped = self.0.clone().stopped(grace());
+        let loads_credentials = duration > LONGEST_BACKOFF;
+        let grace = loads_credentials.then_some(ABORT_GRACE).or_else(grace);
+        let stopped = self.0.clone().stopped(grace);
         let sleep = super::tuning::back_off(duration);
         aws_sdk_s3::config::Sleep::new(async move {
             tokio::select! {
-                () = sleep => {}
+                biased;
                 () = stopped => {}
+                () = sleep => {}
             }
         })
     }

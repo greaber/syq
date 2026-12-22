@@ -755,3 +755,58 @@ fn multipart_parts_add_content_md5_when_the_destination_requires_a_checksum() {
     let rejected = REJECTED_PARTS.load(Ordering::Relaxed);
     assert!((1..=2).contains(&rejected), "{rejected}");
 }
+
+/// Requests wait together for credentials from an external helper. An
+/// interrupt does not make each of them run the helper again.
+#[test]
+fn an_interrupted_copy_asks_for_credentials_only_once() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("ok");
+    let path = |name: &str| temp.path().join(name);
+    let helper = format!(
+        r#"#!/bin/sh
+echo run >> '{}'
+sleep 1
+echo '{{"Version": 1, "AccessKeyId": "test-access", "SecretAccessKey": "test-secret"}}'
+"#,
+        path("runs").display()
+    );
+    crate::executable::write_executable(&path("helper"), &helper, 0o755);
+    let config = format!(
+        "[default]\ncredential_process = {}\n",
+        path("helper").display()
+    );
+    std::fs::write(path("aws-config"), config).unwrap();
+    let files = ["a", "b", "c", "d"];
+    for name in files {
+        std::fs::write(path(name), name).unwrap();
+    }
+    let runs = || std::fs::read_to_string(path("runs")).map_or(0, |runs| runs.lines().count());
+    let mut child = server
+        .command(temp.path())
+        .args(["--s3-endpoint", &server.address])
+        // Every file is looked up first, all at the same time.
+        .args(["--dry-run", "--if-exists=keep"])
+        .args(files)
+        .args(["--to", "s3://bucket", "--into", "prefix"])
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env("AWS_CONFIG_FILE", path("aws-config"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while runs() == 0 {
+        assert!(std::time::Instant::now() < deadline, "the helper never ran");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Let every request line up for the credentials.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    assert!(!child.wait().unwrap().success());
+    // Another helper would have said so by now.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(runs(), 1);
+    assert_eq!(server.requests.load(Ordering::Relaxed), 0);
+}
