@@ -32,6 +32,7 @@ Cutting a release, creating/pushing a release tag, approving a publication deplo
 - Reconsider costly or incidental requirements early, and present technical reasons and alternatives before changing them.
 - **Tooling languages:** Write repo tooling in stdlib-only Python (run via `scripts/setup.sh`'s pinned interpreter; `tests/real-ssh/*.py` must work on the Debian image's `python3`). Use portable shell only for user/host scripts (`generate-installer`, `scripts/try-benchmark.sh`), `scripts/setup.sh`, real-SSH container scripts, and thin wrappers (no Bash 3.2 effort for dev scripts).
 - Exercise copy, resume, verify, and removal in disposable temp dirs; treat `syq --rm`, remote destinations, bootstrap install, and real user data as destructive.
+- Rely on exit status or structured output rather than parsing prose.
 - **SSH in tmux:** If SSH auth or signing fails inside a tmux session, refresh forwarded agent vars with `scripts/tmux-ssh.sh <cmd>...` (or `source scripts/tmux-ssh.sh`) before assuming a host or agent is unreachable.
 
 ## Compatibility before implementation
