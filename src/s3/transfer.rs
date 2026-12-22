@@ -658,21 +658,23 @@ impl Engine {
                         .await?;
                     self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
-                    // Preparation can leave pooled connections open. Recheck
-                    // descriptor headroom before deleting any destination,
-                    // while a failure can still clean up unrecorded uploads.
-                    let workers = self.object_workers(prepared.iter().map(
-                        |(_, _, _, _, work)| match work {
+                    // Preparation can leave pooled connections open and
+                    // skipped files can change the mix. Recheck capacity
+                    // before deleting any destination.
+                    let plan = self.plan_batch(
+                        prepared.iter().map(|(_, _, _, _, work)| match work {
                             UploadPreparation::Ready(work) => work.size,
                             UploadPreparation::Finished(outcome) => {
                                 outcome.record_bytes().unwrap_or(0)
                             }
-                        },
-                    ))?;
+                        }),
+                        |_| Some(Listed::Unknown),
+                    )?;
                     if self.args.copy_policy.prune_before {
                         self.prune(std::mem::take(&mut prune), None).await?;
                     }
-                    Ok::<_, anyhow::Error>(workers)
+                    // A throttled deletion must not shrink the new batch.
+                    Ok::<_, anyhow::Error>(self.start_batch(plan))
                 }
                 .await;
                 let workers = match authorized {

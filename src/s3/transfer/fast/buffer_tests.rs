@@ -71,6 +71,22 @@ fn explicit_small_uploads_can_fit_as_a_whole() {
 }
 
 #[test]
+fn early_pruning_cannot_throttle_the_prepared_upload_batch() {
+    crate::raise_nofile();
+    let (engine, _temp) = route_engine("upload", &[]);
+    let sizes = || std::iter::repeat_n(4096, 128);
+    engine.object_workers(sizes()).unwrap();
+    let start = engine.tuning.request_limit();
+    let plan = engine
+        .plan_batch(sizes(), |_| Some(Listed::Unknown))
+        .unwrap();
+    engine.tuning.requests.throttled();
+    assert!(engine.tuning.request_limit() < start);
+    engine.start_batch(plan);
+    assert_eq!(engine.tuning.request_limit(), start);
+}
+
+#[test]
 fn request_and_object_ceilings_apply_to_checks_and_transfers_alike() {
     // So that uploads' descriptor budget allows 256 objects.
     crate::raise_nofile();
