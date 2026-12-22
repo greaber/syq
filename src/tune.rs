@@ -182,10 +182,10 @@ mod integration_tests {
         let path = temp.path().join("history.sqlite");
         let history = history::Recorder::open_for_test(&path);
         let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
-        sched.push_file(crate::sched::tests::test_job(b"pending", 1 << 30));
+        let idx = sched.push_file(crate::sched::tests::test_job(b"pending", 1 << 30));
         sched.scan_done();
         sched.arm_direct_fallback(4);
-        sched.request_direct_fallback();
+        sched.request_direct_fallback(idx);
         let gate = Gate::new(1); // Old interval started before any worker was ready.
         let meter = Arc::new(Counters {
             history: history.clone(),
