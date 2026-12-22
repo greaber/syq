@@ -136,7 +136,12 @@ pub(super) fn file(
                 return batch::sequential(file, read);
             }
         }
-        Some(batch::Mode::Sequential) => return batch::sequential(file, read),
+        Some(batch::Mode::Blake3) => {
+            if let Some(plan) = batch::blake3_streams(source, file, part_size, _readers) {
+                return batch::hash(size, part_size, plan, comparison.is_some(), open);
+            }
+            return batch::sequential(file, read);
+        }
         None => {}
     }
     read()

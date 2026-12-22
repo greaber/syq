@@ -1,5 +1,5 @@
-//! Use independent Content-MD5 streams to fill SIMD lanes. A worker still
-//! uses one scratch buffer, so it makes smaller reads at scattered offsets.
+//! Read parts together to fill Content-MD5 SIMD lanes or overlap storage
+//! reads for BLAKE3. Each worker divides one scratch buffer among parts.
 //! For uncached sources, keep 1 MiB reads within each part unless the
 //! device reports local PCIe NVMe. Scattered reads can cost much more on
 //! rotating or network storage, even under a local filesystem.
@@ -100,7 +100,7 @@ impl Plan<'_> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Mode {
     BatchMd5,
-    Sequential,
+    Blake3,
 }
 
 pub(super) fn mode(
@@ -123,7 +123,7 @@ pub(super) fn mode(
     }
     match part_checksums {
         Algorithm::Md5 => Some(Mode::BatchMd5),
-        Algorithm::None => Some(Mode::Sequential),
+        Algorithm::None => Some(Mode::Blake3),
         Algorithm::Sha256 => None,
     }
 }
@@ -135,6 +135,45 @@ fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
     [16, 8]
         .into_iter()
         .find(|&width| width <= lanes && parts / width as u64 >= groups)
+}
+
+// BLAKE3 alone gains from independent read-ahead, not SIMD across parts.
+// Keep full waves of eight-part jobs so even cached inputs can use every
+// worker. One lane can stay on the original file. The actual reservation
+// is still nonblocking and happens only after a worker observes disk I/O.
+const BLAKE3_STREAMS: usize = 8;
+
+fn can_stream_blake3(parts: u64, workers: usize, spare: usize) -> bool {
+    let groups = parts / BLAKE3_STREAMS as u64;
+    workers <= (spare + 1) / BLAKE3_STREAMS
+        && groups >= workers as u64
+        && groups.is_multiple_of(workers as u64)
+}
+
+pub(super) fn blake3_streams<'a>(
+    source: &'a Source,
+    file: &File,
+    part_size: u64,
+    readers: Option<&'a Semaphore>,
+) -> Option<Plan<'a>> {
+    let budget = readers?;
+    if !can_stream_blake3(
+        source.meta.len / part_size,
+        rayon::current_num_threads(),
+        budget.available_permits(),
+    ) || !local_nvme(file, source_mount(file)?)
+    {
+        return None;
+    }
+    Some(Plan {
+        md5: None,
+        width: BLAKE3_STREAMS,
+        reads: Reads::OnDemand(Some(Reopen {
+            source,
+            budget,
+            width: BLAKE3_STREAMS,
+        })),
+    })
 }
 
 pub(super) fn for_file<'a>(
@@ -431,7 +470,8 @@ where
             let mut states = vec![Md5State::new(); parts.len()];
             let mut scratch = crate::s3::file_body::scratch();
             let lanes = parts.len();
-            let mut step = scratch.len() / lanes;
+            let chunk_size = scratch.len();
+            let mut step = chunk_size / lanes;
             let (prefetch, reopen) = match reads {
                 Reads::Advise(file) if parts.len() > 1 && step as u64 <= WINDOW && can_probe() => {
                     (Some(file), None)
@@ -453,7 +493,7 @@ where
                     }
                 }
                 let n = (length - offset).min(step as u64) as usize;
-                let mut slices = Vec::with_capacity(indices.len());
+                let mut slices = Vec::with_capacity(if md5.is_some() { indices.len() } else { 0 });
                 for (lane, ((start, read, tree), chunk)) in parts[indices.clone()]
                     .iter_mut()
                     .zip(scratch.chunks_exact_mut(step))
@@ -471,7 +511,9 @@ where
                         read(&mut chunk[..n], *start + offset)?;
                     }
                     tree.update(&chunk[..n]);
-                    slices.push(&chunk[..n]);
+                    if md5.is_some() {
+                        slices.push(&chunk[..n]);
+                    }
                 }
                 if let Some(engine) = md5 {
                     engine.update_many(&mut states[indices], &slices);
@@ -479,7 +521,7 @@ where
                 Ok(offset + n as u64)
             };
             // Only pay for independent read-ahead when the first round
-            // needed disk I/O and we couldn't give the kernel advice.
+            // needed disk I/O.
             let mut first = 0;
             let mut streams = None;
             let before = if prefetch.is_none()
@@ -503,7 +545,15 @@ where
                     }
                 }
             }
-            let group = streams.as_ref().map_or(lanes, |s| s.width);
+            let group = if reopen.is_some() && md5.is_none() && streams.is_none() {
+                // Cached bytes or no spare descriptors. Finish each part
+                // with the ordinary reader's full buffer, without rereading
+                // the prefix that supplied the I/O sample.
+                step = chunk_size;
+                1
+            } else {
+                streams.as_ref().map_or(lanes, |s| s.width)
+            };
             for start in (0..lanes).step_by(group) {
                 let mut offset = first;
                 while offset < length {
@@ -553,7 +603,7 @@ mod tests {
             |request, parts, whole, cmp| mode(256 << 20, 16 << 20, request, parts, whole, cmp);
         assert_eq!(select(Sha256, Sha256, Blake3, None), None);
         assert_eq!(select(Plain, Sha256, Blake3, None), None);
-        for (parts, expected) in [(Md5, Mode::BatchMd5), (Plain, Mode::Sequential)] {
+        for (parts, expected) in [(Md5, Mode::BatchMd5), (Plain, Mode::Blake3)] {
             for cmp in [None, Some(Hash(Blake3))] {
                 assert_eq!(select(Plain, parts, Blake3, cmp), Some(expected));
                 assert_eq!(select(Md5, parts, Blake3, cmp), None);
@@ -819,15 +869,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cold_groups_reuse_checked_streams_within_the_file_budget() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let part = 256 << 10;
-        let size = part * 16;
-        let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
-        let root = crate::test_support::tempdir().unwrap();
-        let path = root.path().join("input");
-        std::fs::write(&path, &bytes).unwrap();
+    fn selected_file(path: &Path) -> Source {
         let args = crate::cli::Args::parse_args(
             &[
                 "cp",
@@ -840,11 +882,90 @@ mod tests {
             .map(std::ffi::OsString::from),
         )
         .unwrap();
-        let source = crate::s3::local::upload_plan(&args)
+        crate::s3::local::upload_plan(&args)
             .unwrap()
             .sources
             .pop()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn blake3_streams_need_even_work_and_spare_files_for_each_worker() {
+        assert!(can_stream_blake3(16, 2, 15));
+        assert!(can_stream_blake3(32, 4, 31));
+        assert!(can_stream_blake3(71, 4, 31));
+        assert!(!can_stream_blake3(31, 4, 31));
+        assert!(!can_stream_blake3(40, 4, 31));
+        assert!(!can_stream_blake3(32, 4, 30));
+        assert!(!can_stream_blake3(64, 8, 31));
+    }
+
+    #[test]
+    fn blake3_only_reuses_the_first_read_and_finishes_warm_parts_one_at_a_time() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let part = 512 << 10;
+        let size = part * 8 + 1;
+        let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let root = crate::test_support::tempdir().unwrap();
+        let path = root.path().join("input");
+        std::fs::write(&path, &bytes).unwrap();
+        let source = selected_file(&path);
+        let file = source.open().unwrap();
+        let whole = blake3::hash(&bytes).to_hex().to_string();
+        let prefix = 128 << 10;
+        for (cold, slots, shared) in [
+            (false, 8, size),
+            (true, 6, size),
+            (true, 7, 7 * prefix + part + 1),
+            (true, 8, 8 * prefix + 1),
+        ] {
+            let budget = Semaphore::new(slots);
+            let plan = Plan {
+                md5: None,
+                width: 8,
+                reads: Reads::OnDemand(Some(Reopen {
+                    source: &source,
+                    budget: &budget,
+                    width: 8,
+                })),
+            };
+            let original = AtomicU64::new(0);
+            let open = |end: u64| {
+                let (original, source, file) = (&original, &source, &file);
+                Ok(move |buffer: &mut [u8], offset: u64| {
+                    if shared == size && offset % part == prefix {
+                        assert_eq!(offset + buffer.len() as u64, end);
+                    }
+                    original.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+                    super::super::read_part(source, file, end, buffer, offset)
+                })
+            };
+            let counter = || {
+                Some(if cold {
+                    original.load(Ordering::Relaxed)
+                } else {
+                    0
+                })
+            };
+            let hashes = hash_with_io(size, part, plan, true, open, counter).unwrap();
+            assert_eq!(original.load(Ordering::Relaxed), shared);
+            assert_eq!(budget.available_permits(), slots);
+            assert!(hashes.concurrent && hashes.checksums.is_empty());
+            assert_eq!(hashes.whole, whole);
+            assert_eq!(hashes.comparison.as_ref(), Some(&whole));
+        }
+    }
+
+    #[test]
+    fn cold_groups_reuse_checked_streams_within_the_file_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let part = 256 << 10;
+        let size = part * 16;
+        let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let root = crate::test_support::tempdir().unwrap();
+        let path = root.path().join("input");
+        std::fs::write(&path, &bytes).unwrap();
+        let source = selected_file(&path);
         let file = source.open().unwrap();
         let whole = blake3::hash(&bytes).to_hex().to_string();
         let checksums: Vec<_> = bytes
