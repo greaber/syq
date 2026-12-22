@@ -5920,7 +5920,13 @@ fn named_uploads_bound_new_sibling_directory_requests() {
 #[cfg(debug_assertions)]
 #[test]
 fn named_uploads_create_separate_directory_runs_around_files() {
-    for (rsync, position) in [(false, 0), (false, 64), (false, 128), (true, 64)] {
+    for (rsync, position) in [
+        (false, 0),
+        (false, 63),
+        (false, 64),
+        (false, 128),
+        (true, 64),
+    ] {
         let t = Tmp::new();
         let mut names: Vec<_> = (0..128).map(|i| format!("dir{i}")).collect();
         for name in &names {
@@ -5945,12 +5951,15 @@ fn named_uploads_create_separate_directory_runs_around_files() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(
-            fs::read_to_string(t.path("requests")).unwrap(),
-            "128\n128\n"
-        );
+        let requests = fs::read_to_string(t.path("requests")).unwrap();
         let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-        assert!(destination_lookup_count(&lookups) <= 7, "{lookups}");
+        if position == 63 {
+            assert_eq!(requests, "126\n128\n2\n");
+            assert_eq!(destination_lookup_count(&lookups), 8, "{lookups}");
+        } else {
+            assert_eq!(requests, "128\n128\n");
+            assert!(destination_lookup_count(&lookups) <= 7, "{lookups}");
+        }
         assert_eq!(read(&t.path("dst/README")), b"new");
         assert_eq!(read(&t.path("dst/keep")), b"untouched");
         for i in 0..128 {
@@ -5961,6 +5970,34 @@ fn named_uploads_create_separate_directory_runs_around_files() {
             );
         }
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_report_creation_failures_in_source_order() {
+    let t = Tmp::new();
+    write(&t.path("src/a/x/file"), b"first");
+    write(&t.path("src/x/file"), b"second");
+    write(&t.path("src/note"), b"later");
+    write(&t.path("dst/keep"), b"untouched");
+    let names = ["a", "x", "note"].map(String::from);
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "/x")
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "3\n");
+    let errors = stderr_of(&out);
+    let failures: Vec<_> = errors
+        .lines()
+        .filter(|line| line.contains("injected capacity failure"))
+        .collect();
+    assert_eq!(failures.len(), 3, "{errors}");
+    assert!(failures[0].contains("/dst/a/x"), "{errors}");
+    assert!(failures[1].contains("/dst/x"), "{errors}");
+    assert!(failures[2].contains("/dst/a/x"), "{errors}");
+    assert!(!t.path("dst/note").exists());
 }
 
 #[cfg(debug_assertions)]
