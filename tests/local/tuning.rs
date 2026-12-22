@@ -1027,6 +1027,49 @@ fn tuning_options_keep_the_aggregate_bandwidth_limit() {
 }
 
 #[test]
+fn paced_small_batches_use_one_aggregate_limit_across_local_workers() {
+    let t = Tmp::new();
+    for i in 0..128 {
+        let mut data = vec![0; 8192];
+        data[0] = i;
+        write(&t.path(&format!("src/{i}")), &data);
+    }
+    // Charge all 1 MiB of logical data even with sparse output. Four
+    // workers share the initial 128 KiB, leaving 875 ms of pacing.
+    let start = std::time::Instant::now();
+    let out = compat_command()
+        .args([
+            "-aS",
+            "--no-progress",
+            "--stats",
+            "--performance-tuning=workers=4",
+            "--bwlimit=1M",
+            &t.s("src/"),
+            &t.s("dst/"),
+        ])
+        .run()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_output_ok(&out);
+    let observed = tuning_observed(&out);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(800),
+        "{elapsed:?}"
+    );
+    assert!(
+        observed["max_batch_files"].as_u64().unwrap() > 1,
+        "{observed}"
+    );
+    assert!(
+        observed["max_batch_bytes"].as_u64().unwrap() <= 32 << 10,
+        "{observed}"
+    );
+    assert_eq!(observed["local_whole_files"], 0);
+    assert_eq!(observed["range_requests"], 0);
+    assert_same_tree(&t.path("src"), &t.path("dst"));
+}
+
+#[test]
 fn bwlimit_is_aggregate_across_workers() {
     let t = Tmp::new();
     for i in 0..4 {
