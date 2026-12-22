@@ -1782,8 +1782,9 @@ pub enum WireRequest<Data> {
     /// Which snapshot fallbacks this receiver has met. Replies
     /// `SnapshotNotices`.
     SnapshotNotices,
-    /// Order registered source scans by relative path, for diff and verify.
-    ConfigureComparison,
+    /// Read a registered tree in path order, for `syq diff` and `syq
+    /// manifest`. Replies `TreeRows`, then `ScanDone`.
+    ReadTree(crate::diff::Tree),
     /// As `ReadDifferingBatch`, with the same source checks and byte charges,
     /// but stream a patch if its differing data would take the reply
     /// above `COMPACT_PATCH_BYTES` across all the files in the group.
@@ -2042,7 +2043,6 @@ impl Request {
         matches!(
             self,
             Request::ConfigureHashing(_)
-                | Request::ConfigureComparison
                 | Request::ConfigurePreservation { .. }
                 | Request::Scan { .. }
                 | Request::StatMany { .. }
@@ -2069,6 +2069,7 @@ impl Request {
             self,
             Request::ConfigureTransferHashing(_)
                 | Request::ScanFiles(_)
+                | Request::ReadTree(_)
                 | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)
@@ -2257,6 +2258,8 @@ pub enum WireResponse<Data> {
     /// An entry the listing could not read, and so skipped.
     NativeFindUnreadable(String),
     NativeFindDone,
+    /// Selected entries of a `ReadTree`, in path order.
+    TreeRows(Vec<crate::diff::Row>),
     /// One bit per offered file; true requests its payload (including empty files).
     SmallFilesPrepared(Vec<bool>),
     BasisStaged {
@@ -2656,6 +2659,13 @@ impl SizeHint for Request {
                     + options.root.as_ref().map_or(0, Vec::len)
                     + 128
             }
+            Request::ReadTree(tree) => {
+                tree.path.len()
+                    + tree.source.relative().len()
+                    + tree.ignore.iter().map(|l| l.len() + 8).sum::<usize>()
+                    + tree.where_expression.as_ref().map_or(0, String::len)
+                    + 128
+            }
             Request::NativeMap(options) => {
                 options
                     .sources
@@ -2805,6 +2815,7 @@ impl SizeHint for Response {
             Response::ScanBatch(v) => v.iter().map(Entry::size_hint).sum::<usize>() + 16,
             Response::NativeMapData(data) | Response::NativeFindData(data) => data.len() + 16,
             Response::NativeFindUnreadable(message) => message.len() + 16,
+            Response::TreeRows(rows) => rows.iter().map(crate::diff::row_size).sum::<usize>() + 16,
             Response::NativeRemoveBatch(v) => {
                 v.iter().map(NativeRemoveOutcome::size_hint).sum::<usize>() + 16
             }
