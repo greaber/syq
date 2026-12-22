@@ -15,8 +15,8 @@ report is advice to the agent that requested it, which decides what to change.
 - Do not flag a missing `CHANGELOG.md` entry on an ordinary PR. The changelog
   is brought up to date during release preparation.
 - Do not run test suites, lints or CI during a review; the implementing
-  agent and CI own them. Take CI state from `scripts/pr-checks.py` (without
-  `--check`), not from the description. Checks still running do not block
+  agent and CI own them. Take CI state from GitHub, not from the
+  description. Checks still running do not block
   merge. If a check that matters for the change has not run, say which and
   why, and leave dispatching it to the implementing agent.
 - Run code only to examine behavior that no existing test covers, such as a

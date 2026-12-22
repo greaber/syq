@@ -1,6 +1,6 @@
 ---
 name: syq-ci
-description: syq CI mechanics - dispatching suites and the macOS workflow, resolving a failed dispatched check that blocks a PR, acknowledging a failed nightly or post-merge master run after its repair, and running one focused check on a Linux or macOS runner. Use when dispatching CI, when a CI or dispatched check fails, or when a test must run on another platform.
+description: syq CI mechanics - dispatching suites and the macOS workflow, resolving a failed dispatched check that blocks a PR, and running one focused check on a Linux or macOS runner. Use when dispatching CI, when a CI or dispatched check fails, or when a test must run on another platform.
 ---
 
 # syq CI mechanics
@@ -17,12 +17,12 @@ status. It does not launch the expensive suites.
 1. Select coverage from the whole change using `AGENTS.md`. When the relevant
    code settles, dispatch each needed suite once on the pushed branch. If
    review fixes are already in flight, finish those first.
-2. Before another dispatch, check `scripts/branch-status.py`. Confirm the
+2. Before another dispatch, check the branch's earlier runs. Confirm the
    selected suites from the dispatch inputs or jobs and compare the tested
    revision with the new head. Reuse a pass or in-flight run for unchanged
    behavior. Repeat affected coverage for changes to code, fixtures or build
    inputs, and cover new scenarios.
-3. Before merging, recheck branch status and the required GitHub gate at
+3. Before merging, recheck the required GitHub gate at
    the reviewed head. Once all required checks, reviews and approvals are
    satisfied, report any pending suites and proceed. Avoid waiting on the
    entire check list or setting a watcher solely for those suites. Honor
@@ -92,26 +92,6 @@ refreshes the gate. It covers only that PR and exact failed job, not other or
 future failures. The command needs permission to write commit statuses.
 Resolutions do not count as passing tests or release validation; the original
 failures remain visible.
-
-## Acknowledging a repaired master run
-
-After repairs merge into `master`, stop repeated reminders for a failed nightly
-or post-merge run once all of that run's failures are accounted for by the
-repairs and focused checks passed. A full nightly rerun is not required to
-acknowledge those repairs. Record the reason and link to the merged repair
-(including its validation) or replacement evidence:
-
-```bash
-scripts/branch-status.py --address-master-run <run-id> \
-  --reason 'Failures addressed by the merged repair; focused checks passed' \
-  --fix <https-url>
-```
-
-This is authorized as part of completing the repair. It records a separate
-GitHub status for that exact run attempt; the original failure remains visible,
-and a new failed run or rerun is reported normally. It only suppresses repeated
-reminders, without changing PR gates, test conclusions, or release validation.
-Do not acknowledge a whole run while some failures still need repair.
 
 ## Focused checks on a Linux or macOS runner
 

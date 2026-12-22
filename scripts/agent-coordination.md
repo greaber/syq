@@ -135,9 +135,7 @@ wake an agent that has stopped checking updates.
 
 ## Review and triage
 
-Run the project’s required validation and `scripts/branch-status.py` before each
-review handoff and report what it shows that needs attention, including
-unrelated red master checks.
+Run the project’s required validation before each review handoff.
 Set `REVIEW_MODEL` and `REVIEW_EFFORT` to approved values for the reviewer in the example below.
 From a clean, pushed task branch with an open PR, provide a short task brief
 under `target/` or `current-plans/`. Include the user's actual requirements,

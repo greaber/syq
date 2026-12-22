@@ -163,9 +163,7 @@ def instruction(review):
             return common + 'Assess and discuss with the user; this mode does not authorize fixes.'
         return common + ('Auto mode authorizes confirmed, worthwhile fixes within the task. '
                          'Validate, commit and push them, then use triage --action revise to launch '
-                         'the next round and continue waiting. Before each handoff run '
-                         'scripts/branch-status.py when present and report what it shows that needs '
-                         'attention, including unrelated red master checks. Record stable unresolved finding IDs; '
+                         'the next round and continue waiting. Record stable unresolved finding IDs; '
                          'repetition without progress requires discussion, not more changes.')
     return 'Automatic work stops here. Read the status, reason and disposition, and report to the user.'
 

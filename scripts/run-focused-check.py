@@ -55,7 +55,7 @@ def main():
         },
     }
     # Reruns of the same script share a job name, which is how
-    # scripts/branch-status.py tells whether a later run passed. GitHub rejects
+    # scripts/dispatched_checks.py tells whether a later run passed. GitHub rejects
     # inputs the ref's workflow does not declare, so older branches get no label.
     workflow = base64.b64decode(output(
         "gh", "api", f"repos/{repo}/contents/.github/workflows/focused-check.yml?ref={revision}",
