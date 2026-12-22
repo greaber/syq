@@ -255,6 +255,8 @@ fn explicit_streams_require_inherited_standard_descriptors() {
         ),
         ("exec \"$@\" 0<&-", &["cp", "--src-fd", "0", "--as", "new"]),
         ("exec \"$@\" 1>&-", &["cp", "src/file", "--as-fd", "1"]),
+        ("exec \"$@\" 1>&-", &["cp", "--src-fd", "1", "--as", "new"]),
+        ("exec \"$@\" 0<&-", &["cp", "src/file", "--as-fd", "0"]),
         (
             "exec \"$@\" 1>&-",
             &["cp", "src/file", "--into", "dst", "--results-fd", "1"],

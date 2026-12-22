@@ -26,26 +26,29 @@ static CHECK_STDIO: extern "C" fn() = {
     check
 };
 
+fn ensure_inherited(fd: RawFd) -> Result<()> {
+    match fd {
+        0 => ensure!(!STDIN_CLOSED.load(Relaxed), "stdin is not open"),
+        1 => ensure!(!STDOUT_CLOSED.load(Relaxed), "stdout is not open"),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Check caller-owned channels before a handoff can inherit replacement fds.
 /// Mapping and ignore inputs also have callers outside the copy commands.
 pub(crate) fn check_standard_streams(args: &super::Args) -> Result<()> {
     use crate::descriptor_copy::fd::Source;
     if let Some(plan) = &args.streams.plan {
-        if matches!(plan.source, Some(Source::Descriptor(0))) {
-            ensure!(!STDIN_CLOSED.load(Relaxed), "--src-fd 0 needs open stdin");
+        if let Some(Source::Descriptor(fd)) = plan.source {
+            ensure_inherited(fd).with_context(|| format!("--src-fd {fd}"))?;
         }
-        if plan.as_fd == Some(1) {
-            ensure!(!STDOUT_CLOSED.load(Relaxed), "--as-fd 1 needs open stdout");
+        if let Some(fd) = plan.as_fd {
+            ensure_inherited(fd).with_context(|| format!("--as-fd {fd}"))?;
         }
     }
-    if matches!(
-        args.output.results,
-        Some(super::ResultsTarget::Descriptor(1))
-    ) {
-        ensure!(
-            !STDOUT_CLOSED.load(Relaxed),
-            "--results-fd 1 needs open stdout"
-        );
+    if let Some(super::ResultsTarget::Descriptor(fd)) = args.output.results {
+        ensure_inherited(fd).with_context(|| format!("--results-fd {fd}"))?;
     }
     Ok(())
 }
@@ -69,9 +72,7 @@ impl InputFd {
     /// Check every input before consuming any of them or starting helpers.
     /// F_SETFD is process-local. Do not change the caller's file status flags.
     pub(crate) fn protect(self) -> Result<()> {
-        if self.0 == libc::STDIN_FILENO {
-            ensure!(!STDIN_CLOSED.load(Relaxed), "stdin is not open");
-        }
+        ensure_inherited(self.0)?;
         let flags = unsafe { libc::fcntl(self.0, libc::F_GETFL) };
         if flags < 0 {
             bail!("descriptor is not open");
