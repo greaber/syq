@@ -91,8 +91,12 @@ def changes(judged, base, new):
 def exercised(judged):
     """Whether the situations put the change to the test at all."""
     acted = sum(entry["change"]["acted"] for entry in judged)
-    return (f"The tuner decided differently in {acted} of them." if acted else
-            "The tuner decided alike in all of them, so they say nothing about this change.")
+    if acted:
+        return f"The tuner decided differently in {acted} of them."
+    if any(entry["change"]["verdict"] != "same" for entry in judged):
+        return "The tuner decided alike in all of them."
+    return ("The tuner decided alike in all of them and none took longer or shorter, so they say "
+            "nothing about this change.")
 
 
 def standings(judged, builds):

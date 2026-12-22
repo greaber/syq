@@ -212,10 +212,14 @@ class Judging(unittest.TestCase):
             "base": [copy(("probe_proposed", 16), ("probe_accepted", 16))]}
         for after, said in (
                 # The same decisions a little later are no others.
-                (copy(("probe_proposed", 16), ("probe_accepted", 16), at=1.01), "decided alike in all"),
-                (copy(("probe_proposed", 16), ("probe_rejected", 16)), "decided differently in 1 of")):
+                (copy(("probe_proposed", 16), ("probe_accepted", 16), at=1.01), "say nothing about"),
+                (copy(("probe_proposed", 16), ("probe_rejected", 16)), "decided differently in 1 of"),
+                # Something else than the tuner made this one slower.
+                (runs["base"][0] | {"elapsed_s": 12}, "decided alike in all of them.")):
             runs["new"] = [after]
-            self.assertIn(said, report.exercised([judge.judge(situation, runs, "base", "new")]))
+            text = report.exercised([judge.judge(situation, runs, "base", "new")])
+            self.assertIn(said, text)
+            self.assertEqual("say nothing" in said, "say nothing" in text)
 
     def test_copies_that_never_end_are_never_called_no_difference(self):
         done = result(10)
