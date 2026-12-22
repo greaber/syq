@@ -1377,15 +1377,17 @@ async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
             assert_eq!(request.method(), "HEAD");
             let url = url::Url::parse(request.uri()).unwrap();
             let key = url.path().strip_prefix("/fixture/dst/").unwrap();
-            self.0.keys.lock().unwrap().push(key.to_owned());
-            let first = key == "a";
+            let mut keys = self.0.keys.lock().unwrap();
+            keys.push(key.to_owned());
+            let first = keys.len() == 1;
+            let status = if key == "a" { 403 } else { 404 };
             let checks = self.0.clone();
             HttpConnectorFuture::new(async move {
                 if first {
                     checks.release.notified().await;
                 }
                 Ok(HttpResponse::new(
-                    404.try_into().unwrap(),
+                    status.try_into().unwrap(),
                     aws_smithy_types::body::SdkBody::empty(),
                 ))
             })
@@ -1405,7 +1407,7 @@ async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
         "--into",
         "dst",
         "--dry-run",
-        "--performance-tuning",
+        "--resource-limits",
         "s3-requests=2",
     ]);
     let checks = Arc::new(Checks::default());
@@ -1450,20 +1452,31 @@ async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
         jobs.push(job);
     }
     assert_eq!(*checks.keys.lock().unwrap(), ["a"]);
+    // Both the probe and its waiter still occupy their original slots.
+    let mut extra = Box::pin(engine.tuning.requests.acquire());
+    assert!(futures_util::poll!(&mut extra).is_pending());
+    drop(extra);
     for i in 0..3 {
         decisions.store(i, ABSENT);
     }
     decisions.store(3, 7);
     checks.release.notify_one();
-    // Only b and c can skip their checks. a still gets its own answer;
-    // d is present and e is undecided.
+    // The first file's denied checksum and plain HEADs still take
+    // precedence over a contradictory listing.
+    let mut jobs = jobs.into_iter();
+    assert!(matches!(
+        jobs.next().unwrap().await,
+        Err(e) if e.downcast_ref::<crate::s3::client::RequestFailure>()
+            .is_some_and(|failure| failure.denied())
+    ));
+    // Only b and c can skip their checks. d is present and e is undecided.
     for job in jobs {
         assert!(matches!(
             job.await.unwrap(),
             super::super::Outcome::Copied(7)
         ));
     }
-    assert_eq!(*checks.keys.lock().unwrap(), ["a", "d", "e"]);
+    assert_eq!(*checks.keys.lock().unwrap(), ["a", "a", "d", "e"]);
 }
 
 #[test]
