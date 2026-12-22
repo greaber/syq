@@ -5919,6 +5919,124 @@ fn named_uploads_bound_new_sibling_directory_requests() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_uploads_create_separate_directory_runs_around_files() {
+    for (rsync, position) in [
+        (false, 0),
+        (false, 63),
+        (false, 64),
+        (false, 128),
+        (true, 64),
+    ] {
+        let t = Tmp::new();
+        let mut names: Vec<_> = (0..128).map(|i| format!("dir{i}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}/sub/file")), name.as_bytes());
+        }
+        write(&t.path("src/README"), b"new");
+        write(&t.path("dst/keep"), b"untouched");
+        names.insert(position, "README".into());
+        let mut command = if rsync {
+            let mut command = confinement_remote_command(&t, false);
+            command
+                .arg("-rt")
+                .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+                .arg(format!("fake:{}", t.s("dst")))
+                .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
+            command
+        } else {
+            named_file_push(&t, &names)
+        };
+        let out = command
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let requests = fs::read_to_string(t.path("requests")).unwrap();
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        if position == 63 {
+            assert_eq!(requests, "126\n128\n2\n");
+            assert_eq!(destination_lookup_count(&lookups), 8, "{lookups}");
+        } else {
+            assert_eq!(requests, "128\n128\n");
+            assert!(destination_lookup_count(&lookups) <= 7, "{lookups}");
+        }
+        assert_eq!(read(&t.path("dst/README")), b"new");
+        assert_eq!(read(&t.path("dst/keep")), b"untouched");
+        for i in 0..128 {
+            let name = format!("dir{i}");
+            assert_eq!(
+                read(&t.path(&format!("dst/{name}/sub/file"))),
+                name.as_bytes()
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_report_creation_failures_in_source_order() {
+    let t = Tmp::new();
+    write(&t.path("src/a/x/file"), b"first");
+    write(&t.path("src/x/file"), b"second");
+    write(&t.path("src/note"), b"later");
+    write(&t.path("dst/keep"), b"untouched");
+    let names = ["a", "x", "note"].map(String::from);
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "/x")
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "3\n");
+    let errors = stderr_of(&out);
+    let failures: Vec<_> = errors
+        .lines()
+        .filter(|line| line.contains("injected capacity failure"))
+        .collect();
+    assert_eq!(failures.len(), 3, "{errors}");
+    assert!(failures[0].contains("/dst/a/x"), "{errors}");
+    assert!(failures[1].contains("/dst/x"), "{errors}");
+    assert!(failures[2].contains("/dst/a/x"), "{errors}");
+    assert!(!t.path("dst/note").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_recheck_a_directory_run_after_an_intervening_file() {
+    let t = Tmp::new();
+    for name in ["a", "b", "c", "d"] {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    write(&t.path("src/note"), b"new");
+    write(&t.path("dst/keep"), b"untouched");
+    write(&t.path("outside/file"), b"safe");
+    let held = t.path("held");
+    let release = t.path("release");
+    let names = ["a", "b", "note", "c", "d"].map(String::from);
+    let mut child = named_file_push(&t, &names)
+        .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "/a")
+        .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &held)
+        .env("SYQ_TEST_CREATED_DIRECTORY_CONTINUE_FILE", &release)
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "first directory run");
+    std::os::unix::fs::symlink(t.path("outside"), t.path("dst/c")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("cannot replace non-directory"),
+        "{out:?}"
+    );
+    assert_eq!(read(&t.path("outside/file")), b"safe");
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "2\n1\n");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn named_uploads_recheck_existing_siblings_after_creating_the_first() {
     let t = Tmp::new();
     let names = ["new", "one", "two", "three", "four"].map(String::from);

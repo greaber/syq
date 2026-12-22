@@ -501,6 +501,8 @@ struct NewDirectories {
 /// (`Planner::create_directories`).
 struct DirectoryStream {
     queue: super::directory_stream::DirectoryQueue,
+    /// Where each additional source starts in a combined creation batch.
+    root_starts: Vec<usize>,
     /// Each new directory's creation, until it is sent.
     mkdirs: Vec<Option<Op>>,
     /// Each new directory's early metadata, sent in the same request.
@@ -2432,7 +2434,7 @@ impl Planner<'_> {
             && self.can_replay_plain()
             && self.can_create_siblings()
             && Self::replay_lookup_len(buffered.as_slice()) == buffered.len()
-            && self.independent_siblings(buffered.as_slice())
+            && self.independent_siblings(buffered.as_slice().iter())
         {
             let count = buffered.len().min(Self::MAX_NEW_ROOTS);
             self.apply_new_roots(&mut buffered, count)?;
@@ -2536,10 +2538,10 @@ impl Planner<'_> {
     /// other spellings (including Unicode normalization and short name
     /// aliases) on the ordered path. Bound the failure reply as well as
     /// the request so all the mkdirs can fit in one Apply.
-    fn independent_siblings(&self, group: &[Mapped]) -> bool {
+    fn independent_siblings<'a>(&self, mut group: impl Iterator<Item = &'a Mapped>) -> bool {
         let mut names = std::collections::HashSet::new();
         let mut reply_bytes = 0;
-        group.iter().all(|mapped| {
+        group.all(|mapped| {
             let Some((path, name, _)) = mapped.dirs.first() else {
                 return false;
             };
@@ -2572,14 +2574,16 @@ impl Planner<'_> {
         count: usize,
     ) -> Result<()> {
         let mut batch = buffered.next().unwrap();
+        let mut root_starts = Vec::new();
         for next in buffered.by_ref().take(count - 1) {
+            root_starts.push(batch.dirs.len());
             batch.dirs.extend(next.dirs);
             batch.others.extend(next.others);
         }
         if !self.destination_children_known_missing {
             batch.dir_stats = Some(vec![None; batch.dirs.len()]);
         }
-        self.apply_mapped(batch)
+        self.apply_mapped_group(batch, root_starts)
     }
 
     fn inspect_replay(&mut self, group: &[Mapped]) -> Result<Option<BatchStats>> {
@@ -2615,7 +2619,7 @@ impl Planner<'_> {
         let Some(BatchStats { dirs, others: None }) = &stats else {
             return self.replay_observed(buffered, count, stats);
         };
-        if !self.can_create_siblings() || !self.independent_siblings(group) {
+        if !self.can_create_siblings() {
             return self.replay_observed(buffered, count, stats);
         }
 
@@ -2627,7 +2631,9 @@ impl Planner<'_> {
         for mapped in group {
             let (part, tail) = rest.split_at(mapped.dirs.len());
             rest = tail;
-            let absent = part.iter().all(Option::is_none);
+            // A standalone file breaks a creation run. Replay it in order
+            // with any ready trees, never as part of a directory creation.
+            let absent = !part.is_empty() && part.iter().all(Option::is_none);
             if !absent
                 && !part.iter().all(|e| {
                     e.as_ref()
@@ -2638,6 +2644,15 @@ impl Planner<'_> {
                 return self.replay_observed(buffered, count, stats);
             }
             missing.push(absent);
+        }
+        // Keep the original mixed replay when there's nothing to combine.
+        // Check for directory aliases across the entire group, even across
+        // intervening files.
+        if (group.iter().any(|m| m.dirs.is_empty())
+            && !missing.windows(2).any(|pair| pair == [true, true]))
+            || !self.independent_siblings(group.iter().filter(|m| !m.dirs.is_empty()))
+        {
+            return self.replay_observed(buffered, count, stats);
         }
         let observed = self.dst.requests_sent();
         for run in missing.chunk_by(|a, b| a == b) {
@@ -2747,6 +2762,10 @@ impl Planner<'_> {
     /// Everything after the mapping loop: stat, create directories, filter,
     /// enqueue.
     pub(super) fn apply_mapped(&mut self, mapped: Mapped) -> Result<()> {
+        self.apply_mapped_group(mapped, Vec::new())
+    }
+
+    fn apply_mapped_group(&mut self, mapped: Mapped, root_starts: Vec<usize>) -> Result<()> {
         if self.opts.inode_preservation.xattrs {
             for entry in mapped
                 .dirs
@@ -2856,7 +2875,13 @@ impl Planner<'_> {
                 let leaves =
                     self.leaf_entries(others, other_stats, root_entry.as_ref(), dst_root)?;
                 let mut leaf_ops = LeafOps::default();
-                if !self.create_directories(&planned, dst_root, leaves, &mut leaf_ops)? {
+                if !self.create_directories(
+                    &planned,
+                    dst_root,
+                    leaves,
+                    &mut leaf_ops,
+                    root_starts,
+                )? {
                     return Ok(());
                 }
                 self.itemize_existing_directories(&planned, dst_root);
@@ -2870,6 +2895,7 @@ impl Planner<'_> {
                     dst_root,
                     Vec::new(),
                     &mut LeafOps::default(),
+                    root_starts,
                 )? {
                     return Ok(());
                 }
@@ -4058,6 +4084,7 @@ impl Planner<'_> {
         dst_root: &[u8],
         leaves: Vec<(Planned, Option<Entry>)>,
         leaf_ops: &mut LeafOps,
+        root_starts: Vec<usize>,
     ) -> Result<bool> {
         let Some(NewDirectories {
             mkdirs,
@@ -4142,8 +4169,12 @@ impl Planner<'_> {
                 .collect();
             super::directory_stream::DirectoryQueue::new(&paths, &no_replace)
         };
+        // Combined runs contain only new directories, all claimed and
+        // eligible for creation. Their indices still refer to the mkdirs.
+        debug_assert!(root_starts.is_empty() || mkdirs.len() == planned.len());
         let mut stream = DirectoryStream {
             queue,
+            root_starts,
             mkdirs: mkdirs.into_iter().map(Some).collect(),
             own_metadata,
             last_metadata,
@@ -4216,7 +4247,7 @@ impl Planner<'_> {
             } else {
                 usize::MAX
             };
-            let chosen = stream.queue.next(
+            let mut chosen = stream.queue.next(
                 growth,
                 &stream.sizes,
                 (
@@ -4233,6 +4264,13 @@ impl Planner<'_> {
                 );
                 stream.held = true;
                 break;
+            }
+            // The queue chooses parents across the whole request first.
+            // Keep that order within each tree, but put the trees back in
+            // argument order so failures (including ENOSPC) are reported
+            // in the same order as for separate requests.
+            if !stream.root_starts.is_empty() {
+                chosen.sort_by_key(|i| stream.root_starts.partition_point(|start| start <= i));
             }
             // Nothing at or beneath a directory whose no-replace creation
             // failed is created: it holds what was there.
