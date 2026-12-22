@@ -279,7 +279,7 @@ impl Planner<'_> {
                     &leaf.e,
                     destination.as_ref().unwrap(),
                 ) {
-                    report.count(&self.progress);
+                    report.count(self.progress);
                     if self.opts.verbose > 0 && !self.opts.itemize && !self.opts.rsync_creation {
                         self.progress.println(&report.line(
                             &self.opts.display_target(&leaf.dst),

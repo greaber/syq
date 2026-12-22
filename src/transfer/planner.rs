@@ -2996,7 +2996,7 @@ impl Planner<'_> {
                     self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
                     self.progress.add_unchanged_file_bytes(e.size);
                     if opts.dry_run {
-                        report.count(&self.progress);
+                        report.count(self.progress);
                         self.emit_trace(
                             "transfer_file",
                             &dst_rel,
@@ -4567,7 +4567,7 @@ impl Planner<'_> {
         for ((dst, kind, replacement), error) in entries.into_iter().zip(errors) {
             match (error, replacement) {
                 (None, Some(replacement)) => {
-                    replacement.report.settled(self.opts, &self.progress, || {
+                    replacement.report.settled(self.opts, self.progress, || {
                         self.opts.display_target(&replacement.dst)
                     });
                     let Replacement {
@@ -6844,7 +6844,7 @@ impl Planner<'_> {
                     if !aborted {
                         if let Some(report) = self.dry_run_changes.metadata_directories.remove(path)
                         {
-                            report.settled(self.opts, &self.progress, || {
+                            report.settled(self.opts, self.progress, || {
                                 self.opts.display_directory(path)
                             });
                         }
