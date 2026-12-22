@@ -2843,7 +2843,7 @@ fn s3_prefix_discovery_overlaps_reads_and_checks_both_results() {
     }
 }
 #[test]
-fn s3_first_range_supplies_metadata_without_serializing_the_remaining_ranges() {
+fn s3_named_multipart_download_starts_every_range_at_once() {
     let server = Server::start("initial-range-overlap");
     let temp = crate::test_support::tempdir().unwrap();
     let output = server.cp(
