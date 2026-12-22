@@ -744,8 +744,12 @@ impl State {
     /// Account for the time of a request sent at `started` that is given up.
     /// Its bytes count once they are there.
     fn given_up(&mut self, now: Instant, started: Instant) {
-        let window = self.control.as_mut().map(|control| &mut control.window);
-        if let Some((start, window)) = window.and_then(|window| Some((window.start?, window))) {
+        let Some(control) = &mut self.control else {
+            return;
+        };
+        let window = &mut control.window;
+        // As for one that finished, it belongs before a window that starts now.
+        if let Some(start) = window.start.filter(|start| *start != now) {
             let took = |from| now.saturating_duration_since(from).as_secs_f64();
             window.covered += took(started.max(start));
             window.responses += took(started);

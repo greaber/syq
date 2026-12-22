@@ -381,19 +381,20 @@ async fn only_the_end_of_an_overdue_body_makes_an_upload_go_again() {
     copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
     let permit = copy.budget.acquire().await;
     let calls = std::cell::Cell::new(0);
+    let overdue = || {
+        let mut state = copy.budget.state.lock().unwrap();
+        let moving = state.overdue.moving[0].clone();
+        assert!(state.overdue.send_again(&moving, 1.0));
+    };
     let upload = |first: fn() -> Sent| {
         calls.set(0);
-        let (copy, calls) = (&copy, &calls);
+        let (overdue, calls) = (&overdue, &calls);
         permit.upload(8 * MIB, move |report| async move {
             calls.set(calls.get() + 1);
             if calls.get() > 1 {
                 return Ok(Ok(calls.get()));
             }
-            {
-                let mut state = copy.budget.state.lock().unwrap();
-                let moving = state.overdue.moving[0].clone();
-                assert!(state.overdue.send_again(&moving, 1.0));
-            }
+            overdue();
             let mut body = report.on(vec![0; 8 << 20].into()).into_inner();
             let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
             let frame = http_body::Body::poll_frame(Pin::new(&mut body), &mut cx);
@@ -408,6 +409,23 @@ async fn only_the_end_of_an_overdue_body_makes_an_upload_go_again() {
     assert_eq!(calls.get(), 1);
     let result = upload(|| anyhow::bail!("the file changed"));
     assert!(result.await.is_err() && calls.get() == 1);
+    // Or while the request waited, which is then woken for both at once.
+    calls.set(0);
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let answered = std::cell::RefCell::new(Some(answered));
+    let result = permit.upload(8 * MIB, |_report| async {
+        calls.set(calls.get() + 1);
+        let Some(answered) = answered.take() else {
+            return Ok(Ok(calls.get()));
+        };
+        answered.await.unwrap();
+        Sent::Ok(Err(SdkError::service_error((), ())))
+    });
+    let (result, ()) = futures_util::join!(result, async {
+        overdue();
+        answer.send(()).unwrap();
+    });
+    assert!(result.unwrap().is_err() && calls.get() == 1);
 }
 
 /// A service that refuses a request may say how long to wait. That holds even if
@@ -545,6 +563,24 @@ async fn the_time_of_one_that_goes_again_counts() {
     assert!((responses - 6.0).abs() < 0.1, "{responses}");
     let credit = super::super::REQUEST_CREDIT;
     assert_eq!((completed, work), (2, 8 * MIB + 2 * credit));
+}
+
+/// One that was sent long before a measurement does not count if it goes again
+/// just as that starts.
+#[tokio::test(start_paused = true)]
+async fn one_from_before_a_measurement_does_not_count() {
+    let mut copy = Fixture::new(16, 1000 * MIB);
+    for _ in 0..16 {
+        copy.send(false, 8 * MIB, MIB / 8).await;
+    }
+    copy.budget.set_limit(15);
+    copy.run(20.0).await;
+    assert!(copy.requests[3].permit.go_again().now_or_never().is_none());
+    let state = copy.budget.state.lock().unwrap();
+    let window = &state.control.as_ref().unwrap().window;
+    let counted = (window.start.is_some(), window.responses);
+    drop(state);
+    assert_eq!(counted, (true, 0.0));
 }
 
 /// It may be the one that a measurement waits for, but it says nothing about how

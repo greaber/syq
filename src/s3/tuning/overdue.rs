@@ -451,8 +451,8 @@ impl Permit {
         loop {
             let attempt = self.attempt(true, length, 0);
             tokio::select! {
+                // An answer that is there comes first.
                 biased;
-                () = attempt.overdue() => {}
                 result = send(attempt.report()) => match result {
                     // The connection was first to find that it is overdue.
                     Ok(Err(error)) if attempt.is_cut() && error.raw_response().is_none() => {}
@@ -461,7 +461,8 @@ impl Permit {
                         return result;
                     }
                     _ => return result,
-                }
+                },
+                () = attempt.overdue() => {}
             }
             drop(attempt);
             self.go_again().await;
@@ -490,13 +491,16 @@ impl Permit {
             }
             state.given_up(now, place.since);
             state.refused += 1;
-            place.status = Status::Refused { early: false };
+            place.status = Status::Waiting;
             place.shared = None;
-            if state.pressure.is_none() && state.limit > FEW {
+            drop(place);
+            state.due.push_back(turn.clone());
+            let before = state.limit;
+            if state.pressure.is_none() && before > FEW {
                 state.limit -= 1;
             }
+            turn.budget.publish(&mut state, before, now);
         }
-        turn.budget.line_up(turn, true);
         turn.granted.notified().await;
         drop(in_line);
         turn.enter_shared().await;
