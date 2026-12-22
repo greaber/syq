@@ -138,9 +138,6 @@ pub trait WorkSource: Send + Sync {
     fn take_batch_start(&self, _active: usize) -> usize {
         0
     }
-    fn take_initial_batch_publication(&self) -> bool {
-        false
-    }
     fn needs_worker_capacity(&self) -> bool;
     fn abort(&self);
 }
@@ -645,6 +642,7 @@ pub struct Policy {
     tick: usize,
     wall_clock: bool,
     last_observation: Option<(usize, f64)>,
+    empty_start: bool,
     // Compare each indicator against the cleanest recent window for that
     // indicator. RTT, marks and loss need not reach their minima together.
     congestion_windows: VecDeque<(usize, CongestionSignal)>,
@@ -685,6 +683,7 @@ impl Policy {
             tick: 0,
             wall_clock: false,
             last_observation: None,
+            empty_start: false,
             congestion_windows: VecDeque::new(),
             last_congestion_rejection: None,
             comparisons: 0,
@@ -1211,6 +1210,7 @@ impl Policy {
         self.record(self.n, score);
         match self.state {
             State::Initial => {
+                self.empty_start |= score == 0.0 && self.n < self.max;
                 if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
                     self.begin(Direction::Down, score, congestion);
                 }
@@ -1743,6 +1743,10 @@ pub trait Meter: Send + Sync {
     }
     fn bytes(&self) -> u64;
     fn files(&self) -> u64;
+    /// Sample counters together with any slow startup publication since the last sample.
+    fn take_tuning_sample(&self) -> ((u64, u64), bool) {
+        ((self.bytes(), self.files()), false)
+    }
     fn set_active(&self, n: usize);
     /// Allow a shorter first measurement on an SSH transfer only when no
     /// part of it uses TCP data sockets. Mixed routes still need an ordinary
@@ -1780,7 +1784,7 @@ impl Observations {
         meter.reset_congestion();
         Self {
             start: Instant::now(),
-            last: (meter.bytes(), meter.files()),
+            last: meter.take_tuning_sample().0,
             supplied: gate.measurement_ready(active)
                 && sched.tuning_work(active, 0, FILE_CREDIT).parallel,
             last_rate: None,
@@ -1803,11 +1807,19 @@ impl Observations {
             return None;
         }
         let active = policy.active();
-        let initial_batch = matches!(policy.state, State::Initial)
-            && active < policy.max
-            && sched.take_initial_batch_publication()
-            && policy.last_observation == Some((active, 0.0));
-        let now = (meter.bytes(), meter.files());
+        let (now, published) = meter.take_tuning_sample();
+        // A straggler can report an entire original group even after a clean
+        // baseline. Never attribute that burst to the additional workers.
+        let initial_batch = published
+            && policy.empty_start
+            && matches!(
+                policy.state,
+                State::Initial
+                    | State::Explore {
+                        direction: Direction::Up,
+                        ..
+                    }
+            );
         let work = sched.tuning_work(active, 0, FILE_CREDIT);
         let settled = gate.measurement_ready(active);
         let supplied = work.parallel && settled;

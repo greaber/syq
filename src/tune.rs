@@ -54,10 +54,6 @@ impl WorkSource for Sched {
         Sched::take_batch_start(self, active)
     }
 
-    fn take_initial_batch_publication(&self) -> bool {
-        Sched::take_initial_batch_publication(self)
-    }
-
     fn needs_worker_capacity(&self) -> bool {
         Sched::needs_worker_capacity(self)
     }
@@ -255,12 +251,13 @@ mod integration_tests {
     }
 
     #[test]
-    fn initial_receipts_restart_only_an_empty_growth_baseline() {
+    fn late_startup_receipts_cannot_win_a_probe_after_an_empty_start() {
         struct Publications {
             history: history::Recorder,
             sched: Arc<Sched>,
             reads: AtomicUsize,
             receipts: bool,
+            empty: bool,
         }
         impl Meter for Publications {
             fn history(&self) -> Option<history::Recorder> {
@@ -271,23 +268,31 @@ mod integration_tests {
                 0
             }
             fn files(&self) -> u64 {
+                194
+            }
+            fn take_tuning_sample(&self) -> ((u64, u64), bool) {
                 let reading = self.reads.fetch_add(1, Relaxed);
-                if self.receipts && matches!(reading, 2 | 3 | 7) {
-                    self.sched.note_initial_batch_publication();
-                }
-                if reading >= 9 {
+                if reading >= 10 {
                     self.sched.abort();
                 }
-                match reading {
-                    0..=2 => 0,
+                let files = match reading {
+                    0 => 0,
+                    1 | 2 => u64::from(!self.empty),
                     3 => 32,
                     4 | 5 => 64,
-                    _ => 66,
-                }
+                    6 | 7 => 66,
+                    _ => 194,
+                };
+                ((0, files), self.receipts && matches!(reading, 3 | 4 | 8))
             }
         }
 
-        for (receipts, max) in [(true, 2), (false, 2), (true, 1)] {
+        for (receipts, max, empty) in [
+            (true, 2, true),
+            (false, 2, true),
+            (true, 1, true),
+            (true, 2, false),
+        ] {
             let temp = crate::test_support::tempdir().unwrap();
             let path = temp.path().join("history.sqlite");
             let history = history::Recorder::open_for_test(&path);
@@ -306,6 +311,7 @@ mod integration_tests {
                 sched: sched.clone(),
                 reads: Default::default(),
                 receipts,
+                empty,
             });
             let policy = run_with_interval(
                 Policy::new(1, 1, max).with_transport(TransportProfile::Local),
@@ -322,8 +328,8 @@ mod integration_tests {
                 .iter()
                 .filter(|event| event["data"]["disposition"] == "initial_batch_published")
                 .count();
-            if receipts && max > 1 {
-                assert_eq!(skipped, 2);
+            if receipts && max > 1 && empty {
+                assert_eq!(skipped, 3);
                 let scores: Vec<_> = events
                     .iter()
                     .filter(|event| event["kind"] == "sequential_evidence")
@@ -333,6 +339,7 @@ mod integration_tests {
                 let activity =
                     scores[1]["rate"].as_f64().unwrap() * scores[1]["seconds"].as_f64().unwrap();
                 assert!((activity - 2.0 * FILE_CREDIT as f64).abs() < 0.01);
+                assert_eq!(scores[2]["rate"], 0.0);
                 assert_eq!(policy.history, [1, 2]);
                 assert_eq!(policy.n, 1);
             } else {

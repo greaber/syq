@@ -2705,7 +2705,8 @@ fn small_batch_reports_acknowledged_bytes_and_rolls_back_uncertain_credit() {
 
 #[test]
 fn only_successful_initial_batch_receipts_signal_the_tuner() {
-    for rejected in [false, true] {
+    use crate::tune::Meter;
+    for (early, rejected) in [(true, false), (true, true), (false, false), (false, true)] {
         let sched = Arc::new(Sched::new(512, 8192));
         sched.scan_done();
         sched.set_batch_start(1);
@@ -2718,7 +2719,6 @@ fn only_successful_initial_batch_receipts_signal_the_tuner() {
                 };
                 assert_eq!(source_sched.take_batch_start(1), 0);
                 assert!(source_sched.slow_batch_reads());
-                assert!(!source_sched.take_initial_batch_publication());
                 Response::SmallBlocks(
                     reads
                         .iter()
@@ -2737,7 +2737,8 @@ fn only_successful_initial_batch_receipts_signal_the_tuner() {
         }));
         let dst = Arc::new(Mutex::new(PipelineState {
             auto_small_size: Some(8),
-            immediate_batch_receipts: Some(Arc::new(crate::conn::BatchReceipts::default())),
+            immediate_batch_receipts: early
+                .then(|| Arc::new(crate::conn::BatchReceipts::default())),
             reject_small_puts: rejected,
             ..Default::default()
         }));
@@ -2750,8 +2751,8 @@ fn only_successful_initial_batch_receipts_signal_the_tuner() {
                 .transfer_small_batches(&jobs, |_| group.take(), &mut results)
                 .unwrap();
             assert_eq!(results[0].as_ref().unwrap().is_ok(), !rejected);
-            assert_eq!(sched.take_initial_batch_publication(), initial && !rejected);
-            assert!(!sched.take_initial_batch_publication());
+            assert_eq!(worker.progress.take_tuning_sample().1, initial && !rejected);
+            assert!(!worker.progress.take_tuning_sample().1);
         }
     }
 }

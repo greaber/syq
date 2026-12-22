@@ -18,7 +18,8 @@ pub(crate) struct BatchReceipts {
 }
 struct Active {
     progress: Arc<Progress>,
-    pending: VecDeque<Vec<u64>>,
+    next_initial: bool,
+    pending: VecDeque<(Vec<u64>, bool)>,
     received: VecDeque<(u64, u64, Instant)>,
 }
 
@@ -34,6 +35,7 @@ impl BatchReceipts {
         anyhow::ensure!(active.is_none(), "batch progress already active");
         *active = Some(Active {
             progress,
+            next_initial: false,
             pending: VecDeque::new(),
             received: VecDeque::new(),
         });
@@ -51,9 +53,10 @@ impl BatchReceipts {
                 anyhow::bail!("only batch writes are valid while batch progress is active");
             };
             // Register before writing: a fast helper may reply before send returns.
+            let sizes = puts.iter().map(|put| put.data.len() as u64).collect();
             active
                 .pending
-                .push_back(puts.iter().map(|put| put.data.len() as u64).collect());
+                .push_back((sizes, std::mem::take(&mut active.next_initial)));
         }
         Ok(())
     }
@@ -72,7 +75,7 @@ impl BatchReceipts {
         if matches!(response, Response::Ok) {
             return;
         }
-        let Some(sizes) = active.pending.pop_front() else {
+        let Some((sizes, initial)) = active.pending.pop_front() else {
             return;
         };
         let credit = match response {
@@ -86,8 +89,9 @@ impl BatchReceipts {
             // which reports the error. They do not earn any progress credit.
             _ => (0, 0),
         };
-        active.progress.add_bytes(credit.0);
-        active.progress.add_tuning_files(credit.1);
+        active
+            .progress
+            .credit_small_batch(credit.0, credit.1, initial);
         active
             .received
             .push_back((credit.0, credit.1, Instant::now()));
@@ -103,6 +107,14 @@ fn totals(sizes: &[u64], success: impl Iterator<Item = bool>) -> (u64, u64) {
         })
 }
 impl BatchProgress {
+    pub(crate) fn mark_next_initial(&self) {
+        let mut active = self.0.active.lock().unwrap();
+        active
+            .as_mut()
+            .expect("batch progress scope active")
+            .next_initial = true;
+    }
+
     /// Number of oldest queued writes whose replies have arrived. They still
     /// need normal validation and consumption, but are no longer outstanding.
     pub(crate) fn received_count(&self) -> usize {
@@ -174,6 +186,29 @@ pub(super) fn test_request(sizes: &[usize]) -> Request {
 mod tests {
     use super::*;
     use crate::tune::Meter;
+
+    #[test]
+    fn initial_credit_and_marker_arrive_together_before_consumption() {
+        let receipts = Arc::new(BatchReceipts::default());
+        let progress = Progress::new(false, false, None);
+        let scope = receipts.begin(progress.clone()).unwrap();
+        receipts.request(&test_request(&[16])).unwrap();
+        scope.mark_next_initial();
+        receipts.request(&test_request(&[32])).unwrap();
+        receipts.request(&test_request(&[64])).unwrap();
+        let success = Response::PublishedBatch(vec![Ok(None)]);
+        assert_eq!(progress.take_tuning_sample(), ((0, 0), false));
+        receipts.response(&success);
+        assert_eq!(progress.take_tuning_sample(), ((16, 1), false));
+        receipts.response(&success);
+        assert_eq!(progress.take_tuning_sample(), ((48, 2), true));
+        receipts.response(&success);
+        assert_eq!(progress.take_tuning_sample(), ((112, 3), false));
+        for _ in 0..3 {
+            scope.consume().unwrap();
+        }
+        assert_eq!(progress.take_tuning_sample(), ((112, 3), false));
+    }
 
     #[test]
     fn receipts_credit_only_valid_successes_including_empty_files() {
