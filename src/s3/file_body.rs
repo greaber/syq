@@ -165,6 +165,11 @@ impl Opened {
         }
         self.source.check(&self.file)
     }
+    /// Read the first chunk of a range, so that the body that sends the range
+    /// finds it in memory. That body reads it again, and reports any failure.
+    pub fn read_ahead(&self, offset: u64, length: u64) {
+        let _ = self.scan(offset, length.min(CHUNK as u64), || Ok(()), |_| ());
+    }
     /// The Content-MD5 of `length` bytes from `offset`.
     pub fn md5(
         &self,

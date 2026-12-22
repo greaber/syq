@@ -92,7 +92,8 @@ One object usually has at most 64 parts in progress. When only one to three
 large objects are being copied, they share up to 256 requests instead, as long
 as more requests keep making the copy faster. That can take a few hundred
 megabytes more memory. On Linux, syq allows the extra requests only within
-about an eighth of the available memory. Use
+about an eighth of the available memory. Uploads have fewer parts in progress
+while their files come from storage too slow to supply them all. Use
 `--resource-limits s3-parts-per-object=N` for a lower limit.
 
 On low-latency links, syq can split a single download between 64 and

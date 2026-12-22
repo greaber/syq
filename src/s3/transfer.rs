@@ -214,6 +214,8 @@ pub(super) struct Engine {
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
     tuning: super::tuning::Tuning,
+    /// Turns for the parts of uploads to read their files.
+    supply: super::supply::Supply,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     cancel_wake: tokio::sync::Notify,
     uploads: Arc<super::cancel::Cancellation>,
@@ -556,6 +558,7 @@ impl Engine {
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Arc::new(Self {
             tuning,
+            supply: Default::default(),
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_wake: tokio::sync::Notify::new(),
             uploads,
@@ -1234,16 +1237,22 @@ impl Engine {
             return Ok(());
         };
         let start = limit.reserve(std::time::Instant::now(), n);
+        self.unless_cancelled(tokio::time::sleep_until(start.into()))
+            .await
+    }
+    /// Wait for `work`, but no longer once the copy is cancelled.
+    async fn unless_cancelled<T>(&self, work: impl std::future::Future<Output = T>) -> Result<T> {
         let cancelled = self.cancel_wake.notified();
         tokio::pin!(cancelled);
         // Register before checking the flag so a concurrent signal cannot be lost.
         cancelled.as_mut().enable();
         self.check_cancelled()?;
-        tokio::select! {
-            _ = &mut cancelled => {},
-            _ = tokio::time::sleep_until(start.into()) => {},
-        }
-        self.check_cancelled()
+        let done = tokio::select! {
+            _ = &mut cancelled => bail!("S3 copy cancelled"),
+            done = work => done,
+        };
+        self.check_cancelled()?;
+        Ok(done)
     }
     fn identity(&self, key: &str, extra: &str) -> Vec<u8> {
         let mut hash = blake3::Hasher::new();
@@ -2343,7 +2352,10 @@ impl Engine {
                                     .build());
                             }
                         }
-                        let _turn = sending.acquire().await?;
+                        let _sending = sending.acquire().await?;
+                        let _turn = self
+                            .supply(payload.as_ref(), source, (offset, length), failed)
+                            .await?;
                         let mut slot = self.tuning.requests.acquire().await;
                         if failed.load(Relaxed) {
                             // The failure is already among the results.
@@ -2520,18 +2532,40 @@ impl Engine {
         failed: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<String> {
         static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PART_CHECKS);
-        let turn = CHECKS.acquire().await?;
+        let check = CHECKS.acquire().await?;
+        let _turn = self
+            .supply(payload, source, (offset, length), failed)
+            .await?;
         let go_on = self.go_on(Some(failed));
-        go_on()?;
         let Payload::File(opened) = request_payload(payload, source).await? else {
             bail!("a file sent in parts is not held in memory");
         };
         tokio::task::spawn_blocking(move || {
             // The read goes on if the copy no longer waits for it.
-            let _turn = turn;
+            let _check = check;
             opened.blake3(offset, length, go_on)
         })
         .await?
+    }
+    /// Wait for a turn to read a part of a file for an upload, unless that has
+    /// `failed` or the copy is cancelled meanwhile.
+    async fn supply(
+        &self,
+        payload: Option<&Payload>,
+        source: &Source,
+        (offset, length): (u64, u64),
+        failed: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        let go_on = self.go_on(Some(failed));
+        let read = async {
+            go_on()?;
+            if let Payload::File(opened) = request_payload(payload, source).await? {
+                tokio::task::spawn_blocking(move || opened.read_ahead(offset, length)).await?;
+            }
+            Ok(())
+        };
+        let turn = self.supply.turn(read, || self.tuning.request_limit());
+        self.unless_cancelled(turn).await?
     }
     async fn abort_unrecorded_preparation(&self, prepared: &PreparedUpload) {
         if let Some(update) = &prepared.metadata_update {
@@ -5040,8 +5074,8 @@ async fn open_source(
     })
     .await?
 }
-/// An unretained file is open only while its request holds a slot, or one of
-/// `PART_CHECKS` reads it.
+/// An unretained file is open only while its request holds a slot, one of
+/// `PART_CHECKS` reads it, or a part takes its turn in [`super::supply`].
 async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<Payload> {
     match payload {
         Some(payload) => Ok(payload.clone()),
@@ -5461,6 +5495,7 @@ mod tests {
             destination_unordered: Default::default(),
             checkpoints: Default::default(),
             checkpoints_left: Default::default(),
+            supply: Default::default(),
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),
