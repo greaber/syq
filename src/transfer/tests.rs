@@ -3321,6 +3321,7 @@ fn single_ssh_updates_only_reserve_work_for_downloads_that_can_share_it() {
         (true, 64, 8, 2, true, false),
         (true, 68, 8, 2, false, true),
         (true, 80, 8, 2, false, true),
+        (true, 96, 2, 2, false, false),
         (true, 96, 8, 8, false, false),
         (true, 128, 8, 8, false, false),
     ] {
@@ -3332,7 +3333,10 @@ fn single_ssh_updates_only_reserve_work_for_downloads_that_can_share_it() {
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         opts.src_remote = download;
         opts.dst_remote = !download;
-        assert_eq!(opts.ssh_update_workers(&sched, limit, size), initial);
+        assert_eq!(
+            opts.ssh_update_workers(&sched, limit, size),
+            (initial, split_patch || reserved)
+        );
         assert_eq!(opts.ssh_channels.split_download.load(Relaxed), split_patch);
         assert!(matches!(sched.next(), Item::File(0)));
         let first = sched.ranges_ready(0, vec![(0, size)]).unwrap();
@@ -3359,7 +3363,7 @@ fn single_ssh_update_defers_the_spare_until_a_partial_exposes_ranges() {
     let opts = Arc::get_mut(&mut worker.opts).unwrap();
     opts.src_remote = false;
     opts.dst_remote = true;
-    assert_eq!(opts.ssh_update_workers(&sched, 8, 3 * block), 1);
+    assert_eq!(opts.ssh_update_workers(&sched, 8, 3 * block), (1, false));
     assert!(!sched.needs_worker_capacity());
     assert!(matches!(sched.next(), Item::File(0)));
     assert!(!sched.needs_worker_capacity());

@@ -115,8 +115,12 @@ Filesystem listings have no tuning keys.
 ## Remembered connection counts
 
 Syq can use [tuning history](#inspect-tuning-history) from similar
-filesystem copies to choose a starting worker count. It keeps adjusting
-during the copy. `--resource-limits workers=N` caps the count, while
+filesystem copies to choose a starting worker count. It usually keeps
+adjusting during the copy. When syq reserves two shares for a single SSH
+download into an existing destination, it skips testing other worker
+counts and leaves that copy out of future recommendations.
+
+`--resource-limits workers=N` caps the count, while
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
 history off, set `SYQ_TUNING_CACHE` to an empty value.
 

@@ -1644,6 +1644,45 @@ fn single_ssh_download_shares_whole_files_but_keeps_matching_blocks() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn single_ssh_download_does_not_probe_away_a_share() {
+    // A failed copy always keeps its diagnostic timeline, even if it is too
+    // short for a rate measurement. Check the real driver's probe bounds.
+    for size in [48, 80] {
+        let t = Tmp::new();
+        let data = vec![7; size << 20];
+        write(&t.path("src/file"), &data);
+        write(&t.path("dst/other"), b"keep");
+        let out = compat_command()
+            .arg("-e")
+            .arg(fake_rsh(&t))
+            .arg("--rsync-path")
+            .arg(env!("CARGO_BIN_EXE_syq"))
+            .args(["-rt", "--syq-no-tcp", "--no-progress"])
+            .arg(format!("host:{}/", t.s("src")))
+            .arg(t.path("dst"))
+            .env("SYQ_TUNING_CACHE", t.path("tuning.json"))
+            .env("SYQ_TUNING_HISTORY", t.path("history.sqlite"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("SYQ_TEST_FAIL_READ_RANGE_NAME", "file")
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(23), "{out:?}");
+        assert!(stderr_of(&out).contains("test read-range failure"));
+        let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
+        let bounds: (u32, u32) = db.query_row(
+            "SELECT json_extract(data,'$.data.policy.min'), json_extract(data,'$.data.policy.max')
+             FROM events WHERE json_extract(data,'$.kind')='policy_start'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(bounds, (2, 2), "{size} MiB");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn single_ssh_download_rechecks_before_publishing_or_retrying() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use Target::*;
