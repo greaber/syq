@@ -486,6 +486,87 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
 }
 
 #[test]
+fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
+    const MIB: u64 = 1 << 20;
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(1));
+    let part = |size, saved| engine.download_part_size(size, true, saved);
+    assert_eq!(part(64 * MIB, None), 64 * MIB);
+    assert_eq!(part(64 * MIB + 1, None), 17 * MIB);
+    assert_eq!(part(128 * MIB, None), 32 * MIB);
+    assert_eq!(part(192 * MIB + 1, None), 49 * MIB);
+    assert_eq!(part(256 * MIB, None), 64 * MIB);
+    assert_eq!(part(1024 * MIB, None), 64 * MIB);
+    assert_eq!(part(640_001 * MIB, None), 65 * MIB);
+    for saved in [8, 16, 32, 64] {
+        assert_eq!(part(128 * MIB, Some(saved * MIB)), saved * MIB);
+    }
+    assert_eq!(part(128 * MIB, Some(29 * MIB)), 32 * MIB);
+    assert_eq!(
+        engine.download_part_size(128 * MIB, false, Some(32 * MIB)),
+        32 * MIB
+    );
+    assert_eq!(engine.download_part_size(128 * MIB, false, None), 64 * MIB);
+    let explicit = planning_engine(&["--performance-tuning=s3-part-size=9M"]);
+    assert_eq!(
+        explicit.download_part_size(128 * MIB, false, Some(32 * MIB)),
+        9 * MIB
+    );
+}
+
+#[test]
+fn local_download_growth_respects_part_settings_and_resource_limits() {
+    const SIZE: u64 = 1 << 30;
+    for (flags, limit) in [
+        (&[][..], Some(16)),
+        (&["--resource-limits=s3-requests=6"][..], Some(6)),
+        (&["--resource-limits=s3-parts-per-object=7"][..], Some(7)),
+        (&["--performance-tuning=s3-requests=3"][..], None),
+        (&["--resource-limits=s3-parts-per-object=2"][..], None),
+        (&["--performance-tuning=s3-parts-per-object=7"][..], None),
+        (&["--performance-tuning=s3-part-size=64M"][..], None),
+    ] {
+        let engine = planning_engine(flags);
+        engine.object_workers(std::iter::once(SIZE)).unwrap();
+        engine.tuning.observe_control(Duration::from_millis(10));
+        assert_eq!(engine.local_download_limit(SIZE, 256 << 20), None);
+        engine.tuning.observe_control(Duration::from_millis(1));
+        assert_eq!(engine.local_download_limit(SIZE, 128 << 20), None);
+        assert_eq!(engine.local_download_limit(64 << 20, u64::MAX), None);
+        assert_eq!(
+            engine.local_download_limit(SIZE, 256 << 20),
+            limit,
+            "{flags:?}"
+        );
+    }
+    let mut paced = planning_engine(&[]);
+    paced.tuning.observe_control(Duration::from_millis(1));
+    paced.bandwidth = Some(crate::bwlimit::BandwidthLimit::new(1 << 20));
+    assert_eq!(paced.local_download_limit(SIZE, u64::MAX), None);
+}
+
+#[tokio::test]
+async fn local_ranges_need_two_slow_bodies_and_respect_the_ceiling() {
+    let ramp = Arc::new(RangeRamp::new(7));
+    let mut active = Vec::new();
+    for index in 0..4 {
+        active.push(RangeRamp::admit(Some(ramp.clone()), index).await);
+    }
+    let next = RangeRamp::admit(Some(ramp.clone()), 4);
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    ramp.probe(Duration::from_millis(49));
+    ramp.probe(Duration::from_millis(50));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    ramp.probe(Duration::from_millis(70));
+    active.push(next.await);
+    ramp.probe(Duration::from_millis(100));
+    assert_eq!(ramp.slots.available_permits(), 2);
+    drop(active);
+    assert_eq!(ramp.slots.available_permits(), 7);
+}
+
+#[test]
 fn distant_downloads_pair_only_automatic_ranges_with_room_for_parallel_requests() {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;

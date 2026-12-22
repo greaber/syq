@@ -88,6 +88,12 @@ requests at once and reduce how much data a failed request has to resend.
 Part size grows when needed to stay within S3's limit of 10,000 parts per
 upload. See [Retries](object-storage.md#retries).
 
+On low-latency links, syq can split a single download over 64 MiB into
+four balanced ranges. For larger objects it can start more reads if the
+first few spend much of their time waiting for data. This can use more
+memory and issue more GET requests. Use `--resource-limits s3-parts-per-object=N`
+to cap simultaneous reads.
+
 On high-latency links, automatic sizing can combine two 8 MiB parts in one
 request for downloads of 4 GiB or more. A retry can then transfer up to
 16 MiB, but a resumed download can still reuse either 8 MiB part independently.

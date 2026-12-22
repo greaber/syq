@@ -416,6 +416,7 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
             None,
             Some((algorithm, part as u64)),
             Some(&mut tree),
+            None,
         )
         .await
         .unwrap();
@@ -430,6 +431,59 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
         subtrees::merge(&tree.finish(), object.size),
         algorithm.hash(&bytes)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_consistently_slow_bodies_enable_the_second_increase() {
+    let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
+    let ramp = RangeRamp::new(16);
+    let object = Object {
+        key: "object".into(),
+        size: 20 << 20,
+        etag: "\"fixture-v1\"".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    let chunk = bytes::Bytes::from(vec![b'x'; 1 << 20]);
+    // Slow down one of four after the first sample by splitting the
+    // remaining chunks. That body's vote must not count twice.
+    for (ms, split, slots) in [
+        (1, false, 4),
+        (10, true, 4),
+        (10, false, 8),
+        (10, false, 16),
+    ] {
+        let delay = Duration::from_millis(ms);
+        let mut chunks = VecDeque::from(vec![chunk.clone(); 8]);
+        if split {
+            chunks.extend(std::iter::repeat_n(chunk.slice(..1 << 19), 24));
+        } else {
+            chunks.extend(std::iter::repeat_n(chunk.clone(), 12));
+        }
+        let body = Body {
+            chunks,
+            delay,
+            ready: Box::pin(tokio::time::sleep(delay)),
+            dropped: None,
+        };
+        engine
+            .download_fast_range_into(
+                &object,
+                DownloadSink::Memory(&mut Vec::new()),
+                0,
+                object.size,
+                Some(ByteStream::new(SdkBody::from_body_1_x(body))),
+                None,
+                None,
+                None,
+                Some(&ramp),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ramp.slots.available_permits(), slots);
+    }
 }
 
 #[tokio::test(start_paused = true)]
