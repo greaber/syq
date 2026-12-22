@@ -331,6 +331,10 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
             && !args.route.auth_from_explicit),
         "SSH connection options require an SSH endpoint"
     );
+    validate_listing_endpoint(name, &left.args, left.args.native.source_cwd.as_deref())?;
+    if let Operation::Pair(right) = &operation {
+        validate_listing_endpoint(name, &right.args, None)?;
+    }
     left.args.selection.ignore_lines = native_ignore_lines(
         &c.ignore,
         &c.ignore_from,

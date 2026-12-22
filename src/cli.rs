@@ -6,7 +6,7 @@ use crate::mapping::MappingInput;
 use crate::proto::OperatorSymlinkPolicy;
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
-pub(crate) use input_fd::{check_standard_streams, InputFd};
+pub(crate) use input_fd::{check_standard_streams, preserve_closed_stdio_on_exec, InputFd};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -642,8 +642,8 @@ impl Args {
             "rm" => parse_native(&argv[1..], Interface::NativeRm),
             "clean-partials" => parse_clean_partials(&argv[1..]),
             "map" => parse_native(&argv[1..], Interface::NativeMap),
-            "find" => parse_native_find(&argv[1..], false),
-            "ls" => parse_native_find(&argv[1..], true),
+            "find" => return parse_native_find(&argv[1..], false),
+            "ls" => return parse_native_find(&argv[1..], true),
             "--help" | "-h" | "--help-all" => {
                 print_root_help(command == "--help-all");
                 crate::output::exit(0);
@@ -1287,6 +1287,14 @@ fn ordered_ignore_inputs(
     }
     items.sort_by_key(|(index, _)| *index);
     Ok(items.into_iter().map(|(_, item)| item).collect())
+}
+
+fn validate_listing_endpoint(command: &str, args: &Args, base: Option<&[u8]>) -> Result<()> {
+    reject_receiving_names(command, args)?;
+    if let Some(path) = base.filter(|_| args.storage.options.is_none()) {
+        crate::proto::SourceRootBase::validate_path(path)?;
+    }
+    Ok(())
 }
 
 /// Listing and comparison commands call this only after validating their
@@ -3666,13 +3674,6 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
         include: (!parsed.include.is_empty()).then_some(parsed.include),
     };
     options.check_fields(s3.is_some())?;
-    options.ignore = native_ignore_lines(
-        &parsed.ignore,
-        &parsed.ignore_from,
-        &parsed.ignore_from_fd,
-        &matches,
-        follow,
-    )?;
     let mut args = native_engine_defaults();
     args.native.interface = Interface::NativeFind;
     args.pscope = parsed.pscope;
@@ -3692,6 +3693,18 @@ fn parse_native_find(argv: &[OsString], ls: bool) -> Result<Args> {
     args.storage.options = s3;
     args.transfer.tuning_options = tuning;
     args.native.follow = follow;
+    validate_listing_endpoint(
+        if ls { "ls" } else { "find" },
+        &args,
+        options.root.as_deref().or(options.cwd.as_deref()),
+    )?;
+    options.ignore = native_ignore_lines(
+        &parsed.ignore,
+        &parsed.ignore_from,
+        &parsed.ignore_from_fd,
+        &matches,
+        follow,
+    )?;
     args.native.find = Some(Box::new(options));
     Ok(args)
 }

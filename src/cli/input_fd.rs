@@ -29,6 +29,17 @@ static CHECK_STDIO: extern "C" fn() = {
     check
 };
 
+/// Version selection execs another build before interpreting its arguments.
+/// Do not pass off a runtime replacement as a stream opened by the caller.
+pub(crate) fn preserve_closed_stdio_on_exec() -> std::io::Result<()> {
+    for (fd, closed) in [(0, &STDIN_CLOSED), (1, &STDOUT_CLOSED)] {
+        if closed.load(Relaxed) {
+            InputFd(fd).inherit(false)?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_inherited(fd: RawFd) -> Result<()> {
     match fd {
         0 => ensure!(!STDIN_CLOSED.load(Relaxed), "stdin is not open"),
