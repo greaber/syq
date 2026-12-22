@@ -346,6 +346,10 @@ fn hardlinks_dry_run_previews_representative_like_a_file() {
     // the representative's contents need a hash comparison.
     write(&t.path("linked/a"), b"data");
     fs::hard_link(t.path("linked/a"), t.path("linked/b")).unwrap();
+    // Archive mode would replace the linked file to repair a different mtime.
+    for name in ["src/a", "linked/a"] {
+        set_mtime(&t.path(name), 1_600_000_000);
+    }
     let out = preview(&["-nacH", &t.s("src/"), &t.s("linked/")]);
     assert!(
         out.contains("2 files matched (1 by hash, 1 by hard link)"),
