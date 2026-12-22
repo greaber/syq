@@ -2013,7 +2013,13 @@ fn serve(
                 reply(&mut socket, 200, &fields, b"", true);
             }
             "GET" if bad => {
+                // Fail its eight ranges together: one that failed first would
+                // keep those not sent yet from being sent at all.
                 probes.fetch_add(1, Ordering::Relaxed);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while probes.load(Ordering::Relaxed) < 8 && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
                 let body = b"<Error><Code>InternalError</Code></Error>";
                 reply(&mut socket, 500, &[], body, false);
             }
