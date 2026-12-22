@@ -18,35 +18,39 @@ with tempfile.TemporaryDirectory(prefix='syq-fast-check-') as tmp:
                 while left:
                     b=block[:min(left,len(block))];f.write(b);left-=len(b)
             expected[p.name]=hashlib.sha256(p.read_bytes()).digest()
-        run('--srcs-in',source,'--to','s3://'+c.BUCKET,'--into',c.PREFIX)
-        for name,digest in expected.items():
-            headers,body=c.request('GET',c.PREFIX+'/'+name)
-            assert hashlib.sha256(body).digest()==digest
-            fields={k.lower():v for k,v in headers.items()}
-            assert fields['x-amz-meta-syq-format']=='1', fields
-            # Digest correctness is checked against the standard BLAKE3 hasher
-            # in Rust tests; every body above has an independent SHA256 check.
-            # Over HTTPS a file in several parts is sent before its hash is known.
-            endpoint=urllib.parse.urlsplit(c.ENDPOINT)
-            tigris=endpoint.hostname=='t3.storage.dev' or endpoint.hostname.endswith('.tigris.dev')
-            several=int(name)>(8 if tigris else 16)*2**20
-            whole=fields.get('x-amz-meta-syq-blake3')
-            assert (whole is None)==(several and endpoint.scheme=='https'), fields
-            assert whole is None or len(whole)==64 and int(whole,16)>=0, whole
+        endpoint=urllib.parse.urlsplit(c.ENDPOINT)
+        tigris=endpoint.hostname=='t3.storage.dev' or endpoint.hostname.endswith('.tigris.dev')
+        part=(8 if tigris else 16)*2**20
+        # Uploads differ over HTTPS, which a debug build can also assume of the
+        # local server: a file in several parts is sent before its hash is known.
+        for https in [True] if endpoint.scheme=='https' else [False,True]:
+            env['SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS']='1' if https else ''
+            prefix=c.PREFIX+('/https' if https else '/http')
+            run('--srcs-in',source,'--to','s3://'+c.BUCKET,'--into',prefix)
+            for name,digest in expected.items():
+                headers,body=c.request('GET',prefix+'/'+name)
+                assert hashlib.sha256(body).digest()==digest
+                fields={k.lower():v for k,v in headers.items()}
+                assert fields['x-amz-meta-syq-format']=='1', fields
+                # Digest correctness is checked against the standard BLAKE3 hasher
+                # in Rust tests; every body above has an independent SHA256 check.
+                whole=fields.get('x-amz-meta-syq-blake3')
+                assert (whole is None)==(https and int(name)>part), fields
+                assert whole is None or len(whole)==64 and int(whole,16)>=0, whole
         target=root/'target'
-        run('--from','s3://'+c.BUCKET,'--srcs-in',c.PREFIX,'--into',target)
+        run('--from','s3://'+c.BUCKET,'--srcs-in',prefix,'--into',target)
         for name,digest in expected.items():
             p=target/name
             assert hashlib.sha256(p.read_bytes()).digest()==digest
             assert p.stat().st_mtime_ns==(source/name).stat().st_mtime_ns
         before={p.name:p.stat().st_ino for p in target.iterdir()}
-        run('--from','s3://'+c.BUCKET,'--srcs-in',c.PREFIX,'--into',target)
+        run('--from','s3://'+c.BUCKET,'--srcs-in',prefix,'--into',target)
         assert {p.name:p.stat().st_ino for p in target.iterdir()}==before
         assert not list((cache/'syq'/'s3').glob('*.json'))
         assert not list(target.glob('.syq-s3-*'))
         # Compare object contents, including same-size corruption.
         comparison = ('--if-exists=update', '--dry-run', '--compare=hash', '--from', 's3://'+c.BUCKET,
-                      '--srcs-in', c.PREFIX, '--into', target)
+                      '--srcs-in', prefix, '--into', target)
         run(*comparison, '--results', root/'matching.ndjson')
         c.assert_comparison(root/'matching.ndjson', changed=0, unchanged=len(expected))
         corrupted = target/'65536'

@@ -526,7 +526,8 @@ fn held_contents_shorter_than_a_chunk_do_not_use_the_pool() {
 fn hashing_asks_before_each_read_whether_to_go_on() {
     use std::cell::Cell;
     let temp = crate::test_support::tempdir().unwrap();
-    let opened = opened(temp.path(), &patterned(4 * CHUNK));
+    // The third read would find the end of the file and report that instead.
+    let opened = opened(temp.path(), &patterned(2 * CHUNK));
     let (asked, read) = (Cell::new(0), Cell::new(0));
     let go_on = || {
         asked.set(asked.get() + 1);
