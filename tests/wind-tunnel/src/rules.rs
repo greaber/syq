@@ -3,9 +3,9 @@
 //! the same situation, file by file.
 //!
 //! Reading a file takes its own time once, however many requests it needs,
-//! and so does giving one its final name. A limited number of files are
-//! served at once. Those that wait can slow down the ones being served.
-//! Everything else about a file is free.
+//! and so does writing one. A limited number of files are served at once.
+//! Those that wait can slow down the ones being served. Everything else about
+//! a file is free.
 
 use crate::model::mix;
 use serde_json::Value;
@@ -96,7 +96,7 @@ impl Rules {
         self.outstanding
     }
 
-    /// Serve a file: its first read, or its renaming.
+    /// Serve a file: read it, or write it.
     pub fn serve(&mut self, now: u64, id: u64, file: u64, bytes: u64) {
         self.outstanding += 1;
         self.waiting.push_back((file, Job { id, bytes }));
@@ -107,13 +107,6 @@ impl Rules {
     pub fn send(&mut self, now: u64, id: u64, bytes: u64) {
         self.outstanding += 1;
         self.pass(now, Job { id, bytes });
-    }
-
-    /// Set a file's times.
-    pub fn stamp(&mut self, now: u64, id: u64) {
-        self.outstanding += 1;
-        let event = Event::Sent(id);
-        self.events.push(Reverse((now + self.stamp * 1000, event)));
     }
 
     /// When work of so many microseconds ends, which a stall suspends.
@@ -139,7 +132,7 @@ impl Rules {
             let time = self.each * share / 100;
             let slow =
                 self.straggler_every > 0 && mix(key ^ 2).is_multiple_of(self.straggler_every);
-            let tail = if slow { self.straggler } else { 0 };
+            let tail = self.stamp + if slow { self.straggler } else { 0 };
             let event = if self.contention > 0 && time > 0 {
                 let halfway = Event::Halfway { job, time, tail };
                 (self.end(now, time / 2), halfway)
@@ -249,6 +242,14 @@ mod tests {
                 "stalls": [[35_000, 36_555], [38_555, 39_555]]});
             assert_eq!(together(rules, 4), [odd + 45_000 + 2555; 4]);
         }
+    }
+
+    #[test]
+    fn setting_times_is_a_part_of_writing_that_does_not_vary() {
+        let rules = json!({"stamp_us": 35_000});
+        assert_eq!(together(rules, 3), [35_000; 3]);
+        let rules = json!({"each_us": 1000, "stamp_us": 500, "slots": 2});
+        assert_eq!(together(rules, 3), [1500, 1500, 3000]);
     }
 
     #[test]

@@ -155,6 +155,16 @@ pub struct SetFile {
     pub modified: (u64, u32),
 }
 
+/// Every file was last changed at a nanosecond of its own, counted from here.
+/// That tells files apart when a copy sets their times, whatever it called
+/// them until then.
+const NANOSECOND: u32 = 123_000_000;
+
+/// The file that was last changed at a nanosecond, if any was.
+pub fn changed_at(nanosecond: u32) -> Option<u64> {
+    nanosecond.checked_sub(NANOSECOND).map(u64::from)
+}
+
 impl FileSet {
     /// `groups` holds how many files there are of each size. The sizes are
     /// dealt out through the tree in an order that depends on `seed`.
@@ -193,7 +203,7 @@ impl FileSet {
             name: format!("f{index:07}"),
             size: self.sizes[index as usize],
             seed: mix(self.seed ^ mix(index ^ (version << 40))),
-            modified: (1_700_000_000 + version * 1000, 123_456_789),
+            modified: (1_700_000_000 + version * 1000, NANOSECOND + index as u32),
         }
     }
 }
@@ -308,5 +318,8 @@ mod tests {
         let (old, new) = (files.file(42, 0), files.file(42, 1));
         assert_eq!((&old.name, old.size), (&new.name, new.size));
         assert!(old.seed != new.seed && old.modified < new.modified);
+        assert_eq!(changed_at(new.modified.1), Some(42));
+        // Directories have none.
+        assert_eq!(changed_at(0), None);
     }
 }

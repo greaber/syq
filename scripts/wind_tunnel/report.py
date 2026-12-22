@@ -48,6 +48,12 @@ def in_words(entry, base, new):
     return f"{times(change['ratio'])} as long{often}"
 
 
+def effect(before, after):
+    """What a change did, in words, from the results before and after it."""
+    return in_words({"change": judge.compare(before, after), "builds": {
+        "before": judge.summary(before), "after": judge.summary(after)}}, "before", "after")
+
+
 def table(rows):
     widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
     return "\n".join("  " + "  ".join(
@@ -159,13 +165,12 @@ def scouted(tried, simulated, chosen, changes, runs):
     if not chosen:
         return text + " None needs a closer look."
     rows = []
-    for situation, change in zip(chosen, changes):
-        before, after = (judge.summary(runs.of(situation, build))
-                         for build in (runs.base, runs.new))
-        entry = {"change": change, "builds": {"base": before, "new": after}}
-        row = (situation.name, lasted(before), "→", lasted(after), in_words(entry, "base", "new"))
+    for situation in chosen:
+        before, after = (runs.of(situation, build) for build in (runs.base, runs.new))
+        row = (situation.name, lasted(judge.summary(before)), "→", lasted(judge.summary(after)),
+               effect(before, after))
         rows.append(row + ((f"simulator {times(simulated[situation.name])}",) if simulated else ()))
-    text += f"\nReal copies of the {len(chosen)} it did worst in:\n" + table(rows)
+    text += "\nReal copies of the worst of each kind:\n" + table(rows)
     lost = [situation for situation, change in zip(chosen, changes)
             if change["verdict"] in ("worse", "mixed")]
     return "\n".join([text] + [f"\n{situation.name}\n  {situation.sentence()}"
@@ -222,8 +227,25 @@ def reality(chosen, virtual, real, builds, best, kernels):
                      "Versions differ in what they ask\na slow destination after writing to it, "
                      "so copies to one can differ too.\n")
         text += "\n"
+    if len(builds) > 1:
+        text += predicted(chosen, virtual, real, builds) + "\n\n"
     return (text + "What real copies cost: CPU seconds and peak memory, coordinator + receiver\n"
             + table(costs))
+
+
+def predicted(chosen, virtual, real, builds):
+    """Whether virtual time was right about what the change does."""
+    rows, same, both = [("", "virtual", "real")], 0, 0
+    for situation in chosen:
+        found = [[runs[situation.name][build] for build in builds] if situation.name in runs
+                 else None for runs in (virtual, real)]
+        rows.append((situation.title, *(effect(*pair) if pair else "–" for pair in found)))
+        if all(found):
+            both += 1
+            guess, truth = (judge.compare(*pair)["verdict"] for pair in found)
+            same += guess == truth
+    return (f"What the change does, in virtual time and on this machine\n{table(rows)}\n"
+            f"The two agree in {same} of {both}.")
 
 
 def cost_words(results):

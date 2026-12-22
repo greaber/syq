@@ -8,6 +8,7 @@ the same name.
 """
 import collections
 import json
+import math
 import os
 import subprocess
 import sys
@@ -21,6 +22,10 @@ from wind_tunnel import judge, machine, situations
 from wind_tunnel.situations import listed, number, size_words
 
 PREFIX = "sim:"
+# What the simulator consists of, besides the tuner it runs.
+CASES = "scripts/tuner_cases.py"
+MODEL = ("scripts/evaluate-tuner.py", CASES, "crates/syq-tune/src/sim/batches.rs",
+         "crates/syq-tune/src/sim/batches/driver.rs")
 # What a case can only tell a model of syq.
 MODEL_ONLY = {"ssh", "scan_us", "scan_gap_us", "setup_us"}
 # What the simulator charges every case for syq's own work. The real program
@@ -58,8 +63,9 @@ class Simulated(NamedTuple):
         return [case(shifted(spec, draw), draw, workers, version)
                 for version, spec in enumerate(copies, 1)]
 
-    def possible(self, _real):
-        return True
+    def possible(self, real):
+        # Without a slow side it is all computing.
+        return real or any(storage(self.copies[-1], 1))
 
     def over_tcp(self):
         return False
@@ -160,14 +166,11 @@ def words(spec):
                   for at, until in costs["stalls"]]
         text.append("Reading stops " + (listed(stalls) if len(stalls) <= 3 else
                                         f"{len(stalls)} times, first {stalls[0]}"))
-    writing = []
-    if "stamp_us" in costs:
-        writing.append(f"setting its time takes {ms('stamp_us')}")
-    if "write_us" in costs:
-        writing.append(f"giving one its name takes {ms('write_us')}{vary}"
-                       + (f", with {costs['write_slots']} at once" if "write_slots" in costs else ""))
+    writing = costs.get("write_us", 0) + costs.get("stamp_us", 0)
     if writing:
-        text.append(listed(writing).capitalize())
+        text.append(f"Writing one takes {number(writing / 1000)} ms"
+                    + (vary if "write_us" in costs else "")
+                    + (f", with {costs['write_slots']} at once" if "write_slots" in costs else ""))
     if "write_bps" in costs:
         text.append(f"All writes share {size_words(costs['write_bps'] / 1024)}/s")
     return ". ".join(text) + "."
@@ -193,13 +196,20 @@ def known():
 
 
 def scout(builds, count, first=1, rounds=3):
-    """Simulate random cases for two builds. The new build's times relative to
-    the base's, by case, one for each round. Raises ToolError when a build has
-    no simulator, or when it cannot tell the builds apart."""
-    times = [simulate(build, count, first, rounds) for build in builds]
-    if times[0] == times[1]:
-        raise ToolError("the simulator sees no difference at all between these builds")
-    base, new = times
+    """Simulate random cases for two builds. Pairs of the base's and the new
+    build's times by case, one for each round. Raises ToolError when that would
+    say nothing about the change."""
+    for build in builds:
+        if build.commit is None:
+            raise ToolError(f"it is part of syq's sources, and {build.name} is a program")
+    commits = [build.commit for build in builds]
+    if machine.git("diff", "--name-only", *commits, "--", *MODEL):
+        raise ToolError("it is itself not the same in both builds")
+    if machine.git("diff", "--name-only", commits[0], "--", CASES):
+        raise ToolError("its cases are not the ones that this checkout has under the same names")
+    base, new = (simulate(build, count, first, rounds) for build in builds)
+    if base == new:
+        raise ToolError("it sees no difference at all between these builds")
     return {name: [(before, new[name][seed]) for seed, before in base[name].items()]
             for name in base}
 
@@ -209,29 +219,33 @@ def simulate(build, count, first, rounds):
     kept = machine.WORK / "simulated" / f"{build.commit}-{count}-{first}-{rounds}.json"
     if kept.exists():
         return json.loads(kept.read_text(encoding="utf-8"))
-    if build.commit is None:
-        raise ToolError(f"the simulator is part of syq's sources, and {build.name} is a program")
     with machine.checkout(build.commit, "quick") as tree, \
             tempfile.TemporaryDirectory(dir=machine.WORK) as scratch:
         script = tree / "scripts/evaluate-tuner.py"
         if not script.exists():
-            raise ToolError(f"{build.name} has no simulator")
+            raise ToolError(f"{build.name} does not have it yet")
         machine.say(f"Simulating {count} situations with {build.name}")
-        done = subprocess.run(
+        process = subprocess.Popen(
             ["nice", sys.executable, str(script), "simulate", str(Path(scratch) / "out"),
              "--suite", "random", "--samples", str(count), "--seed", str(first),
              "--rounds", str(rounds), "--workers", "32"],
             env=os.environ | {"CARGO_TARGET_DIR": str(machine.WORK / "cargo-simulator")},
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
-        if done.returncode:
-            raise ToolError(f"the simulator failed for {build.name}:\n{done.stdout[-2000:]}")
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        try:
+            said, _ = process.communicate()
+        finally:
+            if process.poll() is None:
+                # It passes this on to everything it started.
+                process.terminate()
+                process.wait()
+        if process.returncode:
+            raise ToolError(f"it failed for {build.name}:\n{said[-2000:]}")
         times = collections.defaultdict(dict)
         with open(Path(scratch) / "out/runs.ndjson", encoding="utf-8") as rows:
             for row in map(json.loads, rows):
                 if row["workers"] == 0:
                     times[row["case"]][str(row["seed"])] = row["metrics"]["elapsed_us"] / 1e6
-    kept.parent.mkdir(parents=True, exist_ok=True)
-    kept.write_text(json.dumps(times), encoding="utf-8")
+    machine.keep(times, kept)
     return times
 
 
@@ -249,3 +263,17 @@ def suspects(times):
     return sorted((name for name, ratio in found.items()
                    if ratio > 1 + judge.RELATIVE and more[name] > judge.SECONDS),
                   key=lambda name: -found[name])
+
+
+def different(cases):
+    """The first case of every kind, whatever its numbers. Otherwise one
+    weakness can fill a list and hide the others."""
+    kinds = {}
+    for found in cases:
+        kind = []
+        for place in filter(None, storage(found.copies[-1], 1)):
+            rules = place["rules"]
+            kind.append((rules["draw"], frozenset(rules) - {"jitter_pct", "contention_pct"},
+                         "change" in rules and rules["change"][1] > rules.get("slots", math.inf)))
+        kinds.setdefault(tuple(kind), found)
+    return list(kinds.values())

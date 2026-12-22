@@ -190,6 +190,14 @@ def install(source, program):
     partial.rename(program)
 
 
+def keep(result, path):
+    """The same for a result."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(f".{os.getpid()}")
+    partial.write_text(json.dumps(result), encoding="utf-8")
+    partial.rename(path)
+
+
 def build(name, source, release=False):
     """The executable for what `source_of` found. `release` builds a revision
     the way users run it. Compiling one runs its build scripts."""
@@ -353,7 +361,6 @@ class Tunnel:
                 missing.setdefault(path, []).append(index)
         if not missing:
             return results
-        (WORK / "results").mkdir(parents=True, exist_ok=True)
         # Files are held in memory: the source, the destination and what
         # replaces it. Use no more than half of what is free, or one copy.
         needed = 300 + 3 * max(copies[indexes[0]].megabytes() for indexes in missing.values())
@@ -374,9 +381,7 @@ class Tunnel:
                 for index in indexes:
                     results[index] = result
                 if not self.real and "error" not in result:
-                    partial = path.with_suffix(f".{os.getpid()}")
-                    partial.write_text(json.dumps(result), encoding="utf-8")
-                    partial.rename(path)
+                    keep(result, path)
                 progress(done, len(missing), started, label)
         finally:
             with self.lock:

@@ -252,6 +252,20 @@ class Judging(unittest.TestCase):
         self.assertIn("1.00 times as long as virtual ones", text)
         self.assertIn("Versions differ", text)
 
+    def test_real_copies_say_whether_the_verdict_on_a_change_was_right(self):
+        chosen = [situations.Situation(name, name.capitalize(), {"files": 10})
+                  for name in ("right", "wrong", "memory")]
+
+        def runs(**seconds):
+            return {name: {"old": [result(10)], "new": [result(time)]}
+                    for name, time in seconds.items()}
+        text = report.reality(chosen, runs(right=20, wrong=10), runs(right=16, wrong=13, memory=5),
+                              ["old", "new"], {}, ("6.18.70", "6.18.2"))
+        self.assertRegex(text, r"Right +2\.0× as long +1\.60× as long")
+        self.assertRegex(text, r"Wrong +no real difference +1\.30× as long")
+        self.assertRegex(text, r"Memory +– +2\.0× as fast")
+        self.assertIn("The two agree in 1 of 2.", text)
+
 
 class Situations(unittest.TestCase):
     def test_every_known_situation_can_be_run_and_described(self):
@@ -576,6 +590,8 @@ class Simulator(unittest.TestCase):
         # Memory, where only syq itself takes time.
         self.assertEqual(simulator.storage({"files": 4, "sizes": [1], "write_us": 100,
                                             "write_slots": 64, "read_us": 200}, 1), (None, None))
+        self.assertEqual([simulator.find("warm").possible(real) for real in (False, True)],
+                         [False, True])
 
     def test_sizes_come_in_turn(self):
         files = simulator.find("mixed").cases(1, 8)[0]["files"]
@@ -587,6 +603,10 @@ class Simulator(unittest.TestCase):
                          "Update 8,192 files of 4 KB. Reading one takes 125 ms, give or take 10%, "
                          "with 32 at once and 50% more for as many again that wait. After 4.5 s it "
                          "reads 128 at once.")
+        self.assertEqual(simulator.find("both-slow").sentence(),
+                         "Update 8,192 files of 4 KB. Reading one takes 85 ms, give or take 15%. "
+                         "Writing one takes 120 ms, give or take 15%, with 32 at once.")
+        self.assertIn(". Writing one takes 35 ms.", simulator.find("balanced-short").sentence())
         self.assertIn("Copy 3: the same again.", simulator.find("stale-high").sentence())
         self.assertIn("Reading stops 7 times, first for 0.4 s after 0.9 s.",
                       simulator.find("intermittent").sentence())
@@ -615,13 +635,61 @@ class Simulator(unittest.TestCase):
                          "random-3": {"1": 0.1, "2": 0.1}},
                 "new": {"random-1": {"1": 12, "2": 12}, "random-2": {"1": 30, "2": 20},
                         "random-3": {"1": 0.3, "2": 0.3}}}
-        with mock.patch.object(simulator, "simulate", lambda build, *_: kept[build]):
-            times = simulator.scout(("base", "new"), 3)
+        base, new, program = (machine.Build(name, name[:9], Path(name), commit)
+                              for name, commit in (("base", "b"), ("new", "n"), ("file", None)))
+        with mock.patch.object(simulator, "simulate", lambda build, *_: kept[build.name]), \
+                mock.patch.object(machine, "git", return_value=""):
+            times = simulator.scout((base, new), 3)
             # A fifth of a second is not worth a look, however many times more.
             self.assertEqual(simulator.suspects(times), ["sim:random-2", "sim:random-1"])
             self.assertAlmostEqual(simulator.ratios(times)["sim:random-1"], 1.2)
             with self.assertRaisesRegex(ToolError, "no difference at all"):
-                simulator.scout(("base", "base"), 3)
+                simulator.scout((base, base), 3)
+            with self.assertRaisesRegex(ToolError, "file is a program"):
+                simulator.scout((base, program), 3)
+
+    def test_one_weakness_does_not_hide_the_others(self):
+        def case(name, **costs):
+            return simulator.Simulated(name, name, [{"files": 9, "sizes": [1], "read_us": 9000} | costs])
+        cases = [case("reading"), case("again", read_us=8000, jitter_pct=9), case("few", read_slots=8),
+                 case("crowded", read_slots=9, contention_pct=50), case("fewer", change=[1, 9]),
+                 case("fewer still", read_slots=8, change=[1, 4]),
+                 case("more", read_slots=8, change=[1, 9]), case("writing", write_us=9000),
+                 case("fast writing", write_us=100, write_slots=9)]
+        self.assertEqual([one.name for one in simulator.different(cases)],
+                         ["reading", "few", "fewer", "fewer still", "more", "writing"])
+
+    def test_a_simulator_that_changed_does_not_scout(self):
+        """Its times would differ for more reasons than the tuner."""
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(machine, "ROOT", Path(directory)), \
+                mock.patch.object(simulator, "simulate", lambda build, *_: {
+                    "random-1": {"1": len(build.name)}}):
+            def git(*arguments):
+                output("git", "-C", directory, "-c", "user.name=x", "-c", "user.email=x", *arguments)
+
+            def commit(name, **files):
+                for file, text in files.items():
+                    path = Path(directory, {"cases": simulator.CASES, "model": simulator.MODEL[-1],
+                                            "tuner": "crates/syq-tune/src/lib.rs"}[file])
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8")
+                git("add", ".")
+                git("commit", "-qm", name)
+                return machine.Build(name, "", Path(name), machine.git("rev-parse", "HEAD"))
+            git("init", "-q")
+            before = commit("before", cases="1", model="1", tuner="1")
+            tuned = commit("tuned", tuner="2")
+            self.assertEqual(simulator.scout((before, tuned), 1), {"random-1": [(6, 5)]})
+            remodelled = commit("remodelled", model="2")
+            with self.assertRaisesRegex(ToolError, "not the same in both builds"):
+                simulator.scout((tuned, remodelled), 1)
+            other = commit("other", cases="2")
+            with self.assertRaisesRegex(ToolError, "not the same in both builds"):
+                simulator.scout((remodelled, other), 1)
+            # These two have the same cases, but this checkout has others by now.
+            with self.assertRaisesRegex(ToolError, "not the ones that this checkout has"):
+                simulator.scout((before, tuned), 1)
 
     def test_real_copies_check_what_the_scout_found(self):
         def rule(dials, _build):

@@ -3,7 +3,7 @@
 
 use crate::model::{mix, Kind, Model, Spec, KINDS};
 use crate::rules::Rules;
-use crate::tree::{Body, Children, Content, FileSet, Node, Tree};
+use crate::tree::{changed_at, Body, Children, Content, FileSet, Node, Tree};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
@@ -146,8 +146,7 @@ impl Clock {
         match self {
             Self::Model(model) => model.submit(now, id, kind, file, part, bytes),
             Self::Rules(rules) if part == 0 => rules.serve(now, id, file, bytes),
-            Self::Rules(rules) if kind == Kind::Read => rules.send(now, id, bytes),
-            Self::Rules(rules) => rules.stamp(now, id),
+            Self::Rules(rules) => rules.send(now, id, bytes),
         }
     }
 }
@@ -245,26 +244,25 @@ impl Volume {
     }
 
     /// What a request costs by the simulator's rules, where files count from
-    /// zero. Part zero is what a file takes its own time for.
+    /// zero. Part zero is what a file takes its own time for: its first read,
+    /// and setting the time of its last change, which is when a network mount
+    /// sends what was written. Renaming would not do. The kernel makes renames
+    /// in one directory wait for each other, whatever the storage allows.
     fn ruled(&mut self, request: &Request) -> Option<Work> {
         match request.opcode {
             op::READ => {
                 let (_, _, offset, bytes) = self.classify(request)?;
                 Some((Kind::Read, request.node - Tree::FIRST, offset, bytes))
             }
-            op::RENAME | op::RENAME2 => {
-                let mut names = request.names(if request.opcode == op::RENAME { 8 } else { 16 });
-                let moved = self.child(request.node, names.next()?).ok()?;
-                let name = std::str::from_utf8(names.next()?).ok()?;
-                let file = name.strip_prefix('f')?.parse().ok()?;
-                let bytes = match &self.tree.nodes.get(&moved)?.body {
+            // To a time that was given, not to the present.
+            op::SETATTR if request.u32(0) & (1 << 5 | 1 << 8) == 1 << 5 => {
+                let file = changed_at(request.u32(60))?;
+                let bytes = match &self.tree.nodes.get(&request.node)?.body {
                     Body::File(content) => content.len(),
                     _ => return None,
                 };
                 Some((Kind::Change, file, 0, bytes))
             }
-            // Setting the time of a file's last change.
-            op::SETATTR if request.u32(0) & (1 << 5) != 0 => Some((Kind::Change, 0, 1, 0)),
             _ => None,
         }
     }
@@ -853,5 +851,54 @@ mod tests {
             known,
             file(op::RENAME, b"\x02\0\0\0\0\0\0\0f0000001\0new\0")
         );
+    }
+
+    #[test]
+    fn by_the_simulators_rules_a_file_costs_its_time_once_read_and_once_written() {
+        let files = FileSet::in_turn(3, &[10, 3 << 20], 1);
+        let mut tree = Tree::new();
+        tree.fill(&files, 1);
+        let device = std::fs::File::open("/dev/null").unwrap().into();
+        let mut volume = Volume::new(device, tree, None);
+        let mut cost = |opcode, node, body: &[u8]| {
+            let body = body.to_vec();
+            (volume.ruled(&Request { opcode, node, body }))
+                .map(|(_, file, part, bytes)| (file, part, bytes))
+        };
+        let read = |offset: u64| {
+            let mut body = vec![0; 24];
+            body[8..16].copy_from_slice(&offset.to_le_bytes());
+            body[16..20].copy_from_slice(&(1u32 << 20).to_le_bytes());
+            body
+        };
+        assert_eq!(cost(op::READ, Tree::FIRST, &read(0)), Some((0, 0, 10)));
+        assert_eq!(
+            cost(op::READ, Tree::FIRST + 1, &read(0)),
+            Some((1, 0, 1 << 20))
+        );
+        assert_eq!(
+            cost(op::READ, Tree::FIRST + 1, &read(2 << 20)),
+            Some((1, 2 << 20, 1 << 20))
+        );
+        let set = |valid: u32, nanosecond: u32| {
+            let mut body = vec![0; 88];
+            body[..4].copy_from_slice(&valid.to_le_bytes());
+            body[60..64].copy_from_slice(&nanosecond.to_le_bytes());
+            body
+        };
+        // The third file, while a copy still has it under another name.
+        let time = files.file(2, 1).modified.1;
+        assert_eq!(
+            cost(op::SETATTR, Tree::FIRST, &set(1 << 5, time)),
+            Some((2, 0, 10))
+        );
+        assert_eq!(cost(op::SETATTR, Tree::FIRST, &set(1, time)), None);
+        assert_eq!(
+            cost(op::SETATTR, Tree::FIRST, &set(1 << 5 | 1 << 8, time)),
+            None
+        );
+        assert_eq!(cost(op::SETATTR, Tree::FIRST - 1, &set(1 << 5, 0)), None);
+        assert_eq!(cost(op::OPEN, Tree::FIRST, &[0; 8]), None);
+        assert_eq!(cost(op::CREATE, Tree::FIRST - 1, &[0; 24]), None);
     }
 }

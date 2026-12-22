@@ -1,16 +1,25 @@
 ---
 name: syq-wind-tunnel
-description: How to judge a change to syq's automatic worker counts with scripts/wind-tunnel.py, which runs real copies in virtual time. Use when changing crates/syq-tune, starting worker counts, batch sizes, history, or anything else that decides how many workers run, and when asked whether tuning got better or worse.
+description: How to judge a change to syq's automatic worker counts with scripts/wind-tunnel.py. It looks for trouble with the tuner's simulator, runs real copies in virtual time, and repeats the ones that matter in real time. Use when changing crates/syq-tune, starting worker counts, batch sizes, history, or anything else that decides how many workers run, and when asked whether tuning got better or worse.
 ---
 
 # Judging automatic worker counts
 
-`scripts/wind-tunnel.py` runs the real `syq` binary in a small virtual machine
-whose clock skips every wait. Copies that would take minutes against slow
-storage finish in seconds, and it does not matter how busy the machine is.
-Copies from slow storage repeat exactly. Copies to it, or over a network, can
-differ by up to about 3% between identical builds, so a difference counts only
-from 5%.
+A change that helps one situation often hurts another that nobody thought of.
+There are three ways to find out. Each is slower than the one before it and
+leaves less out.
+
+1. **The simulator** (`scripts/evaluate-tuner.py`) runs the real tuner against
+   a model of the rest of `syq`. It knows many small files that are slow to
+   read or to put in place, and gets through a thousand situations in about a
+   minute.
+2. **The wind tunnel** runs the real `syq` binary in a small virtual machine
+   whose clock skips every wait. A copy that would take minutes against slow
+   storage finishes in seconds, and it does not matter how busy the machine
+   is. It also has NFS, SSH and TCP, large files and small machines.
+3. **Real copies** take as long as a user's, and use as much CPU and memory.
+
+`scripts/wind-tunnel.py` uses all three:
 
 ```sh
 scripts/wind-tunnel.py compare                 # this checkout against where its branch started
@@ -23,6 +32,10 @@ scripts/wind-tunnel.py list                    # the known situations, in words
 A build is a Git revision or an executable. Judge only what you would run
 anyway: compiling a revision runs its build scripts on this machine.
 
+A situation has a name from `list`. Every case of the simulator is one too:
+`sim:` and its name there, such as `sim:late-pause` or `sim:random-42`, runs it
+with the real program.
+
 The first run builds a kernel, which needs `flex` and `bison`, or `nix` to
 fetch them. It runs on x86-64 Linux without root, at idle priority.
 
@@ -31,8 +44,10 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
 1. Run `compare` on the branch as it is. Results are kept in
    `target/wind-tunnel/results`, so later runs only repeat the build that
    changed. Delete that directory to run everything again.
-2. After each change run `compare`, and `search` before calling it done. A
-   change that helps the known situations often hurts one nobody listed.
+2. After each change run `compare`, and `search` before calling it done.
+   `search` first has the simulator try a thousand situations and gives the
+   worst of each kind a closer look with the real program. Then it hunts in
+   the wind tunnel's own.
 3. Explain every situation that got slower. Its chart shows the worker count
    and the files arriving, before and after. The results directory also has
    the requests that the storage saw and every decision the tuner recorded.
@@ -40,19 +55,29 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
    regression. That also gives the coordinator's and the receiver's CPU time
    and peak memory. It cannot run NFS, SSH or TCP situations. Those need a
    real second machine.
-5. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`.
+5. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`,
+   or in `simulator.py` if it is one of the simulator's.
 
-## The simulator beside it
+## How sure a verdict is
 
-`scripts/evaluate-tuner.py` judges the same changes a different way. It runs
-the real tuner against a model of the rest of syq, so it gets through hundreds
-of times as many copies for the same work. In twelve situations with small
-files read from slow storage, its automatic copies took 0.89 to 0.99 times as
-long as the wind tunnel's. Use it to look widely at such changes to
-`crates/syq-tune`. Use the wind tunnel for what it does not model
-(slow destinations, NFS, SSH and TCP, large files, limits on memory), for
-changes outside that crate, for revisions without the evaluator, and to find
-out whether what the simulator found is so.
+- Copies from slow storage repeat exactly. Copies to it, or over a network,
+  can differ by up to about 3% between identical builds, so a difference
+  counts only from 5%.
+- When storage changes during a copy, the outcome can hang on tenths of a
+  second: whether a pause falls inside one of the tuner's trials or beside it.
+  Real copies also start up a few tenths slower than virtual ones. So these
+  situations are drawn three times as often, each with the change up to half a
+  second earlier or later. "Slower in 3 of 9 draws" means that a user can hit
+  it, not that it is noise.
+- The simulator sees only the tuner. It cannot judge a change outside
+  `crates/syq-tune`, nor one that gives the tuner something new to go by until
+  its model provides that too. `search` says so when it sees no difference at
+  all, and tries some of the simulator's situations with the real program
+  instead.
+- The simulator has no directories. The kernel creates and renames files in one
+  directory one after another, so at a slow destination their layout can matter
+  more than the number of workers. The wind tunnel's own situations have that.
+- Where the three disagree, believe the later one in the list above.
 
 ## Changing the wind tunnel itself
 
@@ -61,8 +86,12 @@ also make one copy to and from each kind of place. A copy that is not right in
 every byte and time stops the run:
 
 ```sh
-scripts/wind-tunnel.py compare --draws 1 --only far-to again nfs-far nfs-far-to ssh-up ssh-down tcp-up
+scripts/wind-tunnel.py compare --draws 1 --only far-to again nfs-far nfs-far-to ssh-up ssh-down \
+    tcp-up sim:balanced-short sim:mixed-delays sim:both-slow
 ```
+
+The guest repeats the simulator's rules for storage in `rules.rs`. Its tests
+pin the same times as the simulator's own, so change both together.
 
 ## What it cannot tell you
 

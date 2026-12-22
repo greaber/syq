@@ -5,7 +5,7 @@ compare  Run the known situations. Say where a change helps and hurts, and how
          close automatic counts come to the best fixed one.
 search   Hunt for the situations that treat a build worst. For a change, the
          tuner's simulator first looks at many of its own situations, and
-         real copies check the ones it did worst in.
+         real copies check the worst of each kind.
 real     Repeat situations in real time on this machine, with the builds users
          run. Say how well virtual time predicted them, and what they cost.
          Leaves out those with a second machine.
@@ -129,21 +129,22 @@ def scout(runs, options):
     """Have the simulator look at many of its situations, or, if it cannot
     judge these builds, the wind tunnel at a few of them. Then give the worst
     a closer look with real copies."""
-    ratios = None
+    simulated = None
     try:
         times = simulator.scout((runs.base, runs.new), options.scout)
-        tried = ratios = simulator.ratios(times)
+        tried = simulated = simulator.ratios(times)
         worst = simulator.suspects(times)
     except ToolError as error:
         print(f"The simulator cannot scout this change: {error}\n")
         some = [simulator.find(f"random-{number}") for number in range(1, options.width + 1)]
-        tried = {situation.name: change["ratio"]
-                 for situation, change in zip(some, evaluate.changes(runs, some, 1))}
-        worst = sorted((name for name in tried if tried[name] > 1 + judge.RELATIVE),
-                       key=lambda name: -tried[name])
-    chosen = [simulator.find(name.removeprefix(simulator.PREFIX))
-              for name in worst[:2 * options.finds]]
-    print(report.scouted(tried, ratios, chosen, evaluate.changes(runs, chosen, 3), runs) + "\n")
+        changes = dict(zip([situation.name for situation in some], evaluate.changes(runs, some, 1)))
+        tried = {name: change["ratio"] for name, change in changes.items()}
+        worst = sorted((name for name, change in changes.items()
+                        if change["verdict"] in ("worse", "mixed")), key=lambda name: -tried[name])
+    chosen = simulator.different(simulator.find(name.removeprefix(simulator.PREFIX))
+                                 for name in worst)[:2 * options.finds]
+    print(report.scouted(tried, simulated, chosen, evaluate.changes(runs, chosen, 3), runs) + "\n",
+          flush=True)
 
 
 def search(options):
