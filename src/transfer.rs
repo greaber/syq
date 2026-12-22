@@ -227,6 +227,12 @@ struct SshChannels {
     // streamed patch. Remember the choice after the ranges are claimed,
     // so a repeated preparation still stages the file privately.
     split_new_upload: AtomicBool,
+    // A single download can use both startup channels. Keep comparing
+    // existing files first: even one matching block keeps the patch.
+    split_download: AtomicBool,
+    // Only the first attempt at the one split download can leave a
+    // read failure for the last range to check against the source.
+    download_read_error: Mutex<Option<anyhow::Error>>,
     /// Number sharing the control login for a single upload with workers
     /// expected to start at different times. Set before the second starts.
     upload_shared: std::sync::OnceLock<usize>,
@@ -614,6 +620,30 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// One file left after scanning an existing tree. Below two minimum
+    /// shares, another login cannot steal work. The first two workers
+    /// can normally share the control login, so give both a share of a
+    /// whole download once it exceeds one minimum. Leave larger plans
+    /// to the normal scheduler. Return the initial worker count and
+    /// whether to keep both shares active instead of probing.
+    fn ssh_update_workers(&self, sched: &Sched, limit: usize, size: u64) -> (usize, bool) {
+        if size <= sched.min_split || (!self.src_remote && size / sched.min_split < 2) {
+            sched.defer_spare_until_ranges();
+            return (limit.min(1), false);
+        }
+        if !self.src_remote || limit < 2 || size / sched.min_split >= 3 {
+            return (limit, false);
+        }
+        if size <= MAX_PATCH_FILE_BYTES {
+            self.ssh_channels.split_download.store(true, Relaxed);
+        } else {
+            // A comparison can claim a whole window before the second
+            // worker wakes, leaving too little for an ordinary steal.
+            sched.reserve_initial_ranges(2);
+        }
+        (2, true)
+    }
+
     /// Called only for a single file in a fresh automatic SSH plan.
     /// A patch cannot share the file. On a long control round trip,
     /// use both workers already starting for it. The timing includes
@@ -4012,6 +4042,7 @@ fn run_transfer(
         }
     };
     let tuner: Mutex<Option<std::thread::JoinHandle<tune::Policy>>> = Mutex::new(None);
+    let steady_ssh_download = std::cell::Cell::new(false);
     let spawn_workers = |initial: usize,
                          refine_start: Option<usize>,
                          profile: tune::TransportProfile| {
@@ -4035,7 +4066,11 @@ fn run_transfer(
             );
             let n0 = gate.active();
             let maximum_workers = maximum_workers.min(gate.resource_limit());
-            let policy = if refine_start == Some(n0) {
+            let policy = if steady_ssh_download.get() {
+                // Both shares can already be in flight. Probing down would
+                // discard read-ahead and teach the route a file-size limit.
+                tune::Policy::new(n0, n0, n0)
+            } else if refine_start == Some(n0) {
                 tune::Policy::refine(n0, tune::MIN, maximum_workers)
             } else {
                 tune::Policy::new(n0, tune::MIN, maximum_workers)
@@ -5479,8 +5514,7 @@ fn run_transfer(
     };
     // While scanning, the queued bytes are a lower bound. Workers already
     // using the shared login can move to an independent one between items.
-    let plan_ssh_logins = autotune
-        && fresh_destination
+    let automatic_ssh = autotune
         && ssh_sharing_possible
         && !opts.same_host
         && !opts.restricted_source
@@ -5490,6 +5524,7 @@ fn run_transfer(
         && !opts.block_explicit
         && opts.tuning == Default::default()
         && opts.src_remote != opts.dst_remote;
+    let plan_ssh_logins = automatic_ssh && fresh_destination;
     let plan_channels = |initial, files, bytes, all_tcp: bool| {
         if plan_ssh_logins && files > 1 && !all_tcp {
             opts.ssh_channels
@@ -6076,6 +6111,30 @@ fn run_transfer(
                             );
                         }
                     }
+                    if automatic_ssh
+                        && !fresh_destination
+                        && !all_remote_endpoints_use_tcp
+                        && file_jobs == 1
+                        && bwlimit.is_none()
+                        && opts.reuses_blocks()
+                        && opts.trusts_size_and_time()
+                        && !opts.protects_existing_contents()
+                        && !opts.snapshots.enabled()
+                        && !opts.hash_policy.transfer_integrity
+                    {
+                        let jobs = sched.jobs.lock().unwrap();
+                        let job = &jobs[0];
+                        if job.target_condition == TargetCondition::Any
+                            && !job.compare_per_file
+                            && !opts.has_expected_for(job)
+                            && (!opts.hardlinks || job.entry.nlink <= 1)
+                        {
+                            let (workers, steady) =
+                                opts.ssh_update_workers(&sched, initial, file_bytes);
+                            initial = workers;
+                            steady_ssh_download.set(steady);
+                        }
+                    }
                     let planned =
                         plan_channels(initial, file_jobs, file_bytes, all_remote_endpoints_use_tcp);
                     share_ssh_logins(multiplex_small_files && !planned);
@@ -6269,7 +6328,7 @@ fn run_transfer(
             initial,
             &tune::endpoint_info(&src_ep),
             &tune::endpoint_info(&dst_ep),
-            autotune && args.transfer.tuning_options.is_none(),
+            autotune && args.transfer.tuning_options.is_none() && !steady_ssh_download.get(),
         );
     }
 
