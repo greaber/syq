@@ -478,6 +478,16 @@ class Searching(unittest.TestCase):
         self.assertTrue(finds[0].stopped)
         self.assertIn("1. Over 300.0× as long as before the change", report.finds(finds, True))
 
+    def test_nothing_is_held_against_a_copy_that_was_stopped(self):
+        dials = {"files": 10}
+        ran = {"base": [result(10)] * 2 + [STOPPED], "new": [result(20)] * 2 + [STOPPED],
+               8: [result(0.1)] * 2 + [STOPPED], 32: [result(10)] * 3, 128: [STOPPED] * 3}
+        for new, ratio in ((None, 300 ** (1 / 3)), (machine.Build("new", "", None), 0)):
+            runs = evaluate.Runs(None, machine.Build("base", "", None), new)
+            runs.add = lambda _wanted, _label: None
+            runs.results = {json.dumps(dials): ran}
+            self.assertAlmostEqual(Hunt(runs, None).measure([dials], draws=3)[0], ratio)
+
     def test_finds_of_different_kinds_are_kept_apart(self):
         kinds = [{"place": "nfs"}, {"place": "ssh"}, {"slow": "both"}, {"slow": "destination"},
                  *({"change": {"at_s": 1, "by": by, "for_s": 1}} for by in (0, 0.5, 2))]

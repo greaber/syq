@@ -49,7 +49,8 @@ class Hunt:
 
     def measure(self, candidates, draws=1, label="copies searched"):
         """The typical ratio of each candidate, or 0 when the difference in
-        seconds is too small to matter or it was not the situation it says."""
+        seconds is too small to matter, there is nothing to hold it against,
+        or it was not the situation it says."""
         chosen = [situations.Situation(key(dials), "", dials) for dials in candidates]
         base, new = self.runs.base, self.runs.new
         yardstick = [base] if new else FEW
@@ -59,13 +60,17 @@ class Hunt:
         ratios = []
         for situation in chosen:
             tested = judge.seconds(self.runs.of(situation, new or base)[:draws])
-            against = min((judge.seconds(self.runs.of(situation, arm)[:draws])
-                           for arm in yardstick), key=judge.typical)
+            others = [self.runs.of(situation, arm)[:draws] for arm in yardstick]
+            against = min((judge.seconds(results) for results in others
+                           if not any(map(judge.stopped, results))),
+                          key=judge.typical, default=None)
+            if against is None or any(evaluate.strayed(situation, self.runs.of(situation, arm))
+                                      for arm in (new or base, *yardstick)):
+                ratios.append(0.0)
+                continue
             ratio = judge.typical([a / b for a, b in zip(tested, against)])
             more = judge.typical(tested) - judge.typical(against)
-            strayed = any(evaluate.strayed(situation, self.runs.of(situation, arm))
-                          for arm in (new or base, *yardstick))
-            ratios.append(ratio if more > SECONDS and not strayed else 0.0)
+            ratios.append(ratio if more > SECONDS else 0.0)
         return ratios
 
     def worst(self, count, each=3, least=0.0):
