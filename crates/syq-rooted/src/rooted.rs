@@ -30,9 +30,10 @@
 #[cfg(target_os = "macos")]
 use crate::sys::read_directory_bulk;
 use crate::sys::{
-    absent_or_nondirectory, directory_entries, directory_is_empty, directory_names, get_errno,
-    open_at, retry_zero, set_errno, stat_dev, stat_mode, DirectoryEntry, COMMON_NAME_MAX,
-    MODE_DIRECTORY, MODE_FIFO, MODE_REGULAR, MODE_SYMLINK, MODE_TYPE_MASK, NAME_MAX_CACHE_CAP,
+    absent_or_nondirectory, add_directory_entries, directory_entries, directory_entries_up_to,
+    directory_is_empty, directory_names, get_errno, open_at, retry_zero, set_errno, stat_dev,
+    stat_mode, DirectoryEntry, COMMON_NAME_MAX, MODE_DIRECTORY, MODE_FIFO, MODE_REGULAR,
+    MODE_SYMLINK, MODE_TYPE_MASK, NAME_MAX_CACHE_CAP,
 };
 #[cfg(all(target_os = "macos", any(test, feature = "test-hooks")))]
 use crate::CopyLocalOutcome;
@@ -137,6 +138,33 @@ pub struct RootDirectoryEntry {
     pub file_type: Option<u32>,
     #[cfg(target_os = "macos")]
     metadata: Option<RootMetadata>,
+}
+
+/// What [`Root::start_listing`] has read of a directory.
+pub struct Listing {
+    entries: Vec<RootDirectoryEntry>,
+    rest: Rest,
+}
+
+enum Rest {
+    /// That was all.
+    Nothing,
+    /// The same descriptor reads on.
+    Following(File),
+    /// The directory can only be read as a whole, and holds too much to have
+    /// done that.
+    Everything(File),
+}
+
+impl Listing {
+    pub fn is_finished(&self) -> bool {
+        matches!(self.rest, Rest::Nothing)
+    }
+
+    /// How many entries it holds.
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 impl RootDirectoryEntry {
@@ -299,6 +327,9 @@ impl std::error::Error for LinkUnavailable {}
 pub struct Root {
     directory: File,
     identity: RootIdentity,
+    /// Different for each opened root, which `identity` is not: bind mounts
+    /// of one directory share it, and can show different entries below.
+    instance: u64,
     #[cfg(target_os = "linux")]
     partial_name_limits: OnceLock<Mutex<HashMap<Vec<u8>, usize>>>,
     /// What the root's filesystem type implies, once read: its descriptor
@@ -386,8 +417,10 @@ impl Root {
         if !metadata.is_dir() {
             bail!("confined root descriptor is not a directory");
         }
+        static INSTANCES: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             directory,
+            instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             #[cfg(target_os = "linux")]
             partial_name_limits: OnceLock::new(),
             #[cfg(target_os = "linux")]
@@ -922,6 +955,26 @@ impl Root {
         }
         self.resolve_parent(path)?
             .open_metadata()
+            .with_context(|| format!("open confined metadata handle {}", path.label()))
+    }
+
+    /// `open_metadata`, with `held` keeping the last parent open for the next
+    /// name in the same directory.
+    pub fn open_metadata_held(
+        &self,
+        path: &RelativePath,
+        held: &mut Option<HeldParent>,
+    ) -> Result<File> {
+        if path.is_empty() {
+            return self.open_metadata(path);
+        }
+        let (parents, leaf) = path.leaf()?;
+        let directory = if parents.is_empty() {
+            &self.directory
+        } else {
+            &self.hold_parent(path, held)?.0.directory
+        };
+        open_metadata_at(directory, &component_cstring(leaf))
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
@@ -1721,11 +1774,13 @@ impl Root {
         held: &'a mut Option<HeldParent>,
     ) -> Result<(&'a mut HeldParent, &'p [u8])> {
         let (parents, leaf) = path.leaf()?;
-        let root = (self.identity.dev, self.identity.ino);
+        let root = self.instance;
         if !held
             .as_ref()
             .is_some_and(|parent| parent.root == root && parent.components == parents)
         {
+            // One open parent at a time, whatever the number of threads.
+            *held = None;
             *held = Some(HeldParent {
                 root,
                 components: parents.to_vec(),
@@ -1820,6 +1875,70 @@ impl Root {
             .into_iter()
             .map(RootDirectoryEntry::from_sys)
             .collect())
+    }
+
+    /// Start what `read_open_directory_entries` does, and stop after about
+    /// `most` entries, for `finish_listing` to read the rest.
+    pub fn start_listing(&self, directory: &File, most: usize) -> Result<Listing> {
+        let mut entries = Vec::new();
+        let readable = open_readable_directory_at(directory, b".")
+            .context("open readable confined directory")?;
+        let more = add_directory_entries(&readable, most, &mut entries)
+            .context("read confined directory")?;
+        let rest = match more {
+            Some(true) => Rest::Following(readable),
+            Some(false) => Rest::Nothing,
+            None => {
+                // Never mix two ways to read on one open directory.
+                drop(readable);
+                let readable = open_readable_directory_at(directory, b".")
+                    .context("open readable confined directory")?;
+                let whole =
+                    directory_entries_up_to(readable, most).context("read confined directory")?;
+                let rest = match whole {
+                    Some(_) => Rest::Nothing,
+                    None => Rest::Everything(
+                        directory
+                            .try_clone()
+                            .context("retain confined directory for its listing")?,
+                    ),
+                };
+                entries = whole.unwrap_or_default();
+                rest
+            }
+        };
+        let entries = entries.into_iter().map(RootDirectoryEntry::from_sys);
+        Ok(Listing {
+            entries: entries.collect(),
+            rest,
+        })
+    }
+
+    /// Every entry of the directory that `listing` was started for.
+    pub fn finish_listing(&self, listing: Listing) -> Result<Vec<RootDirectoryEntry>> {
+        let mut entries = listing.entries;
+        let directory = match listing.rest {
+            Rest::Nothing => return Ok(entries),
+            Rest::Following(readable) => {
+                let mut rest = Vec::new();
+                let read = add_directory_entries(&readable, usize::MAX, &mut rest)
+                    .context("read confined directory")?;
+                if read.is_some() {
+                    entries.extend(rest.into_iter().map(RootDirectoryEntry::from_sys));
+                    return Ok(entries);
+                }
+                readable
+            }
+            Rest::Everything(directory) => directory,
+        };
+        // Start over with what reads any directory.
+        drop(entries);
+        let readable = open_readable_directory_at(&directory, b".")
+            .context("open readable confined directory")?;
+        drop(directory);
+        let entries = directory_entries(readable).context("read confined directory")?;
+        let entries = entries.into_iter().map(RootDirectoryEntry::from_sys);
+        Ok(entries.collect())
     }
 
     /// Whether a retained directory has no entries, reading only as far as
@@ -3453,10 +3572,11 @@ impl std::ops::Deref for DirectoryHandle<'_> {
     }
 }
 
-/// A directory `Root::receiver_file_mode` keeps open between names, with
-/// the permissions its default ACL lets new entries have, once read.
+/// A directory `Root::receiver_file_mode` or `Root::open_metadata_held`
+/// keeps open between names, with the permissions its default ACL lets new
+/// entries have, once read.
 pub struct HeldParent {
-    root: (u64, u64),
+    root: u64,
     components: Vec<u8>,
     directory: File,
     permitted: Option<u32>,
@@ -3544,17 +3664,7 @@ impl ResolvedParent<'_> {
     }
 
     pub fn open_metadata(&self) -> io::Result<File> {
-        #[cfg(target_os = "linux")]
-        let flags =
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
-        #[cfg(target_os = "macos")]
-        // O_NOFOLLOW would override O_SYMLINK and reject a link on macOS.
-        let flags =
-            libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let flags =
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
-        open_at(self.directory.as_raw_fd(), &self.leaf, flags, 0)
+        open_metadata_at(&self.directory, &self.leaf)
     }
 
     pub fn create_directory(&self, mode: u32) -> io::Result<()> {
@@ -4419,6 +4529,21 @@ fn probe_created_owner(directory: &File) -> io::Result<(u64, u32)> {
     }
     note_created_owner(created.dev(), created.uid());
     Ok((created.dev(), created.uid()))
+}
+
+/// Open `leaf` itself, whatever its type, to read its metadata.
+fn open_metadata_at(directory: &File, leaf: &CStr) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    let flags =
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    // O_NOFOLLOW would override O_SYMLINK and reject a link on macOS.
+    let flags =
+        libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let flags =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    open_at(directory.as_raw_fd(), leaf, flags, 0)
 }
 
 pub fn metadata_at(parent: RawFd, name: &CStr) -> io::Result<RootMetadata> {

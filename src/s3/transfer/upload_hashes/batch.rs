@@ -1,9 +1,12 @@
-//! Use independent Content-MD5 streams to fill SIMD lanes. A worker still
-//! uses one scratch buffer, so it makes smaller reads at scattered offsets.
+//! Read parts together to fill Content-MD5 SIMD lanes or overlap storage
+//! reads for BLAKE3. Each worker divides one scratch buffer among parts.
 //! For uncached sources, keep 1 MiB reads within each part unless the
 //! device reports local PCIe NVMe. Scattered reads can cost much more on
 //! rotating or network storage, even under a local filesystem.
-use super::super::subtrees::{self, Part};
+use super::super::{
+    subtrees::{self, Part},
+    Source,
+};
 use super::{Algorithm, ComparisonAlgorithm, Digest, HashAlgorithm, Hashes, Result};
 use base64::Engine as _;
 use md5_many::{Md5Many, Md5State};
@@ -13,73 +16,281 @@ use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(super) struct Plan<'a> {
-    engine: Md5Many,
-    read_ahead: Option<&'a File>,
+    md5: Option<Md5Many>,
+    layout: Layout,
+    reads: Reads<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    FixedWidth(usize),
+    Balanced { groups: usize },
+}
+
+impl Layout {
+    fn jobs(self, full: usize, total: usize) -> Vec<std::ops::Range<usize>> {
+        let mut jobs = Vec::new();
+        let batched = match self {
+            // Only equal, full lanes use the library's fast MD5 kernel.
+            // Run leftover parts individually so a slow partial group
+            // cannot hold up the whole pass.
+            Self::FixedWidth(width) => {
+                let end = full / width * width;
+                jobs.extend((0..end).step_by(width).map(|i| i..i + width));
+                end
+            }
+            Self::Balanced { groups } => {
+                let start = |i| i * full / groups;
+                jobs.extend((0..groups).map(|i| start(i)..start(i + 1)));
+                full
+            }
+        };
+        jobs.extend((batched..total).map(|i| i..i + 1));
+        jobs
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Reads<'a> {
+    Cached,
+    Advise(&'a File),
+    OnDemand(Option<Reopen<'a>>),
+}
+
+#[derive(Clone, Copy)]
+struct Reopen<'a> {
+    source: &'a Source,
+    budget: &'a Semaphore,
+    width: usize,
+}
+
+struct Streams<'a> {
+    source: &'a Source,
+    files: Vec<File>,
+    width: usize,
+    _slots: SemaphorePermit<'a>,
+}
+
+impl Streams<'_> {
+    fn lane(&self, index: usize) -> Option<(&Source, &File)> {
+        Some((self.source, self.files.get(index)?))
+    }
+}
+
+impl<'a> Reopen<'a> {
+    // dup would share Linux's read-ahead state. Open the selected source
+    // again so each stream has its own sequential history. Never wait for
+    // slots held by other files. The last lane can use our original file.
+    fn streams(self) -> Result<Option<Streams<'a>>> {
+        let acquire = |n: usize| {
+            self.budget
+                .try_acquire_many(n as u32)
+                .or_else(|_| self.budget.try_acquire_many(n as u32 - 1))
+                .ok()
+                .map(|slots| (n, slots))
+        };
+        // Even a single sixteen-lane group can reuse eight streams when
+        // another worker or a low file limit leaves fewer than 15 slots.
+        let Some((width, slots)) =
+            acquire(self.width).or_else(|| if self.width == 16 { acquire(8) } else { None })
+        else {
+            return Ok(None);
+        };
+        let mut files = Vec::with_capacity(slots.num_permits());
+        for _ in 0..slots.num_permits() {
+            match self.source.open() {
+                Ok(file) => files.push(file),
+                Err(e) if e.is::<crate::s3::local::SourceChanged>() => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(Some(Streams {
+            source: self.source,
+            files,
+            width,
+            _slots: slots,
+        }))
+    }
 }
 
 impl Plan<'_> {
-    fn cached(engine: Md5Many) -> Self {
+    fn cached(engine: Md5Many, width: usize) -> Self {
         Self {
-            engine,
-            read_ahead: None,
+            md5: Some(engine),
+            layout: Layout::FixedWidth(width),
+            reads: Reads::Cached,
         }
     }
 }
 
-pub(super) fn matches_request(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Mode {
+    BatchMd5,
+    Blake3,
+}
+
+pub(super) fn mode(
+    size: u64,
+    part_size: u64,
     request: Algorithm,
     part_checksums: Algorithm,
     whole: HashAlgorithm,
     comparison: Option<ComparisonAlgorithm>,
-) -> bool {
-    // Only ordinary uploads add Content-MD5 to an otherwise unchecked
-    // request. Delegated uploads keep their authorization checksum path.
-    request == Algorithm::None
-        && part_checksums == Algorithm::Md5
-        && whole == HashAlgorithm::Blake3
-        && comparison.is_none_or(|algorithm| algorithm == ComparisonAlgorithm::Hash(whole))
-}
-
-fn enough_groups(parts: u64, lanes: usize, workers: usize) -> bool {
-    // Trade some thread parallelism for vectorization, but keep enough
-    // full groups for at least half the workers. Short tails run separately.
-    lanes >= 8 && parts / lanes as u64 >= workers.div_ceil(2) as u64
-}
-
-pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_>> {
-    if part_size != 16 << 20 || size / part_size < 32 {
+) -> Option<Mode> {
+    // Delegated uploads keep their authorization checksum path. Additional
+    // comparison algorithms can also require a separate concurrent pass.
+    if part_size != 16 << 20
+        || size / part_size < 16
+        || request != Algorithm::None
+        || whole != HashAlgorithm::Blake3
+        || comparison.is_some_and(|algorithm| algorithm != ComparisonAlgorithm::Hash(whole))
+    {
         return None;
     }
-    let engine = Md5Many::new();
-    if !enough_groups(
-        size / part_size,
-        engine.lanes(),
+    match part_checksums {
+        Algorithm::Md5 => Some(Mode::BatchMd5),
+        Algorithm::None => Some(Mode::Blake3),
+        Algorithm::Sha256 => None,
+    }
+}
+
+fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
+    // Keep at least half the workers busy with full groups. When 16 lanes
+    // spread the work too thinly, the same engine can batch eight parts.
+    let groups = workers.div_ceil(2) as u64;
+    [16, 8]
+        .into_iter()
+        .find(|&width| width <= lanes && parts / width as u64 >= groups)
+}
+
+// For BLAKE3 alone, spread complete parts across the workers as evenly
+// as possible. Each worker can interleave up to eight 128 KiB reads. One
+// lane can use the original file. Reserve spare files only after seeing
+// disk I/O and never wait if another transfer has claimed them.
+const BLAKE3_STREAMS: usize = 8;
+
+fn stream_groups(parts: usize, workers: usize, spare: usize) -> Option<usize> {
+    let width = BLAKE3_STREAMS.min((spare + 1) / workers);
+    if width < 4 || parts < 4 * workers {
+        return None;
+    }
+    Some(parts.div_ceil(width * workers) * workers)
+}
+
+pub(super) fn blake3_streams<'a>(
+    source: &'a Source,
+    part_size: u64,
+    readers: Option<&'a Semaphore>,
+) -> Option<Plan<'a>> {
+    let budget = readers?;
+    let groups = stream_groups(
+        (source.meta.len / part_size) as usize,
         rayon::current_num_threads(),
-    ) {
+        budget.available_permits(),
+    )?;
+    Some(Plan {
+        md5: None,
+        layout: Layout::Balanced { groups },
+        reads: Reads::OnDemand(Some(Reopen {
+            source,
+            budget,
+            width: BLAKE3_STREAMS,
+        })),
+    })
+}
+
+pub(super) fn for_file<'a>(
+    source: &'a Source,
+    file: &'a File,
+    part_size: u64,
+    need_md5: bool,
+    readers: Option<&'a Semaphore>,
+) -> Option<Plan<'a>> {
+    let size = source.meta.len;
+    let engine = Md5Many::new();
+    let workers = rayon::current_num_threads();
+    let width = group_width(size / part_size, engine.lanes(), workers)?;
+    let mount = source_mount(file)?;
+    let probe = can_probe();
+    // For BLAKE3 alone only the advisory read-ahead helps. Without it
+    // use the ordinary reader with a full-size buffer per part.
+    if !need_md5 && !probe {
         return None;
     }
+    if probe && cached(file, size) {
+        return need_md5.then(|| Plan::cached(engine, width));
+    }
+    local_nvme(file, mount).then_some(Plan {
+        md5: need_md5.then_some(engine),
+        layout: Layout::FixedWidth(width),
+        reads: if probe {
+            Reads::Advise(file)
+        } else {
+            Reads::OnDemand(readers.map(|budget| Reopen {
+                source,
+                budget,
+                // At most 32 descriptors can be retained across uploads.
+                // With more than two groups running, reuse eight streams
+                // for both halves of a sixteen-lane group.
+                width: if size / part_size / width as u64 > 2 && workers > 2 {
+                    8
+                } else {
+                    width
+                },
+            }))
+        },
+    })
+}
+
+fn source_mount(file: &File) -> Option<LocalMount> {
     // fstatfs itself can cost a server round trip on a network mount.
     let id = syq_rooted::btrfs::fdinfo_mount_id(file)?;
     let mounts = BufReader::new(File::open("/proc/self/mountinfo").ok()?);
-    let mount = local_mount(mounts, id)?;
-    let probe = can_probe();
-    if probe && cached(file, size) {
-        return Some(Plan::cached(engine));
-    }
+    local_mount(mounts, id)
+}
+
+fn local_nvme(file: &File, mount: LocalMount) -> bool {
     // A guest can see a network volume as a PCIe device. Decline this
     // optimization when CPUID reports a hypervisor. As with the queue
     // attributes below, this is a performance hint, not a guarantee.
     if mount == LocalMount::CacheOnly || std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 {
-        return None;
+        return false;
     }
-    let dev = file.metadata().ok()?.dev();
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let dev = meta.dev();
     let device = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
-    allows_scattered_reads(Path::new(&device)).then_some(Plan {
-        engine,
-        read_ahead: probe.then_some(file),
-    })
+    allows_scattered_reads(Path::new(&device))
+}
+
+// Keep the sequential hint on the original descriptor even when streams
+// are available. Workers that find only the start of each part cached can
+// still need read-ahead for the rest. The upload may later reuse this
+// descriptor for out-of-order parts, so restore it after preparation.
+pub(super) fn blake3_reads<'a, T>(
+    file: &File,
+    streams: Option<Plan<'a>>,
+    read: impl FnOnce(Option<Plan<'a>>) -> T,
+) -> T {
+    let probe = can_probe();
+    if (!probe && streams.is_none())
+        || !source_mount(file).is_some_and(|mount| local_nvme(file, mount))
+    {
+        return read(None);
+    }
+    // SAFETY: this is a live descriptor for the whole call. Neither hint
+    // changes the file or replaces any checked reads.
+    let advise = |mode| unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, mode) };
+    if !probe || advise(libc::POSIX_FADV_SEQUENTIAL) != 0 {
+        return read(streams);
+    }
+    let result = read(streams);
+    advise(libc::POSIX_FADV_NORMAL);
+    result
 }
 
 fn disk(device: &Path) -> PathBuf {
@@ -201,12 +412,13 @@ fn cached(file: &File, size: u64) -> bool {
     }
 }
 
-// Request at most one window per lane in each round. At 64 KiB per
-// read this overlaps the next window with the second half of this one.
+// Cover the current read and the following one. Eight lanes consume a
+// full window per round, so they need two windows at the start. Sixteen
+// lanes read half a window and keep the same overlap with one initial hint.
 const WINDOW: u64 = 128 << 10;
 
-fn next_window(next: &mut u64, offset: u64, length: u64) -> Option<(u64, u64)> {
-    if *next >= length || *next >= offset + WINDOW {
+fn next_window(next: &mut u64, offset: u64, step: usize, length: u64) -> Option<(u64, u64)> {
+    if *next >= length || *next >= offset + 2 * step as u64 {
         return None;
     }
     let start = *next;
@@ -228,6 +440,15 @@ fn advise(file: &File, offset: u64, len: u64) {
     }
 }
 
+// Unlike rchar, read_bytes counts storage I/O, not reads from the page
+// cache. Use only this worker's counter. Missing accounting is harmless.
+fn storage_read_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/thread-self/io")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("read_bytes: ")?.parse().ok())
+}
+
 pub(super) fn hash<R>(
     size: u64,
     part_size: u64,
@@ -238,18 +459,30 @@ pub(super) fn hash<R>(
 where
     R: FnMut(&mut [u8], u64) -> Result<()>,
 {
-    let Plan { engine, read_ahead } = plan;
-    let width = engine.lanes();
+    hash_with_io(
+        size,
+        part_size,
+        plan,
+        compare_blake3,
+        open,
+        storage_read_bytes,
+    )
+}
+
+fn hash_with_io<R>(
+    size: u64,
+    part_size: u64,
+    plan: Plan<'_>,
+    compare_blake3: bool,
+    open: impl Fn(u64) -> Result<R> + Sync,
+    read_bytes: impl Fn() -> Option<u64> + Sync,
+) -> Result<Hashes>
+where
+    R: FnMut(&mut [u8], u64) -> Result<()>,
+{
+    let Plan { md5, layout, reads } = plan;
     let count = size.div_ceil(part_size) as usize;
-    // Only equal, full lanes use the library's fast kernel. A short group
-    // can otherwise occupy a single worker longer than all the full groups.
-    // Schedule its parts individually with the usual 1 MiB read size.
-    let batched = (size / part_size) as usize / width * width;
-    let jobs: Vec<_> = (0..batched)
-        .step_by(width)
-        .map(|i| i..i + width)
-        .chain((batched..count).map(|i| i..i + 1))
-        .collect();
+    let jobs = layout.jobs((size / part_size) as usize, count);
     let groups = jobs
         .into_par_iter()
         .map(|indices| -> Result<_> {
@@ -261,45 +494,122 @@ where
             }
             let mut states = vec![Md5State::new(); parts.len()];
             let mut scratch = crate::s3::file_body::scratch();
-            let step = scratch.len() / parts.len();
-            let prefetch =
-                read_ahead.filter(|_| parts.len() > 1 && step as u64 <= WINDOW && can_probe());
+            let lanes = parts.len();
+            let chunk_size = scratch.len();
+            let mut step = match layout {
+                Layout::Balanced { .. } if lanes > 1 => chunk_size / BLAKE3_STREAMS,
+                _ => chunk_size / lanes,
+            };
+            let (prefetch, reopen) = match reads {
+                Reads::Advise(file) if parts.len() > 1 && step as u64 <= WINDOW && can_probe() => {
+                    (Some(file), None)
+                }
+                Reads::OnDemand(reopen) if lanes > 1 => (None, reopen),
+                _ => (None, None),
+            };
             let mut next = 0;
-            for offset in (0..length).step_by(step) {
+            let mut round = |indices: std::ops::Range<usize>,
+                             offset: u64,
+                             step: usize,
+                             streams: Option<&Streams>|
+             -> Result<u64> {
                 if let Some(file) = prefetch {
-                    if let Some((at, len)) = next_window(&mut next, offset, length) {
+                    while let Some((at, len)) = next_window(&mut next, offset, step, length) {
                         for (start, _, _) in &parts {
                             advise(file, start + at, len);
                         }
                     }
                 }
                 let n = (length - offset).min(step as u64) as usize;
-                let mut slices = Vec::with_capacity(parts.len());
-                for ((start, read, tree), chunk) in
-                    parts.iter_mut().zip(scratch.chunks_exact_mut(step))
+                let mut slices = Vec::with_capacity(if md5.is_some() { indices.len() } else { 0 });
+                for (lane, ((start, read, tree), chunk)) in parts[indices.clone()]
+                    .iter_mut()
+                    .zip(scratch.chunks_exact_mut(step))
+                    .enumerate()
                 {
-                    read(&mut chunk[..n], *start + offset)?;
+                    if let Some((source, input)) = streams.and_then(|s| s.lane(lane)) {
+                        super::read_part(
+                            source,
+                            input,
+                            *start + length,
+                            &mut chunk[..n],
+                            *start + offset,
+                        )?;
+                    } else {
+                        read(&mut chunk[..n], *start + offset)?;
+                    }
                     tree.update(&chunk[..n]);
-                    slices.push(&chunk[..n]);
+                    if md5.is_some() {
+                        slices.push(&chunk[..n]);
+                    }
                 }
-                engine.update_many(&mut states, &slices);
+                if let Some(engine) = md5 {
+                    engine.update_many(&mut states[indices], &slices);
+                }
+                Ok(offset + n as u64)
+            };
+            // Only pay for independent read-ahead when the first round
+            // needed disk I/O.
+            let mut first = 0;
+            let mut streams = None;
+            let before = if prefetch.is_none()
+                && !matches!(reads, Reads::Cached)
+                && (lanes == 8 || reopen.is_some())
+            {
+                read_bytes()
+            } else {
+                None
+            };
+            if let Some(start) = before {
+                first = round(0..lanes, 0, step, None)?;
+                if first < length && read_bytes().is_some_and(|end| end > start) {
+                    if let Some(reopen) = reopen {
+                        streams = Reopen {
+                            width: reopen.width.min(lanes),
+                            ..reopen
+                        }
+                        .streams()?;
+                    }
+                    // Shorter reads can overlap the next pages of a shared
+                    // file with hashing on other lanes.
+                    if streams.is_none() && lanes == 8 {
+                        step = step.min(32 * 1024);
+                    }
+                }
+            }
+            let group = if matches!(layout, Layout::Balanced { .. }) && streams.is_none() {
+                // Cached bytes or no spare descriptors. Finish each part
+                // with the ordinary reader's full buffer, without rereading
+                // the prefix that supplied the I/O sample.
+                step = chunk_size;
+                1
+            } else {
+                streams.as_ref().map_or(lanes, |s| s.width)
+            };
+            for start in (0..lanes).step_by(group) {
+                let mut offset = first;
+                while offset < length {
+                    offset = round(start..start + group, offset, step, streams.as_ref())?;
+                }
             }
             Ok(states
                 .into_iter()
                 .zip(parts)
                 .map(|(state, (_, _, tree))| {
                     (
-                        base64::engine::general_purpose::STANDARD.encode(state.finalize()),
+                        md5.map(|_| {
+                            base64::engine::general_purpose::STANDARD.encode(state.finalize())
+                        }),
                         tree.finish(),
                     )
                 })
                 .collect::<Vec<_>>())
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut checksums = Vec::with_capacity(count);
+    let mut checksums = Vec::with_capacity(if md5.is_some() { count } else { 0 });
     let mut pieces = Vec::new();
     for (checksum, subtrees) in groups.into_iter().flatten() {
-        checksums.push(checksum);
+        checksums.extend(checksum);
         pieces.extend(subtrees);
     }
     let whole = Digest::from_hash(HashAlgorithm::Blake3, &subtrees::merge(&pieces, size)).value;
@@ -317,47 +627,66 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn ordinary_md5_can_reuse_the_whole_blake3_for_comparison() {
-        use Algorithm::{Md5, Sha256};
-        let ordinary = Algorithm::None;
-        let blake = HashAlgorithm::Blake3;
-        assert!(matches_request(ordinary, Md5, blake, None));
-        assert!(!matches_request(Md5, Md5, blake, None));
-        assert!(!matches_request(Sha256, Sha256, blake, None));
-        assert!(!matches_request(ordinary, Algorithm::None, blake, None));
-        assert!(!matches_request(ordinary, Md5, HashAlgorithm::Sha256, None));
-        assert!(matches_request(
-            ordinary,
-            Md5,
-            blake,
-            Some(ComparisonAlgorithm::Hash(blake))
-        ));
-        for comparison in [
-            ComparisonAlgorithm::Hash(HashAlgorithm::Sha256),
-            ComparisonAlgorithm::Hash(HashAlgorithm::Md5),
-            ComparisonAlgorithm::Hash(HashAlgorithm::Xxh3),
-            ComparisonAlgorithm::Crc64Nvme,
-        ] {
-            assert!(!matches_request(ordinary, Md5, blake, Some(comparison)));
+    fn ordinary_uploads_can_reuse_the_whole_blake3_for_comparison() {
+        use Algorithm::{Md5, None as Plain, Sha256};
+        use ComparisonAlgorithm::Hash;
+        use HashAlgorithm::Blake3;
+        let select =
+            |request, parts, whole, cmp| mode(256 << 20, 16 << 20, request, parts, whole, cmp);
+        assert_eq!(select(Sha256, Sha256, Blake3, None), None);
+        assert_eq!(select(Plain, Sha256, Blake3, None), None);
+        for (parts, expected) in [(Md5, Mode::BatchMd5), (Plain, Mode::Blake3)] {
+            for cmp in [None, Some(Hash(Blake3))] {
+                assert_eq!(select(Plain, parts, Blake3, cmp), Some(expected));
+                assert_eq!(select(Md5, parts, Blake3, cmp), None);
+                assert_eq!(select(Sha256, parts, Blake3, cmp), None);
+            }
+            assert_eq!(select(Plain, parts, HashAlgorithm::Sha256, None), None);
+            for cmp in [
+                Hash(HashAlgorithm::Sha256),
+                Hash(HashAlgorithm::Md5),
+                Hash(HashAlgorithm::Xxh3),
+                ComparisonAlgorithm::Crc64Nvme,
+            ] {
+                assert_eq!(select(Plain, parts, Blake3, Some(cmp)), None);
+            }
         }
-        assert!(!matches_request(
-            Md5,
-            Md5,
-            blake,
-            Some(ComparisonAlgorithm::Hash(blake))
-        ));
+    }
+
+    #[test]
+    fn read_optimizations_require_large_files_with_standard_parts() {
+        use Algorithm::{Md5, None as Plain};
+        use HashAlgorithm::Blake3;
+        for checksum in [Plain, Md5] {
+            let select = |size, part| mode(size, part, Plain, checksum, Blake3, None);
+            assert!(select(256 << 20, 16 << 20).is_some());
+            assert_eq!(select((256 << 20) - 1, 16 << 20), None);
+            assert_eq!(select(512 << 20, 8 << 20), None);
+            assert_eq!(select(512 << 20, 32 << 20), None);
+        }
     }
 
     #[test]
     fn require_full_groups_for_at_least_half_the_workers() {
-        for lanes in [8, 16] {
-            for workers in [1usize, 4, 5, 8, 16, 96] {
-                let minimum = (lanes * workers.div_ceil(2)) as u64;
-                assert!(enough_groups(minimum, lanes, workers));
-                assert!(!enough_groups(minimum - 1, lanes, workers));
+        for (workers, minimum, wide) in [
+            (1, 8, 16),
+            (2, 8, 16),
+            (4, 16, 32),
+            (5, 24, 48),
+            (8, 32, 64),
+            (16, 64, 128),
+            (96, 384, 768),
+        ] {
+            for lanes in [8, 16] {
+                assert_eq!(group_width(minimum - 1, lanes, workers), None);
             }
+            assert_eq!(group_width(minimum, 8, workers), Some(8));
+            assert_eq!(group_width(wide, 8, workers), Some(8));
+            assert_eq!(group_width(minimum, 16, workers), Some(8));
+            assert_eq!(group_width(wide - 1, 16, workers), Some(8));
+            assert_eq!(group_width(wide, 16, workers), Some(16));
         }
-        assert!(!enough_groups(512, 4, 4));
+        assert_eq!(group_width(512, 4, 4), None);
     }
 
     #[test]
@@ -367,7 +696,7 @@ mod tests {
         let data: Vec<_> = (0..engine.lanes() * part + 37)
             .map(|n| (n % 251) as u8)
             .collect();
-        let plan = Plan::cached(engine);
+        let plan = Plan::cached(engine, engine.lanes());
         let hashes = hash(data.len() as u64, part as u64, plan, true, |_| {
             Ok(|buffer: &mut [u8], offset| {
                 let start = offset as usize;
@@ -487,14 +816,15 @@ mod tests {
                 let mut next = 0;
                 let mut covered = 0;
                 for offset in (0..length).step_by(step) {
-                    if let Some((at, len)) = next_window(&mut next, offset, length) {
+                    let through = (offset + 2 * step as u64).min(length);
+                    while let Some((at, len)) = next_window(&mut next, offset, step, length) {
                         assert_eq!(covered, at);
-                        assert!(at >= offset && at < offset + WINDOW);
+                        assert!(at >= offset && at < through);
                         assert!((1..=WINDOW).contains(&len));
                         covered += len;
                         assert!(covered <= length);
                     }
-                    assert!(covered >= (offset + step as u64).min(length));
+                    assert!(covered >= through);
                 }
                 assert_eq!(covered, length);
             }
@@ -517,34 +847,275 @@ mod tests {
                 Ok(())
             })
         };
-        let ordinary = hash(size, part, Plan::cached(engine), false, read).unwrap();
+        let cached = Plan::cached(engine, engine.lanes());
+        let ordinary = hash(size, part, cached, false, read).unwrap();
         let plan = Plan {
-            engine,
-            read_ahead: Some(&file),
+            md5: Some(engine),
+            layout: Layout::FixedWidth(engine.lanes()),
+            reads: Reads::Advise(&file),
         };
         let advised = hash(size, part, plan, false, read).unwrap();
         assert_eq!(ordinary.whole, advised.whole);
         assert_eq!(ordinary.checksums, advised.checksums);
+        let comparison = Plan {
+            md5: None,
+            layout: Layout::FixedWidth(engine.lanes()),
+            reads: Reads::Advise(&file),
+        };
+        let checked = hash(size, part, comparison, true, read).unwrap();
+        assert_eq!(checked.whole, ordinary.whole);
+        assert_eq!(checked.comparison.as_ref(), Some(&ordinary.whole));
+        assert!(checked.checksums.is_empty());
+        assert!(checked.concurrent);
     }
 
     #[test]
     fn one_read_and_one_end_check_per_part_with_short_lanes_and_groups() {
         let engine = Md5Many::new();
+        let chunk = crate::s3::file_body::scratch().len();
+        let unused = || panic!("unexpected storage I/O probe");
+        check_parts(
+            engine,
+            engine.lanes(),
+            Reads::Cached,
+            chunk / engine.lanes(),
+            unused,
+        );
+        if engine.lanes() > 8 {
+            check_parts(engine, 8, Reads::Cached, chunk / 8, unused);
+            check_parts(engine, 16, Reads::OnDemand(None), chunk / 16, unused);
+        }
+    }
+
+    #[test]
+    fn eight_lanes_shorten_unadvised_reads_only_after_storage_io() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let engine = Md5Many::new();
+        if engine.lanes() >= 8 {
+            let bytes = AtomicU64::new(0);
+            check_parts(engine, 8, Reads::OnDemand(None), 32 * 1024, || {
+                Some(bytes.fetch_add(4096, Ordering::Relaxed))
+            });
+            check_parts(engine, 8, Reads::OnDemand(None), 128 * 1024, || Some(4096));
+            check_parts(engine, 8, Reads::OnDemand(None), 128 * 1024, || None);
+        }
+    }
+
+    fn selected_file(path: &Path) -> Source {
+        let args = crate::cli::Args::parse_args(
+            &[
+                "cp",
+                path.to_str().unwrap(),
+                "--to",
+                "s3://bucket",
+                "--as",
+                "object",
+            ]
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        crate::s3::local::upload_plan(&args)
+            .unwrap()
+            .sources
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn blake3_groups_balance_reads_within_spare_file_limits() {
+        assert_eq!(stream_groups(16, 2, 15), Some(2));
+        assert_eq!(stream_groups(32, 4, 31), Some(4));
+        assert_eq!(stream_groups(40, 4, 31), Some(8));
+        assert_eq!(stream_groups(32, 4, 30), Some(8));
+        assert_eq!(stream_groups(64, 8, 31), Some(16));
+        assert_eq!(stream_groups(64, 8, 30), None);
+        assert_eq!(stream_groups(31, 8, 31), None);
+        for workers in 1..=8 {
+            for full in 4 * workers..=128 {
+                let groups = stream_groups(full, workers, 31).unwrap();
+                let jobs = Layout::Balanced { groups }.jobs(full, full + 1);
+                assert!(groups.is_multiple_of(workers));
+                let width = full.div_ceil(groups);
+                assert!(width <= 8 && width * workers <= 32);
+                assert!(jobs[..groups]
+                    .iter()
+                    .all(|job| (width - 1..=width).contains(&job.len())));
+                assert_eq!(jobs[groups], full..full + 1);
+                assert!(jobs.into_iter().flatten().eq(0..full + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn blake3_only_reuses_the_first_read_and_finishes_warm_parts_one_at_a_time() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let part = 512 << 10;
+        let size = part * 8 + 1;
+        let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let root = crate::test_support::tempdir().unwrap();
+        let path = root.path().join("input");
+        std::fs::write(&path, &bytes).unwrap();
+        let source = selected_file(&path);
+        let file = source.open().unwrap();
+        let whole = blake3::hash(&bytes).to_hex().to_string();
+        let prefix = 128 << 10;
+        for (groups, cold, slots, shared) in [
+            (1, None, 8, size),
+            (1, Some(false), 8, size),
+            (1, Some(true), 6, size),
+            (1, Some(true), 7, 7 * prefix + part + 1),
+            (1, Some(true), 8, 8 * prefix + 1),
+            // Two, three and three full parts, followed by one byte.
+            (3, Some(true), 8, 8 * prefix + 1),
+            (3, Some(false), 8, size),
+        ] {
+            let budget = Semaphore::new(slots);
+            let plan = Plan {
+                md5: None,
+                layout: Layout::Balanced { groups },
+                reads: Reads::OnDemand(Some(Reopen {
+                    source: &source,
+                    budget: &budget,
+                    width: 8,
+                })),
+            };
+            let original = AtomicU64::new(0);
+            let open = |end: u64| {
+                let (original, source, file) = (&original, &source, &file);
+                Ok(move |buffer: &mut [u8], offset: u64| {
+                    if shared == size && offset % part == prefix {
+                        assert_eq!(offset + buffer.len() as u64, end);
+                    }
+                    original.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+                    super::super::read_part(source, file, end, buffer, offset)
+                })
+            };
+            let counter = || {
+                cold.map(|disk| {
+                    if disk {
+                        original.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    }
+                })
+            };
+            let hashes = hash_with_io(size, part, plan, true, open, counter).unwrap();
+            assert_eq!(original.load(Ordering::Relaxed), shared);
+            assert_eq!(budget.available_permits(), slots);
+            assert!(hashes.concurrent && hashes.checksums.is_empty());
+            assert_eq!(hashes.whole, whole);
+            assert_eq!(hashes.comparison.as_ref(), Some(&whole));
+        }
+    }
+
+    #[test]
+    fn cold_groups_reuse_checked_streams_within_the_file_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let part = 256 << 10;
+        let size = part * 16;
+        let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let root = crate::test_support::tempdir().unwrap();
+        let path = root.path().join("input");
+        std::fs::write(&path, &bytes).unwrap();
+        let source = selected_file(&path);
+        let file = source.open().unwrap();
+        let whole = blake3::hash(&bytes).to_hex().to_string();
+        let checksums: Vec<_> = bytes
+            .chunks(part as usize)
+            .map(|b| Algorithm::Md5.digest(b).unwrap())
+            .collect();
+        // Every lane reads its first 64 KiB from the original file. With
+        // seven spare slots the last lane of each half keeps using it.
+        for (cold, width, slots, shared) in [
+            (false, 8, 8, size),
+            (true, 8, 6, size),
+            (true, 8, 7, (1 << 20) + 2 * (part - (64 << 10))),
+            (true, 8, 8, 1 << 20),
+            (true, 16, 6, size),
+            (true, 16, 7, (1 << 20) + 2 * (part - (64 << 10))),
+            (true, 16, 14, 1 << 20),
+            (true, 16, 15, (1 << 20) + part - (64 << 10)),
+            (true, 16, 16, 1 << 20),
+        ] {
+            let budget = Semaphore::new(slots);
+            let plan = Plan {
+                md5: Some(Md5Many::new()),
+                layout: Layout::FixedWidth(16),
+                reads: Reads::OnDemand(Some(Reopen {
+                    source: &source,
+                    budget: &budget,
+                    width,
+                })),
+            };
+            let original = AtomicU64::new(0);
+            let open = |end| {
+                let (original, source, file) = (&original, &source, &file);
+                Ok(move |buffer: &mut [u8], offset| {
+                    original.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+                    super::super::read_part(source, file, end, buffer, offset)
+                })
+            };
+            let counter = || {
+                Some(if cold {
+                    original.load(Ordering::Relaxed)
+                } else {
+                    0
+                })
+            };
+            let hashes = hash_with_io(size, part, plan, true, open, counter).unwrap();
+            assert_eq!(original.load(Ordering::Relaxed), shared);
+            assert_eq!(budget.available_permits(), slots);
+            assert!(hashes.concurrent);
+            assert_eq!(hashes.whole, whole);
+            assert_eq!(hashes.comparison.as_ref(), Some(&whole));
+            assert_eq!(hashes.checksums, checksums);
+        }
+        std::fs::write(&path, b"changed").unwrap();
+        let budget = Semaphore::new(8);
+        let reopen = Reopen {
+            source: &source,
+            budget: &budget,
+            width: 8,
+        };
+        let result = reopen.streams();
+        assert!(result.is_err_and(|e| e.is::<crate::s3::local::SourceChanged>()));
+        assert_eq!(budget.available_permits(), 8);
+        std::fs::remove_file(&path).unwrap();
+        assert!(reopen.streams().unwrap().is_none());
+        assert_eq!(budget.available_permits(), 8);
+    }
+
+    fn check_parts(
+        engine: Md5Many,
+        width: usize,
+        reads: Reads<'_>,
+        step: usize,
+        read_bytes: impl Fn() -> Option<u64> + Sync,
+    ) {
         let part = 256 * 1024;
-        let group = engine.lanes() * part;
+        let group = width * part;
+        let initial = crate::s3::file_body::scratch().len() / width;
         let data: Vec<u8> = (0..(2 * group + part)).map(|i| (i % 251) as u8).collect();
         for size in [group + 1, group + part + 65_591, 2 * group - 1, 2 * group] {
             let bytes = &data[..size];
             let checked = Mutex::new(Vec::new());
-            let plan = Plan::cached(engine);
-            let hashes = hash(size as u64, part as u64, plan, false, |end| {
+            let plan = Plan {
+                md5: Some(engine),
+                layout: Layout::FixedWidth(width),
+                reads,
+            };
+            let open = |end: u64| {
                 let mut next = (end - 1) / part as u64 * part as u64;
                 let checked = &checked;
-                Ok(move |buffer: &mut [u8], offset| {
+                Ok(move |buffer: &mut [u8], offset: u64| {
                     assert_eq!(offset, next);
                     // Each leftover part fits in one unsplit scratch buffer.
                     if offset >= (size / group * group) as u64 {
                         assert_eq!(offset + buffer.len() as u64, end);
+                    } else if offset.is_multiple_of(part as u64) {
+                        assert_eq!(buffer.len(), part.min(initial));
+                    } else {
+                        assert_eq!(buffer.len(), part.min(step));
                     }
                     next += buffer.len() as u64;
                     assert!(next <= end);
@@ -554,8 +1125,9 @@ mod tests {
                     }
                     Ok(())
                 })
-            })
-            .unwrap();
+            };
+            let hashes =
+                hash_with_io(size as u64, part as u64, plan, false, open, &read_bytes).unwrap();
             let mut ends = checked.into_inner().unwrap();
             ends.sort_unstable();
             let expected: Vec<_> = (part..size).step_by(part).chain([size]).collect();
@@ -577,7 +1149,8 @@ mod tests {
         let engine = Md5Many::new();
         let full = engine.lanes() as u64 * 1024;
         for size in [full, full + 1] {
-            let result = hash(size, 1024, Plan::cached(engine), false, |end| {
+            let plan = Plan::cached(engine, engine.lanes());
+            let result = hash(size, 1024, plan, false, |end| {
                 Ok(move |buffer: &mut [u8], offset| {
                     buffer.fill(0);
                     anyhow::ensure!(

@@ -3738,11 +3738,13 @@ fn parallel_minimum(network: bool) -> usize {
     }
 }
 
+#[cfg(test)]
 fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     parallel_map_from(PAR_MIN, items, f)
 }
 
-/// `parallel_map` for batches of at least `minimum` items.
+/// `f` for each of `items`, in order, on the metadata pool when there are at
+/// least `minimum`.
 fn parallel_map_from<T: Sync, R: Send>(
     minimum: usize,
     items: &[T],

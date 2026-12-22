@@ -19,24 +19,41 @@
 //!   follow until one costs enough rate to undo in turn, or the limit hits
 //!   one request. Gradual steps accept smaller gains than doubling does,
 //!   unless the service has asked for fewer requests in this batch.
-//! - When the service asks for fewer requests (HTTP 429 or 503), the limit
-//!   halves as the response arrives, whether or not a window is open or the
-//!   request is then retried. Requests admitted before that halving ran into
-//!   what it answered, and their retries keep their permits, so further
-//!   refusals while any of them is in flight do not halve it again: a burst
-//!   halves the limit once, not once per refusal. Only a halving has this
-//!   effect; a refusal after any other change halves at once.
+//! - When the service refuses requests (HTTP 429 or 503), `pressure` finds how
+//!   many it accepts, and these measurements resume once that is as many as
+//!   they had chosen.
+//!
+//! A refused request gives its slot up and waits in line for another, rather
+//! than sleep through a backoff of its own in it. The backoffs of requests
+//! that are refused again and again grow long, while the service is kept busy
+//! by newer requests, and the copy would end up waiting for those few alone.
+//! Sending a refused request instead of a new one asks no more of the
+//! service. So a free slot goes to the first of
+//!
+//! - a refused request whose backoff has ended. It ends no later than it would
+//!   have alone, but the request then waits for a slot;
+//! - a request that was refused before another was accepted, even if its
+//!   backoff has not ended, up to `EARLY_TURNS` times. More refusals than
+//!   that have to do with the request rather than with how many there are,
+//!   and need the longer backoffs. So does a service that names the time to
+//!   wait, and a last attempt, which also makes up for the time saved before:
+//!   no request gives up sooner than it would have alone;
+//! - a new request.
 //!
 //! A window starts only once nearly all requests admitted before the last
 //! change have finished, so a change is never judged by the requests that
 //! caused it. It ends once as many requests have finished as were in flight
 //! on average, which by Little's law takes a mean response time, and once
-//! the finished requests' time within the window accounts for most of the
-//! window's request-seconds in flight, so that quick checks finishing beside
-//! long transfers do not stand for the transfers. Requests that stay in
-//! flight only bound that wait, to at most `UNCOVERED_WAIT`.
-use super::{outage::Outage, Options, Route};
+//! released slots account for most of the window's time in flight, so that
+//! quick checks finishing beside long transfers do not stand for the
+//! transfers. A released slot that needed no request contributes only to
+//! that accounting. It adds no work or completed request. Requests that
+//! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
+use super::{Options, Route};
+use pressure::{Change, Next, Pressure};
 use std::{
+    collections::VecDeque,
+    future::Future,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
@@ -44,9 +61,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{watch, Notify},
+    sync::{watch, Notify, OwnedSemaphorePermit},
     time::Instant,
 };
+
+mod pressure;
 
 /// Requests in flight when a batch starts, unless planning chooses another
 /// start or the user fixed the count.
@@ -63,9 +82,8 @@ const MIN_COMPLETIONS: usize = 16;
 /// windows' time, so that a few slow ones cannot hold back every decision.
 const STRAGGLERS: usize = 16;
 const STRAGGLER_WINDOWS: u32 = 4;
-/// The share of the window's request-seconds in flight that the finished
-/// requests' time within the window must account for before it describes
-/// the limit.
+/// The share of the window's time in flight that released slots must
+/// account for before the window describes the limit.
 const COVERED: f64 = 0.7;
 /// The longest a window that has seen enough requests finish waits for the
 /// rest to account for its time. A request may take hours, so one still in
@@ -75,6 +93,12 @@ const UNCOVERED_WAIT: Duration = Duration::from_secs(30);
 /// Work credited to each request besides its bytes, for the fixed cost of a
 /// request, so that checks and small objects count as progress.
 const REQUEST_CREDIT: u64 = crate::tune::FILE_CREDIT;
+/// How often a refused request may go again before its backoff ends. With
+/// fewer turns, one or two of a thousand files that were refused by chance
+/// sleep on after all others are done. With more, the last attempt of a
+/// request with troubles of its own has too much time to make up for. The
+/// SDK's first five backoffs take 15 seconds on average, and all ten 65.
+const EARLY_TURNS: u32 = 5;
 
 /// The fastest control response at which an endpoint counts as far away, so
 /// that copies of many small objects start with every request their memory
@@ -101,26 +125,38 @@ pub(super) const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
 /// that hashes each file to the request that sends it.
 pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
 
+struct UploadFiles {
+    retained: Arc<tokio::sync::Semaphore>,
+    readers: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl UploadFiles {
+    fn new(slots: usize, objects: usize) -> Self {
+        // Every multipart file may stay open through its final request.
+        // Only slots that cannot be needed for that are available to hashers.
+        let retained = slots.min(objects);
+        Self {
+            retained: Arc::new(tokio::sync::Semaphore::new(retained)),
+            readers: (slots > retained)
+                .then(|| Arc::new(tokio::sync::Semaphore::new(slots - retained))),
+        }
+    }
+}
+
 pub(super) struct Tuning {
     control: Arc<ControlSamples>,
     tigris: bool,
     upload: bool,
     pub requests: Arc<Budget>,
     pub reads: crate::s3::read_recovery::Recovery,
-    retained_upload_files: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    retained_upload_files: std::sync::OnceLock<UploadFiles>,
     pub upload_buffer_bytes: u64,
     pub upload_buffers: Arc<tokio::sync::Semaphore>,
 }
 impl Tuning {
-    /// `control` receives the client's HEAD and LIST response times, and
-    /// `outage` reports each response that asks the client to slow down.
-    pub fn new(
-        options: &Options,
-        args: &crate::cli::Args,
-        control: Arc<ControlSamples>,
-        outage: Arc<Outage>,
-    ) -> Self {
-        Self::with_memory(options, args, control, outage, || {
+    /// `control` receives the client's HEAD and LIST response times.
+    pub fn new(options: &Options, args: &crate::cli::Args, control: Arc<ControlSamples>) -> Self {
+        Self::with_memory(options, args, control, || {
             #[cfg(target_os = "linux")]
             {
                 crate::resources::Capacity::initial_memory()
@@ -136,7 +172,6 @@ impl Tuning {
         options: &Options,
         args: &crate::cli::Args,
         control: Arc<ControlSamples>,
-        outage: Arc<Outage>,
         available: impl FnOnce() -> u64,
     ) -> Self {
         let fixed = args
@@ -152,14 +187,14 @@ impl Tuning {
         } else {
             UPLOAD_BUFFER_BYTES
         };
-        let requests = Arc::new(Budget::new(
+        let requests = Budget::new(
             args.transfer.tuning_options.and_then(|t| t.s3_requests),
             args.transfer
                 .resource_limits
                 .as_ref()
                 .and_then(|limits| limits.s3_requests),
-        ));
-        outage.slow_down(&requests);
+        );
+        let requests = Arc::new(requests.retries(options.retries));
         Self {
             control,
             reads: crate::s3::read_recovery::Recovery::default(),
@@ -177,18 +212,37 @@ impl Tuning {
     /// Keep at most one file per request slot across hashing and sending.
     /// Size this after source selection so its pinned roots count against
     /// descriptor headroom. A full budget just means reopening per request.
+    fn upload_files(&self, objects: usize) -> &UploadFiles {
+        self.retained_upload_files.get_or_init(|| {
+            let slots = small_object_capacity(1)
+                .unwrap_or(0)
+                .min(self.request_limit())
+                .min(32);
+            UploadFiles::new(slots, objects)
+        })
+    }
+    /// Reserve for all planned multipart files, including those whose
+    /// preparation has not started yet. The first call sets both limits.
+    pub fn multipart_files(
+        &self,
+        objects: usize,
+    ) -> (
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        Option<Arc<tokio::sync::Semaphore>>,
+    ) {
+        let files = self.upload_files(if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            objects
+        } else {
+            usize::MAX
+        });
+        (
+            files.retained.clone().try_acquire_owned().ok(),
+            files.readers.clone(),
+        )
+    }
     pub fn retain_upload_file(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.retained_upload_files
-            .get_or_init(|| {
-                let slots = small_object_capacity(1)
-                    .unwrap_or(0)
-                    .min(self.request_limit())
-                    .min(32);
-                Arc::new(tokio::sync::Semaphore::new(slots))
-            })
-            .clone()
-            .try_acquire_owned()
-            .ok()
+        // Storage-authorized uploads only retain files while sending.
+        self.multipart_files(usize::MAX).0
     }
     #[cfg(test)]
     pub fn observe_control(&self, elapsed: Duration) {
@@ -398,14 +452,14 @@ impl Policy {
         self.reference = (after != here.limit).then_some(here);
         after
     }
-    /// The service asked for fewer requests.
-    pub fn throttled(&mut self, limit: usize) -> usize {
+    /// The service refused requests. What was measured before says little
+    /// about the limit it leaves.
+    pub fn refused(&mut self) {
         *self = Self {
             settled: true,
             throttled: true,
             ..Self::default()
         };
-        (limit / 2).max(1)
     }
 }
 
@@ -420,9 +474,9 @@ struct Window {
     completed: usize,
     /// The finished requests' response times, in seconds.
     responses: f64,
-    /// The part of those response times since `start`, in seconds: the
-    /// finished requests' share of `area`. A request admitted before the
-    /// window counts only its time within it.
+    /// The share of `area` accounted for by released slots, in seconds.
+    /// Include slots returned unused, so their wait does not look like a
+    /// slow request that is still in flight.
     covered: f64,
     /// The mean time a request spent in flight in the last complete window,
     /// which bounds the wait for stragglers.
@@ -473,12 +527,10 @@ impl Window {
         if (self.completed as f64) < in_flight.max(MIN_COMPLETIONS as f64) {
             return None;
         }
-        // Little's law holds for the requests that finished only once their
-        // time within the window accounts for most of the time requests
-        // spent in flight in it: quick checks finishing beside long
-        // transfers would otherwise stand for the transfers too, and so
-        // would one long transfer from before the window finishing early in
-        // it while the others are still in flight.
+        // Wait for most of the time in flight to be accounted for. Quick
+        // checks finishing beside long transfers would otherwise stand for
+        // the transfers too, as would one long transfer from before the
+        // window finishing early while the others are still in flight.
         let covered = self.covered >= COVERED * self.area;
         // Once the window has waited long enough for its stragglers, those
         // still in flight count as having carried nothing yet, and the rate
@@ -519,24 +571,36 @@ impl Control {
 }
 
 struct State {
+    /// Requests in flight.
     active: usize,
     limit: usize,
     /// Counts changes of the limit.
     generation: u64,
     /// When the limit last changed.
     changed: Instant,
-    /// Requests in flight admitted before the last change.
+    /// Requests in flight sent before the last change.
     old: usize,
-    /// Requests in flight admitted before the service last asked for fewer
-    /// requests, whose refusals that halving answered.
-    refused: usize,
-    /// The generation that halving started, and when.
-    cut: (u64, Instant),
     /// `None` when the user fixed the count.
     control: Option<Control>,
+    /// Sets the limit from the service's first refusal until it accepts as
+    /// many requests as before.
+    pressure: Option<Pressure>,
+    /// When the task that runs `Budget::keep_time` looks again, if one does.
+    alarm: Option<Instant>,
+    /// Refused requests that will be sent again.
+    refused: usize,
+    /// Those of them that may go in the next free slot, in order: the ones
+    /// whose backoff has ended, and the ones that need not wait for that.
+    due: VecDeque<Arc<Turn>>,
+    early: VecDeque<Arc<Turn>>,
+    /// What `Budget::room` holds.
+    room: usize,
 }
 impl State {
     fn advance(&mut self, now: Instant) {
+        if self.pressure.is_some() {
+            return;
+        }
         let (active, old, limit, changed) = (self.active, self.old, self.limit, self.changed);
         if let Some(control) = &mut self.control {
             let window = &mut control.window;
@@ -545,38 +609,46 @@ impl State {
             window.advance(now, active, settled);
         }
     }
-    /// The limit changed: what is in flight now was admitted before, and
-    /// the next window waits for it.
-    fn changed(&mut self, after: usize, now: Instant) -> usize {
+    /// The limit changed: what is in flight now was sent before, and the
+    /// next window waits for it.
+    fn changed(&mut self, after: usize, now: Instant) {
         self.generation += 1;
         self.changed = now;
         self.old = self.active;
         if let Some(control) = &mut self.control {
             control.window.start = None;
         }
-        std::mem::replace(&mut self.limit, after)
+        self.limit = after;
     }
-    /// Count a request admitted at `started` that finished having moved
-    /// `bytes`, and decide once the window allows. Returns the limit before
-    /// and after a change.
-    fn finished(&mut self, now: Instant, started: Instant, bytes: u64) -> Option<(usize, usize)> {
-        let limit = self.limit;
-        let control = self.control.as_mut()?;
-        let window = &mut control.window;
-        let start = window.start?;
-        // A request that finished as the window started belongs before it.
-        if start == now {
-            return None;
+    /// Account for the slot of a request sent at `started`, which `permit`
+    /// releases, and decide once the window allows.
+    fn finished(&mut self, now: Instant, started: Instant, permit: &Permit) {
+        if self.pressure.is_some() {
+            return;
         }
-        window.completed += 1;
-        window.responses += now.saturating_duration_since(started).as_secs_f64();
+        let limit = self.limit;
+        let Some(control) = &mut self.control else {
+            return;
+        };
+        let window = &mut control.window;
+        // A request that finished as the window started belongs before it.
+        let Some(start) = window.start.filter(|start| *start != now) else {
+            return;
+        };
         window.covered += now
             .saturating_duration_since(started.max(start))
             .as_secs_f64();
+        if permit.unused {
+            return;
+        }
+        window.completed += 1;
+        window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.work = window
             .work
-            .saturating_add(bytes.saturating_add(REQUEST_CREDIT));
-        let (sample, response) = window.sample(now)?;
+            .saturating_add(permit.bytes.saturating_add(REQUEST_CREDIT));
+        let Some((sample, response)) = window.sample(now) else {
+            return;
+        };
         window.response = response;
         let after = control.policy.observe(limit, control.max, sample);
         super::diagnostics::request_window(
@@ -584,76 +656,345 @@ impl State {
             after,
             &sample,
             window.completed,
-            now.saturating_duration_since(window.start?),
+            now.saturating_duration_since(start),
         );
         if after == limit {
             window.begin(now);
-            return None;
+        } else {
+            self.changed(after, now);
         }
-        self.changed(after, now);
-        Some((limit, after))
     }
-    /// The service asked for fewer requests. Returns the limit before and
-    /// after a change.
-    fn throttled(&mut self, now: Instant) -> Option<(usize, usize)> {
-        let limit = self.limit;
-        let control = self.control.as_mut()?;
-        // Requests admitted before the last halving ran into what it
-        // answered, and so do their retries, which keep their permits; but
-        // a few that stay in flight long after it, which may have hung, do
-        // not hold back the next.
-        if self.refused > 0 && now < self.cut.1 + UNCOVERED_WAIT {
-            return None;
-        }
-        let after = control.policy.throttled(limit);
-        super::diagnostics::request_throttled(limit, after);
-        // What the window measured was the service refusing requests; at one
-        // request the limit stays, and the next window starts afresh.
-        self.changed(after, now);
-        self.refused = self.active;
-        self.cut = (self.generation, now);
-        (after != limit).then_some((limit, after))
-    }
-    /// A request admitted in `generation` finished.
-    fn released(&mut self, generation: u64) {
+    /// A request sent in `generation` left the service.
+    fn leave(&mut self, generation: u64) {
         self.active -= 1;
         if generation != self.generation {
             self.old = self.old.saturating_sub(1);
         }
-        if generation < self.cut.0 {
-            self.refused = self.refused.saturating_sub(1);
+    }
+    /// The most requests that may be in flight or refused at once.
+    fn most(&self) -> usize {
+        self.control.as_ref().map_or(self.limit, |c| c.max)
+    }
+    /// Tell `pressure` of an answer to a request sent at `place`, which has
+    /// left the service.
+    fn answered(&mut self, refused: bool, place: &Place, now: Instant) {
+        let Some(pressure) = &mut self.pressure else {
+            return;
+        };
+        let current = place.generation == self.generation;
+        let took = now.saturating_duration_since(place.since);
+        let jitter = super::retry::jitter;
+        let change = pressure.answered(refused, current, self.active, took, jitter, now);
+        self.apply(change, now);
+    }
+    /// Take over a change `pressure` made to the limit.
+    fn apply(&mut self, change: Change, now: Instant) {
+        let Some(pressure) = &self.pressure else {
+            return;
+        };
+        let limit = pressure.limit();
+        match change {
+            Change::None => self.limit = limit,
+            Change::Round => {
+                super::diagnostics::request_pressure(limit, pressure);
+                self.changed(limit, now);
+            }
+            Change::Over => {
+                self.changed(pressure.goal(), now);
+                self.pressure = None;
+            }
         }
+    }
+    /// Who may be sent now.
+    fn next(&self, now: Instant) -> Next {
+        match &self.pressure {
+            Some(pressure) => pressure.next(self.active, now),
+            None if self.active < self.limit => Next::Anyone,
+            None => Next::Nobody,
+        }
+    }
+    /// Whether a new request may be sent now. Every other event has handed
+    /// free slots to the refused requests, which go first.
+    fn admits(&self, now: Instant) -> bool {
+        self.active + self.refused < self.most() && self.next(now) == Next::Anyone
+    }
+    /// Give free slots to refused requests that wait for one.
+    fn hand_out(&mut self, now: Instant) {
+        loop {
+            let turn = match self.next(now) {
+                Next::Nobody => None,
+                Next::Due => self.due.pop_front(),
+                Next::Anyone => self.next_refused(now),
+            };
+            let Some(turn) = turn else {
+                return;
+            };
+            self.refused -= 1;
+            self.send(&mut turn.place.lock().unwrap(), now);
+            turn.granted.notify_one();
+        }
+    }
+    /// The first request in line whose backoff has ended, or else the first
+    /// that need not wait for that. These are in the order they were refused,
+    /// so if the first may not go yet, none may.
+    fn next_refused(&mut self, now: Instant) -> Option<Arc<Turn>> {
+        if let Some(turn) = self.due.pop_front() {
+            return Some(turn);
+        }
+        let mut place = self.early.front()?.place.lock().unwrap();
+        let pressure = self.pressure.as_ref();
+        if pressure.is_some_and(|p| !p.accepting(place.since, self.active, now)) {
+            return None;
+        }
+        place.skipped += 1;
+        drop(place);
+        self.early.pop_front()
+    }
+    /// A request is in flight from now on.
+    fn send(&mut self, place: &mut Place, now: Instant) {
+        self.advance(now);
+        if let Some(pressure) = &mut self.pressure {
+            pressure.sent(self.active, now);
+        }
+        self.active += 1;
+        place.status = Status::Sent;
+        place.accepted = false;
+        place.generation = self.generation;
+        place.since = now;
     }
 }
 
-/// The permits for S3 requests, one per request in flight.
+/// The slots for S3 requests, one per request in flight.
 pub(super) struct Budget {
     state: Mutex<State>,
-    /// Wakes requests waiting for a permit.
+    /// Wakes new requests waiting for a slot.
     changed: Notify,
-    /// The current limit, for admission that follows it.
-    limit: watch::Sender<usize>,
+    /// The limit for objects in progress to follow (see `room`).
+    room: watch::Sender<usize>,
+    /// Wakes `keep_time` when a pause ends before it means to look.
+    earlier: Arc<Notify>,
+    /// How often a request is sent again at most.
+    retries: u32,
     /// A ceiling this budget's requests share with another's, as the
     /// clients of the two services in a copy between them share
     /// `--resource-limits s3-requests`.
     shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
-/// One request's place in flight. A request that succeeds reports the bytes
-/// it moved; the permit accounts for them, with its response time, when it
-/// is released.
-pub(super) struct Permit {
+
+/// One request, across its retries.
+struct Turn {
     budget: Arc<Budget>,
+    /// Lock after the budget's state.
+    place: Mutex<Place>,
+    /// Wakes the refused request when it gets a slot.
+    granted: Notify,
+}
+struct Place {
+    status: Status,
+    /// The generation it was last sent in, and when it was sent or refused.
     generation: u64,
-    started: Instant,
+    since: Instant,
+    /// The service answered it since, other than with a refusal or an error
+    /// of its own.
+    accepted: bool,
+    /// Retries left after the next one, how often it went again before its
+    /// backoff ended, how much time that saved, and until when the service
+    /// asked it to wait.
+    retries: u32,
+    skipped: u32,
+    saved: Duration,
+    until: Instant,
+    /// Its place within a ceiling shared with another budget, while in flight.
+    shared: Option<OwnedSemaphorePermit>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Sent,
+    /// Refused, and it may go again early or not.
+    Refused {
+        early: bool,
+    },
+    /// Refused, and in line for a slot.
+    Waiting,
+}
+
+tokio::task_local! {
+    /// The request for which the current task makes an SDK call.
+    static CURRENT: Arc<Turn>;
+}
+
+/// Report the end of an attempt at the request being made: the status it was
+/// answered with, if it was, and how long the service asked to wait, if it did.
+/// HTTP 429 or 503 means that it refused the request for want of room.
+/// Requests that take no slot, such as listings, have no effect.
+pub(super) fn attempted(status: Option<u16>, wait: Duration) {
+    let _ = CURRENT.try_with(|turn| match status {
+        Some(429 | 503) => turn.budget.refuse(turn, wait),
+        status => {
+            let failed = status.is_none_or(super::outage::transient_status);
+            let mut place = turn.place.lock().unwrap();
+            place.accepted = !failed;
+            place.retries = place.retries.saturating_sub(failed.into());
+        }
+    });
+}
+
+/// Wait `delay` before the SDK sends the current request again. One the
+/// service refused gives its slot up and waits for its turn.
+pub(super) fn back_off(delay: Duration) -> impl Future<Output = ()> + Send + Sync {
+    let turn = CURRENT.try_with(Arc::clone).ok();
+    let refused = turn.as_ref().is_some_and(|turn| turn.refused());
+    // The SDK also sleeps for its timeouts, during an attempt. Nothing is
+    // owed any more then.
+    let owed = turn.as_ref().filter(|_| !refused).map(|turn| turn.owed());
+    async move {
+        match turn {
+            Some(turn) if refused => turn.back_off(delay).await,
+            _ => tokio::time::sleep(delay + owed.unwrap_or_default()).await,
+        }
+    }
+}
+
+/// What a request holds while it is sent, if it needs anything.
+pub(super) trait Slot {
+    /// Make `call`, an SDK call for the request.
+    fn run<F: Future>(&self, call: F) -> impl Future<Output = F::Output> {
+        call
+    }
+}
+impl Slot for () {}
+impl Slot for tokio::sync::SemaphorePermit<'_> {}
+impl Slot for Permit {
+    fn run<F: Future>(&self, call: F) -> impl Future<Output = F::Output> {
+        self.run(call)
+    }
+}
+
+/// A slot for one request, kept across its retries. A request that succeeds
+/// reports the bytes it moved; the permit accounts for them, with its
+/// response time, when it is released.
+pub(super) struct Permit {
+    turn: Arc<Turn>,
+    unused: bool,
     bytes: u64,
-    _shared: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Permit {
+    /// Release a slot without counting a request we no longer need to send.
+    pub fn unused(mut self) {
+        self.unused = true;
+    }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
+        self.turn.place.lock().unwrap().accepted = true;
+    }
+    /// Make `call`, an SDK call for this request. A refusal lowers the limit,
+    /// and the SDK's own retries wait for their turn.
+    ///
+    /// A call's future takes kilobytes, so nothing here is `async`, which
+    /// would keep it twice: once as an argument and once as what is awaited.
+    pub fn run<F: Future>(&self, call: F) -> impl Future<Output = F::Output> + use<'_, F> {
+        self.turn.resume();
+        CURRENT.scope(self.turn.clone(), call)
+    }
+    /// Wait `delay` before sending the request again, or less. A request the
+    /// service refused gives its slot up and waits for its turn.
+    pub async fn back_off(&self, delay: Duration) {
+        if self.turn.refused() {
+            return self.turn.back_off(delay).await;
+        }
+        {
+            // An answer that broke off or was not the right one costs a retry
+            // as well.
+            let mut place = self.turn.place.lock().unwrap();
+            let answered = std::mem::take(&mut place.accepted);
+            place.retries = place.retries.saturating_sub(answered.into());
+        }
+        tokio::time::sleep(delay + self.turn.owed()).await;
     }
 }
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.turn.budget.release(self);
+    }
+}
+
+impl Turn {
+    fn refused(&self) -> bool {
+        matches!(self.place.lock().unwrap().status, Status::Refused { .. })
+    }
+    /// How much longer to back off. A last attempt makes up for the time that
+    /// earlier ones saved, so that no request gives up sooner than it would
+    /// have alone.
+    fn owed(&self) -> Duration {
+        let mut place = self.place.lock().unwrap();
+        match place.retries {
+            0 => std::mem::take(&mut place.saved),
+            _ => Duration::ZERO,
+        }
+    }
+    /// Count the request as in flight again if it was refused and is sent
+    /// without a turn, as when a copy that was cancelled cleans up.
+    fn resume(self: &Arc<Self>) {
+        // Only the request's own task finds it refused.
+        if self.place.lock().unwrap().status == Status::Sent {
+            return;
+        }
+        let mut state = self.budget.state.lock().unwrap();
+        let mut place = self.place.lock().unwrap();
+        if place.status == Status::Waiting {
+            state.due.retain(|turn| !Arc::ptr_eq(turn, self));
+            state.early.retain(|turn| !Arc::ptr_eq(turn, self));
+        }
+        if place.status != Status::Sent {
+            state.refused -= 1;
+            state.send(&mut place, Instant::now());
+        }
+    }
+    async fn back_off(self: &Arc<Self>, delay: Duration) {
+        /// Leaves the line if the wait is given up.
+        struct InLine<'a>(&'a Arc<Turn>);
+        impl Drop for InLine<'_> {
+            fn drop(&mut self) {
+                self.0.resume();
+            }
+        }
+        // The SDK heeds the time a service names only with HTTP 429.
+        let until = self.place.lock().unwrap().until;
+        let due = (Instant::now() + delay).max(until) + self.owed();
+        let in_line = InLine(self);
+        self.budget.line_up(self, false);
+        tokio::select! {
+            () = self.granted.notified() => {
+                let mut place = self.place.lock().unwrap();
+                let saved = due.saturating_duration_since(place.since);
+                place.saved += saved;
+            }
+            () = tokio::time::sleep_until(due) => {
+                self.budget.line_up(self, true);
+                self.granted.notified().await;
+            }
+        }
+        drop(in_line);
+        self.enter_shared().await;
+    }
+    /// Wait for a place within the ceiling shared with another budget, if
+    /// there is one. Only then is the request sent.
+    async fn enter_shared(&self) {
+        if let Some((shared, waited)) = self.budget.shared().await {
+            self.place.lock().unwrap().shared = Some(shared);
+            if waited {
+                let mut state = self.budget.state.lock().unwrap();
+                let now = Instant::now();
+                self.place.lock().unwrap().since = now;
+                if let Some(pressure) = &mut state.pressure {
+                    pressure.quiet_from(now);
+                }
+            }
+        }
+    }
+}
+
 impl Budget {
     /// `fixed` is a count the user set, `ceiling` one the user capped.
     pub(super) fn new(fixed: Option<usize>, ceiling: Option<usize>) -> Self {
@@ -673,19 +1014,43 @@ impl Budget {
                 generation: 0,
                 changed: now,
                 old: 0,
-                refused: 0,
-                cut: (0, now),
                 control,
+                pressure: None,
+                alarm: None,
+                refused: 0,
+                room: limit,
+                due: VecDeque::new(),
+                early: VecDeque::new(),
             }),
             changed: Notify::new(),
-            limit: watch::Sender::new(limit),
+            room: watch::Sender::new(limit),
+            earlier: Default::default(),
+            retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
         }
+    }
+    /// Expect each request to be sent again up to `retries` times.
+    pub fn retries(self, retries: u32) -> Self {
+        Self { retries, ..self }
     }
     /// Admit requests only within `ceiling` as well, which other budgets
     /// may share.
     pub fn share(&self, ceiling: Arc<tokio::sync::Semaphore>) {
         let _ = self.shared.set(ceiling);
+    }
+    /// A place within the shared ceiling, if there is one, and whether it had
+    /// to be waited for. It is taken after this budget's own slot, so that a
+    /// request waiting for its own budget never holds one another budget needs.
+    async fn shared(&self) -> Option<(OwnedSemaphorePermit, bool)> {
+        let shared = self.shared.get()?;
+        if let Ok(place) = shared.clone().try_acquire_owned() {
+            return Some((place, false));
+        }
+        let place = shared.clone().acquire_owned().await;
+        Some((
+            place.expect("the shared request ceiling is never closed"),
+            true,
+        ))
     }
     /// Start a batch at `initial` requests in flight, with `ceiling` as its
     /// most, growing by an eighth at a time rather than doubling when
@@ -701,36 +1066,58 @@ impl Budget {
         let now = Instant::now();
         *control = Control::new(max, control.ceiling, now);
         control.policy.settled = gradual;
-        let after = initial.clamp(1, max);
-        let before = state.changed(after, now);
-        self.publish(&state, Some((before, after)));
+        state.pressure = None;
+        state.changed(initial.clamp(1, max), now);
+        // Requests may be waiting for a pause to end, whatever the limit was.
+        self.publish(&mut state, 0, now);
     }
-    /// Wake requests and admission for a change of the limit. The state
-    /// lock is held, so that changes reach admission in the order they
-    /// happened: otherwise `4 → 2` could publish after `2 → 1`, leaving 2
-    /// to hide a later `1 → 2`.
-    fn publish(&self, _state: &std::sync::MutexGuard<'_, State>, change: Option<(usize, usize)>) {
-        let Some((before, after)) = change else {
-            return;
-        };
-        if after > before {
-            self.changed.notify_waiters();
+    /// Hand out free slots, and let admission follow a change of the limit.
+    /// The state lock is held, so that changes reach admission in the order
+    /// they happened: otherwise `4 → 2` could publish after `2 → 1`, leaving
+    /// 2 to hide a later `1 → 2`.
+    fn publish(&self, state: &mut std::sync::MutexGuard<'_, State>, before: usize, now: Instant) {
+        if state.pressure.is_some() || state.refused > 0 {
+            state.hand_out(now);
         }
-        self.limit.send_if_modified(|limit| {
-            let changed = *limit != after;
-            *limit = after;
-            changed
-        });
+        if state.pressure.is_none() && state.limit > before {
+            self.changed.notify_waiters();
+        } else {
+            self.pass_on(state, now);
+        }
+        let room = state.limit + state.refused;
+        if state.room != room {
+            state.room = room;
+            self.room.send_replace(room);
+        }
+        if let (Some(pressure), Some(alarm)) = (&state.pressure, state.alarm) {
+            if pressure.alarm(now) < alarm {
+                self.earlier.notify_one();
+            }
+        }
+    }
+    /// Wake a new request if one may be sent, which then wakes the next. Most
+    /// often there is room for one or a few of perhaps thousands. Waking them
+    /// all would make them compete for it.
+    fn pass_on(&self, state: &State, now: Instant) {
+        if state.admits(now) {
+            self.changed.notify_one();
+        }
     }
     pub fn limit(&self) -> usize {
         self.state.lock().unwrap().limit
+    }
+    /// How many requests objects in progress may have: those the limit
+    /// allows in flight, and refused ones, which wait outside of it.
+    pub fn room(&self) -> usize {
+        *self.room.borrow()
     }
     /// Move the limit as a measurement would.
     #[cfg(test)]
     pub fn set_limit(&self, after: usize) {
         let mut state = self.state.lock().unwrap();
-        let before = state.changed(after, Instant::now());
-        self.publish(&state, Some((before, after)));
+        let (before, now) = (state.limit, Instant::now());
+        state.changed(after, now);
+        self.publish(&mut state, before, now);
     }
     /// Whether growth is by an eighth at a time rather than doubling.
     #[cfg(test)]
@@ -739,24 +1126,14 @@ impl Budget {
         state.control.as_ref().is_some_and(|c| c.policy.settled)
     }
     pub fn capacity(&self) -> usize {
-        let state = self.state.lock().unwrap();
-        state.control.as_ref().map_or(state.limit, |c| c.max)
+        self.state.lock().unwrap().most()
     }
-    /// Follow the limit as it changes.
+    /// Follow `room` as it changes.
     pub fn subscribe(&self) -> watch::Receiver<usize> {
-        self.limit.subscribe()
-    }
-    /// A response asked the client to slow down (HTTP 429 or 503). Called as
-    /// it arrives, while its request may still be retried.
-    pub fn throttled(&self) {
-        let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        state.advance(now);
-        let change = state.throttled(now);
-        self.publish(&state, change);
+        self.room.subscribe()
     }
     pub async fn acquire(self: &Arc<Self>) -> Permit {
-        let mut permit = loop {
+        let place = loop {
             let ready = self.changed.notified();
             tokio::pin!(ready);
             ready.as_mut().enable();
@@ -764,48 +1141,137 @@ impl Budget {
                 let mut state = self.state.lock().unwrap();
                 let now = Instant::now();
                 state.advance(now);
-                if state.active < state.limit {
-                    state.active += 1;
-                    break Permit {
-                        budget: self.clone(),
-                        generation: state.generation,
-                        started: now,
-                        bytes: 0,
-                        _shared: None,
+                if state.admits(now) {
+                    let mut place = Place {
+                        status: Status::Sent,
+                        generation: 0,
+                        since: now,
+                        accepted: false,
+                        retries: self.retries,
+                        skipped: 0,
+                        saved: Duration::ZERO,
+                        until: now,
+                        shared: None,
                     };
+                    state.send(&mut place, now);
+                    self.pass_on(&state, now);
+                    break place;
                 }
             }
             ready.await;
         };
-        // A shared place is taken after this budget's own, so that a request
-        // waiting for its own budget never holds one another budget needs.
-        if let Some(shared) = self.shared.get() {
-            permit._shared = Some(
-                shared
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("the shared request ceiling is never closed"),
-            );
-            permit.started = Instant::now();
-        }
+        let permit = Permit {
+            turn: Arc::new(Turn {
+                budget: self.clone(),
+                place: Mutex::new(place),
+                granted: Notify::new(),
+            }),
+            unused: false,
+            bytes: 0,
+        };
+        permit.turn.enter_shared().await;
         permit
+    }
+    /// The service refused `turn`'s request, and asked it to `wait` that long,
+    /// if at all. The request leaves its slot at once.
+    fn refuse(self: &Arc<Self>, turn: &Arc<Turn>, wait: Duration) {
+        // Sent again without a wait in between.
+        turn.resume();
+        let mut state = self.state.lock().unwrap();
+        // A count the user fixed stays, and its requests keep their slots.
+        let Some(control) = &mut state.control else {
+            return;
+        };
+        control.policy.refused();
+        control.window.start = None;
+        let (now, before) = (Instant::now(), state.limit);
+        let mut place = turn.place.lock().unwrap();
+        let in_flight = state.active;
+        state
+            .pressure
+            .get_or_insert_with(|| Pressure::new(before, in_flight, now));
+        place.retries = place.retries.saturating_sub(1);
+        place.until = now + wait;
+        place.status = Status::Refused {
+            early: wait.is_zero() && place.retries > 0 && place.skipped < EARLY_TURNS,
+        };
+        place.shared = None;
+        state.refused += 1;
+        state.leave(place.generation);
+        state.answered(true, &place, now);
+        place.since = now;
+        drop(place);
+        self.publish(&mut state, before, now);
+        if state.alarm.is_none() {
+            state.alarm = Some(now);
+            tokio::spawn(Self::keep_time(Arc::downgrade(self), self.earlier.clone()));
+        }
+    }
+    /// Put a refused request in line for a slot, once its backoff ended or
+    /// before if it may go early.
+    fn line_up(&self, turn: &Arc<Turn>, due: bool) {
+        let mut state = self.state.lock().unwrap();
+        let mut place = turn.place.lock().unwrap();
+        match place.status {
+            Status::Sent => return,
+            Status::Refused { early } if early || due => place.status = Status::Waiting,
+            Status::Refused { .. } => return,
+            Status::Waiting => state.early.retain(|early| !Arc::ptr_eq(early, turn)),
+        }
+        drop(place);
+        if due {
+            state.due.push_back(turn.clone());
+        } else {
+            state.early.push_back(turn.clone());
+        }
+        let limit = state.limit;
+        self.publish(&mut state, limit, Instant::now());
     }
     fn release(&self, permit: &Permit) {
         let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        state.advance(now);
-        state.released(permit.generation);
-        let change = state.finished(now, permit.started, permit.bytes);
-        // One completion frees one slot. Waking the entire queue makes every
-        // waiting request compete for that slot; growth wakes them all.
-        self.changed.notify_one();
-        self.publish(&state, change);
+        let mut place = permit.turn.place.lock().unwrap();
+        let (now, before) = (Instant::now(), state.limit);
+        place.shared = None;
+        if place.status == Status::Sent {
+            state.advance(now);
+            state.leave(place.generation);
+            if place.accepted {
+                state.answered(false, &place, now);
+            }
+            state.finished(now, place.since, permit);
+        } else {
+            // It was refused for the last time.
+            state.refused -= 1;
+        }
+        drop(place);
+        self.publish(&mut state, before, now);
     }
-}
-impl Drop for Permit {
-    fn drop(&mut self) {
-        self.budget.release(self);
+    /// End pauses and quiet rounds, which no answer does, for as long as the
+    /// service refuses requests.
+    async fn keep_time(budget: std::sync::Weak<Self>, earlier: Arc<Notify>) {
+        while let Some(at) = budget.upgrade().and_then(|budget| budget.tick()) {
+            tokio::select! {
+                () = tokio::time::sleep_until(at) => {}
+                () = earlier.notified() => {}
+            }
+        }
+    }
+    /// Returns when to look again.
+    fn tick(&self) -> Option<Instant> {
+        let mut state = self.state.lock().unwrap();
+        let (now, before, active) = (Instant::now(), state.limit, state.active);
+        // Requests may be waiting for a place within a shared ceiling that is
+        // full, rather than for an answer. More of them would not help then.
+        let full = |shared: &Arc<tokio::sync::Semaphore>| shared.available_permits() == 0;
+        if !self.shared.get().is_some_and(full) {
+            if let Some(pressure) = &mut state.pressure {
+                let change = pressure.tick(active, now);
+                state.apply(change, now);
+            }
+        }
+        self.publish(&mut state, before, now);
+        state.alarm = state.pressure.as_ref().map(|pressure| pressure.alarm(now));
+        state.alarm
     }
 }
 
