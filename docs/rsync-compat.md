@@ -109,6 +109,16 @@ that path as an error instead, and copies the rest.
 
 ### Remove source files
 
+**Use `--checksum` with `--remove-source-files` if you need to verify
+existing files before deleting the originals.** By default, syq can count a
+file as up to date if its size and modification time match to the second.
+An interrupted `--inplace` copy can leave a file that passes this check
+even though some bytes are missing or wrong. A retry can then delete the
+good source, even if you leave off `--inplace`.
+
+For a move, [`syq mv`](commands/mv.md#how-syq-moves) compares the contents
+of existing files by default.
+
 `--remove-source-files` removes each regular source file that the copy wrote
 to the destination or found already up to date there, as rsync does. Syq
 removes them once the whole copy has finished, and none if the copy stopped on
