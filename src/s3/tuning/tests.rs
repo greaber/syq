@@ -1118,11 +1118,14 @@ async fn fresh_refusals_leave_room_for_work_through_overlapping_retry_waves() {
     drop((more, new, running));
     assert_eq!(shared.available_permits(), 31);
 
-    // No special recovery policy survives the original wave.
+    // The usual measured growth resumes. An isolated refusal after
+    // progress must not halve the limit repeatedly as the burst ends.
     for _ in 0..20 {
         let mut batch = Vec::new();
         for _ in 0..budget.limit() {
-            batch.push(budget.acquire().await);
+            let mut slot = budget.acquire().await;
+            slot.completed(4096);
+            batch.push(slot);
         }
         tokio::time::advance(Duration::from_millis(10)).await;
         drop(batch);
@@ -1131,9 +1134,12 @@ async fn fresh_refusals_leave_room_for_work_through_overlapping_retry_waves() {
         }
     }
     assert_eq!(budget.limit(), 15);
+    let occasional = budget.acquire().await;
+    outage.throttled_attempt(Some(First(occasional.generation())));
+    assert_eq!(budget.limit(), 15);
     let next = budget.acquire().await;
     outage.throttled_attempt(Some(First(next.generation())));
-    assert_eq!(budget.limit(), 7);
+    assert_eq!(budget.limit(), 7, "consecutive refusals still halve");
 }
 
 #[tokio::test(start_paused = true)]
