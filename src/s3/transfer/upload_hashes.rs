@@ -77,8 +77,8 @@ pub(super) fn file(
     debug_assert!(request == Algorithm::None || request == part_checksums);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if batch::matches_request(request, part_checksums, whole, comparison) {
-        if let Some(engine) = batch::for_file(file, size, part_size) {
-            return batch::hash(size, part_size, engine, comparison.is_some(), open);
+        if let Some(plan) = batch::for_file(file, size, part_size) {
+            return batch::hash(size, part_size, plan, comparison.is_some(), open);
         }
     }
     ranges(size, part_size, part_checksums, whole, comparison, open)
