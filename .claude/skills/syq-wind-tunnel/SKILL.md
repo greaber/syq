@@ -120,8 +120,10 @@ pin the same times as the simulator's own, so change both together.
   `real`, or the `syq-benchmark` skill, for those.
 - **How often a situation occurs.** The report counts situations, not users.
 - **What real devices do.** `mount` and `disk` are storage with the timing it
-  was given. `nfs`, `ssh` and `tcp` run the real protocols over an emulated
-  link that loses packets only when its buffer is full.
+  was given, in `real` too. That real copies agree shows that virtual time is
+  right, not that a device behaves like that. `nfs`, `ssh` and `tcp` run the
+  real protocols over an emulated link that loses packets only when its buffer
+  is full.
 - **What another kernel does.** The machine runs one long-term release. Newer
   ones ask a FUSE mount for less after a write, so real copies to a slow
   mount can take a third less time there.
