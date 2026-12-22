@@ -498,6 +498,18 @@ impl Window {
     }
 }
 
+/// After a confirmed burst, a refusal can undo a measured change in the
+/// same small steps the policy uses to probe. Repeated cuts with no
+/// intervening measurement changes still halve the limit.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Recovery {
+    #[default]
+    Normal,
+    Draining(usize),
+    Probing,
+    BackingOff,
+}
+
 /// Evidence from the initial GETs of new downloads. Only their first
 /// attempts tell us about the load offered under an admission limit.
 /// Retries hold their original permits, even while sleeping.
@@ -508,11 +520,7 @@ struct Pressure {
     /// Permits admitted and released since that reduction, or since
     /// the last fresh refusal during a drain.
     completed: usize,
-    /// How far to drain after a burst. Once clean windows support growth,
-    /// follows the latest probe. Zero outside this recovery.
-    target: usize,
-    /// Still making room for the old permits above that target.
-    draining: bool,
+    recovery: Recovery,
     /// A first attempt under the current limit was refused.
     crowded: bool,
 }
@@ -520,9 +528,13 @@ impl Pressure {
     /// Leave at least half the estimate for work admitted after the
     /// confirming refusal, within the current limit. The GETs which
     /// confirmed it can themselves spend a Retry-After asleep.
-    fn drain(&mut self, held: usize, limit: usize) -> usize {
-        let after = self.target.max(held + (self.target / 2).max(1)).min(limit);
-        self.draining = after > self.target;
+    fn drain(&mut self, held: usize, limit: usize, target: usize) -> usize {
+        let after = target.max(held + (target / 2).max(1)).min(limit);
+        self.recovery = if after > target {
+            Recovery::Draining(target)
+        } else {
+            Recovery::Probing
+        };
         after
     }
 }
@@ -570,7 +582,7 @@ impl State {
         if let Some(control) = &mut self.control {
             // Completions while draining go towards the reduction, not
             // a measurement. Even a drain that times out starts fresh.
-            if control.pressure.draining {
+            if matches!(control.pressure.recovery, Recovery::Draining(_)) {
                 return;
             }
             let window = &mut control.window;
@@ -598,13 +610,13 @@ impl State {
         let limit = self.limit;
         let control = self.control.as_mut()?;
         let pressure = &mut control.pressure;
-        if pressure.draining {
+        if let Recovery::Draining(target) = pressure.recovery {
             // Do not save up reductions to apply on a healthy path when
             // delayed retries eventually finish.
-            if pressure.completed >= 4 * pressure.target || now >= self.cut.1 + UNCOVERED_WAIT {
+            if pressure.completed >= 4 * target || now >= self.cut.1 + UNCOVERED_WAIT {
                 *pressure = Pressure::default();
             } else {
-                let after = pressure.drain(self.refused, limit);
+                let after = pressure.drain(self.refused, limit, target);
                 if after == limit {
                     return None;
                 }
@@ -631,11 +643,12 @@ impl State {
         window.response = response;
         // A refusal while recovering is a poor reason to probe higher.
         // Wait for a clean window before judging throughput again.
-        let after = if pressure.target > 0 && std::mem::take(&mut pressure.crowded) {
-            limit
-        } else {
-            control.policy.observe(limit, control.max, sample)
-        };
+        let after =
+            if pressure.recovery != Recovery::Normal && std::mem::take(&mut pressure.crowded) {
+                limit
+            } else {
+                control.policy.observe(limit, control.max, sample)
+            };
         super::diagnostics::request_window(
             limit,
             after,
@@ -647,10 +660,10 @@ impl State {
             window.begin(now);
             return None;
         }
-        // The first estimate can be low when many older requests were
-        // still making progress. Follow growth justified by clean windows.
-        if pressure.target > 0 && after > limit {
-            pressure.target = after;
+        // A measured step down can itself undo a probe. Halving on
+        // the next response would undo the same probe twice.
+        if pressure.recovery != Recovery::Normal {
+            pressure.recovery = Recovery::Probing;
         }
         self.changed(after, now);
         Some((limit, after))
@@ -664,10 +677,13 @@ impl State {
         if self.refused > 0 && now < self.cut.1 + UNCOVERED_WAIT {
             let fresh = initial_get == Some(self.generation);
             pressure.crowded |= fresh;
-            if pressure.draining && fresh {
-                pressure.completed = 0;
+            if matches!(pressure.recovery, Recovery::Draining(_)) {
+                if fresh {
+                    pressure.completed = 0;
+                }
+                return None;
             }
-            if pressure.draining || self.generation != self.cut.0 {
+            if self.generation != self.cut.0 {
                 return None;
             }
             if self.refused >= limit {
@@ -683,12 +699,12 @@ impl State {
             // Old requests include both active retries and sleepers. The
             // remaining slots estimate how much new work filled the path
             // before the refusal. Bound the cut when retries coincided.
-            pressure.target = (limit - self.refused).max(limit / 4);
+            let target = (limit - self.refused).max(limit / 4);
             // Include the confirming wave in the drain. Otherwise the
             // reserved slots can all belong to its own sleeping retries.
             pressure.burst = 0;
             pressure.completed = 0;
-            let after = pressure.drain(self.active, limit);
+            let after = pressure.drain(self.active, limit, target);
             if after != limit {
                 super::diagnostics::request_throttled(limit, after);
             }
@@ -698,20 +714,18 @@ impl State {
             return (after != limit).then_some((limit, after));
         }
         let half = control.policy.throttled(limit);
-        // Undo one probe by the same step used to grow. Another cut
-        // without intervening growth signals a larger loss of capacity,
-        // so resume halving. A timed-out drain also gets a full cut.
-        let target = pressure.target;
-        let recovering = target > 0 && limit >= target && !pressure.draining;
-        *pressure = Pressure {
-            burst: usize::from(initial_get.is_some()),
-            target: if recovering { target } else { 0 },
-            ..Pressure::default()
-        };
-        let after = if recovering {
+        let after = if pressure.recovery == Recovery::Probing {
             limit.saturating_sub((limit / 8).max(1)).max(1)
         } else {
             half
+        };
+        *pressure = Pressure {
+            burst: usize::from(initial_get.is_some()),
+            recovery: match pressure.recovery {
+                Recovery::Probing | Recovery::BackingOff => Recovery::BackingOff,
+                _ => Recovery::Normal,
+            },
+            ..Pressure::default()
         };
         super::diagnostics::request_throttled(limit, after);
         // What the window measured was the service refusing requests; at one
