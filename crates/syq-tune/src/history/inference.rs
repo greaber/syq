@@ -402,8 +402,8 @@ pub(super) fn starting_count(
         }
         if let Some(mut hint) = pooled.solve(specific, default_start, profile) {
             // Only a count above the usual start can turn out too high. A run
-            // that would have recommended another one, on storage that has
-            // become slow, says little about the speed that speaks for this.
+            // that did as well with fewer workers, on storage that has become
+            // slow, says little about the speed that speaks for this many.
             if hint.workers > default_start {
                 hint.speed = local.iter().find_map(|(run, evidence)| {
                     let (rate, span) =
@@ -635,21 +635,28 @@ impl RunEvidence {
         }
     }
 
-    /// The best segment at the count that this run alone would recommend, if
-    /// that is the given one: its speed, and its observations.
+    /// The best segment at a count, unless this run alone would recommend fewer
+    /// workers: its speed, and its observations.
     fn best_segment(
         &self,
         workers: usize,
         default_start: usize,
         profile: crate::TransportProfile,
     ) -> Option<(f64, (i64, i64))> {
-        let mut alone = PooledInference::default();
-        alone.push_run(0, 1.0, self.clone());
-        let recommended = alone.solve(false, default_start, profile)?.workers;
-        (self.segments.iter().zip(&self.spans))
-            .filter(|(segment, _)| segment.0 == workers && workers == recommended)
+        let best = (self.segments.iter().zip(&self.spans))
+            .filter(|(segment, _)| segment.0 == workers)
             .map(|(segment, &span)| (segment.2, span))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .max_by(|a, b| a.0.total_cmp(&b.0))?;
+        let mut fewer = self.clone();
+        fewer.segments.retain(|segment| segment.0 <= workers);
+        if fewer.segments.iter().any(|segment| segment.0 < workers) {
+            let mut alone = PooledInference::default();
+            alone.push_run(0, 1.0, fewer);
+            if alone.solve(false, default_start, profile)?.workers != workers {
+                return None;
+            }
+        }
+        Some(best)
     }
 
     fn edges(&self) -> Vec<Edge> {
@@ -1389,15 +1396,15 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_has_the_speed_of_a_run_that_recommends_the_same_count() {
+    fn a_hint_has_the_speed_of_a_run_that_did_worse_with_fewer_workers() {
         let temp = crate::test_support::tempdir().unwrap();
         let path = temp.path().join("history.sqlite");
         let key = super::super::tests::key("a");
         // Copies of files of 10 bytes, with so many a second. Every count is
         // measured twice, or as often as given.
-        let copy = |speeds: &[(usize, f64, usize)]| {
+        let copy = |key: &ContextKey, speeds: &[(usize, f64, usize)]| {
             let writer = super::super::tests::recorder(&path);
-            writer.context(&key);
+            writer.context(key);
             writer.event("start", json!({"automatic":true}));
             writer.event("learning_context", context()["data"].clone());
             for &(n, files, times) in speeds {
@@ -1412,31 +1419,46 @@ mod tests {
             writer.complete(true, json!({}));
             writer
         };
-        let hint = |writer: &Recorder, profile| {
-            let hint = writer.starting_count(&key, false, 1, profile).unwrap();
+        let hint = |writer: &Recorder, key: &ContextKey, profile| {
+            let hint = writer.starting_count(key, false, 1, profile).unwrap();
             let speed = (hint.speed).map(|speed| (speed.files.round(), speed.bytes.round()));
             (hint.run, hint.workers, speed)
         };
         use crate::TransportProfile::{Local, Ssh};
         // Twice as many workers are too little faster to be recommended.
         for (run, fast) in [(1, 100.0), (2, 200.0), (3, 300.0)] {
-            let writer = copy(&[(8, 0.5 * fast, 2), (16, fast, 2), (32, 1.04 * fast, 2)]);
+            let writer = copy(
+                &key,
+                &[(8, 0.5 * fast, 2), (16, fast, 2), (32, 1.04 * fast, 2)],
+            );
             let speed = Some((fast, 10.0 * fast));
-            assert_eq!(hint(&writer, Local), (run, 16, speed));
+            assert_eq!(hint(&writer, &key, Local), (run, 16, speed));
         }
         // Storage has become slow, and 8 workers do as well as 16. One such
         // copy does not outweigh the others, and is no measure for 16.
-        let slow = copy(&[(16, 10.0, 2), (8, 10.0, 2)]);
-        assert_eq!(hint(&slow, Local), (4, 16, Some((300.0, 3000.0))));
+        let slow = copy(&key, &[(16, 10.0, 2), (8, 10.0, 2)]);
+        assert_eq!(hint(&slow, &key, Local), (4, 16, Some((300.0, 3000.0))));
         // A pause at the end makes a run slower, but not meaningless.
-        let paused = copy(&[(8, 50.0, 2), (16, 400.0, 20), (16, 0.0, 20)]);
-        assert_eq!(hint(&paused, Local), (5, 16, Some((200.0, 2000.0))));
+        let paused = copy(&key, &[(8, 50.0, 2), (16, 400.0, 20), (16, 0.0, 20)]);
+        assert_eq!(hint(&paused, &key, Local), (5, 16, Some((200.0, 2000.0))));
+        // The pooled count can lie between what the runs alone recommend.
+        let other = super::super::tests::key("b");
+        let between = copy(&other, &[(8, 50.0, 2), (16, 100.0, 2), (32, 130.0, 2)]);
+        assert_eq!(
+            hint(&between, &other, Local),
+            (6, 32, Some((130.0, 1300.0)))
+        );
+        let between = copy(&other, &[(32, 10.0, 2), (8, 20.0, 2)]);
+        assert_eq!(
+            hint(&between, &other, Local),
+            (6, 16, Some((100.0, 1000.0)))
+        );
         // Over a network, speed is not looked up.
-        assert_eq!(hint(&slow, Ssh), (5, 16, None));
+        assert_eq!(hint(&slow, &key, Ssh), (5, 16, None));
         // Without the full records there is only the count.
         let db = Connection::open(&path).unwrap();
         db.execute("DROP TABLE events", []).unwrap();
-        assert_eq!(hint(&slow, Local), (5, 16, None));
+        assert_eq!(hint(&slow, &key, Local), (5, 16, None));
     }
 
     #[test]
