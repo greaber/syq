@@ -1727,9 +1727,9 @@ mod tests {
     }
 
     #[test]
-    fn a_part_with_only_ignored_names_opens_nothing() {
+    fn a_part_with_only_ignored_names_opens_nothing_and_one_that_fails_is_the_last() {
         let directory = crate::test_support::tempdir().unwrap();
-        for index in 0..24 {
+        for index in 0..32 {
             let kind = if index < 16 { "tmp" } else { "kept" };
             let path = format!("wide/{index:02}.{kind}");
             fs::create_dir_all(directory.path().join(path)).unwrap();
