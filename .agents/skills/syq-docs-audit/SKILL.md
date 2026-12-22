@@ -57,6 +57,5 @@ and phone widths in light and dark themes. Provide a browser preview for an
 editorial review, following the current task's preview setup where available.
 
 Report the edited SHA, principal cuts or moves, verification, preview, and any
-remaining decisions. Do not add
-an audit report, benchmark dump, or editorial checklist to the user docs. A release
-audit does not impose an extra approval step when there is no unresolved decision.
+remaining decisions. Do not add an audit report, benchmark dump, or editorial
+checklist to the user docs. A release audit does not impose an extra approval step when there is no unresolved decision.
