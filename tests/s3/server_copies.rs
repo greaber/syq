@@ -84,8 +84,8 @@ pub(super) fn serve(
             format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>stored/object</Key><Size>{}</Size></Contents></ListBucketResult>", OBJECT.len()).as_bytes(),
             false,
         ),
-        "GET" if case == "from-server-prune" && query.contains("list-type=2") => {
-            let count = if directory.join("many").exists() { 192 } else { 1 };
+        "GET" if case.starts_with("from-server-prune") && query.contains("list-type=2") => {
+            let count = if case == "from-server-prune-many" { 192 } else { 1 };
             let mut list = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
             for n in 0..count {
                 list.push_str(&format!("<Contents><Key>backup/extra{n}</Key><Size>1</Size></Contents>"));
@@ -93,7 +93,7 @@ pub(super) fn serve(
             list.push_str("</ListBucketResult>");
             reply(socket, 200, &[], list.as_bytes(), false);
         }
-        "DELETE" if case == "from-server-prune" => {
+        "DELETE" if case.starts_with("from-server-prune") => {
             assert!(path.starts_with("/bucket/backup/extra"));
             reply(socket, 204, &[], b"", false);
         }
@@ -277,9 +277,8 @@ fn a_separately_authorized_upload_can_fit_the_whole_small_batch_before_pruning()
 }
 
 #[test]
-fn a_separately_authorized_upload_leaves_room_for_the_deletions_connections() {
-    let lab = Lab::start("prune");
-    std::fs::write(lab.path("stored-by-fixture/many"), "").unwrap();
+fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
+    let lab = Lab::start("prune-many");
     std::fs::File::create(lab.path("server-home/dataset/large"))
         .unwrap()
         .set_len(1 << 20)

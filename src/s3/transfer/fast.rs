@@ -190,19 +190,19 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        let allow_whole = self.authorization.is_none() || !self.args.copy_policy.prune_before;
-        self.plan_batch(sizes, listed, allow_whole).map(|p| p.0)
+        self.plan_batch(sizes, listed, None)
+            .map(|(workers, _)| workers)
     }
 
-    /// The fixed count, if any, that depends on the whole plan fitting.
-    /// A signed upload needs that count to check room for deletion sockets
-    /// after preparation and before deleting anything.
+    /// Before pruning, reserve room for the signed deletions that may
+    /// leave connections in the pool. Return whether this batch relies on
+    /// the whole-plan allowance, so we can validate it again after signing.
     pub(super) fn plan_batch(
         &self,
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
-        allow_whole: bool,
-    ) -> Result<(Concurrency, Option<usize>)> {
+        before_pruning: Option<usize>,
+    ) -> Result<(Concurrency, bool)> {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
@@ -249,7 +249,7 @@ impl Engine {
                     ready: usize::MAX,
                     requests: None,
                 },
-                None,
+                false,
             ));
         }
         let average = bytes / count;
@@ -279,8 +279,9 @@ impl Engine {
         // descriptors per object. Larger objects stream their parts. Every
         // small upload needs room for its files; anything else keeps the
         // usual ceiling where the open-file limit leaves little room.
+        let reserve = before_pruning.unwrap_or_default();
         let small_capacity = |largest| {
-            let capacity = tuning::small_object_capacity(largest);
+            let capacity = tuning::small_object_capacity_reserving(largest, reserve);
             if small_upload {
                 capacity
             } else {
@@ -303,20 +304,21 @@ impl Engine {
         } else {
             256
         };
-        let mut whole = None;
-        if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
+        let whole = fixed_workers.filter(|&n| small_upload && n > capacity);
+        if let Some(requested) = whole {
             // If the whole batch fits (one byte for an empty file), only
             // descriptors and the task ceiling can limit the fixed count.
-            let fits = allow_whole && bytes.saturating_add(empty) <= budget;
-            let capacity = if fits {
-                tuning::small_object_capacity(0)?
-            } else {
-                capacity
-            };
+            // Don't extend the allowance to a signed plan that only
+            // became small after skipping files and has already pruned.
+            let fits = (self.authorization.is_none()
+                || !self.args.copy_policy.prune_before
+                || before_pruning.is_some())
+                && bytes.saturating_add(empty) <= budget;
+            let capacity = if fits { small_capacity(0)? } else { capacity };
             if requested > capacity {
-                bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
+                let when = if reserve > 0 { " before pruning" } else { "" };
+                bail!("s3-objects exceeds the available small-upload capacity{when} ({capacity}); lower it or increase the open-file limit");
             }
-            whole = Some(requested);
         }
         // Count whole chunks, including a short last one. A streamed file
         // uses no buffer here, but the other files in its batch still do.
@@ -380,7 +382,7 @@ impl Engine {
                 .then(|| self.tuning.requests.clone()),
         };
         self.tuning.report(concurrency.limit());
-        Ok((concurrency, whole))
+        Ok((concurrency, whole.is_some()))
     }
 
     /// Requests in flight when a batch starts, and whether they grow from

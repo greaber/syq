@@ -639,10 +639,10 @@ impl Engine {
                 source.key.as_str().into()
             })
             .await?;
-            let (workers, whole) = self.plan_batch(
+            let (workers, whole_plan) = self.plan_batch(
                 plan.iter().map(|s| s.meta.len),
                 |i| self.known(i, &plan[i].key),
-                true,
+                Some(0),
             )?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
@@ -708,13 +708,11 @@ impl Engine {
                     let deletes = self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
                     if self.args.copy_policy.prune_before {
-                        if let Some(requested) = whole {
-                            // A signed DELETE can leave its connection in the
-                            // pool. Check the prepared batch now, leaving room
-                            // for every deletion. Don't reject it after pruning.
-                            let (workers, _) = self.plan_batch(sizes(), |_| Some(Listed::Unknown), true)?;
-                            let capacity = super::tuning::before_deletions(0, deletes)?;
-                            anyhow::ensure!(requested <= capacity, "s3-objects exceeds the available small-upload capacity before pruning ({capacity}); lower it or increase the open-file limit");
+                        if whole_plan {
+                            // Check headroom again with the preparation sockets
+                            // open. Don't reject a new count after deleting.
+                            let (workers, _) =
+                                self.plan_batch(sizes(), |_| Some(Listed::Unknown), Some(deletes))?;
                             early = Some(workers);
                         }
                         self.prune(std::mem::take(&mut prune), None).await?;
