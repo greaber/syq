@@ -476,9 +476,9 @@ impl Engine {
         Ok(found)
     }
 
-    pub(super) async fn prepare_pruning(&self, plan: &Plan) -> Result<()> {
+    pub(super) async fn prepare_pruning(&self, plan: &Plan) -> Result<usize> {
         if self.authorization.is_none() || !self.args.delete {
-            return Ok(());
+            return Ok(0);
         }
         // Cache complete listings before disconnect. The pruning pass reuses the
         // snapshot and still skips deletions if any copy failed.
@@ -498,8 +498,10 @@ impl Engine {
             let listed = self.list_completely(prefixes).await?;
             let _ = self.upload_keys.set(listed);
         }
-        if self.args.dry_run {
-            return Ok(());
+        // A preparation error suppresses pruning, but still lets other
+        // files upload. Those files need no signatures or slots for DELETE.
+        if self.args.dry_run || self.progress.errors.load(Relaxed) != 0 {
+            return Ok(0);
         }
         let requests = self
             .deletion_candidates(&mut plan.clone(), None, None)
@@ -517,9 +519,11 @@ impl Engine {
             .max_delete
             .is_some_and(|max| requests.len() as u64 > max)
         {
-            return Ok(());
+            return Ok(0);
         }
-        self.authorize_requests(requests).await
+        let count = requests.len();
+        self.authorize_requests(requests).await?;
+        Ok(count)
     }
 
     async fn delete_objects(&self, candidates: &[Candidate]) -> Result<()> {

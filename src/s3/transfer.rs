@@ -673,9 +673,11 @@ impl Engine {
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
+            let mut largest = 0;
             let mut multipart_files = 0;
             let mut bytes = 0;
             for source in &plan {
+                largest = largest.max(source.meta.len);
                 if source.kind() == ObjectKind::File {
                     let size = source.meta.len;
                     bytes += size;
@@ -721,12 +723,22 @@ impl Engine {
                 })
                 .await?;
                 let prepared = std::mem::take(&mut *prepared.lock().await);
+                let sizes = || {
+                    prepared.iter().map(|(_, _, _, _, work)| match work {
+                        UploadPreparation::Ready(work) => work.size,
+                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
+                    })
+                };
+                let mut early = None;
                 let authorized = async {
                     self.authorize_uploads(prepared.iter().map(|(_, _, _, _, work)| work))
                         .await?;
-                    self.prepare_pruning(&prune).await?;
+                    let deletes = self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
                     if self.args.copy_policy.prune_before {
+                        if !prepared.is_empty() {
+                            early = self.workers_before_pruning(largest, sizes(), deletes)?;
+                        }
                         self.prune(std::mem::take(&mut prune), None).await?;
                     }
                     Ok::<_, anyhow::Error>(())
@@ -740,11 +752,10 @@ impl Engine {
                     }
                     return Err(error);
                 }
-                let workers =
-                    self.object_workers(prepared.iter().map(|(_, _, _, _, work)| match work {
-                        UploadPreparation::Ready(work) => work.size,
-                        UploadPreparation::Finished(outcome) => outcome.record_bytes().unwrap_or(0),
-                    }))?;
+                let workers = match early {
+                    Some(workers) => workers,
+                    None => self.object_workers(sizes())?,
+                };
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
                     async move {
