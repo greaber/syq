@@ -108,7 +108,7 @@ struct UploadFiles {
 
 impl UploadFiles {
     fn new(slots: usize, objects: usize) -> Self {
-        // Every active object may keep one file through its final request.
+        // Every multipart file may stay open through its final request.
         // Only slots that cannot be needed for that are available to hashers.
         let retained = slots.min(objects);
         Self {
@@ -204,7 +204,7 @@ impl Tuning {
             UploadFiles::new(slots, objects)
         })
     }
-    /// Partition the budget using the full plan, including objects whose
+    /// Reserve for all planned multipart files, including those whose
     /// preparation has not started yet. The first call sets both limits.
     pub fn multipart_files(
         &self,

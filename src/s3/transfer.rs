@@ -610,15 +610,19 @@ impl Engine {
             let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
                 self.known(i, &plan[i].key)
             })?;
-            let objects = plan.len();
-            self.progress.files_total.store(objects as u64, Relaxed);
-            self.progress.bytes_total.store(
-                plan.iter()
-                    .filter(|s| s.kind() == ObjectKind::File)
-                    .map(|s| s.meta.len)
-                    .sum(),
-                Relaxed,
-            );
+            self.progress.files_total.store(plan.len() as u64, Relaxed);
+            // Only multipart sources can retain a file. Count them while
+            // totaling bytes so small neighbors need no reserved slots.
+            let mut multipart_files = 0;
+            let mut bytes = 0;
+            for source in &plan {
+                if source.kind() == ObjectKind::File {
+                    let size = source.meta.len;
+                    bytes += size;
+                    multipart_files += usize::from(size > self.part_size(size));
+                }
+            }
+            self.progress.bytes_total.store(bytes, Relaxed);
             self.progress.scan_done.store(true, Relaxed);
             if self.authorization.is_some() {
                 // Preparation checks and hashes each file without asking the
@@ -640,7 +644,10 @@ impl Engine {
                         let label = source.label.clone();
                         let kind = source.kind();
                         let expected = source.expected_hash.clone();
-                        match engine.prepare_upload(source, listed.await, objects).await {
+                        match engine
+                            .prepare_upload(source, listed.await, multipart_files)
+                            .await
+                        {
                             Ok(work) => prepared
                                 .lock()
                                 .await
@@ -712,7 +719,7 @@ impl Engine {
                         let listed = listed.await;
                         engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed, objects).await;
+                        let result = engine.upload(source, listed, multipart_files).await;
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -1675,7 +1682,7 @@ impl Engine {
         self: &Arc<Self>,
         source: Source,
         listed: Listed,
-        objects: usize,
+        multipart_files: usize,
     ) -> Result<UploadPreparation> {
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
             || (self.args.existing && listed == Listed::Absent)
@@ -1844,8 +1851,11 @@ impl Engine {
         };
         // A streamed single PUT opens the pathname for each attempt anyway.
         // Only multipart files benefit from keeping the hashing descriptor.
-        let (retain_file, readers) = if size > part_size && self.authorization.is_none() {
-            self.tuning.multipart_files(objects)
+        let (retain_file, readers) = if size > part_size
+            && self.authorization.is_none()
+            && source.kind() == ObjectKind::File
+        {
+            self.tuning.multipart_files(multipart_files)
         } else {
             (None, None)
         };
@@ -2000,9 +2010,9 @@ impl Engine {
         self: &Arc<Self>,
         source: Source,
         listed: Listed,
-        objects: usize,
+        multipart_files: usize,
     ) -> Result<Outcome> {
-        let prepared = self.prepare_upload(source, listed, objects).await?;
+        let prepared = self.prepare_upload(source, listed, multipart_files).await?;
         self.execute_upload(prepared).await
     }
 
