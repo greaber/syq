@@ -44,9 +44,11 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 /// A round ends after this long without a refusal, or a quarter longer than
 /// refusals take.
 const QUIET: Duration = Duration::from_secs(1);
-/// Without an acceptance for this long, or for twice as long as refusals take,
-/// the service counts as down. Each of several copies that share a low rate may
-/// wait seconds for one.
+/// Without an acceptance for this long, or for three times as long as refusals
+/// take, the service counts as down. Each of several copies that share a low
+/// rate may wait seconds for one. And after a try that is refused late, it
+/// takes as long again and a quarter more until what else is in flight counts
+/// as accepted.
 const DOWN: Duration = Duration::from_secs(10);
 
 /// Who may be sent next.
@@ -172,7 +174,7 @@ impl Pressure {
             Next::Anyone
         } else if self
             .accepted
-            .is_none_or(|at| now >= at + DOWN.max(self.slowest * 2))
+            .is_none_or(|at| now >= at + DOWN.max(self.slowest * 3))
         {
             // While the service is down, nothing shows how many requests it
             // would accept. They keep to their own backoffs, and run out of
@@ -779,17 +781,27 @@ mod tests {
         for left in (1..4).rev() {
             client.answer(true, left);
         }
-        let start = client.now;
-        while client.pressure.limit() == 1 {
-            // The one that is left counts as accepted in time, so the service
-            // is not down, and the others keep waiting.
-            if client.pressure.accepted.is_some() {
-                assert_eq!(client.pressure.next(1, client.now), Next::Nobody);
+        // The one that is left counts as accepted a quarter later.
+        let quiet = Duration::from_millis(12_500);
+        let until_accepted = |client: &mut Client, limit| {
+            let (start, before) = (client.now, client.pressure.accepted);
+            while client.pressure.accepted == before {
+                // The service is not down, so the others keep waiting.
+                let next = client.pressure.next(1, client.now);
+                assert!(before.is_none() || next == Next::Nobody);
+                client.now = client.pressure.alarm(client.now);
+                client.pressure.tick(1, client.now);
             }
-            client.now = client.pressure.alarm(client.now);
-            client.pressure.tick(1, client.now);
-        }
-        assert!(client.now >= start + 2 * Duration::from_millis(12_500));
+            assert_eq!(client.now, start + quiet);
+            assert_eq!(client.pressure.limit(), limit);
+        };
+        until_accepted(&mut client, 1);
+        until_accepted(&mut client, 2);
+        // One more is tried, and refused as late.
+        client.pressure.sent(1, client.now);
+        client.now += client.took;
+        client.answer(true, 1);
+        until_accepted(&mut client, 1);
     }
 
     #[test]

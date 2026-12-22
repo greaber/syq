@@ -793,6 +793,27 @@ async fn time_spent_waiting_for_a_shared_ceiling_does_not_count_as_accepted() {
     assert_eq!(start.elapsed(), Duration::from_secs(3));
 }
 
+/// A free place there takes no time. Short requests that come and go do not
+/// keep the long ones beside them from counting as accepted.
+#[tokio::test(start_paused = true)]
+async fn a_free_place_in_a_shared_ceiling_does_not_restart_the_quiet_time() {
+    let budget = new_budget(None, Some(8));
+    budget.share(Arc::new(tokio::sync::Semaphore::new(8)));
+    let mut long = Vec::new();
+    for _ in 0..8 {
+        long.push(budget.acquire().await);
+    }
+    answer(&long[0], 503);
+    long.drain(..2);
+    assert_eq!(budget.limit(), 7);
+    for _ in 0..6 {
+        let short = budget.acquire().await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        answer(&short, 200);
+    }
+    assert_eq!(budget.limit(), 8);
+}
+
 /// However early a request went again, and whatever fails it last, it gives up
 /// no sooner than it would have alone.
 #[tokio::test(start_paused = true)]
