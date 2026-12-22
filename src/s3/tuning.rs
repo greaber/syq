@@ -505,10 +505,11 @@ impl Window {
 struct Pressure {
     /// First attempts refused while the old permits filled the reduced limit.
     burst: usize,
-    /// Permits admitted and released since that reduction.
+    /// Permits admitted and released since that reduction, or since
+    /// the last fresh refusal during a drain.
     completed: usize,
-    /// Estimated room for new work when a fresh refusal followed the burst.
-    /// Zero until then. This guides recovery, never a ceiling on growth.
+    /// How far to drain after a burst. Once clean windows support growth,
+    /// follows the latest probe. Zero outside this recovery.
     target: usize,
     /// Still making room for the old permits above that target.
     draining: bool,
@@ -516,9 +517,9 @@ struct Pressure {
     crowded: bool,
 }
 impl Pressure {
-    /// Leave at least half the estimate for new work as old retries drain,
-    /// within the current limit. A direct cut to the target can otherwise
-    /// close admission altogether for the duration of a Retry-After.
+    /// Leave at least half the estimate for work admitted after the
+    /// confirming refusal, within the current limit. The GETs which
+    /// confirmed it can themselves spend a Retry-After asleep.
     fn drain(&mut self, held: usize, limit: usize) -> usize {
         let after = self.target.max(held + (self.target / 2).max(1)).min(limit);
         self.draining = after > self.target;
@@ -567,6 +568,11 @@ impl State {
     fn advance(&mut self, now: Instant) {
         let (active, old, limit, changed) = (self.active, self.old, self.limit, self.changed);
         if let Some(control) = &mut self.control {
+            // Completions while draining go towards the reduction, not
+            // a measurement. Even a drain that times out starts fresh.
+            if control.pressure.draining {
+                return;
+            }
             let window = &mut control.window;
             let settled = old <= limit / STRAGGLERS
                 || now >= changed + STRAGGLER_WINDOWS * SAMPLE.max(window.response);
@@ -581,6 +587,7 @@ impl State {
         self.old = self.active;
         if let Some(control) = &mut self.control {
             control.window.start = None;
+            control.pressure.crowded = false;
         }
         std::mem::replace(&mut self.limit, after)
     }
@@ -592,7 +599,9 @@ impl State {
         let control = self.control.as_mut()?;
         let pressure = &mut control.pressure;
         if pressure.draining {
-            if now >= self.cut.1 + UNCOVERED_WAIT {
+            // Do not save up reductions to apply on a healthy path when
+            // delayed retries eventually finish.
+            if pressure.completed >= 4 * pressure.target || now >= self.cut.1 + UNCOVERED_WAIT {
                 *pressure = Pressure::default();
             } else {
                 let after = pressure.drain(self.refused, limit);
@@ -638,8 +647,10 @@ impl State {
             window.begin(now);
             return None;
         }
-        if pressure.target > 0 && after > 2 * pressure.target {
-            *pressure = Pressure::default();
+        // The first estimate can be low when many older requests were
+        // still making progress. Follow growth justified by clean windows.
+        if pressure.target > 0 && after > limit {
+            pressure.target = after;
         }
         self.changed(after, now);
         Some((limit, after))
@@ -653,7 +664,10 @@ impl State {
         if self.refused > 0 && now < self.cut.1 + UNCOVERED_WAIT {
             let fresh = initial_get == Some(self.generation);
             pressure.crowded |= fresh;
-            if self.generation != self.cut.0 {
+            if pressure.draining && fresh {
+                pressure.completed = 0;
+            }
+            if pressure.draining || self.generation != self.cut.0 {
                 return None;
             }
             if self.refused >= limit {
@@ -670,17 +684,25 @@ impl State {
             // remaining slots estimate how much new work filled the path
             // before the refusal. Bound the cut when retries coincided.
             pressure.target = (limit - self.refused).max(limit / 4);
-            let after = pressure.drain(self.refused, limit);
-            super::diagnostics::request_throttled(limit, after);
+            // Include the confirming wave in the drain. Otherwise the
+            // reserved slots can all belong to its own sleeping retries.
+            pressure.burst = 0;
+            pressure.completed = 0;
+            let after = pressure.drain(self.active, limit);
+            if after != limit {
+                super::diagnostics::request_throttled(limit, after);
+            }
             self.changed(after, now);
+            self.refused = self.active;
+            self.cut.0 = self.generation;
             return (after != limit).then_some((limit, after));
         }
         let half = control.policy.throttled(limit);
-        // Around the estimate, undo a probe by the same step used to
-        // grow. Repeated halving here loses useful requests in flight on
-        // paths where only part of each round trip occupies the service.
+        // Undo one probe by the same step used to grow. Another cut
+        // without intervening growth signals a larger loss of capacity,
+        // so resume halving. A timed-out drain also gets a full cut.
         let target = pressure.target;
-        let recovering = target > 0 && limit > target / 2;
+        let recovering = target > 0 && limit >= target && !pressure.draining;
         *pressure = Pressure {
             burst: usize::from(initial_get.is_some()),
             target: if recovering { target } else { 0 },
@@ -705,7 +727,7 @@ impl State {
         if generation != self.generation {
             self.old = self.old.saturating_sub(1);
         }
-        if self.refused > 0 && generation == self.cut.0 {
+        if self.refused > 0 && generation >= self.cut.0 {
             if let Some(control) = &mut self.control {
                 control.pressure.completed = control.pressure.completed.saturating_add(1);
             }

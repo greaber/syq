@@ -281,5 +281,7 @@ async fn only_a_first_attempt_under_the_new_limit_confirms_download_pressure() {
     let second = budget.acquire().await;
     assert!(initial_get(&second, get()).await.is_err());
     assert_eq!(outage.throttled_responses(), 37);
+    // The confirming wave is included until its permits are released.
+    drop((first, second));
     assert_eq!(budget.limit(), 14);
 }
