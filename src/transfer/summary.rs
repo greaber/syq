@@ -85,6 +85,7 @@ pub(super) fn describe(
                 count_label(metadata, "entry", "entries")
             ));
         }
+        metadata_report::ownership_notes(p, false, &mut parts);
     }
 
     if let Some(d) = details.filter(|d| result.files_unchanged > 0 && !d.opts.rsync_creation) {

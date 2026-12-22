@@ -2991,13 +2991,12 @@ impl Planner<'_> {
             // (mode/owner/group) the way rsync does — a skipped file
             // shouldn't keep stale permissions.
             if let Some(d) = &dst_entry {
-                let ff = opts.metadata_fix_flags(&dst_rel, &e, d);
-                if ff != 0 || opts.inode_metadata_differs(&dst_rel, &e, d) {
+                if let Some((ff, report)) = opts.file_metadata_report(&dst_rel, &e, d) {
                     self.progress.files_unchanged.fetch_add(1, Relaxed);
                     self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
                     self.progress.add_unchanged_file_bytes(e.size);
                     if opts.dry_run {
-                        self.dry_run_changes.metadata_files += 1;
+                        report.count(&self.progress);
                         self.emit_trace(
                             "transfer_file",
                             &dst_rel,
@@ -3014,9 +3013,10 @@ impl Planner<'_> {
                                 false,
                             ));
                         } else if opts.verbose > 0 {
-                            self.progress.println(&format!(
-                                "update metadata {} (requested file metadata differs)",
-                                opts.display_target(&dst_path)
+                            self.progress.println(&report.line(
+                                &opts.display_target(&dst_path),
+                                "file",
+                                true,
                             ));
                         }
                         return;
@@ -3036,6 +3036,7 @@ impl Planner<'_> {
                         // Replaced instead if the receiver will not change it
                         // in place.
                         replacement: Some(Box::new(Replacement {
+                            report,
                             source: (src_path, source),
                             dst: dst_path,
                             rel,
@@ -4313,28 +4314,33 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Whether the copy changes the metadata of the existing directory `d`
-    /// planned at `p` (as `trace_dry_run_dirs` reports it).
-    fn existing_directory_metadata_differs(
+    fn directory_metadata_report(
         &self,
         p: &PathBytes,
         dst_rel: &[u8],
         e: &Entry,
         d: &Entry,
-    ) -> bool {
+    ) -> Option<MetadataReport> {
         let opts = self.opts;
-        !opts.preserve_existing_directory_metadata
-            && !self.unselected_dirs.contains(p)
-            && (metadata_differs(
-                &opts.metadata_for(dst_rel, e),
-                &d.meta(),
-                opts.matching_flags_for(dst_rel),
-                opts.two_second_mtimes(),
-            ) || opts.metadata_fix_flags(dst_rel, e, d) != 0)
-            && !self.implicit_dirs.contains(p)
+        if opts.preserve_existing_directory_metadata
+            || self.unselected_dirs.contains(p)
+            || self.implicit_dirs.contains(p)
+        {
+            return None;
+        }
+        let changed = opts.metadata_fix_flags(dst_rel, e, d);
+        // Directories also compare inode metadata and times to the precision
+        // the receiving filesystem keeps, independent of the file quick check.
+        let other = metadata_differs(
+            &opts.metadata_for(dst_rel, e),
+            &d.meta(),
+            opts.matching_flags_for(dst_rel) & !flags::OWNERSHIP,
+            opts.two_second_mtimes(),
+        );
+        (changed != 0 || other).then(|| MetadataReport::new(changed, other, opts.dst_remote))
     }
 
-    /// Reuse the preview's set to identify directory metadata changes
+    /// Reuse the preview's map to identify directory metadata changes
     /// when finalization confirms them. A path can occur in several batches.
     fn itemize_existing_directories(&mut self, planned: &[PlannedDir], dst_root: &[u8]) {
         if !self.opts.itemize
@@ -4347,10 +4353,28 @@ impl Planner<'_> {
         }
         for (p, dst_rel, e, destination) in planned {
             if let Some(d) = destination.as_ref().filter(|d| d.kind == Kind::Dir) {
-                if !self.created_dirs.contains(p)
-                    && self.existing_directory_metadata_differs(p, dst_rel, e, d)
+                if self.created_dirs.contains(p) {
+                    continue;
+                }
+                // A scan can observe permissions granted just for this
+                // copy. Use the same inode's original mode for reporting
+                // only. The final metadata request still uses the scan.
+                let mut original;
+                let d = if let Some(saved) = self
+                    .directory_restorations
+                    .get(p)
+                    .filter(|m| (m.dev, m.ino) == (d.dev, d.ino))
                 {
-                    self.dry_run_changes.metadata_directories.insert(p.clone());
+                    original = d.clone();
+                    original.mode = (d.mode & !0o7777) | (saved.mode & 0o7777);
+                    &original
+                } else {
+                    d
+                };
+                if let Some(report) = self.directory_metadata_report(p, dst_rel, e, d) {
+                    self.dry_run_changes
+                        .metadata_directories
+                        .insert(p.clone(), report);
                     if !self.opts.itemize {
                         continue;
                     }
@@ -4395,8 +4419,13 @@ impl Planner<'_> {
                         }
                     }
                 }
-                Some(d) if self.existing_directory_metadata_differs(p, dst_rel, e, d) => {
-                    self.dry_run_changes.metadata_directories.insert(p.clone());
+                Some(d) => {
+                    let Some(report) = self.directory_metadata_report(p, dst_rel, e, d) else {
+                        continue;
+                    };
+                    self.dry_run_changes
+                        .metadata_directories
+                        .insert(p.clone(), report);
                     if let Some(dst_rel) = strip_dst_root(p, dst_root) {
                         self.emit_trace_with_src(
                             "create_directory",
@@ -4416,13 +4445,13 @@ impl Planner<'_> {
                             false,
                         ));
                     } else if opts.verbose > 0 {
-                        self.progress.println(&format!(
-                            "update metadata {} (requested directory metadata differs)",
-                            opts.display_directory(p)
+                        self.progress.println(&report.line(
+                            &opts.display_directory(p),
+                            "directory",
+                            true,
                         ));
                     }
                 }
-                Some(_) => {}
             }
         }
     }
@@ -4538,13 +4567,9 @@ impl Planner<'_> {
         for ((dst, kind, replacement), error) in entries.into_iter().zip(errors) {
             match (error, replacement) {
                 (None, Some(replacement)) => {
-                    self.progress.metadata_updates.fetch_add(1, Relaxed);
-                    if self.opts.verbose > 0 && !self.opts.rsync_creation {
-                        self.progress.println(&format!(
-                            "updated metadata {}",
-                            self.opts.display_target(&replacement.dst)
-                        ));
-                    }
+                    replacement.report.settled(self.opts, &self.progress, || {
+                        self.opts.display_target(&replacement.dst)
+                    });
                     let Replacement {
                         source: (src_path, source),
                         entry,
@@ -4577,6 +4602,7 @@ impl Planner<'_> {
                         dst_rel,
                         entry,
                         destination,
+                        ..
                     } = *replacement;
                     self.progress.files_unchanged.fetch_sub(1, Relaxed);
                     self.progress.bytes_unchanged.fetch_sub(entry.size, Relaxed);
@@ -6815,13 +6841,12 @@ impl Planner<'_> {
                     self.report_metadata_failure(dst, DeclaredKind::Dir, &error);
                 } else {
                     self.directory_restorations.remove(path);
-                    if !aborted && self.dry_run_changes.metadata_directories.remove(path) {
-                        self.progress.metadata_updates.fetch_add(1, Relaxed);
-                        if self.opts.verbose > 0 && !self.opts.rsync_creation {
-                            self.progress.println(&format!(
-                                "updated metadata {}",
+                    if !aborted {
+                        if let Some(report) = self.dry_run_changes.metadata_directories.remove(path)
+                        {
+                            report.settled(self.opts, &self.progress, || {
                                 self.opts.display_directory(path)
-                            ));
+                            });
                         }
                     }
                 }
@@ -7238,6 +7263,7 @@ struct MetaFix {
 /// the receiver will not change its metadata in place: it is then copied and
 /// replaced (`fsops::vouch`).
 struct Replacement {
+    report: MetadataReport,
     source: (PathBytes, RegisteredPath),
     dst: PathBytes,
     rel: String,

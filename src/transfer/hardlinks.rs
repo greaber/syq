@@ -274,18 +274,19 @@ impl Planner<'_> {
                     .bytes_unchanged
                     .fetch_add(leaf.e.size, Relaxed);
                 self.progress.add_unchanged_file_bytes(leaf.e.size);
-                if self.opts.metadata_fix_flags(
+                if let Some((_, report)) = self.opts.file_metadata_report(
                     &leaf.dst_rel,
                     &leaf.e,
                     destination.as_ref().unwrap(),
-                ) != 0
-                    || self.opts.inode_metadata_differs(
-                        &leaf.dst_rel,
-                        &leaf.e,
-                        destination.as_ref().unwrap(),
-                    )
-                {
-                    self.dry_run_changes.metadata_files += 1;
+                ) {
+                    report.count(&self.progress);
+                    if self.opts.verbose > 0 && !self.opts.itemize && !self.opts.rsync_creation {
+                        self.progress.println(&report.line(
+                            &self.opts.display_target(&leaf.dst),
+                            "file",
+                            true,
+                        ));
+                    }
                     self.emit_trace(
                         "transfer_file",
                         &leaf.dst_rel,
@@ -1199,7 +1200,6 @@ impl Planner<'_> {
             self.note_directory_change(&follower.dst, true);
             self.progress.files_total.fetch_add(1, Relaxed);
             self.progress.add_files(1);
-            self.dry_run_changes.metadata_files += 1;
             self.dry_run_changes.linked_files += 1;
             self.emit_trace(
                 "transfer_file",

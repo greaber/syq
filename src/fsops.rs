@@ -605,7 +605,7 @@ pub(crate) fn directory_permission_hint(
     None
 }
 
-fn is_superuser() -> bool {
+pub(crate) fn is_superuser() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 

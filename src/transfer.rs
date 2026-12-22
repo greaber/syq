@@ -41,6 +41,7 @@ mod dst;
 mod early_lookups;
 mod hardlinks;
 mod itemize;
+mod metadata_report;
 mod planner;
 mod publication;
 mod small_compare;
@@ -53,6 +54,7 @@ mod worker;
 use diagnostics::*;
 use dry_run::*;
 use itemize::Update;
+use metadata_report::MetadataReport;
 use planner::*;
 use work_budget::{WorkBudget, WorkSize};
 use worker::*;
@@ -616,7 +618,6 @@ pub struct Opts {
     /// (`Request::ConfigurePreservation`).
     pub unchecked_keep: bool,
     pub dry_run: bool,
-    dry_run_metadata_files: AtomicU64,
     pub quiet: bool,
     pub verbose: u8,
     pub copy_id: CopyId,
@@ -2134,13 +2135,8 @@ fn attempt_small_copy(
                     Some((rel_bytes, listing)),
                 );
             } else if result.repaired {
-                progress.metadata_updates.fetch_add(1, Relaxed);
-                if opts.verbose > 0 {
-                    progress.println(&format!(
-                        "updated metadata {}",
-                        display_plan_target(dst, target, args)
-                    ));
-                }
+                MetadataReport::small_upload(opts.matching_flags)
+                    .settled(opts, progress, || display_plan_target(dst, target, args));
             } else if opts.verbose > 0 {
                 let reason = if result.disposition == SmallCopyDisposition::QuickChecked {
                     opts.quick_match_reason()
@@ -3489,7 +3485,6 @@ fn run_transfer(
             || args.existing,
         unchecked_keep: args.keeps_unchecked(),
         dry_run: args.dry_run,
-        dry_run_metadata_files: AtomicU64::new(0),
         quiet: args.quiet,
         verbose: if args.quiet { 0 } else { args.verbose },
         copy_id: crate::resume::fresh_copy_id()?,
@@ -6512,7 +6507,9 @@ fn run_transfer(
     if opts.dry_run {
         dry_run_changes.regular_files =
             progress.files_done.load(Relaxed) - dry_run_changes.linked_files;
-        dry_run_changes.metadata_files += opts.dry_run_metadata_files.load(Relaxed);
+        for report in dry_run_changes.metadata_directories.values() {
+            report.count(&progress);
+        }
     }
     // Keep the destination root outside the terminal record's per-entry
     // count. A preview must still say when it would create that directory.

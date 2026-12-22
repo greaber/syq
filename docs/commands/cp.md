@@ -232,6 +232,18 @@ Ownership and ACL entries are copied as numeric IDs (UUIDs for macOS ACLs), not
 translated to account names, so on another host they apply to whichever
 account has that ID there.
 
+With `--copy-metadata=ownership`, an unprivileged receiver keeps the owner
+when updating an entry in place. It tries to set the group and can keep the
+old group if permission is denied. A replacement can belong to the receiving
+account. If an owner or group must match,
+[set it in a mapping](map.md#mapping-format).
+The copy fails for that entry if the receiver can't apply it.
+
+For a local or SSH copy, `owner kept` means the receiver left the owner
+alone. `ownership unconfirmed` means syq can't tell from the reply whether
+the requested ownership took effect. That request alone doesn't count as a
+metadata update. A permissions change to the same entry still counts.
+
 By default, a new `--into` directory, and any missing directory above an
 `--into` or `--as` target, gets the mode `mkdir` would give it: `0777` limited
 by the umask on the destination.
