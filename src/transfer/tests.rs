@@ -5408,8 +5408,7 @@ fn comparing_pull_pipelines_remote_reads_with_a_synchronous_destination() {
             let (sched, handle, job) = pipeline_ranges(&[(0, 8192)]);
             {
                 let mut jobs = sched.jobs.lock().unwrap();
-                jobs[0].compare_ranges = true;
-                jobs[0].compare_final = final_basis;
+                jobs[0].comparison = RangeComparison::from_basis(final_basis);
             }
             let src = Arc::new(Mutex::new(PipelineState {
                 latency: Some(std::time::Duration::from_millis(20)),
@@ -5531,7 +5530,7 @@ fn bandwidth_limited_remote_sources_compare_before_pacing_only_differing_reads()
             assert!(sched.finished());
             assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
             assert_eq!(worker.progress.bytes_done.load(Relaxed), 512);
-            assert!(!worker.job(0).compare_ranges);
+            assert_eq!(worker.job(0).comparison, RangeComparison::Off);
             let source = src.lock().unwrap();
             assert!(
                 matches!(
@@ -5743,7 +5742,7 @@ fn range_dispatch_excludes_retiring_workers_through_both_endpoint_drains() {
         for retire_at_source in [true, false] {
             let (sched, handle, job) = pipeline_ranges(&[(0, 16384), (32768, 33792)]);
             if path == "comparison" {
-                sched.jobs.lock().unwrap()[0].compare_ranges = true;
+                sched.jobs.lock().unwrap()[0].comparison = RangeComparison::Staged;
             }
             let gate = Gate::new(2);
             gate.mark_ready(0);
@@ -11650,8 +11649,7 @@ fn adaptive_comparison(
     let (sched, handle, job) = pipeline_ranges(&[(0, size)]);
     {
         let mut jobs = sched.jobs.lock().unwrap();
-        jobs[0].compare_ranges = true;
-        jobs[0].compare_final = final_basis;
+        jobs[0].comparison = RangeComparison::from_basis(final_basis);
     }
     let matching: std::collections::HashSet<u64> = (0..size)
         .step_by(512)

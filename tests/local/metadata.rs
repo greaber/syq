@@ -2745,12 +2745,19 @@ fn matching_contents_keep_truncated_mtimes_and_other_names() {
 #[test]
 fn in_place_retry_applies_mtime_when_the_written_bytes_match() {
     for mode in ["--in-place=update", "--in-place=new"] {
-        for metadata in ["--copy-metadata=atimes", "--copy-metadata=mtime,atimes"] {
+        for metadata in [
+            "--copy-metadata=atimes,mtime,hardlinks",
+            "--copy-metadata=atimes",
+            "--copy-metadata=mtime,atimes",
+        ] {
             let t = Tmp::new();
             let src = t.path("src");
             let dst = t.path("dst");
             let bytes = vec![7; 128 << 10];
             write_private(&src, &bytes);
+            if metadata.ends_with("hardlinks") {
+                fs::hard_link(&src, t.path("other-source-name")).unwrap();
+            }
             set_mtime(&src, 1_600_000_000);
             if mode == "--in-place=update" {
                 write_private(&dst, b"old");
@@ -2801,6 +2808,8 @@ fn in_place_retry_applies_mtime_when_the_written_bytes_match() {
             let result = records.last().unwrap();
             assert_eq!(result["files_transferred"], 1, "{stdout}");
             assert_eq!(result["files_unchanged"], 0, "{stdout}");
+            assert_eq!(result["bytes_transferred"], bytes.len(), "{stdout}");
+            assert_eq!(result["bytes_unchanged"], 0, "{stdout}");
             assert_eq!(result["metadata_updates"], 0, "{stdout}");
             assert!(
                 records.iter().any(|r| r["type"] == "operation_result"

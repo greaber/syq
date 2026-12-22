@@ -264,11 +264,27 @@ impl ScannedFile for Destination {
     }
 }
 
+/// Which copy of the destination to compare against in bounded windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeComparison {
+    Off,
+    Staged,
+    Final,
+}
+
+impl RangeComparison {
+    pub fn from_basis(final_basis: bool) -> Self {
+        if final_basis {
+            Self::Final
+        } else {
+            Self::Staged
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileJobData {
-    /// Compare bounded windows against the prepared private output.
-    pub compare_ranges: bool,
-    pub compare_final: bool,
+    pub comparison: RangeComparison,
     /// The destination is known to differ from this source: a small one was
     /// compared with it, or a hard-link representative's source changed
     /// after its size and time were found to match. The copy writes it

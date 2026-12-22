@@ -20,8 +20,8 @@ use crate::progress::{commas, human, Progress};
 use crate::proto::DestinationRoot as RegisteredDestinationRoot;
 use crate::proto::*;
 use crate::sched::{
-    Destination, FileJob, FileJobData, Item, JobPathSpellings, JobPaths, JobRoots, RangeHandle,
-    RangeWork, ScannedFile, Sched, WorkerJob,
+    Destination, FileJob, FileJobData, Item, JobPathSpellings, JobPaths, JobRoots, RangeComparison,
+    RangeHandle, RangeWork, ScannedFile, Sched, WorkerJob,
 };
 use crate::tune::{self, Gate};
 use anyhow::{bail, ensure, Context, Result};

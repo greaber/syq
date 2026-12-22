@@ -5570,8 +5570,7 @@ impl Planner<'_> {
         self.sched.push_file(FileJob {
             dst_entry,
             data: FileJobData {
-                compare_ranges: false,
-                compare_final: false,
+                comparison: RangeComparison::Off,
                 compared: copy_whole,
                 compare_per_file: false,
                 replace,

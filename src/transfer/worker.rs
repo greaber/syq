@@ -1934,9 +1934,9 @@ impl Worker {
         }
 
         let job = self.job(idx);
-        if job.compare_ranges {
+        if job.comparison != RangeComparison::Off {
             // A source-change retry chooses its policy again from current facts.
-            self.sched.jobs.lock().unwrap()[idx].compare_ranges = false;
+            self.sched.jobs.lock().unwrap()[idx].comparison = RangeComparison::Off;
         }
         let size = job.entry.size;
         let opts = self.opts.clone();
@@ -2316,9 +2316,13 @@ impl Worker {
         };
         let to_send: u64 = ranges.iter().map(|(o, e)| e - o).sum();
         job.done().store(size - to_send, Relaxed);
-        self.progress
-            .bytes_unchanged
-            .fetch_add(size - to_send, Relaxed);
+        // The first attempt already accounted for each byte it wrote
+        // or reused. A retry can find that same data at the final name.
+        if !job.wrote_in_place {
+            self.progress
+                .bytes_unchanged
+                .fetch_add(size - to_send, Relaxed);
+        }
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
         match self.sched.start_ranges(idx, ranges, upload_piece) {
             Some(h) => {
@@ -2717,8 +2721,7 @@ impl Worker {
             other => bail!("unexpected staging response {other:?}"),
         };
         let mut jobs = self.sched.jobs.lock().unwrap();
-        jobs[idx].compare_ranges = true;
-        jobs[idx].compare_final = compare_final;
+        jobs[idx].comparison = RangeComparison::from_basis(compare_final);
         drop(jobs);
         self.sched.request_direct_fallback(idx);
         Ok(())
@@ -3250,7 +3253,7 @@ impl Worker {
         };
         let idx = h.lock().unwrap().idx;
         let job = self.job(idx);
-        if job.compare_ranges {
+        if job.comparison != RangeComparison::Off {
             return self.transfer_comparing_range(&job, h, credited);
         }
         // An open stream can fill the kernel's socket queues even with
@@ -3341,7 +3344,7 @@ impl Worker {
         block: u64,
     ) -> Request {
         Request::HashWindow {
-            final_basis: job.compare_final,
+            final_basis: job.comparison == RangeComparison::Final,
             path: job.dst(),
             copy_id: self.copy_id(),
             off: start,
@@ -4343,7 +4346,10 @@ impl Worker {
         job: &WorkerJob,
     ) -> Result<Option<MetadataOutcome>> {
         // A file known to differ (`FileJobData::compared`) is not kept.
-        if job.replace || job.compared {
+        // On an in-place retry the block comparison uses a synthetic
+        // entry. Its inode belongs to the source, so it cannot authorize
+        // a metadata repair. Compare against the actual receiver file.
+        if job.replace || job.compared || job.wrote_in_place {
             return Ok(None);
         }
         let expected = self.opts.expected_hashes_for(job);
