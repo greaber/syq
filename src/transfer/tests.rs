@@ -6304,6 +6304,42 @@ fn received_batch_feedback_sizes_the_next_source_request() {
 }
 
 #[test]
+fn local_capacity_error_survives_connection_loss_during_drain() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    for i in 0..2 * LOCAL_GROUP_FILES {
+        sched.push_file(pipeline_job(format!("file{i}").as_bytes(), 128));
+    }
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        auto_small_size: Some(128),
+        ..Default::default()
+    }));
+    let mut reply = vec![None; LOCAL_GROUP_FILES];
+    reply[0] = Some(WireError {
+        message: "quota".into(),
+        io_kind: Some(WireIoKind::QuotaExceeded),
+        raw_os_error: None,
+        condition_not_met: false,
+    });
+    let dst = Arc::new(Mutex::new(PipelineState {
+        replies: [Response::Applied(reply)].into(),
+        fail_receive: Some(2),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.tuning = Default::default();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    worker.fast_batch_files = FAST_BATCH_FILES;
+    worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1 << 20)));
+    assert!(worker.process_item(sched.next()).is_err());
+    assert!(sched.is_aborted());
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+}
+
+#[test]
 fn paced_local_batches_share_one_burst_even_below_the_request_floor() {
     // At 1 KiB/s the burst is 128 bytes, although individual requests
     // can still carry 512. A file larger than its share goes alone.

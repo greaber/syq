@@ -88,6 +88,7 @@ const BURST: Duration = Duration::from_millis(125);
 pub struct BandwidthLimit {
     bytes_per_sec: u64,
     next: Mutex<Option<Instant>>,
+    batch_writes: Mutex<Option<Instant>>,
     #[cfg(test)]
     pub(crate) reservations: std::sync::atomic::AtomicUsize,
 }
@@ -98,6 +99,7 @@ impl BandwidthLimit {
         Self {
             bytes_per_sec,
             next: Mutex::new(None),
+            batch_writes: Mutex::new(None),
             #[cfg(test)]
             reservations: Default::default(),
         }
@@ -126,9 +128,21 @@ impl BandwidthLimit {
         #[cfg(test)]
         self.reservations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.reserve_on(&self.next, now, bytes)
+    }
+
+    /// A slow local read can hold a whole burst while the shared allowance
+    /// refills. Bound batch submissions across workers too, without charging
+    /// the copy twice. Only a single file can exceed one burst at low rates;
+    /// its excess was already waited out before reading.
+    pub(crate) fn reserve_batch_write(&self, now: Instant, bytes: u64) -> Instant {
+        self.reserve_on(&self.batch_writes, now, bytes.min(self.burst_bytes()))
+    }
+
+    fn reserve_on(&self, clock: &Mutex<Option<Instant>>, now: Instant, bytes: u64) -> Instant {
         let duration = Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
         let floor = now.checked_sub(BURST).unwrap_or(now);
-        let mut next = self.next.lock().unwrap();
+        let mut next = clock.lock().unwrap();
         let at = next.map_or(floor, |n| n.max(floor)) + duration;
         *next = Some(at);
         at
@@ -197,6 +211,28 @@ mod tests {
             limit.reserve(back, 128 << 10),
             later + Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn a_stalled_local_batch_cannot_release_two_bursts_together() {
+        let limit = BandwidthLimit::new(1024);
+        let start = Instant::now() + Duration::from_secs(1);
+        let ready = start + Duration::from_secs(1);
+        // Two workers each read half the allowance, then both stall.
+        for _ in 0..2 {
+            assert!(limit.reserve(start, 64) <= start);
+        }
+        for _ in 0..2 {
+            assert!(limit.reserve_batch_write(ready, 64) <= ready);
+        }
+        // Another burst can be read now, but leaves at the shared rate.
+        assert_eq!(limit.reserve(ready, 128), ready);
+        assert_eq!(limit.reserve_batch_write(ready, 128), ready + BURST);
+        // A 512-byte singleton pays the extra 375 ms only once.
+        let later = ready + Duration::from_secs(1);
+        let at = limit.reserve(later, 512);
+        assert_eq!(at, later + Duration::from_millis(375));
+        assert_eq!(limit.reserve_batch_write(at, 512), at);
     }
 
     #[test]

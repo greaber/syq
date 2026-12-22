@@ -1083,6 +1083,11 @@ impl Worker {
     ) -> Result<()> {
         // Small files are read whole, never into a kept range buffer.
         self.src.release_read_buffer();
+        // Tracking waits for older Finalize replies anyway. Act on those
+        // replies before issuing a local batch or starting its neighbours.
+        if self.opts.same_host {
+            self.settle_publications(true)?;
+        }
         let early = self.dst.track_small_batches(self.progress.clone())?;
         let window = if self.compact_windows {
             2
@@ -1129,7 +1134,7 @@ impl Worker {
                 // A retired worker finishes its issued groups, but leaves the
                 // unread suffix available to peers instead of refilling the pipe.
                 while reads.len() < read_window {
-                    let started = std::time::Instant::now();
+                    let mut started = std::time::Instant::now();
                     if adaptive {
                         // Apply acknowledgments already queued by the reader
                         // before sizing more work. Waiting for a full write
@@ -1172,6 +1177,11 @@ impl Worker {
                     // interleave across workers and release several groups at once.
                     if self.bwlimit.is_some() {
                         self.limit(jobs[group.clone()].iter().map(|job| job.entry.size).sum());
+                        if self.opts.same_host {
+                            // Time queued behind other workers on the rate
+                            // limiter says nothing about storage latency.
+                            started = std::time::Instant::now();
+                        }
                     }
                     let mut requests = Vec::new();
                     for job in &jobs[group.clone()] {
@@ -1286,6 +1296,15 @@ impl Worker {
                     sent.push(idx);
                 }
                 if !puts.is_empty() {
+                    if self.opts.same_host {
+                        if self.bwlimit.is_some() {
+                            let bytes = puts.iter().map(|put| put.data.len() as u64).sum();
+                            self.pace(bytes, BandwidthLimit::reserve_batch_write);
+                        }
+                        if self.sched.is_aborted() {
+                            break;
+                        }
+                    }
                     if let Some(scope) =
                         early.as_ref().filter(|_| self.sched.initial_batch(started))
                     {
@@ -1487,6 +1506,17 @@ impl Worker {
         if let Err(error) = result {
             self.progress.bytes_done.fetch_sub(credited, Relaxed);
             self.progress.undo_tuning_files(credited_files);
+            // A lost connection while draining cannot retry an aborted
+            // copy. Keep the receiver's reason for stopping it.
+            if self.opts.same_host && self.sched.is_aborted() {
+                for (&idx, result) in batch.iter().zip(&results) {
+                    if let Some(Err(e)) = result {
+                        if capacity_os_kind(os_kind_of(e)) {
+                            self.record_file_failure(idx, e);
+                        }
+                    }
+                }
+            }
             return Err(error);
         }
         for ((idx, j), res) in batch.iter().zip(jobs.iter()).zip(results) {
@@ -1891,6 +1921,16 @@ impl Worker {
         }
 
         let job = self.job(idx);
+        // Preparing an existing file in place may shrink it immediately.
+        // A previous local Finalize must be settled before that happens,
+        // even between two per-file updates from a mixed batch.
+        if self.opts.same_host && job.inplace && job.dst_entry.is_some() {
+            let settled = self.settle_publications(true);
+            if settled.is_err() || self.sched.is_aborted() {
+                self.sched.return_unstarted(Item::File(idx));
+                return settled;
+            }
+        }
         if job.compare_ranges {
             // A source-change retry chooses its policy again from current facts.
             self.sched.jobs.lock().unwrap()[idx].compare_ranges = false;
@@ -3933,6 +3973,14 @@ impl Worker {
     /// Pace `bytes` under `--bwlimit`, as `BandwidthLimit::wait` does, but
     /// stop waiting once the copy has failed.
     pub(super) fn limit(&self, bytes: u64) {
+        self.pace(bytes, BandwidthLimit::reserve);
+    }
+
+    fn pace(
+        &self,
+        bytes: u64,
+        reserve: impl FnOnce(&BandwidthLimit, std::time::Instant, u64) -> std::time::Instant,
+    ) {
         if let Some(limit) = &self.bwlimit {
             if bytes == 0 {
                 return;
@@ -3942,7 +3990,7 @@ impl Worker {
                 .as_ref()
                 .map(|a| a.span(crate::transfer_observations::Stage::Pacing));
             let now = std::time::Instant::now();
-            let at = limit.reserve(now, bytes);
+            let at = reserve(limit, now, bytes);
             if at > now {
                 self.sched.sleep_unless_aborted(at);
             }

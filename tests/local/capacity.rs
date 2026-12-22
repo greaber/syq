@@ -207,13 +207,53 @@ fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
             .run()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(stderr_of(&out).contains("late-error"), "{out:?}");
         assert!(read(&t.path("dst/existing")) == [3; 16384], "limit={limit}");
         // Only the four 64-file groups already in the write window may
         // finish. One slot in the first group belongs to late-error.
         let published = (0..384)
             .filter(|i| t.path(&format!("dst/f{i}")).exists())
             .count();
-        assert!(published < 4 * 64, "limit={limit}: {published} published");
+        assert!(
+            (1..4 * 64).contains(&published),
+            "limit={limit}: {published} published"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn local_inplace_update_waits_for_an_earlier_publication_failure() {
+    for with_batch in [true, false] {
+        let t = Tmp::new();
+        // Too large for a whole-file request at 1 MiB/s. The receiver
+        // reports ENOSPC in the deferred Finalize reply.
+        write(&t.path("src/late-error"), &vec![1; 140 << 10]);
+        if with_batch {
+            write(&t.path("src/new"), &[2; 8192]);
+        }
+        write(&t.path("src/existing"), &[3; 4096]);
+        write(&t.path("dst/existing"), &[4; 16384]);
+        let out = compat_command()
+            .args([
+                "-a",
+                "--inplace",
+                "--no-progress",
+                "--resource-limits=workers=1,bandwidth=1M",
+                &t.s("src/"),
+                &t.s("dst/"),
+            ])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error")
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(stderr_of(&out).contains("late-error"), "{out:?}");
+        assert!(!t.path("dst/new").exists());
+        assert!(
+            read(&t.path("dst/existing")) == [4; 16384],
+            "with_batch={with_batch}"
+        );
     }
 }
 
