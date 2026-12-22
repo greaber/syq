@@ -1878,6 +1878,7 @@ impl Engine {
             let hashes = upload_hashes::file(
                 &source_clone,
                 &file,
+                retain_file.as_ref(),
                 part_size,
                 checksums,
                 whole_algorithm,
