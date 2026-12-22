@@ -5846,6 +5846,8 @@ fn run_transfer(
             src.is_ssh_server()
                 && !src.follows_root(args.follows_native_source_paths())
                 && !src.copies_contents()
+                // A bare ~ expands to the parent of other relative names.
+                && src.path != b"~"
                 && !matches!(src.basename().as_slice(), b"" | b"." | b".." | b"/")
                 && parent_path(&src.path) == parent
         })

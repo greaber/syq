@@ -194,6 +194,21 @@ fn pull_scans_keep_metadata_filters_and_long_lists_sequential() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn pull_scans_do_not_treat_the_remote_home_as_a_sibling() {
+    let t = Tmp::new();
+    write(&t.path("remote-home/child"), b"payload");
+    let out = confinement_remote_command(&t, false)
+        .current_dir(t.path("remote-home"))
+        .args(["-rt", "--dry-run", "fake:~", "fake:child", &t.s("dst/")])
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(!t.path("windows").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn overlapping_pull_list_keeps_ordered_subtree_walks() {
     let t = Tmp::new();
     for path in [
