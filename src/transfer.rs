@@ -7082,7 +7082,9 @@ fn stat_native_selectors<'a>(
     opts: &Opts,
     mut visit: impl FnMut(&'a Location, Result<Option<Entry>>) -> Result<()>,
 ) -> Result<()> {
-    const FILES: usize = 256;
+    // Keep the control helper's thread budget available for transfer
+    // workers. Larger requests start a persistent metadata pool.
+    const FILES: usize = crate::fsops::SERIAL_STAT_LIMIT;
     let batch = args.native.interface == Interface::NativeCp
         && opts.src_remote
         && !opts.dst_remote

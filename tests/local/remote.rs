@@ -106,7 +106,7 @@ fn named_file_pull(t: &Tmp) -> Command {
 fn named_file_pulls_validate_only_regular_operands_in_batches() {
     for directory in [false, true] {
         let t = Tmp::new();
-        let names: Vec<_> = (0..if directory { 8 } else { 259 })
+        let names: Vec<_> = (0..if directory { 8 } else { 65 })
             .map(|i| format!("name{i}"))
             .collect();
         for name in &names {
@@ -129,7 +129,7 @@ fn named_file_pulls_validate_only_regular_operands_in_batches() {
             if directory {
                 "1\n".repeat(names.len())
             } else {
-                "256\n3\n".into()
+                "31\n31\n3\n".into()
             }
         );
         assert!(!t.path("dst").exists());
