@@ -1661,6 +1661,15 @@ impl Worker {
                     if !streamed && data.len() as u64 != sent {
                         continue;
                     }
+                    // Nothing arrived inline and no block can be reused.
+                    // Keep the Differs outcome so the ordinary whole-file
+                    // path can use both SSH channels without comparing again.
+                    if streamed
+                        && reused == 0
+                        && self.opts.ssh_channels.split_download.load(Relaxed)
+                    {
+                        continue;
+                    }
                     let stream_inline = extra_streams > 0 && !data.is_empty();
                     let data = if stream_inline {
                         extra_streams -= 1;

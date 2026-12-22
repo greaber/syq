@@ -121,7 +121,7 @@ impl Worker {
     /// The file at `idx` and whether earlier copies left partials of it,
     /// when it is still to be published.
     pub(super) fn publication_checks(
-        &self,
+        &mut self,
         idx: usize,
         matched: bool,
     ) -> Result<Option<(WorkerJob, bool)>> {
@@ -144,6 +144,24 @@ impl Worker {
             earlier_partials = false;
         }
         if job.done().load(Relaxed) != job.entry.size {
+            if job.attempt == 0 && self.opts.ssh_channels.split_download.load(Relaxed) {
+                let now = source_recheck_reply(self.src.call(source_recheck_request(&job))?)?;
+                let error = self
+                    .opts
+                    .ssh_channels
+                    .download_read_error
+                    .lock()
+                    .unwrap()
+                    .take();
+                if let Some(error) = error {
+                    let missing = job.entry.size.saturating_sub(job.done().load(Relaxed));
+                    if !self.source_unchanged(idx, &job, false, now)? {
+                        self.progress.bytes_total.fetch_sub(missing, Relaxed);
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+            }
             bail!("refusing to publish an incomplete file");
         }
         #[cfg(debug_assertions)]
