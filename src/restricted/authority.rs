@@ -1500,11 +1500,10 @@ impl RestrictedAuthority {
     }
 
     /// A changed path as ordinary results name it: relative to the signed
-    /// destination. Paths above it, and the directory a copy goes into, are
-    /// counted but not listed, as an ordinary copy lists them.
-    pub(super) fn result_path(&self, path: &[u8], directory: bool) -> Option<Vec<u8>> {
+    /// destination. An exact target is the empty relative path.
+    pub(super) fn result_path(&self, path: &[u8], omit_root: bool) -> Option<Vec<u8>> {
         if path == self.destination {
-            return (!directory).then(Vec::new);
+            return (!omit_root).then(Vec::new);
         }
         beneath(path, &self.destination).map(<[u8]>::to_vec)
     }
@@ -1523,10 +1522,7 @@ impl RestrictedAuthority {
         {
             return;
         }
-        // A failure is listed even at the destination itself.
-        let directory =
-            error.is_none() && matches!(change, Change::EnsureDirectory | Change::DeleteDirectory);
-        let dst = self.result_path(path, directory);
+        let dst = self.result_path(path, error.is_none() && change == Change::DeleteDirectory);
         if let Some(stream) = self.results.lock().unwrap().as_mut() {
             stream.record(change, dst.as_deref(), error);
         }

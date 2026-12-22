@@ -6518,9 +6518,9 @@ fn run_transfer(
             report.count(&progress);
         }
     }
-    // Keep the destination root outside the terminal record's per-entry
-    // count. A preview must still say when it would create that directory.
-    if dry_run_changes.directories.remove(&dst_root) {
+    // A container is created separately from the entries it holds. With
+    // --as the destination is itself a selected entry, even for an empty tree.
+    if args.native.placement != Placement::As && dry_run_changes.directories.remove(&dst_root) {
         dry_run_changes.new_root = Some(opts.display_directory(&dst_root));
     }
     drop(st);

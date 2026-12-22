@@ -937,6 +937,65 @@ fn native_cp_results_dry_and_live_directory_totals_agree() {
 }
 
 #[test]
+fn directory_results_list_the_exact_target_but_not_a_container() {
+    for (source, placement, existing, expected) in [
+        ("src", "--as", false, &[""][..]),
+        ("src", "--as-new", false, &[""]),
+        ("src/sub", "--as", false, &["", "sub"]),
+        ("src/sub", "--as-new", false, &["", "sub"]),
+        ("src/sub", "--as", true, &["sub"]),
+        ("src/sub", "--into", false, &["sub"]),
+    ] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path(source)).unwrap();
+        fs::create_dir(t.path("dst")).unwrap();
+        if existing {
+            fs::create_dir(t.path("dst/new")).unwrap();
+        }
+        for dry in [true, false] {
+            let results = if dry { "dry.ndjson" } else { "live.ndjson" };
+            let mut args = vec!["src", placement, "dst/new", "--results", results];
+            if placement == "--into" {
+                args.insert(0, "--srcs-in");
+            }
+            if dry {
+                args.push("-n");
+            }
+            let out = syq_cp_in(&t.path(""), &args, None);
+            assert_output_ok(&out);
+            assert_eq!(t.path("dst/new").is_dir(), existing || !dry);
+            let records: Vec<serde_json::Value> = fs::read_to_string(t.path(results))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let terminal = records.last().unwrap();
+            assert_eq!(terminal["directories_created"], expected.len(), "{args:?}");
+            let mut paths = Vec::new();
+            for record in records
+                .iter()
+                .filter(|r| r["type"] == "trace" || r["type"] == "operation_result")
+            {
+                assert_eq!(record["action"], "create_directory");
+                assert_eq!(record["kind"], "dir");
+                assert_eq!(record["dst"]["encoding"], "utf-8");
+                assert!(record.get("src").is_none());
+                if dry {
+                    assert_eq!(record["type"], "trace");
+                    assert_eq!(record["reason"], "destination_missing");
+                } else {
+                    assert_eq!(record["type"], "operation_result");
+                    assert_eq!(record["disposition"], "succeeded");
+                }
+                paths.push(record["dst"]["value"].as_str().unwrap());
+            }
+            paths.sort_unstable();
+            assert_eq!(paths, expected, "{args:?}");
+        }
+    }
+}
+
+#[test]
 fn native_cp_results_non_tty_run_emits_progress_records() {
     let t = Tmp::new();
     write(&t.path("src/big.bin"), &vec![7u8; 64 * 1024]);

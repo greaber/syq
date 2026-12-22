@@ -760,9 +760,14 @@ fn preview_reports_conflicts_last_and_counts_only_planned_work() {
 fn preview_shows_source_base_and_new_destination_roots_separately() {
     let t = Tmp::new();
     fs::create_dir_all(t.path("split/sub/empty")).unwrap();
-    for (base, source, placement) in [
-        ("-C", "empty", "--as"),
-        ("--root", "--srcs-in=empty", "--into"),
+    for (base, source, placement, changes) in [
+        ("-C", "empty", "--as", "1 directory"),
+        (
+            "--root",
+            "--srcs-in=empty",
+            "--into",
+            "create destination directory exact/",
+        ),
     ] {
         let out = syq_cp_in(
             &t.path(""),
@@ -776,7 +781,7 @@ fn preview_shows_source_base_and_new_destination_roots_separately() {
             "{stdout}"
         );
         assert!(
-            stdout.contains("changes: create destination directory exact/"),
+            stdout.contains(&format!("changes: {changes}\n")),
             "{stdout}"
         );
         assert!(stdout.contains("destination pruning: disabled"), "{stdout}");

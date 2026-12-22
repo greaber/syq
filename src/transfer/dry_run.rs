@@ -9,7 +9,7 @@ pub(super) struct DryRunMapping {
 /// replacements overlap the primary categories; all others are disjoint.
 #[derive(Default)]
 pub(super) struct DryRunChanges {
-    /// The destination directory itself is outside per-entry result counts.
+    /// A new destination container, outside per-entry result counts.
     pub(super) new_root: Option<String>,
     pub(super) regular_files: u64,
     pub(super) directories: std::collections::HashSet<PathBytes>,

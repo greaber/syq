@@ -7313,21 +7313,24 @@ fn results_count_directories_as_an_ordinary_copy_does() {
         }
         let results = finish_results(&authority, &mut reader);
         // The directory a copy goes into is neither counted nor listed; a
-        // copied directory at an exact path is counted.
+        // copied directory at an exact path is both counted and listed.
         assert_eq!(
             results.totals.directories_created,
             1 + u64::from(root_counted),
             "{placement:?}"
         );
-        assert_eq!(
-            results.changes(),
-            [(
+        let created = |path: &[u8]| {
+            (
                 "create_directory".to_owned(),
-                b"sub".to_vec(),
-                "succeeded".to_owned()
-            )],
-            "{placement:?}"
-        );
+                path.to_vec(),
+                "succeeded".to_owned(),
+            )
+        };
+        let mut expected = vec![created(b"sub")];
+        if root_counted {
+            expected.insert(0, created(b""));
+        }
+        assert_eq!(results.changes(), expected, "{placement:?}");
     }
 }
 

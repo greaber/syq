@@ -4399,6 +4399,12 @@ impl Planner<'_> {
                 ops.push(early.created.remove(index));
             }
             let error = self.apply(ops)?.into_iter().next().flatten();
+            self.emit_directory_result(
+                &self.dst_root,
+                b"",
+                error.as_ref(),
+                crate::results::ReceiverListing::Listed,
+            );
             if let Some(error) = error {
                 let os_kind = wire_os_kind(&error);
                 self.progress.entry_error_classified(
@@ -4455,61 +4461,27 @@ impl Planner<'_> {
         let capacity_error = first_capacity_error(&errs);
         let mut failed = 0;
         for ((name, condition), err) in targets.iter().zip(errs) {
-            let succeeded = err.is_none();
-            let created = succeeded;
-            if created {
+            let dst_rel = destination_entry(name, dst_root);
+            if err.is_none() {
                 self.created_dirs.insert(name.clone());
             }
-            let os_kind = err.as_ref().and_then(wire_os_kind);
             if let Some(err) = &err {
                 failed += 1;
                 self.progress.entry_error_classified(
                     &format!("syq: {}", self.opts.wire_error_message_at(err, name)),
                     Some("io"),
-                    os_kind,
-                    Some((destination_entry(name, dst_root), listing)),
+                    wire_os_kind(err),
+                    Some((dst_rel, listing)),
                 );
                 if name == &self.dst_root && *condition != TargetCondition::Any {
                     self.collision = true;
                 }
             } else if opts.itemize {
-                self.progress
-                    .println(&itemize::new_directory(destination_entry(name, dst_root)));
+                self.progress.println(&itemize::new_directory(dst_rel));
             } else if opts.verbose > 0 {
                 self.progress.println(&opts.display_directory(name));
             }
-            if let (Some(results), Some(dst_rel)) = (
-                self.progress.results_writer(),
-                strip_dst_root(name, dst_root),
-            ) {
-                // An implicit --mapping ancestor has no source and
-                // is not independently retryable: the entries
-                // beneath it carry the actionable retry records.
-                let implicit = self.implicit_dirs.contains(name);
-                let src = if implicit {
-                    None
-                } else {
-                    self.mapping_source_rel(dst_rel)
-                };
-                results.emit_operation_listed(
-                    &crate::results::OperationRecord {
-                        action: "create_directory",
-                        dst: dst_rel,
-                        src: src.as_deref(),
-                        kind: "dir",
-                        disposition: if created { "succeeded" } else { "failed" },
-                        bytes: None,
-                        attempts: None,
-                        retryable: (!created).then_some(if implicit { "no" } else { "unknown" }),
-                        class: (!created).then_some("io"),
-                        os_kind,
-                        message: err.as_ref().map(WireError::as_str),
-                    },
-                    None,
-                    // The receiver lists its failures itself.
-                    listing,
-                );
-            }
+            self.emit_directory_result(name, dst_rel, err.as_ref(), listing);
         }
         self.progress
             .directories_created
@@ -4518,6 +4490,47 @@ impl Planner<'_> {
             return Err(endpoint_error(error)).context("apply destination changes");
         }
         Ok(())
+    }
+
+    fn emit_directory_result(
+        &self,
+        name: &[u8],
+        dst_rel: &[u8],
+        error: Option<&WireError>,
+        listing: crate::results::ReceiverListing,
+    ) {
+        let Some(results) = self.progress.results_writer() else {
+            return;
+        };
+        // An implicit --mapping ancestor has no source and is not independently
+        // retryable: the entries beneath it carry the actionable retry records.
+        let implicit = self.implicit_dirs.contains(name);
+        let src = if implicit {
+            None
+        } else {
+            self.mapping_source_rel(dst_rel)
+        };
+        results.emit_operation_listed(
+            &crate::results::OperationRecord {
+                action: "create_directory",
+                dst: dst_rel,
+                src: src.as_deref(),
+                kind: "dir",
+                disposition: if error.is_none() {
+                    "succeeded"
+                } else {
+                    "failed"
+                },
+                bytes: None,
+                attempts: None,
+                retryable: error.map(|_| if implicit { "no" } else { "unknown" }),
+                class: error.map(|_| "io"),
+                os_kind: error.and_then(wire_os_kind),
+                message: error.map(WireError::as_str),
+            },
+            None,
+            listing,
+        );
     }
 
     fn directory_metadata_report(
@@ -5895,16 +5908,16 @@ impl Planner<'_> {
     pub(super) fn flush_dry_directory_traces(&mut self) {
         let creates = std::mem::take(&mut self.dry_run_changes.directory_creates);
         for (path, reason) in creates {
-            if let Some(dst_rel) = strip_dst_root(&path, &self.dst_root) {
-                self.emit_trace_with_src(
-                    "create_directory",
-                    dst_rel,
-                    "dir",
-                    None,
-                    reason,
-                    !self.implicit_dirs.contains(&path),
-                );
-            }
+            // Container creation is handled before planning. An entry at
+            // the destination itself is the selected --as directory.
+            self.emit_trace_with_src(
+                "create_directory",
+                destination_entry(&path, &self.dst_root),
+                "dir",
+                None,
+                reason,
+                !self.implicit_dirs.contains(&path),
+            );
         }
     }
 
