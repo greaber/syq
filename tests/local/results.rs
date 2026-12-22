@@ -1781,7 +1781,7 @@ fn remote_source_read_and_scan_errors_keep_their_os_kind() {
     write(&t.path("src/file"), b"unreadable");
     fs::create_dir(t.path("src/dir")).unwrap();
     for path in ["src/file", "src/dir"] {
-        fs::set_permissions(t.path(path), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(t.path(path), fs::Permissions::from_mode(0o000)).unwrap();
     }
     let out = remote_results_copy(&t, &fake_rsh(&t), &[]);
     assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
