@@ -118,6 +118,39 @@ fn request_and_object_ceilings_apply_to_checks_and_transfers_alike() {
     }
 }
 
+/// An object holds no request while it is started or completed, so more
+/// objects are in progress where each has few parts.
+#[test]
+fn objects_in_progress_have_enough_parts_together() {
+    const MIB: u64 = 1 << 20;
+    crate::raise_nofile();
+    let objects = |route, sizes: &[u64]| {
+        let mut engine = planning_engine(&[]);
+        engine.options.route = route;
+        let workers = engine.object_workers(sizes.iter().copied()).unwrap();
+        (workers.objects, workers.limit())
+    };
+    let upload = |mib| objects(Route::Upload, &[mib * MIB; 1000]);
+    // Two, three, five and seven parts of 16 MiB. The batch starts with 64
+    // requests, and at most twice as many objects.
+    assert_eq!(
+        [17, 40, 80, 100].map(upload),
+        [(128, 128), (85, 85), (51, 51), (36, 36)]
+    );
+    assert_eq!([200, 5000].map(upload), [(32, 32); 2]);
+    // One larger file hardly changes how a batch of others is copied. They are
+    // read ahead of their requests only as far as memory is set aside for it.
+    let mut mixed = [5 * MIB; 400];
+    mixed[7] = 20 * MIB;
+    assert_eq!(objects(Route::Upload, &mixed), (255, 64));
+    // The usual part of a download is 8 MiB.
+    assert_eq!(objects(Route::Download, &[17 * MIB; 1000]), (85, 85));
+    let copy = Route::ServerCopy {
+        source_bucket: "source".into(),
+    };
+    assert_eq!(objects(copy, &[6 << 30; 1000]), (32, 32));
+}
+
 #[test]
 fn tight_uploads_budget_the_chunks_held_from_hashing_to_sending() {
     crate::raise_nofile();

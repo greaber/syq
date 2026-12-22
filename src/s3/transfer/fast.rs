@@ -4,9 +4,13 @@ use crate::s3::{admission::Concurrency, tuning, writer};
 
 /// Maximum file size for the small-upload worker calculation.
 const SMALL_UPLOAD: u64 = 1 << 20;
-/// Objects in progress at most when each object takes several requests: its
-/// parts already keep the request limit busy.
+/// The objects in progress when each of them has many parts, which already
+/// keep the request limit busy.
 const MULTIPART_OBJECTS: usize = 32;
+/// The parts that the objects in progress have together where they have few
+/// each. That is several times the requests that a batch starts with, as an
+/// object sends no parts while it is started or completed.
+const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
@@ -244,15 +248,27 @@ impl Engine {
         let limited = budget < tuning::UPLOAD_BUFFER_BYTES
             && self.authorization.is_none()
             && !self.args.dry_run;
-        let hold_limit = limited.then(|| HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT)));
+        let kept_limit = HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT));
+        let hold_limit = limited.then_some(kept_limit);
         let mut held = 0u64;
+        // The bytes of files that are kept in memory until they are sent.
+        let mut kept = 0u64;
+        // The requests that move data, at least one for each object.
+        let mut requests = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         // Objects moved in several parts, and the bytes they hold.
         let mut divided = (0usize, 0u64);
         self.tuning.usual_parts();
         for (i, size) in sizes.enumerate() {
-            if size > self.part_size(size) && !self.options.route.between_buckets() {
+            let part = self.part_size(size);
+            if size > part && !self.options.route.between_buckets() {
                 divided = (divided.0 + 1, divided.1.saturating_add(size));
+                requests += size.div_ceil(part);
+            } else {
+                requests += 1;
+            }
+            if size <= kept_limit {
+                kept = kept.saturating_add(size);
             }
             if let Some(max) = hold_limit {
                 // A matching size often needs just a HEAD. Use the listing
@@ -361,6 +377,10 @@ impl Engine {
         } else if tiny {
             // Mostly small objects, with a few in parts.
             256
+        } else if matches!(route, Route::Upload | Route::Download) {
+            // Each may need a few open files beside its requests.
+            let objects = (PARTS_IN_PROGRESS as u64 * count / requests) as usize;
+            objects.min(small_capacity(0)?).max(MULTIPART_OBJECTS)
         } else {
             MULTIPART_OBJECTS
         });
@@ -400,12 +420,8 @@ impl Engine {
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
         // and are read again to send anyway.
-        let ready = if *route == Route::Upload
-            && single_request
-            && self.authorization.is_none()
-            && average <= HELD_UPLOAD_LIMIT
-        {
-            (tuning::UPLOAD_BUFFER_BYTES / average.max(1)) as usize
+        let ready = if *route == Route::Upload && self.authorization.is_none() {
+            (tuning::UPLOAD_BUFFER_BYTES.saturating_mul(count) / kept.max(1)) as usize
         } else {
             usize::MAX
         };
