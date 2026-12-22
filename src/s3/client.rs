@@ -222,11 +222,17 @@ impl Intercept for ObserveOutage {
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         if matches!(context.response().status().as_u16(), 429 | 503) {
-            let first = cfg
-                .load::<aws_smithy_runtime_api::client::retries::RequestAttempts>()
-                .is_some_and(|a| a.attempts() == 1);
-            self.0
-                .throttled_attempt(INITIAL_GET.try_with(|g| *g).ok().filter(|_| first));
+            use super::tuning::DownloadAttempt;
+            use aws_smithy_runtime_api::client::retries::RequestAttempts;
+            let attempt = cfg.load::<RequestAttempts>().and_then(|attempts| {
+                let generation = INITIAL_GET.try_with(|g| *g).ok()?;
+                match attempts.attempts() {
+                    1 => Some(DownloadAttempt::First(generation)),
+                    2.. => Some(DownloadAttempt::Retry(generation)),
+                    _ => None,
+                }
+            });
+            self.0.throttled_attempt(attempt);
         }
         Ok(())
     }

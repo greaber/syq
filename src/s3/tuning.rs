@@ -19,12 +19,13 @@
 //!   follow until one costs enough rate to undo in turn, or the limit hits
 //!   one request. Gradual steps accept smaller gains than doubling does,
 //!   unless the service has asked for fewer requests in this batch.
-//! - A throttling response (HTTP 429 or 503) halves the limit immediately.
-//!   The requests already admitted keep their permits through retries,
-//!   so one burst cuts once. After a large burst of refused downloads we
-//!   can also see fresh GETs admitted under the lower limit refused. Then
-//!   account for the old permits as they drain, and probe in smaller steps
-//!   around the number of new requests that got through.
+//! - When the service asks for fewer requests (HTTP 429 or 503), the limit
+//!   halves as the response arrives, whether or not a window is open or the
+//!   request is then retried. Requests admitted before that halving ran into
+//!   what it answered, and their retries keep their permits, so further
+//!   refusals while any of them is in flight do not halve it again: a burst
+//!   halves the limit once, not once per refusal. Only a halving has this
+//!   effect; a refusal after any other change halves at once.
 //!
 //! A window starts only once nearly all requests admitted before the last
 //! change have finished, so a change is never judged by the requests that
@@ -498,52 +499,67 @@ impl Window {
     }
 }
 
-/// After a confirmed burst, a refusal can undo a measured change in the
-/// same small steps the policy uses to probe. Repeated cuts with no
-/// intervening measurement changes still halve the limit.
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Recovery {
-    #[default]
-    Normal,
-    Draining(usize),
-    Probing,
-    BackingOff,
+/// A refusal of an initial download GET, tagged at budget admission.
+#[derive(Clone, Copy)]
+pub(super) enum DownloadAttempt {
+    First(u64),
+    Retry(u64),
 }
 
-/// Evidence from the initial GETs of new downloads. Only their first
-/// attempts tell us about the load offered under an admission limit.
-/// Retries hold their original permits, even while sleeping.
+/// Evidence for reducing contention while a burst of SDK retries clears.
+/// All counts belong to one halving. A measured change ends this episode.
 #[derive(Default)]
-struct Pressure {
-    /// First attempts refused while the old permits filled the reduced limit.
-    burst: usize,
-    /// Permits admitted and released at the current limit, since the
-    /// last fresh refusal if still draining.
+struct Burst {
+    /// Limit immediately after halving.
+    limit: usize,
+    /// First attempts refused on permits admitted before and after the cut.
+    earlier: usize,
+    later: usize,
+    /// Old retries still refused while competing with new GETs.
+    retries: usize,
+    /// Permits admitted and released since the cut.
     completed: usize,
-    recovery: Recovery,
-    /// A first attempt under the current limit was refused.
-    crowded: bool,
 }
-impl Pressure {
-    /// Leave at least half the estimate for work admitted after the
-    /// confirming refusal, within the current limit. The GETs which
-    /// confirmed it can themselves spend a Retry-After asleep.
-    fn drain(&mut self, held: usize, limit: usize, target: usize) -> usize {
-        let after = target.max(held + (target / 2).max(1)).min(limit);
-        self.recovery = if after > target {
-            Recovery::Draining(target)
-        } else {
-            Recovery::Probing
-        };
-        after
+impl Burst {
+    /// A retry from the old wave and a refusal of new work are different
+    /// observations. Require both, and repeated contention while the old
+    /// wave still occupies at least half the reduced budget.
+    fn observe(&mut self, attempt: DownloadAttempt, cut: u64, old: usize) -> Option<usize> {
+        if self.limit < 4 || self.completed >= 4 * self.limit {
+            return None;
+        }
+        let step = (self.limit / 8).max(1);
+        match attempt {
+            DownloadAttempt::First(generation) => {
+                if generation < cut {
+                    self.earlier += 1;
+                } else {
+                    self.later += 1;
+                }
+                return None;
+            }
+            DownloadAttempt::Retry(generation) => {
+                if generation >= cut || self.later == 0 || self.earlier < self.limit {
+                    return None;
+                }
+                if old >= self.limit / 2 {
+                    self.retries += 1;
+                }
+            }
+        }
+        // Every old permit and every newer refused GET might be asleep.
+        // Leave a step for fresh work beside them. Never take more than
+        // another half, even when very few requests got through.
+        (self.retries >= step).then(|| (self.limit / 2).max(old + self.later + step))
     }
 }
+
 struct Control {
     /// The batch's ceiling, within the user's.
     max: usize,
     /// The ceiling the user set, if any.
     ceiling: Option<usize>,
-    pressure: Pressure,
+    burst: Burst,
     policy: Policy,
     window: Window,
 }
@@ -552,7 +568,7 @@ impl Control {
         Self {
             max,
             ceiling,
-            pressure: Pressure::default(),
+            burst: Burst::default(),
             policy: Policy::default(),
             window: Window::new(now),
         }
@@ -580,11 +596,6 @@ impl State {
     fn advance(&mut self, now: Instant) {
         let (active, old, limit, changed) = (self.active, self.old, self.limit, self.changed);
         if let Some(control) = &mut self.control {
-            // Completions while draining go towards the reduction, not
-            // a measurement. Even a drain that times out starts fresh.
-            if matches!(control.pressure.recovery, Recovery::Draining(_)) {
-                return;
-            }
             let window = &mut control.window;
             let settled = old <= limit / STRAGGLERS
                 || now >= changed + STRAGGLER_WINDOWS * SAMPLE.max(window.response);
@@ -599,8 +610,6 @@ impl State {
         self.old = self.active;
         if let Some(control) = &mut self.control {
             control.window.start = None;
-            control.pressure.crowded = false;
-            control.pressure.completed = 0;
         }
         std::mem::replace(&mut self.limit, after)
     }
@@ -610,23 +619,6 @@ impl State {
     fn finished(&mut self, now: Instant, started: Instant, bytes: u64) -> Option<(usize, usize)> {
         let limit = self.limit;
         let control = self.control.as_mut()?;
-        let pressure = &mut control.pressure;
-        if let Recovery::Draining(target) = pressure.recovery {
-            // If the same limit has worked for several waves, retire
-            // the reduction. Pooling completions across the whole drain
-            // can abandon it midway while the load is still changing.
-            if pressure.completed >= 4 * target || now >= self.cut.1 + UNCOVERED_WAIT {
-                *pressure = Pressure::default();
-            } else {
-                let after = pressure.drain(self.refused, limit, target);
-                if after == limit {
-                    return None;
-                }
-                super::diagnostics::request_throttled(limit, after);
-                self.changed(after, now);
-                return Some((limit, after));
-            }
-        }
         let window = &mut control.window;
         let start = window.start?;
         // A request that finished as the window started belongs before it.
@@ -643,14 +635,7 @@ impl State {
             .saturating_add(bytes.saturating_add(REQUEST_CREDIT));
         let (sample, response) = window.sample(now)?;
         window.response = response;
-        // A refusal while recovering is a poor reason to probe higher.
-        // Wait for a clean window before judging throughput again.
-        let after =
-            if pressure.recovery != Recovery::Normal && std::mem::take(&mut pressure.crowded) {
-                limit
-            } else {
-                control.policy.observe(limit, control.max, sample)
-            };
+        let after = control.policy.observe(limit, control.max, sample);
         super::diagnostics::request_window(
             limit,
             after,
@@ -662,71 +647,37 @@ impl State {
             window.begin(now);
             return None;
         }
-        // A measured step down can itself undo a probe. Halving on
-        // the next response would undo the same probe twice.
-        if pressure.recovery != Recovery::Normal {
-            pressure.recovery = Recovery::Probing;
-        }
+        control.burst = Burst::default();
         self.changed(after, now);
         Some((limit, after))
     }
     /// The service asked for fewer requests. Returns the limit before and
     /// after a change.
-    fn throttled(&mut self, now: Instant, initial_get: Option<u64>) -> Option<(usize, usize)> {
+    fn throttled(
+        &mut self,
+        now: Instant,
+        initial_get: Option<DownloadAttempt>,
+    ) -> Option<(usize, usize)> {
         let limit = self.limit;
         let control = self.control.as_mut()?;
-        let pressure = &mut control.pressure;
+        // A single burst can produce many refusals. Subsequent ones
+        // count only while its permits remain, up to the straggler bound.
         if self.refused > 0 && now < self.cut.1 + UNCOVERED_WAIT {
-            let fresh = initial_get == Some(self.generation);
-            pressure.crowded |= fresh;
-            if matches!(pressure.recovery, Recovery::Draining(_)) {
-                if fresh {
-                    pressure.completed = 0;
-                }
+            let after = control
+                .burst
+                .observe(initial_get?, self.cut.0, self.refused)?;
+            if self.active < limit || after >= limit {
                 return None;
             }
-            if self.generation != self.cut.0 {
-                return None;
-            }
-            if self.refused >= limit {
-                pressure.burst += usize::from(initial_get.is_some());
-                return None;
-            }
-            // Require a full reduced limit's worth of refusals and new
-            // evidence at that limit. After several waves of progress, a
-            // lone refusal says little about a burst still backing off.
-            if !fresh || pressure.burst < limit || pressure.completed >= 4 * limit || limit < 4 {
-                return None;
-            }
-            // Old requests include both active retries and sleepers. The
-            // remaining slots estimate how much new work filled the path
-            // before the refusal. Bound the cut when retries coincided.
-            let target = (limit - self.refused).max(limit / 4);
-            // Include the confirming wave in the drain. Otherwise the
-            // reserved slots can all belong to its own sleeping retries.
-            pressure.burst = 0;
-            let after = pressure.drain(self.active, limit, target);
-            if after != limit {
-                super::diagnostics::request_throttled(limit, after);
-            }
+            super::diagnostics::request_throttled(limit, after);
             self.changed(after, now);
-            self.refused = self.active;
-            self.cut.0 = self.generation;
-            return (after != limit).then_some((limit, after));
+            return Some((limit, after));
         }
-        let half = control.policy.throttled(limit);
-        let after = if pressure.recovery == Recovery::Probing {
-            limit.saturating_sub((limit / 8).max(1)).max(1)
-        } else {
-            half
-        };
-        *pressure = Pressure {
-            burst: usize::from(initial_get.is_some()),
-            recovery: match pressure.recovery {
-                Recovery::Probing | Recovery::BackingOff => Recovery::BackingOff,
-                _ => Recovery::Normal,
-            },
-            ..Pressure::default()
+        let after = control.policy.throttled(limit);
+        control.burst = Burst {
+            limit: after,
+            earlier: usize::from(matches!(initial_get, Some(DownloadAttempt::First(_)))),
+            ..Burst::default()
         };
         super::diagnostics::request_throttled(limit, after);
         // What the window measured was the service refusing requests; at one
@@ -739,13 +690,14 @@ impl State {
     /// A request admitted in `generation` finished.
     fn released(&mut self, generation: u64) {
         self.active -= 1;
+        if let Some(control) = &mut self.control {
+            let burst = &mut control.burst;
+            if self.refused > 0 && generation >= self.cut.0 {
+                burst.completed += 1;
+            }
+        }
         if generation != self.generation {
             self.old = self.old.saturating_sub(1);
-        }
-        if self.refused > 0 && generation == self.generation {
-            if let Some(control) = &mut self.control {
-                control.pressure.completed = control.pressure.completed.saturating_add(1);
-            }
         }
         if generation < self.cut.0 {
             self.refused = self.refused.saturating_sub(1);
@@ -776,11 +728,10 @@ pub(super) struct Permit {
     _shared: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Permit {
-    /// Fixed at local admission, before any wait for a shared permit.
+    /// Fixed at local admission, before any wait for shared capacity.
     pub fn generation(&self) -> u64 {
         self.generation
     }
-
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
@@ -884,7 +835,7 @@ impl Budget {
     pub fn throttled(&self) {
         self.throttled_attempt(None);
     }
-    pub fn throttled_attempt(&self, initial_get: Option<u64>) {
+    pub fn throttled_attempt(&self, initial_get: Option<DownloadAttempt>) {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         state.advance(now);

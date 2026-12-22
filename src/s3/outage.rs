@@ -63,7 +63,7 @@ impl Outage {
     pub(crate) fn throttled(&self) {
         self.throttled_attempt(None);
     }
-    pub(super) fn throttled_attempt(&self, initial_get: Option<u64>) {
+    pub(super) fn throttled_attempt(&self, initial_get: Option<super::tuning::DownloadAttempt>) {
         self.throttled.fetch_add(1, Relaxed);
         if let Some(requests) = self.requests.0.get().and_then(Weak::upgrade) {
             requests.throttled_attempt(initial_get);
