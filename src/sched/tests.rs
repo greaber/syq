@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn snapshot_donor_wait_stops_on_abort_and_guards_release_on_drop() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let key = (1, 2);
+    let first = sched.reserve_donor(key, false).unwrap();
+    assert!(sched.reserve_donor(key, false).is_none());
+    assert!(sched.reserve_donor((1, 3), false).is_some());
+    drop(first);
+    let _next = sched.reserve_donor(key, true).unwrap();
+    let peer = sched.clone();
+    let waiter = std::thread::spawn(move || peer.reserve_donor(key, true));
+    sched.abort();
+    assert!(waiter.join().unwrap().is_none());
+}
+
+#[test]
 fn upload_windows_follow_live_senders_in_each_copy() {
     let sched = Arc::new(Sched::new(1 << 20, 32 << 20));
     let other = Arc::new(Sched::new(1 << 20, 32 << 20));

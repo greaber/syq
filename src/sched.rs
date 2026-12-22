@@ -951,7 +951,17 @@ impl FileQueue {
     }
 }
 
+pub struct DonorReservation(Arc<Sched>, (u64, u64));
+
+impl Drop for DonorReservation {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().snapshot_donors.remove(&self.1);
+        self.0.donor_cv.notify_all();
+    }
+}
+
 struct Inner {
+    snapshot_donors: HashSet<(u64, u64)>,
     /// Workers that can still use a job index between queue operations.
     users: usize,
     files: FileQueue,
@@ -1065,6 +1075,7 @@ pub struct Sched {
     /// (`wait_for_anticipated_file_work`). Their own condition variable keeps
     /// `cv`'s waiters all of one kind.
     file_work_cv: Condvar,
+    donor_cv: Condvar,
     job_limit: OnceLock<usize>,
     drained: Condvar,
     tune_cv: Condvar,
@@ -1264,6 +1275,7 @@ impl Sched {
     pub fn new(block: u64, min_split: u64) -> Self {
         Sched {
             inner: Mutex::new(Inner {
+                snapshot_donors: HashSet::new(),
                 users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
@@ -1294,6 +1306,7 @@ impl Sched {
             }),
             cv: Condvar::new(),
             file_work_cv: Condvar::new(),
+            donor_cv: Condvar::new(),
             job_limit: OnceLock::new(),
             drained: Condvar::new(),
             tune_cv: Condvar::new(),
@@ -1685,8 +1698,30 @@ impl Sched {
         self.end_unneeded_worker_setups();
     }
 
+    /// Linking changes ctime and the link count under every name of a
+    /// donor. Serialize only those names, without holding the scheduler
+    /// lock across I/O. Only a worker holding no reservation may wait.
+    pub fn reserve_donor(
+        self: &Arc<Self>,
+        key: (u64, u64),
+        wait: bool,
+    ) -> Option<DonorReservation> {
+        let mut inner = self.inner.lock().unwrap();
+        while !inner.abort {
+            if inner.snapshot_donors.insert(key) {
+                return Some(DonorReservation(self.clone(), key));
+            }
+            if !wait {
+                break;
+            }
+            inner = self.donor_cv.wait(inner).unwrap();
+        }
+        None
+    }
+
     pub fn abort(&self) {
         self.inner.lock().unwrap().abort = true;
+        self.donor_cv.notify_all();
         self.drained.notify_one();
         self.cv.notify_all();
         self.file_work_cv.notify_all();
@@ -1885,15 +1920,6 @@ impl Sched {
         let mut g = self.inner.lock().unwrap();
         g.fast_probing += n;
         debug_assert!(g.fast_probing <= g.probing);
-    }
-
-    /// Convert ordinary probes that missed their snapshot lookups into
-    /// one small-file batch. Its files have already been claimed and sized.
-    pub fn batch_probes(&self, n: usize) {
-        let mut g = self.inner.lock().unwrap();
-        g.fast_probing += n;
-        g.fast_batches += 1;
-        debug_assert!(n > 0 && g.fast_probing <= g.probing);
     }
 
     /// Share only unread groups. The first group stays with the original

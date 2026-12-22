@@ -4170,8 +4170,13 @@ impl FsOps {
                 len,
                 refused,
             }),
-            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan, false),
-            Request::TrySnapshotAhead { path, plan, .. } => self.try_snapshot(path, plan, true),
+            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan, false, None),
+            Request::TrySnapshotAhead {
+                path,
+                plan,
+                reserved,
+                ..
+            } => self.try_snapshot(path, plan, true, *reserved),
             Request::PublishSnapshot {
                 path,
                 remove_partials,

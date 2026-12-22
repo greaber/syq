@@ -154,6 +154,8 @@ impl PendingLink {
 
 /// What a same-name snapshot file offers.
 enum Candidate {
+    /// Coordinate with workers linking another name before validating it.
+    Shared((u64, u64)),
     /// It can be linked, as `RootMetadata` showed it.
     Link(RootMetadata),
     /// Its contents are all that is left to compare.
@@ -236,13 +238,14 @@ impl FsOps {
         path: &[u8],
         plan: &SnapshotPlan,
         ahead: bool,
+        reserved: Option<(u64, u64)>,
     ) -> Result<Response> {
         let snapshots = SNAPSHOTS
             .get()
             .context("snapshot lookup requires a configured local receiver")?;
         let target = self.destination_mutation_target(path)?;
         if ahead {
-            // A miss goes through the small-file writer only if there is
+            // A miss can overlap its read with other misses only if there is
             // nothing to resume or clean up. An unknown scan proves nothing.
             if self.descriptor_session.partials.contains(&target) != Some(false)
                 || self.snapshot_links.len() >= FD_CACHE_MAX
@@ -263,15 +266,23 @@ impl FsOps {
                 continue;
             };
             if self.owned.is_none() {
-                match self.match_snapshot(root, &target, &mut file, plan, &mut passed_over) {
+                match self.match_snapshot(
+                    root,
+                    &target,
+                    &mut file,
+                    plan,
+                    &mut passed_over,
+                    ahead && reserved.is_none(),
+                ) {
+                    Ok(Some(Candidate::Shared(key))) => {
+                        return Ok(Response::Snapshot(SnapshotReply::Shared(key)));
+                    }
                     Ok(Some(Candidate::Link(checked))) => {
-                        // Linking one name changes ctime and the link count
-                        // of every other name of this inode. Probe those
-                        // names afresh after publication, keeping both checks.
-                        if self.snapshot_links.iter().any(|link| {
-                            (link.checked.dev, link.checked.ino) == (checked.dev, checked.ino)
-                        }) {
-                            return Ok(Response::Snapshot(SnapshotReply::TryAlone));
+                        let key = (checked.dev, checked.ino);
+                        if reserved.is_some_and(|expected| key != expected) {
+                            // The old name changed while waiting for a peer.
+                            // Do not link the replacement.
+                            return Ok(Response::Snapshot(SnapshotReply::Unused));
                         }
                         self.snapshot_links.push(PendingLink {
                             root,
@@ -308,6 +319,7 @@ impl FsOps {
         file: &mut File,
         plan: &SnapshotPlan,
         passed_over: &mut u8,
+        discover_shared: bool,
     ) -> Result<Option<Candidate>> {
         let metadata = file.metadata()?;
         let before = root_metadata_from_std(&metadata)?;
@@ -365,6 +377,12 @@ impl FsOps {
             if hash.verify_reader(file).is_err() {
                 return Ok(None);
             }
+        }
+        // A peer may already have linked the same inode while we inspected
+        // its metadata. This is only discovery. Repeat the entire lookup and
+        // both metadata checks under the reservation before holding a donor.
+        if discover_shared && before.nlink > 1 {
+            return Ok(Some(Candidate::Shared((before.dev, before.ino))));
         }
         let after = root_metadata_from_std(&file.metadata()?)?;
         if !before.same_except_access_time(after)

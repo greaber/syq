@@ -12217,7 +12217,23 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
     sched.scan_done();
     let src = Arc::new(Mutex::new(PipelineState {
         defers: true,
-        auto_small_size: Some(512),
+        answer: Some(Box::new(|request| match request {
+            Request::ReadRange {
+                source: Some(_),
+                off: 0,
+                len: 512,
+                path,
+                ..
+            } if path[0] >= b'c' => block_reply(),
+            Request::StatMany {
+                paths,
+                sources: Some(sources),
+                follow: false,
+            } if paths.len() == 1 && sources.len() == 1 => Response::Stats(vec![Some(
+                pipeline_job(&paths[0], 512).data.entry.to_entry(),
+            )]),
+            other => panic!("unexpected source request {other:?}"),
+        })),
         ..Default::default()
     }));
     let dst = Arc::new(Mutex::new(PipelineState {
@@ -12235,9 +12251,11 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
                     partials_remain: false,
                 })
             }
-            Request::PutSmallBatch(puts) => {
-                assert!(puts.iter().all(|put| put.path[0] >= b'c'));
-                Response::Applied(vec![None; puts.len()])
+            Request::Prepare { path, .. } if path[0] >= b'c' => prepared_reply(),
+            Request::WriteRange { path, .. } | Request::Finalize { path, .. }
+                if path[0] >= b'c' =>
+            {
+                Response::Ok
             }
             other => panic!("unexpected snapshot request {other:?}"),
         })),
@@ -12257,7 +12275,7 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
 }
 
 #[test]
-fn snapshot_pull_pipelines_independent_checks_and_batches_only_misses() {
+fn snapshot_pull_overlaps_checks_and_reads_but_rechecks_each_miss_after_writing() {
     let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
     worker.run_inner().unwrap();
     assert!(sched.finished());
@@ -12266,25 +12284,23 @@ fn snapshot_pull_pipelines_independent_checks_and_batches_only_misses() {
     assert_eq!(worker.progress.bytes_done.load(Relaxed), 1024);
     let src = src.lock().unwrap();
     assert_eq!(src.sent_at_receive[0], 2);
-    assert_eq!(src.requests.len(), 3);
+    assert_eq!(src.requests.len(), 6);
+    assert_eq!(src.sent_at_receive[2], 4);
+    assert_eq!(src.sent_at_receive[4], 6);
     for req in &src.requests[..2] {
-        let Request::StatMany {
-            paths,
-            sources: Some(sources),
-            follow: false,
-        } = req
-        else {
-            panic!("expected a registered source recheck")
-        };
-        assert_eq!(paths.len(), 1);
-        assert_eq!(sources.len(), 1);
-        assert!(paths[0][0] < b'c');
+        assert!(matches!(req, Request::StatMany { paths, .. } if paths[0][0] < b'c'));
     }
-    assert!(matches!(&src.requests[2], Request::ReadSmallBatch(reads)
-        if reads.len() == 2 && reads.iter().all(|r| r.source.is_some() && r.path[0] >= b'c')));
-    assert!(
-        matches!(dst.lock().unwrap().requests.last(), Some(Request::PutSmallBatch(puts)) if puts.len() == 2)
-    );
+    for (read, check) in src.requests[2..4].iter().zip(&src.requests[4..]) {
+        assert!(
+            matches!((read,check), (Request::ReadRange {path,..}, Request::StatMany {paths,..}) if *path == paths[0])
+        );
+    }
+    let dst = dst.lock().unwrap();
+    assert_eq!(dst.requests.len(), 12);
+    assert!(matches!(dst.requests[8], Request::WriteRange { .. }));
+    assert!(matches!(dst.requests[9], Request::WriteRange { .. }));
+    assert!(matches!(dst.requests[10], Request::Finalize { .. }));
+    assert!(matches!(dst.requests[11], Request::Finalize { .. }));
 }
 
 #[test]
@@ -12303,6 +12319,28 @@ fn snapshot_pull_drains_after_abort_without_linking_or_reading_misses() {
         .iter()
         .all(|r| matches!(r, Request::TrySnapshotAhead { .. })));
     assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+}
+
+#[test]
+fn snapshot_pull_aborted_during_reads_drains_without_publishing_misses() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    {
+        let mut src = src.lock().unwrap();
+        src.abort_on_receive = Some(sched.clone());
+        src.abort_receive_number = Some(3);
+    }
+    worker.run_inner().unwrap();
+    assert!(sched.is_aborted());
+    let src = src.lock().unwrap();
+    assert_eq!(src.requests.len(), 4);
+    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
+    assert!(!dst
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .any(|r| matches!(r, Request::WriteRange { .. } | Request::Finalize { .. })));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
 }
 
 #[test]
@@ -12331,7 +12369,7 @@ fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
     let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
     {
         let mut src = src.lock().unwrap();
-        src.auto_small_size = None;
+        src.answer = None;
         src.replies
             .push_back(Response::Err("cannot stat source".into()));
         src.replies.push_back(Response::Stats(vec![Some(

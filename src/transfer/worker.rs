@@ -678,7 +678,7 @@ impl Worker {
                             batch_bytes.saturating_sub(first_bytes),
                         ));
                     }
-                    let (fast, mut slow): (Vec<usize>, Vec<usize>) =
+                    let (mut fast, mut slow): (Vec<usize>, Vec<usize>) =
                         batch.into_iter().partition(|&i| self.fast_eligible(i));
                     // A fresh file can lead a batch of existing neighbours.
                     // Give comparable files back while the leader still holds
@@ -692,7 +692,55 @@ impl Worker {
                         }
                     });
                     self.sched.mark_fast(fast.len() - 1);
-                    self.process_claimed_files(fast, slow, upload)?;
+                    let fast_result = self.fast_batch(&mut fast);
+                    // A slower neighbour can start its own upload below.
+                    drop(upload);
+                    // A dead transport's files go back in the queue before
+                    // their probes end, so the copy never looks finished
+                    // while they wait for another connection.
+                    let requeue = fast_result.is_err() && self.transport_dead();
+                    if requeue {
+                        for &i in &fast {
+                            self.sched.requeue(i);
+                        }
+                    }
+                    self.sched.complete_fast_batch(fast.len());
+                    if let Err(e) = fast_result {
+                        if requeue {
+                            for &i in &slow {
+                                self.sched.requeue_probed(i);
+                            }
+                            return Err(e);
+                        }
+                        // Not these files' failure (`file_error`).
+                        if crate::conn::is_deferred_request_error(&e) {
+                            return Err(e);
+                        }
+                        let hint = self.opts.failure_hint().filter(|_| {
+                            fast.iter()
+                                .all(|&i| self.opts.failure_hint_at(&self.job(i).dst()).is_some())
+                        });
+                        let message = copy_error_message(&e, hint);
+                        let corrupted = crate::fsops::corrupted_in_transit(&e);
+                        for &i in &fast {
+                            let error = if corrupted {
+                                anyhow::Error::new(crate::fsops::CorruptedInTransit)
+                            } else {
+                                anyhow::anyhow!(message.clone())
+                            };
+                            self.file_error(i, error)?;
+                        }
+                    }
+                    for (position, &i) in slow.iter().enumerate() {
+                        if let Err(e) = self.handle_file(i) {
+                            if self.transport_dead() {
+                                for &pending in &slow[position + 1..] {
+                                    self.sched.requeue_probed(pending);
+                                }
+                            }
+                            self.file_error(i, e)?;
+                        }
+                    }
                 } else {
                     let res = if self.opts.dry_run {
                         self.preview_file(idx)
@@ -743,72 +791,6 @@ impl Worker {
                 // lifetime; even an early error return must release it.
                 self.sched.finish_done();
                 result?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The fast files have one shared batch claim. Each slower neighbour
-    /// keeps its individual probe until handled or returned to the queue.
-    fn process_claimed_files(
-        &mut self,
-        mut fast: Vec<usize>,
-        slow: Vec<usize>,
-        upload: Option<crate::sched::Upload>,
-    ) -> Result<()> {
-        if !fast.is_empty() {
-            let fast_result = self.fast_batch(&mut fast);
-            // A slower neighbour can start its own upload below.
-            drop(upload);
-            // A dead transport's files go back in the queue before
-            // their probes end, so the copy never looks finished
-            // while they wait for another connection.
-            let requeue = fast_result.is_err() && self.transport_dead();
-            if requeue {
-                for &i in &fast {
-                    self.sched.requeue(i);
-                }
-            }
-            self.sched.complete_fast_batch(fast.len());
-            if let Err(e) = fast_result {
-                if requeue {
-                    for &i in &slow {
-                        self.sched.requeue_probed(i);
-                    }
-                    return Err(e);
-                }
-                // Not these files' failure (`file_error`).
-                if crate::conn::is_deferred_request_error(&e) {
-                    return Err(e);
-                }
-                let hint = self.opts.failure_hint().filter(|_| {
-                    fast.iter()
-                        .all(|&i| self.opts.failure_hint_at(&self.job(i).dst()).is_some())
-                });
-                let message = copy_error_message(&e, hint);
-                let corrupted = crate::fsops::corrupted_in_transit(&e);
-                for &i in &fast {
-                    let error = if corrupted {
-                        anyhow::Error::new(crate::fsops::CorruptedInTransit)
-                    } else {
-                        anyhow::anyhow!(message.clone())
-                    };
-                    self.file_error(i, error)?;
-                }
-            }
-        }
-        for (position, &i) in slow.iter().enumerate() {
-            if self.sched.is_aborted() {
-                self.sched.return_unstarted(Item::File(i));
-                continue;
-            }
-            if let Err(e) = self.handle_file(i) {
-                if self.transport_dead() {
-                    for &pending in &slow[position + 1..] {
-                        self.sched.requeue_probed(pending);
-                    }
-                }
-                self.file_error(i, e)?;
             }
         }
         Ok(())
@@ -1839,7 +1821,7 @@ impl Worker {
                 // A worker can retire or another can join while earlier
                 // files are being handled. Each file has its own data window.
                 self.select_windows();
-                self.handle_with_hash(i, &mut hash)
+                self.handle_with_hash(i, &mut hash, false)
                     .or_else(|e| self.file_error(i, e))
             };
             // Preparation can choose another route before the source hashes
@@ -1856,13 +1838,14 @@ impl Worker {
     }
 
     pub(super) fn handle_file(&mut self, idx: usize) -> Result<()> {
-        self.handle_with_hash(idx, &mut None)
+        self.handle_with_hash(idx, &mut None, false)
     }
 
     fn handle_with_hash(
         &mut self,
         idx: usize,
         hash: &mut Option<crate::conn::PendingReply>,
+        snapshot_checked: bool,
     ) -> Result<()> {
         /// How the file is completed once planned.
         enum Plan {
@@ -1937,7 +1920,8 @@ impl Worker {
                 }
             }
 
-            if opts.snapshots.enabled()
+            if !snapshot_checked
+                && opts.snapshots.enabled()
                 && !job.compare_per_file
                 && !self.sched.is_aborted()
                 && opts.expected_hashes_for(&job).is_none()
@@ -3392,6 +3376,55 @@ impl Worker {
         );
     }
 
+    /// Check the reply against its request before sending any bytes to
+    /// the held destination stage. The caller collects the write reply.
+    fn forward_range_block(
+        &mut self,
+        job: &WorkerJob,
+        expected_off: u64,
+        expected_len: u64,
+        response: Response,
+    ) -> Result<u64> {
+        Ok(match response {
+            Response::Block { off, hash, data } => {
+                validate_range_reply(expected_off, expected_len, off, data.len())?;
+                let n = data.len() as u64;
+                if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
+                    path: job.dst(),
+                    inplace: job.inplace,
+                    copy_id: self.copy_id(),
+                    attempt: job.attempt,
+                    off,
+                    hash,
+                    data,
+                })? {
+                    self.src.reuse_read_buffer(buffer);
+                }
+                n
+            }
+            Response::SparseBlock {
+                off,
+                len,
+                hash,
+                extents,
+            } => {
+                validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
+                self.dst.send(Request::WriteSparseRange {
+                    path: job.dst(),
+                    inplace: job.inplace,
+                    copy_id: self.copy_id(),
+                    attempt: job.attempt,
+                    off,
+                    len,
+                    hash,
+                    extents,
+                })?;
+                u64::from(len)
+            }
+            other => bail!("unexpected response {other:?}"),
+        })
+    }
+
     pub(super) fn transfer_range_pipeline(
         &mut self,
         job: &WorkerJob,
@@ -3558,44 +3591,8 @@ impl Worker {
                 };
 
                 let response = self.src.recv();
-                let n = match ok(response?, "read").inspect_err(|_| read_failed = true)? {
-                    Response::Block { off, hash, data } => {
-                        validate_range_reply(expected_off, expected_len, off, data.len())?;
-                        let n = data.len() as u64;
-                        if let Some(buffer) = self.dst.send_recycling(Request::WriteRange {
-                            path: job.dst(),
-                            inplace: job.inplace,
-                            copy_id: self.copy_id(),
-                            attempt: job.attempt,
-                            off,
-                            hash,
-                            data,
-                        })? {
-                            self.src.reuse_read_buffer(buffer);
-                        }
-                        n
-                    }
-                    Response::SparseBlock {
-                        off,
-                        len,
-                        hash,
-                        extents,
-                    } => {
-                        validate_sparse_reply(expected_off, expected_len, off, len, &extents)?;
-                        self.dst.send(Request::WriteSparseRange {
-                            path: job.dst(),
-                            inplace: job.inplace,
-                            copy_id: self.copy_id(),
-                            attempt: job.attempt,
-                            off,
-                            len,
-                            hash,
-                            extents,
-                        })?;
-                        u64::from(len)
-                    }
-                    other => bail!("unexpected response {other:?}"),
-                };
+                let response = ok(response?, "read").inspect_err(|_| read_failed = true)?;
+                let n = self.forward_range_block(job, expected_off, expected_len, response)?;
                 pending_writes.push_back((slot, n, started));
                 while pending_writes.len() >= write_window
                     || upload.as_ref().is_some_and(|upload| {

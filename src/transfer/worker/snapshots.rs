@@ -1,6 +1,7 @@
 //! Overlap the last source checks for a small snapshot download. Each check
 //! has its own reply and follows selection of its held donor. Only confirmed
-//! misses without partials use the ordinary small-file read and write path.
+//! misses without partials can overlap their single-block reads, then
+//! their checks after writing. Every file gets its own error and retry.
 
 use super::*;
 use crate::transfer::publication::{source_recheck_reply, source_recheck_request};
@@ -9,8 +10,10 @@ use crate::transfer::publication::{source_recheck_reply, source_recheck_request}
 /// returns exactly those probes, including misses still waiting for a read.
 enum Probe {
     Lookup,
+    Shared((u64, u64)),
     Ready,
     Copy,
+    CopyAlone,
     Alone,
     Settled,
 }
@@ -22,6 +25,7 @@ impl Worker {
             || !self.opts.src_remote
             || self.opts.dst_remote
             || self.opts.same_host
+            || self.src.tcp_socket().is_some()
             || self.opts.restricted_source
             || self.opts.restricted_receiver
             || self.opts.dry_run
@@ -57,7 +61,7 @@ impl Worker {
             .src
             .reply_queue()
             .unwrap_or(crate::fsops::FD_CACHE_MAX)
-            .saturating_sub(self.publications.len() + 1)
+            .saturating_sub(self.publications.len() + 2)
             .min(crate::fsops::FD_CACHE_MAX)
             .min(self.fast_batch_files)
             .min(self.opts.tuning.pipeline_depth.unwrap_or(usize::MAX));
@@ -77,54 +81,165 @@ impl Worker {
                 self.sched.return_unstarted(Item::File(i));
             }
         }
-        if files.len() == 1 {
+        if window < 2 {
             return self.handle_file(idx).or_else(|e| self.file_error(idx, e));
         }
 
-        let result = self.check_snapshots(&mut files);
-        let mut copies = Vec::new();
-        let mut alone = Vec::new();
+        let result = self
+            .check_snapshots(&mut files)
+            .and_then(|()| self.copy_misses(&mut files));
         for (i, probe) in files {
-            match probe {
-                Probe::Settled => {}
-                Probe::Lookup => self.sched.return_unstarted(Item::File(i)),
-                _ if result.is_err() || self.sched.is_aborted() => self.sched.requeue_probed(i),
-                Probe::Copy => copies.push(i),
-                Probe::Alone => alone.push(i),
-                _ => unreachable!("snapshot probe still pending"),
+            if !matches!(probe, Probe::Settled) {
+                self.sched.requeue_probed(i);
             }
         }
-        result?;
+        result
+    }
+
+    fn copy_misses(&mut self, files: &mut [(usize, Probe)]) -> Result<()> {
+        // A worker can hold its current stage and two pending publications.
+        // Reuse those three slots. Do not prepare another group until the
+        // receiver has answered every Finalize for this one.
+        const STAGES: usize = crate::transfer::publication::DEFERRED_PUBLICATIONS + 1;
+        let mut copies: Vec<_> = files
+            .iter_mut()
+            .filter(|(_, p)| matches!(p, Probe::Copy))
+            .collect();
         if !copies.is_empty() {
-            self.sched.batch_probes(copies.len());
+            self.settle_publications(true)?;
         }
-        self.process_claimed_files(copies, alone, None)
+        for group in copies.chunks_mut(STAGES) {
+            let mut reads = Vec::new();
+            for (idx, probe) in group.iter_mut().map(|p| &mut **p) {
+                if self.sched.is_aborted() || !self.gate.allowed(self.id) {
+                    break;
+                }
+                let job = self.job(*idx);
+                let size = job.entry.size;
+                if size == 0
+                    || size > self.transfer_block().min(COMPACT_PATCH_BYTES)
+                    || self.opts.ssh_channels.split_download.load(Relaxed)
+                {
+                    *probe = Probe::CopyAlone;
+                    continue;
+                }
+                match self.prepare_file(*idx, &job, true) {
+                    Ok(prepared) if prepared.partial_size.is_some() || prepared.has_candidates => {
+                        *probe = Probe::CopyAlone;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.snapshot_error(*idx, error)?;
+                        *probe = Probe::Settled;
+                        continue;
+                    }
+                }
+                let reply = self.src.send_pending(Request::ReadRange {
+                    path: job.src(),
+                    source: self.source_reference(&job),
+                    attempt: job.attempt,
+                    off: 0,
+                    len: size as u32,
+                })?;
+                self.benchmark.range_requests += 1;
+                self.benchmark.max_request_bytes = self.benchmark.max_request_bytes.max(size);
+                reads.push((*idx, probe, job, reply));
+            }
+            for (idx, probe, job, reply) in reads {
+                let response = self.src.take_reply(reply)?;
+                if self.sched.is_aborted() {
+                    continue;
+                }
+                let write = ok(response, "read").and_then(|block| {
+                    let bytes = self.forward_range_block(&job, 0, job.entry.size, block)?;
+                    change_ok(self.dst.recv()?, "write")?;
+                    job.done().store(bytes, Relaxed);
+                    self.progress.add_bytes(bytes);
+                    Ok(())
+                });
+                if let Err(error) = write {
+                    self.snapshot_error(idx, error)?;
+                    *probe = Probe::Settled;
+                    continue;
+                }
+                self.sched.ranges_ready(idx, vec![]);
+                *probe = Probe::Settled;
+                self.begin_publication(idx, false)?;
+            }
+            self.settle_publications(true)?;
+        }
+        for (idx, probe) in files {
+            if matches!(probe, Probe::Alone | Probe::CopyAlone)
+                && !self.sched.is_aborted()
+                && self.gate.allowed(self.id)
+            {
+                // Never look up a donor again after a failed validation.
+                let checked = matches!(probe, Probe::CopyAlone);
+                *probe = Probe::Settled;
+                self.handle_with_hash(*idx, &mut None, checked)
+                    .or_else(|e| self.file_error(*idx, e))?;
+            }
+        }
+        Ok(())
     }
 
     fn check_snapshots(&mut self, files: &mut [(usize, Probe)]) -> Result<()> {
-        // Do the local lookups first. Even a slow disk lookup must not
-        // make an earlier source check wait for the rest of the group.
-        for (position, (idx, probe)) in files.iter_mut().enumerate() {
-            if self.sched.is_aborted() || !self.gate.allowed(self.id) {
-                break;
-            }
-            let job = self.job(*idx);
-            let result = self.snapshot_request(Request::TrySnapshotAhead {
-                path: job.dst(),
-                plan: Box::new(self.snapshot_plan(&job)),
-                first: position == 0,
-            });
-            *probe = match result {
-                Ok(SnapshotReply::Ready) => Probe::Ready,
-                Ok(SnapshotReply::Unused) => Probe::Copy,
-                Ok(SnapshotReply::TryAlone) => Probe::Alone,
-                Ok(other) => bail!("unexpected snapshot lookup reply {other:?}"),
-                Err(error) => {
-                    self.snapshot_error(*idx, error)?;
-                    Probe::Settled
+        let mut first = true;
+        // A reservation covers selection through publication. Never wait for
+        // a peer while holding another reservation. Contended names get a
+        // fresh lookup in the next group, after dropping every reservation.
+        loop {
+            let mut held = Vec::new();
+            let mut deferred = false;
+            for (idx, probe) in files.iter_mut() {
+                if self.sched.is_aborted() || !self.gate.allowed(self.id) {
+                    break;
                 }
-            };
+                let reserved = match *probe {
+                    Probe::Lookup => None,
+                    Probe::Shared(key) => {
+                        let Some(guard) = self.sched.reserve_donor(key, held.is_empty()) else {
+                            deferred = true;
+                            continue;
+                        };
+                        held.push(guard);
+                        Some(key)
+                    }
+                    _ => continue,
+                };
+                let job = self.job(*idx);
+                let result = self.snapshot_request(Request::TrySnapshotAhead {
+                    path: job.dst(),
+                    plan: Box::new(self.snapshot_plan(&job)),
+                    first,
+                    reserved,
+                });
+                first = false;
+                *probe = match result {
+                    Ok(SnapshotReply::Ready) => Probe::Ready,
+                    Ok(SnapshotReply::Unused) => Probe::Copy,
+                    Ok(SnapshotReply::TryAlone) => Probe::Alone,
+                    Ok(SnapshotReply::Shared(key)) if reserved.is_none() => {
+                        deferred = true;
+                        Probe::Shared(key)
+                    }
+                    Ok(other) => bail!("unexpected snapshot lookup reply {other:?}"),
+                    Err(error) => {
+                        self.snapshot_error(*idx, error)?;
+                        Probe::Settled
+                    }
+                };
+            }
+            self.recheck_links(files)?;
+            if !deferred || self.sched.is_aborted() || !self.gate.allowed(self.id) {
+                return Ok(());
+            }
+            first = true;
         }
+    }
+
+    fn recheck_links(&mut self, files: &mut [(usize, Probe)]) -> Result<()> {
         #[cfg(debug_assertions)]
         crate::fsops::test_race_barrier(
             "SYQ_TEST_SNAPSHOT_READY_FILE",
@@ -148,25 +263,24 @@ impl Worker {
             let job = self.job(idx);
             let result = source_recheck_reply(response).and_then(|now| {
                 if source_changed(&job.entry, now.as_ref()) {
-                    self.retry_changed_small(idx, &job, now);
-                    self.sched.ranges_ready(idx, vec![]);
-                    return Ok(Probe::Settled);
+                    // Same as try_snapshot: copy the file and let its
+                    // post-write check drive any source-change retry.
+                    return Ok(false);
                 }
                 let reply = self.publish_snapshot(&job)?;
-                if self.snapshot_linked(idx, &job, reply)? {
-                    self.complete_link(idx, job)?;
-                    Ok(Probe::Settled)
-                } else {
-                    Ok(Probe::Copy)
-                }
+                self.snapshot_linked(idx, &job, reply)
             });
-            *probe = match result {
-                Ok(done) => done,
+            match result {
+                Ok(true) => {
+                    *probe = Probe::Settled;
+                    self.complete_link(idx, job)?;
+                }
+                Ok(false) => *probe = Probe::Copy,
                 Err(error) => {
                     self.snapshot_error(idx, error)?;
-                    Probe::Settled
+                    *probe = Probe::Settled;
                 }
-            };
+            }
         }
         Ok(())
     }

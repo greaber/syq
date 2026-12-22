@@ -1777,6 +1777,8 @@ pub enum WireRequest<Data> {
         path: PathBytes,
         plan: Box<SnapshotPlan>,
         first: bool,
+        /// Coordinate aliases across local workers before holding a donor.
+        reserved: Option<(u64, u64)>,
     },
 }
 
@@ -1818,6 +1820,8 @@ pub enum SnapshotReply {
     },
     /// Try this file individually once the other candidates have settled.
     TryAlone,
+    /// Recheck this multiply linked donor after reserving its identity.
+    Shared((u64, u64)),
 }
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
