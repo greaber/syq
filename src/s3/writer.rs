@@ -12,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore, SemaphorePermit};
 
 pub(super) const BUFFERED_CHUNK: usize = 128 * 1024;
 const QUEUE_BYTES: usize = 1024 * 1024;
@@ -166,6 +166,22 @@ impl Writer {
         let large = self.direct.is_some();
         large.then(|| Counted::new(self.load, |load| &mut load.ranges))
     }
+    /// Wait for the start of a direct write, or for the change to the page
+    /// cache.
+    async fn start_direct(&self, left: u64) -> Option<(Counted, Option<SemaphorePermit<'static>>)> {
+        if !self.direct(left) {
+            return None;
+        }
+        let writing = Counted::new(self.load, |load| &mut load.writing);
+        // The first write to the page cache has to wait for all direct writes
+        // under way. A copy that may change over has few of them at a time, so
+        // that a slow disk is soon done with those.
+        let permit = match left <= self.cache_room {
+            true => DIRECT_WRITES.acquire().await.ok(),
+            false => None,
+        };
+        self.direct(left).then_some((writing, permit))
+    }
     /// Write a block of a range that started out with direct writes. It goes
     /// through the page cache as soon as other ranges do, since each kind of
     /// write to a file makes the other kind wait.
@@ -176,12 +192,12 @@ impl Writer {
         length: usize,
         left: u64,
     ) -> Result<Aligned> {
-        let direct = self.direct.as_ref().filter(|_| self.direct(left));
-        let writing = direct.map(|_| Counted::new(self.load, |load| &mut load.writing));
-        let turn = match direct {
+        let writing = self.start_direct(left).await;
+        let turn = match writing {
             Some(_) => None,
             None => Some(self.turn.clone().lock_owned().await),
         };
+        let direct = self.direct.as_ref().filter(|_| writing.is_some());
         let file = direct.unwrap_or(&self.file).clone();
         tokio::task::spawn_blocking(move || {
             let started = super::diagnostics::start();
@@ -256,6 +272,8 @@ pub(super) struct DiskLoad {
     disk: AtomicU8,
 }
 static DISK_LOAD: DiskLoad = DiskLoad::new(KEEPS_UP);
+/// Enough of 1 MiB each to keep a fast disk busy.
+static DIRECT_WRITES: Semaphore = Semaphore::const_new(16);
 
 const KEEPS_UP: u8 = 0;
 const BEHIND: u8 = 1;
@@ -896,6 +914,38 @@ mod tests {
             assert_eq!(writer.writeback.task.lock().unwrap().is_some(), index == 1);
         }
         writer.finish().await.unwrap();
+        let read = |name| std::fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(read("direct"), [1; 4096]);
+        assert_eq!(read("cached"), [[0; 4096], [2; 4096]].concat());
+    }
+    #[tokio::test]
+    async fn a_block_that_waits_to_be_written_directly_follows_the_copy_to_the_page_cache() {
+        static LOAD: DiskLoad = DiskLoad::new(KEEPS_UP);
+        let dir = crate::test_support::tempdir().unwrap();
+        let create = |name| Arc::new(File::create_new(dir.path().join(name)).unwrap());
+        let mut writer = Writer::with_readback(create("cached"), 8192, false)
+            .unwrap()
+            .with_direct(create("direct"))
+            .with_cache_room(100);
+        writer.load = &LOAD;
+        let all = DIRECT_WRITES.available_permits() as u32;
+        let others = DIRECT_WRITES.acquire_many(all).await.unwrap();
+        let block = |byte| {
+            let mut block = Aligned::new(4096).unwrap();
+            block.bytes_mut().fill(byte);
+            block
+        };
+        // A copy that cannot change over yet does not wait for others.
+        writer.write_block(block(1), 0, 4096, 101).await.unwrap();
+        let mut waiting = std::pin::pin!(writer.write_block(block(2), 4096, 4096, 100));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("wrote more directly than allowed at a time"),
+            () = std::future::ready(()) => {}
+        }
+        LOAD.disk.store(BEHIND, Relaxed);
+        drop(others);
+        waiting.await.unwrap();
         let read = |name| std::fs::read(dir.path().join(name)).unwrap();
         assert_eq!(read("direct"), [1; 4096]);
         assert_eq!(read("cached"), [[0; 4096], [2; 4096]].concat());
