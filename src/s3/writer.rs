@@ -64,11 +64,7 @@ impl Writer {
     /// copy.
     #[cfg(test)]
     pub fn with_cache_room(mut self, bytes: u64) -> Self {
-        static BEHIND: DiskLoad = DiskLoad {
-            behind: AtomicBool::new(true),
-            settled: AtomicBool::new(true),
-            ..DiskLoad::new()
-        };
+        static BEHIND: DiskLoad = DiskLoad::decided(true, true);
         self.load = &BEHIND;
         self.cache_room = bytes;
         self
@@ -315,6 +311,9 @@ impl DiskLoad {
     const TRIAL: Duration = Duration::from_millis(500);
 
     const fn new() -> Self {
+        Self::decided(false, false)
+    }
+    const fn decided(behind: bool, settled: bool) -> Self {
         Self {
             load: std::sync::Mutex::new(Load {
                 ranges: 0,
@@ -326,8 +325,8 @@ impl DiskLoad {
                 spent_writing: Duration::ZERO,
                 phase: Phase::Direct,
             }),
-            behind: AtomicBool::new(false),
-            settled: AtomicBool::new(false),
+            behind: AtomicBool::new(behind),
+            settled: AtomicBool::new(settled),
         }
     }
     fn behind(&self) -> bool {
