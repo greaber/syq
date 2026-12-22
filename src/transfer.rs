@@ -6267,6 +6267,7 @@ fn run_transfer(
     }
     let (all_remote_endpoints_use_tcp, refine_start) =
         transport_setup.expect("transport setup completed before releasing planned work");
+    let slow_first_copy = args.transfer.connections.min(SLOW_FIRST_COPY_WORKERS);
     if scan_err.is_none() && !st.collision {
         match st.assess_fresh_capacity() {
             Ok(assessment) => fresh_capacity_assessment = assessment,
@@ -6294,7 +6295,7 @@ fn run_transfer(
             (files > 1).then(|| {
                 if all_small && !opts.tuning.force_ranges() && bwlimit.is_none() {
                     if local_batches {
-                        sched.set_batch_start(args.transfer.connections);
+                        sched.set_batch_start(slow_first_copy);
                     }
                     start_rule(args.transfer.connections).batched(files, bytes)
                 } else {
@@ -6432,12 +6433,13 @@ fn run_transfer(
                     let share = streaming_all_shareable.get()
                         && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
                     if local_batches && share {
-                        // Every file is new and batched.
-                        sched.set_batch_start(
-                            args.transfer.connections.min(SLOW_FIRST_COPY_WORKERS),
-                        );
+                        // Only new files, none too large for a batch.
+                        sched.set_batch_start(slow_first_copy);
                     } else if local_batches
-                        && (!streaming_all_batched.get()
+                        // Without streaming only new files get more workers.
+                        // Something can still have appeared to be replaced.
+                        && (!streaming_ready
+                            || !streaming_all_batched.get()
                             || (!streaming_replacement.get()
                                 && !has_batch_replacement(&jobs, streaming_checked_jobs.get()))
                             || (streaming_checked_jobs.get()..jobs.len())

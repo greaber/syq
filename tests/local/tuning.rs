@@ -2970,102 +2970,192 @@ fn network_destinations_choose_their_own_starting_counts() {
     }
 }
 
-/// Hold every small-file read of a copy until the tuner gives it more
-/// workers, and return how many it then had.
+/// What the tuner did with a copy whose small-file reads did not return.
 #[cfg(debug_assertions)]
-fn workers_after_slow_reads(
+#[derive(Debug)]
+struct SlowReads {
+    /// The most workers this machine and the command allow a start.
+    limit: i64,
+    started: i64,
+    /// The count it was given because its reads were slow.
+    raised: Option<i64>,
+    /// Whether the tuner could have raised it.
+    considered: bool,
+}
+
+/// Copy with every small-file read held until the tuner raises the count or
+/// has had its chance to. `sources` are copied into `destination`, and
+/// `meanwhile` runs just before syq creates that.
+#[cfg(debug_assertions)]
+fn copy_with_slow_reads(
     t: &Tmp,
-    copy: usize,
     sources: &[&str],
     destination: &str,
-) -> Option<i64> {
-    let history = t.path(&format!("history-{copy}.sqlite"));
-    let release = t.path(&format!("release-{copy}"));
+    controls: &[&str],
+    meanwhile: Option<&dyn Fn()>,
+) -> SlowReads {
+    static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let copy = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let own = |name: &str| t.path(&format!("{name}-{copy}"));
+    let (history, release) = (own("history.sqlite"), own("release"));
     let mut command = history_command(t);
     command.arg("cp");
     for source in sources {
         command.args(["--srcs-in", &t.s(source)]);
     }
-    let mut child = command
+    command
         .args(["--into", &t.s(destination), "--no-progress"])
+        .args(controls)
         .env("SYQ_TUNING_HISTORY", &history)
-        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
-        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", t.path("reading"))
+        // The tuner looks at the readers once. Give them time to get there.
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "250")
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", own("reading"))
         .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &release)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    let restored = || {
-        rusqlite::Connection::open_with_flags(
-            &history,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()?
-        .query_row(
-            "SELECT json_extract(data,'$.data.active') FROM events WHERE json_extract(data,'$.kind')='transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'",
-            [],
-            |row| row.get(0),
-        )
-        .ok()
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut workers = None;
-    while workers.is_none() && std::time::Instant::now() < deadline {
-        if child.try_wait().unwrap().is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        workers = restored();
+        .stderr(Stdio::piped());
+    if meanwhile.is_some() {
+        command
+            .env("SYQ_TEST_OPERATOR_DIRECTORY_READY_FILE", own("creating"))
+            .env("SYQ_TEST_OPERATOR_DIRECTORY_CONTINUE_FILE", own("create"));
     }
+    let mut child = command.start().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut wait = |done: &mut dyn FnMut() -> bool| {
+        while !done() && child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    if let Some(meanwhile) = meanwhile {
+        wait(&mut || own("creating").exists());
+        meanwhile();
+        write(&own("create"), b"continue");
+    }
+    let recorded = |query: &str| {
+        rusqlite::Connection::open_with_flags(&history, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?
+            .query_row(query, [], |row| row.get::<_, Option<i64>>(0))
+            .ok()?
+    };
+    let raised = || {
+        recorded("SELECT json_extract(data,'$.data.active') FROM events WHERE json_extract(data,'$.kind')='transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'")
+    };
+    // The tuner looks right after a sample that found every worker ready,
+    // and enough work for them.
+    let samples = |found: &str| {
+        recorded(&format!("SELECT count(*) FROM events WHERE json_extract(data,'$.kind')='observation' AND json_extract(data,'$.data.settled') {found}"))
+            .unwrap_or(0)
+    };
+    wait(&mut || raised().is_some() || samples("") >= 3);
     // Release the readers before any assertion.
     write(&release, b"continue");
     assert_output_ok(&child.wait_with_output().unwrap());
-    workers
+    for source in sources {
+        for directory in 0..8 {
+            let directory = format!("{source}{directory}");
+            let copied = t.path(destination).join(&directory);
+            for file in fs::read_dir(t.path(source).join(&directory)).unwrap() {
+                let file = file.unwrap();
+                assert_eq!(read(&file.path()), read(&copied.join(file.file_name())));
+            }
+        }
+    }
+    let count = |kind: &str| {
+        recorded(&format!("SELECT json_extract(data,'$.data.workers') FROM events WHERE json_extract(data,'$.kind')='{kind}'"))
+            .unwrap()
+    };
+    SlowReads {
+        limit: count("starting_count"),
+        started: count("workers_start"),
+        raised: raised(),
+        considered: samples("AND json_extract(data,'$.data.work.parallel')") >= 2,
+    }
+}
+
+/// Small files in the eight directories `{tree}0` to `{tree}7` of `root`.
+#[cfg(debug_assertions)]
+fn small_tree(t: &Tmp, root: &str, tree: &str, count: usize, seed: u64) {
+    for file in 0..count {
+        write(
+            &t.path(&format!("{root}/{tree}{}/f{file}", file % 8)),
+            &prng(4096, seed + file as u64),
+        );
+    }
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn slow_reads_give_first_copies_up_to_sixteen_workers() {
+fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
     let t = Tmp::new();
-    let files = |tree: &str, count: usize, seed: u64| {
-        for file in 0..count {
-            let path = t.path(&format!("{tree}/{tree}{}/f{file}", file % 8));
-            write(&path, &prng(4096, seed + file as u64));
+    small_tree(&t, "few", "few", 200, 0);
+    small_tree(&t, "other", "other", 200, 1000);
+    // Enough that workers start while planning continues.
+    small_tree(&t, "many", "many", 600, 2000);
+    write(&t.path("used/unrelated"), b"already here");
+    write(&t.path("used-by-both/unrelated"), b"already here");
+    let eight = ["--resource-limits", "workers=8"];
+    for (sources, destination, controls) in [
+        (&["few"][..], "new-few", &[][..]),
+        (&["many"], "new-many", &[]),
+        // Files of several sources wait for the whole plan.
+        (&["few", "other"], "new-both", &[]),
+        // A destination in use can still get only new files.
+        (&["few"], "used", &[]),
+        (&["many"], "used", &[]),
+        (&["few", "other"], "used-by-both", &[]),
+        (&["many"], "new-limited", &eight),
+    ] {
+        let copy = copy_with_slow_reads(&t, sources, destination, controls, None);
+        let most = copy.limit.min(16);
+        assert_eq!(
+            copy.raised,
+            (most > copy.started).then_some(most),
+            "{sources:?} into {destination}: {copy:?}"
+        );
+        assert!(controls.is_empty() || copy.limit <= 8, "{copy:?}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_leave_other_copies_as_they_were() {
+    let t = Tmp::new();
+    small_tree(&t, "few", "few", 200, 0);
+    small_tree(&t, "other", "other", 200, 1000);
+    small_tree(&t, "many", "many", 600, 2000);
+    let old = |destination: &str| {
+        for directory in 0..8 {
+            let path = format!("{destination}/few{directory}/f{directory}");
+            write(&t.path(&path), b"old");
         }
     };
-    files("few", 200, 0);
-    files("other", 200, 1000);
-    // Enough that workers start while planning continues.
-    files("many", 600, 2000);
-    write(&t.path("used/unrelated"), b"already here");
-    for (copy, (sources, destination)) in [
-        (&["few"][..], "new-few"),
-        (&["many"], "new-many"),
-        // Files of several sources wait for the whole plan.
-        (&["few", "other"], "new-both"),
-        // A destination in use can still get only new files.
-        (&["few"], "used"),
-        (&["many"], "used"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(
-            workers_after_slow_reads(&t, copy, sources, destination),
-            Some(16),
-            "{sources:?} into {destination}"
-        );
-        for source in sources {
-            for directory in 0..8 {
-                let directory = format!("{source}{directory}");
-                assert_same_tree(
-                    &t.path(source).join(&directory),
-                    &t.path(destination).join(&directory),
-                );
-            }
-        }
+
+    // Files to replace get the usual local start back, not sixteen.
+    for file in 0..600 {
+        write(&t.path(&format!("copy/many{}/f{file}", file % 8)), b"old");
     }
+    let copy = copy_with_slow_reads(&t, &["many"], "copy", &[], None);
+    assert_eq!(
+        copy.raised,
+        (copy.limit > copy.started).then_some(copy.limit),
+        "{copy:?}"
+    );
+
+    // Too large a file among them.
+    small_tree(&t, "mixed", "mixed", 600, 3000);
+    write(&t.path("mixed/mixed0/large"), &prng((4 << 20) + 1, 1));
+    let copy = copy_with_slow_reads(&t, &["mixed"], "new-mixed", &[], None);
+    assert!(copy.considered && copy.raised.is_none(), "{copy:?}");
+
+    // Several sources with something to replace start as an update does.
+    old("used-by-both");
+    let copy = copy_with_slow_reads(&t, &["few", "other"], "used-by-both", &[], None);
+    assert_eq!((copy.started, copy.raised), (copy.limit, None), "{copy:?}");
+
+    // They counted on a new destination, but another process was faster.
+    let late = || old("late");
+    let copy = copy_with_slow_reads(&t, &["few", "other"], "late", &[], Some(&late));
+    assert!(copy.considered && copy.raised.is_none(), "{copy:?}");
 }
 
 #[cfg(debug_assertions)]
