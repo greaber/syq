@@ -519,6 +519,9 @@ fn release_range(offset: u64, len: u64, keep: u64) -> Option<(u64, u64)> {
 // Pacing can be unavailable in a container or on the backing filesystem.
 // A storage error while issuing or waiting for the write still matters.
 fn optional(result: io::Result<()>) -> io::Result<()> {
+    available(result).map(|_| ())
+}
+fn available(result: io::Result<()>) -> io::Result<bool> {
     match result {
         Err(error)
             if matches!(
@@ -526,20 +529,22 @@ fn optional(result: io::Result<()>) -> io::Result<()> {
                 Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ESPIPE | libc::EINVAL | libc::EPERM)
             ) =>
         {
-            Ok(())
+            Ok(false)
         }
-        _ => result,
+        _ => result.map(|()| true),
     }
 }
 
 /// Whether [`write_out`] and [`check_written`] work and know of all writes to
 /// the file. On overlayfs those reach a file of another filesystem, and NFS
 /// reports the failure of one write to the next. A sandbox can refuse both.
-pub(crate) fn on_local_disk(file: &File) -> bool {
+/// Fails with a disk error that was met already.
+pub(crate) fn on_local_disk(file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    file.metadata()
-        .is_ok_and(|m| Target::on_file(file, m.dev()) == Some(Target::Disk))
-        && check_written(file).is_ok()
+    match Target::on_file(file, file.metadata()?.dev()) {
+        Some(Target::Disk) => available(check_written(file)),
+        _ => Ok(false),
+    }
 }
 
 /// Write part of a file to the disk and wait for that part.
@@ -591,8 +596,8 @@ mod tests {
         let (_reader, writer) = std::io::pipe().unwrap();
         let pipe = File::from(OwnedFd::from(writer));
         write_out(&pipe, 0, 1).unwrap_err();
-        check_written(&pipe).unwrap_err();
-        assert!(!on_local_disk(&pipe));
+        assert!(!available(check_written(&pipe)).unwrap());
+        assert!(!on_local_disk(&pipe).unwrap());
     }
 
     #[test]

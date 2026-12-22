@@ -16,6 +16,8 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 
 pub(super) const BUFFERED_CHUNK: usize = 128 * 1024;
 const QUEUE_BYTES: usize = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const DISK_FAILED: &str = "write S3 destination to disk";
 
 enum Message {
     Write(bytes::Bytes, u64),
@@ -30,8 +32,10 @@ pub(super) struct Writer {
     /// a file that can be written directly always is.
     cache_room: u64,
     load: &'static DiskLoad,
+    /// Where Linux tells of errors it met while writing the page cache of the
+    /// file to the disk.
     #[cfg(target_os = "linux")]
-    writeback: Arc<Writeback>,
+    writeback: Option<Arc<Writeback>>,
     file: Arc<File>,
     size: u64,
     parallel_ranges: bool,
@@ -43,18 +47,21 @@ impl Writer {
         } else {
             direct_file(&file, size)?.map(Arc::new)
         };
+        #[cfg(target_os = "linux")]
+        let writeback = match &direct {
+            Some(_) => crate::fsops::on_local_disk(&file).context(DISK_FAILED)?,
+            None => false,
+        }
+        .then(Arc::<Writeback>::default);
         Ok(Self {
             send: Arc::new(OnceLock::new()),
             #[cfg(target_os = "linux")]
-            cache_room: match &direct {
-                Some(_) if crate::fsops::on_local_disk(&file) => cache_room(),
-                _ => 0,
-            },
+            cache_room: writeback.as_ref().map_or(0, |_| cache_room()),
             #[cfg(not(target_os = "linux"))]
             cache_room: 0,
             load: &DISK_LOAD,
             #[cfg(target_os = "linux")]
-            writeback: Arc::default(),
+            writeback,
             direct,
             file,
             size,
@@ -74,6 +81,8 @@ impl Writer {
     #[cfg(test)]
     pub fn with_direct(mut self, direct: Arc<File>) -> Self {
         self.direct = Some(direct);
+        #[cfg(target_os = "linux")]
+        self.writeback.get_or_insert_default();
         self
     }
     pub fn with_parallel_ranges(mut self, enabled: bool) -> Self {
@@ -158,11 +167,6 @@ impl Writer {
     fn fits(&self, left: u64) -> bool {
         self.cache_room > 0 && left <= self.cache_room
     }
-    /// Whether some of the file can be in the page cache.
-    #[cfg(target_os = "linux")]
-    fn changed_over(&self) -> bool {
-        self.cache_room > 0 && self.load.behind()
-    }
     /// Always write directly where that is possible.
     pub fn without_page_cache(mut self) -> Self {
         self.cache_room = 0;
@@ -229,8 +233,10 @@ impl Writer {
     /// Have the disk start on a finished range of a file that changed over.
     pub fn write_back(&self, offset: u64, length: u64) {
         #[cfg(target_os = "linux")]
-        if self.changed_over() {
-            self.writeback.start(&self.file, offset, length);
+        if let Some(writeback) = &self.writeback {
+            if self.cache_room > 0 && self.load.behind() {
+                writeback.start(&self.file, offset, length);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (offset, length);
@@ -255,8 +261,8 @@ impl Writer {
         self.flush().await?;
         if self.direct.is_some() {
             #[cfg(target_os = "linux")]
-            if self.changed_over() {
-                self.writeback.stop(&self.file).await?;
+            if let Some(writeback) = &self.writeback {
+                writeback.stop(&self.file).await?;
             }
             self.file.set_len(self.size)?;
         }
@@ -429,7 +435,7 @@ impl Writeback {
         let checked = move || crate::fsops::check_written(&file);
         written
             .and(tokio::task::spawn_blocking(checked).await?)
-            .context("write S3 destination to disk")
+            .context(DISK_FAILED)
     }
 }
 
@@ -940,7 +946,14 @@ mod tests {
         #[cfg(target_os = "linux")]
         let writes_back = || {
             writer.write_back(0, 8192);
-            writer.writeback.task.lock().unwrap().is_some()
+            writer
+                .writeback
+                .as_ref()
+                .unwrap()
+                .task
+                .lock()
+                .unwrap()
+                .is_some()
         };
         #[cfg(target_os = "linux")]
         assert!(!writes_back());
@@ -1002,17 +1015,17 @@ mod tests {
             let file = Arc::new(File::create(dir.path().join("output")).unwrap());
             let writer = Writer::with_readback(file.clone(), 4, false)
                 .unwrap()
-                .with_direct(file)
-                .with_cache_room(1);
+                .with_direct(file);
             let (ranges, _) = mpsc::unbounded_channel();
-            let mut stopped = writer.writeback.stopped.subscribe();
+            let mut stopped = writer.writeback.as_ref().unwrap().stopped.subscribe();
             let done = tokio::spawn(async move {
                 if late {
                     stopped.wait_for(|stopped| *stopped).await.unwrap();
                 }
                 result.map_err(std::io::Error::from_raw_os_error)
             });
-            *writer.writeback.task.lock().unwrap() = Some(WritebackTask { ranges, done });
+            *writer.writeback.as_ref().unwrap().task.lock().unwrap() =
+                Some(WritebackTask { ranges, done });
             let finished = writer.finish().await;
             let code = finished.err().map(|error| {
                 let cause = error.downcast_ref::<std::io::Error>().unwrap();
