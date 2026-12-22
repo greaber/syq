@@ -232,7 +232,7 @@ const CONTROL_WORKER: usize = 1; // Worker zero can already be connecting.
 /// before the planner has finished a batch and updated that estimate.
 #[derive(Default)]
 struct SshChannels {
-    // A lone new upload can use its reserved ranges instead of one
+    // A new upload can use its reserved ranges instead of one
     // streamed patch. Remember the choice after the ranges are claimed,
     // so a repeated preparation still stages the file privately.
     split_new_upload: AtomicBool,
@@ -698,7 +698,7 @@ impl Opts {
         (2, true)
     }
 
-    /// Called only for a single file in a fresh automatic SSH plan.
+    /// Called for the main file in a fresh automatic SSH plan.
     /// A patch cannot share the file. On a long control round trip,
     /// use the workers already starting for it. The timing includes
     /// receiver processing but excludes the login.
@@ -6330,42 +6330,41 @@ fn run_transfer(
                             jobs.iter().map(|job| job.entry.size),
                             sched.min_split,
                         );
-                        let mut fallback = args.transfer.connections;
-                        if jobs.len() == 1 {
-                            if plan_ssh_logins
+                        let upload = opts.capacity.get().copied().filter(|_| {
+                            plan_ssh_logins
                                 && opts.dst_remote
                                 && opts.reuses_blocks()
                                 && bwlimit.is_none()
                                 && dst_ep.private_ssh_login().is_some()
+                        });
+                        let shared = upload.and_then(|capacity| {
+                            if !may_lend_control
+                                || destination_results
+                                || destination_path_prepared
+                                || file_jobs != jobs.len()
                             {
-                                if let Some(&capacity) = opts.capacity.get() {
-                                    let available =
-                                        args.transfer.connections.min(gate.resource_limit());
-                                    if may_lend_control
-                                        && !destination_results
-                                        && !destination_path_prepared
-                                        && st.lend_upload_control(&jobs, available, capacity)
-                                    {
-                                        // Prepare may find a partial beside a missing
-                                        // target. Only restore as many workers as the
-                                        // ordinary comparison ranges can use.
-                                        fallback = initial;
-                                        // Start the ordinary channel and the control.
-                                        // Give the ordinary channel first claim on
-                                        // the server's last session.
-                                        initial = SHARED_UPLOAD_WORKERS - 1;
-                                        sched.defer_spare_until_ranges();
-                                    } else {
-                                        opts.ssh_channels.plan_upload(initial, capacity);
-                                    }
-                                }
+                                return None;
                             }
-                            let senders = if opts.ssh_channels.upload_control.get().is_some() {
-                                SHARED_UPLOAD_WORKERS
-                            } else {
-                                initial
-                            };
-                            opts.reserve_ssh_ranges(&sched, senders, jobs[0].entry.size);
+                            let available = args.transfer.connections.min(gate.resource_limit());
+                            st.lend_upload_control(&jobs, file_bytes, available, capacity)
+                        });
+                        let mut fallback = args.transfer.connections;
+                        if let Some(idx) = shared {
+                            let size = jobs[idx].entry.size;
+                            // Prepare may find a partial beside a missing
+                            // target. Only restore as many workers as the
+                            // ordinary comparison ranges can use.
+                            fallback = initial_range_workers(initial, [size], sched.min_split);
+                            // Give the ordinary channel first claim on the
+                            // server's last session before the optional third.
+                            initial = SHARED_UPLOAD_WORKERS - 1;
+                            sched.plan_shared_upload(idx);
+                            opts.reserve_ssh_ranges(&sched, SHARED_UPLOAD_WORKERS, size);
+                        } else if jobs.len() == 1 {
+                            if let Some(capacity) = upload {
+                                opts.ssh_channels.plan_upload(initial, capacity);
+                            }
+                            opts.reserve_ssh_ranges(&sched, initial, jobs[0].entry.size);
                         }
                         if initial < args.transfer.connections {
                             sched.arm_direct_fallback(fallback);

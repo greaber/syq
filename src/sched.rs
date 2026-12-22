@@ -1078,6 +1078,9 @@ pub struct Sched {
     batch_readers: AtomicUsize,
     slow_batch_reads: OnceLock<Instant>,
     uploading: AtomicUsize,
+    /// The one file sharing an upload across the planner's channel and
+    /// workers. Keep its identity even after the initial ranges are claimed.
+    shared_upload: OnceLock<usize>,
     initial_range_workers: AtomicUsize,
     tune_request: AtomicUsize,
     pub jobs: Mutex<Jobs>,
@@ -1303,6 +1306,7 @@ impl Sched {
             batch_readers: AtomicUsize::new(0),
             slow_batch_reads: OnceLock::new(),
             uploading: AtomicUsize::new(0),
+            shared_upload: OnceLock::new(),
             initial_range_workers: AtomicUsize::new(0),
             tune_request: AtomicUsize::new(0),
             jobs: Mutex::new(Jobs::default()),
@@ -1571,15 +1575,28 @@ impl Sched {
             .is_some_and(|&detected| started <= detected)
     }
 
+    pub fn plan_shared_upload(&self, idx: usize) {
+        self.shared_upload.set(idx).expect("one shared upload");
+        self.defer_spare_until_ranges();
+    }
+
+    pub fn shares_upload(&self, idx: usize) -> bool {
+        self.shared_upload.get() == Some(&idx)
+    }
+
+    pub fn is_upload_companion(&self, idx: usize) -> bool {
+        self.shared_upload.get().is_some_and(|&file| file != idx)
+    }
+
     pub fn reserve_initial_ranges(&self, workers: usize) {
         // Reserve runnable work, not workers: an early connection can take
         // another queued range if its peers are still connecting.
         self.initial_range_workers.store(workers, Relaxed);
     }
 
-    pub fn request_direct_fallback(&self) {
+    pub fn request_direct_fallback(&self, idx: usize) {
         let workers = self.direct_fallback_workers.load(Relaxed);
-        if workers > 0 {
+        if workers > 0 && !self.is_upload_companion(idx) {
             self.request_worker_count(workers);
         }
     }
@@ -2387,12 +2404,18 @@ impl Sched {
     ) -> Option<RangeHandle> {
         let mut g = self.inner.lock().unwrap();
         g.probing -= 1;
-        let workers = self.initial_range_workers.swap(0, Relaxed) as u64;
-        g.defer_spare_until_ranges = false;
-        g.upload_workers = None;
+        // A small companion can reach the per-file path on a retry.
+        // Leave the large file's reservation and sender count intact.
+        let workers = if self.is_upload_companion(idx) {
+            0
+        } else {
+            g.defer_spare_until_ranges = false;
+            g.upload_workers = None;
+            self.initial_range_workers.swap(0, Relaxed) as u64
+        };
         // Expose the initial parallelism before any worker's progress
         // makes balanced stealing impossible.
-        if workers > 1 && g.files.is_empty() && ranges.len() == 1 {
+        if workers > 1 && (g.files.is_empty() || self.shares_upload(idx)) && ranges.len() == 1 {
             let (start, end) = ranges[0];
             // While SSH channels or independent logins open, let the first
             // workers refill their pipelines. Count the senders, not the

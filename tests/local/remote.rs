@@ -2114,12 +2114,17 @@ fn shared_ssh_upload_retries_an_ordinary_worker_when_control_cannot_start() {
 #[test]
 fn shared_ssh_upload_respects_worker_limits_and_companions() {
     let contents = prng(24 << 20, 6794);
-    for (companion, limit) in [(false, 2), (true, 8)] {
+    for (companion, limit, split) in [
+        (0, 2, false),
+        (4096, 2, false),
+        (4096, 8, true),
+        (1 << 20, 8, false),
+    ] {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
         write(&t.path("src/file"), &contents);
-        if companion {
-            write(&t.path("src/other"), &[7; 4096]);
+        if companion > 0 {
+            write(&t.path("src/other"), &vec![7; companion]);
         }
         let out = delayed_upload(&t, &ssh)
             .arg(format!("--resource-limits=workers={limit}"))
@@ -2127,12 +2132,66 @@ fn shared_ssh_upload_respects_worker_limits_and_companions() {
             .unwrap();
         assert_output_ok(&out);
         assert!(read(&t.path("dst/file")) == contents);
-        if companion {
-            assert_eq!(read(&t.path("dst/other")), [7; 4096]);
+        if companion > 0 {
+            assert!(read(&t.path("dst/other")) == vec![7; companion]);
         }
         let events = fs::read_to_string(t.path("events")).unwrap();
-        assert!(!events.lines().any(|e| e.starts_with("range ")), "{events}");
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
+        if split {
+            assert!(events.lines().any(|e| e.starts_with("batch ")), "{events}");
+            let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+            assert!(!log.contains("ControlPath=none"), "{log}");
+        }
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_upload_bounds_the_companions_together() {
+    let contents = prng(24 << 20, 6798);
+    for (size, split) in [(512 * 1024 - 1, true), (512 * 1024, false)] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/a"), &vec![3; size]);
+        write(&t.path("src/b"), &vec![7; 512 * 1024]);
+        write(&t.path("src/z"), &contents);
+        let out = delayed_upload(&t, &ssh).run().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/a")) == vec![3; size]);
+        assert!(read(&t.path("dst/b")) == vec![7; 512 * 1024]);
+        assert!(read(&t.path("dst/z")) == contents);
+        let events = fs::read_to_string(t.path("events")).unwrap();
+        assert_eq!(
+            events.lines().any(|e| e.starts_with("range ")),
+            split,
+            "{events}"
+        );
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn shared_ssh_upload_leaves_long_queues_of_tiny_files_alone() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(24 << 20, 6799);
+    write(&t.path("src/file"), &contents);
+    // More than one startup batch, despite nearly zero companion bytes.
+    for i in 0..129 {
+        write(&t.path(&format!("src/note-{i}")), &[i]);
+    }
+    let out = delayed_upload(&t, &ssh).run().unwrap();
+    assert_output_ok(&out);
+    assert!(read(&t.path("dst/file")) == contents);
+    for i in 0..129 {
+        assert_eq!(read(&t.path(&format!("dst/note-{i}"))), [i]);
+    }
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert!(!events.lines().any(|e| e.starts_with("range ")), "{events}");
 }
 
 #[test]

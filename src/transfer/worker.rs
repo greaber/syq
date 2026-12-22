@@ -948,7 +948,7 @@ impl Worker {
             && !self.inspects_destination(j)
             && jobs.destination(idx).map_or_else(|| {
                 self.streams_new_file(j)
-                    && !self.opts.ssh_channels.split_new_upload.load(Relaxed)
+                    && !self.split_new_upload(idx)
                     && !self.opts.ssh_channels.split_download.load(Relaxed)
             }, |existing| {
                 // An in-place file is written whether or not it is worth
@@ -1990,7 +1990,7 @@ impl Worker {
                 // The one-worker automatic start was only a cheap direct
                 // copy probe. Restore the normal local worker count before
                 // exposing userspace ranges for an unsupported offload.
-                self.sched.request_direct_fallback();
+                self.sched.request_direct_fallback(idx);
             }
             let final_entry = job.dst_entry.as_deref();
             if let Some(f) = &final_entry {
@@ -2078,7 +2078,7 @@ impl Worker {
             let inplace_ranges = inplace_diff.map(|diff| diff.ranges);
 
             if prepared.partial_size.is_some() || prepared.has_candidates || final_is_file {
-                self.sched.request_direct_fallback();
+                self.sched.request_direct_fallback(idx);
             }
             if inplace {
                 let ranges = if reuse_blocks {
@@ -2190,7 +2190,7 @@ impl Worker {
             // Partials, comparisons and source-change retries keep their
             // existing range boundaries.
             if job.attempt == 0 && self.automatic_upload() {
-                if opts.ssh_channels.upload_control.get().is_some() {
+                if self.sched.shares_upload(idx) {
                     // Limit the tuner before publishing the pieces, once
                     // Prepare has ruled out a resume. A partial can still
                     // restore the ordinary number of comparison workers.
@@ -2652,7 +2652,7 @@ impl Worker {
         jobs[idx].compare_ranges = true;
         jobs[idx].compare_final = compare_final;
         drop(jobs);
-        self.sched.request_direct_fallback();
+        self.sched.request_direct_fallback(idx);
         Ok(())
     }
 
@@ -2835,6 +2835,11 @@ impl Worker {
         ))
     }
 
+    fn split_new_upload(&self, idx: usize) -> bool {
+        self.opts.ssh_channels.split_new_upload.load(Relaxed)
+            && !self.sched.is_upload_companion(idx)
+    }
+
     fn prepare_file(
         &mut self,
         idx: usize,
@@ -2845,7 +2850,7 @@ impl Worker {
         // sidecar in its staged mode, the final bits, unless a group change
         // or an ACL keeps either private until finalize.
         let mut flags = self.publication_flags(job);
-        let split_upload = self.opts.ssh_channels.split_new_upload.load(Relaxed)
+        let split_upload = self.split_new_upload(idx)
             && job.dst_entry.is_none()
             && !self.opts.snapshots.enabled()
             && !self.opts.has_expected_for(job)
@@ -3399,7 +3404,9 @@ impl Worker {
         let upload = self.upload_window();
         // Keep the 16-deep window to 4 MiB per sender on the shared
         // upload. The adaptive budget can still choose smaller requests.
-        let request_limit = if self.opts.ssh_channels.whole_upload.load(Relaxed) && job.attempt == 0
+        let request_limit = if self.opts.ssh_channels.whole_upload.load(Relaxed)
+            && self.sched.shares_upload(idx)
+            && job.attempt == 0
         {
             block.min(256 << 10)
         } else {
