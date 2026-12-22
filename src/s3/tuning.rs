@@ -938,13 +938,15 @@ impl Turn {
     /// Wait for a place within the ceiling shared with another budget, if
     /// there is one. Only then is the request sent.
     async fn enter_shared(&self) {
-        if let Some(shared) = self.budget.shared().await {
-            let mut state = self.budget.state.lock().unwrap();
-            let mut place = self.place.lock().unwrap();
-            place.shared = Some(shared);
-            place.since = Instant::now();
-            if let Some(pressure) = &mut state.pressure {
-                pressure.quiet_from(place.since);
+        if let Some((shared, waited)) = self.budget.shared().await {
+            self.place.lock().unwrap().shared = Some(shared);
+            if waited {
+                let mut state = self.budget.state.lock().unwrap();
+                let now = Instant::now();
+                self.place.lock().unwrap().since = now;
+                if let Some(pressure) = &mut state.pressure {
+                    pressure.quiet_from(now);
+                }
             }
         }
     }
@@ -993,17 +995,19 @@ impl Budget {
     pub fn share(&self, ceiling: Arc<tokio::sync::Semaphore>) {
         let _ = self.shared.set(ceiling);
     }
-    /// A place within the shared ceiling, if there is one. It is taken after
-    /// this budget's own slot, so that a request waiting for its own budget
-    /// never holds one another budget needs.
-    async fn shared(&self) -> Option<OwnedSemaphorePermit> {
-        let shared = self.shared.get()?.clone();
-        Some(
-            shared
-                .acquire_owned()
-                .await
-                .expect("the shared request ceiling is never closed"),
-        )
+    /// A place within the shared ceiling, if there is one, and whether it had
+    /// to be waited for. It is taken after this budget's own slot, so that a
+    /// request waiting for its own budget never holds one another budget needs.
+    async fn shared(&self) -> Option<(OwnedSemaphorePermit, bool)> {
+        let shared = self.shared.get()?;
+        if let Ok(place) = shared.clone().try_acquire_owned() {
+            return Some((place, false));
+        }
+        let place = shared.clone().acquire_owned().await;
+        Some((
+            place.expect("the shared request ceiling is never closed"),
+            true,
+        ))
     }
     /// Start a batch at `initial` requests in flight, with `ceiling` as its
     /// most, growing by an eighth at a time rather than doubling when

@@ -36,7 +36,7 @@ const LEAST_ANSWERS: usize = 4;
 /// then.
 const LONGEST_WAIT: usize = 8;
 const LONGEST_QUIET_WAIT: usize = 64;
-/// Up to so many requests at once the limit doubles, until that fails.
+/// The limit doubles at least up to so many requests after an outage.
 const FEW: usize = 8;
 /// The shortest and longest pause between requests sent one at a time.
 const SHORTEST_PAUSE: Duration = Duration::from_millis(5);
@@ -44,8 +44,9 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 /// A round ends after this long without a refusal, or a quarter longer than
 /// refusals take.
 const QUIET: Duration = Duration::from_secs(1);
-/// Without an acceptance for this long the service counts as down. Each of
-/// several copies that share a low rate may wait seconds for one.
+/// Without an acceptance for this long, or for twice as long as refusals take,
+/// the service counts as down. Each of several copies that share a low rate may
+/// wait seconds for one.
 const DOWN: Duration = Duration::from_secs(10);
 
 /// Who may be sent next.
@@ -86,7 +87,7 @@ pub(super) struct Pressure {
     wait: usize,
     /// How many slots to try next after a round that ended without an answer.
     step: usize,
-    /// The limit doubles up to here.
+    /// The limit doubles up to here, on the way back from an outage.
     fast: usize,
     /// The pause to leave after a refusal, or with `paced` after any answer,
     /// and until when.
@@ -140,7 +141,7 @@ impl Pressure {
             held: 0,
             wait: 1,
             step: 1,
-            fast: FEW,
+            fast: 0,
             pause: Duration::ZERO,
             paced: false,
             until: None,
@@ -169,7 +170,10 @@ impl Pressure {
     pub fn next(&self, in_flight: usize, now: Instant) -> Next {
         if in_flight < self.limit && self.until.is_none_or(|until| now >= until) {
             Next::Anyone
-        } else if self.accepted.is_none_or(|at| now >= at + DOWN) {
+        } else if self
+            .accepted
+            .is_none_or(|at| now >= at + DOWN.max(self.slowest * 2))
+        {
             // While the service is down, nothing shows how many requests it
             // would accept. They keep to their own backoffs, and run out of
             // retries, which ends the copy, no later than they would alone.
@@ -187,18 +191,9 @@ impl Pressure {
             .unwrap_or(later)
             .min(later)
     }
-    /// How long a refusal of what this round tries may take. While the limit
-    /// doubles after an outage, nothing is refused.
-    fn late(&self) -> Duration {
-        if self.round.size < self.fast {
-            Duration::ZERO
-        } else {
-            self.slowest
-        }
-    }
     /// When it will have been quiet for long enough.
     fn quiet_at(&self) -> Instant {
-        self.quiet + QUIET.max(self.late() * 5 / 4)
+        self.quiet + QUIET.max(self.slowest * 5 / 4)
     }
     /// A request was sent with `in_flight` out.
     pub fn sent(&mut self, in_flight: usize, now: Instant) {
@@ -228,8 +223,8 @@ impl Pressure {
     }
     /// Account for an answer, a refusal or not, to a request sent since the
     /// round began if it is `current`, with `in_flight` others still out. It
-    /// `took` this long.
-    /// `jitter` gives a random number from 0 to 1 to spread out pauses.
+    /// `took` this long. `jitter` gives a random number from 0 to 1 to spread
+    /// out pauses.
     pub fn answered(
         &mut self,
         refused: bool,
@@ -280,7 +275,7 @@ impl Pressure {
         };
         // Once nothing is in flight, no more answers will come.
         let whole = in_flight == 0
-            || (self.round.answered >= self.round.size && now >= self.began + self.late());
+            || (self.round.answered >= self.round.size && now >= self.began + self.slowest);
         if !whole || self.round.answered < least {
             return Change::None;
         }
@@ -751,12 +746,12 @@ mod tests {
             let mut client = Client::new(256, 32);
             client.took = Duration::from_secs(60);
             client.answer(true, 32);
-            assert_eq!(client.pressure.late(), DOWN);
+            assert_eq!(client.pressure.slowest, DOWN);
             client.took = ROUND_TRIP;
             for _ in 0..4 {
                 client.answer(refused, 8);
             }
-            assert!(client.pressure.late() < QUIET);
+            assert!(client.pressure.slowest < QUIET);
         }
     }
 
@@ -778,18 +773,23 @@ mod tests {
     }
 
     #[test]
-    fn late_refusals_in_an_outage_do_not_slow_the_way_back() {
-        let mut client = Client::new(64, 64);
+    fn a_small_limit_waits_for_late_refusals_as_well() {
+        let mut client = Client::new(4, 4);
         client.took = Duration::from_secs(10);
-        client.round(0);
-        let start = client.now;
-        while client.pressure.limit() < 32 {
-            let limit = client.pressure.limit();
-            client.pressure.sent(limit - 1, client.now);
-            client.now = client.pressure.alarm(client.now);
-            client.pressure.tick(limit, client.now);
+        for left in (1..4).rev() {
+            client.answer(true, left);
         }
-        assert!(client.now < start + 6 * QUIET);
+        let start = client.now;
+        while client.pressure.limit() == 1 {
+            // The one that is left counts as accepted in time, so the service
+            // is not down, and the others keep waiting.
+            if client.pressure.accepted.is_some() {
+                assert_eq!(client.pressure.next(1, client.now), Next::Nobody);
+            }
+            client.now = client.pressure.alarm(client.now);
+            client.pressure.tick(1, client.now);
+        }
+        assert!(client.now >= start + 2 * Duration::from_millis(12_500));
     }
 
     #[test]
@@ -932,10 +932,15 @@ mod tests {
             [1, 2, 4, 8, 16, 32, 56, 63],
             "{sizes:?}"
         );
-        // Once a try has failed, small limits do not double either.
+        // Without an outage, even a small limit does not double.
         let mut client = Client::new(256, 256);
-        client.rounds(4, 40);
-        assert_eq!(client.rounds(4, 16).iter().max(), Some(&5));
+        let sizes = client.rounds(4, 40);
+        assert_eq!(sizes[1..].iter().max(), Some(&5), "{sizes:?}");
+        // After one, it does until a try fails.
+        client.rounds(0, 8);
+        let sizes = client.rounds(4, 40);
+        let doubled: Vec<_> = sizes.into_iter().filter(|size| *size > 5).collect();
+        assert_eq!(doubled, [8]);
     }
 
     #[test]
