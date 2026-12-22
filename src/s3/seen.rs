@@ -225,7 +225,7 @@ impl Place {
             found.nlink() == 1 && found.uid() == unsafe { libc::geteuid() },
             "not a private file owned by this user"
         );
-        let most = most.saturating_mul(RECORD).saturating_add(1 << 20);
+        let most = most.saturating_mul(RECORD).saturating_add(4 << 20);
         if found.len() > most as u64 {
             return Err(Large.into());
         }
@@ -324,7 +324,7 @@ impl Seen {
         Self::open_at(Some(directory.join("seen")), identity, None)
     }
     fn open_at(directory: Option<PathBuf>, identity: &str, plan: Option<usize>) -> Self {
-        let most = plan.map_or(usize::MAX, |plan| plan.saturating_mul(32));
+        let most = plan.map_or(usize::MAX, |plan| plan.saturating_mul(64));
         let mut place = directory.and_then(|directory| {
             Some(Place {
                 root: state::private_directory(&directory).ok()?,
@@ -651,7 +651,7 @@ mod tests {
     fn a_small_copy_leaves_far_larger_records_alone() {
         let temp = crate::test_support::tempdir().unwrap();
         let seen = open(temp.path());
-        for i in 0..(1 << 20) / RECORD + 1000 {
+        for i in 0..(4 << 20) / RECORD + 2000 {
             seen.learn(&object(&format!("{i}"), "1", NOW), NOW + SETTLED);
         }
         seen.save();

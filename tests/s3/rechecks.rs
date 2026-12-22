@@ -408,15 +408,14 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
             only_lists(&again);
             assert!(asked(&again, "LIST") <= 4, "{again:?}");
         }
-        // New files are checked as in any other copy: where the order of a
-        // listing is known, it shows them absent.
-        for name in ["tree/00005x", "tree/00005y"] {
-            std::fs::write(store.path(name), "new").unwrap();
+        // Many new files are checked as in any other copy: where the order of
+        // a listing is known, it shows them absent.
+        for i in 0..100 {
+            std::fs::write(store.path(&format!("tree/new{i}")), "new").unwrap();
         }
         let again = store.upload(&[]);
-        assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
-        let most = if divides == "1" { 0 } else { 2 };
-        assert!(asked(&again, "HEAD") <= most, "{again:?}");
+        assert_eq!(asked(&again, "PUT"), 100, "{again:?}");
+        assert!(divides == "0" || asked(&again, "HEAD") == 0, "{again:?}");
     }
 }
 
@@ -523,6 +522,19 @@ fn an_upload_notices_what_changed_on_either_side() {
     assert_eq!(store.stored("backup/tree/00008", "syq-mtime"), "1700000008");
 }
 
+/// The page that shows most files unchanged is the only listing.
+#[test]
+fn a_few_changed_files_need_no_second_listing() {
+    let store = uploaded(100);
+    for i in 0..10 {
+        std::fs::write(store.path(&format!("tree/{i:05}")), "changed").unwrap();
+    }
+    let again = store.upload(&[]);
+    assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
+    assert_eq!(asked(&again, "HEAD"), 10, "{again:?}");
+    assert_eq!(asked(&again, "PUT"), 10, "{again:?}");
+}
+
 /// A tool can change a file and set its old time again.
 #[test]
 fn a_changed_size_is_noticed_at_an_unchanged_time() {
@@ -598,7 +610,7 @@ fn a_download_that_matches_times_reports_a_file_it_cannot_open() {
     let store = uploaded(20);
     store.wait(10);
     store.download();
-    let closed = std::fs::Permissions::from_mode(0);
+    let closed = std::fs::Permissions::from_mode(0o000);
     std::fs::set_permissions(store.path("out/00004"), closed).unwrap();
     let args = [
         "--from",

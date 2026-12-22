@@ -71,10 +71,11 @@ impl Engine {
         }
     }
 
-    /// Look for the objects that an upload expects to need nothing.
-    pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<()> {
+    /// Look for the objects that an upload expects to need nothing. Returns
+    /// whether that listed the destination.
+    pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
         if !self.remembers() || plan.len() < FEW {
-            return Ok(());
+            return Ok(false);
         }
         let prefix = &self.destination_prefixes()?[0];
         let seen = self
@@ -82,7 +83,7 @@ impl Engine {
             .get_or_init(|| self.open_seen(prefix, Some(plan.len())));
         // Pruning lists the whole destination, which shows them too.
         if seen.is_empty() || self.args.delete {
-            return Ok(());
+            return Ok(false);
         }
         let mut keys: Vec<&str> = plan
             .iter()
@@ -90,7 +91,7 @@ impl Engine {
             .map(|source| source.key.as_str())
             .collect();
         if keys.len() < FEW {
-            return Ok(());
+            return Ok(false);
         }
         keys.sort_unstable();
         let store = listing::S3 {
@@ -101,13 +102,14 @@ impl Engine {
         let requests = self
             .destination_listing_concurrency()
             .clamp(1, client::LISTING_REQUESTS);
-        if let Err(error) = read(&store, prefix, &keys, seen, requests).await {
+        let listed = read(&store, prefix, &keys, seen, requests).await;
+        if let Err(error) = &listed {
             // The copy itself reports a destination that cannot be listed.
             self.progress.warning(&format!(
                 "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
             ));
         }
-        Ok(())
+        Ok(listed.is_ok())
     }
     /// Whether the object that `find` gives for `source` needs nothing from it.
     fn upload_matches(

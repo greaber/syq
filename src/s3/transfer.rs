@@ -702,15 +702,20 @@ impl Engine {
                 self.display().directory.store(true, Relaxed);
             }
             self.check_upload_placement(single_object).await?;
-            self.recall_uploads(&plan).await?;
+            let listed = self.recall_uploads(&plan).await?;
             let mut unchanged = Vec::new();
             if !self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
             }
-            self.discover_destination(&mut plan, &prune.scopes, |source| {
-                source.key.as_str().into()
-            })
-            .await?;
+            // The listing that follows the plan first makes sure that there is
+            // something to list. After the one above, a few files are sooner
+            // asked about at once.
+            if !listed || plan.len() >= discovery::BACKGROUND_KEYS {
+                self.discover_destination(&mut plan, &prune.scopes, |source| {
+                    source.key.as_str().into()
+                })
+                .await?;
+            }
             // The complete listing that pruning needs shows these too.
             if self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
