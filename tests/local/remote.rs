@@ -2107,7 +2107,8 @@ fn additions_past_the_limit_for_updates_still_share_the_login() {
     let t = Tmp::new();
     let ssh = fake_ssh(&t);
     let contents = prng(64 << 10, 9584);
-    // Just over 30 MiB, and enough files to start while planning.
+    // Well past the 24 MiB below which other updates share it here, and
+    // enough files to start while planning.
     for i in 0..520 {
         write(&t.path(&format!("src/{i}")), &contents);
     }
