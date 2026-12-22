@@ -153,7 +153,8 @@ def finds(found, new):
     for number, find in enumerate(found, 1):
         few = situations.listed([str(count) for count in search.FEW])
         against = "before the change" if new else f"with the best of {few} workers"
-        lines.append(f"{number}. {times(find.ratio)} as long as {against}\n"
+        lines.append(f"{number}. {'Over ' if find.stopped else ''}{times(find.ratio)} as long as "
+                     f"{against}\n"
                      f"   {situations.words(find.dials)}\n   {find.dials}")
     return "\n".join(lines)
 

@@ -88,8 +88,9 @@ def full(dials):
             raise ValueError(f"{s['place']} has no {' or '.join(idle)}")
         if s["place"] != "nfs" and s["slow"] == "both":
             raise ValueError(f"{s['place']} can be slow on one side only")
-    if s["change"] and not {"at_s", "by"} <= set(s["change"]) <= {"at_s", "by", "for_s", "of"}:
-        raise ValueError("a change says at_s, by, and perhaps for_s and of")
+    if s["change"] and (not {"at_s", "by"} <= set(s["change"]) <= {"at_s", "by", "for_s", "of"}
+                        or s["change"].get("of", "all") not in ("all", "capacity")):
+        raise ValueError("a change says at_s and by, perhaps for_s, and of: all or capacity")
     if s["change"] and s["change"]["by"] == 0:
         if not s["change"].get("for_s"):
             raise ValueError("a pause has to end")
@@ -99,8 +100,9 @@ def full(dials):
         raise ValueError("the change would not change anything")
     if s["change"] and s["change"].get("of") == "capacity" and crowds_without_rate(s):
         raise ValueError("a change of capacity needs requests_per_s where storage crowds")
-    if s["earlier"] and any(dial not in LIMITS or value for dial, value in lifted(s).items()):
-        raise ValueError("earlier copies can differ only in lacking a limit")
+    if s["earlier"] and (not isinstance(s["earlier"].get("copies"), int)
+                         or any(dial not in LIMITS or value for dial, value in lifted(s).items())):
+        raise ValueError("earlier says how many copies there were, and any limits they lacked")
     return s
 
 

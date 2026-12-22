@@ -259,6 +259,8 @@ class Situations(unittest.TestCase):
                       {"change": {"at_s": 1, "by": 1}},
                       {"at_once": 1, "change": {"at_s": 1, "by": 0.42, "of": "capacity"}},
                       {"at_once": 8.5},
+                      {"at_once": 8, "change": {"at_s": 1, "by": 2, "of": "capcity"}},
+                      {"earlier": {"copies": 2.0}},
                       {"earlier": {"copies": 1, "files": 5}},
                       {"earlier": {"copies": 1, "crowd": [8, 0.5]}}):
             with self.assertRaises(ValueError, msg=dials):
@@ -403,21 +405,24 @@ class Evaluating(unittest.TestCase):
         self.assertEqual(len(evaluate.compare(Tunnel(), [situation], 1, base, None)), 1)
         self.assertAlmostEqual(
             Hunt(evaluate.Runs(Tunnel(), base), None).measure([dials])[0], 3)
-        self.assertTrue(evaluate.strayed(situation, [result(3)]))
-        self.assertFalse(evaluate.strayed(situation, [STOPPED]))
+        for unproven in (result(3), STOPPED):
+            self.assertTrue(evaluate.strayed(situation, [unproven]))
         for Tunnel.automatic, Tunnel.fixed in ((["Ssh", "Local"], Tunnel.over),
                                                (Tunnel.over, ["Ssh", "Local"])):
-            with self.assertRaisesRegex(ToolError, "did not go over TCP"):
+            with self.assertRaisesRegex(ToolError, "nothing shows that the data went over TCP"):
                 evaluate.compare(Tunnel(), [situation], 1, base, None)
             self.assertEqual(Hunt(evaluate.Runs(Tunnel(), base), None).measure([dials]), [0])
 
     def test_a_situation_no_fixed_count_can_finish_is_refused(self):
         class Tunnel:
             def run(self, copies, _label):
-                return [STOPPED] * len(copies)
+                return [STOPPED if copy.cases[-1]["files"]["seed"] in self.stops else result(9)
+                        for copy in copies]
         situation = situations.Situation("one", "One", {"files": 10})
-        with self.assertRaisesRegex(ToolError, "too slow to judge"):
-            evaluate.compare(Tunnel(), [situation], 1, machine.Build("base", "", None), None)
+        # In the first draw, or in a later one that only the best count gets.
+        for Tunnel.stops in ([1], [2]):
+            with self.assertRaisesRegex(ToolError, "too slow to judge"):
+                evaluate.compare(Tunnel(), [situation], 2, machine.Build("base", "", None), None)
 
     def test_a_copy_that_never_ends_is_a_result_but_a_wrong_one_is_not(self):
         self.assertEqual(judge.seconds(self.add(STOPPED)["base"]), [3000, 3000])
@@ -460,6 +465,18 @@ class Searching(unittest.TestCase):
         runs = FakeRuns(lambda dials, arm: times.get(arm, [12, 12, 12]))
         runs.new = None
         self.assertEqual(Hunt(runs, None).measure([{"files": 10}], draws=3), [0])
+
+    def test_a_find_that_was_stopped_is_at_least_that_much_slower(self):
+        class Runs(FakeRuns):
+            def add(self, wanted, label):
+                super().add(wanted, label)
+                for found in self.results.values():
+                    found["new"] = [STOPPED] * len(found.get("new", []))
+        hunt = Hunt(Runs(lambda dials, build: 10), random.Random(3))
+        hunt.explore(rounds=1, width=8)
+        finds = hunt.finds(1)
+        self.assertTrue(finds[0].stopped)
+        self.assertIn("1. Over 300.0× as long as before the change", report.finds(finds, True))
 
     def test_finds_of_different_kinds_are_kept_apart(self):
         kinds = [{"place": "nfs"}, {"place": "ssh"}, {"slow": "both"}, {"slow": "destination"},

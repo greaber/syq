@@ -347,9 +347,12 @@ class Tunnel:
             return results
         (WORK / "results").mkdir(parents=True, exist_ok=True)
         # Files are held in memory: the source, the destination and what
-        # replaces it. Use no more than half of what is free.
-        largest = max(copies[indexes[0]].megabytes() for indexes in missing.values())
-        jobs = max(1, min(self.jobs, free_megabytes() // 2 // (300 + 3 * largest)))
+        # replaces it. Use no more than half of what is free, or one copy.
+        needed = 300 + 3 * max(copies[indexes[0]].megabytes() for indexes in missing.values())
+        free = free_megabytes()
+        if needed > free:
+            raise ToolError(f"one of these copies needs {needed} MB of memory, and {free} are free")
+        jobs = max(1, min(self.jobs, free // 2 // needed))
         # Start the longest first, so that none is left running alone.
         order = sorted(missing.items(), key=lambda item: -copies[item[1][0]].work())
         started = time.monotonic()

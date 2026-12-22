@@ -151,7 +151,9 @@ fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> 
     let (mut wrong, mut extra) = (0, 0);
     let (mut directories, mut names) = (HashSet::new(), HashSet::new());
     let (mut expected, mut bytes) = (vec![0; 1 << 20], vec![0; 1 << 20]);
-    let there = fs::symlink_metadata(path).is_ok_and(|root| root.is_dir());
+    if !fs::symlink_metadata(path).is_ok_and(|root| root.is_dir()) {
+        return Ok((files.count(), 0));
+    }
     for index in 0..files.count() {
         let file = files.file(index, version);
         let name = Path::new(&file.directory).join(&file.name);
@@ -175,11 +177,10 @@ fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> 
             }
             Ok(true)
         };
-        wrong += u64::from(!(there && right().unwrap_or(false)));
+        wrong += u64::from(!right().unwrap_or(false));
         directories.insert(PathBuf::from(file.directory));
         names.insert(name);
     }
-    // A failed copy may not have created the destination.
     let mut unread = vec![PathBuf::new()];
     while let Some(directory) = unread.pop() {
         for entry in fs::read_dir(path.join(&directory)).into_iter().flatten() {

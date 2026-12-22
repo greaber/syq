@@ -45,13 +45,16 @@ class Runs:
         draws, to compare like with like."""
         self.add([(situation, count, 1) for situation in chosen for count in judge.FIXED],
                  "copies with fixed counts")
-        best = [(situation, judge.best_fixed(self.results[situation.name]), draws)
-                for situation in chosen]
-        for situation, count, _ in best:
-            if count is None:
+        best = {}
+        for situation in chosen:
+            best[situation.name] = judge.best_fixed(self.results[situation.name])
+        self.add([(situation, best[situation.name], draws) for situation in chosen
+                  if best[situation.name]], "copies with the best fixed counts")
+        for situation in chosen:
+            count = best[situation.name]
+            if count is None or any(map(judge.stopped, self.of(situation, count))):
                 raise ToolError(f"{situation.name} is too slow to judge: no fixed worker count "
-                                f"finished it in {situations.LIMIT_S} s")
-        self.add(best, "copies with the best fixed counts")
+                                f"finished every draw in {situations.LIMIT_S} s")
 
     def judge(self, chosen):
         return [judge.judge(situation, self.results[situation.name], self.base.name,
@@ -59,12 +62,11 @@ class Runs:
 
 
 def strayed(situation, results):
-    """Whether copies meant to go over TCP did not, or cannot show it. What
-    counts is the way a copy set out. A worker that turns to SSH while the
-    link is down is part of the situation."""
+    """Whether copies meant to go over TCP did not, or cannot show it, as one
+    that was stopped cannot. What counts is the way a copy set out. A worker
+    that turns to SSH while the link is down is part of the situation."""
     return situation.dials.get("place") == "tcp" and not all(
-        judge.stopped(result) or result["trace"]
-        and any("Tcp" in transport for transport in result["trace"]["transports"])
+        result["trace"] and any("Tcp" in transport for transport in result["trace"]["transports"])
         for result in results)
 
 
@@ -76,5 +78,6 @@ def compare(tunnel, chosen, draws, base, new):
     for situation in chosen:
         for name, results in runs.results[situation.name].items():
             if strayed(situation, results):
-                raise ToolError(f"{situation.name} with {name}: the data did not go over TCP")
+                raise ToolError(f"{situation.name} with {name}: nothing shows that the data went "
+                                "over TCP")
     return runs.judge(chosen)

@@ -21,6 +21,8 @@ FEW = (8, 32, 128)
 class Find(NamedTuple):
     dials: dict
     ratio: float
+    # Whether a copy ran into the time limit, so that the ratio is a minimum.
+    stopped: bool = False
 
 
 def key(dials):
@@ -148,5 +150,8 @@ class Hunt:
                 except StopIteration as done:
                     find = done.value
                     if find and find.ratio > found.get(shape(find.dials), Find({}, 0)).ratio:
-                        found[shape(find.dials)] = find
+                        copies = self.runs.results[key(find.dials)]
+                        tested = copies[(self.runs.new or self.runs.base).name]
+                        found[shape(find.dials)] = find._replace(
+                            stopped=any(map(judge.stopped, tested)))
         return sorted(found.values(), key=lambda find: -find.ratio)[:count]
