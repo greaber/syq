@@ -352,6 +352,11 @@ struct PreparedMultipart {
 /// before staging. A hash comparison can use the same allowance.
 const INLINE_DOWNLOAD: u64 = 128 * 1024;
 
+enum DownloadCheck {
+    Matched(Hashed, MatchBasis),
+    Different(Option<Vec<u8>>),
+}
+
 enum SingleBody {
     Request(Option<ByteStream>, Option<super::tuning::Permit>),
     Compared(Vec<u8>),
@@ -3419,26 +3424,24 @@ impl Engine {
         let mut checked: Option<Hashed> = None;
         let mut compared = None;
         if let Some(m) = existing.filter(|m| m.is_file() && m.len == object.size) {
+            let same_time = (m.mtime, m.mtime_nsec) == source_time;
             unchanged = !self.args.checksum
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
-                    || (explicit.mtime.is_none() && (m.mtime, m.mtime_nsec) == source_time));
+                    || (explicit.mtime.is_none() && same_time));
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
-                checked = match self
-                    .verify_download(root, &path, &object, &mut compared)
-                    .await
-                {
-                    Ok(Some((hashed, matched_by))) => {
+                match self.verify_download(root, &path, &object, same_time).await {
+                    Ok(DownloadCheck::Matched(hashed, matched_by)) => {
                         basis = matched_by;
-                        Some(hashed)
+                        checked = Some(hashed);
                     }
-                    Ok(None) => None,
+                    Ok(DownloadCheck::Different(body)) => compared = body,
                     // An automatic check only saves a download: a file it
                     // cannot read, such as one without read permission, is
                     // replaced instead.
-                    Err(_) if !requested => None,
+                    Err(_) if !requested => {}
                     Err(e) => return Err(e),
-                };
+                }
                 unchanged = checked.is_some();
             }
         }
@@ -4320,14 +4323,14 @@ impl Engine {
     }
     /// Compare the existing file at `path` with `object` by their hashes,
     /// and return its digest if they match, with the file as it was before
-    /// it was read.
+    /// it was read. For a mismatch, return the body if we kept it.
     async fn verify_download(
         &self,
         root: &Root,
         path: &RelativePath,
         object: &Object,
-        compared: &mut Option<Vec<u8>>,
-    ) -> Result<Option<(Hashed, MatchBasis)>> {
+        same_time: bool,
+    ) -> Result<DownloadCheck> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
@@ -4340,18 +4343,19 @@ impl Engine {
         let actual = match stored {
             Some((_, hash)) => hash.to_owned(),
             None => match algorithm {
-                // A differing file would otherwise need a second GET. Retain
-                // only a complete, validated body, and only for an update.
+                // For likely updates, keep the pinned body to avoid another
+                // GET on a mismatch. Matching times only tell us to stream
+                // the comparison without saving a buffer. Always hash.
                 ComparisonAlgorithm::Hash(algorithm)
-                    if object.size <= INLINE_DOWNLOAD
+                    if !same_time
+                        && object.size <= INLINE_DOWNLOAD
                         && !self.args.dry_run
                         && !self.args.protects_existing_contents() =>
                 {
                     let bytes = self.get_small(object, None, None).await?;
                     let digest = Digest::hash_bytes(algorithm, &bytes).value;
                     if !digest.eq_ignore_ascii_case(&expected) {
-                        *compared = Some(bytes);
-                        return Ok(None);
+                        return Ok(DownloadCheck::Different(Some(bytes)));
                     }
                     digest
                 }
@@ -4363,16 +4367,20 @@ impl Engine {
                 }
             },
         };
-        Ok(actual.eq_ignore_ascii_case(&expected).then(|| {
-            let hashed = Hashed {
-                state,
-                digests: vec![ComparisonDigest {
-                    algorithm,
-                    value: expected.to_ascii_lowercase(),
-                }],
-            };
-            (hashed, MatchBasis::digest(algorithm, stored.is_some()))
-        }))
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Ok(DownloadCheck::Different(None));
+        }
+        let hashed = Hashed {
+            state,
+            digests: vec![ComparisonDigest {
+                algorithm,
+                value: expected.to_ascii_lowercase(),
+            }],
+        };
+        Ok(DownloadCheck::Matched(
+            hashed,
+            MatchBasis::digest(algorithm, stored.is_some()),
+        ))
     }
     /// Replace the existing file at `path`, found unchanged, with a copy of
     /// itself that gets `metadata`, without downloading anything: the receiver cannot change that file's metadata
