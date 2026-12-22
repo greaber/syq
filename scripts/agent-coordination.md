@@ -286,8 +286,8 @@ Both reviewers run at `xhigh` effort with permission prompts turned off:
 
 | Reviewer | Model | Effort and permission flags |
 | --- | --- | --- |
-| `claude` | `--model claude-opus-5-5` | `--effort xhigh --dangerously-skip-permissions` |
-| `codex` | `--model gpt-6-astra` | `-c 'model_reasoning_effort="xhigh"' --dangerously-bypass-approvals-and-sandbox` |
+| `claude` | `--model claude-opus-5-6` | `--effort xhigh --dangerously-skip-permissions` |
+| `codex` | `--model gpt-6.3-astra` | `-c 'model_reasoning_effort="xhigh"' --dangerously-bypass-approvals-and-sandbox` |
 
 Claude runs as `claude -p --output-format stream-json --verbose`, with
 `--session-id` in the first round and `--resume` afterwards. Codex runs as

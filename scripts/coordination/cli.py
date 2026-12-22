@@ -74,7 +74,7 @@ def parser():
     p.add_argument('--agent', required=True)
     p.add_argument('--brief', required=True, help='Markdown task context, including actual requirements and open questions')
     p.add_argument('--reviewer', choices=['claude', 'codex'], default='claude')
-    p.add_argument('--model', help='Reviewer model; default claude-opus-5-5 for Claude, gpt-6-astra for Codex')
+    p.add_argument('--model', help='Reviewer model; default claude-opus-5-6 for Claude, gpt-6.3-astra for Codex')
     p.add_argument('--effort', type=effort, help='Reviewer effort level; default xhigh')
     p.add_argument('--reviewer-option', action='append', metavar='ARG',
                    help='One extra reviewer command argument, used on launch and resume; repeat for each. '
