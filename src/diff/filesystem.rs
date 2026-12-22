@@ -23,26 +23,23 @@ pub(super) fn scan(
     let tree = Tree {
         source: roots[0].selection.clone(),
         path: location.path.clone(),
+        directory: operand.directory,
         ignore: args.selection.ignore_lines.clone(),
         where_expression: args.selection.where_expression.clone(),
         expression_now: args.selection.expressions.now,
         digest: (mode == Mode::Content).then_some(algorithm),
     };
+    // The selection can leave out a named file, but never a directory.
+    let mut found = roots[0].expected_leaf.is_some();
     ctl.read_tree(tree, &mut |rows| {
+        found |= !rows.is_empty();
         let row = |(entry, digest): Row| -> Result<Entry> {
-            if entry.path.is_empty() && operand.directory {
-                if entry.kind == Kind::Symlink {
-                    bail!(
-                        "{} is a symlink; pass --follow to compare its directory",
-                        display(&location.path)
-                    );
-                }
-                ensure!(
-                    entry.kind == Kind::Dir,
-                    "expected a directory at {}",
-                    display(&location.path)
-                );
-            }
+            let hashed = mode == Mode::Content && entry.kind == Kind::File;
+            ensure!(
+                digest.is_some() == hashed,
+                "unexpected digest reply for {}",
+                display(&entry.path)
+            );
             if entry.kind == Kind::Dir {
                 ensure!(
                     manifest_parent != Some((entry.dev, entry.ino)),
@@ -72,5 +69,7 @@ pub(super) fn scan(
             })
         };
         send(rows.into_iter().map(row).collect::<Result<_>>()?)
-    })
+    })?;
+    ensure!(found, "the scan of {} is empty", display(&location.path));
+    Ok(())
 }

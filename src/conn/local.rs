@@ -366,7 +366,10 @@ impl Conn for LocalConn {
         tree: crate::diff::Tree,
         sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
     ) -> Result<()> {
-        crate::diff::read(&self.ops, &tree, sink)
+        if self.role != LocalConnectionRole::Control {
+            bail!("a tree is read only on the control connection");
+        }
+        crate::diff::read(&self.ops, &tree, &|| false, sink)
     }
 
     fn native_remove(

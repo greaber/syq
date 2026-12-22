@@ -344,6 +344,101 @@ fn file_scans_require_an_ordinary_control_and_exact_regular_selections() {
     control.shutdown();
 }
 
+/// Reading a whole tree in one request is for the control connection of an
+/// ordinary session. Restricted sessions have no request that covers it.
+#[test]
+fn tree_reads_require_an_ordinary_control() {
+    let dir = crate::test_support::tempdir().unwrap();
+    fs::write(dir.path().join("file"), b"data").unwrap();
+    let request = |source: &RegisteredPath| {
+        Request::ReadTree(crate::diff::Tree {
+            source: source.clone(),
+            path: b"tree".to_vec(),
+            directory: true,
+            ignore: vec![],
+            where_expression: None,
+            expression_now: 0,
+            digest: Some(crate::hashing::HashAlgorithm::Sha256),
+        })
+    };
+    let policy = source_policy(dir.path());
+    let mut approved = SourceServer::new(policy.clone());
+    let roots = approved.register(registration(&policy));
+    let source = roots[0].selection.clone();
+    assert!(request(&source).control_only());
+    assert!(!request(&source).allowed_on_source_worker());
+    assert!(
+        matches!(approved.control.request(request(&source)), Response::Err(error) if error.contains("not valid on an approved source"))
+    );
+    let (mut worker, _) = approved.worker(ConnectionRole::SourceWorker {
+        roots,
+        send_budget: None,
+    });
+    assert!(matches!(worker.request(request(&source)), Response::Err(_)));
+    worker.shutdown();
+    approved.control.shutdown();
+
+    let restricted = Arc::new(crate::restricted::tests::time_preserving_test_authority(
+        dir.path(),
+    ));
+    let (client, server) = UnixStream::pair().unwrap();
+    let thread = std::thread::spawn(move || {
+        let checker = Checker::Destination(restricted);
+        let session = checker.connection_session();
+        let result = serve(
+            server.try_clone().unwrap(),
+            server,
+            ServeSession {
+                over_ssh: true,
+                checker: Some(checker.clone()),
+                ..ServeSession::new(session.clone())
+            },
+        );
+        checker.end_connection(&session, true);
+        result
+    });
+    let mut control = Channel::new(client, thread);
+    let hello = control.request(Request::Hello {
+        compress: true,
+        debug: false,
+        token: Vec::new(),
+        role: ConnectionRole::Control,
+    });
+    assert!(matches!(hello, Response::HelloOk { .. }));
+    assert!(
+        matches!(control.request(request(&source)), Response::Err(error) if error.contains("not valid on a restricted destination"))
+    );
+    control.shutdown();
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let thread = std::thread::spawn(move || {
+        serve(
+            server.try_clone().unwrap(),
+            server,
+            ServeSession {
+                over_ssh: true,
+                ..ServeSession::new(DescriptorSessionSlot::default())
+            },
+        )
+    });
+    let mut control = Channel::new(client, thread);
+    control.hello(ConnectionRole::Control);
+    let Response::SourceRootsRegistered(roots) = control.request(registration(&policy)) else {
+        panic!("source registration failed");
+    };
+    let Response::TreeRows(rows) = control.request(request(&roots[0].selection)) else {
+        panic!("tree read failed");
+    };
+    let hash = crate::hashing::HashAlgorithm::Sha256.hash(b"data");
+    let digests: Vec<_> = rows.iter().map(|(_, digest)| *digest).collect();
+    assert_eq!(digests, [None, Some(hash)]);
+    assert!(matches!(
+        control.reader.read_msg::<Response>().unwrap(),
+        Response::ScanDone
+    ));
+    control.shutdown();
+}
+
 #[test]
 fn approved_source_control_and_worker_confine_reads_hashes_stats_and_mutation() {
     let temporary = crate::test_support::tempdir().unwrap();

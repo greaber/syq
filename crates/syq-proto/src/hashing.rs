@@ -261,10 +261,13 @@ impl Digest {
     }
 
     pub fn from_hash(algorithm: HashAlgorithm, hash: &[u8; 32]) -> Self {
-        let value = hash[..algorithm.output_len()]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let hash = &hash[..algorithm.output_len()];
+        let mut value = String::with_capacity(2 * hash.len());
+        for byte in hash {
+            value.push(DIGITS[usize::from(byte >> 4)].into());
+            value.push(DIGITS[usize::from(byte & 15)].into());
+        }
         Self { algorithm, value }
     }
 

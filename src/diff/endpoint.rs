@@ -6,11 +6,13 @@
 use crate::fsops::FsOps;
 use crate::hashing::HashAlgorithm;
 use crate::proto::{ContentDigest, Entry, Kind, PathBytes, RegisteredPath};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc::sync_channel, Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// A registered tree to read, and what to read of it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -18,6 +20,8 @@ pub struct Tree {
     pub source: RegisteredPath,
     /// The path as given: the selection matches a named file by its name.
     pub path: PathBytes,
+    /// The path must name a directory.
+    pub directory: bool,
     pub ignore: Vec<String>,
     pub where_expression: Option<String>,
     pub expression_now: i128,
@@ -42,10 +46,15 @@ const THREADS: usize = 16;
 const SMALL: u64 = 64 << 10;
 const SMALL_FILES: usize = 32;
 
-/// Pass the selected entries of `tree` to `sink` in path order.
+/// How often a wait for digests looks whether they are still wanted.
+const ATTENTION: Duration = Duration::from_millis(100);
+
+/// Pass the selected entries of `tree` to `sink` in path order. This ends
+/// early, with an error, once `abandoned` says that nobody waits for them.
 pub(crate) fn read(
     ops: &FsOps,
     tree: &Tree,
+    abandoned: &(dyn Fn() -> bool + Sync),
     sink: &mut dyn FnMut(Vec<Row>) -> Result<()>,
 ) -> Result<()> {
     let source = ops
@@ -54,28 +63,50 @@ pub(crate) fn read(
     let mut policy = crate::expression::Policy::compile(tree.where_expression.as_deref(), None)?;
     policy.now = tree.expression_now;
     let ignore = crate::scan::build_ignore(&tree.ignore)?;
-    let select = |mut entries: Vec<Entry>| -> Result<Vec<Entry>> {
-        let mut failed = None;
-        entries.retain(|entry| {
-            let mut name = entry.path.as_slice();
-            if name.is_empty() && entry.kind != Kind::Dir {
-                if crate::scan::selected_file_is_ignored(ignore.as_ref(), &tree.path) {
-                    return false;
-                }
-                name = crate::cli::native_basename(&tree.path).unwrap_or(name);
+    let selects = |entry: &Entry| -> Result<bool> {
+        let mut name = entry.path.as_slice();
+        if name.is_empty() && entry.kind != Kind::Dir {
+            // Before the selection, which could leave it out.
+            if tree.directory {
+                let path = super::display(&tree.path);
+                ensure!(
+                    entry.kind != Kind::Symlink,
+                    "{path} is a symlink; pass --follow to compare its directory"
+                );
+                bail!("expected a directory at {path}");
             }
-            policy
-                .selects(&crate::expression::file_from_entry(entry), name)
-                .unwrap_or_else(|error| {
-                    failed.get_or_insert(error);
-                    false
-                })
-        });
-        failed.map_or(Ok(entries), Err)
+            if crate::scan::selected_file_is_ignored(ignore.as_ref(), &tree.path) {
+                return Ok(false);
+            }
+            name = crate::cli::native_basename(&tree.path).unwrap_or(name);
+        }
+        if !policy.selects(&crate::expression::file_from_entry(entry), name)? {
+            return Ok(false);
+        }
+        ensure!(
+            matches!(entry.kind, Kind::File | Kind::Dir | Kind::Symlink),
+            "unsupported entry kind {:?} at {}",
+            entry.kind,
+            super::display(&entry.path)
+        );
+        Ok(true)
+    };
+    let select = |entries: Vec<Entry>| -> Result<Vec<Entry>> {
+        let mut selected = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if selects(&entry)? {
+                selected.push(entry);
+            }
+        }
+        Ok(selected)
     };
     let Some(algorithm) = tree.digest else {
         crate::scan::ordered::walk(source, &tree.ignore, &mut |entries| {
-            sink(select(entries)?.into_iter().map(|e| (e, None)).collect())
+            let rows: Vec<_> = select(entries)?.into_iter().map(|e| (e, None)).collect();
+            if rows.is_empty() {
+                return Ok(());
+            }
+            sink(rows)
         })?;
         return Ok(());
     };
@@ -84,15 +115,16 @@ pub(crate) fn read(
     let queue = Queue::default();
     let hash = || {
         while let Some((batch, files)) = queue.next() {
-            batch.record(files, |entry| {
+            let unwanted = || queue.closed.load(Relaxed) || abandoned();
+            batch.record(files, unwanted, |entry, check| {
                 let path = tree.source.join(&entry.path)?;
-                ops.scanned_file_hash(&path, entry.size, algorithm, &mut |_, _| Ok(()))
+                ops.scanned_file_hash(&path, entry.size, algorithm, check)
             });
         }
     };
     std::thread::scope(|scope| {
         // Whichever way this returns, the hashing threads then stop at the
-        // end of their job, and the walk when it next sends a batch.
+        // next part of a file, and the walk when it next sends a batch.
         let _closed = Closed(&queue);
         let (send, batches) = sync_channel(AHEAD);
         let (queue, select, hash) = (&queue, &select, &hash);
@@ -100,7 +132,11 @@ pub(crate) fn read(
             .name("syq-compare-walk".into())
             .spawn_scoped(scope, move || {
                 crate::scan::ordered::walk(source, &tree.ignore, &mut |entries| {
-                    let batch = Arc::new(Batch::new(select(entries)?));
+                    let entries = select(entries)?;
+                    if entries.is_empty() {
+                        return Ok(());
+                    }
+                    let batch = Arc::new(Batch::new(entries));
                     for job in batch.jobs() {
                         if queue.submit(&batch, job, threads) {
                             let started = std::thread::Builder::new()
@@ -119,7 +155,7 @@ pub(crate) fn read(
             })
             .context("start comparison walk")?;
         for batch in batches {
-            sink(batch.rows()?)?;
+            sink(batch.rows(abandoned)?)?;
         }
         walk.join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -132,6 +168,8 @@ struct Batch {
     entries: Vec<Entry>,
     digests: Mutex<Digests>,
     recorded: Condvar,
+    /// The earliest entry that failed. Nobody needs the digests after it.
+    failed: AtomicUsize,
 }
 
 struct Digests {
@@ -152,10 +190,12 @@ impl Batch {
             }),
             entries,
             recorded: Condvar::new(),
+            failed: AtomicUsize::new(usize::MAX),
         }
     }
 
-    /// The batch's files, by index, in the groups that share a job.
+    /// The batch's files, by index, in the groups that share a job. Large
+    /// files come first, so that none is left to run alone at the end.
     fn jobs(&self) -> Vec<Vec<usize>> {
         let mut jobs = Vec::new();
         let mut small = Vec::new();
@@ -175,19 +215,40 @@ impl Batch {
         if !small.is_empty() {
             jobs.push(small);
         }
+        jobs.sort_by_key(|job| std::cmp::Reverse(self.entries[job[0]].size));
         jobs
     }
 
-    /// Hash the entries at `files` and keep their digests.
-    fn record(&self, files: Vec<usize>, hash: impl Fn(&Entry) -> Result<ContentDigest>) {
+    /// Hash the entries at `files` and keep their digests, unless they are
+    /// `unwanted`. `hash` calls the check it is given between the parts of a
+    /// file, and stops when that fails.
+    fn record(
+        &self,
+        files: Vec<usize>,
+        unwanted: impl Fn() -> bool,
+        hash: impl Fn(
+            &Entry,
+            &mut dyn FnMut(&std::fs::File, u64) -> Result<()>,
+        ) -> Result<ContentDigest>,
+    ) {
         let digests: Vec<_> = files
             .into_iter()
             .map(|index| {
                 let entry = &self.entries[index];
+                let wanted = || {
+                    let wanted = index < self.failed.load(Relaxed) && !unwanted();
+                    wanted.then_some(()).context("no longer wanted")
+                };
                 // The reader waits for every digest, so a panic is one too.
-                let digest = catch_unwind(AssertUnwindSafe(|| hash(entry)))
-                    .unwrap_or_else(|_| Err(anyhow!("hashing thread panicked")))
-                    .with_context(|| format!("hash {}", super::display(&entry.path)));
+                let digest = catch_unwind(AssertUnwindSafe(|| {
+                    wanted()?;
+                    hash(entry, &mut |_, _| wanted())
+                }))
+                .unwrap_or_else(|_| Err(anyhow!("hashing thread panicked")))
+                .with_context(|| format!("hash {}", super::display(&entry.path)));
+                if digest.is_err() {
+                    self.failed.fetch_min(index, Relaxed);
+                }
                 (index, digest)
             })
             .collect();
@@ -209,11 +270,12 @@ impl Batch {
     }
 
     /// Wait for the batch's digests.
-    fn rows(self: Arc<Self>) -> Result<Vec<Row>> {
+    fn rows(self: Arc<Self>, abandoned: &dyn Fn() -> bool) -> Result<Vec<Row>> {
         let digests = {
             let mut held = self.digests.lock().unwrap();
             while held.missing > 0 {
-                held = self.recorded.wait(held).unwrap();
+                ensure!(!abandoned(), "comparison ended");
+                held = self.recorded.wait_timeout(held, ATTENTION).unwrap().0;
             }
             if let Some((_, error)) = held.failed.take() {
                 return Err(error);
@@ -234,6 +296,7 @@ type Job = (Arc<Batch>, Vec<usize>);
 struct Queue {
     state: Mutex<QueueState>,
     ready: Condvar,
+    closed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -241,7 +304,6 @@ struct QueueState {
     jobs: VecDeque<Job>,
     threads: usize,
     idle: usize,
-    closed: bool,
 }
 
 impl Queue {
@@ -270,7 +332,7 @@ impl Queue {
     fn next(&self) -> Option<Job> {
         let mut state = self.state.lock().unwrap();
         loop {
-            if state.closed {
+            if self.closed.load(Relaxed) {
                 return None;
             }
             if let Some(job) = state.jobs.pop_front() {
@@ -287,7 +349,10 @@ struct Closed<'a>(&'a Queue);
 
 impl Drop for Closed<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().closed = true;
+        // Under the lock, so that no thread misses it on its way to wait.
+        let state = self.0.state.lock();
+        self.0.closed.store(true, Relaxed);
+        drop(state);
         self.0.ready.notify_all();
     }
 }
@@ -303,6 +368,7 @@ mod tests {
         Tree {
             source: source.clone(),
             path: b"tree".to_vec(),
+            directory: false,
             ignore: Vec::new(),
             where_expression: None,
             expression_now: 0,
@@ -315,7 +381,7 @@ mod tests {
         let mut tree = tree(&sources[0], Some(HashAlgorithm::Blake3));
         change(&mut tree);
         let mut rows = Vec::new();
-        read(&ops, &tree, &mut |batch| {
+        read(&ops, &tree, &|| false, &mut |batch| {
             rows.extend(batch);
             Ok(())
         })?;
@@ -372,11 +438,6 @@ mod tests {
             let private = fs::Permissions::from_mode(0o000);
             fs::set_permissions(root.path().join(name), private).unwrap();
         }
-        // The earliest file in path order is the one an error names.
-        for _ in 0..20 {
-            let error = format!("{:#}", rows(root.path(), |_| ()).unwrap_err());
-            assert!(error.starts_with("hash b.key: "), "{error}");
-        }
         let selected = |change: &dyn Fn(&mut Tree)| {
             let rows = rows(root.path(), change).unwrap();
             let hashed = rows.into_iter().filter(|(_, digest)| digest.is_some());
@@ -418,13 +479,137 @@ mod tests {
         let jobs = batch.jobs();
         assert_eq!(jobs, [[1, 2]]);
         for job in jobs {
-            batch.record(job, |entry| match entry.path.as_slice() {
-                b"a" => Ok([0; 32]),
-                _ => panic!("test panic"),
-            });
+            batch.record(
+                job,
+                || false,
+                |entry, _| match entry.path.as_slice() {
+                    b"a" => Ok([0; 32]),
+                    _ => panic!("test panic"),
+                },
+            );
         }
-        let error = format!("{:#}", batch.rows().unwrap_err());
+        let error = format!("{:#}", batch.rows(&|| false).unwrap_err());
         assert_eq!(error, "hash b: hashing thread panicked");
+    }
+
+    fn batch(root: &Path) -> Arc<Batch> {
+        let entries = rows(root, |tree| tree.digest = None).unwrap();
+        Arc::new(Batch::new(entries.into_iter().map(|(e, _)| e).collect()))
+    }
+
+    /// Whatever the order in which threads finish, an error names the first
+    /// file that has one, and files after it are not read any more.
+    #[test]
+    fn the_earliest_failure_wins_and_ends_later_reads() {
+        let root = crate::test_support::tempdir().unwrap();
+        for index in 0..200 {
+            fs::write(root.path().join(format!("f{index:03}")), b"data").unwrap();
+        }
+        let batch = batch(root.path());
+        let mut jobs = batch.jobs();
+        assert!(jobs.len() > 3);
+        let read = std::sync::Mutex::new(Vec::new());
+        let hash = |entry: &Entry| {
+            read.lock().unwrap().push(entry.path.clone());
+            let failing = matches!(entry.path.as_slice(), b"f040" | b"f130");
+            if failing {
+                anyhow::bail!("cannot read");
+            }
+            Ok([0; 32])
+        };
+        // The later failure first, then the earlier one, then the rest.
+        let position = |jobs: &Vec<Vec<usize>>, file: usize| {
+            jobs.iter()
+                .position(|job| job.contains(&(file + 1)))
+                .unwrap()
+        };
+        for file in [130, 40] {
+            let job = jobs.remove(position(&jobs, file));
+            batch.record(job, || false, |entry, _| hash(entry));
+        }
+        for job in jobs {
+            batch.record(job, || false, |entry, _| hash(entry));
+        }
+        let error = format!("{:#}", batch.rows(&|| false).unwrap_err());
+        assert_eq!(error, "hash f040: cannot read");
+        let read = read.into_inner().unwrap();
+        assert!(read.contains(&b"f000".to_vec()));
+        for unread in [&b"f041"[..], b"f199"] {
+            assert!(!read.contains(&unread.to_vec()));
+        }
+    }
+
+    #[test]
+    fn large_files_are_hashed_first() {
+        let root = crate::test_support::tempdir().unwrap();
+        for (name, size) in [("a", 1), ("b", SMALL), ("c", 2), ("d", 3 * SMALL)] {
+            fs::write(root.path().join(name), vec![0; size as usize]).unwrap();
+        }
+        assert_eq!(batch(root.path()).jobs(), [vec![4], vec![2], vec![1, 3]]);
+    }
+
+    /// The operand is checked before anything the selection could leave out.
+    #[test]
+    fn a_selection_does_not_hide_an_operand_that_is_no_directory() {
+        let root = crate::test_support::tempdir().unwrap();
+        fs::write(root.path().join("file"), b"data").unwrap();
+        std::os::unix::fs::symlink(".", root.path().join("link")).unwrap();
+        for (name, expected) in [
+            ("file", "expected a directory at tree"),
+            (
+                "link",
+                "tree is a symlink; pass --follow to compare its directory",
+            ),
+        ] {
+            for ignore in [vec![], vec!["*".to_owned()]] {
+                let error = rows(&root.path().join(name), |tree| {
+                    tree.directory = true;
+                    tree.ignore = ignore;
+                })
+                .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+            }
+        }
+    }
+
+    /// An entry that cannot be compared is refused before files are read.
+    #[test]
+    fn an_unsupported_entry_is_refused_unless_the_selection_leaves_it_out() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = crate::test_support::tempdir().unwrap();
+        let fifo = std::ffi::CString::new(root.path().join("a").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        fs::write(root.path().join("b"), b"data").unwrap();
+        let error = rows(root.path(), |_| ()).unwrap_err();
+        assert_eq!(error.to_string(), "unsupported entry kind Fifo at a");
+        let kept = rows(root.path(), |tree| tree.ignore = vec!["a".into()]).unwrap();
+        assert_eq!(kept.len(), 2);
+    }
+
+    /// The client of a remote read can go away while files are hashed.
+    #[test]
+    fn a_read_nobody_waits_for_ends() {
+        let root = crate::test_support::tempdir().unwrap();
+        for index in 0..3000 {
+            fs::write(root.path().join(format!("f{index:04}")), b"data").unwrap();
+        }
+        let (ops, sources, _session) = registered_source_worker(&[root.path()]);
+        let gone = AtomicBool::new(false);
+        let error = read(
+            &ops,
+            &tree(&sources[0], Some(HashAlgorithm::Blake3)),
+            &|| gone.load(Relaxed),
+            &mut |_| {
+                gone.store(true, Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error == "comparison ended" || error.ends_with("no longer wanted"),
+            "{error}"
+        );
     }
 
     /// A reader that stops, as when its connection ends, stops the walk and
@@ -432,14 +617,16 @@ mod tests {
     #[test]
     fn an_error_from_the_sink_ends_the_read() {
         let root = crate::test_support::tempdir().unwrap();
-        for index in 0..5000 {
-            fs::write(root.path().join(format!("f{index:04}")), b"data").unwrap();
+        // More batches than the walk can send ahead.
+        for index in 0..12_000 {
+            fs::write(root.path().join(format!("f{index:05}")), b"").unwrap();
         }
         let (ops, sources, _session) = registered_source_worker(&[root.path()]);
         let mut batches = 0;
         let error = read(
             &ops,
             &tree(&sources[0], Some(HashAlgorithm::Blake3)),
+            &|| false,
             &mut |_| {
                 batches += 1;
                 anyhow::bail!("reader stopped")

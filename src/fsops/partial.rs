@@ -3800,23 +3800,35 @@ impl FsOps {
         source: &RegisteredPath,
         size: u64,
         algorithm: crate::hashing::HashAlgorithm,
-        check: &mut impl FnMut(&File, u64) -> Result<()>,
+        mut check: &mut dyn FnMut(&File, u64) -> Result<()>,
     ) -> Result<ContentDigest> {
         use std::os::unix::fs::MetadataExt;
         let target = self.registered_source_target(source)?;
         let file = open_registered_source(&target, self.inode_preservation.open_noatime)?;
         let before = file.metadata()?;
         anyhow::ensure!(before.len() == size, "size changed since the scan");
-        let (read, hash) = if size >= 8 << 20 && algorithm == crate::hashing::HashAlgorithm::Blake3
-        {
-            (
-                size,
-                crate::hashing::parallel_file_hash(&file, size, check)?,
-            )
+        let blake3 = algorithm == crate::hashing::HashAlgorithm::Blake3;
+        let (read, hash) = if size < 1 << 20 {
+            // The stat below shows whether this is still all of the file.
+            let mut contents = vec![0; size as usize];
+            check(&file, 0)?;
+            let whole = file.read_exact_at(&mut contents, 0);
+            if whole
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+            {
+                bail!("file changed while hashing");
+            }
+            whole?;
+            check(&file, size)?;
+            (size, algorithm.hash(&contents))
+        } else if size >= 8 << 20 && blake3 {
+            let hash = crate::hashing::parallel_file_hash(&file, size, &mut check)?;
+            (size, hash)
         } else {
             let mut hasher = algorithm.hasher();
-            let capacity = size.clamp(1, 1 << 20) as usize;
-            let read = crate::hashing::sequential_file_hash(&file, &mut hasher, capacity, check)?;
+            let read =
+                crate::hashing::sequential_file_hash(&file, &mut hasher, 1 << 20, &mut check)?;
             (read, hasher.finalize())
         };
         let after = file.metadata()?;

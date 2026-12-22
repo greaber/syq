@@ -1077,6 +1077,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     let sending_budget = Arc::new(std::sync::OnceLock::new());
     let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = disconnected.clone();
+    let lost = disconnected.clone();
     let source_stopped = source_authority.clone();
     let mut w = FrameWriter::new(
         crate::bwlimit::transport::SessionWriter {
@@ -1710,7 +1711,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 }
             }
             Request::ReadTree(tree) => {
-                let result = crate::diff::read(&ops, &tree, &mut |rows| {
+                let abandoned = || lost.load(std::sync::atomic::Ordering::Acquire);
+                let result = crate::diff::read(&ops, &tree, &abandoned, &mut |rows| {
                     write_metadata_batches(
                         &mut w,
                         rows,

@@ -335,6 +335,52 @@ sys.exit(p.wait())
     assert!((1..100_000).contains(&bytes), "helpers sent {bytes} bytes");
 }
 
+/// A filter that would leave out the operand itself does not hide that it is
+/// no directory: nothing was compared, so nothing may look like a match.
+#[test]
+fn a_filter_does_not_hide_an_operand_that_is_no_directory() {
+    let t = Tmp::new();
+    write(&t.path("real/file.txt"), b"data");
+    write(&t.path("file.log"), b"data");
+    symlink("real", t.path("link")).unwrap();
+    let rsh = t.path("rsh");
+    executable(
+        &rsh,
+        b"#!/bin/sh\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+    );
+    let filter = ["--where", r#"src.extension = "txt""#];
+    let remote = [
+        "--rsh",
+        rsh.to_str().unwrap(),
+        "--no-tcp",
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+    ];
+    for (operand, message) in [
+        ("link", "link is a symlink; pass --follow"),
+        ("file.log", "expected a directory at file.log"),
+    ] {
+        for host in [&[][..], &remote] {
+            let mut diff = vec!["diff", "--compare", "hash", "--srcs-in", operand];
+            let mut create = vec!["manifest", "create", "inventory", "--srcs-in", operand];
+            if !host.is_empty() {
+                diff.extend(["--from", "host"]);
+                create.extend(["--on", "host"]);
+            }
+            for command in [&mut diff, &mut create] {
+                command.extend(filter);
+                command.extend(host);
+            }
+            diff.extend(["--as", "real"]);
+            for command in [diff, create] {
+                let error = String::from_utf8(run(&t, &command, 2).stderr).unwrap();
+                assert!(error.contains(message), "{command:?}: {error}");
+            }
+            assert!(!t.path("inventory").exists());
+        }
+    }
+}
+
 /// The helper hashes the tree it scans. Contents of a tree of any size then
 /// cost no connection beyond the one that lists it, and no round trip for
 /// each file.
