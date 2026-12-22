@@ -242,3 +242,86 @@ fn leave_a_long_final_comparison_to_delivery_and_keep_the_confirmed_count() {
     assert_eq!(copy.policy.observe(30.0), 16);
     assert!(copy.policy.measured());
 }
+
+#[test]
+fn idle_scan_time_cannot_dilute_a_fast_baseline() {
+    let mut copy = Copy::new();
+    copy.growth = Growth::default();
+    copy.work.files = 0;
+    copy.poll();
+    copy.at += Duration::from_secs(8);
+    copy.work.files = 20_000;
+    copy.work.batches.mark_slow();
+    // A burst at the end of the scan, followed by 200 files/s per worker.
+    assert_eq!(copy.window(200, 200), None);
+    assert_eq!(copy.window(200, 200), None);
+    assert_eq!(copy.window(200, 200), None);
+    assert!(!copy.growth.preparing());
+}
+
+#[test]
+fn a_retry_during_a_trial_restores_the_original_count() {
+    for reconnect in [false, true] {
+        let mut copy = Copy::new();
+        copy.propose();
+        copy.activate();
+        if reconnect {
+            copy.gate.mark_warming(5);
+        } else {
+            copy.work.batches.worker(2).unwrap().invalidate();
+        }
+        assert_eq!(copy.window(10, 10), Some("local_read_retreat"));
+        assert_eq!(copy.policy.n, 4);
+        assert!(matches!(copy.policy.state, State::Hold));
+    }
+}
+
+#[test]
+fn defer_the_last_long_comparison_at_a_lower_worker_limit() {
+    let mut copy = Copy::new();
+    copy.policy.max = 16;
+    copy.propose();
+    copy.activate();
+    assert_eq!(copy.window(10, 10), None);
+    assert!(!copy.growth.preparing());
+    assert_eq!(copy.policy.observe(100.0), 16);
+    assert!(copy.growth.last_comparison(&copy.policy));
+}
+
+#[test]
+fn an_early_doubling_keeps_the_late_receipt_filter_for_delivery_scores() {
+    let mut copy = Copy::new();
+    copy.propose();
+    assert!(!copy.policy.empty_start);
+    copy.activate();
+    assert!(copy.policy.empty_start);
+    assert_eq!(copy.policy.observe(100.0), 16);
+    assert!(copy.policy.empty_start);
+}
+
+#[test]
+fn failed_trial_setup_backs_off_before_an_ordinary_probe() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.gate.mark_failed(7);
+    assert!(!copy.ready());
+    assert_eq!(copy.policy.observe(100.0), 4);
+}
+
+#[test]
+fn recovery_with_a_long_backlog_reopens_the_final_delivery_probe() {
+    let mut copy = Copy::new();
+    copy.policy.max = 16;
+    copy.propose();
+    copy.activate();
+    for _ in 0..2 {
+        for id in 0..4 {
+            copy.work.batches.worker(id).unwrap().read();
+        }
+        copy.window(5, 5);
+    }
+    assert!(matches!(copy.policy.state, State::Hold));
+    assert_eq!(copy.window(9, 9), Some("local_reads_recovered"));
+    assert!(!copy.growth.preparing());
+    assert_eq!(copy.policy.observe(100.0), 16);
+}

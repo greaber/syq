@@ -1997,8 +1997,14 @@ pub fn run_with_interval<S: WorkSource>(
             continue;
         }
 
+        let held = matches!(policy.state, State::Hold);
         if let Some(reason) = local.poll(&mut policy, &gate, sched.as_ref(), Instant::now()) {
             trace.transition(&policy, reason);
+            if held && matches!(policy.state, State::Initial) {
+                // A recovered source needs a fresh delivery baseline, even
+                // when the final doubling goes through ordinary discovery.
+                observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
+            }
         }
 
         // A proposed candidate is part of plan.connect, even if it wasn't

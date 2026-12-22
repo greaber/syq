@@ -226,6 +226,21 @@ impl Growth {
         self.start = None;
     }
 
+    fn hold(&mut self, policy: &mut Policy) {
+        self.finish();
+        self.first_gain = None;
+        policy.state = State::Hold;
+        policy.startup_doubling = false;
+        policy.local_discovery = false;
+        policy.due = [policy.tick + PROBE_EVERY; 2];
+    }
+
+    fn retreat(&mut self, policy: &mut Policy) -> Option<&'static str> {
+        self.hold(policy);
+        policy.set_candidate(policy.active / 2);
+        Some("local_read_retreat")
+    }
+
     pub(super) fn preparing(&self) -> bool {
         matches!(self.phase, Phase::Preparing { .. })
     }
@@ -254,13 +269,21 @@ impl Growth {
             return None;
         };
         if n < 4 || !gate.measurement_ready(n) {
+            if matches!(self.phase, Phase::Trial { .. }) {
+                return self.retreat(policy);
+            }
             self.start = None;
             return None;
         }
-        // Start measuring while the one-time busy-reader check is still
-        // pending. No trial is allowed until it succeeds after planning.
-        let Some(start) = self.start.as_ref().filter(|s| s.files.len() == n) else {
-            self.start = batches.snapshot(n, now);
+        // Idle gaps during planning can make fast readers look slow.
+        // Start the baseline only once the scan supplies the whole queue.
+        let Some(start) = self.start.as_ref() else {
+            if work.tuning_work(n, 0, FILE_CREDIT).parallel {
+                self.start = batches.snapshot(n, now);
+                if self.start.is_none() {
+                    self.finish();
+                }
+            }
             return None;
         };
         let elapsed = now.duration_since(start.at);
@@ -274,6 +297,11 @@ impl Growth {
             return None;
         }
         let Some(snapshot) = batches.snapshot(n, now) else {
+            // A retry invalidates a provisional increase. Leaving it in
+            // Initial would let a delivery burst justify another doubling.
+            if matches!(self.phase, Phase::Trial { .. }) {
+                return self.retreat(policy);
+            }
             self.finish();
             return None;
         };
@@ -286,11 +314,11 @@ impl Growth {
         }
         let target = 2 * n;
         let queue = work.tuning_work(target, 0, FILE_CREDIT);
-        let ample =
-            target <= policy.max.min(gate.resource_limit()) && enough(&queue, window.rate, 3.0);
+        let ceiling = policy.max.min(gate.resource_limit());
+        let ample = target <= ceiling && enough(&queue, window.rate, 3.0);
         // With a long backlog, reserve the last doubling for a pair of
         // normal delivery measurements that can inform the next copy.
-        let defer = target == batches.workers.len()
+        let defer = target == ceiling
             && ample
             && (queue.queued_files + queue.unread_batch_files) as f64 >= 8.0 * window.rate;
         let decision = match self.phase {
@@ -320,10 +348,7 @@ impl Growth {
                 if matches!(self.phase, Phase::Trial { .. }) {
                     self.confirmed = Some(n);
                 }
-                if !ample || defer {
-                    if defer && self.confirmed == Some(n) {
-                        self.delivery_target = Some(2 * n);
-                    }
+                if !ample {
                     self.finish();
                     return None;
                 }
@@ -333,6 +358,13 @@ impl Growth {
                     policy.state = State::Initial;
                     policy.startup_doubling = true;
                     policy.local_discovery = true;
+                }
+                if defer {
+                    if self.confirmed == Some(n) {
+                        self.delivery_target = Some(2 * n);
+                    }
+                    self.finish();
+                    return watching.then_some("local_reads_recovered");
                 }
                 self.phase = Phase::Preparing {
                     since: snapshot.at,
@@ -354,17 +386,9 @@ impl Growth {
                 self.start = Some(snapshot);
                 None
             }
-            Decision::Keep | Decision::Retreat => {
-                self.finish();
-                self.first_gain = None;
-                policy.state = State::Hold;
-                policy.startup_doubling = false;
-                policy.local_discovery = false;
-                policy.due = [policy.tick + PROBE_EVERY; 2];
-                if matches!(decision, Decision::Retreat) {
-                    policy.set_candidate(n / 2);
-                    return Some("local_read_retreat");
-                }
+            Decision::Retreat => self.retreat(policy),
+            Decision::Keep => {
+                self.hold(policy);
                 if !self.resumed {
                     self.phase = Phase::Watch { rate };
                     self.start = Some(snapshot);
@@ -391,24 +415,31 @@ impl Growth {
             return false;
         };
         let target = policy.active * 2;
-        if work.is_aborted()
-            || work.finished()
-            || now.duration_since(since) > SETUP_TIMEOUT
-            || target > gate.resource_limit().min(policy.max)
+        if work.is_aborted() || work.finished() || target > gate.resource_limit().min(policy.max) {
+            self.finish();
+            return false;
+        }
+        if now.duration_since(since) > SETUP_TIMEOUT
             || gate.permanent_failure_through(target)
             || !enough(&work.tuning_work(target, 0, FILE_CREDIT), base, 2.0)
         {
-            self.finish();
+            // As with an ordinary cancelled probe, don't immediately
+            // reopen the same connections on the next delivery score.
+            self.hold(policy);
             return false;
         }
         if !gate.measurement_ready(target) {
             return false;
         }
-        self.start = work.local_batches().and_then(|b| b.snapshot(target, now));
-        if self.start.is_none() {
-            self.finish();
+        let Some(snapshot) = work.local_batches().and_then(|b| b.snapshot(target, now)) else {
+            self.hold(policy);
             return false;
-        }
+        };
+        // A trial can start before the first score. Preserve the normal
+        // exclusion of late original batches even if new workers publish
+        // quickly enough that there will never be an empty delivery score.
+        policy.empty_start |= snapshot.files[..policy.active].iter().any(|&(_, w)| w == 0);
+        self.start = Some(snapshot);
         self.phase = Phase::Trial { base };
         policy.set_candidate(target)
     }

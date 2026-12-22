@@ -1260,6 +1260,9 @@ impl Worker {
                     match small_blocks(response, count) {
                         Ok(blocks) => (blocks, waited),
                         Err(error) => {
+                            if let Some(worker) = &worker {
+                                worker.invalidate();
+                            }
                             Self::fail_small_batch(results, group, &error);
                             break 'issuing;
                         }
