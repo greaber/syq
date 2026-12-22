@@ -40,9 +40,6 @@
 //!   no request gives up sooner than it would have alone;
 //! - a new request.
 //!
-//! Where a refusal is likely, new requests go first, as they have all their
-//! retries left (`pressure::Next`).
-//!
 //! A window starts only once nearly all requests admitted before the last
 //! change have finished, so a change is never judged by the requests that
 //! caused it. It ends once as many requests have finished as were in flight
@@ -52,7 +49,7 @@
 //! long transfers do not stand for the transfers. Requests that stay in
 //! flight only bound that wait, to at most `UNCOVERED_WAIT`.
 use super::{Options, Route};
-use pressure::{Answer, Change, Next, Pressure};
+use pressure::{Change, Next, Pressure};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -539,9 +536,8 @@ impl Control {
 }
 
 struct State {
-    /// Requests in flight, and how many ever left the service.
+    /// Requests in flight.
     active: usize,
-    left: u64,
     limit: usize,
     /// Counts changes of the limit.
     generation: u64,
@@ -556,8 +552,6 @@ struct State {
     pressure: Option<Pressure>,
     /// When the task that runs `Budget::keep_time` looks again, if one does.
     alarm: Option<Instant>,
-    /// New requests waiting for a slot.
-    new: usize,
     /// Refused requests that will be sent again.
     refused: usize,
     /// Those of them that may go in the next free slot, in order: the ones
@@ -635,15 +629,9 @@ impl State {
     /// A request sent in `generation` left the service.
     fn leave(&mut self, generation: u64) {
         self.active -= 1;
-        self.left += 1;
         if generation != self.generation {
             self.old = self.old.saturating_sub(1);
         }
-    }
-    /// How many requests the service had at some time while it had the one
-    /// sent at `place`, with it.
-    fn together(&self, place: &Place) -> usize {
-        self.active + (self.left - place.left) as usize
     }
     /// The most requests that may be in flight or refused at once.
     fn most(&self) -> usize {
@@ -652,15 +640,10 @@ impl State {
     /// Tell `pressure` of an answer to a request sent at `place`, which has
     /// left the service.
     fn answered(&mut self, refused: bool, place: &Place, now: Instant) {
-        let answer = Answer {
-            refused,
-            current: place.generation == self.generation,
-            in_flight: self.active,
-            together: self.together(place),
-            took: now.saturating_duration_since(place.since),
-        };
+        let current = place.generation == self.generation;
+        let jitter = super::retry::jitter();
         if let Some(pressure) = &mut self.pressure {
-            let change = pressure.answered(answer, super::retry::jitter(), now);
+            let change = pressure.answered(refused, current, self.active, jitter, now);
             self.apply(change, now);
         }
     }
@@ -682,41 +665,29 @@ impl State {
             }
         }
     }
-    /// Whether a new request may be sent now. Every other event has handed
-    /// free slots to refused requests where those go first.
-    fn admits(&self, now: Instant) -> bool {
-        self.active + self.refused < self.most()
-            && match &self.pressure {
-                Some(pressure) => {
-                    matches!(pressure.next(self.active, now), Next::Refused | Next::New)
-                }
-                None => self.active < self.limit,
-            }
+    /// Who may be sent now.
+    fn next(&self, now: Instant) -> Next {
+        match &self.pressure {
+            Some(pressure) => pressure.next(self.active, now),
+            None if self.active < self.limit => Next::Anyone,
+            None => Next::Nobody,
+        }
     }
-    /// Give free slots to refused requests that wait for one. Returns how
-    /// many slots are left for the new requests waiting.
-    fn hand_out(&mut self, now: Instant) -> usize {
-        let mut left = 0;
+    /// Whether a new request may be sent now. Every other event has handed
+    /// free slots to the refused requests, which go first.
+    fn admits(&self, now: Instant) -> bool {
+        self.active + self.refused < self.most() && self.next(now) == Next::Anyone
+    }
+    /// Give free slots to refused requests that wait for one.
+    fn hand_out(&mut self, now: Instant) {
         loop {
-            let active = self.active + left;
-            let new = self.new > left && active + self.refused < self.most();
-            let next = match &self.pressure {
-                Some(pressure) => pressure.next(active, now),
-                None if active < self.limit => Next::Refused,
-                None => Next::Nobody,
-            };
-            let turn = match next {
+            let turn = match self.next(now) {
                 Next::Nobody => None,
                 Next::Due => self.due.pop_front(),
-                Next::New if new => None,
-                Next::New | Next::Refused => self.next_refused(active, now),
+                Next::Anyone => self.next_refused(now),
             };
             let Some(turn) = turn else {
-                if new && matches!(next, Next::New | Next::Refused) {
-                    left += 1;
-                    continue;
-                }
-                return left;
+                return;
             };
             self.refused -= 1;
             self.send(&mut turn.place.lock().unwrap(), now);
@@ -726,13 +697,13 @@ impl State {
     /// The first request in line whose backoff has ended, or else the first
     /// that need not wait for that. These are in the order they were refused,
     /// so if the first may not go yet, none may.
-    fn next_refused(&mut self, active: usize, now: Instant) -> Option<Arc<Turn>> {
+    fn next_refused(&mut self, now: Instant) -> Option<Arc<Turn>> {
         if let Some(turn) = self.due.pop_front() {
             return Some(turn);
         }
         let mut place = self.early.front()?.place.lock().unwrap();
         let pressure = self.pressure.as_ref();
-        if pressure.is_some_and(|p| !p.accepting(place.since, active, now)) {
+        if pressure.is_some_and(|p| !p.accepting(place.since, self.active, now)) {
             return None;
         }
         place.skipped += 1;
@@ -750,7 +721,6 @@ impl State {
         place.accepted = false;
         place.generation = self.generation;
         place.since = now;
-        place.left = self.left;
     }
 }
 
@@ -761,7 +731,7 @@ pub(super) struct Budget {
     changed: Notify,
     /// The limit for objects in progress to follow (see `room`).
     room: watch::Sender<usize>,
-    /// Wakes `keep_time` when it should look earlier than it means to.
+    /// Wakes `keep_time` when a pause ends before it means to look.
     earlier: Arc<Notify>,
     /// How often a request is sent again at most.
     retries: u32,
@@ -784,8 +754,6 @@ struct Place {
     /// The generation it was last sent in, and when it was sent or refused.
     generation: u64,
     since: Instant,
-    /// How many requests had left the service when it was last sent.
-    left: u64,
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
@@ -924,10 +892,8 @@ impl Turn {
             state.early.retain(|turn| !Arc::ptr_eq(turn, self));
         }
         if place.status != Status::Sent {
-            let now = Instant::now();
             state.refused -= 1;
-            state.send(&mut place, now);
-            self.budget.keep_up(&state, now);
+            state.send(&mut place, Instant::now());
         }
     }
     async fn back_off(self: &Arc<Self>, delay: Duration) {
@@ -984,7 +950,6 @@ impl Budget {
         Self {
             state: Mutex::new(State {
                 active: 0,
-                left: 0,
                 limit,
                 generation: 0,
                 changed: now,
@@ -992,7 +957,6 @@ impl Budget {
                 control,
                 pressure: None,
                 alarm: None,
-                new: 0,
                 refused: 0,
                 room: limit,
                 due: VecDeque::new(),
@@ -1040,10 +1004,10 @@ impl Budget {
         let now = Instant::now();
         *control = Control::new(max, control.ceiling, now);
         control.policy.settled = gradual;
-        let before = state.limit;
         state.pressure = None;
         state.changed(initial.clamp(1, max), now);
-        self.publish(&mut state, before, now);
+        // Requests may be waiting for a pause to end, whatever the limit was.
+        self.publish(&mut state, 0, now);
     }
     /// Hand out free slots, and let admission follow a change of the limit.
     /// The state lock is held, so that changes reach admission in the order
@@ -1051,10 +1015,10 @@ impl Budget {
     /// 2 to hide a later `1 → 2`.
     fn publish(&self, state: &mut std::sync::MutexGuard<'_, State>, before: usize, now: Instant) {
         if state.pressure.is_some() || state.refused > 0 {
-            for _ in 0..state.hand_out(now) {
-                self.changed.notify_one();
-            }
-        } else if state.limit > before {
+            state.hand_out(now);
+            self.pass_on(state, now);
+        }
+        if state.pressure.is_none() && state.limit > before {
             self.changed.notify_waiters();
         }
         let room = state.limit + state.refused;
@@ -1062,14 +1026,18 @@ impl Budget {
             state.room = room;
             self.room.send_replace(room);
         }
-        self.keep_up(state, now);
-    }
-    /// Have `keep_time` look earlier than it means to, if it should.
-    fn keep_up(&self, state: &State, now: Instant) {
         if let (Some(pressure), Some(alarm)) = (&state.pressure, state.alarm) {
             if pressure.alarm(now) < alarm {
                 self.earlier.notify_one();
             }
+        }
+    }
+    /// Wake a new request if one may be sent. While the service refuses
+    /// some, it wakes the next in turn: few slots are free then, for perhaps
+    /// thousands that wait.
+    fn pass_on(&self, state: &State, now: Instant) {
+        if state.admits(now) {
+            self.changed.notify_one();
         }
     }
     pub fn limit(&self) -> usize {
@@ -1102,18 +1070,6 @@ impl Budget {
         self.room.subscribe()
     }
     pub async fn acquire(self: &Arc<Self>) -> Permit {
-        /// Counts among the new requests waiting for a slot. Giving up may
-        /// leave a slot that was meant for it to a refused request.
-        struct Waiting<'a>(&'a Budget);
-        impl Drop for Waiting<'_> {
-            fn drop(&mut self) {
-                let mut state = self.0.state.lock().unwrap();
-                state.new -= 1;
-                let limit = state.limit;
-                self.0.publish(&mut state, limit, Instant::now());
-            }
-        }
-        let mut waiting = None;
         let place = loop {
             let ready = self.changed.notified();
             tokio::pin!(ready);
@@ -1123,15 +1079,10 @@ impl Budget {
                 let now = Instant::now();
                 state.advance(now);
                 if state.admits(now) {
-                    if let Some(waiting) = waiting.take() {
-                        state.new -= 1;
-                        std::mem::forget(waiting);
-                    }
                     let mut place = Place {
                         status: Status::Sent,
                         generation: 0,
                         since: now,
-                        left: 0,
                         accepted: false,
                         retries: self.retries,
                         skipped: 0,
@@ -1140,12 +1091,10 @@ impl Budget {
                         shared: None,
                     };
                     state.send(&mut place, now);
-                    self.keep_up(&state, now);
+                    if state.pressure.is_some() {
+                        self.pass_on(&state, now);
+                    }
                     break place;
-                }
-                if waiting.is_none() {
-                    state.new += 1;
-                    waiting = Some(Waiting(self));
                 }
             }
             ready.await;
@@ -1179,10 +1128,10 @@ impl Budget {
         control.window.start = None;
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
-        let together = state.together(&place);
+        let in_flight = state.active;
         state
             .pressure
-            .get_or_insert_with(|| Pressure::new(before, together, now));
+            .get_or_insert_with(|| Pressure::new(before, in_flight, now));
         place.retries = place.retries.saturating_sub(1);
         place.until = now + wait;
         place.status = Status::Refused {

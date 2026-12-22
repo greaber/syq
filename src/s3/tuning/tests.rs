@@ -254,7 +254,7 @@ async fn an_accepted_request_hands_its_slot_to_one_refused_before_any_new_one() 
     assert_eq!(start.elapsed(), Duration::ZERO, "nobody slept");
     drop(new.await.unwrap());
     let state = budget.state.lock().unwrap();
-    assert_eq!((state.active, state.refused, state.new), (0, 0, 0));
+    assert_eq!((state.active, state.refused), (0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -341,31 +341,6 @@ async fn early_turns_are_counted_while_most_requests_are_refused() {
     assert_eq!(early, EARLY_TURNS);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_waiting_request_is_sent_once_the_service_counts_as_down() {
-    let budget = new_budget(None, None);
-    budget.configure(4, 4096, false);
-    let long = budget.acquire().await;
-    let (first, second) = (budget.acquire().await, budget.acquire().await);
-    // After refusals that took half a minute, a quiet round lasts a minute.
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    answer(&first, 503);
-    answer(&second, 503);
-    let first = back_off(first, Duration::from_secs(1));
-    let second = back_off(second, Duration::from_secs(5));
-    let first = first.await.unwrap();
-    answer(&first, 200);
-    drop(first);
-    let start = Instant::now();
-    drop(second.await.unwrap());
-    // The long request takes the only slot, but nothing else is accepted.
-    let waited = start.elapsed().as_secs_f64();
-    assert!((10.0..10.1).contains(&waited), "{waited}");
-    drop(long);
-}
-
-/// While nothing is in flight, the clock looks only when the service would
-/// count as down.
 #[tokio::test(start_paused = true)]
 async fn a_long_request_after_a_break_counts_as_accepted_soon() {
     let budget = new_budget(None, None);
@@ -460,7 +435,7 @@ async fn requests_that_give_up_leave_the_line_and_their_slot() {
     settle().await;
     {
         let state = budget.state.lock().unwrap();
-        assert_eq!((state.active, state.refused, state.new), (1, 0, 1));
+        assert_eq!((state.active, state.refused), (1, 0));
         assert!(state.due.is_empty() && state.early.is_empty());
     }
     answer(&accepted, 200);
@@ -471,7 +446,7 @@ async fn requests_that_give_up_leave_the_line_and_their_slot() {
     answer(&last, 503);
     drop(last);
     let state = budget.state.lock().unwrap();
-    assert_eq!((state.active, state.refused, state.new), (0, 0, 0));
+    assert_eq!((state.active, state.refused), (0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -639,7 +614,7 @@ async fn copy(files: usize, limit: usize, took: Duration, service: Limit) -> Cop
     }
     let seconds = start.elapsed().as_secs_f64();
     let state = budget.state.lock().unwrap();
-    assert_eq!((state.active, state.refused, state.new), (0, 0, 0));
+    assert_eq!((state.active, state.refused), (0, 0));
     times.sort_by(f64::total_cmp);
     let copied = Copied {
         seconds,
@@ -863,7 +838,7 @@ async fn slots_survive_whatever_happens_to_their_requests() {
             .await
             .expect("a request waits forever");
         let state = budget.state.lock().unwrap();
-        assert_eq!((state.active, state.refused, state.new), (0, 0, 0));
+        assert_eq!((state.active, state.refused), (0, 0));
         assert!(state.due.is_empty() && state.early.is_empty());
         assert_eq!(shared.available_permits(), places);
     }
