@@ -279,7 +279,6 @@ pub(crate) fn filesystem(command: Command) -> Command {
                 id if crate::cli::source_selector(id).is_some() => "Sources and selection",
                 "to" | "follow_dst" | "as_fd" => "Destination placement",
                 id if crate::cli::placement_option(id).is_some() => "Destination placement",
-                "json" if rm => "Progress and results",
                 "results" | "results_fd" | "progress" | "no_progress" | "stats" => {
                     "Progress and results"
                 }
@@ -459,8 +458,8 @@ fn copy_heading(id: &str) -> (&'static str, usize) {
         | "transfer_strategy"
         | "link_dest"
         | "dedupe" => ("Performance and resource limits", 7),
-        "dry_run" | "verbose" | "quiet" | "json" | "results" | "results_fd" | "progress"
-        | "no_progress" | "stats" => ("Preview, progress, and results", 8),
+        "dry_run" | "verbose" | "quiet" | "results" | "results_fd" | "progress" | "no_progress"
+        | "stats" => ("Preview, progress, and results", 8),
         "help" | "version" => ("Help and version", 9),
         _ => ("Other options", 10),
     }

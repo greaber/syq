@@ -302,6 +302,9 @@ pub struct FileJobData {
     pub attempt: u32,
     /// Written directly to the final path (no partial + rename).
     pub inplace: bool,
+    /// An earlier attempt wrote this file at its final name, but the
+    /// source changed before the receiver could finish its metadata.
+    pub wrote_in_place: bool,
     /// Under `--in-place=update`, why this existing file is replaced
     /// rather than updated in place, for the copy's summary.
     pub in_place_refusal: Option<crate::proto::ReplaceReason>,

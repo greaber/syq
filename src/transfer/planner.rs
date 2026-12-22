@@ -597,9 +597,18 @@ struct BatchStats {
     others: Option<Vec<Option<Entry>>>,
 }
 
+/// Directory identity and time observed before early pruning.
+struct DirectoryTime {
+    dev: u64,
+    ino: u64,
+    mtime: (i64, u32),
+}
+
 /// What --delete found on the destination that the source doesn't have.
 #[derive(Default)]
 pub(super) struct Deletes {
+    /// After pruning, only the parents of successful deletions remain.
+    original_times: std::collections::HashMap<PathBytes, DirectoryTime>,
     /// Full path and record kind. Only format names when displaying them.
     pub(super) leaves: Vec<(PathBytes, &'static str)>,
     /// Directories by depth, removed deepest-first once they are empty.
@@ -3801,6 +3810,17 @@ impl Planner<'_> {
                     self.unselected_dirs.insert(p.clone());
                 }
             }
+            // The live stat includes changes made by --prune-before.
+            // Compare and restore times against the same directory the
+            // preview saw. Keep all other fields from the current lookup.
+            let mut st = st;
+            if !self.deletes.original_times.is_empty() {
+                if let (Some(d), Some(original)) = (&mut st, self.deletes.original_times.get(&p)) {
+                    if (d.dev, d.ino) == (original.dev, original.ino) {
+                        (d.mtime, d.mtime_nsec) = original.mtime;
+                    }
+                }
+            }
             planned.push((p, dst_rel, e, st));
         }
         Ok(planned)
@@ -5562,6 +5582,7 @@ impl Planner<'_> {
                 target_condition,
                 attempt: u32::from(retry),
                 inplace,
+                wrote_in_place: false,
                 in_place_refusal,
                 scanned,
             },
@@ -5662,7 +5683,13 @@ impl Planner<'_> {
     /// either, which is decided here (not by a failing rmdir) so -n and the
     /// real run agree. Partials are recorded separately: whether one is
     /// garbage depends on how its file fares this run.
-    pub(super) fn plan_deletes(&mut self) -> Result<()> {
+    fn plan_deletes(
+        &mut self,
+        before: bool,
+        original_times: &mut std::collections::HashMap<PathBytes, DirectoryTime>,
+    ) -> Result<()> {
+        let save_times =
+            before && !self.opts.dry_run && self.opts.matching_flags & flags::TIMES != 0;
         let mut roots = std::mem::take(&mut self.delete_roots);
         roots.sort();
         roots.dedup();
@@ -5732,6 +5759,19 @@ impl Planner<'_> {
                                         continue;
                                     }
                                     entry.path = join(&prefix, &entry.path);
+                                }
+                                if save_times && entry.kind == Kind::Dir {
+                                    let path = join(&root, &entry.path);
+                                    if walk.seen.get(&path) == Some(&Claim::Dir) {
+                                        original_times.insert(
+                                            path,
+                                            DirectoryTime {
+                                                dev: entry.dev,
+                                                ino: entry.ino,
+                                                mtime: entry.mtime(),
+                                            },
+                                        );
+                                    }
                                 }
                                 walk.push(entry, &root, &nested);
                             }
@@ -6042,9 +6082,10 @@ impl Planner<'_> {
         if before && self.destination_root_known_missing {
             return Ok((0, DeletePlan::Planned(0)));
         }
+        let mut original_times = std::collections::HashMap::new();
         match self
             .assert_mutation_root()
-            .and_then(|_| self.plan_deletes())
+            .and_then(|_| self.plan_deletes(before, &mut original_times))
         {
             Ok(()) if self.delete_walk_failed => {
                 self.progress
@@ -6054,7 +6095,7 @@ impl Planner<'_> {
             Ok(()) => {
                 let planned = DeletePlan::Planned(self.deletes.len());
                 self.assert_mutation_root()?;
-                Ok((self.run_deletes()?, planned))
+                Ok((self.run_deletes(original_times)?, planned))
             }
             Err(error) => {
                 self.progress.error(&format!("syq: delete: {error:#}"));
@@ -6097,7 +6138,10 @@ impl Planner<'_> {
 
     /// Delete leaves first, then directories deepest first. Returns the
     /// number of entries removed (or that would be, with -n).
-    pub(super) fn run_deletes(&mut self) -> Result<u64> {
+    fn run_deletes(
+        &mut self,
+        mut original_times: std::collections::HashMap<PathBytes, DirectoryTime>,
+    ) -> Result<u64> {
         let opts = self.opts;
         let leaves = std::mem::take(&mut self.deletes.leaves);
         let dirs = std::mem::take(&mut self.deletes.dirs);
@@ -6213,6 +6257,12 @@ impl Planner<'_> {
                         );
                     } else {
                         n += 1;
+                        if !original_times.is_empty() {
+                            let parent = parent_path(p);
+                            if let Some(time) = original_times.remove(&parent) {
+                                me.deletes.original_times.insert(parent, time);
+                            }
+                        }
                         if remove_directories {
                             me.directory_restorations.remove(p);
                         }

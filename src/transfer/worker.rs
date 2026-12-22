@@ -1,5 +1,12 @@
 use super::*;
 
+/// State of the final name when rechecking the source.
+pub(super) enum DestinationAtRecheck {
+    Unpublished,
+    Matched,
+    WrittenInPlace,
+}
+
 #[derive(Debug)]
 pub(super) enum SmallPutResult {
     Published(Option<(u64, u64)>),
@@ -4192,9 +4199,10 @@ impl Worker {
         &mut self,
         idx: usize,
         job: &WorkerJob,
-        destination_completed: bool,
+        destination: DestinationAtRecheck,
         now: Option<Entry>,
     ) -> Result<bool> {
+        let destination_completed = !matches!(destination, DestinationAtRecheck::Unpublished);
         let changed = source_changed(&job.entry, now.as_ref());
         if changed {
             // A retry is held to the same condition, which a file this
@@ -4215,6 +4223,7 @@ impl Worker {
                     self.progress.bytes_total.fetch_add(e.size, Relaxed);
                     j.entry = e.into();
                     j.attempt += 1;
+                    j.wrote_in_place |= matches!(destination, DestinationAtRecheck::WrittenInPlace);
                     jobs.done(idx).store(0, Relaxed);
                     if let Some(published) = published {
                         jobs.set_destination(idx, published);
@@ -4235,6 +4244,9 @@ impl Worker {
         matched: Option<MetadataOutcome>,
     ) -> Result<()> {
         self.opts.settled_source_job(&job, job.dst_entry.as_deref());
+        // A retry can match the bytes this copy already wrote. Count the
+        // transfer once, including its successful operation record.
+        let matched = matched.filter(|_| !job.wrote_in_place);
         self.report_completion(&job, matched);
         if matched.is_some() {
             // Every byte of a matched file was counted as unchanged.

@@ -157,7 +157,7 @@ impl Worker {
                     .take();
                 if let Some(error) = error {
                     let missing = job.entry.size.saturating_sub(job.done().load(Relaxed));
-                    if !self.source_unchanged(idx, &job, false, now)? {
+                    if !self.source_unchanged(idx, &job, DestinationAtRecheck::Unpublished, now)? {
                         self.progress.bytes_total.fetch_sub(missing, Relaxed);
                         return Ok(None);
                     }
@@ -239,7 +239,14 @@ impl Worker {
                     return Ok(None);
                 }
                 let now = source_recheck_reply(response)?;
-                if !self.source_unchanged(idx, &job, matched.is_some() || job.inplace, now)? {
+                let destination = if matched.is_some() {
+                    DestinationAtRecheck::Matched
+                } else if job.inplace {
+                    DestinationAtRecheck::WrittenInPlace
+                } else {
+                    DestinationAtRecheck::Unpublished
+                };
+                if !self.source_unchanged(idx, &job, destination, now)? {
                     return Ok(None);
                 }
                 if matched.is_some() {

@@ -1800,7 +1800,7 @@ impl Worker {
         match outcome {
             Compared::Kept(file) => {
                 self.benchmark.kept_files += 1;
-                self.complete_kept_small(idx, &job, file)
+                self.complete_kept_small(idx, job, file)
             }
             Compared::Published {
                 identity,
@@ -1856,25 +1856,15 @@ impl Worker {
     /// A small file whose destination already held its contents: as for a
     /// content-identical file on the per-file path, its bytes count as
     /// unchanged, and it is no transfer.
-    pub(super) fn complete_kept_small(
-        &mut self,
-        idx: usize,
-        job: &WorkerJob,
-        file: KeptFile,
-    ) -> Result<()> {
-        if let Err(error) = self.record_hardlink_identity(idx, job, file.identity) {
+    fn complete_kept_small(&mut self, idx: usize, job: WorkerJob, file: KeptFile) -> Result<()> {
+        if let Err(error) = self.record_hardlink_identity(idx, &job, file.identity) {
             return self.file_error(idx, error);
         }
-        self.opts.settled_source_job(job, job.dst_entry.as_deref());
-        self.report_completion(job, Some(file.metadata));
         job.done().store(job.entry.size, Relaxed);
         self.progress
             .bytes_unchanged
             .fetch_add(job.entry.size, Relaxed);
         self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
-        self.progress.files_total.fetch_sub(1, Relaxed);
-        self.progress.files_unchanged.fetch_add(1, Relaxed);
-        self.progress.add_unchanged_file_bytes(job.entry.size);
-        Ok(())
+        self.complete_file(job, Some(file.metadata))
     }
 }
