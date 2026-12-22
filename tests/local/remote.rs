@@ -127,9 +127,11 @@ fn named_file_pulls_validate_only_regular_operands_in_batches() {
         assert_eq!(
             stats,
             if directory {
-                "1\n".repeat(names.len())
+                // The first window includes name3. The four remaining files
+                // can share the next reply.
+                "1\n1\n1\n1\n4\n"
             } else {
-                "31\n31\n3\n".into()
+                "31\n31\n3\n"
             }
         );
         assert!(!t.path("dst").exists());
@@ -169,6 +171,42 @@ fn named_file_pulls_keep_the_first_selector_error_before_a_later_stat_failure() 
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
     assert!(stderr_of(&out).contains("--src-dir selector"), "{out:?}");
+    assert!(!t.path("dst").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_file_pulls_resume_individual_selector_checks_after_a_batch() {
+    let t = Tmp::new();
+    let mut command = named_file_pull(&t);
+    for i in 0..15 {
+        let path = t.path(&format!("src/file{i}"));
+        write(&path, b"file");
+        command
+            .arg(if i == 7 { "--src-dir" } else { "--src-non-dir" })
+            .arg(path);
+    }
+    let ready = t.path("registered");
+    let release = t.path("continue");
+    let mut child = command
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
+    fs::remove_file(t.path("src/file8")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(stderr_of(&out).contains("--src-dir selector"), "{out:?}");
+    // Drain the issued window without looking up the remaining files.
+    assert_eq!(
+        fs::read_to_string(t.path("stats")).unwrap(),
+        "7\n1\n1\n1\n1\n"
+    );
     assert!(!t.path("dst").exists());
 }
 
@@ -577,6 +615,49 @@ fn mixed_pull_scans_stop_before_the_next_run_on_replacement() {
     );
     assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
     assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mixed_pull_scans_batch_long_sibling_runs_on_both_sides_of_a_directory() {
+    for native in [true, false] {
+        let t = Tmp::new();
+        let mut paths = Vec::new();
+        for i in 0..74 {
+            if i == 64 {
+                write(&t.path("src/tree/child"), b"nested");
+                paths.push(t.path("src/tree"));
+            }
+            let path = t.path(&format!("src/file{i}"));
+            write(&path, format!("payload{i}").as_bytes());
+            paths.push(path);
+        }
+        let mut command = if native {
+            let mut command = named_file_pull(&t);
+            command.args(&paths).args(["--into", &t.s("dst")]);
+            command
+        } else {
+            let mut command = confinement_remote_command(&t, false);
+            command
+                .arg("-rt")
+                .args(paths.iter().map(|p| format!("fake:{}", p.display())))
+                .arg(t.s("dst/"));
+            command
+        };
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "64\n4\n7\n");
+        assert_eq!(read(&t.path("dst/tree/child")), b"nested");
+        for i in 0..74 {
+            assert_eq!(
+                read(&t.path(&format!("dst/file{i}"))),
+                format!("payload{i}").as_bytes()
+            );
+        }
+    }
 }
 
 #[cfg(debug_assertions)]
