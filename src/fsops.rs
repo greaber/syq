@@ -1747,9 +1747,8 @@ impl FsOps {
                                 SmallCopyDisposition::QuickChecked
                             };
                             let outcome = if let Some((target, held)) = matched_content {
-                                // A content match repairs timestamps through the
-                                // readable inode that was hashed; O_PATH metadata
-                                // handles intentionally cannot change timestamps.
+                                // Repair metadata through the same file handle
+                                // that supplied the matching hash.
                                 (|| -> Result<MetadataOutcome> {
                                     let current = held.metadata()?;
                                     require_rooted_named_identity_known(

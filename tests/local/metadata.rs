@@ -2741,6 +2741,60 @@ fn matching_contents_keep_truncated_mtimes_and_other_names() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn in_place_retry_applies_mtime_when_the_written_bytes_match() {
+    for mode in ["--in-place=update", "--in-place=new"] {
+        let t = Tmp::new();
+        let src = t.path("src");
+        let dst = t.path("dst");
+        let bytes = vec![7; 128 << 10];
+        write_private(&src, &bytes);
+        set_mtime(&src, 1_600_000_000);
+        if mode == "--in-place=update" {
+            write_private(&dst, b"old");
+        }
+        let ready = t.path("written");
+        let resume = t.path("publish");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                mode,
+                "--copy-metadata=mtime,atimes",
+                "--transfer-strategy=aligned-block",
+                "--performance-tuning=copy-path=ranges,workers=1,comparison-block-size=64K",
+                "--json",
+                "--no-progress",
+                "--no-tcp",
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--rsh",
+            ])
+            .arg(fake_rsh(&t))
+            .arg(&src)
+            .args(["--to", "fake", "--as"])
+            .arg(&dst)
+            .env("FAKE_REMOTE_HOME", t.path("home"))
+            .env("FAKE_RSH_LOG", t.path("ssh.log"))
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &resume)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "source recheck before publication");
+        // Copying access times makes the recheck notice a ctime change.
+        // The retry finds the bytes in place before Finalize has set mtime.
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        release_confinement_barrier(&resume);
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        assert_eq!(fs::metadata(&dst).unwrap().mtime(), 1_600_000_000, "{mode}");
+        assert!(read(&dst) == bytes, "{mode}");
+        assert_mtime_updates(&String::from_utf8(out.stdout).unwrap(), 1);
+    }
+}
+
 #[test]
 fn size_match_repairs_mtime_without_replacing_contents() {
     let t = Tmp::new();
