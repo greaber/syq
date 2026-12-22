@@ -38,7 +38,7 @@ def profile(rows, files):
     if "processes" in rows[0]:
         result["observed_workers"] = field("observed_workers")
         result["processes"] = {}
-        for role in rows[0]["processes"]:
+        for role in sorted(rows[0]["processes"]):
             samples = [r["processes"][role] for r in rows]
             result["processes"][role] = {
                 k: distribution([sample[k] for sample in samples]) for k in
@@ -260,6 +260,8 @@ def report(directory, baseline=None, display=True, writing=False):
             threshold = " by over 10%" if meta["mode"] == "copy" else ""
             print(f"{len(shifts)} fixed-count seed pairs also moved{threshold}. "
                   "Check host noise and non-policy changes before attributing differences.")
+        if summary.get("slowdowns"):
+            print("Largest elapsed slowdowns with fixed controls from the same seed")
         for r in summary.get("slowdowns", []):
             fixed = r["fixed"].values()
             print(f"  {r['case']}/{r['copy']} seed {r['seed']} auto {r['change']:.2f} "
