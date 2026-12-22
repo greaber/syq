@@ -15,7 +15,7 @@ const FAR_SMALL_REQUESTS: usize = 256;
 /// Opening a connection per file can cost more CPU and round trips
 /// than sending the next file on a connection just opened. Start with
 /// enough to keep the client busy through a connected request.
-/// Give each connection at least two files. For short batches distribute
+/// Aim for at least two files per connection. For short batches distribute
 /// the last files among the other rounds, without growing into a new
 /// set of connections just as the copy finishes.
 fn connection_start(
@@ -29,6 +29,8 @@ fn connection_start(
     // can keep the client busy while a request waits for the service.
     // Allow extra parallelism on smaller machines. A sufficiently long
     // wait needs the whole usual start.
+    // The usual ceiling for small uploads is at most 4,096. Longer
+    // waits need no more precision, even on a 32-bit machine.
     let ms = response.as_millis().min(4096) as usize;
     let start = (3 * cpus.clamp(4, 32) * ms / 2).max(FAR_SMALL_REQUESTS);
     let rounds = count / start as u64;
@@ -359,6 +361,7 @@ impl Engine {
             self.initial_requests(tiny, small_upload, single_request, capacity);
         let (initial, capacity, gradual) = if small_upload
             && initial > FAR_SMALL_REQUESTS
+            // Smaller copies seldom recover the cost of a narrower start.
             && count >= 768
             && fixed_workers.is_none()
             && self

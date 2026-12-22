@@ -78,10 +78,12 @@ With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
 across both.
 
-Fixed counts can leave slots idle. Automatic counts can drop when memory
-or open files are scarce, or when a service throttles requests (HTTP 429
-or 503). On Linux, leave both `s3-objects` and `s3-requests` automatic
-if you want syq to reduce simultaneous uploads when memory is low.
+Fixed counts can leave slots idle. On large batches of small files, syq
+can start fewer uploads at once to reuse HTTPS connections when opening
+them takes time. Leave both `s3-objects` and `s3-requests` automatic to
+let syq account for that cost and, on Linux, reduce simultaneous uploads
+when memory is low. Automatic counts can also drop when open files are
+scarce or the service throttles requests (HTTP 429 or 503).
 
 Larger parts take fewer requests. Smaller ones let one object use more
 requests at once and reduce how much data a failed request has to resend.

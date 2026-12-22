@@ -251,8 +251,8 @@ impl Tuning {
 /// would make a 6 to 20 ms endpoint look far away. Later responses take one
 /// round trip, so their minimum is used once one exists. A copy that plans
 /// with a single request, such as one listing page or an upload into an
-/// empty prefix, still has the first response, which keeps a distant
-/// endpoint's wide start.
+/// empty prefix, still has the first response. For small uploads we
+/// can sometimes distinguish setup time from waiting for the reply.
 #[derive(Debug)]
 pub(super) struct ControlSamples {
     setup: std::sync::OnceLock<(Duration, Duration)>,
