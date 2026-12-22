@@ -39,8 +39,8 @@ Cutting a release, creating/pushing a release tag, approving a publication deplo
 
 Backward compatibility is a low priority while syq has few users. Prefer a simple implementation and a short migration. Keep compatibility where the benefit to users justifies the cost. Revisit this guidance as adoption grows.
 
-- **Internal transfer messages are private to one build.** Both peers check the exact build identity before decoding them. Change requests, replies and tests together. Do not add or keep fallbacks, old encodings or historical byte fixtures solely for older helpers. Keep the identity check and prevent incompatible sources from claiming a release's identity.
-- **Check what crosses builds.** Consider actual callers, saved data, shared services and exchanges before the identity check. Explain real breaks and how to recover, and get approval before merging them. Test upgrade behavior you rely on with an unchanged released fixture or binary. Protect user data, never reset replay protection and never reinterpret signed authority.
+- **Internal transfer messages are private to one build.** Both peers check the exact build identity before decoding them. Change requests, replies and tests together without supporting older helpers. Remove fallbacks and frozen payloads kept only for that purpose. Keep tests that reject mismatched builds before decoding. Prevent incompatible sources from claiming a release's identity (`src/incompatible-release.txt`).
+- **Across builds,** consider actual callers of public interfaces, saved data and exchanges before identity verification. Explain the impact and recovery path for real breaks, including unreadable shared files, and get approval before merging them. Test upgrade behavior you rely on with an unchanged released fixture or binary. Protect user data. Never reset replay protection or reinterpret signed authority.
 
 ## Public repository and release secrets
 
