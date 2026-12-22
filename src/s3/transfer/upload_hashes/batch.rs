@@ -670,7 +670,7 @@ mod tests {
         use HashAlgorithm::Blake3;
         for checksum in [Plain, Md5] {
             let select = |size, part| mode(size, part, Plain, checksum, Blake3, None);
-            for part in [5, 9, 16] {
+            for part in [5, 8, 9, 13, 16] {
                 assert!(select(256 << 20, part << 20).is_some(), "{part}");
                 assert_eq!(select((256 << 20) - 1, part << 20), None);
             }
