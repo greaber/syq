@@ -474,7 +474,7 @@ impl Permit {
                 if place.accepted {
                     state.answered(false, &place, now);
                 }
-                // For the time that it took, its bytes count once they are there.
+                // It took all that time. Its bytes count once they are there.
                 state.finished(now, place.since, Some(0));
                 state.refused += 1;
                 place.status = Status::Refused { early: false };
