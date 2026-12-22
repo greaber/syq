@@ -99,12 +99,16 @@ impl BandwidthLimit {
         }
     }
 
+    /// Idle credit, without the minimum request size for a single file.
+    pub(crate) fn burst_bytes(&self) -> u64 {
+        (self.bytes_per_sec as u128 * BURST.as_millis() / 1000).min(u64::MAX as u128) as u64
+    }
+
     /// The largest request a capped local or filesystem descriptor copy
     /// sends: `BURST` of the rate, at least 512 bytes. This sizes requests; it does not bound
     /// bytes on the network.
     pub fn request_bytes(&self) -> u64 {
-        ((self.bytes_per_sec as u128 * BURST.as_millis() / 1000).min(u64::MAX as u128) as u64)
-            .max(512)
+        self.burst_bytes().max(512)
     }
 
     /// Reserve `bytes` of the shared budget and return when the caller may

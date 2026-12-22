@@ -660,13 +660,20 @@ impl Worker {
                     if let Some(upload) = &upload {
                         batch_bytes = batch_bytes.min(upload.window());
                     }
-                    let target = self
-                        .sched
-                        .begin_fast_batch(self.gate.active(), self.fast_batch_files);
+                    let active = self.gate.active();
+                    let target = self.sched.begin_fast_batch(active, self.fast_batch_files);
+                    // Divide one burst among active workers and keep the
+                    // extra payload within one normal group's byte budget.
+                    // A larger first file still goes alone.
+                    if let Some(limit) = &self.bwlimit {
+                        let share = limit.burst_bytes() / active.max(1) as u64;
+                        batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
+                    }
                     let mut batch = vec![idx];
-                    // Keep rate-limited batches to one file so a push can't
-                    // accumulate locally and then hit the network in a burst.
-                    if self.bwlimit.is_none() {
+                    // A worker-paced push must not accumulate data locally
+                    // and then hit the network in a burst.
+                    if self.bwlimit.is_none() || (self.opts.same_host && first_bytes < batch_bytes)
+                    {
                         batch.extend(self.sched.take_small_near(
                             idx,
                             fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
@@ -1141,9 +1148,13 @@ impl Worker {
                     let Some(group) = next_group(limit) else {
                         break;
                     };
+                    // Reserve the entire read together. Per-file waits could
+                    // interleave across workers and release several groups at once.
+                    if self.bwlimit.is_some() {
+                        self.limit(jobs[group.clone()].iter().map(|job| job.entry.size).sum());
+                    }
                     let mut requests = Vec::new();
                     for job in &jobs[group.clone()] {
-                        self.limit(job.entry.size);
                         requests.push(SmallRead {
                             path: job.src(),
                             source: self.source_reference(job),

@@ -6303,6 +6303,44 @@ fn received_batch_feedback_sizes_the_next_source_request() {
     }
 }
 
+#[test]
+fn paced_local_batches_share_one_burst_even_below_the_request_floor() {
+    // At 1 KiB/s the burst is 128 bytes, although individual requests
+    // can still carry 512. A file larger than its share goes alone.
+    for (local, workers, size, expected) in [
+        (true, 1, 16, 8),
+        (true, 4, 16, 2),
+        (true, 4, 64, 1),
+        (false, 1, 16, 1),
+    ] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        for i in 0..32 {
+            sched.push_file(pipeline_job(format!("file{i}").as_bytes(), size));
+        }
+        sched.scan_done();
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(size),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            auto_small_size: Some(size),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.tuning = Default::default();
+        opts.same_host = local;
+        opts.dst_remote = !local;
+        worker.fast_batch_files = FAST_BATCH_FILES;
+        worker.gate = Gate::new(workers);
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
+        worker.process_item(sched.next()).unwrap();
+        assert_eq!(worker.progress.files_done.load(Relaxed), expected);
+        assert_eq!(worker.benchmark.max_batch_bytes, expected * size);
+    }
+}
+
 /// A worker pacing under a low `--bwlimit`, as one sending a comparison
 /// group's patches does, stops as soon as the copy fails elsewhere rather
 /// than sleeping out bytes it will no longer send; once the copy has
