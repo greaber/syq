@@ -603,6 +603,7 @@ impl Engine {
             retries: self.options.retries,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
+            parts: None,
             slot: Some(slot),
             cancel: Some((&self.cancelled, &self.cancel_wake)),
         }
@@ -825,11 +826,7 @@ impl Engine {
                 }
                 let mut service_times = service_times.into_iter();
                 let local_limit = if let [job] = &plan[..] {
-                    #[cfg(target_os = "linux")]
-                    let memory = crate::resources::Capacity::initial_memory();
-                    #[cfg(not(target_os = "linux"))]
-                    let memory = u64::MAX;
-                    self.local_download_limit(job.size, memory)
+                    self.local_download_limit(job.size, super::tuning::initial_memory())
                 } else {
                     None
                 };
@@ -1875,9 +1872,12 @@ impl Engine {
                 |(algorithm, _)| algorithm,
             )
         });
-        let part_size = self.part_size(size);
+        let mut part_size = self.part_size(size);
         if part_size > 5 * 1024 * 1024 * 1024 {
             bail!("file exceeds the S3 multipart size limit");
+        }
+        if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
+            part_size = self.resumable_part(&source.key, size, part_size);
         }
         let algorithm = Algorithm::for_upload(
             self.options.endpoint.as_deref(),
@@ -2196,6 +2196,7 @@ impl Engine {
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = std::sync::atomic::AtomicBool::new(false);
+                let parts = super::outage::Parts::default();
                 let results = stream::iter(0..size.div_ceil(part_size))
                     .take_while(|_| std::future::ready(!failed.load(Relaxed)))
                     .map(|index| {
@@ -2205,6 +2206,8 @@ impl Engine {
                         let uploaded = &uploaded;
                         let acknowledged = &acknowledged;
                         let save = &save;
+                        let failed = &failed;
+                        let parts = &parts;
                         // Without request checksums any precomputed value is a
                         // Content-MD5 fallback, not part of the recovery identity.
                         let checksum = checksums.get(index as usize).map(String::as_str);
@@ -2239,16 +2242,24 @@ impl Engine {
                                 }
                             }
                             let mut slot = self.tuning.requests.acquire().await;
+                            if failed.load(Relaxed) {
+                                // The failure is already among the results.
+                                slot.unused();
+                                bail!("another part of this S3 upload failed");
+                            }
                             let payload = request_payload(payload.as_ref(), source).await?;
                             let payload = &payload;
-                            let output = self
-                                .upload_request(
+                            let request = super::upload_send::Upload {
+                                parts: Some(parts),
+                                ..self.upload_request(
                                     &source.key,
                                     Some(number),
                                     algorithm,
                                     checksum,
                                     &slot,
                                 )
+                            };
+                            let output = request
                                 .send(
                                     content_md5(payload, offset, length),
                                     |content_md5| async move {
@@ -2394,6 +2405,22 @@ impl Engine {
                 );
             }
         }
+    }
+    /// The part size to upload `key` with: that of an interrupted upload to
+    /// go on with, or else `planned`. The automatic size depends on the rest
+    /// of the batch, which may have changed since.
+    fn resumable_part(&self, key: &str, size: u64, planned: u64) -> u64 {
+        #[derive(Deserialize)]
+        struct Recorded {
+            part_size: u64,
+        }
+        if !self.options.automatic_part_size {
+            return planned;
+        }
+        State::peek(&self.identity(key, "upload"))
+            .map(|old: Recorded| old.part_size)
+            .filter(|&part| super::tuning::automatic_upload_part(part, size))
+            .unwrap_or(planned)
     }
     async fn prepare_multipart(
         &self,
@@ -3196,7 +3223,11 @@ impl Engine {
                 && existing.is_some_and(|m| m.is_file() && m.len != job.size)
                 && !self.args.update
                 && !self.args.protects_existing_contents());
+        // An object already described, as one named by its key is, needs no
+        // such headers: all its ranges can start at once, each checked
+        // against the known ETag and size.
         let mut get_first = needs_body
+            && (job.source_object.is_none() || job.size <= part_size)
             && !self.args.dry_run
             && !job.key.ends_with('/')
             && selected == Some(true)
@@ -3753,10 +3784,25 @@ impl Engine {
             saved: tokio::time::Instant::now(),
             dirty: false,
         }));
+        // Without a part, as when there is no room for the object or it can be
+        // found but not read, there is no progress for a rerun to keep.
+        let abandon = |record: &DownloadRecord| {
+            if record.state.parts.is_empty() && remove_partial(root, &record.state).is_ok() {
+                let _ = state.clear();
+            }
+        };
         let file = Arc::new(file);
         let allocation = file.clone();
         let size = object.size;
-        tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size)).await??;
+        let allocated =
+            tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|allocated| allocated);
+        if let Err(error) = allocated {
+            abandon(&*record.lock().await);
+            return Err(error);
+        }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
             && object.size > range_size
@@ -3765,32 +3811,38 @@ impl Engine {
                 .iter()
                 .any(|digest| digest.algorithm == HashAlgorithm::Blake3);
         let workers = self.part_workers();
-        let output = super::writer::Writer::with_readback(
+        let output = match super::writer::Writer::with_readback(
             file.clone(),
             object.size,
             !part_size.is_multiple_of(4096)
                 || digests
                     .iter()
                     .any(|digest| !stream_blake3 || digest.algorithm != HashAlgorithm::Blake3),
-        )?
-        .with_parallel_ranges(self.parallel_buffered_ranges(workers));
+        ) {
+            Ok(output) => output.with_parallel_ranges(self.parallel_buffered_ranges(workers)),
+            Err(error) => {
+                abandon(&*record.lock().await);
+                return Err(error);
+            }
+        };
         let object = Arc::new(object);
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
-        let failed = std::sync::atomic::AtomicBool::new(false);
+        let siblings = Arc::new(fast::Siblings::new(initial.is_some()));
         let limit = local_limit
             .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
             .unwrap_or(workers);
         let ramp = (limit > workers).then(|| Arc::new(fast::RangeRamp::new(limit)));
         let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
             .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
-            .take_while(|_| std::future::ready(!failed.load(Relaxed)))
+            .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
                 let output = output.clone();
                 let file = file.clone();
                 let record = record.clone();
                 let object = object.clone();
                 let engine = self.clone();
+                let siblings = siblings.clone();
                 let state = &state;
                 let initial = if index == 0 { initial.take() } else { None };
                 // The metadata GET can have buffered data while the partial
@@ -3825,7 +3877,9 @@ impl Engine {
                             return Ok::<_, anyhow::Error>((index, None));
                         }
                     }
-                    let parallel = output.parallel_ranges();
+                    // Hash ranges on more than one executor thread, as
+                    // `admission::parallel` does objects.
+                    let parallel = limit > 1;
                     let range = async move {
                         let mut tree = stream_blake3.then(|| subtrees::Part::new(offset, length));
                         let hashes = engine
@@ -3839,19 +3893,25 @@ impl Engine {
                                 Some((range_algorithm, part_size)),
                                 tree.as_mut(),
                                 sample.as_deref().map(|r| (r, index)),
+                                Some(&siblings),
                             )
                             .await?;
                         output.flush().await?;
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
-                    let ((hash, second), pieces) = if parallel {
+                    let result = if parallel {
                         // Dropping a JoinHandle detaches the range. A JoinSet
                         // aborts it if the enclosing download is cancelled.
                         let mut task = tokio::task::JoinSet::new();
                         task.spawn(Box::pin(range));
-                        task.join_next().await.expect("one download range")??
+                        task.join_next().await.expect("one download range")?
                     } else {
-                        range.await?
+                        range.await
+                    };
+                    let ((hash, second), pieces) = match result {
+                        // The range that failed reports why.
+                        Err(error) if error.is::<fast::Stopped>() => return Ok((index, None)),
+                        result => result?,
                     };
                     let mut record = record.lock().await;
                     record.state.parts.insert(index, hash);
@@ -3873,7 +3933,7 @@ impl Engine {
             .buffer_unordered(limit)
             .inspect(|result| {
                 if result.is_err() {
-                    failed.store(true, Relaxed);
+                    siblings.failed.store(true, Relaxed);
                 }
             })
             .collect::<Vec<Result<_>>>()
@@ -3950,6 +4010,7 @@ impl Engine {
         .await;
         if let Err(error) = published {
             let record = record.lock().await;
+            abandon(&record);
             if record.dirty {
                 // Keep the download or publication failure as the reported error.
                 let _ = state.save(&record.state);
@@ -4099,6 +4160,7 @@ impl Engine {
                         algorithm.map(|algorithm| (algorithm, object.size)),
                         None,
                         None,
+                        None,
                     )
                     .await?
                     .0
@@ -4232,7 +4294,6 @@ impl Engine {
         getrandom::fill(&mut random)?;
         let partial = local::join(parent, &super::prune::partial_name(&random));
         let file = root.create_file(&RelativePath::new(partial.as_bytes())?, 0o600)?;
-        file.set_len(object.size)?;
         let m = file.metadata()?;
         crate::rooted::note_created_owner(m.dev(), m.uid());
         let record = DownloadState {
@@ -4247,6 +4308,10 @@ impl Engine {
             parts: BTreeMap::new(),
             hash_algorithm: self.args.hashing.algorithm,
         };
+        if let Err(error) = file.set_len(object.size) {
+            let _ = remove_partial(root, &record);
+            return Err(error.into());
+        }
         if save {
             state.save(&record)?;
         }
