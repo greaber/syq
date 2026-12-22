@@ -2997,10 +2997,13 @@ impl Engine {
         if selected == Some(false) {
             return Ok(Outcome::Skipped("filtered out"));
         }
-        let part_size = local_limit
-            .and_then(|_| self.balanced_part(job.size))
-            .unwrap_or_else(|| self.part_size(job.size));
-        let range_size = self.download_range_size(job.size, part_size);
+        let layout = |size| {
+            let part = local_limit
+                .and_then(|_| self.balanced_part(size))
+                .unwrap_or_else(|| self.part_size(size));
+            (part, self.download_range_size(size, part))
+        };
+        let (part_size, range_size) = layout(job.size);
         let expected_hash = job.mapping.as_ref().and_then(|m| m.expected_hash.as_ref());
         let requires_regular_file = expected_hash.is_some();
         let expected_hash = expected_hash.filter(|_| !self.args.dry_run);
@@ -3140,6 +3143,13 @@ impl Engine {
                 .await?
                 .map(|(object, _)| object)
                 .context("S3 source disappeared after listing")?
+        };
+        // A HEAD can supersede a stale listing. Balance the actual size
+        // then, but keep the original layout for a latency-only change.
+        let (part_size, range_size) = if object.size != job.size {
+            layout(object.size)
+        } else {
+            (part_size, range_size)
         };
         job.kind = object.kind();
         if self.args.selection.expressions.active() {

@@ -523,6 +523,7 @@ fn faster_head_preserves_the_part_size_planned_before_recovery() {
 
 #[test]
 fn local_download_growth_respects_part_settings_and_resource_limits() {
+    crate::raise_nofile();
     const SIZE: u64 = 1 << 30;
     for (flags, limit) in [
         (&[][..], Some(16)),
