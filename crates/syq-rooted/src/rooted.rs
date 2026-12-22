@@ -2071,15 +2071,33 @@ impl Root {
         replacement: LeafReplacement,
         prepare: impl FnOnce(&File, &CStr) -> Result<()>,
     ) -> Result<()> {
-        let target = CString::new(target).context("symlink target contains NUL")?;
         self.publish_leaf(
             path,
             MODE_SYMLINK,
             replacement,
-            |fd, name| {
-                retry_zero(|| unsafe { libc::symlinkat(target.as_ptr(), fd, name.as_ptr()) })
-            },
+            symlink_creator(target)?,
             prepare,
+        )
+    }
+
+    /// Replace the symlink with the expected (device, inode) as in
+    /// [`Self::publish_symlink`], but only if the prepared link has `group`.
+    /// Otherwise remove the temporary link and return false.
+    pub fn try_replace_symlink_with_group(
+        &self,
+        path: &RelativePath,
+        target: &[u8],
+        expected: (u64, u64),
+        group: u32,
+        prepare: impl FnOnce(&File, &CStr) -> Result<()>,
+    ) -> Result<bool> {
+        self.replace_leaf_if_same(
+            path,
+            expected,
+            MODE_SYMLINK,
+            symlink_creator(target)?,
+            prepare,
+            Some(group),
         )
     }
 
@@ -2117,9 +2135,9 @@ impl Root {
         match replacement {
             LeafReplacement::Nothing => self.create_leaf_new(path, create, prepare),
             LeafReplacement::Any => self.replace_entry(path, create, prepare),
-            LeafReplacement::Same { dev, ino } => {
-                self.replace_leaf_if_same(path, dev, ino, expected_type, create, prepare)
-            }
+            LeafReplacement::Same { dev, ino } => self
+                .replace_leaf_if_same(path, (dev, ino), expected_type, create, prepare, None)
+                .map(drop),
         }
     }
 
@@ -2255,12 +2273,12 @@ impl Root {
     fn replace_leaf_if_same(
         &self,
         path: &RelativePath,
-        expected_dev: u64,
-        expected_ino: u64,
+        (expected_dev, expected_ino): (u64, u64),
         expected_type: u32,
         create: impl Fn(RawFd, &CString) -> io::Result<()>,
         prepare: impl FnOnce(&File, &CStr) -> Result<()>,
-    ) -> Result<()> {
+        only_with_group: Option<u32>,
+    ) -> Result<bool> {
         let parent = self.resolve_parent(path)?;
         let before = metadata_at(parent.directory.as_raw_fd(), &parent.leaf)?;
         if before.dev != expected_dev
@@ -2281,6 +2299,11 @@ impl Root {
         if replacement.file_type() != expected_type || replacement.nlink != 1 {
             let _ = unlink_at(parent.directory.as_raw_fd(), &temporary, 0);
             bail!("confined replacement for {} is not safe", path.label());
+        }
+        if only_with_group.is_some_and(|group| replacement.gid != group) {
+            unlink_at(parent.directory.as_raw_fd(), &temporary, 0)
+                .with_context(|| format!("remove unused replacement for {}", path.label()))?;
+            return Ok(false);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         run_publication_test_hook(
@@ -2332,8 +2355,9 @@ impl Root {
                     sibling_label(path, &aside)
                 );
             }
-            return unlink_at(directory, &aside, 0)
-                .with_context(|| format!("remove replaced confined path {}", path.label()));
+            unlink_at(directory, &aside, 0)
+                .with_context(|| format!("remove replaced confined path {}", path.label()))?;
+            return Ok(true);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         run_publication_test_hook(
@@ -2372,7 +2396,8 @@ impl Root {
             );
         }
         unlink_at(parent.directory.as_raw_fd(), &temporary, 0)
-            .with_context(|| format!("remove replaced confined path {}", path.label()))
+            .with_context(|| format!("remove replaced confined path {}", path.label()))?;
+        Ok(true)
     }
 
     /// Rename one leaf to another. Both parents are resolved and retained
@@ -4477,6 +4502,13 @@ fn stat_rdev(stat: &libc::stat) -> u64 {
 
 fn unlink_at(parent: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     retry_zero(|| unsafe { libc::unlinkat(parent, name.as_ptr(), flags) })
+}
+
+fn symlink_creator(target: &[u8]) -> Result<impl Fn(RawFd, &CString) -> io::Result<()>> {
+    let target = CString::new(target).context("symlink target contains NUL")?;
+    Ok(move |fd, name: &CString| {
+        retry_zero(|| unsafe { libc::symlinkat(target.as_ptr(), fd, name.as_ptr()) })
+    })
 }
 
 fn create_temporary(

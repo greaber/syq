@@ -3250,38 +3250,49 @@ impl Engine {
             // A symlink gets its metadata as it is created, and a later
             // change of it creates it again.
             let (meta, flags) = local::symlink_metadata(&metadata, &self.args, explicit, !same);
-            let refresh = same
-                && existing
-                    .is_some_and(|current| symlink_metadata_differs(root, current, &meta, flags));
-            if !self.args.dry_run {
-                directories.create_missing_parents(root, &path)?;
-                let replacement = match existing {
-                    None => Some(crate::rooted::LeafReplacement::Nothing),
-                    Some(_) if !same => Some(crate::rooted::LeafReplacement::Any),
-                    Some(current) if refresh => Some(crate::rooted::LeafReplacement::Same {
-                        dev: current.dev,
-                        ino: current.ino,
-                    }),
-                    Some(_) => None,
-                };
-                if let Some(replacement) = replacement {
-                    root.publish_symlink(
+            let prepare = crate::fsops::new_symlink_metadata(root, &meta, flags);
+            if let Some(current) = existing.filter(|_| same) {
+                use crate::proto::flags;
+                let change = local::symlink_metadata_change(root, current, &metadata, flags);
+                if change == local::MetadataChange::None {
+                    return Ok(Outcome::Matched(MatchBasis::SymlinkTarget));
+                }
+                if change == local::MetadataChange::Updated {
+                    if !self.args.dry_run {
+                        directories.before_write(root, &path);
+                        let replacement = crate::rooted::LeafReplacement::Same {
+                            dev: current.dev,
+                            ino: current.ino,
+                        };
+                        root.publish_symlink(&path, &bytes, replacement, prepare)?;
+                    }
+                    return Ok(Outcome::Metadata(None));
+                }
+                // A new link may inherit a group the user cannot set.
+                // Publish only if the staged link actually got that group.
+                if !self.args.dry_run && flags & flags::GROUP != 0 && current.gid != meta.gid {
+                    directories.before_write(root, &path);
+                    if root.try_replace_symlink_with_group(
                         &path,
                         &bytes,
-                        replacement,
-                        crate::fsops::new_symlink_metadata(root, &meta, flags),
-                    )?;
+                        (current.dev, current.ino),
+                        meta.gid,
+                        prepare,
+                    )? {
+                        return Ok(Outcome::Metadata(None));
+                    }
                 }
-                if !same {
-                    self.progress.symlinks_created.fetch_add(1, Relaxed);
-                }
+                return Ok(Outcome::BestEffortOwnership(None));
             }
-            if same {
-                return Ok(if refresh {
-                    Outcome::Metadata(None)
+            if !self.args.dry_run {
+                directories.create_missing_parents(root, &path)?;
+                let replacement = if existing.is_some() {
+                    crate::rooted::LeafReplacement::Any
                 } else {
-                    Outcome::Matched(MatchBasis::SymlinkTarget)
-                });
+                    crate::rooted::LeafReplacement::Nothing
+                };
+                root.publish_symlink(&path, &bytes, replacement, prepare)?;
+                self.progress.symlinks_created.fetch_add(1, Relaxed);
             }
             self.progress.add_bytes(bytes.len() as u64);
             return Ok(Outcome::Copied(bytes.len() as u64));
@@ -4852,28 +4863,6 @@ impl Drop for PartialCleanup<'_> {
             let _ = self.root.unlink(&self.path);
         }
     }
-}
-
-/// Whether giving the existing symlink `current` the metadata `meta` under
-/// `flags` would change it: its owner, group or, where the filesystem sets
-/// a link's own times, its modification time.
-fn symlink_metadata_differs(
-    root: &Root,
-    current: crate::rooted::RootMetadata,
-    meta: &crate::proto::Meta,
-    flags: u8,
-) -> bool {
-    use crate::proto::flags;
-    let superuser = unsafe { libc::geteuid() } == 0;
-    (flags & flags::OWNER != 0
-        && (superuser || flags & flags::REQUIRE_OWNER != 0)
-        && current.uid != meta.uid)
-        || (flags & flags::GROUP != 0 && current.gid != meta.gid)
-        || (flags & flags::TIMES != 0
-            && root
-                .known_profile(current.dev)
-                .is_none_or(|profile| profile.symlink_times)
-            && (current.mtime, current.mtime_nsec) != (meta.mtime, meta.mtime_nsec))
 }
 
 #[cfg(test)]
