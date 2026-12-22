@@ -3201,6 +3201,14 @@ fn remote_copies_retire_completed_file_jobs_during_the_scan() {
 #[test]
 fn matching_files_release_local_planning_records_between_small_batches() {
     let t = Tmp::new();
+    write(&t.path("list"), b"tree\n");
+    for listed in [false, true] {
+        check_released_planning_records(&t, listed);
+    }
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn check_released_planning_records(t: &Tmp, listed: bool) {
     let count = 2_149usize;
     for i in 0..count {
         let name = format!("tree/f{i:04}");
@@ -3210,8 +3218,12 @@ fn matching_files_release_local_planning_records_between_small_batches() {
             if i % 700 == 0 { b"changed" } else { b"correct" },
         );
     }
-    let log = t.path("retired");
-    let output = compat_command()
+    let log = t.path(&format!("retired-{listed}"));
+    let mut command = compat_command();
+    if listed {
+        command.args(["--files-from", &t.s("list")]);
+    }
+    let output = command
         .args([
             "-r",
             "--checksum",

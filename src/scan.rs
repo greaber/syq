@@ -89,10 +89,7 @@ const fn queued_chunks(ahead: bool) -> usize {
 }
 const DESCRIPTOR_STAT_THREADS: usize = 8;
 const DESCRIPTOR_STAT_PAR_MIN: usize = 32;
-/// How many directories a scan takes, or parts of large ones, before it goes
-/// on to those in them. The order of entries follows from this and from the
-/// size of a part. It decides which name of a file with several comes first,
-/// and that is the one whose destination is checked and written.
+/// `Scan::together`, unless memory is very short.
 const DIRECTORIES_TOGETHER: usize = 8;
 
 /// Build a gitignore-style matcher from `lines` (the lines of a virtual .gitignore
@@ -256,8 +253,14 @@ fn scan_channel(batches: Batching, ahead: bool) -> (SyncSender<ScanChunk>, Recei
 /// A walk of a source or destination tree, from each of the directories in
 /// `starts`.
 struct Scan {
-    reading: Reading,
+    reader: Reader,
     batches: Batching,
+    /// How many directories, or parts of large ones, it takes before it goes
+    /// on to the directories in them. The order of entries follows from this
+    /// and from the size of a part. It decides which name of a file with
+    /// several comes first, and that is the one whose destination is checked
+    /// and written.
+    together: usize,
     starts: Vec<(PathBytes, RootMetadata)>,
 }
 
@@ -360,18 +363,14 @@ impl Scan {
 
     /// Send what each directory holds, before what the directories in it do.
     fn walk(self, events: &mut Events, ignored_count: &mut u64) -> Result<(), Gone> {
-        let together = match self.batches {
-            Batching::Minimal => 1,
-            _ => DIRECTORIES_TOGETHER,
-        };
-        let mut reader = Reader::for_scan(self.reading, self.batches);
+        let mut reader = self.reader;
         let starts = self.starts.into_iter();
         let mut pending: Vec<_> = starts
             .map(|(path, seen)| Work::Directory(reader.start(&path, seen), true))
             .collect();
         pending.reverse();
         while !pending.is_empty() {
-            let mut next = pending.split_off(pending.len().saturating_sub(together));
+            let mut next = pending.split_off(pending.len().saturating_sub(self.together));
             next.reverse();
             let (mut soon, mut later) = (Vec::new(), Vec::new());
             for work in &mut next {
@@ -387,11 +386,18 @@ impl Scan {
             // it comes first.
             let unknown = |work: &Work| matches!(work, Work::Directory(_, false));
             if soon.len() == next.len() && pending.iter().rev().take(NEAR).any(unknown) {
+                let mut last = &soon[soon.len() - 1];
                 for work in pending.iter_mut().rev().take(FAR) {
-                    if let Work::Directory(directory, known @ false) = work {
-                        *known = true;
+                    // Threads would read what an earlier part of a large
+                    // directory holds before the rest of this one.
+                    let (directory, known) = match work {
+                        Work::Directory(next, known) if last.precedes(next) => (&*next, known),
+                        _ => break,
+                    };
+                    if !std::mem::replace(known, true) {
                         later.push(directory.clone());
                     }
+                    last = directory;
                 }
             }
             if self.batches == Batching::Normal {
@@ -728,18 +734,24 @@ pub(crate) fn scan_descriptor_ahead(
     batch.push(root_entry);
     let mut ignored_batch = Vec::new();
     let (tx, rx) = scan_channel(batches, upcoming.is_some());
+    let (together, part) = match batches {
+        Batching::Minimal => (1, SMALL_BATCH),
+        _ => (DIRECTORIES_TOGETHER, FIRST_BATCH),
+    };
+    let reading = Reading {
+        root,
+        base: scan_root.to_vec(),
+        ignore,
+        report_ignored,
+        link_targets: true,
+        depth: None,
+        order: Order::Nested,
+        hold: Some(!hold_destination_for_test),
+    };
     let scan = Scan {
-        reading: Reading {
-            root,
-            base: scan_root.to_vec(),
-            ignore,
-            report_ignored,
-            link_targets: true,
-            depth: None,
-            order: Order::Nested,
-            hold: Some(!hold_destination_for_test),
-        },
+        reader: Reader::for_scan(reading, batches, part),
         batches,
+        together,
         starts: vec![(Vec::new(), metadata)],
     };
     let producer = scan.start(tx).context("start descriptor scan producer")?;
@@ -767,6 +779,26 @@ pub(crate) fn scan_descriptor_ahead(
     Ok(ignored_count)
 }
 
+/// Look up `items`, together if there are at least `minimum`, in order. Each
+/// lookup holds a descriptor, so together they can need more than there are.
+/// Those that found none are repeated one by one.
+fn look_up_together<'a, T: Sync, R: Send + 'a>(
+    minimum: usize,
+    items: &'a [T],
+    look_up: impl Fn(&T) -> Result<R> + Sync + 'a,
+) -> impl Iterator<Item = Result<R>> + 'a {
+    let found = crate::fsops::parallel_map_from(minimum, items, &look_up);
+    found.into_iter().zip(items).map(move |(found, item)| {
+        found.or_else(|error| {
+            if crate::resources::exhausted(&error) {
+                look_up(item)
+            } else {
+                Err(error)
+            }
+        })
+    })
+}
+
 /// Walk disjoint selections together, returning paths relative to their common base.
 pub(crate) fn scan_descriptor_selected(
     root: Arc<Root>,
@@ -777,39 +809,38 @@ pub(crate) fn scan_descriptor_selected(
     upcoming: Option<Upcoming<'_>>,
     warn: &mut dyn FnMut(ScanWarning),
 ) -> Result<()> {
-    let look_up = |relative: &PathBytes| -> Result<RootMetadata> {
-        root.metadata(&RelativePath::new(&join(scan_root, relative))?)
+    let minimum = if batches == Batching::Normal {
+        crate::fsops::parallel_minimum(root.on_network_file_system())
+    } else {
+        // Threads would take memory that is short.
+        usize::MAX
     };
-    let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
-    let found = crate::fsops::parallel_map_from(minimum, selections, look_up);
+    let found = look_up_together(minimum, selections, |relative| {
+        root.metadata(&RelativePath::new(&join(scan_root, relative))?)
+    });
     let mut directories = Vec::with_capacity(selections.len());
     for (relative, metadata) in selections.iter().zip(found) {
-        let metadata = metadata.or_else(|error| {
-            // Each lookup holds a descriptor, so together they can need more
-            // than there are.
-            if crate::resources::exhausted(&error) {
-                look_up(relative)
-            } else {
-                Err(error)
-            }
-        })?;
+        let metadata = metadata?;
         if metadata.is_dir() {
             directories.push((relative.clone(), metadata));
         }
     }
     let (tx, rx) = scan_channel(batches, upcoming.is_some());
+    let reading = Reading {
+        root,
+        base: scan_root.to_vec(),
+        ignore: None,
+        report_ignored: false,
+        link_targets: true,
+        depth: None,
+        order: Order::Nested,
+        hold: Some(true),
+    };
+    // Listed directories come in one order however short memory is.
     let scan = Scan {
-        reading: Reading {
-            root,
-            base: scan_root.to_vec(),
-            ignore: None,
-            report_ignored: false,
-            link_targets: true,
-            depth: None,
-            order: Order::Nested,
-            hold: Some(true),
-        },
+        reader: Reader::for_scan(reading, batches, FIRST_BATCH),
         batches,
+        together: DIRECTORIES_TOGETHER,
         starts: directories,
     };
     let scan_started = Instant::now();
@@ -1066,6 +1097,32 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    #[test]
+    fn lookups_that_find_no_descriptor_together_are_repeated() {
+        let io = |code| anyhow::Error::from(std::io::Error::from_raw_os_error(code));
+        let tries: Vec<_> = (0..100)
+            .map(|_| std::sync::atomic::AtomicUsize::new(0))
+            .collect();
+        let items: Vec<usize> = (0..tries.len()).collect();
+        for minimum in [1, usize::MAX] {
+            let found = look_up_together(minimum, &items, |&item| {
+                let tried = tries[item].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match item % 4 {
+                    1 if tried % 2 == 0 => Err(io(libc::EMFILE)),
+                    2 => Err(io(libc::EMFILE)),
+                    3 => Err(io(libc::ENOENT)),
+                    _ => Ok(item),
+                }
+            });
+            for (item, found) in found.enumerate() {
+                assert_eq!(found.ok(), (item % 4 < 2).then_some(item));
+            }
+        }
+        for (item, tries) in tries.into_iter().enumerate() {
+            assert_eq!(tries.into_inner(), 2 * [1, 2, 2, 1][item % 4]);
+        }
+    }
+
     /// The lookups of listed directories hold a descriptor each. When there
     /// are fewer than threads to look them up, the list is still scanned.
     #[test]
@@ -1244,6 +1301,7 @@ mod tests {
                 hold: None,
             },
             Batching::Minimal,
+            SMALL_BATCH,
         );
         // Mix known type hints with `None` (`DT_UNKNOWN` fallback) and verify identical output.
         let hinted = vec![
