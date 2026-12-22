@@ -1128,10 +1128,23 @@ impl Planner<'_> {
                         if selected.contains(ancestor) {
                             related.insert(ancestor);
                             related.insert(rel);
+                            // Nested selected ancestors get their own turn.
+                            break;
                         }
                     }
                 }
                 related
+            }
+
+            fn possible_pair(&self, roots: &[&[u8]]) -> bool {
+                // A window needs two adjacent roots. Already listed parents
+                // and children can rule it out without indexing later chunks.
+                roots.windows(2).any(|pair| {
+                    pair.iter().all(|&root| {
+                        !self.parents.contains_key(root)
+                            && !Self::ancestors(root).any(|a| self.leaves.contains_key(a))
+                    })
+                })
             }
 
             fn stat(
@@ -1488,10 +1501,13 @@ impl Planner<'_> {
                     // Only queue roots known to be independent of the entire
                     // list. A completed ancestor can suppress a child, and a
                     // partial walk can leave that same child to scan later.
-                    let queue_scans = read_ahead && current.subtrees.len() > 1;
+                    let single_chunk = lines.len() <= crate::scan::BATCH;
+                    let queue_scans = read_ahead
+                        && current.subtrees.len() > 1
+                        && (single_chunk || checked_list || state.possible_pair(&current.subtrees));
                     if queue_scans && !checked_list {
                         checked_list = true;
-                        if lines.len() <= crate::scan::BATCH {
+                        if single_chunk {
                             if !disjoint {
                                 overlaps = FilesFromState::overlaps(&selected);
                             }

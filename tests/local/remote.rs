@@ -491,6 +491,52 @@ fn overlapping_pull_list_checks_both_sides_of_chunk_boundaries() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn long_pull_lists_check_for_independent_roots_in_each_chunk() {
+    for (first, last, expected) in [
+        ("a\nb\n", "c\nd\n", "2\n2\n"),
+        // Both parents have listed children. The next chunk still has
+        // an independent pair and needs to check for later overlaps.
+        ("x\ny\nx/file\ny/file\n", "a\nb\n", "2\n"),
+        // The completed tree suppresses tree/sub. The separate x and
+        // x/sub overlap keeps this chunk on the per-root walk path.
+        ("tree\n", "a\nb\ntree/sub\nc\nd\nx\nx/sub\n", "2\n2\n"),
+    ] {
+        let t = Tmp::new();
+        for dir in ["a", "b", "c", "d", "x", "x/sub", "y", "tree/sub"] {
+            write(&t.path(&format!("src/{dir}/file")), dir.as_bytes());
+        }
+        let pad = first.lines().next().unwrap();
+        let padding = format!("{pad}\n").repeat(4096 - first.lines().count());
+        write(
+            &t.path("list"),
+            format!("{first}{padding}{last}").as_bytes(),
+        );
+        let out = confinement_remote_command(&t, false)
+            .args(["-rt", "--files-from", &t.s("list")])
+            .arg(format!("fake:{}/", t.s("src")))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), expected);
+        for dir in ["a", "b", "c", "d", "x", "x/sub", "y", "tree/sub"] {
+            let selected = first
+                .lines()
+                .chain(last.lines())
+                .any(|root| Path::new(dir).starts_with(root));
+            let path = t.path(&format!("dst/{dir}/file"));
+            if selected {
+                assert_eq!(read(&path), dir.as_bytes());
+            } else {
+                assert!(!path.exists());
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn overlapping_pull_list_preserves_a_child_in_a_later_chunk_after_a_warning() {
     let list = format!(
         "one\ntwo\nparent\n{}parent/child\nthree\nfour\n",
