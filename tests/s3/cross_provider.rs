@@ -1212,7 +1212,7 @@ fn variables_configure_a_streaming_copy_between_two_services() {
     let output = copy(&[]);
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(
-        output_text(&output).contains("0 files, 0 B transferred, 3 unchanged"),
+        output_text(&output).contains("Up to date") && output_text(&output).contains("4 matched"),
         "{}",
         output_text(&output)
     );
@@ -1555,6 +1555,11 @@ fn failed_parts_abort_the_upload_and_changed_sources_are_detected() {
     destination.faults.lock().unwrap().fail_part = Some(2);
     let output = copy();
     assert!(!output.status.success(), "{}", output_text(&output));
+    let summary = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        summary.contains("Copy incomplete") && !summary.contains("Copied "),
+        "{summary}"
+    );
     assert!(
         output_text(&output).contains("injected part failure"),
         "{}",

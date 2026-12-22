@@ -503,7 +503,7 @@ impl Engine {
                         .await?
                         .is_some()
                     {
-                        bail!("S3 selector requires a prefix but an object exists at {key:?}");
+                        return Err(report::ObjectAtPrefix(key).into());
                     }
                     None
                 } else {
@@ -525,6 +525,9 @@ impl Engine {
             .collect()
             .await;
         let selectors = resolved.into_iter().collect::<Result<Vec<_>>>()?;
+        if matches!(selectors.as_slice(), [only] if only.exact.is_none()) {
+            self.display().directory.store(true, Relaxed);
+        }
         let single_object = match selectors.as_slice() {
             [] => None,
             [only] => Some(

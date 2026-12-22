@@ -160,7 +160,48 @@ fn configure_at(mut command: Command, path: &str) -> Command {
         .after_long_help(details)
 }
 
-/// Presentation metadata references parser IDs, never a separate option list.
+// The examples and their effects fit together on a typical terminal. Keep
+// the complete, grouped option reference in clap's long help.
+const COPY_HELP: &str = "\
+Local copies need --into or --as. A trailing slash
+does not change placement. Directories copy recursively.
+  syq cp project --into backup -nv        → backup/project
+  syq cp --srcs-in project --into backup  → contents only
+  syq cp report.txt --as final.txt        → final.txt
+  syq cp project --to nas --into backup
+  syq cp --from nas backup/project --into restore
+
+  -n, --dry-run     Preview. Remote setup may install syq.
+  -v, --verbose     List paths. Try -nv to see the plan.
+  --results FILE    New NDJSON file even in a preview.
+  --compare hash    Check contents. Default is size + mtime.
+  --if-exists keep  Skip existing files. Default is update.
+  --ignore PATTERN  Skip matches. See also --ignore-from.
+  --where EXPR      Filter files, keeping directories.
+  --prune           Delete extras after a successful copy.
+  --max-delete N    Block all pruning above N removals.
+  --follow-src      Follow symlinks in source paths.
+  --no-progress     Hide the progress bar.
+
+Rerun a normal copy to resume. More in syq cp --help-all.";
+
+const MOVE_HELP: &str = "\
+Local moves need --into or --as. Preview with -nv.
+  syq mv project --into backup -nv        → backup/project
+  syq mv report.txt --as final.txt        → final.txt
+  syq mv project --to nas --into backup
+
+On one local filesystem, syq renames each source if its
+destination is absent. Otherwise it copies first and
+removes sources only after the whole copy succeeds.
+By default, syq updates files whose contents differ.
+
+  -n, --dry-run      Preview. Remote setup may install syq.
+  -v, --verbose      List paths.
+  --if-exists error  Refuse an existing file.
+
+All options and examples: syq mv --help-all";
+
 /// Unclassified public options remain visible in the complete reference.
 pub(crate) fn filesystem(command: Command) -> Command {
     // `syq mv` takes the copy options, so it shares their presentation.
@@ -316,7 +357,21 @@ pub(crate) fn filesystem(command: Command) -> Command {
     } else {
         command
     };
-    configure(command)
+    let command = configure(command);
+    match command.get_name() {
+        "syq cp" | "syq mv" => {
+            let guide = if command.get_name() == "syq cp" {
+                COPY_HELP
+            } else {
+                MOVE_HELP
+            };
+            command
+                .about(None::<&'static str>)
+                .mut_args(|arg| arg.hide_short_help(true))
+                .after_help(guide)
+        }
+        _ => command,
+    }
 }
 
 /// `syq rm` shares the copy selection options; this is what they mean there.
@@ -414,7 +469,7 @@ pub(crate) fn root() -> Command {
     configure(Command::new("syq")
         .about("Copy files and directories locally, over SSH, or with S3")
         .override_usage("syq [--version-is EXPR] [--use-version VERSION] <COMMAND> [OPTIONS]\n       syq --self-update")
-        .before_help("Examples:\n  syq cp photos --into backup\n  syq cp --srcs-in photos --to nas --into /backup/photos\n  syq map photos --as archive/photos")
+        .before_help("Examples:\n  syq cp project --into backup -nv\n  syq cp project --into backup\n  syq ls -l backup/project\n  syq diff project --into backup --compare hash\n  syq cp project --to nas --into backup\n  syq rsync -avhn project/ backup/")
         .arg(Arg::new("version").short('V').long("version").action(ArgAction::Version).help("Print version"))
         .version(crate::identity::version())
         .arg(Arg::new("version_is").long("version-is").value_name("EXPR")

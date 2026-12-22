@@ -1,10 +1,15 @@
 # syq ssh
 
-Open a shell or run a command on a server:
+Open a shell on a server.
 
 ```sh
 syq ssh user@hostB
-syq ssh --auth-from @laptop hostB -- hostname
+```
+
+To run one command, put `--` between the server and the command.
+
+```sh
+syq ssh user@hostB -- pwd
 ```
 
 <a id="account-access-requires-approval"></a>

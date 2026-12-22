@@ -402,6 +402,175 @@ fn cli_refuses_invalid_and_non_destination_s3_directory_markers() {
 }
 
 #[test]
+fn object_progress_includes_links_and_markers_without_changing_file_results() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let store = MemoryStore::start(&[]);
+    std::fs::create_dir(root.join("offer")).unwrap();
+    std::fs::write(root.join("offer/data"), b"hello").unwrap();
+    std::os::unix::fs::symlink("data", root.join("offer/alias")).unwrap();
+    let copy = |extra: &[&str]| {
+        let out = store
+            .command(root)
+            .args(["offer", "--to", "s3://bucket/data", "--progress"])
+            .args(extra)
+            .capture_output()
+            .unwrap();
+        let text = output_text(&out);
+        assert!(out.status.success(), "{text}");
+        assert!(
+            text.contains("100%") && text.contains("objects 3/3"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("9 B/5 B") && !text.contains("files 1/3"),
+            "{text}"
+        );
+        text
+    };
+    let plan = copy(&["-nv"]);
+    assert!(
+        plan.contains("Would upload 3 objects (9 B) → s3://bucket/data/offer/"),
+        "{plan}"
+    );
+    assert!(plan.contains("bucket existence and write access"), "{plan}");
+    assert!(
+        plan.contains("would copy offer/alias → s3://bucket/data/offer/alias"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("transferred") && !plan.contains("B/s"),
+        "{plan}"
+    );
+    assert!(store.keys("bucket").is_empty());
+    let live = copy(&["--results", "results.jsonl"]);
+    assert!(
+        live.contains("Uploaded 3 objects (9 B) → s3://bucket/data/offer/"),
+        "{live}"
+    );
+    let records = parsed_results(root);
+    // v0.12.0's progress fields count regular files and their planned
+    // bytes separately from the logical object counts shown to humans.
+    let progress = records.iter().rfind(|r| r["type"] == "progress").unwrap();
+    assert_eq!(progress["files_done"], 1);
+    assert_eq!(progress["files_total"], 3);
+    assert_eq!(progress["bytes_done"], 9);
+    assert_eq!(progress["bytes_total"], 5);
+    let result = records.last().unwrap();
+    assert_eq!(result["files_transferred"], 1);
+    assert_eq!(result["symlinks_created"], 1);
+    assert_eq!(result["directories_created"], 1);
+    assert_eq!(result["bytes_transferred"], 9);
+    let again = copy(&[]);
+    assert!(
+        again.contains("Up to date · s3://bucket/data/offer/ · 3 matched"),
+        "{again}"
+    );
+    assert!(!again.contains("0 B/s"), "{again}");
+    assert_eq!(store.puts.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn s3_prefix_and_exact_placements_show_the_final_name_and_skip_reason() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path();
+    let store = MemoryStore::start(&[]);
+    std::fs::write(root.join("data"), b"hello").unwrap();
+    let preview = store.cp(root, &["data", "--to", "s3://bucket/file.txt", "-nv"]);
+    let text = output_text(&preview);
+    assert!(preview.status.success(), "{text}");
+    assert!(
+        text.contains("Would upload 1 object (5 B) → s3://bucket/file.txt/data"),
+        "{text}"
+    );
+    assert!(text.contains("--to s3://bucket --as file.txt"), "{text}");
+    let explicit = store.cp(
+        root,
+        &["data", "--to", "s3://bucket", "--into", "file.txt", "-nv"],
+    );
+    let text = output_text(&explicit);
+    assert!(explicit.status.success(), "{text}");
+    assert!(text.contains("s3://bucket/file.txt/data"), "{text}");
+    assert!(!text.contains("uses a prefix"), "{text}");
+    let upload = store.cp(root, &["data", "--to", "s3://bucket", "--as", "file.txt"]);
+    assert!(upload.status.success(), "{}", output_text(&upload));
+    assert!(output_text(&upload).contains("Uploaded 1 object (5 B) → s3://bucket/file.txt\n"));
+    let kept = store.cp(
+        root,
+        &[
+            "data",
+            "--to",
+            "s3://bucket",
+            "--as",
+            "file.txt",
+            "--if-exists=keep",
+            "-v",
+        ],
+    );
+    let text = output_text(&kept);
+    assert!(
+        kept.status.success()
+            && text.contains("skip s3://bucket/file.txt · destination already exists"),
+        "{text}"
+    );
+    assert!(!text.contains("Up to date"), "{text}");
+    let invalid = store.cp(
+        root,
+        &["--from", "s3://bucket/file.txt", "--into", "out", "-n"],
+    );
+    let text = output_text(&invalid);
+    assert!(
+        !invalid.status.success() && text.contains("use --from s3://bucket file.txt"),
+        "{text}"
+    );
+    assert!(text.contains("Preview incomplete · 1 error"), "{text}");
+    let valid = store.cp(
+        root,
+        &["--from", "s3://bucket", "file.txt", "--into", "out", "-nv"],
+    );
+    let text = output_text(&valid);
+    assert!(valid.status.success(), "{text}");
+    assert!(
+        text.contains("Would download 1 object (5 B) → out/file.txt"),
+        "{text}"
+    );
+    assert!(!root.join("out").exists());
+}
+
+#[test]
+fn s3_prune_preview_shows_the_order_and_names_blocked_keys() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = MemoryStore::start(&[("bucket", "prefix/extra", b"", &[])]);
+    std::fs::create_dir(temp.path().join("source")).unwrap();
+    for (flags, phrase) in [
+        (
+            &["--prune-before"][..],
+            "1 deletion planned before copying. A later failure",
+        ),
+        (&["--prune"], "1 deletion planned after a successful copy"),
+        (
+            &["--prune", "--max-delete=0"],
+            "would delete s3://bucket/prefix/extra · blocked",
+        ),
+    ] {
+        let out = store
+            .command(temp.path())
+            .args(["--srcs-in", "source", "--to", "s3://bucket/prefix", "-nv"])
+            .args(flags)
+            .capture_output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if flags.len() == 1 { 0 } else { 25 }),
+            "{}",
+            output_text(&out)
+        );
+        assert!(output_text(&out).contains(phrase), "{}", output_text(&out));
+    }
+    assert_eq!(store.keys("bucket").len(), 1);
+}
+
+#[test]
 fn local_to_s3_directory_markers_all_empty_and_none() {
     let temp = crate::test_support::tempdir().unwrap();
     let src = temp.path().join("src");

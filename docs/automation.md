@@ -1,16 +1,20 @@
 # Automation results
 
-To drive syq from a script, have `syq cp`, `syq rm`, or `syq clean-partials`
-write a stream of JSON records alongside their human output:
+For `syq cp`, `syq rm` and `syq clean-partials`, use `--results FILE` to
+write JSON records alongside the human output. Choose a fresh filename
+for each run, even for a preview.
 
 ```sh
-syq cp --srcs-in project --into backup --results copy.ndjson
-syq rm --src-dir old-output --results removal.ndjson
+syq cp project --into backup -nv --results copy.ndjson
 ```
 
 Each line is one JSON record. **Require a final `result` record before trusting
 completion.** EOF without one means the outcome is unknown, even if no error
 record appeared.
+
+For listings and comparisons, use `--json`. [`ls` and `find`](commands/find.md#output)
+write paths as UTF-8 strings. [`diff`](commands/diff.md) and the results
+stream use [tagged paths](#record-envelope) that can also hold raw bytes.
 
 The [JSON Schema](https://github.com/greaber/syq/blob/master/schemas/automation.schema.json)
 gives exact field shapes, and the
@@ -23,12 +27,15 @@ pending-request, and permission commands print.
 
 ## Writing results
 
-`--results FILE` creates a new file and refuses an existing one, so use a new
-name for each run and keep it outside the trees being copied or removed. For a
-pipe or another open descriptor above 2, use `--results-fd N`:
+`--results FILE` refuses an existing file. Keep it outside the trees being
+copied or removed. `--results=-` creates a file literally named `-`.
+
+Use `--results-fd N` with an open descriptor above 2. To send JSON to a
+pipeline, have the shell copy stdout to descriptor 3 before redirecting
+human output to stderr.
 
 ```sh
-syq cp project --into backup --results-fd 3 3>copy.ndjson
+syq cp project --into backup --results-fd 3 3>&1 1>&2
 ```
 
 Syq follows a symlink in the `--results` path only with `--follow`. Human

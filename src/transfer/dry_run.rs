@@ -9,6 +9,8 @@ pub(super) struct DryRunMapping {
 /// replacements overlap the primary categories; all others are disjoint.
 #[derive(Default)]
 pub(super) struct DryRunChanges {
+    /// The destination directory itself is outside per-entry result counts.
+    pub(super) new_root: Option<String>,
     pub(super) regular_files: u64,
     pub(super) directories: std::collections::HashSet<PathBytes>,
     /// Planned directory creations in plan order, traced only after the
@@ -28,13 +30,14 @@ pub(super) struct DryRunChanges {
 }
 
 impl DryRunChanges {
-    pub(super) fn summary(&self) -> String {
+    fn summary(&self, deletions: u64) -> String {
         let mut categories = Vec::new();
         for (n, singular, plural) in [
             (self.regular_files, "regular file", "regular files"),
             (self.directories.len() as u64, "directory", "directories"),
             (self.symlinks, "symlink", "symlinks"),
             (self.specials, "special file", "special files"),
+            (deletions, "deletion", "deletions"),
             (
                 self.metadata_files + self.metadata_directories.len() as u64,
                 "metadata-only entry",
@@ -45,9 +48,6 @@ impl DryRunChanges {
                 categories.push(count_label(n, singular, plural));
             }
         }
-        if categories.is_empty() {
-            return "none".to_string();
-        }
         if self.type_replacements > 0 {
             categories.push(format!(
                 "{} among them",
@@ -57,6 +57,9 @@ impl DryRunChanges {
                     "type replacements"
                 )
             ));
+        }
+        if let Some(root) = &self.new_root {
+            categories.push(format!("create destination directory {root}"));
         }
         categories.join("; ")
     }
@@ -94,8 +97,8 @@ pub(super) fn deletion_summary(
         DeletePlan::Planned(n) => {
             if let Some(limit) = max.filter(|limit| n > *limit) {
                 format!(
-                    ", {} planned for deletion (blocked by {})",
-                    commas(n),
+                    ", {} blocked by {}, nothing deleted",
+                    count_label(n, "deletion", "deletions"),
                     deletion_limit_label(limit, from_approver)
                 )
             } else {
@@ -104,6 +107,32 @@ pub(super) fn deletion_summary(
         }
         DeletePlan::Skipped(reason) => format!(", deletions skipped ({reason})"),
     }
+}
+
+/// A quick match can coexist with a hash comparison when the error policy
+/// checks same-size files whose timestamps differ. Count the checks made.
+pub(super) fn match_basis(opts: &Opts, progress: &Progress, matched: u64) -> String {
+    let quick_check = if opts.size_only {
+        "size only"
+    } else {
+        "size and modification time"
+    };
+    let hashes = progress.hash_matches.load(Relaxed);
+    let linked = progress.linked_matches.load(Relaxed);
+    let mut checks = Vec::new();
+    for (count, check) in [
+        (matched - hashes - linked, quick_check),
+        (hashes, "hash"),
+        (linked, "hard link"),
+    ] {
+        if count == matched {
+            return format!("by {check}");
+        }
+        if count > 0 {
+            checks.push(format!("{} by {check}", commas(count)));
+        }
+    }
+    format!("({})", checks.join(", "))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,35 +158,62 @@ pub(super) fn print_dry_run_summary(
             mapping.semantics
         );
     }
-    crate::output::human_stdout!("  changes: {}", changes.summary());
+    let summary = changes.summary(progress.deletions_completed.load(Relaxed));
+    if !summary.is_empty() {
+        crate::output::human_stdout!("  changes: {summary}");
+    } else if progress.errors.load(Relaxed) == 0 && progress.deletions_blocked.load(Relaxed) == 0 {
+        crate::output::human_stdout!("  changes: none");
+    }
 
     match deletes {
-        DeletePlan::Disabled => crate::output::human_stdout!("  deletions: disabled"),
+        DeletePlan::Disabled => crate::output::human_stdout!("  destination pruning: disabled"),
         DeletePlan::Planned(n) => {
             if let Some(limit) = opts.max_delete.filter(|limit| n > *limit) {
                 crate::output::human_stdout!(
-                    "  deletions: {} planned; blocked by {}",
+                    "  destination deletions: {} planned; blocked by {}",
                     count_label(n, "entry", "entries"),
                     deletion_limit_label(limit, opts.max_delete_from_approver)
                 );
+            } else if args.copy_policy.prune_before {
+                if n == 0 {
+                    crate::output::human_stdout!(
+                        "  destination deletions: none planned before copying"
+                    );
+                } else {
+                    crate::output::human_stdout!(
+                        "  destination deletions: Will delete {} before copying. A later failure will leave {} deleted.",
+                        count_label(n, "entry", "entries"),
+                        if n == 1 { "it" } else { "them" }
+                    );
+                }
             } else {
                 crate::output::human_stdout!(
-                    "  deletions: {} planned after a successful copy",
+                    "  destination deletions: {} planned after a successful copy",
                     count_label(n, "entry", "entries")
                 );
             }
         }
         DeletePlan::Skipped(reason) => {
-            crate::output::human_stdout!("  deletions: skipped ({reason})")
+            crate::output::human_stdout!("  destination deletions: skipped ({reason})")
         }
     }
-    crate::output::human_stdout!(
-        "  logical data: {} in {} needing content work (upper bound); {} in {} with unchanged content",
-        human(progress.bytes_total.load(Relaxed)),
-        count_label(progress.files_total.load(Relaxed), "file", "files"),
-        human(progress.bytes_unchanged.load(Relaxed)),
-        count_label(progress.files_unchanged.load(Relaxed), "file", "files")
+    // Queued comparisons can fail or refuse a file. Only settled plans
+    // count as work, as in the terminal record.
+    let mut logical = format!(
+        "{} in {} needing content work (upper bound)",
+        human(progress.bytes_done.load(Relaxed)),
+        count_label(changes.regular_files, "file", "files")
     );
+    let matched = progress.files_unchanged.load(Relaxed);
+    if matched > 0 {
+        logical.push_str(&format!(
+            "; {} in {} matched {}",
+            human(progress.bytes_unchanged.load(Relaxed)),
+            count_label(matched, "file", "files"),
+            match_basis(opts, progress, matched)
+        ));
+    }
+    crate::output::human_stdout!("  logical data: {logical}");
     if let Some(summary) = opts
         .inplace_update
         .then(|| in_place_refusal_summary(&progress.in_place_refusals.counts(), true))
@@ -166,18 +222,17 @@ pub(super) fn print_dry_run_summary(
         crate::output::human_stdout!("  in place: {summary}");
     }
     if let Some(capacity) = capacity {
+        let objects = count_label(
+            capacity.objects,
+            "destination object",
+            "destination objects",
+        );
         let inode_detail = capacity.available_inodes.map_or_else(
-            || {
-                format!(
-                    "{} destination objects; free inode count unavailable",
-                    commas(capacity.objects)
-                )
-            },
+            || format!("{objects}; free inode count unavailable"),
             |available| {
                 format!(
-                    "{} destination objects; {} inodes available",
-                    commas(capacity.objects),
-                    commas(available)
+                    "{objects}; {} available",
+                    count_label(available, "inode", "inodes")
                 )
             },
         );
@@ -242,11 +297,11 @@ mod tests {
         let plan = DeletePlan::Planned(5);
         assert_eq!(
             deletion_summary(plan, 0, Some(3), false),
-            ", 5 planned for deletion (blocked by --max-delete 3)"
+            ", 5 deletions blocked by --max-delete 3, nothing deleted"
         );
         assert_eq!(
             deletion_summary(plan, 0, Some(3), true),
-            ", 5 planned for deletion (blocked by the approving machine's limit of 3)"
+            ", 5 deletions blocked by the approving machine's limit of 3, nothing deleted"
         );
         assert_eq!(deletion_summary(plan, 5, Some(9), true), ", 5 deleted");
     }

@@ -14,10 +14,8 @@ pub(crate) struct SourceSelector {
 impl SourceSelector {
     /// Pin the source base once. `outer_root`, when set, confines the base
     /// itself beneath that directory. Without `needs_base` (every selector is
-    /// absolute and the base is not confined) nothing is resolved. `label`
-    /// names the base in errors.
+    /// absolute and the base is not confined) nothing is resolved.
     pub(crate) fn new(
-        label: &str,
         base: &SourceRootBase,
         outer_root: Option<&[u8]>,
         symlink_policy: OperatorSymlinkPolicy,
@@ -25,12 +23,13 @@ impl SourceSelector {
     ) -> Result<Self> {
         let resolver = if needs_base || base.confined {
             let base_path = resolve(base.path.as_deref().unwrap_or(b"."));
+            let label = || source_base_label(base.path.as_deref(), base.confined);
             let mut base_hops = Vec::new();
             let directory = |pinned: Result<PinnedPath>| -> Result<_> {
-                match pinned.with_context(|| format!("resolve {label} {}", base_path.display()))? {
+                match pinned.map_err(path_lookup_error).with_context(label)? {
                     PinnedPath::Directory(directory) => Ok(directory.into_parts().0),
                     PinnedPath::Leaf(_) | PinnedPath::OpenFile(_) => {
-                        bail!("{label} {} is not a directory", base_path.display())
+                        bail!("{} is not a directory", label())
                     }
                     PinnedPath::Missing(_) => {
                         unreachable!("source base resolution requires an existing directory")
@@ -47,9 +46,9 @@ impl SourceSelector {
                 ))?,
                 Some(outer) => {
                     let outer = Path::new(OsStr::from_bytes(outer));
-                    let inside = base_path.strip_prefix(outer).with_context(|| {
-                        format!("{label} {} is outside its root", base_path.display())
-                    })?;
+                    let inside = base_path
+                        .strip_prefix(outer)
+                        .with_context(|| format!("{} is outside its root", label()))?;
                     let outer_directory = directory(OperatorResolver::resolve_process(
                         outer.as_os_str().as_bytes(),
                         OperatorSymlinkPolicy::Refuse,
@@ -124,7 +123,7 @@ impl SourceSelector {
                     &mut hops,
                 )
         };
-        pinned.with_context(context)
+        pinned.map_err(path_lookup_error).with_context(context)
     }
 }
 
@@ -150,14 +149,16 @@ pub(crate) fn resolve_source_selections(
         })
         .collect::<Result<Vec<_>>>()?;
     let needs_base = paths.iter().any(|path| !path.is_absolute());
-    let selector =
-        SourceSelector::new("source base", base, outer_root, symlink_policy, needs_base)?;
+    let selector = SourceSelector::new(base, outer_root, symlink_policy, needs_base)?;
     Ok(selections
         .iter()
         .zip(paths)
         .map(|(selection, path)| {
             selector.resolve(&path, selection.follow_root, || {
-                format!("resolve source selection {}", path.display())
+                if crate::output::debug() {
+                    return format!("resolve source selection {}", path.display());
+                }
+                source_path_label(base.path.as_deref(), &selection.path, &path)
             })
         })
         .collect())

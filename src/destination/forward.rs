@@ -536,14 +536,19 @@ impl Account {
 
     /// A dry run never sets up or updates restricted copying.
     pub(super) fn ready_for_dry_run(&self) -> Result<()> {
-        let account = self.label();
+        let account = crate::cli::endpoint_label(
+            Some(&self.policy.login_user),
+            &self.endpoint.host,
+            self.endpoint.port,
+        );
         match self.enrollment {
             crate::restricted::EnrollmentState::Ready => Ok(()),
-            crate::restricted::EnrollmentState::Missing => bail!(
-                "a dry run does not set up restricted copying on {account}; the first real copy does, or run `syq receiver enroll {account}` on the receiving machine"
-            ),
+            crate::restricted::EnrollmentState::Missing => {
+                Err(crate::restricted::preview_setup_error(&account, true))
+            }
             crate::restricted::EnrollmentState::Outdated => bail!(
-                "a dry run does not update syq on {account} for this machine's build; the next real copy does, or run `syq receiver enroll {account}` on the receiving machine"
+                "a dry run does not update syq on {account} for this machine's build. The next real copy updates it. To update it before previewing, run `syq receiver enroll {}` on the machine approving this copy.",
+                shell_words::quote(&account)
             ),
         }
     }

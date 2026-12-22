@@ -8,14 +8,16 @@ syq cp --srcs-in project --to server --into backup --dry-run -v
 ```
 
 Put the source options (`--from`, `-C` or `--root`, `--src-fd`, selectors,
-and `--mapping`) before `--to` and the placement option. In scripts,
-`SYQ_CP_OPTIONS` adds arguments; see [environment variables](../environment.md).
+and `--mapping`) before `--to` and the placement option. For a name that
+starts with a dash, use `./-receipt` or `--src=-receipt`.
+
+In scripts, use [`--results FILE`](../automation.md#writing-results) with a
+fresh filename for JSON records. `SYQ_CP_OPTIONS` adds arguments through
+the [environment](../environment.md).
 
 <!-- CLI: cp -->
 ```text
-syq cp [OPTIONS] SOURCE... [PLACEMENT]
-syq cp [OPTIONS] --src-fd FD --as PATH
-syq cp [OPTIONS] SOURCE --as-fd FD
+syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 ```
 
 <a id="sources-and-selection"></a>
@@ -150,7 +152,7 @@ syq cp [OPTIONS] SOURCE --as-fd FD
 
 | Argument / option | Meaning |
 |---|---|
-| `--results <FILE>` | Write the machine-readable NDJSON result stream to FILE (created fresh; an existing file is refused) |
+| `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
 | `--results-fd <FD>` | Write the result stream to an inherited file descriptor the caller opened (e.g. `--results-fd 3 3>run.ndjson`); must be above 2 |
 | `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
 | `-v, --verbose...` | List files with -v; show connection details with -vv |
@@ -190,9 +192,10 @@ see [existing-file policies](../copy-files.md#choose-which-existing-files-to-upd
 and, before retrying a failed copy,
 [resuming a copy](../copy-files.md#resume-an-interrupted-copy).
 
-`error-if-different` compares the contents of a file whose time differs before
-rejecting it; between S3 buckets it compares metadata instead (see
-[Copies between S3 buckets](../object-storage.md#copies-between-s3-buckets)).
+`error-if-different` uses the selected comparison. By default, matching size
+and modification time suffice. When only the time differs, syq compares
+contents before rejecting the file. [Between S3 buckets](../object-storage.md#copies-between-s3-buckets)
+it uses stored metadata.
 A file rejected for its contents keeps its metadata too.
 
 `--in-place` cannot be combined with `--if-exists=keep` or `update-if-older`,

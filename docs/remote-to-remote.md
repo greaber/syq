@@ -57,21 +57,28 @@ key can only start syq's receiver, and installs syq in `~/.local/lib/syq`.
 After that, your machine signs each copy with the key you log in with, and
 hostB checks the signature before writing anything.
 
-To set up hostB ahead of time, including before a dry run:
+A preview won't add that restricted key. If syq says restricted copying
+isn't set up, enroll the destination account first, using the same SSH
+name you'll give to `--to`.
 
 ```sh
 syq receiver enroll hostB
-syq cp --dry-run -v --from hostA --srcs-in data --to hostB --into /archive
 ```
 
-Inspect or remove this access with:
+Then preview the copy.
+
+```sh
+syq cp -nv --from hostA --srcs-in big --to hostB --into big
+```
+
+List your enrollments to see their IDs.
 
 ```sh
 syq receiver list
-syq receiver revoke ID
 ```
 
-Use the ID from `list`. Revoking stops active copies for that enrollment and
+To remove one, use `syq receiver revoke ID` with the ID from `list`.
+Revoking stops active copies for that enrollment and
 removes its access; completed writes remain. See
 [Enrollment](remote-reference.md#enrollment) for which keys can sign and what
 to do when you change keys.
@@ -116,8 +123,8 @@ syq cp --coordinate-at local --from hostA --srcs-in data --to hostB --into /arch
 This sends the data through your machine, using its bandwidth and your usual
 SSH logins to both servers.
 
-Other ways to authenticate use credentials kept on a server, an SSH agent
-restricted to the destination, or full agent forwarding. Each grants different
-authority; see the [Remote copy reference](remote-reference.md) before
-choosing one. That page also covers detached copies, results from the
-destination, and limits on direct copies.
+Changing authentication changes what hostA can do. For example,
+`--peer-auth broker` gives it full access to your hostB account instead of
+permission for this copy alone. See [Other authentication modes](remote-reference.md#other-authentication-modes)
+before choosing one. The [Remote copy reference](remote-reference.md) also
+covers detached copies, results from the destination and limits on direct copies.

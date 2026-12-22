@@ -377,7 +377,10 @@ fn refusals_stop_a_copy_that_nothing_has_accepted() {
     }
     // Once an object has been copied or found unchanged, a refusal is that
     // object's alone.
-    for accepted in [Ok(Some(1)), Ok(None)] {
+    for accepted in [
+        Ok(Outcome::Copied(1)),
+        Ok(Outcome::Matched(MatchBasis::Object)),
+    ] {
         let refusals = Refusals::default();
         for _ in 0..REFUSALS / 2 {
             refusals.answered(&coded("InvalidAccessKeyId")).unwrap();

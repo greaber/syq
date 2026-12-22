@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
 
             print('case: a dry run from a server changes nothing in the bucket', flush=True)
             result = syq([*upload, '--dry-run'])
-            assert 'Would copy 2 files' in result.stdout, result
+            assert 'Would upload 3 objects' in result.stdout, result
             assert not checks.listing()
 
             print('case: upload from a server with requests the runner signs', flush=True)
@@ -122,7 +122,7 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
                 ('ssh', 'source'), ('s3', 's3://' + BUCKET)}, records[0]
             assert records[-1]['type'] == 'result' and records[-1]['status'] == 'success', records[-1]
             assert records[-1]['files_transferred'] == 2, records[-1]
-            assert 'Copied 0 files' in syq(upload).stdout, 'a second run copied again'
+            assert 'Up to date' in syq(upload).stdout, 'a second run copied again'
 
             print('case: download to a server with requests the runner signs', flush=True)
             syq(['--from', 's3://' + BUCKET, '--srcs-in', prefix + '/dataset', '--to', 'source',

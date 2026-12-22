@@ -602,6 +602,8 @@ fn pipeline_worker(
     streaming: bool,
 ) -> Worker {
     let opts = Arc::new(Opts {
+        source_base: None,
+        source_host: None,
         local_copy_fd_budget: true,
         local_range_workers: Default::default(),
         capacity: Default::default(),
@@ -649,6 +651,7 @@ fn pipeline_worker(
         allow_sequential_nfs_fallback: false,
         src_remote: false,
         dst_remote: true,
+        destination_host: None,
         restricted_source: false,
         restricted_receiver: false,
         own_links: false,
@@ -1217,7 +1220,7 @@ fn only_the_worker_gives_its_own_login_the_workers_telemetry_actor() {
 
 #[test]
 fn roots_inside_matches_comparing_every_root() {
-    let mut roots: Vec<(PathBytes, ())> = [
+    let mut roots: Vec<PathBytes> = [
         "dst",
         "dst/a",
         "dst/a",
@@ -1230,7 +1233,7 @@ fn roots_inside_matches_comparing_every_root() {
         "/x",
     ]
     .into_iter()
-    .map(|path| (path.as_bytes().to_vec(), ()))
+    .map(|path| path.as_bytes().to_vec())
     .collect();
     roots.sort();
     for root in [
@@ -1246,8 +1249,8 @@ fn roots_inside_matches_comparing_every_root() {
         let root = root.as_bytes();
         let compared: Vec<_> = roots
             .iter()
-            .filter(|(path, _)| path != root && path_is_inside(path, root))
-            .map(|(path, _)| path.clone())
+            .filter(|path| path.as_slice() != root && path_is_inside(path, root))
+            .cloned()
             .collect();
         assert_eq!(roots_inside(&roots, root), compared, "{root:?}");
     }
@@ -11143,6 +11146,57 @@ fn summary_record(
 }
 
 #[test]
+fn terminal_copy_summary_distinguishes_changes_from_checks_and_skips() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let worker = pipeline_worker(&sched, &unused, &unused, true);
+    let p = &worker.progress;
+    let describe = |record: &crate::results::ResultRecord| {
+        summary::describe(
+            record,
+            Some(&summary::Details {
+                progress: p,
+                opts: &worker.opts,
+                target: "little.txt".into(),
+                container: None,
+            }),
+            0.008,
+            "",
+            "",
+            true,
+        )
+    };
+    assert_eq!(
+        describe(&summary_record(1, 6, 0, 0)),
+        "copied 1 file (6 B) → little.txt"
+    );
+    let checked = summary_record(0, 0, 1, 6);
+    assert_eq!(
+        describe(&checked),
+        "up to date · 1 file matched by size and modification time → little.txt"
+    );
+    p.metadata_updates.store(1, Relaxed);
+    let repaired = describe(&checked);
+    assert!(
+        repaired.starts_with("updated metadata on 1 entry"),
+        "{repaired}"
+    );
+    assert!(!repaired.contains("up to date"), "{repaired}");
+    p.metadata_updates.store(0, Relaxed);
+    let mut skipped = summary_record(0, 0, 0, 0);
+    skipped.files_excluded = 1;
+    p.kept_existing.store(1, Relaxed);
+    assert_eq!(describe(&skipped), "1 existing entry kept → little.txt");
+    p.kept_existing.store(0, Relaxed);
+    p.filtered.store(1, Relaxed);
+    assert_eq!(describe(&skipped), "1 entry filtered out → little.txt");
+    p.filtered.store(0, Relaxed);
+    let mut link = summary_record(0, 0, 0, 0);
+    link.symlinks_created = 1;
+    assert_eq!(describe(&link), "1 symlink created → little.txt");
+}
+
+#[test]
 fn the_summary_shows_reused_data_with_transferred_files_not_as_unchanged() {
     const MIB: u64 = 1 << 20;
     // A retry that reused 120 MiB inside the files it finished.
@@ -11166,12 +11220,12 @@ fn the_summary_shows_reused_data_with_transferred_files_not_as_unchanged() {
     let both = summary_record(1, MIB, 2, 10 * MIB);
     assert_eq!(
         transfer_summary_counts(&both, Some(2 * MIB), ""),
-        "transferred 1 files (1.00 MiB, plus 2.00 MiB reused), 8.00 MiB unchanged (2 files)"
+        "transferred 1 file (1.00 MiB, plus 2.00 MiB reused), 8.00 MiB unchanged (2 files)"
     );
     // The results alone cannot split them.
     assert_eq!(
         transfer_summary_counts(&both, None, ""),
-        "transferred 1 files (1.00 MiB), 10.0 MiB unchanged or reused (2 files unchanged)"
+        "transferred 1 file (1.00 MiB), 10.0 MiB unchanged or reused (2 files unchanged)"
     );
 }
 
@@ -11214,7 +11268,7 @@ fn a_copy_to_a_receiving_machine_says_where_its_files_are() {
     dst.path = b"/home/alice/new\nline\x1b[2J".to_vec();
     assert_eq!(
         received_at(&args, &dst, true),
-        " into @laptop:/home/alice/new\\nline\\u{1b}[2J"
+        " into @laptop:\"/home/alice/new\\nline\\u{1b}[2J\""
     );
     // A copy from a receiving machine comes here; its command names where.
     let mut here = dst.clone();

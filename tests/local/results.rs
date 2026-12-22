@@ -1302,13 +1302,18 @@ fn native_results_arrive_from_a_remote_coordinator() {
     write(&t.path("src").join(forged), b"x");
     let out = remote_results_copy(&t, &rsh, &[]);
     assert_output_ok(&out);
-    let human = String::from_utf8_lossy(&out.stdout).replace(forged, "");
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains(forged),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
+    let human = String::from_utf8_lossy(&out.stdout);
+    // Both names use terminal quoting, including the quotes in the JSON.
+    let line = format!(
+        "hostA:{:?} → hostB:{:?}",
+        t.path("src").join(forged),
+        t.path("dst-remote").join(forged),
     );
-    assert!(!human.contains("syq-results-"), "{human}");
+    assert!(human.lines().any(|entry| entry == line), "{human}");
+    assert!(
+        !human.replace(&line, "").contains("syq-results-"),
+        "{human}"
+    );
     assert_eq!(read(&t.path("dst-remote/a")), b"remote results");
     let records = remote_results(&t);
     // One stream, sequenced by this machine, opened by its own run record.

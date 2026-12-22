@@ -482,7 +482,7 @@ fn settle(mut relay: Relay, settlement: Settlement<'_>) -> Result<i32> {
         // The coordinator's summary was suppressed: render it from the same
         // final result the machine reads, so the two cannot disagree.
         if !quiet && !relay.dry_run {
-            print_summary(&terminal);
+            print_summary(&terminal, dst_host);
         }
         writer.emit_result(&terminal);
         // A stream was settled: the process exits with the code it
@@ -571,12 +571,20 @@ fn compose_terminal(
     terminal
 }
 
-fn print_summary(terminal: &crate::results::ResultRecord) {
+fn print_summary(terminal: &crate::results::ResultRecord, dst_host: &str) {
     let deletions = match (terminal.deletions_blocked, terminal.deletions_completed) {
-        (Some(blocked), _) if blocked > 0 => format!(
-            ", {} planned for deletion (blocked)",
-            terminal.deletions_planned.unwrap_or(0)
-        ),
+        (Some(blocked), completed) if blocked > 0 => {
+            let count = if blocked == 1 {
+                "1 deletion".into()
+            } else {
+                format!("{} deletions", crate::progress::commas(blocked))
+            };
+            match completed {
+                Some(0) => format!(", {count} blocked, nothing deleted"),
+                Some(n) => format!(", {count} blocked, {n} deleted"),
+                None => format!(", {count} blocked"),
+            }
+        }
         (_, Some(deleted)) => format!(", {deleted} deleted"),
         _ => String::new(),
     };
@@ -588,7 +596,7 @@ fn print_summary(terminal: &crate::results::ResultRecord) {
         None,
         elapsed_ms as f64 / 1000.0,
         &deletions,
-        "",
+        &format!(" to {}", crate::output::display_name(dst_host.as_bytes())),
     );
 }
 
@@ -2099,10 +2107,14 @@ fn run_remote(
                     role: crate::directive::Role::Destination,
                 })
             })
-            .transpose()
-            .context(
-                "prepare restricted destination enrollment; use --peer-auth broker to explicitly request authentication-only confinement",
-            )?;
+            .transpose();
+        let prepared = if args.dry_run {
+            prepared?
+        } else {
+            prepared.with_context(|| {
+                format!("set up restricted copying for {}", endpoint_display(dst))
+            })?
+        };
         if let Some(prepared) = prepared {
             // The coordinator gets the entry key on its input and uses it
             // for every SSH connection to the receiver, so the copy needs
@@ -2342,12 +2354,12 @@ fn run_remote(
     }
     #[cfg(debug_assertions)]
     internal_environment.extend(crate::destination_results::test_environment());
-    if args.dry_run {
-        internal_environment.push((
-            "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
-            coordinator_target.clone(),
-        ));
-    }
+    // The coordinator sees its own paths as local. Keep its display name
+    // on verbose output and failures as well as the preview.
+    internal_environment.push((
+        "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
+        coordinator_target.clone(),
+    ));
     if args.copy_policy.moving {
         // A move's copy runs as this machine's syq planned it: options a
         // server's environment adds, such as --dry-run or --where, would
@@ -3037,12 +3049,10 @@ pub(crate) fn coordination_command(
             frame.results_token.clone(),
         ),
     ];
-    if args.dry_run {
-        environment.push((
-            "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
-            endpoint_display(&srcs[0]),
-        ));
-    }
+    environment.push((
+        "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
+        endpoint_display(&srcs[0]),
+    ));
     if args.receiver.max_delete_from_approver {
         // Its messages name the approving machine's limit, not an option
         // the command did not give.

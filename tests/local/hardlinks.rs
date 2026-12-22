@@ -78,6 +78,52 @@ fn hardlinks_reconcile_independent_matching_files_and_preserve_defaults() {
 }
 
 #[test]
+fn hardlink_representatives_report_the_comparison_actually_made() {
+    let t = Tmp::new();
+    for (tree, data) in [("src", b"yes"), ("dst", b"no!")] {
+        let path = t.path(&format!("{tree}/a"));
+        write(&path, data);
+        fs::hard_link(&path, t.path(&format!("{tree}/b"))).unwrap();
+        set_mtime(&path, 1_000_000_000);
+    }
+    let copy = |extra: &[&str]| {
+        // Choose the representative in operand order on every filesystem.
+        let mut args = vec![
+            "src/a",
+            "src/b",
+            "--into",
+            "dst",
+            "--copy-metadata=hardlinks,permissions",
+            "-v",
+        ];
+        args.extend_from_slice(extra);
+        let output = syq_cp_in(&t.0, &args, None);
+        assert_output_ok(&output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let preview = copy(&["-n", "--if-exists=error-if-different"]);
+    assert!(
+        preview.contains("1 by size and modification time, 1 by hard link"),
+        "{preview}"
+    );
+    assert!(!preview.contains("by hash"), "{preview}");
+
+    // A worker can repair a representative's metadata on a quick match.
+    fs::remove_file(t.path("dst/b")).unwrap();
+    fs::set_permissions(t.path("dst/a"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(t.path("src/a"), fs::Permissions::from_mode(0o644)).unwrap();
+    let live = copy(&[]);
+    assert!(
+        live.contains("matched by size and modification time"),
+        "{live}"
+    );
+    assert!(live.contains("dst/b => dst/a"), "{live}");
+    assert_eq!(read(&t.path("dst/a")), b"no!");
+    assert_eq!(identity(&t.path("dst/a")), identity(&t.path("dst/b")));
+    assert_eq!(fs::metadata(t.path("dst/a")).unwrap().mode() & 0o777, 0o644);
+}
+
+#[test]
 fn hardlinks_overwrite_policies_leave_skipped_names_alone() {
     // Rsync 3.2.7 -aH differential fixtures: skipped names do not join a
     // group, even when their bytes match. Either selected name may be missing.
@@ -145,7 +191,10 @@ fn hardlinks_dry_run_previews_representative_like_a_file() {
         "{out}"
     );
     assert!(
-        out.contains("changes: 2 regular files; 1 metadata-only entry\n"),
+        out.contains(&format!(
+            "changes: 2 regular files; 1 metadata-only entry; create destination directory {}/\n",
+            t.s("dst")
+        )),
         "{out}"
     );
     assert!(!t.path("dst").exists());
@@ -163,6 +212,16 @@ fn hardlinks_dry_run_previews_representative_like_a_file() {
     // The destination folder's own metadata may differ too.
     assert!(out.contains("changes: 2 regular files; "), "{out}");
     assert!(out.contains("; 1 type replacement among them"), "{out}");
+
+    // A matched follower is already linked to its representative. Only
+    // the representative's contents need a hash comparison.
+    write(&t.path("linked/a"), b"data");
+    fs::hard_link(t.path("linked/a"), t.path("linked/b")).unwrap();
+    let out = preview(&["-nacH", &t.s("src/"), &t.s("linked/")]);
+    assert!(
+        out.contains("2 files matched (1 by hash, 1 by hard link)"),
+        "{out}"
+    );
 }
 
 #[test]

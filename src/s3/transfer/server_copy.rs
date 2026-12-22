@@ -194,8 +194,8 @@ fn out_of_date(error: &anyhow::Error) -> bool {
 }
 
 enum CopyPreparation {
-    Skipped,
-    Preview(u64),
+    Skipped(Outcome),
+    Preview(Outcome),
     /// A copy of the source's contents.
     Ready(Box<Prepared>),
     /// A copy of the destination onto itself with the source's metadata.
@@ -478,11 +478,13 @@ impl Engine {
         {
             let absent = listed == Listed::Absent;
             if self.args.existing && absent {
-                return Ok(CopyPreparation::Skipped);
+                return Ok(CopyPreparation::Skipped(Outcome::existence_skip(
+                    &self.args,
+                )));
             }
             if self.args.dry_run {
                 self.progress.bytes_done.fetch_add(job.size, Relaxed);
-                return Ok(CopyPreparation::Preview(job.size));
+                return Ok(CopyPreparation::Preview(Outcome::Copied(job.size)));
             }
             self.check_cancelled()?;
             return Ok(CopyPreparation::Relay(Box::new(cross_copy::Relay {
@@ -544,7 +546,9 @@ impl Engine {
                     job.expression_destination_path.as_bytes(),
                 )?
             {
-                return Ok(CopyPreparation::Skipped);
+                return Ok(CopyPreparation::Skipped(Outcome::Skipped(
+                    "filtered out by expression",
+                )));
             }
         }
 
@@ -588,7 +592,9 @@ impl Engine {
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
-            return Ok(CopyPreparation::Skipped);
+            return Ok(CopyPreparation::Skipped(Outcome::existence_skip(
+                &self.args,
+            )));
         }
         anyhow::ensure!(
             source.kind() == ObjectKind::Dir
@@ -609,7 +615,9 @@ impl Engine {
                 .as_ref()
                 .map_or((old.mtime, 0), |m| (m.mtime, m.nsec));
             if self.args.update && source.kind() != ObjectKind::Dir && old_time > source_time {
-                return Ok(CopyPreparation::Skipped);
+                return Ok(CopyPreparation::Skipped(Outcome::Skipped(
+                    "destination is newer",
+                )));
             }
             // A source looked up while planning, before its destination was
             // known, has no checksums. Ask for them only when they can change
@@ -719,13 +727,25 @@ impl Engine {
                     self.progress
                         .bytes_unchanged
                         .fetch_add(source.size, Relaxed);
-                    return Ok(CopyPreparation::Skipped);
+                    let basis = match (source.kind(), compare) {
+                        (ObjectKind::Dir, _) => MatchBasis::Directory,
+                        (ObjectKind::File, CopyCompare::Size) => MatchBasis::Size,
+                        (_, CopyCompare::Digest(_)) => MatchBasis::StoredHash,
+                        // The service may have supplied a digest, checksum,
+                        // or ETag, or the quick check may have sufficed.
+                        _ => MatchBasis::Object,
+                    };
+                    return Ok(CopyPreparation::Skipped(Outcome::Matched(basis)));
                 }
             }
         }
         if self.args.dry_run {
             self.progress.bytes_done.fetch_add(source.size, Relaxed);
-            return Ok(CopyPreparation::Preview(source.size));
+            return Ok(CopyPreparation::Preview(if matching_contents {
+                Outcome::Metadata(Some(source.size))
+            } else {
+                Outcome::Copied(source.size)
+            }));
         }
         // Everything from here changes the destination.
         self.check_cancelled()?;
@@ -908,7 +928,7 @@ impl Engine {
         &self,
         job: &mut Download,
         mut listed: Listed,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Outcome> {
         let error = match self.copy_as_planned(job, listed).await {
             Err(error) if job.declares_size() && out_of_date(&error) => error,
             copied => return copied,
@@ -948,12 +968,12 @@ impl Engine {
         if job.kind == ObjectKind::Dir
             && self.options.directory_markers == super::super::DirectoryMarkers::None
         {
-            return Ok(None);
+            return Ok(Outcome::Skipped("directory markers disabled"));
         }
         self.copy_as_planned(job, listed).await
     }
 
-    async fn copy_as_planned(&self, job: &mut Download, listed: Listed) -> Result<Option<u64>> {
+    async fn copy_as_planned(&self, job: &mut Download, listed: Listed) -> Result<Outcome> {
         let work = self.prepare_copy(job, listed).await?;
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.
@@ -969,13 +989,14 @@ impl Engine {
         self.execute_copy(job, work).await
     }
 
-    async fn execute_copy(&self, job: &mut Download, work: CopyPreparation) -> Result<Option<u64>> {
+    async fn execute_copy(&self, job: &mut Download, work: CopyPreparation) -> Result<Outcome> {
         let work = match work {
-            CopyPreparation::Skipped => return Ok(None),
-            CopyPreparation::Preview(size) => return Ok(Some(size)),
+            CopyPreparation::Skipped(outcome) | CopyPreparation::Preview(outcome) => {
+                return Ok(outcome)
+            }
             CopyPreparation::Relay(relay) => {
                 // A GET, not a HEAD, finds what syq stored at the source.
-                return Ok(Some(self.relay(*relay, &mut job.kind).await?));
+                return Ok(Outcome::Copied(self.relay(*relay, &mut job.kind).await?));
             }
             CopyPreparation::Ready(work) => work,
             CopyPreparation::Tags {
@@ -996,7 +1017,7 @@ impl Engine {
                     .await
                     .context("update destination tags")?;
                 self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-                return Ok(Some(0));
+                return Ok(Outcome::Metadata(Some(0)));
             }
             CopyPreparation::Metadata(update) => {
                 if let Err(error) = update
@@ -1027,7 +1048,7 @@ impl Engine {
                 self.progress
                     .bytes_unchanged
                     .fetch_add(update.size, Relaxed);
-                return Ok(Some(0));
+                return Ok(Outcome::Metadata(Some(0)));
             }
         };
         if let Err(error) = self.check_cancelled() {
@@ -1055,7 +1076,7 @@ impl Engine {
         {
             return Err(self.archive_error(&job.key, error).await);
         }
-        Ok(Some(work.size))
+        Ok(Outcome::Copied(work.size))
     }
 
     async fn abort_prepared_copy(&self, work: &Prepared) {

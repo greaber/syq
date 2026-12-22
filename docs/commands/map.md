@@ -1,10 +1,19 @@
 # syq map
 
 Write a mapping, a list of source and destination pairs, so you can rename or
-reorganize files before copying them with `syq cp --mapping`:
+reorganize files before copying them with `syq cp --mapping`. Start in the
+directory containing `photos` and use a fresh filename for the list.
 
 ```sh
 syq map --srcs-in photos > photos.ndjson
+```
+
+After `map` succeeds, copy the listed entries. Their source paths start
+inside `photos`, so give `cp` that same base with `-C`. This puts
+`photos/a.jpg` at `archive/a.jpg` and keeps the destination outside the
+source tree.
+
+```sh
 syq cp --mapping photos.ndjson -C photos --into archive
 ```
 

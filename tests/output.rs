@@ -366,7 +366,7 @@ fn a_copy_refused_before_it_starts_shows_only_the_error() {
         ("link", "syq: source link is a symlink; "),
         (
             "missing",
-            "syq: register source roots: resolve source selection missing",
+            "syq: local source: missing: No such file or directory",
         ),
     ] {
         let results = format!("{source}.json");

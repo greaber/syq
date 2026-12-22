@@ -185,7 +185,12 @@ pub fn run(args: &Args) -> Result<i32> {
             match connection.recv()? {
                 crate::proto::Response::NativeMapData(data) => out.write_all(&data)?,
                 crate::proto::Response::NativeMapDone => break,
-                crate::proto::Response::Err(error) => bail!("remote map: {error}"),
+                crate::proto::Response::Err(error) => {
+                    bail!(
+                        "{}: {error}",
+                        crate::transfer::source_context(&args.native.locations[0], args)
+                    )
+                }
                 other => bail!("unexpected remote map response: {other:?}"),
             }
         }
@@ -259,13 +264,7 @@ fn source_selector(
         .sources
         .iter()
         .any(|location| !crate::fsops::resolve(&location.path).is_absolute());
-    SourceSelector::new(
-        "syq map source base",
-        &base,
-        None,
-        symlink_policy,
-        needs_base,
-    )
+    SourceSelector::new(&base, None, symlink_policy, needs_base)
 }
 
 fn pin_selection(
@@ -275,7 +274,7 @@ fn pin_selection(
 ) -> Result<MapSelection> {
     let path = crate::fsops::resolve(&location.path);
     let pinned = selector.resolve(&path, follow_src, || {
-        format!("resolve source {}", display(&location.path))
+        format!("cannot map {}", crate::output::display_name(&location.path))
     })?;
     if location.selection == SourceSelection::Contents
         && matches!(&pinned, PinnedPath::Leaf(leaf) if leaf.metadata().is_symlink())
