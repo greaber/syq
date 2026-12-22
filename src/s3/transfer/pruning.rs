@@ -498,7 +498,9 @@ impl Engine {
             let listed = self.list_completely(prefixes).await?;
             let _ = self.upload_keys.set(listed);
         }
-        if self.args.dry_run {
+        // A preparation error suppresses pruning, but still lets other
+        // files upload. Those files need no signatures or slots for DELETE.
+        if self.args.dry_run || self.progress.errors.load(Relaxed) != 0 {
             return Ok(0);
         }
         let requests = self

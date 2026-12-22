@@ -5,6 +5,9 @@
 //! URL this machine signed.
 use super::*;
 
+#[path = "../support/nofile.rs"]
+mod nofile;
+
 const OBJECT: &[u8] = b"an object for the server\n";
 
 /// `fault` is `from-server-<case>:<directory>`. Uploaded bodies are kept in
@@ -73,6 +76,14 @@ pub(super) fn serve(
         ),
     ];
     match method {
+        "HEAD" if case.starts_with("from-server-prune-skip") && path == "/bucket/backup/a" => {
+            let mut fields = fields;
+            fields.push(("Content-Length".into(), (2 << 20).to_string()));
+            reply(socket, 200, &fields, b"", true)
+        }
+        "HEAD" if case == "from-server-prune-conflict" && path == "/bucket/backup/a" => {
+            reply(socket, 200, &fields, b"", true)
+        }
         "HEAD" if path == "/bucket/stored/object" => {
             let mut fields = fields;
             fields.push(("Content-Length".into(), OBJECT.len().to_string()));
@@ -85,8 +96,14 @@ pub(super) fn serve(
             false,
         ),
         "GET" if case.starts_with("from-server-prune") && query.contains("list-type=2") => {
-            let count = if case == "from-server-prune-many" { 192 } else { 1 };
+            let count = if matches!(case, "from-server-prune" | "from-server-prune-skip") { 1 } else { 192 };
             let mut list = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+            if case == "from-server-prune-conflict" {
+                list.push_str("<Contents><Key>backup/a</Key><Size>0</Size></Contents>");
+            }
+            if case.starts_with("from-server-prune-skip") {
+                list.push_str("<Contents><Key>backup/a</Key><Size>2097152</Size></Contents>");
+            }
             for n in 0..count {
                 list.push_str(&format!("<Contents><Key>backup/extra{n}</Key><Size>1</Size></Contents>"));
             }
@@ -276,9 +293,7 @@ fn a_separately_authorized_upload_can_fit_the_whole_small_batch_before_pruning()
     );
 }
 
-#[test]
-fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
-    let lab = Lab::start("prune-many");
+fn upload_with_limited_descriptors(lab: &Lab, options: &[&str]) -> Output {
     std::fs::File::create(lab.path("server-home/dataset/large"))
         .unwrap()
         .set_len(1 << 20)
@@ -291,20 +306,14 @@ fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
     ]);
     // 1,200 descriptors allow the 257 workers and the usual headroom,
     // but not the 192 connections that can stay open after deletion.
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        command.pre_exec(|| {
-            let limits = libc::rlimit {
-                rlim_cur: 1200,
-                rlim_max: 1200,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let output = command.capture_output().unwrap();
+    nofile::set_child_nofile_limit(&mut command, 1200);
+    command.args(options).capture_output().unwrap()
+}
+
+#[test]
+fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
+    let lab = Lab::start("prune-many");
+    let output = upload_with_limited_descriptors(&lab, &[]);
     let text = output_text(&output);
     assert!(!output.status.success(), "{text}");
     assert!(text.contains("capacity before pruning"), "{text}");
@@ -319,6 +328,74 @@ fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
             .all(|line| line.starts_with("GET ") || line.starts_with("HEAD ")),
         "{requests}"
     );
+}
+
+#[test]
+fn a_separately_authorized_upload_needs_no_delete_connections_after_a_conflict() {
+    let lab = Lab::start("prune-conflict");
+    let output = upload_with_limited_descriptors(&lab, &["--if-exists=error"]);
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("destination already exists: backup/a"),
+        "{text}"
+    );
+    let requests = lab.requests();
+    assert!(
+        requests
+            .lines()
+            .any(|line| line == "PUT /bucket/backup/large"),
+        "{requests}"
+    );
+    assert!(
+        !requests.contains("DELETE ") && !requests.contains("PUT /bucket/backup/a"),
+        "{requests}"
+    );
+}
+
+#[test]
+fn a_separately_authorized_upload_needs_no_connections_for_blocked_deletes() {
+    let lab = Lab::start("prune-many");
+    let output = upload_with_limited_descriptors(&lab, &["--max-delete=1"]);
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(25), "{text}");
+    assert!(text.contains("--max-delete"), "{text}");
+    let requests = lab.requests();
+    assert!(
+        requests.contains("PUT /bucket/backup/large") && !requests.contains("DELETE "),
+        "{requests}"
+    );
+}
+
+#[test]
+fn a_separately_authorized_upload_checks_the_remaining_files_before_pruning() {
+    // The full plan isn't a small upload. Keeping a larger file can leave
+    // just the small files for the second check.
+    for (case, fits) in [("prune-skip", true), ("prune-skip-many", false)] {
+        let lab = Lab::start(case);
+        std::fs::File::create(lab.path("server-home/dataset/a"))
+            .unwrap()
+            .set_len(2 << 20)
+            .unwrap();
+        let output = upload_with_limited_descriptors(&lab, &["--if-exists=keep"]);
+        let text = output_text(&output);
+        let requests = lab.requests();
+        assert_eq!(output.status.success(), fits, "{text}\n{requests}");
+        assert!(!requests.contains("PUT /bucket/backup/a"), "{requests}");
+        if fits {
+            assert!(
+                requests.contains("DELETE /bucket/backup/extra0")
+                    && requests.contains("PUT /bucket/backup/large"),
+                "{requests}"
+            );
+        } else {
+            assert!(text.contains("capacity before pruning"), "{text}");
+            assert!(
+                !requests.contains("DELETE ") && !requests.contains("PUT "),
+                "{requests}"
+            );
+        }
+    }
 }
 
 #[test]

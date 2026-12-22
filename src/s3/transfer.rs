@@ -639,17 +639,17 @@ impl Engine {
                 source.key.as_str().into()
             })
             .await?;
-            let (workers, whole_plan) = self.plan_batch(
-                plan.iter().map(|s| s.meta.len),
-                |i| self.known(i, &plan[i].key),
-                Some(0),
-            )?;
+            let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
+                self.known(i, &plan[i].key)
+            })?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
+            let mut largest = 0;
             let mut multipart_files = 0;
             let mut bytes = 0;
             for source in &plan {
+                largest = largest.max(source.meta.len);
                 if source.kind() == ObjectKind::File {
                     let size = source.meta.len;
                     bytes += size;
@@ -708,13 +708,7 @@ impl Engine {
                     let deletes = self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
                     if self.args.copy_policy.prune_before {
-                        if whole_plan {
-                            // Check headroom again with the preparation sockets
-                            // open. Don't reject a new count after deleting.
-                            let (workers, _) =
-                                self.plan_batch(sizes(), |_| Some(Listed::Unknown), Some(deletes))?;
-                            early = Some(workers);
-                        }
+                        early = self.workers_before_pruning(largest, sizes(), deletes)?;
                         self.prune(std::mem::take(&mut prune), None).await?;
                     }
                     Ok::<_, anyhow::Error>(())

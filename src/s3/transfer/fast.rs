@@ -2,6 +2,8 @@
 use super::*;
 use crate::s3::{admission::Concurrency, tuning, writer};
 
+/// Maximum file size for the small-upload worker calculation.
+const SMALL_UPLOAD: u64 = 1 << 20;
 /// Objects in progress at most when each object takes several requests: its
 /// parts already keep the request limit busy.
 const MULTIPART_OBJECTS: usize = 32;
@@ -190,19 +192,45 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, listed, None)
-            .map(|(workers, _)| workers)
+        self.plan_batch(sizes, listed, 0)
     }
 
-    /// Before pruning, reserve room for the signed deletions that may
-    /// leave connections in the pool. Return whether this batch relies on
-    /// the whole-plan allowance, so we can validate it again after signing.
-    pub(super) fn plan_batch(
+    /// A signed upload checks its workers again after preparation. If it
+    /// needs the whole-batch allowance at either check, do the second one
+    /// before pruning, with room for connections the DELETEs can leave open.
+    pub(super) fn workers_before_pruning(
+        &self,
+        largest: u64,
+        prepared: impl Iterator<Item = u64> + Clone,
+        deletes: usize,
+    ) -> Result<Option<Concurrency>> {
+        let Some(workers) = self
+            .args
+            .transfer
+            .tuning_options
+            .and_then(|t| t.s3_object_workers)
+        else {
+            return Ok(None);
+        };
+        // A larger file that was skipped can leave a small batch.
+        let needs_check =
+            |size| size <= SMALL_UPLOAD && workers > tuning::small_payload_capacity(size);
+        if needs_check(largest)
+            || (largest > SMALL_UPLOAD && prepared.clone().max().is_some_and(needs_check))
+        {
+            return self
+                .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn plan_batch(
         &self,
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
-        before_pruning: Option<usize>,
-    ) -> Result<(Concurrency, bool)> {
+        reserve: usize,
+    ) -> Result<Concurrency> {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
@@ -243,14 +271,11 @@ impl Engine {
             bytes = bytes.saturating_add(size);
         }
         if count == 0 {
-            return Ok((
-                Concurrency {
-                    objects: 1,
-                    ready: usize::MAX,
-                    requests: None,
-                },
-                false,
-            ));
+            return Ok(Concurrency {
+                objects: 1,
+                ready: usize::MAX,
+                requests: None,
+            });
         }
         let average = bytes / count;
         let tiny = average < 1024 * 1024;
@@ -273,13 +298,12 @@ impl Engine {
             .as_ref()
             .and_then(|limits| limits.s3_object_workers)
             .unwrap_or(usize::MAX);
-        let small_upload = *route == Route::Upload && largest <= 1024 * 1024;
+        let small_upload = *route == Route::Upload && largest <= SMALL_UPLOAD;
         // What memory and descriptors allow in progress at once when each
         // object takes one request: payloads within 256 MiB and four
         // descriptors per object. Larger objects stream their parts. Every
         // small upload needs room for its files; anything else keeps the
         // usual ceiling where the open-file limit leaves little room.
-        let reserve = before_pruning.unwrap_or_default();
         let small_capacity = |largest| {
             let capacity = tuning::small_object_capacity_reserving(largest, reserve);
             if small_upload {
@@ -304,16 +328,10 @@ impl Engine {
         } else {
             256
         };
-        let whole = fixed_workers.filter(|&n| small_upload && n > capacity);
-        if let Some(requested) = whole {
+        if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
             // If the whole batch fits (one byte for an empty file), only
             // descriptors and the task ceiling can limit the fixed count.
-            // Don't extend the allowance to a signed plan that only
-            // became small after skipping files and has already pruned.
-            let fits = (self.authorization.is_none()
-                || !self.args.copy_policy.prune_before
-                || before_pruning.is_some())
-                && bytes.saturating_add(empty) <= budget;
+            let fits = bytes.saturating_add(empty) <= budget;
             let capacity = if fits { small_capacity(0)? } else { capacity };
             if requested > capacity {
                 let when = if reserve > 0 { " before pruning" } else { "" };
@@ -382,7 +400,7 @@ impl Engine {
                 .then(|| self.tuning.requests.clone()),
         };
         self.tuning.report(concurrency.limit());
-        Ok((concurrency, whole.is_some()))
+        Ok(concurrency)
     }
 
     /// Requests in flight when a batch starts, and whether they grow from
