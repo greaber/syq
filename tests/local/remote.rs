@@ -1897,16 +1897,62 @@ fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
         stderr_of(&out).contains("SSH startup limited to 2 workers"),
         "{out:?}"
     );
-    // A partial restores ordinary workers, with no optional channel
-    // whose refusal could cap the rest of the comparison at two.
+    // The control can compare this file on its own. There is no work for
+    // either an optional channel or an independent login.
     let log = fs::read_to_string(t.path("ssh.log")).unwrap();
     assert!(!log.contains("BatchMode=yes"), "{log}");
+    assert!(!log.contains("ControlPath=none"), "{log}");
     assert_eq!(fs::read_to_string(t.path("depth")).unwrap().trim(), "1 256");
     let events = fs::read_to_string(t.path("events")).unwrap();
     assert!(
         events.contains("compare-range 1 0 12582912 12582912"),
         "{events}"
     );
+    assert!(read(&t.path("dst/file")) == contents);
+    assert_earlier_partial_removed_where_possible(&partial);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn shared_ssh_resume_keeps_the_third_comparison_range() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let contents = prng(96 << 20, 6797);
+    write(&t.path("src/file"), &contents);
+    let partial = t.path("dst/.file.syq-tmp.abcdefghijklmnop");
+    write(&partial, &contents[..32 << 20]);
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Keep the basis staged until the third worker has connected. A fast
+    // local copy could otherwise cancel its login before it starts.
+    let release = t.path("release");
+    let mut child = delayed_upload_command(&t, &ssh)
+        .arg(t.path("src/file"))
+        .arg(format!("fake:{}", t.s("dst/file")))
+        .env("SYQ_TEST_STAGED_BASIS_READY_FILE", t.path("staged"))
+        .env("SYQ_TEST_STAGED_BASIS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for(
+        "the third worker",
+        std::time::Duration::from_secs(30),
+        || {
+            child.try_wait().unwrap().is_some()
+                || fs::read_to_string(t.path("events")).is_ok_and(|s| s.contains("connected 2 0"))
+        },
+    );
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+    // All three 32 MiB shares are useful. The third comparison worker
+    // gets an ordinary login, independent of optional channel admission.
+    assert!(!log.contains("BatchMode=yes"), "{log}");
+    assert_eq!(log.matches("ControlPath=none").count(), 1, "{log}");
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert_eq!(events.matches("compare-range ").count(), 3, "{events}");
     assert!(read(&t.path("dst/file")) == contents);
     assert_earlier_partial_removed_where_possible(&partial);
 }

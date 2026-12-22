@@ -6330,6 +6330,7 @@ fn run_transfer(
                             jobs.iter().map(|job| job.entry.size),
                             sched.min_split,
                         );
+                        let mut fallback = args.transfer.connections;
                         if jobs.len() == 1 {
                             if plan_ssh_logins
                                 && opts.dst_remote
@@ -6345,6 +6346,10 @@ fn run_transfer(
                                         && !destination_path_prepared
                                         && st.lend_upload_control(&jobs, available, capacity)
                                     {
+                                        // Prepare may find a partial beside a missing
+                                        // target. Only restore as many workers as the
+                                        // ordinary comparison ranges can use.
+                                        fallback = initial;
                                         // Start the ordinary channel and the control.
                                         // Give the ordinary channel first claim on
                                         // the server's last session.
@@ -6363,7 +6368,7 @@ fn run_transfer(
                             opts.reserve_ssh_ranges(&sched, senders, jobs[0].entry.size);
                         }
                         if initial < args.transfer.connections {
-                            sched.arm_direct_fallback(args.transfer.connections);
+                            sched.arm_direct_fallback(fallback);
                         }
                         if args.verbose >= 2 && initial < args.transfer.connections {
                             crate::output::diagnostic!(
