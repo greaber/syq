@@ -118,6 +118,127 @@ fn terminal(results: &Path) -> serde_json::Value {
 const WARNING: &str =
     "anyone who already has an existing file open can read its new contents, and an interruption leaves a file partly updated";
 
+#[cfg(debug_assertions)]
+#[test]
+fn failed_range_copies_leave_unwritten_in_place_updates_intact_for_retry() {
+    for native in [false, true] {
+        for earlier in [true, false] {
+            for old_len in [16384, 1024] {
+                let t = Tmp::new();
+                let source = t.path("src/existing");
+                let destination = t.path("dst/existing");
+                let old = vec![3; old_len];
+                write(&source, &[2; 4096]);
+                write(&destination, &old);
+                set_mtime(&destination, 1_700_000_000);
+                let original = inode(&destination);
+                let args = ["--resource-limits=workers=1,bandwidth=1M"];
+                let mut command = if native {
+                    cp_update_command(&t, "local", &args, &[])
+                } else {
+                    rsync_inplace_command(&t, "local", &args, &[])
+                };
+                let failure = if earlier {
+                    // Above the whole-file limit, so its deferred Finalize
+                    // overlaps the next file's individual Prepare.
+                    write(&t.path("src/late-error"), &vec![1; 140 << 10]);
+                    command.env("SYQ_TEST_COPY_AFTER_PLANNING", "1");
+                    ("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error", 1)
+                } else {
+                    ("SYQ_TEST_FAIL_WRITE_RANGE_NAME", "existing", 23)
+                };
+                let out = command.env(failure.0, failure.1).run().unwrap();
+                assert_eq!(out.status.code(), Some(failure.2), "{out:?}");
+                assert!(stderr_of(&out).contains(failure.1), "{out:?}");
+                let after = fs::metadata(&destination).unwrap();
+                let contents = read(&destination);
+
+                // Force the same whole second without relying on clock speed.
+                // A premature resize would let rsync skip the old bytes.
+                set_mtime(&source, after.mtime());
+                let retry = command.env_remove(failure.0).run().unwrap();
+                assert_output_ok(&retry);
+                let case = format!("native={native}, earlier={earlier}, old_len={old_len}");
+                assert!(read(&destination) == [2; 4096], "retry: {case}");
+                assert!(contents == old, "after failure: {case}");
+                assert_eq!(after.mtime(), 1_700_000_000, "{case}");
+                assert_eq!(inode(&destination), original, "{case}");
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_late_write_error_keeps_the_old_tail_until_the_in_place_copy_succeeds() {
+    for (path, len) in [("auto", 140 << 10), ("ranges", 140 << 10), ("blocks", 4096)] {
+        let t = Tmp::new();
+        let destination = t.path("dst/late-error");
+        write(&t.path("src/late-error"), &vec![2; len]);
+        write(&destination, &vec![3; len + (20 << 10)]);
+        let args = if path == "ranges" {
+            "--performance-tuning=workers=1,copy-path=ranges"
+        } else {
+            "--resource-limits=workers=1"
+        };
+        let mut command = rsync_inplace_command(&t, path, &[args], &[]);
+        let out = command
+            .env("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error")
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{path}: {out:?}");
+        let after = read(&destination);
+        assert!(after[..len] == vec![2; len], "{path}");
+        assert!(after[len..] == [3; 20 << 10], "{path}");
+        set_mtime(
+            &t.path("src/late-error"),
+            fs::metadata(&destination).unwrap().mtime(),
+        );
+        assert_output_ok(
+            &command
+                .env_remove("SYQ_TEST_FAIL_WRITER_CLOSE")
+                .run()
+                .unwrap(),
+        );
+        assert!(read(&destination) == vec![2; len], "{path}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_in_place_shrink_rechecks_the_name_and_link_count_before_cutting() {
+    for moved in [false, true] {
+        let t = Tmp::new();
+        let destination = t.path("dst/file");
+        let outside = t.path("outside");
+        write(&t.path("src/file"), b"");
+        write(&destination, b"still here");
+        let ready = t.path("ready");
+        let resume = t.path("resume");
+        let mut child = rsync_inplace_command(&t, "local", &["--bwlimit=1M"], &[])
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &resume)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "before shrinking an existing file");
+        if moved {
+            fs::rename(&destination, &outside).unwrap();
+            write(&destination, b"replacement");
+        } else {
+            fs::hard_link(&destination, &outside).unwrap();
+        }
+        release_confinement_barrier(&resume);
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(read(&outside), b"still here");
+        if moved {
+            assert_eq!(read(&destination), b"replacement");
+        }
+    }
+}
+
 /// A file of the receiving account's, with one name, keeps its inode, and
 /// only the blocks that changed are written into it. Copying whole files
 /// on this machine, the whole file is written into it.

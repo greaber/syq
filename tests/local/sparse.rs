@@ -104,6 +104,33 @@ fn sparse_small_batches_local_copies_and_ranges_preserve_contents_and_hardlinks(
 }
 
 #[test]
+fn growing_in_place_ranges_preserve_data_and_end_in_a_hole() {
+    let t = Tmp::new();
+    let mut data = sparse_data();
+    // Leave room for filesystems that allocate a whole record for each
+    // nonzero block, including ZFS with a 256 KiB record size.
+    data.resize(24 << 20, 0);
+    // Alternate ranges that end in a hole with ranges full of data.
+    // Punching at EOF on ZFS can truncate a concurrent worker's write.
+    for pair in data[..3 << 20].chunks_exact_mut(512 << 10) {
+        pair[..64 << 10].fill(7);
+        pair[256 << 10..].fill(9);
+    }
+    write(&t.path("src"), &data);
+    write(&t.path("dst"), &[1; 8192]);
+    let inode = fs::metadata(t.path("dst")).unwrap().ino();
+    run_ok(&[
+        "-aS",
+        "--inplace",
+        "--performance-tuning=workers=4,copy-path=ranges,request-size=256K,split-min-size=256K",
+        &t.s("src"),
+        &t.s("dst"),
+    ]);
+    assert_eq!(fs::metadata(t.path("dst")).unwrap().ino(), inode);
+    assert_sparse_copy(&t.path("dst"), &data);
+}
+
+#[test]
 fn sparse_updates_and_inplace_clear_old_nonzero_data() {
     let t = Tmp::new();
     let data = sparse_data();

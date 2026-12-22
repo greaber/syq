@@ -1183,16 +1183,16 @@ fn a_failed_inplace_local_copy_keeps_old_data_within_the_new_length() {
                     assert!(after == old, "{context}");
                     continue;
                 }
-                // `--in-place=update` writes the file itself. Old bytes
-                // within the new length survive until new data replaces
-                // them; only bytes past the new end may go early.
+                // A declined offload must not resize the file on the way
+                // to ranges. A partial write keeps the unwritten suffix,
+                // including bytes beyond the intended end.
                 let kept = old_len.min(INPLACE_NEW_LEN);
                 let written = if userspace { (1 << 20).min(kept) } else { 0 };
-                assert!(after.len() >= kept, "{context}: {} bytes left", after.len());
+                assert_eq!(after.len(), old_len, "{context}");
                 assert!(after[..written] == new[..written], "{context}");
                 assert!(
-                    after[written..kept] == old[written..kept],
-                    "{context}: old data within the new length was lost"
+                    after[written..] == old[written..],
+                    "{context}: unwritten data was lost"
                 );
                 assert!(partial_files(&t.0).is_empty(), "{context}");
             }
@@ -1250,14 +1250,12 @@ fn inplace_local_copies_end_at_the_new_length() {
     }
 }
 
-/// Whether this filesystem clones a file with an unaligned length over the
-/// start of an equally long one, as an in-place clone of a shrinking file
-/// does once the file is cut to its new length.
+/// Probe the same range and destination length that the copy will use.
 #[cfg(all(debug_assertions, target_os = "linux"))]
-fn clones_unaligned_files(directory: &Path) -> bool {
+fn clones_file_range(directory: &Path, length: u64, old_len: usize) -> bool {
     use std::os::fd::AsRawFd;
-    write(&directory.join("probe-source"), &prng(1_000_000, 1));
-    write(&directory.join("probe-destination"), &prng(1_000_000, 2));
+    write(&directory.join("probe-source"), &prng(INPLACE_NEW_LEN, 1));
+    write(&directory.join("probe-destination"), &prng(old_len, 2));
     let source = File::open(directory.join("probe-source")).unwrap();
     let destination = OpenOptions::new()
         .write(true)
@@ -1266,7 +1264,7 @@ fn clones_unaligned_files(directory: &Path) -> bool {
     let range = libc::file_clone_range {
         src_fd: source.as_raw_fd().into(),
         src_offset: 0,
-        src_length: 1_000_000,
+        src_length: length,
         dest_offset: 0,
     };
     let cloned = unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONERANGE, &range) } == 0;
@@ -1280,20 +1278,30 @@ fn clones_unaligned_files(directory: &Path) -> bool {
 fn inplace_copy_of_a_shrinking_unaligned_file_still_clones() {
     for update in [false, true] {
         let t = Tmp::new();
-        fs::create_dir_all(t.path("dst")).unwrap();
-        if !clones_unaligned_files(&t.path("dst")) {
-            return;
-        }
         // Under `--in-place=new` the existing longer file is replaced, by a
         // new one the source is cloned into. Under `--in-place=update` a
         // clone of an unaligned length cannot end inside the longer file,
-        // so the file is cut to its new length before the clone.
-        let new = prng(1_000_000, 75);
+        // so clone every complete block and write the remaining bytes.
+        let new = prng(INPLACE_NEW_LEN, 75);
         write(&t.path("src/file"), &new);
-        write(&t.path("dst/file"), &prng(2_000_000, 76));
+        let old_len = 5 << 20;
+        write(&t.path("dst/file"), &prng(old_len, 76));
+        let size = new.len() as u64;
+        let block = fs::metadata(t.path("src/file")).unwrap().blksize().max(1);
+        let cloned = if update { size - size % block } else { size };
+        let probe_len = if update { old_len } else { 0 };
+        if cloned == 0 || !clones_file_range(&t.path("dst"), cloned, probe_len) {
+            continue;
+        }
         let inode = fs::metadata(t.path("dst/file")).unwrap().ino();
-        let out = in_place_copy(&t, update)
-            .env("SYQ_TEST_COPY_LOCAL_FS", "local")
+        let mut command = in_place_copy(&t, update);
+        // ZFS normally uses copy_file_range. Exercise its real selection
+        // for an unaligned shrink, which needs an explicit prefix clone.
+        let mount = syq_rooted::fs_caps::file_system_of(&File::open(&t.0).unwrap()).unwrap();
+        if !update || mount.facts().kind != "zfs" {
+            command.env("SYQ_TEST_COPY_LOCAL_FS", "local");
+        }
+        let out = command
             .env("SYQ_TEST_COPY_LOCAL_CLONES", t.path("clones"))
             .run()
             .unwrap();
@@ -1305,7 +1313,7 @@ fn inplace_copy_of_a_shrinking_unaligned_file_still_clones() {
         );
         assert_eq!(
             fs::read_to_string(t.path("clones")).unwrap(),
-            "clone 1000000\n"
+            format!("clone {cloned}\n")
         );
     }
 }
