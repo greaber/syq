@@ -53,9 +53,15 @@ pub struct Far {
 }
 
 impl Far {
-    /// Bring the link up and start the servers that `case` needs. `export` is
-    /// the directory NFS serves.
-    pub fn new(link: &Value, export: Option<&Path>, ssh: bool, work: &Path) -> io::Result<Self> {
+    /// Bring the link up and start the servers a copy needs: one for the
+    /// directory NFS is to `export`, and one for SSH that gives its sessions
+    /// this environment.
+    pub fn new(
+        link: &Value,
+        export: Option<&Path>,
+        sessions: Option<&[(&str, String)]>,
+        work: &Path,
+    ) -> io::Result<Self> {
         let rules = emulation(link, &Value::Null);
         // Dropping this takes down whatever part of it came up.
         let mut far = Self {
@@ -78,8 +84,8 @@ impl Far {
         if let Some(export) = export {
             far.serve_nfs(export)?;
         }
-        if ssh {
-            far.serve_ssh(work)?;
+        if let Some(environment) = sessions {
+            far.serve_ssh(environment, work)?;
         }
         Ok(far)
     }
@@ -131,7 +137,7 @@ impl Far {
 
     /// An OpenSSH server with its default limits, and a client configuration
     /// that reaches it as `far`.
-    fn serve_ssh(&mut self, work: &Path) -> io::Result<()> {
+    fn serve_ssh(&mut self, environment: &[(&str, String)], work: &Path) -> io::Result<()> {
         let directory = work.join("ssh");
         fs::create_dir_all(&directory)?;
         let place = directory.display();
@@ -141,11 +147,15 @@ impl Far {
             "root:x:0:0::/root:/bin/bash\nsshd:x:1:65534::/run/sshd:/usr/sbin/nologin\n",
         )?;
         fs::write(directory.join("shadow"), "root:*:19000:0:99999:7:::\n")?;
+        let variables: String = environment
+            .iter()
+            .map(|(name, value)| format!(" {name}={value}"))
+            .collect();
         fs::write(
             directory.join("sshd_config"),
             format!(
                 "HostKey {place}/host\nAuthorizedKeysFile {place}/authorized\nStrictModes no\n\
-                 UsePAM no\nPermitRootLogin yes\nPidFile none\n"
+                 UsePAM no\nPermitRootLogin yes\nPidFile none\nSetEnv{variables}\n"
             ),
         )?;
         fs::write(

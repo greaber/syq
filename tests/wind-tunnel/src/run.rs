@@ -410,7 +410,13 @@ impl Trees {
                 .iter()
                 .any(|place| place["far"] == "ssh");
             let nfs = trees.source.nfs || trees.destination.nfs;
-            let far = Far::new(&case["link"], nfs.then_some(&root), ssh, work)?;
+            let environment = disguise(case, work);
+            let far = Far::new(
+                &case["link"],
+                nfs.then_some(&root),
+                ssh.then_some(&environment),
+                work,
+            )?;
             if nfs {
                 far.mount_nfs(&trees.nfs)?;
             }
@@ -456,6 +462,21 @@ fn file_set(description: &Value) -> FileSet {
     )
 }
 
+/// What `preload` needs, in every process of the program on either machine.
+fn disguise(case: &Value, work: &Path) -> [(&'static str, String); 3] {
+    [
+        (
+            "LD_PRELOAD",
+            case["preload"].as_str().unwrap_or_default().to_owned(),
+        ),
+        ("WIND_TUNNEL_CPUS", case["cpus"].to_string()),
+        (
+            "WIND_TUNNEL_COSTS",
+            work.join("costs").display().to_string(),
+        ),
+    ]
+}
+
 /// The program under test in a clean environment that several copies share.
 fn program(case: &Value, work: &Path) -> Command {
     let mut command = Command::new(case["program"].as_str().unwrap_or_default());
@@ -465,8 +486,7 @@ fn program(case: &Value, work: &Path) -> Command {
         .env("HOME", work.join("home"))
         .env("TMPDIR", work)
         .env("SYQ_TUNING_HISTORY", work.join("history.sqlite"))
-        .env("LD_PRELOAD", case["preload"].as_str().unwrap_or_default())
-        .env("WIND_TUNNEL_CPUS", case["cpus"].to_string())
+        .envs(disguise(case, work))
         .stdin(Stdio::null());
     command
 }
@@ -478,8 +498,7 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
     let trees = Trees::new(case, &files, version, work)?;
     fs::create_dir_all(work.join("home"))?;
     show_memory(work, number(&case["memory_gb"], 64.0))?;
-    let cost_file = work.join("costs");
-    fs::write(&cost_file, "")?;
+    fs::write(work.join("costs"), "")?;
     let arguments = (case["arguments"].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .map(|argument| match argument {
@@ -490,7 +509,6 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         });
     let mut command = program(case, work);
     command
-        .env("WIND_TUNNEL_COSTS", &cost_file)
         .args(arguments)
         .process_group(0)
         .stdout(fs::File::create(work.join("stdout"))?)
@@ -510,6 +528,7 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     }
     let status = child.wait()?;
+    let costs = costs(&work.join("costs"));
     let (source, destination) = (trees.source.stop(elapsed), trees.destination.stop(elapsed));
     let arrived = arrivals.finish(started);
     let (wrong, extra) = verify(&trees.destination.path, &files, version)?;
@@ -524,7 +543,7 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         "elapsed_s": elapsed as f64 / 1e9,
         "correct": correct,
         "arrived_s": arrived,
-        "costs": costs(&cost_file),
+        "costs": costs,
         "source": source,
         "destination": destination,
     });
