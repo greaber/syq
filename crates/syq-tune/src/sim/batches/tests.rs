@@ -286,8 +286,15 @@ fn a_history_helps_while_it_fits_and_costs_little_once_it_does_not() {
     };
     let (time, workers) = after(&[&fast], &fast);
     assert!(time < 0.8 && workers == 128, "{time} with {workers}");
-    let (time, workers) = after(&[&fast], &crowded);
-    assert!(time < 2. && workers == 128, "{time} with {workers}");
+    // 1,000 files are too few for all the workers that the history suggests.
+    for files in [2048, 1000] {
+        let crowded = Spec {
+            files,
+            ..crowded.clone()
+        };
+        let (time, workers) = after(&[&fast], &crowded);
+        assert!(time < 2. && workers == 128, "{time} with {workers}");
+    }
     // The next one knows better, and a return to fast storage costs little.
     let (time, workers) = after(&[&fast, &crowded], &crowded);
     assert!(time < 1. && workers <= 32, "{time} with {workers}");

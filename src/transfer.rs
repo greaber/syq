@@ -4387,11 +4387,9 @@ fn run_transfer(
             // Over a network the speed changes for reasons that say nothing
             // about the count.
             let policy = match remembered.get() {
-                Some(hint) if profile == tune::TransportProfile::Local => policy.remembering(
-                    hint,
-                    tune::Policy::new(profile.default_start(), tune::MIN, maximum_workers)
-                        .with_transport(profile),
-                ),
+                Some(hint) if profile == tune::TransportProfile::Local => {
+                    policy.remembering(hint, profile.default_start())
+                }
                 _ => policy,
             };
             *tuner.lock().unwrap() = std::thread::Builder::new()

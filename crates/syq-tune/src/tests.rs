@@ -530,10 +530,9 @@ fn taught(workers: usize) -> history::Hint {
 /// A local copy that starts from 128 workers because of that copy. Without it,
 /// it would start from 32.
 fn remembering(start: Policy) -> Policy {
-    let fresh = Policy::new(32, MIN, 256).with_transport(TransportProfile::Local);
     start
         .with_transport(TransportProfile::Local)
-        .remembering(&taught(128), fresh)
+        .remembering(&taught(128), 32)
 }
 
 /// Pass on a score as the driver does, reached with files of some size.
@@ -556,6 +555,8 @@ fn a_count_remembered_from_much_faster_storage_is_dropped() {
         }
         score(&mut p, 249., 4096);
         assert_eq!((p.active(), p.n, p.peak, p.settled()), (128, 32, 128, 32));
+        // The first files can still arrive, and must not count for 32 workers.
+        assert!(p.empty_start);
         // From here on it searches as a copy without a history does.
         for (rate, next) in [(500., 64), (300., 16), (700., 8)] {
             score(&mut p, rate, 4096);
@@ -580,13 +581,14 @@ fn a_remembered_count_is_kept_unless_it_is_clearly_outdated() {
         score(&mut p, 100., 4096);
         assert_eq!(p.settled(), 128);
     }
-    // With fewer workers than remembered, being slower proves nothing.
-    let mut p = remembering(Policy::new(64, MIN, 256));
-    score(&mut p, 100., 4096);
-    assert_eq!(p.n, 128);
-    // Nor is there anything to gain from starting over with more of them.
-    let fresh = Policy::new(32, MIN, 256);
-    let mut p = Policy::new(16, MIN, 256).remembering(&taught(16), fresh);
+    // Half as many workers can be half as fast.
+    for (rate, next) in [(126., 128), (124., 64)] {
+        let mut p = remembering(Policy::new(64, MIN, 256));
+        score(&mut p, rate, 4096);
+        assert_eq!(p.n, next);
+    }
+    // There is nothing to gain from starting over with more of them.
+    let mut p = Policy::new(16, MIN, 256).remembering(&taught(16), 32);
     score(&mut p, 100., 4096);
     assert_eq!((p.n, p.settled()), (32, 16));
 }
@@ -604,8 +606,7 @@ fn files_of_another_size_do_not_make_a_remembered_count_look_outdated() {
         };
         let equally_fast = 400. * (then as f64 / now as f64).min(1.);
         for (files_a_second, kept) in [(equally_fast, true), (equally_fast * 0.2, false)] {
-            let fresh = Policy::new(32, MIN, 256);
-            let mut p = Policy::new(128, MIN, 256).remembering(&hint, fresh);
+            let mut p = Policy::new(128, MIN, 256).remembering(&hint, 32);
             for _ in 0..2 {
                 score(&mut p, score_of(files_a_second, now), now);
             }

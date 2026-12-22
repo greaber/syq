@@ -664,8 +664,9 @@ struct Remembered {
     workers: usize,
     rate: f64,
     file_size: f64,
+    /// Where a copy starts without a history.
+    usual: usize,
     doubted: bool,
-    otherwise: Box<Policy>,
 }
 
 impl Remembered {
@@ -720,15 +721,15 @@ impl Policy {
         }
     }
 
-    /// The starting count comes from an earlier copy. If this one is far slower
-    /// with it, go on as `otherwise`, which knows nothing of that copy.
-    pub fn remembering(mut self, hint: &history::Hint, otherwise: Policy) -> Self {
+    /// The start of this local copy comes from an earlier one. If this one is
+    /// far slower, start over from the usual count.
+    pub fn remembering(mut self, hint: &history::Hint, usual: usize) -> Self {
         self.remembered = hint.file_size.map(|file_size| Remembered {
             workers: hint.workers,
             rate: hint.rate,
             file_size,
+            usual,
             doubted: false,
-            otherwise: Box::new(otherwise),
         });
         self
     }
@@ -738,16 +739,17 @@ impl Policy {
     /// would begin far above the right count for slower storage, where each has
     /// to wait for the requests of the one before.
     fn doubts_remembered(&mut self, score: f64, (bytes, files): (u64, u64)) -> bool {
-        // With fewer workers than remembered, being slower proves nothing.
         let initial = matches!(self.state, State::Initial) && score > 0.0;
-        let Some(remembered) = self
+        let Some(mut remembered) = self
             .remembered
-            .take_if(|known| initial && self.active >= known.workers)
+            .take_if(|known| initial && self.active > known.usual)
         else {
             return false;
         };
-        let expected = remembered.expected(bytes as f64 / files as f64);
-        if score >= expected * OUTDATED || self.active <= remembered.otherwise.n {
+        // Fewer workers than remembered can be slower, but only in proportion.
+        let share = (self.active as f64 / remembered.workers as f64).min(1.0);
+        let expected = remembered.expected(bytes as f64 / files as f64) * share;
+        if score >= expected * OUTDATED {
             return false;
         }
         if remembered.doubted {
@@ -756,16 +758,16 @@ impl Policy {
                 peak: self.peak,
                 tick: self.tick,
                 wall_clock: self.wall_clock,
+                empty_start: self.empty_start,
                 due: [self.tick + PROBE_EVERY; 2],
                 history: std::mem::take(&mut self.history),
-                ..*remembered.otherwise
+                ..Self::new(remembered.usual, self.min, self.max)
+                    .with_transport(TransportProfile::Local)
             };
         } else {
             // Many workers may still be busy with their first files.
-            self.remembered = Some(Remembered {
-                doubted: true,
-                ..remembered
-            });
+            remembered.doubted = true;
+            self.remembered = Some(remembered);
         }
         true
     }

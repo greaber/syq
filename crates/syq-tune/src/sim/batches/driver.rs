@@ -172,8 +172,7 @@ pub(super) fn run(
         }
         .with_transport(profile);
         if let Some(hint) = &hint {
-            let fresh = Policy::new(default, MIN, limit).with_transport(profile);
-            policy = policy.remembering(hint, fresh);
+            policy = policy.remembering(hint, default);
         }
         run_with_interval(
             policy,
