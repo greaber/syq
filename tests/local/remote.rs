@@ -1819,6 +1819,7 @@ fn a_worker_rejected_after_the_last_file_does_not_fail_the_copy() {
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &started)
         .env("SYQ_TEST_FAIL_WORKER_AFTER_COPY", "reject")
         .run()
@@ -1860,6 +1861,7 @@ fn a_failed_copy_does_not_retry_a_worker_connection() {
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "z-full")
+        .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &started)
         .env("SYQ_TEST_FAIL_WORKER_AFTER_COPY", "fail")
         .run()
@@ -2539,6 +2541,8 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
+        // Wait for the route, which a plan this small could do without.
+        .env("SYQ_TEST_REQUIRE_TCP", "1")
         .run()
         .expect("run syq over TCP through fake remote shell");
 
@@ -2832,6 +2836,72 @@ fn a_small_plan_needs_no_tcp_workers() {
                 on_control,
                 "pull={pull} {size}: {out:?}"
             );
+        }
+    }
+}
+
+/// Where a firewall admits only SSH, no data address ever answers.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_copy_does_not_wait_for_a_data_route() {
+    for pull in [false, true] {
+        for (size, waits) in [(0, false), (1000, false), (300 << 10, true)] {
+            let t = Tmp::new();
+            let rsh = fake_rsh(&t);
+            let context = format!("pull={pull} size={size}");
+            for i in 0..2 {
+                write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
+            }
+            if size == 0 {
+                // Nothing to copy.
+                let copied = compat_command()
+                    .args(["-a", "--no-progress", &t.s("src/"), &t.s("dst/")])
+                    .env("XDG_CONFIG_HOME", t.path("config"))
+                    .run()
+                    .unwrap();
+                assert_output_ok(&copied);
+            }
+            let (src, dst) = if pull {
+                ("127.0.0.1:", "")
+            } else {
+                ("", "127.0.0.1:")
+            };
+            let (ready, proceed) = (t.path("probing"), t.path("answer"));
+            let mut child = compat_command()
+                .arg("-e")
+                .arg(&rsh)
+                .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+                .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+                .args(["-a", "--no-progress"])
+                .arg(format!("{src}{}/", t.s("src")))
+                .arg(format!("{dst}{}/", t.s("dst")))
+                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                .env("XDG_CONFIG_HOME", t.path("config"))
+                .env("XDG_CACHE_HOME", t.path("cache"))
+                .env("SYQ_TEST_ROUTE_PROBE_READY_FILE", &ready)
+                .env("SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE", &proceed)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            if waits {
+                wait_for_confinement_marker(&mut child, &ready, "the route probe");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(child.try_wait().unwrap().is_none(), "{context}");
+                release_confinement_barrier(&proceed);
+            }
+            let out = wait_for_child_output(child, std::time::Duration::from_secs(5));
+            assert_output_ok(&out);
+            assert_eq!(stderr_of(&out), "", "{context}");
+            for i in 0..2 {
+                assert_eq!(
+                    read(&t.path(&format!("dst/d{i}/file"))),
+                    prng(size, i),
+                    "{context}"
+                );
+            }
         }
     }
 }
@@ -4666,6 +4736,8 @@ fn streaming_remote_scan_starts_after_transport_setup() {
                 },
             )
             .env("XDG_CONFIG_HOME", t.path("config"))
+            // A small plan needs no data route.
+            .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_SETUP_EVENTS", &events)
             .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1");
         if require_tcp {

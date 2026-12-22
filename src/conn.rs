@@ -2482,6 +2482,13 @@ pub(crate) struct PendingTcpSetup {
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
 }
 
+impl PendingTcpSetup {
+    /// Whether `finish_tcp_setup` would return without waiting for answers.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.probe.is_finished()
+    }
+}
+
 /// What the route probes found.
 pub(crate) struct ProbedRoutes {
     pub(crate) candidates: Vec<TcpCandidate>,
@@ -3660,6 +3667,12 @@ impl RemoteSpec {
         let probe = std::thread::Builder::new()
             .spawn(move || {
                 let start = std::time::Instant::now();
+                #[cfg(debug_assertions)]
+                crate::fsops::test_race_barrier(
+                    "SYQ_TEST_ROUTE_PROBE_READY_FILE",
+                    "SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE",
+                    "route probe",
+                )?;
                 let result = spec.probe_tcp_addresses(advertised, port, wait);
                 spec.diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
