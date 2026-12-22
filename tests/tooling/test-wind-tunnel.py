@@ -139,6 +139,17 @@ class Situations(unittest.TestCase):
             for _, option in situations.simpler(dials):
                 self.assertNotEqual(option, dials)
 
+    def test_places_are_judged_only_where_they_can_be(self):
+        def place(name):
+            situation = situations.Situation(name, name, {"files": 10, "place": name})
+            return (situations.possible(situation, real=False),
+                    situations.possible(situation, real=True))
+        self.assertEqual(place("mount"), (True, True))
+        # Only the virtual machine can have a second machine, and only real
+        # time can say how long computing takes.
+        self.assertEqual(place("nfs"), (True, False))
+        self.assertEqual(place("memory"), (False, True))
+
     def test_a_calm_dial_goes_unmentioned(self):
         plain = situations.words({"files": 500})
         self.assertNotIn("CPU", plain)

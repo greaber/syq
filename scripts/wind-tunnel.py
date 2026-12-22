@@ -52,7 +52,8 @@ def choose(names):
 
 
 def compare(options):
-    chosen = choose(options.only)
+    chosen = [situation for situation in choose(options.only)
+              if situations.possible(situation, real=False)]
     base, new = builds(options)
     judged = evaluate.compare(machine.Tunnel(options.jobs), chosen, options.draws, base, new)
     names = [build.name for build in (base, new) if build]
@@ -73,25 +74,22 @@ def compare(options):
 
 def real(options):
     chosen = [situation for situation in choose(options.only)
-              if situation.dials.get("place") not in situations.FAR]
+              if situations.possible(situation, real=True)]
+    both = [situation for situation in chosen if situations.possible(situation, real=False)]
     virtual = evaluate.Runs(machine.Tunnel(options.jobs), *builds(options))
-    automatic = [build for build in (virtual.base, virtual.new) if build]
-    virtual.add([(situation, build, options.draws) for situation in chosen
-                 for build in automatic], "automatic copies")
-    virtual.sweep(chosen)
-    best = {situation: judge.best_fixed(virtual.results[situation.name]) for situation in chosen}
+    virtual.add([(situation, build, options.draws) for situation in both
+                 for build in (virtual.base, virtual.new) if build], "automatic copies")
+    virtual.sweep(both)
+    best = {situation.name: judge.best_fixed(virtual.results[situation.name])
+            for situation in both}
     actual = evaluate.Runs(machine.Tunnel(options.jobs and max(1, options.jobs // 4), real=True),
                            *builds(options, release=True))
-    actual.add([(situation, arm, options.draws) for situation in chosen
-                for arm in (actual.base, actual.new, best[situation]) if arm], "copies in real time")
-    arms = {build.name: heading for build, heading in zip(automatic, ("before", "after"))}
-    if len(arms) == 1:
-        arms = {virtual.base.name: "this build"}
-    arms["best"] = "best fixed count"
-    tables = [{situation.title: runs.results[situation.name]
-               | {"best": runs.results[situation.name][best[situation]]} for situation in chosen}
-              for runs in (virtual, actual)]
-    print(report.reality(*tables, arms))
+    automatic = [build for build in (actual.base, actual.new) if build]
+    actual.add([(situation, build, options.draws) for situation in chosen for build in automatic]
+               + [(situation, best[situation.name], options.draws) for situation in both],
+               "copies in real time")
+    print(report.reality(chosen, virtual.results, actual.results,
+                         [build.name for build in automatic], best))
 
 
 def search(options):

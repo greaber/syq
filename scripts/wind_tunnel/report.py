@@ -114,28 +114,36 @@ def finds(found, new):
     return "\n".join(lines)
 
 
-def reality(virtual, real, arms):
-    """Virtual against real seconds, and what the real copies cost. Both hold
-    results by situation and arm; `arms` maps an arm to its heading."""
-    rows = [("", *(f"{heading}: virtual, real" for heading in arms.values()))]
+def reality(chosen, virtual, real, builds, best):
+    """Virtual against real seconds, and what the real copies cost."""
+    headings = [*(["before", "after"] if len(builds) > 1 else ["this build"]), "best fixed count"]
+    rows = [("", *(f"{heading}: virtual, real" for heading in headings))]
+    costs = [("", *headings)]
     ratios = []
-    for title in virtual:
+    for situation in chosen:
+        guesses, truths = virtual.get(situation.name), real[situation.name]
         cells = []
-        for arm in arms:
-            guess, truth = (judge.typical(judge.seconds(results[title][arm]))
-                            for results in (virtual, real))
-            ratios.append(truth / guess)
-            cells.append(f"{span(guess)}, {span(truth)}")
-        rows.append((title, *cells))
+        for arm in [*builds, best.get(situation.name)]:
+            if arm is None:
+                cells.append("")
+                continue
+            truth = judge.typical(judge.seconds(truths[arm]))
+            if guesses:
+                guess = judge.typical(judge.seconds(guesses[arm]))
+                ratios.append(truth / guess)
+                cells.append(f"{span(guess)}, {span(truth)}")
+            else:
+                cells.append(f"–, {truth:.2f} s")
+        rows.append((situation.title, *cells))
+        costs.append((situation.title, *(cost_words(truths[arm]) if arm else ""
+                                         for arm in [*builds, best.get(situation.name)])))
     ratios.sort()
-    costs = [("", *arms.values())]
-    for title, runs in real.items():
-        costs.append((title, *(cost_words(runs[arm]) for arm in arms)))
-    return (f"Seconds in virtual time and on this machine\n{table(rows)}\n\n"
-            f"Real copies took {ratios[len(ratios) // 2]:.2f} times as long as virtual ones in the "
-            f"middle, from {ratios[0]:.2f} to {ratios[-1]:.2f}.\n\n"
-            "What real copies cost: CPU seconds and peak memory, coordinator + receiver\n"
-            f"{table(costs)}")
+    text = f"Seconds in virtual time and on this machine\n{table(rows)}\n\n"
+    if ratios:
+        text += (f"Real copies took {ratios[len(ratios) // 2]:.2f} times as long as virtual ones "
+                 f"in the middle, from {ratios[0]:.2f} to {ratios[-1]:.2f}.\n\n")
+    return (text + "What real copies cost: CPU seconds and peak memory, coordinator + receiver\n"
+            + table(costs))
 
 
 def cost_words(results):

@@ -110,6 +110,8 @@ struct Volume {
     started: u64,
     clock: u64,
     pending: HashMap<u64, Request>,
+    /// Lookups so far, to tell those of missing names apart.
+    unknown: u64,
     load: Load,
 }
 
@@ -179,12 +181,11 @@ impl Volume {
         let node = request.node;
         Some(match request.opcode {
             op::LOOKUP => {
-                let name = request.name(0);
-                let known = self.child(node, name).ok();
-                let file = known.unwrap_or_else(|| {
-                    (name.iter()).fold(node, |hash, &byte| mix(hash ^ u64::from(byte)))
-                });
-                (Kind::Look, file, 0, 0)
+                // A name that is not there may be one a program made up at
+                // random, so its time must not depend on it.
+                self.unknown += 1;
+                let known = self.child(node, request.name(0));
+                (Kind::Look, known.unwrap_or(mix(self.unknown)), 0, 0)
             }
             op::GETATTR | op::READLINK => (Kind::Look, node, 1, 0),
             op::READDIR | op::READDIRPLUS => {
@@ -613,6 +614,7 @@ impl Mounted {
             started: 0,
             clock: 0,
             pending: HashMap::new(),
+            unknown: 0,
             load: Load::default(),
         }));
         let wake = Arc::new(wake);

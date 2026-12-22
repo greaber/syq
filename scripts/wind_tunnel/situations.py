@@ -41,12 +41,15 @@ CALM = {
 # syq sees a network mount or a local disk. The others are a second machine at
 # the far end of an emulated link: a real NFS mount, or a server that syq
 # reaches over SSH and sends file data to over SSH (`ssh`) or TCP (`tcp`).
+# `memory` is this machine's own, where only computing takes time, so virtual
+# time has nothing to say about it.
 PLACES = {
     "mount": ("a network mount", "one network mount to another"),
     "disk": ("a local disk", "one local disk to another"),
     "nfs": ("an NFS mount", "one NFS directory to another"),
     "ssh": ("a server over SSH", None),
     "tcp": ("a server over TCP", None),
+    "memory": ("memory", None),
 }
 FAR = ("nfs", "ssh", "tcp")
 SERVED_ONLY = ("jitter", "stragglers", "at_once", "requests_per_s", "crowd")
@@ -114,6 +117,8 @@ def words(dials):
     one, two = PLACES[s["place"]]
     place = {"source": f"from {one}", "destination": f"to {one}", "both": f"from {two}"}[s["slow"]]
     text = f"{'Copy' if s['new'] else 'Update'} {' and '.join(files)} {place}"
+    if s["place"] == "memory":
+        return f"{'Copy' if s['new'] else 'Update'} {' and '.join(files)} from memory to memory."
     if s["place"] in FAR:
         facts = [f"is {number(s['request_ms'])} ms away"]
     else:
@@ -173,6 +178,8 @@ def link(s, seed):
 
 def volume(s, seed, disk):
     """The guest's description of a slow place."""
+    if s["place"] == "memory":
+        return None
     if s["place"] in FAR:
         return {"far": "nfs" if s["place"] == "nfs" else "ssh"}
     rate = s["requests_per_s"]
@@ -295,10 +302,21 @@ def _known():
         ("stale", "Remembered from better days",
          {"files": 4000, "crowd": [8, 0.35], "place": "disk",
           "earlier": {"copies": 2, "crowd": None}}),
+        # Copies that only computing holds back, for `real`.
+        ("fast-small", "Fast storage, small files", {"place": "memory", "files": 20_000}),
+        ("fast-large", "Fast storage, large files",
+         {"place": "memory", "files": 0, "large_files": 16}),
     ]
 
 
 KNOWN = [Situation(*entry) for entry in _known()]
+
+
+def possible(situation, real):
+    """Whether it can be judged in real time, or in virtual time. A far
+    machine needs a network and mounts that only the virtual one can have."""
+    place = situation.dials.get("place", CALM["place"])
+    return place not in FAR if real else place != "memory"
 
 
 def _between(rng, low, high):
