@@ -25,7 +25,7 @@ pub(super) fn matches_request(
 }
 
 pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Md5Many> {
-    if part_size != 16 << 20 || size / part_size < 32 {
+    if !part_size.is_multiple_of(1 << 20) || size / part_size < 32 {
         return None;
     }
     let engine = Md5Many::new();

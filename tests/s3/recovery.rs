@@ -73,6 +73,9 @@ pub(super) fn serve_upload(
     }
     let mut body = vec![0; length];
     socket.read_exact(&mut body).unwrap();
+    if fault == "recovery-upload-resume" {
+        return serve_interrupted_upload(socket, method, target, length, gate);
+    }
     match (fault, method) {
         ("recovery-upload-denied-start", "POST") if target.contains("uploads") => {
             return reply(socket, 403, &[], b"", false);
@@ -205,6 +208,54 @@ pub(super) fn serve_upload(
         }
         _ => panic!("unexpected request {method} {target}"),
     }
+}
+
+const LARGE_PART: usize = 16 << 20;
+/// Refuse the second part of an upload once. The next run lists the first,
+/// which must not be sent again, and sends the second at the same size.
+fn serve_interrupted_upload(
+    socket: &mut TcpStream,
+    method: &str,
+    target: &str,
+    length: usize,
+    (refused, listed): &(AtomicBool, AtomicBool),
+) {
+    let mut fields = Vec::new();
+    let (status, body) = match method {
+        "HEAD" => (404, String::new()),
+        "GET" if target.contains("uploadId=new-upload") => {
+            listed.store(true, Ordering::SeqCst);
+            (200, format!("<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>\"part\"</ETag><Size>{LARGE_PART}</Size></Part></ListPartsResult>"))
+        }
+        "GET" => (
+            200,
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
+        ),
+        "POST" if target.contains("uploads") => {
+            assert!(!refused.load(Ordering::SeqCst), "the upload started again");
+            (200, "<InitiateMultipartUploadResult><UploadId>new-upload</UploadId></InitiateMultipartUploadResult>".into())
+        }
+        "PUT" => {
+            fields.push(("ETag".into(), "\"part\"".into()));
+            if target.contains("partNumber=1&") {
+                assert!(!listed.load(Ordering::SeqCst), "a listed part was resent");
+                assert_eq!(length, LARGE_PART);
+                (200, String::new())
+            } else {
+                assert!(target.contains("partNumber=2&"), "{target}");
+                assert_eq!(length, 1 << 20);
+                let first = !refused.swap(true, Ordering::SeqCst);
+                (if first { 403 } else { 200 }, String::new())
+            }
+        }
+        "POST" => (
+            200,
+            "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>"
+                .into(),
+        ),
+        _ => panic!("unexpected request {method} {target}"),
+    };
+    reply(socket, status, &fields, body.as_bytes(), method == "HEAD");
 }
 
 struct ReadOnlyDirectory(std::path::PathBuf);
@@ -552,6 +603,42 @@ fn ordinary_multipart_upload_stores_whole_file_hash() {
     );
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(server.gate.0.load(Ordering::Relaxed));
+}
+
+/// The automatic part size depends on what else a batch sends, and has
+/// changed between versions: a rerun keeps the size the upload began with.
+#[test]
+fn an_interrupted_upload_keeps_its_part_size() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("recovery-upload-resume");
+    std::fs::write(
+        temp.path().join("source"),
+        vec![b'x'; LARGE_PART + (1 << 20)],
+    )
+    .unwrap();
+    let copy = |tuning: &[&str]| {
+        let mut command = server.command_with_part_size(temp.path(), 0, false);
+        command
+            .args(tuning)
+            .args(["--s3-endpoint", &server.address])
+            .args(["source", "--to", "s3://bucket", "--as", "object"])
+            .capture_output()
+            .unwrap()
+    };
+    let first = copy(&["--performance-tuning", "s3-part-size=16M"]);
+    assert!(!first.status.success(), "{}", output_text(&first));
+    assert!(
+        server.gate.0.load(Ordering::SeqCst),
+        "{}",
+        output_text(&first)
+    );
+    // On its own this file would be sent in 5 MiB parts.
+    let rerun = copy(&[]);
+    assert!(rerun.status.success(), "{}", output_text(&rerun));
+    assert!(
+        server.gate.1.load(Ordering::SeqCst),
+        "the parts were listed"
+    );
 }
 
 #[test]

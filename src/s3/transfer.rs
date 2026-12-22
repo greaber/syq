@@ -784,11 +784,7 @@ impl Engine {
                 }
                 let mut service_times = service_times.into_iter();
                 let local_limit = if let [job] = &plan[..] {
-                    #[cfg(target_os = "linux")]
-                    let memory = crate::resources::Capacity::initial_memory();
-                    #[cfg(not(target_os = "linux"))]
-                    let memory = u64::MAX;
-                    self.local_download_limit(job.size, memory)
+                    self.local_download_limit(job.size, super::tuning::initial_memory())
                 } else {
                     None
                 };
@@ -1813,9 +1809,12 @@ impl Engine {
                 |(algorithm, _)| algorithm,
             )
         });
-        let part_size = self.part_size(size);
+        let mut part_size = self.part_size(size);
         if part_size > 5 * 1024 * 1024 * 1024 {
             bail!("file exceeds the S3 multipart size limit");
+        }
+        if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
+            part_size = self.resumable_part(&source.key, size, part_size)?;
         }
         let algorithm = Algorithm::for_upload(
             self.options.endpoint.as_deref(),
@@ -2313,6 +2312,20 @@ impl Engine {
                 );
             }
         }
+    }
+    /// The part size to upload `key` with: that of an interrupted upload to
+    /// go on with, or else `planned`. The automatic size depends on the rest
+    /// of the batch, which may have changed since.
+    fn resumable_part(&self, key: &str, size: u64, planned: u64) -> Result<u64> {
+        if !self.options.automatic_part_size {
+            return Ok(planned);
+        }
+        let state = State::open(&self.identity(key, "upload"))?;
+        let saved: Option<UploadState> = state.load()?;
+        Ok(saved
+            .map(|old| old.part_size)
+            .filter(|&part| super::tuning::automatic_upload_part(part, size))
+            .unwrap_or(planned))
     }
     async fn prepare_multipart(
         &self,
@@ -3115,7 +3128,11 @@ impl Engine {
                 && existing.is_some_and(|m| m.is_file() && m.len != job.size)
                 && !self.args.update
                 && !self.args.protects_existing_contents());
+        // An object already described, as one named by its key is, needs no
+        // such headers: all its ranges can start at once, each checked
+        // against the known ETag and size.
         let mut get_first = needs_body
+            && (job.source_object.is_none() || job.size <= part_size)
             && !self.args.dry_run
             && !job.key.ends_with('/')
             && selected == Some(true)
@@ -3747,7 +3764,9 @@ impl Engine {
                             return Ok::<_, anyhow::Error>((index, None));
                         }
                     }
-                    let parallel = output.parallel_ranges();
+                    // Hash ranges on more than one executor thread, as
+                    // `admission::parallel` does objects.
+                    let parallel = limit > 1;
                     let range = async move {
                         let mut tree = stream_blake3.then(|| subtrees::Part::new(offset, length));
                         let hashes = engine
@@ -3867,7 +3886,12 @@ impl Engine {
         .await;
         if let Err(error) = published {
             let record = record.lock().await;
-            if record.dirty {
+            if record.state.parts.is_empty() {
+                // No part arrived, as when an object can be found but not
+                // read: there is no progress for a rerun to keep.
+                let _ = remove_partial(root, &record.state);
+                let _ = state.clear();
+            } else if record.dirty {
                 // Keep the download or publication failure as the reported error.
                 let _ = state.save(&record.state);
             }

@@ -2351,6 +2351,10 @@ fn serve(
         return;
     }
     assert_eq!(method, "GET");
+    if fault == "denied-get" {
+        reply(&mut socket, 403, &[], b"", false);
+        return;
+    }
     let Some(range) = headers.get("range") else {
         if fault == "single-swap" {
             let mut head =
@@ -2423,7 +2427,12 @@ fn serve(
                 head.push_str(&format!("{name}: {value}\r\n"));
             }
             head.push_str("\r\n");
-            socket.write_all(head.as_bytes()).unwrap();
+            // The HEAD that found an object by its key described it already:
+            // its ranges need not wait for the first one's headers either.
+            let named = fault == "initial-range-overlap";
+            if !named {
+                socket.write_all(head.as_bytes()).unwrap();
+            }
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut report = std::time::Instant::now() + Duration::from_secs(1);
             while !gate.1.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
@@ -2437,6 +2446,9 @@ fn serve(
                 gate.1.load(Ordering::Acquire),
                 "next range did not overlap first body"
             );
+            if named {
+                let _ = socket.write_all(head.as_bytes());
+            }
             let _ = socket.write_all(&body);
             return;
         }
@@ -2908,6 +2920,34 @@ fn s3_late_close_preserves_download_destination() {
             );
         }
     }
+}
+
+/// An object that can be found but not read, for lack of a decryption
+/// permission for example, leaves nothing for a rerun to go on with.
+#[test]
+fn s3_refused_multipart_download_leaves_no_partial_or_record() {
+    let server = Server::start("denied-get");
+    let temp = crate::test_support::tempdir().unwrap();
+    let output = server
+        .command_with_part_size(temp.path(), 0, true)
+        .args(["--s3-endpoint", &server.address])
+        .args(["--from", "s3://bucket", "data/file", "--as", "download"])
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    let left: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "cache")
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(!std::fs::read_dir(temp.path().join("cache/syq/s3"))
+        .unwrap()
+        .any(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|e| e == "json")));
 }
 
 #[test]

@@ -439,7 +439,7 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     const FAR: u64 = 100;
     let example = "https://storage.example";
     let tigris = "https://t3.storage.dev";
-    // Part size and parts per object for a 32 GiB object; requests in flight
+    // Part size and parts per object for 32 GiB objects; requests in flight
     // when a batch of such objects starts, and when 512 small ones start
     // (`None`: as many as the batch's memory and descriptors allow).
     for (route, endpoint, ms, parts, small) in [
@@ -465,7 +465,7 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
             engine.tuning.observe_control(Duration::from_millis(ms));
             let case = format!("{route} {endpoint} {ms} ms {extra}");
             let fixed = (extra == "s3-requests=128").then_some(128);
-            engine.object_workers([32u64 << 30].into_iter()).unwrap();
+            engine.object_workers([32u64 << 30; 4].into_iter()).unwrap();
             let workers = match (extra, route) {
                 ("s3-parts-per-object=7", _) => 7,
                 (_, "copy") => fixed.unwrap_or(parts.1),

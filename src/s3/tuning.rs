@@ -38,7 +38,7 @@
 use super::{outage::Outage, Options, Route};
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::Duration,
@@ -95,11 +95,37 @@ pub(super) const NEAR_FAR_LATENCY: Duration = Duration::from_millis(32);
 /// many and hold far less memory in flight.
 pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 
+/// The parts one object has in flight at most when a batch has others to
+/// fill the request limit, and the requests a batch in parts starts with.
+pub(super) const OBJECT_PARTS: usize = 64;
+/// The most of the available memory that the parts of one object may fill,
+/// at what each of them has been seen to hold while downloading: a direct
+/// write buffer, and what the connection has received beyond it.
+const PARTS_MEMORY_SHARE: u64 = 8;
+const PART_MEMORY: u64 = 3 << 20;
+/// The largest automatic upload part, which is also the largest file sent
+/// in one request, and the smallest part S3 accepts.
+pub(super) const UPLOAD_PART: u64 = 16 << 20;
+const MIN_UPLOAD_PART: u64 = 5 << 20;
+
 /// The largest file kept in memory between hashing and a single PUT.
 pub(super) const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
 /// The most upload bytes held across files at once, from the read
 /// that hashes each file to the request that sends it.
 pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
+
+/// Whether `part` is a size that automatic uploads of `size` bytes may use.
+pub(super) fn automatic_upload_part(part: u64, size: u64) -> bool {
+    (MIN_UPLOAD_PART..=UPLOAD_PART).contains(&part) && size.div_ceil(part) <= 10_000
+}
+
+/// Memory available when the copy started, or `u64::MAX` where unknown.
+pub(super) fn initial_memory() -> u64 {
+    #[cfg(target_os = "linux")]
+    return crate::resources::Capacity::initial_memory();
+    #[cfg(not(target_os = "linux"))]
+    u64::MAX
+}
 
 pub(super) struct Tuning {
     control: Arc<ControlSamples>,
@@ -110,6 +136,9 @@ pub(super) struct Tuning {
     retained_upload_files: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     pub upload_buffer_bytes: u64,
     pub upload_buffers: Arc<tokio::sync::Semaphore>,
+    /// What `share` chose for the current batch.
+    object_parts: AtomicUsize,
+    upload_part: AtomicU64,
 }
 impl Tuning {
     /// `control` receives the client's HEAD and LIST response times, and
@@ -120,16 +149,7 @@ impl Tuning {
         control: Arc<ControlSamples>,
         outage: Arc<Outage>,
     ) -> Self {
-        Self::with_memory(options, args, control, outage, || {
-            #[cfg(target_os = "linux")]
-            {
-                crate::resources::Capacity::initial_memory()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                u64::MAX
-            }
-        })
+        Self::with_memory(options, args, control, outage, initial_memory)
     }
 
     pub(super) fn with_memory(
@@ -172,6 +192,8 @@ impl Tuning {
             // same starts for all providers.
             tigris: !options.route.is_server_copy() && options.is_tigris(),
             requests,
+            object_parts: AtomicUsize::new(OBJECT_PARTS),
+            upload_part: AtomicU64::new(UPLOAD_PART),
         }
     }
     /// Keep at most one file per request slot across hashing and sending.
@@ -216,6 +238,34 @@ impl Tuning {
     /// rather than doubling when `gradual`.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
+    }
+    /// Fit parts to a batch that has `objects` in progress at most and moves
+    /// `bytes` in all, once `configure` has set its ceiling. Batches with
+    /// enough of both keep the usual settings.
+    pub fn share(&self, objects: usize, bytes: u64, available: impl FnOnce() -> u64) {
+        // The request limit finds how many requests pay, but only while it is
+        // full: a few objects at the usual parts each would hold it down.
+        let mut parts = self.request_capacity().div_ceil(objects.max(1));
+        if parts > OBJECT_PARTS {
+            let room = available() / PARTS_MEMORY_SHARE / PART_MEMORY;
+            parts = parts.min(usize::try_from(room).unwrap_or(usize::MAX));
+        }
+        self.object_parts.store(parts.max(OBJECT_PARTS), Relaxed);
+        // S3 limits the rate of each connection, so a small batch in large
+        // parts leaves most of the starting requests, and the path, unused.
+        let part = bytes
+            .div_ceil(OBJECT_PARTS as u64)
+            .next_multiple_of(1 << 20)
+            .clamp(MIN_UPLOAD_PART, UPLOAD_PART);
+        self.upload_part.store(part, Relaxed);
+    }
+    /// The parts one object of the batch may have in flight.
+    pub fn object_parts(&self) -> usize {
+        self.object_parts.load(Relaxed)
+    }
+    /// The part size for the batch's files over `UPLOAD_PART`.
+    pub fn upload_part(&self) -> u64 {
+        self.upload_part.load(Relaxed)
     }
     /// The most requests that may be in flight: the count the user fixed, or
     /// the batch's ceiling.
@@ -452,9 +502,12 @@ impl Window {
     }
     /// Bring the window up to `now`, with `active` requests in flight since
     /// it was last brought up to date, or start it once `settled`. Call
-    /// before `active` changes.
+    /// before `active` changes. A window starts again after a while without
+    /// requests, as when a file is hashed between the check of its
+    /// destination and its first part: that time says nothing of the limit.
     fn advance(&mut self, now: Instant, active: usize, settled: bool) {
-        if self.start.is_some() {
+        let idle = active == 0 && now.saturating_duration_since(self.last) >= SAMPLE;
+        if self.start.is_some() && !idle {
             self.area += active as f64 * now.saturating_duration_since(self.last).as_secs_f64();
             self.last = now;
         } else if settled {

@@ -723,7 +723,83 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
         retained_upload_files: Default::default(),
         upload_buffer_bytes: 1,
         upload_buffers: Arc::new(tokio::sync::Semaphore::new(1)),
+        object_parts: AtomicUsize::new(OBJECT_PARTS),
+        upload_part: AtomicU64::new(UPLOAD_PART),
     }
+}
+
+#[test]
+fn a_few_objects_share_the_request_ceiling_within_memory() {
+    const MIB: u64 = 1 << 20;
+    let tuning = new_tuning(false, true);
+    let parts = |objects, memory| {
+        tuning.share(objects, 1 << 40, || memory);
+        tuning.object_parts()
+    };
+    tuning.configure(OBJECT_PARTS, 256, false);
+    assert_eq!(parts(1, u64::MAX), 256);
+    assert_eq!(parts(2, u64::MAX), 128);
+    assert_eq!(parts(3, u64::MAX), 86);
+    // An eighth of the memory, at 3 MiB a part, but never below the usual.
+    assert_eq!(parts(1, 4 << 30), 170);
+    assert_eq!(parts(1, 1 << 30), OBJECT_PARTS);
+    // Enough objects fill the limit by themselves, without a memory sample.
+    for objects in [4, 32] {
+        tuning.share(objects, 1 << 40, || unreachable!());
+        assert_eq!(tuning.object_parts(), OBJECT_PARTS);
+    }
+    // A ceiling below the usual parts still bounds requests, not parts.
+    tuning.configure(OBJECT_PARTS, 16, false);
+    assert_eq!(parts(1, u64::MAX), OBJECT_PARTS);
+    assert_eq!(tuning.request_limit(), 16);
+
+    // Small batches are divided among the starting requests.
+    for (bytes, part) in [
+        (0, 5),
+        (17 * MIB, 5),
+        (320 * MIB, 5),
+        (320 * MIB + 1, 6),
+        (400 * MIB, 7),
+        (1024 * MIB - 1, 16),
+        (1024 * MIB, 16),
+        (1 << 50, 16),
+    ] {
+        tuning.share(1, bytes, || 0);
+        assert_eq!(tuning.upload_part(), part * MIB, "{bytes}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_starts_again_after_a_time_without_requests() {
+    let (budget, _) = new_budget(None, None);
+    budget.configure(32, 4096, false);
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    // One request checks a destination, and then a file is hashed.
+    let check = poll_permit(&budget, &mut cx);
+    tokio::time::advance(Duration::from_millis(10)).await;
+    drop(check);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    // The first requests for its parts fill the limit, and are enough to
+    // show it: ten idle seconds in their window would hide them.
+    let mut held: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    held.drain(..31);
+    assert_eq!(budget.limit(), 32);
+    held.clear();
+    assert_eq!(budget.limit(), 64);
+
+    // One request at a time leaves an instant between them. Only a real
+    // pause starts the window again, or the limit could never leave one.
+    budget.configure(1, 4096, false);
+    for _ in 0..MIN_COMPLETIONS {
+        assert_eq!(budget.limit(), 1);
+        let request = poll_permit(&budget, &mut cx);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        drop(request);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    assert_eq!(budget.limit(), 2);
 }
 
 #[test]

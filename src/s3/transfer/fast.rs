@@ -7,7 +7,7 @@ use crate::s3::{admission::Concurrency, tuning, writer};
 const MULTIPART_OBJECTS: usize = 32;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
-const MULTIPART_REQUESTS: usize = 64;
+const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 const FAR_SMALL_REQUESTS: usize = 256;
@@ -329,6 +329,8 @@ impl Engine {
             self.initial_requests(tiny, small_upload, single_request, capacity);
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
+        self.tuning
+            .share(objects.min(count as usize), bytes, tuning::initial_memory);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
@@ -406,7 +408,8 @@ impl Engine {
                 // Each part passes through memory on its way.
                 Route::Relay { .. } => 16 * 1024 * 1024,
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
-                Route::Upload => 16 * 1024 * 1024,
+                Route::Upload if size > tuning::UPLOAD_PART => self.tuning.upload_part(),
+                Route::Upload => tuning::UPLOAD_PART,
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
@@ -464,9 +467,14 @@ impl Engine {
     // at least four rounds of requests at the usual multipart concurrency.
     // Keep recovery parts at their original size across clients and reruns.
     pub(super) fn download_range_size(&self, size: u64, part_size: u64) -> u64 {
+        let usual = if self.options.automatic_concurrency {
+            MULTIPART_REQUESTS
+        } else {
+            MULTIPART_REQUESTS.max(self.part_workers())
+        };
         if self.options.automatic_part_size
             && part_size == 8 << 20
-            && size >= 4 * MULTIPART_REQUESTS.max(self.part_workers()) as u64 * (2 * part_size)
+            && size >= 4 * usual as u64 * (2 * part_size)
             && self.tuning.far()
         {
             2 * part_size
@@ -485,9 +493,11 @@ impl Engine {
                 // The relay's buffer budget bounds the parts in memory.
                 Route::Relay { .. } => 32,
                 Route::Download if self.tuning.local() => LOCAL_WORKERS,
+                // Counts measured there; they do not grow for a lone object.
                 Route::Upload if self.tuning.tigris() => 32,
+                Route::Download if self.tuning.tigris() => tuning::OBJECT_PARTS,
                 // The request limit, not this, bounds parts across objects.
-                Route::Upload | Route::Download => 64,
+                Route::Upload | Route::Download => self.tuning.object_parts(),
             }
         };
         self.cap_part_workers(workers)
