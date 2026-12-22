@@ -399,6 +399,28 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
     }
 }
 
+/// What is remembered must not cost a growing directory requests that a copy
+/// without it saves.
+#[test]
+fn a_rerun_with_many_new_files_asks_no_more_than_a_first_copy() {
+    for (known, new) in [(12, 939), (12, 2100), (600, 700), (1100, 1000)] {
+        let asked_about = [true, false].map(|remembered| {
+            let store = uploaded(known);
+            for i in 0..new {
+                std::fs::write(store.path(&format!("tree/new{i:05}")), "new").unwrap();
+            }
+            if !remembered {
+                std::fs::remove_dir_all(store.path("cache")).unwrap();
+            }
+            asked(&store.upload(&["--dry-run"]), "HEAD")
+        });
+        assert!(
+            asked_about[0] <= asked_about[1],
+            "{known} {new} {asked_about:?}"
+        );
+    }
+}
+
 /// Only what a listing shows is relied on, so its order does not matter.
 #[test]
 fn an_unordered_listing_costs_requests_and_nothing_else() {

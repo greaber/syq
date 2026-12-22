@@ -733,9 +733,14 @@ impl Discovery {
         let bucket = options.bucket.as_str();
         let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), bucket);
         let matched = keys.matched.clone();
-        let worthwhile = matched.iter().filter(|matched| **matched).count() >= LIST_COST;
+        let expected = matched.iter().filter(|matched| **matched).count();
+        let worthwhile = expected >= LIST_COST;
         let present_only = listing::lists_in_key_order(bucket) && !divides;
-        if present_only && !(worthwhile && keys.len() > PAGE) {
+        // Such pages show no key absent, where a complete listing of a small
+        // prefix does. With fewer than half of the keys expected, that could
+        // cost more requests for new keys than it saves.
+        let ahead = keys.len() > PAGE && 2 * expected >= keys.len();
+        if present_only && !(worthwhile && ahead) {
             return Self::start_unordered(client, bucket, segments, keys, worthwhile, progress)
                 .await;
         }
