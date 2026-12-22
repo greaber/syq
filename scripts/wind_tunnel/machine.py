@@ -26,6 +26,7 @@ import time
 from typing import NamedTuple
 
 from tooling import ToolError, output, sha256_file
+from wind_tunnel import judge
 
 ROOT = Path(__file__).resolve().parents[2]
 GUEST = ROOT / "tests/wind-tunnel"
@@ -380,7 +381,8 @@ class Tunnel:
                 result = future.result()
                 for index in indexes:
                     results[index] = result
-                if not self.real and "error" not in result:
+                # Something that went wrong once may not do so again.
+                if not self.real and (result.get("correct") or judge.stopped(result)):
                     keep(result, path)
                 progress(done, len(missing), started, label)
         finally:

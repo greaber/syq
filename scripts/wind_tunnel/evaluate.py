@@ -80,7 +80,7 @@ def strayed(situation, results):
 def changes(runs, chosen, draws):
     """What the new build changes in each situation, without fixed counts."""
     runs.add([(situation, build, draws_of(situation, draws)) for situation in chosen
-              for build in (runs.base, runs.new)], "copies of suspects")
+              for build in (runs.base, runs.new)], "copies of the simulator's situations")
     return [judge.compare(runs.of(situation, runs.base), runs.of(situation, runs.new))
             for situation in chosen]
 

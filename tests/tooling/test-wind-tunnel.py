@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -190,11 +191,15 @@ class Judging(unittest.TestCase):
         self.assertEqual(judge.between({2: [STOPPED]}), [])
 
     def test_the_report_says_how_often_a_change_loses(self):
-        for after, said in (([9] * 7 + [15, 11.5], "1.50× as long at worst, slower in 2 of 9 draws"),
-                            ([20] * 8 + [10], "1.85× as long, slower in 8 of 9 draws"),
-                            ([20] * 9, "2.0× as long"),
-                            ([5] * 8 + [12], "1.81× as fast, slower in 1 of 9 draws")):
-            self.assertEqual(report.effect([result(10)] * 9, [result(time) for time in after]), said)
+        for after, said in (
+                ([9] * 7 + [15, 11.5], "1.50× as long at worst, over 10% slower in 2 of 9 draws"),
+                ([20] * 8 + [10], "1.85× as long, over 10% slower in 8 of 9 draws"),
+                # The others are slower too, only less so.
+                ([10.8] * 8 + [12], "1.09× as long, over 10% slower in 1 of 9 draws"),
+                ([20] * 9, "2.0× as long"),
+                ([5] * 8 + [12], "1.81× as fast, over 10% slower in 1 of 9 draws")):
+            change = judge.compare([result(10)] * 9, [result(time) for time in after])
+            self.assertEqual(report.in_words(change), said)
 
     def test_copies_that_never_end_are_never_called_no_difference(self):
         done = result(10)
@@ -285,10 +290,13 @@ class Judging(unittest.TestCase):
             runs(right=[16] * 3, partly=[10, 10, 13], wrong=[13] * 3, memory=[5] * 3),
             ["old", "new"], {}, ("6.18.70", "6.18.2"))
         self.assertRegex(text, r"Right +2\.0× as long +1\.60× as long")
-        self.assertRegex(text, r"Partly +1\.30× as long +1\.30× as long at worst, slower in 1 of 3 dr")
+        self.assertRegex(text, r"Partly +1\.30× as long +1\.30× as long at worst, over 10% "
+                               r"slower in 1 of 3 draws")
         self.assertRegex(text, r"Wrong +no real difference +1\.30× as long")
         self.assertRegex(text, r"Memory +– +2\.0× as fast")
         self.assertIn("The two agree in 2 of 3.", text)
+        text = report.reality(chosen[3:], {}, runs(memory=[5] * 3), ["old", "new"], {}, ("6", "6"))
+        self.assertNotIn("agree", text)
 
 
 class Situations(unittest.TestCase):
@@ -626,6 +634,18 @@ class Simulator(unittest.TestCase):
         self.assertEqual([simulator.find("warm").possible(real) for real in (False, True)],
                          [False, True])
 
+    def test_any_copy_of_a_case_can_count(self):
+        whole = simulator.find("stale-high")
+        self.assertEqual(simulator.find("stale-high/3").copies, whole.copies)
+        second = simulator.find("stale-high/2")
+        self.assertEqual((second.name, second.title),
+                         ("sim:stale-high/2", "Stale high, copy 2 (simulator's)"))
+        self.assertEqual(second.copies, whole.copies[:2])
+        self.assertTrue(second.sentence().startswith("2 copies, the last of which counts. Copy 1: "))
+        for name in ("stale-high/4", "stale-high/0", "stale-high/x", "random-1/2"):
+            with self.assertRaisesRegex(ToolError, "no case " + name):
+                simulator.find(name)
+
     def test_sizes_come_in_turn(self):
         files = simulator.find("mixed").cases(1, 8)[0]["files"]
         self.assertEqual(files["in_turn"], [1024, 4096, 32768, 65536])
@@ -665,6 +685,11 @@ class Simulator(unittest.TestCase):
             self.assertTrue(20_000 < abs(by) <= 500_000)
             self.assertEqual(rules["stalls"], [[5_552_590 + by, 7_030_210 + by]])
             self.assertEqual(rules["change"][1], 191)
+        # What holds from the start still does.
+        held = simulator.shifted({"stalls": [[0, 2_000_000], [3_000_000, 4_000_000]]}, 2)["stalls"]
+        self.assertEqual(held[0][0], 0)
+        self.assertEqual(held[1][1] - held[1][0], 1_000_000)
+        self.assertNotEqual(held[1][0], 3_000_000)
 
     def test_the_scout_judges_every_case(self):
         kept = {"base": {f"random-{number}": {"1": 10, "2": 10, "3": 10} for number in range(1, 5)},
@@ -749,12 +774,53 @@ class Simulator(unittest.TestCase):
         self.assertRegex(text, r"sim:random-5015 +10\.0 s +→ +20\.0 s +2\.0× as long +"
                                r"simulator: 1\.70× as long")
         self.assertRegex(text, r"sim:random-42 +10\.0 s +→ +10\.0 s +no real difference +"
-                               r"simulator: 1\.30× as long at worst, slower in 1 of 3 draws")
+                               r"simulator: 1\.30× as long at worst, over 10% slower in 1 of 3 draws")
         # Only the one that is really slower is described.
         self.assertEqual(text.count("Update "), 1)
 
 
+    def test_the_wind_tunnel_scouts_when_the_simulator_cannot(self):
+        class Runs(FakeRuns):
+            def add(self, wanted, _label):
+                for situation, build, draws in wanted:
+                    # One draw of one case is much slower, and another case a little.
+                    slow = {"sim:random-4": [10, 10, 25], "sim:random-2": [13] * 9}.get(
+                        situation.name if build.name == "new" else "", [])
+                    runs = self.of(situation, build)
+                    runs += [result(time) for time in (slow + [10] * draws)[len(runs):draws]]
+        options = argparse.Namespace(scout=1000, width=4, finds=5)
+        with (mock.patch.object(simulator, "scout", side_effect=ToolError("no such thing")),
+              contextlib.redirect_stdout(io.StringIO()) as said):
+            command_line().scout(Runs(None), options)
+        text = said.getvalue()
+        self.assertIn("The simulator cannot scout this change: no such thing", text)
+        self.assertIn("The wind tunnel tried 4 of the simulator's situations. Faster in 0", text)
+        found = [line.split()[0] for line in text.splitlines() if "→" in line]
+        self.assertEqual(found, ["sim:random-4", "sim:random-2"])
+        self.assertNotIn("simulator:", text)
+
+
 class Builds(unittest.TestCase):
+    def test_a_copy_that_went_wrong_is_tried_again(self):
+        """A server that did not start once must not fail every later run."""
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(machine, "WORK", Path(directory)):
+            tunnel = object.__new__(machine.Tunnel)
+            tunnel.__dict__.update(real=False, jobs=1, digest=[], processes=set(), stopping=False,
+                                   lock=threading.Lock())
+            copies = [machine.Copy(machine.Build("x", "", Path("x")),
+                                   situations.cases({"files": 10}, 1, 8))]
+            for outcome, kept in (({"error": "no machine"}, False),
+                                  ({"correct": False, "failure": {"timed_out": False}}, False),
+                                  (STOPPED, True), (result(3), True)):
+                with (mock.patch.object(tunnel, "_run", return_value=outcome) as ran,
+                      mock.patch.object(machine, "progress")):
+                    for _ in range(2):
+                        self.assertEqual(tunnel.run(copies), [outcome])
+                self.assertEqual(ran.call_count, 1 if kept else 2, msg=outcome)
+                for path in Path(directory).rglob("*.json"):
+                    path.unlink()
+
     def test_an_executable_is_kept_as_it_was(self):
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "syq")

@@ -31,8 +31,9 @@ def in_words(change, before=0, after=0):
     """A verdict from the judge. `before` and `after` say how many copies had
     to be stopped. How many times as long one of those would have taken is not
     known."""
-    draws = len(change["ratios"])
-    often = f", slower in {change['lost']} of {draws} draws" if 0 < change["lost"] < draws else ""
+    draws, often = len(change["ratios"]), ""
+    if 0 < change["lost"] < draws:
+        often = f", over {judge.LOST - 1:.0%} slower in {change['lost']} of {draws} draws"
     if change["verdict"] == "same":
         return "no real difference"
     if change["verdict"] == "unfinished":
@@ -51,12 +52,6 @@ def in_words(change, before=0, after=0):
 def verdict_on(entry, builds):
     """In words, for one situation that the judge has seen."""
     return in_words(entry["change"], *(entry["builds"][build]["stopped"] for build in builds))
-
-
-def effect(before, after):
-    """What a change did, in words, from the results before and after it."""
-    return in_words(judge.compare(before, after),
-                    *(judge.summary(results)["stopped"] for results in (before, after)))
 
 
 def table(rows):
@@ -165,10 +160,11 @@ def scouted(tried, simulated, chosen, changes, runs):
     if not chosen:
         return text + " None needs a closer look."
     rows = []
-    for situation in chosen:
-        before, after = (runs.of(situation, build) for build in (runs.base, runs.new))
-        row = (situation.name, lasted(judge.summary(before)), "→", lasted(judge.summary(after)),
-               effect(before, after))
+    for situation, change in zip(chosen, changes):
+        before, after = (judge.summary(runs.of(situation, build))
+                         for build in (runs.base, runs.new))
+        row = (situation.name, lasted(before), "→", lasted(after),
+               in_words(change, before["stopped"], after["stopped"]))
         rows.append(row + ((f"simulator: {in_words(tried[situation.name])}",) if simulated else ()))
     text += "\nReal copies of the worst of each kind:\n" + table(rows)
     lost = [situation for situation, change in zip(chosen, changes)
@@ -235,17 +231,22 @@ def reality(chosen, virtual, real, builds, best, kernels):
 
 def predicted(chosen, virtual, real, builds):
     """Whether virtual time was right about what the change does."""
-    rows, same, both = [("", "virtual", "real")], 0, 0
+    rows, agree = [("", "virtual", "real")], []
     for situation in chosen:
-        found = [[runs[situation.name][build] for build in builds] if situation.name in runs
-                 else None for runs in (virtual, real)]
-        rows.append((situation.title, *(effect(*pair) if pair else "–" for pair in found)))
-        if all(found):
-            both += 1
-            guess, truth = (judge.compare(*pair)["verdict"] for pair in found)
-            same += guess == truth or {guess, truth} == set(judge.LOSSES)
-    return (f"What the change does, in virtual time and on this machine\n{table(rows)}\n"
-            f"The two agree in {same} of {both}.")
+        verdicts, cells = [], []
+        for runs in (virtual, real):
+            if situation.name not in runs:
+                cells.append("–")
+                continue
+            pair = [runs[situation.name][build] for build in builds]
+            change = judge.compare(*pair)
+            verdicts.append("lost" if change["verdict"] in judge.LOSSES else change["verdict"])
+            cells.append(in_words(change, *(judge.summary(results)["stopped"] for results in pair)))
+        rows.append((situation.title, *cells))
+        if len(verdicts) == 2:
+            agree.append(verdicts[0] == verdicts[1])
+    text = f"What the change does, in virtual time and on this machine\n{table(rows)}"
+    return text + (f"\nThe two agree in {sum(agree)} of {len(agree)}." if agree else "")
 
 
 def cost_words(results):

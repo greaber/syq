@@ -10,6 +10,7 @@ import collections
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,7 +37,8 @@ SMALL, SETUP = 500, 250_000
 # Cases that belong with the known situations: remembered counts that no longer
 # fit, a slow destination, and capacity that opens up or stops late. None is
 # from the suite that `tuner_cases` holds out for independent checks.
-KNOWN = ("stale-high", "stale-low", "both-slow", "random-4375", "random-4617", "random-5015")
+KNOWN = ("stale-high/2", "stale-high/3", "stale-low/2", "stale-low/3", "both-slow", "random-4375",
+         "random-4617", "random-5015")
 
 
 class Simulated(NamedTuple):
@@ -47,13 +49,12 @@ class Simulated(NamedTuple):
     copies: list
 
     def sentence(self):
-        parts = []
+        if len(self.copies) == 1:
+            return words(self.copies[0])
+        parts = [f"{len(self.copies)} copies, the last of which counts."]
         for copy, spec in enumerate(self.copies, 1):
-            text = words(spec)
-            if len(self.copies) > 1:
-                again = copy > 1 and spec == self.copies[copy - 2]
-                text = f"Copy {copy}: {'the same again.' if again else text}"
-            parts.append(text)
+            again = copy > 1 and spec == self.copies[copy - 2]
+            parts.append(f"Copy {copy}: {'the same again.' if again else words(spec)}")
         return " ".join(parts)
 
     def moments(self, draw):
@@ -87,8 +88,11 @@ def shifted(spec, draw):
         return spec
     after = situations.moved([at / 1e6 for at in before], draw)
     by = round(after[-1] * 1e6) - before[-1]
-    return spec | {"stalls": [[at + by for at in stall] for stall in spec.get("stalls", [])],
-                   "change": spec.get("change") and [spec["change"][0] + by, spec["change"][1]]}
+
+    def later(at):
+        return at + by if at else at
+    return spec | {"stalls": [[later(at) for at in stall] for stall in spec.get("stalls", [])],
+                   "change": spec.get("change") and [later(spec["change"][0]), spec["change"][1]]}
 
 
 def given(spec):
@@ -176,18 +180,26 @@ def words(spec):
 
 
 def find(name):
-    """The situation for a case, by its name in `tuner_cases`."""
-    if name.startswith("random-") and name.removeprefix("random-").isdecimal():
-        cases = tuner_cases.suite("random", 1, int(name.removeprefix("random-")))
+    """The situation for a case, by its name in `tuner_cases`. As in the
+    simulator's reports, `/2` after it stands for the second copy of a case
+    with several. Without a number the last one counts."""
+    case, _, copy = name.partition("/")
+    if case.startswith("random-") and case.removeprefix("random-").isdecimal():
+        cases = tuner_cases.suite("random", 1, int(case.removeprefix("random-")))
     else:
         cases = tuner_cases.suite("matrix", 0, 0) | tuner_cases.suite("holdout", 0, 0)
-    if name not in cases:
+    copies = cases.get(case, [])
+    if copy and copy.isdecimal() and int(copy) <= len(copies):
+        copies = copies[:int(copy)]
+    elif copy:
+        copies = []
+    if not copies:
         raise ToolError(f"the simulator has no case {name}")
-    strange = sorted({part for spec in cases[name] for part in given(spec)} & MODEL_ONLY)
+    strange = sorted({part for spec in copies for part in given(spec)} & MODEL_ONLY)
     if strange:
         raise ToolError(f"{PREFIX}{name} needs {listed(strange)}, which only the simulator has")
-    return Simulated(PREFIX + name, name.replace("-", " ").capitalize() + " (simulator's)",
-                     cases[name])
+    title = case.replace("-", " ").capitalize() + (f", copy {copy}" if copy else "")
+    return Simulated(PREFIX + name, f"{title} (simulator's)", copies)
 
 
 def known():
@@ -219,21 +231,29 @@ def simulate(build, count, first, rounds):
     with machine.checkout(build.commit, "quick") as tree, \
             tempfile.TemporaryDirectory(dir=machine.WORK) as scratch:
         machine.say(f"Simulating {count} situations with {build.name}")
-        process = subprocess.Popen(
-            ["nice", sys.executable, str(tree / MODEL[0]), "simulate", str(Path(scratch) / "out"),
-             "--suite", "random", "--samples", str(count), "--seed", str(first),
-             "--rounds", str(rounds), "--workers", "32"],
-            env=os.environ | {"CARGO_TARGET_DIR": str(machine.WORK / "cargo-simulator")},
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        try:
-            said, _ = process.communicate()
-        finally:
-            if process.poll() is None:
-                # It passes this on to everything it started.
-                process.terminate()
+        with open(Path(scratch) / "said", "w+", encoding="utf-8") as said:
+            process = subprocess.Popen(
+                ["nice", sys.executable, str(tree / MODEL[0]), "simulate", str(Path(scratch) / "out"),
+                 "--suite", "random", "--samples", str(count), "--seed", str(first),
+                 "--rounds", str(rounds), "--workers", "32"],
+                env=os.environ | {"CARGO_TARGET_DIR": str(machine.WORK / "cargo-simulator"),
+                                  "PYTHONDONTWRITEBYTECODE": "1"},
+                stdout=said, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
                 process.wait()
-        if process.returncode:
-            raise ToolError(f"it failed for {build.name}:\n{said[-2000:]}")
+            finally:
+                if process.poll() is None:
+                    # It runs tests in process groups of their own, which only
+                    # it can stop.
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(10)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+            if process.returncode:
+                said.seek(0)
+                raise ToolError(f"it failed for {build.name}:\n{said.read()[-2000:]}")
         times = collections.defaultdict(dict)
         with open(Path(scratch) / "out/runs.ndjson", encoding="utf-8") as rows:
             for row in map(json.loads, rows):
