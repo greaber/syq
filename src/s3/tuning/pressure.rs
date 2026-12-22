@@ -771,11 +771,12 @@ mod tests {
         client.took = Duration::from_secs(10);
         client.answer(false, size - 1);
         assert_eq!(client.pressure.next(size - 1, client.now), Next::Nobody);
-        // Others are filled at once.
+        let end = client.now + Duration::from_millis(100);
+        // Others are filled at once, and do not keep it open for longer.
+        client.now += Duration::from_millis(60);
         client.answer(false, size - 2);
         assert_eq!(client.pressure.next(size - 2, client.now), Next::Anyone);
         assert_eq!(client.pressure.next(size - 1, client.now), Next::Nobody);
-        let end = client.now + Duration::from_millis(100);
         assert_eq!(client.pressure.alarm(client.now), end);
         assert_eq!(client.pressure.next(size - 1, end), Next::Anyone);
         // Slots that are free again soon anyway do not have to.

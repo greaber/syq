@@ -980,14 +980,19 @@ async fn short_copies_of_long_requests_end_after_the_backoffs_of_a_few() {
 /// slot again at once, the later one would never find any.
 #[tokio::test(start_paused = true)]
 async fn a_later_copy_finds_slots_beside_one_that_fills_the_service() {
-    for (took, most) in [(0.5, 8), (2.0, 16), (5.0, 16), (10.0, 32)] {
+    for (files, took, most) in [
+        (1500, 0.3, 4),
+        (300, 2.0, 16),
+        (300, 5.0, 16),
+        (300, 10.0, 32),
+    ] {
         let service = Limiter::new(Limit::AtOnce(most));
         let copy = |files| copy_from(&service, files, 64, Duration::from_secs_f64(took), 0.2);
         let later = async {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            copy(310).await
+            copy(files + 10).await
         };
-        let (first, later) = tokio::join!(copy(300), later);
+        let (first, later) = tokio::join!(copy(files), later);
         assert_eq!((first.failed, later.failed), (0, 0));
     }
 }
