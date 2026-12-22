@@ -6108,17 +6108,7 @@ fn run_transfer(
     // Scan them afresh here: native validation was before destination
     // setup and its observations can already be stale.
     let file_scans = named && !opts.inode_preservation.any();
-    let exact_file = |i: usize| {
-        let root = &roots[i];
-        root.expected_leaf
-            .as_ref()
-            .is_some_and(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
-            && source_request_bytes(&srcs[i].path, Some(&root.selection))
-                <= SOURCE_BATCH_PATH_BYTES / MAX_FILE_SCANS
-    };
-    // Keep mixed siblings together: splitting at every directory could
-    // turn a single four-root window into four separate round trips.
-    let sibling_scans = named && !(file_scans && (0..srcs.len()).all(exact_file)) && {
+    let sibling_scans = named && {
         let parent = parent_path(&srcs[0].path);
         srcs.iter().all(|src| parent_path(&src.path) == parent)
     };
@@ -6129,16 +6119,22 @@ fn run_transfer(
         .enumerate()
     {
         if source_index >= queued_until && (file_scans || sibling_scans) {
-            // Across parents, finish each non-file scan in order before
-            // starting another run of exact files.
-            let window = if sibling_scans {
-                crate::server::REQUEST_QUEUE.min(srcs.len() - source_index)
-            } else {
+            // Take the longer window. A directory between short runs of
+            // siblings still fits in the ordinary four-scan pipeline.
+            let files = if file_scans {
                 (source_index..srcs.len())
                     .take(MAX_FILE_SCANS)
-                    .take_while(|&i| exact_file(i))
+                    .take_while(|&i| fits_file_batch(&srcs[i], &roots[i], MAX_FILE_SCANS))
                     .count()
+            } else {
+                0
             };
+            let siblings = if sibling_scans {
+                crate::server::REQUEST_QUEUE.min(srcs.len() - source_index)
+            } else {
+                0
+            };
+            let window = files.max(siblings);
             queued_until = source_index + window;
             if window > 1 {
                 let scans = srcs[source_index..queued_until]
@@ -6146,10 +6142,10 @@ fn run_transfer(
                     .zip(&roots[source_index..queued_until])
                     .map(|(src, registered)| (src.path.clone(), registered.selection.clone()))
                     .collect();
-                let queued = if sibling_scans {
-                    src_ctl.queue_scans(scans)
-                } else {
+                let queued = if files >= siblings {
                     src_ctl.queue_file_scans(scans)
+                } else {
+                    src_ctl.queue_scans(scans)
                 };
                 if let Err(error) = queued {
                     scan_err = Some(error);
@@ -7192,6 +7188,14 @@ fn inspect_placement_target(conn: &mut dyn Conn, path: &[u8]) -> Result<Option<E
     )
 }
 
+fn fits_file_batch(source: &Location, root: &RegisteredSourceRoot, limit: usize) -> bool {
+    root.expected_leaf
+        .as_ref()
+        .is_some_and(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
+        && source_request_bytes(&source.path, Some(&root.selection))
+            <= SOURCE_BATCH_PATH_BYTES / limit
+}
+
 /// A held regular file cannot fail its selector type check. Its stat
 /// either verifies that same leaf or returns an endpoint error, and the
 /// helper reports the first such error in argument order. Other selectors
@@ -7199,8 +7203,8 @@ fn inspect_placement_target(conn: &mut dyn Conn, path: &[u8]) -> Result<Option<E
 /// keep their separate replies.
 fn stat_native_selectors<'a>(
     conn: &mut dyn Conn,
-    sources: &'a [Location],
-    roots: &[RegisteredSourceRoot],
+    mut sources: &'a [Location],
+    mut roots: &[RegisteredSourceRoot],
     args: &Args,
     opts: &Opts,
     mut visit: impl FnMut(&'a Location, Result<Option<Entry>>) -> Result<()>,
@@ -7208,33 +7212,50 @@ fn stat_native_selectors<'a>(
     // Keep the control helper's thread budget available for transfer
     // workers. Larger requests start a persistent metadata pool.
     const FILES: usize = crate::fsops::SERIAL_STAT_LIMIT;
+    const DEPTH: usize = crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH;
     let batch = args.native.interface == Interface::NativeCp
         && opts.src_remote
         && !opts.dst_remote
         && !opts.restricted_source
         && !opts.inode_preservation.any()
         && !args.follows_native_source_paths()
-        && sources.len() > crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH
-        && sources.len() == roots.len()
-        && sources.iter().zip(roots).all(|(source, root)| {
-            matches!(
-                source.selection,
-                SourceSelection::Named | SourceSelection::NamedNoFollow | SourceSelection::File
-            ) && root
-                .expected_leaf
-                .as_ref()
-                .is_some_and(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
-                && source_request_bytes(&source.path, Some(&root.selection))
-                    <= SOURCE_BATCH_PATH_BYTES / FILES
-        });
+        && sources.len() > DEPTH
+        && sources.len() == roots.len();
     if !batch {
         return stat_registered_sources(conn, sources, roots, args, visit);
     }
-    for (group, roots) in sources.chunks(FILES).zip(roots.chunks(FILES)) {
+    while !sources.is_empty() {
+        let files = sources
+            .iter()
+            .zip(roots)
+            .take(FILES)
+            .take_while(|(source, root)| {
+                matches!(
+                    source.selection,
+                    SourceSelection::Named | SourceSelection::NamedNoFollow | SourceSelection::File
+                ) && fits_file_batch(source, root, FILES)
+            })
+            .count();
+        // Keep a full window of individual replies around other selectors.
+        // Finish it before starting the next batch of regular files.
+        let window = files.max(DEPTH.min(sources.len()));
+        let (group, rest) = sources.split_at(window);
+        let (registered, rest_roots) = roots.split_at(window);
+        sources = rest;
+        roots = rest_roots;
+        if files < window {
+            stat_registered_sources(conn, group, registered, args, &mut visit)?;
+            continue;
+        }
         let entries = stat_many_registered(
             conn,
             group.iter().map(|source| source.path.clone()).collect(),
-            Some(roots.iter().map(|root| root.selection.clone()).collect()),
+            Some(
+                registered
+                    .iter()
+                    .map(|root| root.selection.clone())
+                    .collect(),
+            ),
             false,
         )?;
         anyhow::ensure!(
