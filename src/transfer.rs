@@ -708,7 +708,7 @@ impl Opts {
     /// shares, another login cannot steal work. The first two workers
     /// can normally share the control login, so give both a share of a
     /// whole download once it exceeds one minimum. Return the initial
-    /// count and whether to keep both reserved shares active.
+    /// count and whether it reflects two reserved shares of this file.
     fn ssh_update_workers(
         &self,
         sched: &Sched,
@@ -4350,12 +4350,10 @@ fn run_transfer(
             );
             let n0 = gate.active();
             let maximum_workers = maximum_workers.min(gate.resource_limit());
-            let policy = if reserved_ssh_update.get() {
-                // Probing down can discard read-ahead on either share.
-                // A whole upload can still expose smaller ranges once
-                // Prepare rules out a partial. Allow it to grow as usual.
-                let max = if opts.src_remote { n0 } else { maximum_workers };
-                tune::Policy::new(n0, n0.min(max), max)
+            let policy = if reserved_ssh_update.get() && opts.src_remote {
+                // Parking a download worker can discard data already in
+                // flight. Upload workers can hand back unclaimed ranges.
+                tune::Policy::new(n0, n0, n0)
             } else if refine_start == Some(n0) {
                 tune::Policy::refine(n0, tune::MIN, maximum_workers)
             } else {
