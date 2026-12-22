@@ -59,6 +59,10 @@ impl Request {
 struct Faults {
     /// UploadPart of this part number fails with an error retries cannot fix.
     fail_part: Option<u32>,
+    /// The next UploadPart of this part number fails as if by chance.
+    fail_part_once: Option<u32>,
+    /// Uploads without Content-MD5 are refused, as with Object Lock.
+    require_content_md5: bool,
     /// After the first GET of this key, the object changes.
     change_after_get: Option<String>,
     /// A ranged GET from this offset is throttled, asking for a long wait.
@@ -383,6 +387,13 @@ fn serve_store(
         return;
     }
     state.lock().unwrap().log.push(request);
+    if method == "PUT"
+        && faults.lock().unwrap().require_content_md5
+        && !headers.contains_key("content-md5")
+        && !headers.contains_key("x-amz-copy-source")
+    {
+        return reply_checksum_required(&mut socket);
+    }
     // Count the object requests in flight while each is held for a moment.
     // The count drops before the response is written: once the client has
     // the response it may send its next request, which could otherwise
@@ -737,6 +748,14 @@ fn serve_store(
                 );
                 return;
             }
+            let mut once = faults.lock().unwrap();
+            if once.fail_part_once == Some(number) {
+                once.fail_part_once = None;
+                drop(once);
+                let error = b"<Error><Code>InternalError</Code></Error>";
+                return reply(&mut socket, 500, &[], error, false);
+            }
+            drop(once);
             if faults.lock().unwrap().throttle_part == Some(number) {
                 reply(
                     &mut socket,
@@ -2490,6 +2509,8 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
 #[path = "cross_provider/resume.rs"]
 mod resume;
 
+// Only a debug build takes this store for one that speaks HTTPS.
+#[cfg(debug_assertions)]
 #[path = "cross_provider/large_uploads.rs"]
 mod large_uploads;
 

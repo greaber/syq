@@ -26,8 +26,14 @@ with tempfile.TemporaryDirectory(prefix='syq-fast-check-') as tmp:
             assert fields['x-amz-meta-syq-format']=='1', fields
             # Digest correctness is checked against the standard BLAKE3 hasher
             # in Rust tests; every body above has an independent SHA256 check.
-            whole=fields['x-amz-meta-syq-blake3']
-            assert len(whole)==64 and int(whole,16)>=0, whole
+            # Over HTTPS a file in several parts is sent before its hash is
+            # known. A provider's parts have at most 16 MiB by default.
+            whole=fields.get('x-amz-meta-syq-blake3')
+            https=c.ENDPOINT.lower().startswith('https:')
+            if https and int(name)>16*2**20:
+                assert whole is None, fields
+            elif whole or not https or int(name)<=5*2**20:
+                assert len(whole)==64 and int(whole,16)>=0, whole
         target=root/'target'
         run('--from','s3://'+c.BUCKET,'--srcs-in',c.PREFIX,'--into',target)
         for name,digest in expected.items():

@@ -127,7 +127,7 @@ pub(super) enum Algorithm {
     Sha256,
     Md5,
     /// No precomputed request checksum. HTTPS protects the transfer, and
-    /// comparisons use syq's stored whole-file hash.
+    /// comparisons use syq's stored whole-file hash if the object has one.
     None,
 }
 impl Algorithm {

@@ -7,26 +7,36 @@ const PART: usize = 5 << 20;
 const BLAKE3: &str = "x-amz-meta-syq-blake3";
 
 /// Four parts, the last a short one, that all differ.
-fn contents() -> Vec<u8> {
+fn contents(seed: u8) -> Vec<u8> {
     (0..3 * PART + 1000)
-        .map(|i| (i % 251) as u8 ^ (i / PART) as u8)
+        .map(|i| (i % 251) as u8 ^ (i / PART) as u8 ^ seed)
         .collect()
 }
 
-fn upload(temp: &Path, store: &Store, name: &str, options: &[&str]) -> Output {
+/// Upload with parts of 5 MiB, one at a time for each file.
+fn upload(temp: &Path, store: &Store, args: &[&str]) -> Output {
     syq(temp)
         .env("AWS_ACCESS_KEY_ID", "key")
         .env("AWS_SECRET_ACCESS_KEY", "secret")
         .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
-        .args(["--s3-retries", "0", "--s3-endpoint", &store.address])
+        .args(["--s3-endpoint", &store.address, "--s3-retries", "1"])
         .args(["--performance-tuning", "s3-part-size=5M"])
         .args(["--performance-tuning", "s3-parts-per-object=1"])
-        .args(options)
-        .args([name, "--to", "s3://bucket"])
+        .args(args)
+        .args(["--to", "s3://bucket"])
         .capture_output()
         .unwrap()
 }
 
+fn succeeds(output: Output) {
+    assert!(output.status.success(), "{}", output_text(&output));
+}
+
+fn fails(output: Output) {
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+}
+
+/// The parts sent since the log was last cleared, in order of their numbers.
 fn parts_sent(store: &Store) -> Vec<String> {
     let mut parts: Vec<_> = store
         .log()
@@ -38,16 +48,38 @@ fn parts_sent(store: &Store) -> Vec<String> {
     parts
 }
 
+fn assert_stored(store: &Store, key: &str, data: &[u8]) -> Stored {
+    let object = store.object("bucket", key).unwrap();
+    assert!(object.body == data, "{key} differs from its file");
+    object
+}
+
+/// Uploads that a rerun gave up to start again.
+fn abandoned(store: &Store) -> Vec<String> {
+    store.state.lock().unwrap().aborted.clone()
+}
+
 fn set_modified(path: &Path, seconds: u64) {
     let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
     let file = std::fs::File::options().write(true).open(path).unwrap();
     file.set_modified(time).unwrap();
 }
 
+/// Leave an upload of `large` without its last part.
+fn interrupted(temp: &Path, store: &Store, data: &[u8]) {
+    std::fs::write(temp.join("large"), data).unwrap();
+    set_modified(&temp.join("large"), 1_700_000_000);
+    store.faults.lock().unwrap().fail_part = Some(4);
+    fails(upload(temp, store, &["large"]));
+    assert!(store.object("bucket", "large").is_none());
+    store.faults.lock().unwrap().fail_part = None;
+    store.clear_log();
+}
+
 #[test]
 fn files_in_several_parts_store_a_hash_only_on_request() {
     let temp = crate::test_support::tempdir().unwrap();
-    let data = contents();
+    let data = contents(0);
     let digest = blake3::hash(&data).to_hex().to_string();
     std::fs::write(temp.path().join("large"), &data).unwrap();
     std::fs::write(temp.path().join("small"), b"small").unwrap();
@@ -60,48 +92,138 @@ fn files_in_several_parts_store_a_hash_only_on_request() {
         (&["--compare", "hash"], Some(digest)),
     ] {
         let store = Store::start("key", &[]);
-        let output = upload(temp.path(), &store, "large", options);
-        assert!(output.status.success(), "{}", output_text(&output));
-        let object = store.object("bucket", "large").unwrap();
-        assert!(object.body == data, "{options:?}: the object differs");
+        succeeds(upload(temp.path(), &store, &[options, &["large"]].concat()));
+        let object = assert_stored(&store, "large", &data);
         assert_eq!(object.headers.get(BLAKE3), hash.as_ref(), "{options:?}");
         // A file in one request is read before it is sent anyway.
-        let output = upload(temp.path(), &store, "small", options);
-        assert!(output.status.success(), "{}", output_text(&output));
-        let object = store.object("bucket", "small").unwrap();
+        succeeds(upload(temp.path(), &store, &[options, &["small"]].concat()));
+        let object = assert_stored(&store, "small", b"small");
         assert!(object.headers.contains_key(BLAKE3), "{options:?}");
     }
 }
 
 /// A rerun reads the parts that were sent before and compares them with the
 /// hashes in the recovery record, as neither the size nor the time shows that
-/// one has changed.
+/// one has changed. That part and the missing one keep to the limit for one
+/// file.
 #[test]
 fn a_rerun_sends_the_missing_parts_and_those_that_changed() {
     let temp = crate::test_support::tempdir().unwrap();
-    let source = temp.path().join("large");
-    let mut data = contents();
-    std::fs::write(&source, &data).unwrap();
-    set_modified(&source, 1_700_000_000);
-    let store = Store::start("key", &[]);
-    store.faults.lock().unwrap().fail_part = Some(4);
-    let output = upload(temp.path(), &store, "large", &[]);
-    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
-    assert_eq!(parts_sent(&store), ["1", "2", "3", "4"]);
-    assert!(store.object("bucket", "large").is_none());
-
+    let requests = Arc::new(Concurrency::default());
+    let store = Store::start_counting("key", &[], Some(requests.clone()));
+    let mut data = contents(0);
+    interrupted(temp.path(), &store, &data);
     data[PART + 7] ^= 1;
-    std::fs::write(&source, &data).unwrap();
-    set_modified(&source, 1_700_000_000);
+    std::fs::write(temp.path().join("large"), &data).unwrap();
+    set_modified(&temp.path().join("large"), 1_700_000_000);
+    succeeds(upload(temp.path(), &store, &["large"]));
+    assert_eq!(parts_sent(&store), ["2", "4"]);
+    assert_stored(&store, "large", &data);
+    assert!(abandoned(&store).is_empty(), "the upload started again");
+    assert_eq!(requests.most.load(Ordering::SeqCst), 1);
+}
+
+/// The record has the hash of the attempt that the service accepted.
+#[test]
+fn a_rerun_keeps_a_part_that_took_two_attempts() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = Store::start("key", &[]);
+    store.faults.lock().unwrap().fail_part_once = Some(2);
+    interrupted(temp.path(), &store, &contents(0));
+    succeeds(upload(temp.path(), &store, &["large"]));
+    assert_eq!(parts_sent(&store), ["4"]);
+    assert_stored(&store, "large", &contents(0));
+}
+
+/// As when syq was killed before it could record an accepted part.
+#[test]
+fn a_rerun_sends_a_part_again_that_only_the_service_knows() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = Store::start("key", &[]);
+    interrupted(temp.path(), &store, &contents(0));
+    let records: Vec<_> = std::fs::read_dir(temp.path().join("cache/syq/s3"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|name| name == "json"))
+        .collect();
+    let [record] = &records[..] else {
+        panic!("{records:?}");
+    };
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    let parts = state["completed"].as_object_mut().unwrap();
+    assert!(parts.remove("3").is_some(), "{parts:?}");
+    std::fs::write(record, state.to_string()).unwrap();
+    succeeds(upload(temp.path(), &store, &["large"]));
+    assert_eq!(parts_sent(&store), ["3", "4"]);
+    assert_stored(&store, "large", &contents(0));
+}
+
+/// A hash is stored only by starting again.
+#[test]
+fn a_rerun_that_asks_for_a_hash_starts_again() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = Store::start("key", &[]);
+    interrupted(temp.path(), &store, &contents(0));
+    let options = ["--integrity-checking", "transfer=blake3", "large"];
+    succeeds(upload(temp.path(), &store, &options));
+    assert_eq!(parts_sent(&store), ["1", "2", "3", "4"]);
+    assert_eq!(abandoned(&store), ["large"]);
+    let object = assert_stored(&store, "large", &contents(0));
+    assert!(object.headers.contains_key(BLAKE3));
+}
+
+/// A first small file teaches the run that this service wants Content-MD5.
+/// The rerun skips that file, and must still go on with the large one.
+#[test]
+fn a_rerun_goes_on_where_the_service_wants_content_md5() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("a-small"), b"small").unwrap();
+    std::fs::write(source.join("b-large"), contents(0)).unwrap();
+    let store = Store::start("key", &[]);
+    let args = [
+        "--performance-tuning",
+        "s3-objects=1",
+        "--srcs-in",
+        "source",
+    ];
+    {
+        let mut faults = store.faults.lock().unwrap();
+        faults.require_content_md5 = true;
+        faults.fail_part = Some(4);
+    }
+    fails(upload(temp.path(), &store, &args));
+    assert_stored(&store, "a-small", b"small");
     store.faults.lock().unwrap().fail_part = None;
     store.clear_log();
-    let output = upload(temp.path(), &store, "large", &[]);
-    assert!(output.status.success(), "{}", output_text(&output));
-    assert_eq!(parts_sent(&store), ["2", "4"]);
-    let object = store.object("bucket", "large").unwrap();
-    assert!(object.body == data, "the object mixes both contents");
-    let state = store.state.lock().unwrap();
-    assert!(state.aborted.is_empty(), "the upload was started again");
+    succeeds(upload(temp.path(), &store, &args));
+    assert!(abandoned(&store).is_empty(), "the upload started again");
+    // Refused without Content-MD5, then accepted with it.
+    assert_eq!(parts_sent(&store), ["4", "4"]);
+    assert_stored(&store, "b-large", &contents(0));
+}
+
+#[test]
+fn several_interrupted_uploads_go_on_together() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let names = ["a", "b", "c", "d"];
+    for (seed, name) in (0..).zip(names) {
+        std::fs::write(source.join(name), contents(seed)).unwrap();
+    }
+    let store = Store::start("key", &[]);
+    store.faults.lock().unwrap().fail_part = Some(4);
+    fails(upload(temp.path(), &store, &["--srcs-in", "source"]));
+    store.faults.lock().unwrap().fail_part = None;
+    store.clear_log();
+    succeeds(upload(temp.path(), &store, &["--srcs-in", "source"]));
+    assert_eq!(parts_sent(&store), ["4"; 4]);
+    for (seed, name) in (0..).zip(names) {
+        assert_stored(&store, name, &contents(seed));
+    }
 }
 
 /// With a stored hash, a large file with a new time is compared before
@@ -114,18 +236,14 @@ fn a_new_time_alone_resends_only_an_object_without_a_hash() {
     ] {
         let temp = crate::test_support::tempdir().unwrap();
         let source = temp.path().join("large");
-        let data = contents();
-        std::fs::write(&source, &data).unwrap();
+        std::fs::write(&source, contents(0)).unwrap();
         let store = Store::start("key", &[]);
-        let output = upload(temp.path(), &store, "large", options);
-        assert!(output.status.success(), "{}", output_text(&output));
+        succeeds(upload(temp.path(), &store, &[options, &["large"]].concat()));
         set_modified(&source, 1_600_000_000);
         store.clear_log();
-        let output = upload(temp.path(), &store, "large", &[]);
-        assert!(output.status.success(), "{}", output_text(&output));
+        succeeds(upload(temp.path(), &store, &["large"]));
         assert_eq!(!parts_sent(&store).is_empty(), resent, "{options:?}");
-        let object = store.object("bucket", "large").unwrap();
-        assert!(object.body == data, "{options:?}");
+        let object = assert_stored(&store, "large", &contents(0));
         // An object with the same contents is left as it is.
         let time = &object.headers["x-amz-meta-syq-mtime"];
         assert_eq!(time == "1600000000", resent, "{options:?}");

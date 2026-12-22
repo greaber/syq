@@ -24,8 +24,7 @@ pub(super) struct PartChecksums {
 }
 
 impl PartChecksums {
-    /// The checksum that a request with a part's body needs.
-    pub fn for_upload(self) -> Algorithm {
+    fn for_upload(self) -> Algorithm {
         if self.request == Algorithm::None && self.content_md5 {
             Algorithm::Md5
         } else {

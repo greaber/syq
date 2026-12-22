@@ -343,8 +343,8 @@ struct PreparedUpload {
 enum Payload {
     /// The contents, read once while hashing them.
     Held(super::file_body::Held),
-    /// The file, read again to send it: through the descriptor that hashed
-    /// it, when preparation kept that open.
+    /// The file, read to send it, through the descriptor that preparation
+    /// opened if it kept that.
     File(Arc<super::file_body::Opened>),
 }
 struct PreparedMultipart {
@@ -352,6 +352,11 @@ struct PreparedMultipart {
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
 }
+
+/// Parts sent by an earlier run that are read at once to check them, of all
+/// files together. That keeps fast storage busy, and leaves threads to read
+/// what is sent meanwhile.
+const PART_CHECKS: usize = 16;
 
 /// Single-request downloads up to this size are checked in memory
 /// before staging. A hash comparison can use the same allowance.
@@ -1937,12 +1942,15 @@ impl Engine {
         // is no faster than the network. Do both at once, unless something
         // needs its contents before: a hash to store with the object, which
         // S3 takes only when the upload starts, a comparison with the
-        // existing object, or request checksums.
+        // existing object, or checksums that all requests carry. Whether the
+        // service has asked for Content-MD5 in this run must not matter: a
+        // rerun could not go on with an upload that began the other way.
         let unread = size > part_size
             && source.kind() == ObjectKind::File
             && requested_algorithm.is_none()
             && comparison_algorithm.is_none()
-            && checksums.for_upload() == Algorithm::None;
+            && algorithm == Algorithm::None
+            && !super::checksum::plain_http(self.options.endpoint.as_deref());
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
         let reservation = if self.authorization.is_none()
@@ -2259,17 +2267,25 @@ impl Engine {
                     state.save(&record)
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
-                let failed = std::sync::atomic::AtomicBool::new(false);
+                let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let parts = super::outage::Parts::default();
                 // The recovery record keeps a hash of each part of an unread
                 // file. A part that an earlier run has sent is read again, to
                 // see that it is still the same.
-                let hash_parts = unread && recorded;
-                let sent_before = |number: &i32| {
-                    hash_parts
-                        && uploaded.contains_key(number)
-                        && upload.completed.contains_key(number)
+                let sent_before = |index: u64| {
+                    let number = index as i32 + 1;
+                    let length = part_size.min(size - index * part_size);
+                    unread
+                        && uploaded.get(&number).is_some_and(|(etag, _, listed)| {
+                            *listed == Some(length)
+                                && upload
+                                    .completed
+                                    .get(&number)
+                                    .is_some_and(|part| part.etag == *etag && part.length == length)
+                        })
                 };
+                // Both streams below can send parts of this file.
+                let sending = tokio::sync::Semaphore::new(self.part_workers());
                 let part = |index: u64| {
                     let source = &source;
                     let payload = &payload;
@@ -2279,6 +2295,7 @@ impl Engine {
                     let save = &save;
                     let failed = &failed;
                     let parts = &parts;
+                    let (sent_before, sending) = (&sent_before, &sending);
                     // Without request checksums any precomputed value is a
                     // Content-MD5 fallback, not part of the recovery identity.
                     let checksum = checksums.get(index as usize).map(String::as_str);
@@ -2299,11 +2316,15 @@ impl Engine {
                                 // part from this exact source/recovery record.
                                 Algorithm::Md5 | Algorithm::None => {
                                     let now;
-                                    let checksum = if sent_before(&number) {
-                                        self.check_cancelled()?;
-                                        let file =
-                                            request_payload(payload.as_ref(), source).await?;
-                                        now = part_hash(&file, offset, length).await?;
+                                    let checksum = if sent_before(index) {
+                                        now = self
+                                            .part_hash(
+                                                payload.as_ref(),
+                                                source,
+                                                (offset, length),
+                                                failed,
+                                            )
+                                            .await?;
                                         &now
                                     } else {
                                         recorded
@@ -2322,6 +2343,7 @@ impl Engine {
                                     .build());
                             }
                         }
+                        let _turn = sending.acquire().await?;
                         let mut slot = self.tuning.requests.acquire().await;
                         if failed.load(Relaxed) {
                             // The failure is already among the results.
@@ -2330,8 +2352,6 @@ impl Engine {
                         }
                         let payload = request_payload(payload.as_ref(), source).await?;
                         let payload = &payload;
-                        let sent = hash_parts.then(super::file_body::SentHash::default);
-                        let sent = &sent;
                         let request = super::upload_send::Upload {
                             parts: Some(parts),
                             ..self.upload_request(
@@ -2342,11 +2362,12 @@ impl Engine {
                                 &slot,
                             )
                         };
-                        let output = request
+                        let (output, sent) = request
                             .send(
                                 content_md5(payload, offset, length),
                                 |content_md5| async move {
                                     self.check_cancelled()?;
+                                    let sent = unread.then(super::file_body::SentHash::default);
                                     let body = upload_body(payload, offset, length, sent.clone());
                                     self.pace(length).await?;
                                     let result = self
@@ -2367,7 +2388,7 @@ impl Engine {
                                         .disable_payload_signing()
                                         .send()
                                         .await;
-                                    Ok(result)
+                                    Ok(result.map(|output| (output, sent)))
                                 },
                             )
                             .await?
@@ -2375,7 +2396,10 @@ impl Engine {
                             .context("upload part; rerun the command to resume")?;
                         let etag = output.e_tag().context("S3 part omitted ETag")?;
                         let identity = match sent {
-                            Some(sent) => sent.get(),
+                            Some(sent) => Some(
+                                sent.get()
+                                    .context("S3 accepted a part before all of it was sent")?,
+                            ),
                             None => (!algorithm.is_sha256()).then(|| recorded.to_owned()),
                         };
                         if let Some(identity) = identity {
@@ -2414,17 +2438,17 @@ impl Engine {
                         .buffer_unordered(at_once)
                 };
                 // Check the parts sent before while the others are sent.
-                let (check, send) = (0..size.div_ceil(part_size))
-                    .partition(|&index| sent_before(&(index as i32 + 1)));
-                let readers = std::thread::available_parallelism().map_or(1, |n| n.get());
-                let results = stream::select(run(send, self.part_workers()), run(check, readers))
-                    .inspect(|result| {
-                        if result.is_err() {
-                            failed.store(true, Relaxed);
-                        }
-                    })
-                    .collect::<Vec<Result<_>>>()
-                    .await;
+                let (check, send) =
+                    (0..size.div_ceil(part_size)).partition(|&index| sent_before(index));
+                let results =
+                    stream::select(run(send, self.part_workers()), run(check, PART_CHECKS))
+                        .inspect(|result| {
+                            if result.is_err() {
+                                failed.store(true, Relaxed);
+                            }
+                        })
+                        .collect::<Vec<Result<_>>>()
+                        .await;
                 if results.iter().any(Result::is_err) {
                     let acknowledged = acknowledged.lock().await;
                     if acknowledged.dirty {
@@ -2470,6 +2494,34 @@ impl Engine {
             source.open()?;
         }
         Ok(Outcome::Copied(size))
+    }
+    /// The hash of a part that an earlier run has sent, as the file has it now.
+    async fn part_hash(
+        &self,
+        payload: Option<&Payload>,
+        source: &Source,
+        (offset, length): (u64, u64),
+        failed: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<String> {
+        static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PART_CHECKS);
+        let turn = CHECKS.acquire().await?;
+        let Payload::File(opened) = request_payload(payload, source).await? else {
+            bail!("a file sent in parts is not held in memory");
+        };
+        let (cancelled, failed) = (self.cancelled.clone(), failed.clone());
+        tokio::task::spawn_blocking(move || {
+            // The read goes on if the copy no longer waits for it.
+            let _turn = turn;
+            opened.blake3(offset, length, || {
+                anyhow::ensure!(!cancelled.load(Relaxed), "S3 copy cancelled");
+                anyhow::ensure!(
+                    !failed.load(Relaxed),
+                    "another part of this S3 upload failed"
+                );
+                Ok(())
+            })
+        })
+        .await?
     }
     async fn abort_unrecorded_preparation(&self, prepared: &PreparedUpload) {
         if let Some(update) = &prepared.metadata_update {
@@ -4987,7 +5039,8 @@ async fn open_source(
     })
     .await?
 }
-/// An unretained file is open only while its request holds a slot.
+/// An unretained file is open only while its request holds a slot, or one of
+/// `PART_CHECKS` reads it.
 async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<Payload> {
     match payload {
         Some(payload) => Ok(payload.clone()),
@@ -5062,22 +5115,6 @@ async fn content_md5(payload: &Payload, offset: u64, length: u64) -> Result<Stri
         Payload::File(opened) => opened.clone(),
     };
     tokio::task::spawn_blocking(move || opened.md5(offset, length)).await?
-}
-
-/// The BLAKE3 hash of `length` bytes of an upload's file from `offset`,
-/// failing if the source no longer matches what was selected once they are
-/// read.
-async fn part_hash(payload: &Payload, offset: u64, length: u64) -> Result<String> {
-    let Payload::File(opened) = payload else {
-        bail!("a file sent in parts is not held in memory");
-    };
-    let opened = opened.clone();
-    tokio::task::spawn_blocking(move || {
-        let hash = hash_range(&opened.file, offset, length, HashAlgorithm::Blake3)?;
-        opened.source.check(&opened.file)?;
-        Ok(hash)
-    })
-    .await?
 }
 
 fn hash_range(file: &File, offset: u64, length: u64, algorithm: HashAlgorithm) -> Result<String> {

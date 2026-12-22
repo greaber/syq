@@ -333,10 +333,12 @@ costs and require restoring an archived object first.
 Syq compares objects without downloading them. With `--compare size`, regular
 objects of the same size count as unchanged. With a digest such as
 `--compare hash` (BLAKE3), matching objects need a stored hash of that
-algorithm at both ends. For `--compare sha256`, matching full-object SHA-256
-checksums from the provider also count. Otherwise syq copies the object again,
-or reports an error with `--if-exists=error-if-different`. Server-side copies
-do not support `--hash-or-copy`, payload checks, or expected hashes.
+algorithm at both ends. Syq stores one with
+[large uploads](integrity-checking.md#comparison) only when you ask for it.
+For `--compare sha256`, matching full-object SHA-256 checksums from the
+provider also count. Otherwise syq copies the object again, or reports an error
+with `--if-exists=error-if-different`. Server-side copies do not support
+`--hash-or-copy`, payload checks, or expected hashes.
 
 ### Large prefixes
 

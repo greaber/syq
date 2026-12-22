@@ -85,27 +85,32 @@ async fn chunks_read_the_range_and_reuse_released_buffers() {
     assert_eq!(pool.idle().len(), 1);
 }
 
-/// Only a body that was read to its end has a hash, and that of its own
-/// range. A copy, as for another attempt, starts without one.
+/// The hash is that of the body's own range, and there is none before the
+/// body has handed over its last bytes.
 #[tokio::test]
-async fn a_body_leaves_the_hash_of_what_it_sent() {
+async fn a_body_sent_to_its_end_leaves_its_hash() {
     let temp = crate::test_support::tempdir().unwrap();
     let data = patterned(4 * CHUNK + 300);
     let opened = opened(temp.path(), &data);
     let (offset, length) = (100, 2 * CHUNK + 7);
     let expected = blake3::hash(&data[offset..][..length]).to_hex().to_string();
     let hash = SentHash::default();
-    let mut first = body(&opened, offset as u64, length as u64, Some(hash.clone()));
-    let mut second = first.try_clone().unwrap();
-    for body in [&mut first, &mut second] {
-        while let Some(bytes) = frame(body).await {
-            bytes.unwrap();
-        }
-        assert_eq!(hash.get(), Some(expected.clone()));
+    let mut body = body(&opened, offset as u64, length as u64, Some(hash.clone()));
+    for sent in [CHUNK, CHUNK, 7] {
+        assert_eq!(hash.get(), None);
+        assert_eq!(frame(&mut body).await.unwrap().unwrap().len(), sent);
     }
-    let mut third = first.try_clone().unwrap();
-    frame(&mut third).await.unwrap().unwrap();
-    assert_eq!(hash.get(), None);
+    assert_eq!(hash.get(), Some(expected.clone()));
+    // A rerun gets the same from the file, unless it is stopped.
+    let read = |go_on: fn() -> anyhow::Result<()>| {
+        let hash = opened.blake3(offset as u64, length as u64, go_on);
+        hash.map_err(|e| e.to_string())
+    };
+    assert_eq!(read(|| Ok(())), Ok(expected));
+    assert_eq!(read(|| anyhow::bail!("stopped")), Err("stopped".into()));
+    std::fs::write(temp.path().join("source"), b"short").unwrap();
+    let error = read(|| Ok(())).unwrap_err();
+    assert!(error.contains("source changed"), "{error}");
 }
 
 #[tokio::test]

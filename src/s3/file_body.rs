@@ -139,24 +139,59 @@ impl Opened {
             _retained: retained,
         })
     }
-    /// The Content-MD5 of `length` bytes from `offset`, failing if the source
-    /// no longer matches what was selected once they are read.
-    pub fn md5(&self, offset: u64, length: u64) -> anyhow::Result<String> {
-        let mut hash = super::checksum::Algorithm::Md5.hasher().unwrap();
+    /// Pass `length` bytes from `offset` to `each`, failing if the source no
+    /// longer matches what was selected once they are read.
+    fn scan(
+        &self,
+        offset: u64,
+        length: u64,
+        mut each: impl FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let mut buffer = scratch();
         let mut done = 0;
         while done < length {
             let n = buffer.len().min((length - done) as usize);
-            self.file.read_exact_at(&mut buffer[..n], offset + done)?;
-            hash.update(&buffer[..n]);
+            self.file
+                .read_exact_at(&mut buffer[..n], offset + done)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::UnexpectedEof => self.source.changed(),
+                    _ => e.into(),
+                })?;
+            each(&buffer[..n])?;
             done += n as u64;
         }
-        self.source.check(&self.file)?;
+        self.source.check(&self.file)
+    }
+    /// The Content-MD5 of `length` bytes from `offset`.
+    pub fn md5(&self, offset: u64, length: u64) -> anyhow::Result<String> {
+        let mut hash = super::checksum::Algorithm::Md5.hasher().unwrap();
+        self.scan(offset, length, |bytes| {
+            hash.update(bytes);
+            Ok(())
+        })?;
         Ok(hash.finish())
+    }
+    /// The hash that a body of `length` bytes from `offset` would leave in its
+    /// [`SentHash`]. `go_on` can end the read early with an error.
+    pub fn blake3(
+        &self,
+        offset: u64,
+        length: u64,
+        go_on: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<String> {
+        let mut hash = blake3::Hasher::new();
+        self.scan(offset, length, |bytes| {
+            go_on()?;
+            hash.update(bytes);
+            Ok(())
+        })?;
+        Ok(hash.finalize().to_hex().to_string())
     }
 }
 
-/// The BLAKE3 hash of what a body has sent, once it was read to its end.
+/// The BLAKE3 hash of what a body has sent, once it handed over its last
+/// bytes. Each request needs its own: the read of an earlier one may go on
+/// after it has failed.
 #[derive(Clone, Default)]
 pub(super) struct SentHash(Arc<Mutex<Option<blake3::Hash>>>);
 impl SentHash {
@@ -173,8 +208,7 @@ impl SentHash {
 /// rather than finish once the source no longer matches what was selected: a
 /// short read, or a changed size or timestamp when the last chunk has been
 /// read. That failure is marked [`super::retry::Permanent`], so the upload is
-/// not retried. `hash` receives the hash of the bytes that the latest copy
-/// read.
+/// not retried. A copy that is sent to its end leaves its hash in `hash`.
 pub(super) fn body(
     opened: &Arc<Opened>,
     offset: u64,
@@ -357,13 +391,9 @@ impl Chunks {
     }
     /// Leave the hash of all chunks in `result`.
     fn hashed(mut self, result: Option<SentHash>) -> Self {
-        self.hashing = result.map(|result| {
-            // What an earlier attempt read says nothing about this one.
-            *result.slot() = None;
-            Hashing {
-                state: Box::default(),
-                result,
-            }
+        self.hashing = result.map(|result| Hashing {
+            state: Box::default(),
+            result,
         });
         self
     }
@@ -400,9 +430,6 @@ impl Chunks {
             buffer.len = n;
             if let Some(hashing) = &mut hashing {
                 hashing.state.update(buffer.as_ref());
-                if last {
-                    *hashing.result.slot() = Some(hashing.state.finalize());
-                }
             }
             Ok((buffer, hashing))
         })
@@ -443,6 +470,9 @@ impl http_body::Body for Chunks {
         let (buffer, hashing) = result?.map_err(ReadFailure)?;
         self.hashing = hashing;
         self.offset += buffer.len as u64;
+        if let Some(hashing) = self.hashing.as_ref().filter(|_| self.is_end_stream()) {
+            *hashing.result.slot() = Some(hashing.state.finalize());
+        }
         Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_owner(buffer)))))
     }
     fn is_end_stream(&self) -> bool {
