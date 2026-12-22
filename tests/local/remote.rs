@@ -4943,6 +4943,204 @@ fn named_uploads_recheck_a_directory_after_a_leaf_repair() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn files_from_overlap_bounds_lookups_and_keeps_an_explicit_child_after_a_warning() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can still read the parent
+    }
+    let t = Tmp::new();
+    let mut list = String::new();
+    for i in 0..68 {
+        list.push_str(&format!("dir{i}\n"));
+        write(&t.path(&format!("src/dir{i}/file")), b"data");
+    }
+    write(&t.path("src/parent/child/file"), b"explicit");
+    list.push_str("parent\nparent/child\n");
+    write(&t.path("list"), list.as_bytes());
+    write(&t.path("dst/keep"), b"existing destination");
+    fs::set_permissions(t.path("src/parent"), fs::Permissions::from_mode(0o111)).unwrap();
+    let out = confinement_remote_command(&t, false)
+        .args(["-rt", "--files-from", &t.s("list"), &t.s("src/")])
+        .arg(format!("fake:{}", t.s("dst")))
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+        .run()
+        .unwrap();
+    fs::set_permissions(t.path("src/parent"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert!(stderr_of(&out).contains("Permission denied"), "{out:?}");
+    for i in 0..68 {
+        assert_eq!(read(&t.path(&format!("dst/dir{i}/file"))), b"data");
+    }
+    assert_eq!(read(&t.path("dst/parent/child/file")), b"explicit");
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert!(
+        lookups.lines().any(|line| line == "batch 0 64 false"),
+        "{lookups}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn files_from_overlap_keeps_the_first_hardlink_representative() {
+    let t = Tmp::new();
+    let first = "a/nested/first";
+    let second = "b/second";
+    write(&t.path(&format!("src/{first}")), b"linked");
+    fs::create_dir_all(t.path("src/b")).unwrap();
+    fs::hard_link(
+        t.path(&format!("src/{first}")),
+        t.path(&format!("src/{second}")),
+    )
+    .unwrap();
+    set_mtime(&t.path(&format!("src/{first}")), 1_600_000_000);
+    for (name, mode) in [(first, 0o600), (second, 0o644)] {
+        let file = t.path(&format!("dst/{name}"));
+        write(&file, b"linked");
+        set_mtime(&file, 1_600_000_000);
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fs::create_dir_all(t.path("src/other/sub")).unwrap();
+    write(&t.path("list"), b"a\nb\nother\nother/sub\n");
+    let output = confinement_remote_command(&t, false)
+        .args(["-rHt", "--files-from", &t.s("list"), &t.s("src/")])
+        .arg(format!("fake:{}", t.s("dst")))
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let first = fs::metadata(t.path(&format!("dst/{first}"))).unwrap();
+    let second = fs::metadata(t.path(&format!("dst/{second}"))).unwrap();
+    assert_eq!(first.ino(), second.ino());
+    assert_eq!(first.mode() & 0o777, 0o600);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn files_from_overlaps_do_not_split_unrelated_remote_lookups() {
+    for parent_first in [true, false] {
+        let t = Tmp::new();
+        let mut names = Vec::new();
+        for index in 0..32 {
+            let name = format!("tree/dir{index}");
+            names.push(name.clone());
+            for side in ["src", "dst"] {
+                let file = t.path(&format!("{side}/{name}/leaf"));
+                write(&file, name.as_bytes());
+                set_mtime(&file, 1_600_000_000);
+            }
+        }
+        let pair = if parent_first {
+            ["other", "other/sub"]
+        } else {
+            ["other/sub", "other"]
+        };
+        names.splice(16..16, pair.map(String::from));
+        write(&t.path("src/other/sub/file"), b"once");
+        write(&t.path("src/other/also"), b"parent");
+        write(&t.path("src/unselected/file"), b"outside");
+        write(&t.path("list"), names.join("\n").as_bytes());
+        let output = confinement_remote_command(&t, false)
+            .args(["-rt", "--files-from", &t.s("list"), &t.s("src/")])
+            .arg(format!("fake:{}", t.s("dst")))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_eq!(read(&t.path("dst/other/sub/file")), b"once");
+        assert_eq!(read(&t.path("dst/other/also")), b"parent");
+        assert!(!t.path("dst/unselected").exists());
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        // Each unrelated run has 16 leaves. Allow the scanner to flush
+        // partial batches, but neither run should require 16 round trips.
+        assert!(destination_lookup_count(&lookups) < 16, "{lookups}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn files_from_overlap_refreshes_later_files_after_an_earlier_repair() {
+    let t = Tmp::new();
+    for side in ["src", "dst"] {
+        for name in ["first", "second"] {
+            let path = t.path(&format!("{side}/{name}/file"));
+            write(&path, name.as_bytes());
+            set_mtime(&path, 1_600_000_000);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    fs::create_dir_all(t.path("src/tree/child")).unwrap();
+    fs::set_permissions(t.path("src/first/file"), fs::Permissions::from_mode(0o600)).unwrap();
+    write(&t.path("list"), b"first\nsecond\ntree\ntree/child\n");
+    let held = t.path("repair");
+    let release = t.path("continue");
+    let mut child = confinement_remote_command(&t, false)
+        .args(["-rpt", "--files-from", &t.s("list"), &t.s("src/")])
+        .arg(format!("fake:{}", t.s("dst")))
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+        .env("SYQ_TEST_QUICK_META_READY_FILE", &held)
+        .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "first subtree permission repair");
+    fs::remove_file(t.path("dst/second/file")).unwrap();
+    release_confinement_barrier(&release);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(read(&t.path("dst/second/file")), b"second");
+    assert_eq!(
+        fs::metadata(t.path("dst/first/file")).unwrap().mode() & 0o777,
+        0o600
+    );
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert!(
+        lookups.lines().any(|line| line == "batch 0 2 false"),
+        "{lookups}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn files_from_overlap_applies_an_earlier_file_before_a_later_scan_error() {
+    let t = Tmp::new();
+    for side in ["src", "dst"] {
+        let path = t.path(&format!("{side}/first/file"));
+        write(&path, b"file");
+        set_mtime(&path, 1_600_000_000);
+        fs::set_permissions(
+            &path,
+            fs::Permissions::from_mode(if side == "src" { 0o600 } else { 0o644 }),
+        )
+        .unwrap();
+    }
+    for path in ["src/second", "src/tree/child"] {
+        fs::create_dir_all(t.path(path)).unwrap();
+    }
+    write(&t.path("list"), b"first\nsecond\ntree\ntree/child\n");
+    let held = t.path("scanning");
+    let release = t.path("continue");
+    let mut child = confinement_remote_command(&t, false)
+        .args(["-rpt", "--files-from", &t.s("list"), &t.s("src/")])
+        .arg(format!("fake:{}", t.s("dst")))
+        .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "")
+        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &held)
+        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "first selected walk");
+    fs::remove_dir(t.path("src/second")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr_of(&out).contains("No such file"), "{out:?}");
+    assert_eq!(
+        fs::metadata(t.path("dst/first/file")).unwrap().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
     let policies: [&[&str]; 6] = [
         &[],

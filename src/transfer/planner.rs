@@ -862,6 +862,7 @@ impl Planner<'_> {
                     return Ok(());
                 }
                 let (batch, shown) = match scanned {
+                    Scanned::BeforeWarning => return Ok(()),
                     Scanned::Batch { entries, shown } => (entries, shown),
                     Scanned::Upcoming(entries) => {
                         // Only after the first batch, which settles `sub`.
@@ -1380,6 +1381,15 @@ impl Planner<'_> {
                     // covered by previous chunks were removed above.
                     // This disjointness check only covers the current chunk.
                     let queue_scans = disjoint && read_ahead && lines.len() <= crate::scan::BATCH;
+                    // Keep the walk and the completion decision for each
+                    // root. Only plain files from short walks can share
+                    // their destination observations across roots.
+                    let mut files = (!disjoint
+                        && self.can_share_lookups()
+                        && !self.filters_scanned_entries()
+                        && self.opts.source_removals.is_none()
+                        && self.sched.scan_batches() == crate::scan::Batching::Normal)
+                        .then(super::early_lookups::SubtreeFiles::default);
                     for (index, &rel) in current.subtrees.iter().enumerate() {
                         if FilesFromState::ancestors(rel)
                             .any(|ancestor| completed_subtrees.contains(ancestor))
@@ -1396,7 +1406,20 @@ impl Planner<'_> {
                                 .collect::<Result<_>>()?;
                             src.queue_scans(scans)?;
                         }
-                        self.scan_subtree(src, src_root, rel, dst_root, &mut state.emitted)?;
+                        let scan = self.scan_subtree(
+                            src,
+                            src_root,
+                            rel,
+                            dst_root,
+                            &mut state.emitted,
+                            files.as_mut(),
+                        );
+                        if let Err(error) = scan {
+                            if let Some(files) = &mut files {
+                                files.flush(self, src_root, dst_root)?;
+                            }
+                            return Err(error);
+                        }
                         if self.collision {
                             break;
                         }
@@ -1405,6 +1428,9 @@ impl Planner<'_> {
                         if !self.scan_warned {
                             completed_subtrees.insert(rel);
                         }
+                    }
+                    if let Some(files) = &mut files {
+                        files.flush(self, src_root, dst_root)?;
                     }
                     if self.collision {
                         break;
@@ -1623,13 +1649,14 @@ impl Planner<'_> {
     }
 
     /// Walk `src_root/rel` and plan its entries under the same relative prefix.
-    pub(super) fn scan_subtree(
+    fn scan_subtree(
         &mut self,
         src: &mut dyn Conn,
         src_root: &[u8],
         rel: &[u8],
         dst_root: &[u8],
         emitted: &mut std::collections::HashMap<std::borrow::Cow<'_, [u8]>, Kind>,
+        mut files: Option<&mut super::early_lookups::SubtreeFiles>,
     ) -> Result<()> {
         let source = self
             .active_source
@@ -1644,6 +1671,12 @@ impl Planner<'_> {
             (false, true),
             &[],
             |pl, scanned| match scanned {
+                Scanned::BeforeWarning => {
+                    if let Some(files) = files.take() {
+                        files.flush(pl, src_root, dst_root)?;
+                    }
+                    Ok(())
+                }
                 Scanned::Upcoming(entries) => {
                     let filtered: Vec<Entry> = entries
                         .iter()
@@ -1664,7 +1697,17 @@ impl Planner<'_> {
                     entries: batch,
                     shown,
                 } => {
-                    let batch: Vec<Entry> = batch
+                    // A first batch below the scanner's early flush
+                    // threshold is the entire walk. Check before filtering
+                    // out the root or any directories already selected.
+                    let short = files.is_some()
+                        && !shown
+                        && batch.len() < crate::scan::FIRST_BATCH
+                        && batch
+                            .first()
+                            .is_some_and(|e| e.path.is_empty() && e.kind == Kind::Dir)
+                        && batch[1..].iter().all(|e| e.kind == Kind::File);
+                    let mut batch: Vec<Entry> = batch
                         .into_iter()
                         .filter(|e| !e.path.is_empty())
                         .map(|mut e| {
@@ -1681,6 +1724,15 @@ impl Planner<'_> {
                         })
                         .collect();
                     pl.progress.scanned.fetch_add(batch.len() as u64, Relaxed);
+                    if let Some(files) = files.take() {
+                        if short && files.try_push(&mut batch, dst_root, pl) {
+                            if files.full() {
+                                files.flush(pl, src_root, dst_root)?;
+                            }
+                            return Ok(());
+                        }
+                        files.flush(pl, src_root, dst_root)?;
+                    }
                     pl.handle_scanned_batch(batch, src_root, b"", dst_root, shown)
                 }
             },
@@ -1707,7 +1759,18 @@ impl Planner<'_> {
         dst_root: &[u8],
         shown: bool,
     ) -> Result<()> {
-        let mut early = shown.then(|| self.next_early_lookup()).flatten();
+        let early = shown.then(|| self.next_early_lookup()).flatten();
+        self.handle_batch_with_lookup(batch, src_root, sub, dst_root, early)
+    }
+
+    pub(super) fn handle_batch_with_lookup(
+        &mut self,
+        batch: Vec<Entry>,
+        src_root: &[u8],
+        sub: &[u8],
+        dst_root: &[u8],
+        mut early: Option<super::early_lookups::EarlyLookup>,
+    ) -> Result<()> {
         let before = self.other_requests();
         let planned = self.plan_batch(batch, src_root, sub, dst_root, &mut early);
         if let Some(unused) = early {
@@ -2240,20 +2303,22 @@ impl Planner<'_> {
     /// Share a plain destination lookup across consecutive scans, without
     /// combining their claims, creation policies or application order. Strict
     /// and rich lookups can fail on a later path before an earlier one's turn.
-    fn replay_lookup_len(&self, buffered: &[Mapped]) -> usize {
+    fn can_share_lookups(&self) -> bool {
         let opts = self.opts;
-        if buffered.len() < 2
-            || !self.looks_up_batches()
-            || self.dst.requests_sent().is_none()
-            || self.root_access_check.is_some()
-            || self.mutation_root_condition != TargetCondition::Any
-            || opts.src_remote
-            || opts.restricted_receiver
-            || opts.hardlinks
-            || opts.inplace
-            || opts.expressions.update.is_some()
-            || opts.inode_preservation.any()
-        {
+        self.looks_up_batches()
+            && self.dst.requests_sent().is_some()
+            && self.root_access_check.is_none()
+            && self.mutation_root_condition == TargetCondition::Any
+            && !opts.src_remote
+            && !opts.restricted_receiver
+            && !opts.hardlinks
+            && !opts.inplace
+            && opts.expressions.update.is_none()
+            && !opts.inode_preservation.any()
+    }
+
+    fn replay_lookup_len(&self, buffered: &[Mapped]) -> usize {
+        if buffered.len() < 2 || !self.can_share_lookups() {
             return 1;
         }
         // Bound both the paths we clone and the results held for replay.

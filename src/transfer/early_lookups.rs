@@ -19,6 +19,101 @@
 use super::*;
 use crate::conn::PendingReply;
 
+/// Consecutive short, file-only subtree walks. Their parents have already
+/// been planned by the list. Keep the original batch boundaries so that a
+/// repair in one can invalidate the answers for every later walk.
+#[derive(Default)]
+pub(super) struct SubtreeFiles {
+    batches: Vec<Vec<Entry>>,
+    paths: Vec<PathBytes>,
+    bytes: usize,
+}
+
+impl SubtreeFiles {
+    // Keep at most one startup batch of files and limit the number of
+    // walks even for one-file directories.
+    const MAX_WALKS: usize = 64;
+
+    pub(super) fn try_push(
+        &mut self,
+        batch: &mut Vec<Entry>,
+        dst_root: &[u8],
+        pl: &Planner<'_>,
+    ) -> bool {
+        if batch.is_empty() || self.paths.len() + batch.len() > STARTUP_BATCH_FILES {
+            return false;
+        }
+        let mut bytes = self.bytes;
+        let start = self.paths.len();
+        for entry in batch.iter() {
+            let dst = join(dst_root, &entry.path);
+            bytes += source_request_bytes(&dst, None);
+            if bytes > SOURCE_BATCH_PATH_BYTES || pl.under_blocked_directory(&dst) {
+                self.paths.truncate(start);
+                return false;
+            }
+            self.paths.push(dst);
+        }
+        self.bytes = bytes;
+        batch.shrink_to_fit();
+        self.batches.push(std::mem::take(batch));
+        true
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.batches.len() == Self::MAX_WALKS || self.paths.len() == STARTUP_BATCH_FILES
+    }
+
+    pub(super) fn flush(
+        &mut self,
+        pl: &mut Planner<'_>,
+        src_root: &[u8],
+        dst_root: &[u8],
+    ) -> Result<()> {
+        let Self { batches, paths, .. } = std::mem::take(self);
+        if batches.len() < 2 {
+            if let Some(batch) = batches.into_iter().next() {
+                pl.handle_batch(batch, src_root, b"", dst_root)?;
+            }
+            return Ok(());
+        }
+        // A speculative lookup that cannot answer leaves each batch to
+        // ask in its own turn, including reporting any lookup error.
+        let mut replies = None;
+        if let Some(request) = Request::plan_batch(&[], &paths, false) {
+            pl.count_batch_lookup();
+            match pl.dst.call(request)? {
+                Response::BatchPlan {
+                    directories,
+                    others: Some(stats),
+                } if directories.is_empty() && stats.len() == paths.len() => {
+                    replies = Some((paths.into_iter(), stats.into_iter(), pl.other_requests()));
+                }
+                _ => {}
+            }
+        }
+        for batch in batches {
+            let early = replies.as_mut().map(|(paths, stats, after)| {
+                let response = Response::BatchPlan {
+                    directories: Vec::new(),
+                    others: Some(stats.by_ref().take(batch.len()).collect()),
+                };
+                EarlyLookup {
+                    directories: Vec::new(),
+                    others: paths.by_ref().take(batch.len()).collect(),
+                    selection: None,
+                    reply: Some((PendingReply::Ready(response), *after)),
+                }
+            });
+            pl.handle_batch_with_lookup(batch, src_root, b"", dst_root, early)?;
+            if pl.collision {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A batch the scan showed before its turn, with its lookup.
 pub(super) struct EarlyLookup {
     /// What its lookup asks about, as `Planner::plan_batch` is expected to
