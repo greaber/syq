@@ -1290,43 +1290,20 @@ impl Planner<'_> {
                 if self.collision {
                     break;
                 }
-                // Keep both sides of any overlap on the ordered, individual
-                // walk. A partial ancestor must never suppress an explicit
-                // child. Unrelated runs can still share a descriptor scan.
-                let selected: HashSet<_> = current.subtrees.iter().copied().collect();
-                let mut overlaps = HashSet::new();
-                for &rel in &current.subtrees {
-                    for ancestor in FilesFromState::ancestors(rel) {
-                        if selected.contains(ancestor) {
-                            overlaps.insert(ancestor);
-                            overlaps.insert(rel);
+                if !current.subtrees.is_empty() {
+                    let selected: HashSet<&[u8]> = current.subtrees.iter().copied().collect();
+                    let disjoint = current.subtrees.iter().all(|rel| {
+                        FilesFromState::ancestors(rel).all(|ancestor| !selected.contains(ancestor))
+                    });
+                    if disjoint {
+                        current.subtrees.retain(|rel| {
+                            !FilesFromState::ancestors(rel).any(|a| completed_subtrees.contains(a))
+                        });
+                        if current.subtrees.is_empty() {
+                            continue;
                         }
-                    }
-                }
-                // Grouping can visit a sibling before descending, or fail
-                // metadata capture for the whole batch. Keep the original
-                // walk for order-sensitive work and small scan budgets.
-                let group_runs = overlaps.is_empty()
-                    || (self.looks_up_batches()
-                        && self.sched.scan_batches() == crate::scan::Batching::Normal
-                        && !self.opts.src_remote
-                        && !self.opts.restricted_receiver
-                        && !self.opts.hardlinks
-                        && !self.opts.itemize
-                        && self.opts.source_removals.is_none()
-                        && !self.opts.inode_preservation.any()
-                        && self.opts.expressions.selection.is_none()
-                        && self.opts.expressions.update.is_none());
-                current.subtrees.retain(|rel| {
-                    !FilesFromState::ancestors(rel).any(|a| completed_subtrees.contains(a))
-                });
-                for group in current
-                    .subtrees
-                    .chunk_by(|a, b| !group_runs || overlaps.contains(a) == overlaps.contains(b))
-                {
-                    if group_runs && !overlaps.contains(group[0]) {
                         let selected_paths: Vec<PathBytes> =
-                            group.iter().map(|rel| rel.to_vec()).collect();
+                            current.subtrees.iter().map(|rel| rel.to_vec()).collect();
                         let progress = self.progress;
                         let warned = std::cell::Cell::new(false);
                         let source = state.source_base.clone();
@@ -1393,12 +1370,12 @@ impl Planner<'_> {
                         }
                         if scanned {
                             if !self.scan_warned {
-                                completed_subtrees.extend(group.iter().copied());
+                                completed_subtrees.extend(current.subtrees);
                             }
                             continue;
                         }
                     }
-                    for &rel in group {
+                    for rel in current.subtrees {
                         if FilesFromState::ancestors(rel)
                             .any(|ancestor| completed_subtrees.contains(ancestor))
                         {
@@ -1417,9 +1394,6 @@ impl Planner<'_> {
                     if self.collision {
                         break;
                     }
-                }
-                if self.collision {
-                    break;
                 }
             }
             Ok(())
