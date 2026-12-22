@@ -39,11 +39,13 @@ those requirements clear.
 
 ## Startup latency and throughput are core
 
-Speed is a central reason to use syq. A change that could make startup or
-transfers slower needs explicit discussion first. When it is unclear whether a
-change affects performance, measure it or discuss it rather than assuming it
-does not. Behavior that costs performance for some other benefit is opt-in
-unless the maintainer decides otherwise.
+Speed is a central reason to use syq. A change needs explicit discussion first
+if it could make a realistic workload noticeably slower, even when others get
+faster, or if it costs startup or transfer speed for some other benefit. Small,
+rare slowdowns that come with a clear overall gain only need to be reported.
+When it is unclear whether a change affects performance, measure it or discuss
+it rather than assuming it does not. Behavior that costs performance for some
+other benefit is opt-in unless the maintainer decides otherwise.
 
 ## Security guarantees change only by explicit decision
 
