@@ -328,8 +328,8 @@ async fn requests_are_followed_only_if_they_may_go_again() {
     assert!(permit.attempt(false, LONG, 0).0.is_some());
 }
 
-/// Copy `parts` of 8 MiB over a path of 1 GiB/s, 20 ms away. Every eighth new
-/// connection gets 1 MiB/s, and the others share the rest. Returns the seconds
+/// Copy `parts` of 8 MiB over a path of 1 GiB/s, 20 ms away. One in eight new
+/// connections gets 1 MiB/s, and the others share the rest. Returns the seconds
 /// and the requests that took.
 async fn copy(parts: usize, upload: bool, follow: bool) -> (f64, usize) {
     const PART: u64 = 8 * MIB;
@@ -343,15 +343,21 @@ async fn copy(parts: usize, upload: bool, follow: bool) -> (f64, usize) {
         budget.follow(Arc::new(control), move || left.load(Relaxed));
     }
     let (sent, sharing) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let seed = std::cell::Cell::new(1u32);
     let started = Instant::now();
     let copies = (0..parts).map(|_| async {
         let mut permit = budget.acquire().await;
         let mut done = 0;
         loop {
             let attempt = permit.attempt(upload, PART, done);
-            // In no regular order, but the same each time.
-            let sent = sent.fetch_add(1, Relaxed) as u32;
-            let starved = (sent.wrapping_mul(0x9e37_79b1) >> 16) % 8 == 0;
+            sent.fetch_add(1, Relaxed);
+            // As good as random, but the same each time.
+            seed.set(
+                seed.get()
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223),
+            );
+            let starved = (seed.get() >> 24) % 8 == 0;
             tokio::time::sleep(Duration::from_millis(40)).await;
             sharing.fetch_add(usize::from(!starved), Relaxed);
             let mut moved = 0;
@@ -390,7 +396,7 @@ async fn a_copy_does_not_wait_for_starved_connections() {
         let (alone, requests) = copy(256, upload, false).await;
         assert!(alone > 8.0 && requests == 256, "{alone} {requests}");
         let (followed, requests) = copy(256, upload, true).await;
-        assert!(followed < 3.5, "{upload}: {followed} {requests}");
+        assert!(followed < 3.0, "{upload}: {followed} {requests}");
         assert!(requests < 256 + 64, "{upload}: {followed} {requests}");
     }
 }
