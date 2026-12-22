@@ -203,9 +203,12 @@ impl Writer {
         let load = self.load;
         tokio::task::spawn_blocking(move || {
             // Only what the disk has counts, not what waits for a thread.
-            let _writing = slot.map(|slot| (Counted::new(load, |load| &mut load.writing), slot));
+            let writing = slot.map(|slot| (Counted::new(load, |load| &mut load.writing), slot));
             let started = super::diagnostics::start();
             file.write_all_at(&buffer.bytes()[..length], offset)?;
+            if writing.is_some() {
+                load.change(Instant::now(), |load| load.bytes += length as u64);
+            }
             super::diagnostics::elapsed(started, "direct_write", length as u64);
             Ok(buffer)
         })
@@ -270,6 +273,10 @@ impl Writer {
 /// writes under way as it is given, all the time, while the data of the other
 /// ranges waits in the sockets. All large downloads of a process count
 /// together, from when the rest of the copy fits in the page cache.
+///
+/// A fast disk can look the same. Before Linux 6.3, ext4 lets only one direct
+/// write at a time into the space that was reserved for a file. But the page
+/// cache would not be faster than such a disk.
 pub(super) struct DiskLoad {
     load: std::sync::Mutex<Load>,
     /// Final, since no direct writes are left then to learn from.
@@ -286,16 +293,20 @@ struct Load {
     writing: u32,
     changed: Option<Instant>,
     /// Since the window began: how long any range was under way, the time of
-    /// all direct writes together, and the most that could have been.
+    /// all direct writes together, the most that could have been, and what
+    /// they wrote.
     window: Duration,
     written: Duration,
     most: Duration,
+    bytes: u64,
 }
 
 impl DiskLoad {
     /// Long enough to even out the bursts in which ranges fill their blocks,
     /// and most short pauses of a disk.
     const WINDOW: Duration = Duration::from_millis(100);
+    /// Bytes a second. The page cache took about 2.4 GB/s with 4 processors.
+    const FAST: f64 = 2e9;
 
     const fn new(behind: bool) -> Self {
         Self {
@@ -306,6 +317,7 @@ impl DiskLoad {
                 window: Duration::ZERO,
                 written: Duration::ZERO,
                 most: Duration::ZERO,
+                bytes: 0,
             }),
             behind: AtomicBool::new(behind),
         }
@@ -331,11 +343,12 @@ impl DiskLoad {
         load.changed = Some(now);
         change(load);
         if load.window >= Self::WINDOW {
-            if load.written > load.most * 3 / 4 {
+            let fast = load.bytes as f64 >= Self::FAST * load.window.as_secs_f64();
+            if load.written > load.most * 3 / 4 && !fast {
                 self.behind.store(true, Relaxed);
                 super::diagnostics::record(serde_json::json!({"phase": "download_page_cache"}));
             }
-            (load.window, load.written, load.most) = Default::default();
+            (load.window, load.written, load.most, load.bytes) = Default::default();
         }
     }
 }
@@ -967,24 +980,31 @@ mod tests {
     fn a_disk_is_behind_while_it_has_nearly_all_the_writes_it_is_given() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        // So many ranges, and so many direct writes for so many of every 10 ms.
-        for (ranges, writes, writing, behind) in [
-            (4, 4, 1, false),
-            (4, 4, 7, false),
-            (4, 4, 8, true),
-            (4, 2, 10, false),
-            (64, 16, 8, true),
-            (64, 11, 10, false),
-            (64, 13, 10, true),
+        // So many ranges, and so many direct writes for so many of every
+        // 10 ms, with so many MB in all.
+        for (ranges, writes, writing, mb, behind) in [
+            (4, 4, 1, 2, false),
+            (4, 4, 7, 2, false),
+            (4, 4, 8, 2, true),
+            (4, 2, 10, 2, false),
+            (64, 16, 8, 2, true),
+            (64, 11, 10, 2, false),
+            (64, 13, 10, 2, true),
+            (64, 16, 10, 19, true),
+            (64, 16, 10, 20, false),
         ] {
             let load = DiskLoad::new(false);
-            let name = format!("{writes} writes of {ranges} ranges for {writing} of 10 ms");
+            let name =
+                format!("{writes} writes of {ranges} ranges for {writing} of 10 ms, {mb} MB");
             let mut now = 0;
             for _ in 0..2 {
                 load.change(at(now), |load| load.ranges = ranges);
                 for _ in 0..DiskLoad::WINDOW.as_millis() / 10 {
                     load.change(at(now), |load| load.writing = writes);
-                    load.change(at(now + writing), |load| load.writing = 0);
+                    load.change(at(now + writing), |load| {
+                        load.writing = 0;
+                        load.bytes += mb * 1_000_000;
+                    });
                     now += 10;
                 }
                 load.change(at(now), |load| load.ranges = 0);
