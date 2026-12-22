@@ -4505,6 +4505,48 @@ fn named_uploads_recheck_a_directory_after_a_leaf_repair() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn files_from_overlaps_do_not_split_unrelated_remote_lookups() {
+    for parent_first in [true, false] {
+        let t = Tmp::new();
+        let mut names = Vec::new();
+        for index in 0..32 {
+            let name = format!("tree/dir{index}");
+            names.push(name.clone());
+            for side in ["src", "dst"] {
+                let file = t.path(&format!("{side}/{name}/leaf"));
+                write(&file, name.as_bytes());
+                set_mtime(&file, 1_600_000_000);
+            }
+        }
+        let pair = if parent_first {
+            ["other", "other/sub"]
+        } else {
+            ["other/sub", "other"]
+        };
+        names.splice(16..16, pair.map(String::from));
+        write(&t.path("src/other/sub/file"), b"once");
+        write(&t.path("src/other/also"), b"parent");
+        write(&t.path("src/unselected/file"), b"outside");
+        write(&t.path("list"), names.join("\n").as_bytes());
+        let output = confinement_remote_command(&t, false)
+            .args(["-rt", "--files-from", &t.s("list"), &t.s("src/")])
+            .arg(format!("fake:{}", t.s("dst")))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_eq!(read(&t.path("dst/other/sub/file")), b"once");
+        assert_eq!(read(&t.path("dst/other/also")), b"parent");
+        assert!(!t.path("dst/unselected").exists());
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        // Each unrelated run has 16 leaves. Allow the scanner to flush
+        // partial batches, but neither run should require 16 round trips.
+        assert!(destination_lookup_count(&lookups) < 16, "{lookups}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
     let policies: [&[&str]; 6] = [
         &[],

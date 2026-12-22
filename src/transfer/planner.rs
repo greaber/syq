@@ -1290,20 +1290,29 @@ impl Planner<'_> {
                 if self.collision {
                     break;
                 }
-                if !current.subtrees.is_empty() {
-                    let selected: HashSet<&[u8]> = current.subtrees.iter().copied().collect();
-                    let disjoint = current.subtrees.iter().all(|rel| {
-                        FilesFromState::ancestors(rel).all(|ancestor| !selected.contains(ancestor))
-                    });
-                    if disjoint {
-                        current.subtrees.retain(|rel| {
-                            !FilesFromState::ancestors(rel).any(|a| completed_subtrees.contains(a))
-                        });
-                        if current.subtrees.is_empty() {
-                            continue;
+                // Keep both sides of any overlap on the ordered, individual
+                // walk. A partial ancestor must never suppress an explicit
+                // child. Unrelated runs can still share a descriptor scan.
+                current.subtrees.retain(|rel| {
+                    !FilesFromState::ancestors(rel).any(|a| completed_subtrees.contains(a))
+                });
+                let selected: HashSet<_> = current.subtrees.iter().copied().collect();
+                let mut overlaps = HashSet::new();
+                for &rel in &current.subtrees {
+                    for ancestor in FilesFromState::ancestors(rel) {
+                        if selected.contains(ancestor) {
+                            overlaps.insert(ancestor);
+                            overlaps.insert(rel);
                         }
+                    }
+                }
+                for group in current
+                    .subtrees
+                    .chunk_by(|a, b| overlaps.contains(a) == overlaps.contains(b))
+                {
+                    if !overlaps.contains(group[0]) {
                         let selected_paths: Vec<PathBytes> =
-                            current.subtrees.iter().map(|rel| rel.to_vec()).collect();
+                            group.iter().map(|rel| rel.to_vec()).collect();
                         let progress = self.progress;
                         let warned = std::cell::Cell::new(false);
                         let source = state.source_base.clone();
@@ -1370,12 +1379,12 @@ impl Planner<'_> {
                         }
                         if scanned {
                             if !self.scan_warned {
-                                completed_subtrees.extend(current.subtrees);
+                                completed_subtrees.extend(group.iter().copied());
                             }
                             continue;
                         }
                     }
-                    for rel in current.subtrees {
+                    for &rel in group {
                         if FilesFromState::ancestors(rel)
                             .any(|ancestor| completed_subtrees.contains(ancestor))
                         {
@@ -1394,6 +1403,9 @@ impl Planner<'_> {
                     if self.collision {
                         break;
                     }
+                }
+                if self.collision {
+                    break;
                 }
             }
             Ok(())
