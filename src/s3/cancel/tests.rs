@@ -444,20 +444,20 @@ async fn a_request_does_not_wait_to_retry_an_answer_that_cancellation_broke_off(
 
 /// All requests wait together for credentials that expired, which an external
 /// helper may load. Cancellation does not make them ask for them again, and an
-/// abort can still use them.
+/// abort can still use them, unless they take longer than its grace.
 #[tokio::test(start_paused = true)]
 async fn credentials_that_are_being_loaded_outlast_cancellation() {
     use aws_credential_types::provider::{future, ProvideCredentials};
-    #[derive(Clone, Debug, Default)]
-    struct Slow(Arc<Mutex<usize>>);
+    #[derive(Clone, Debug)]
+    struct Slow(Duration, Arc<Mutex<usize>>);
     impl ProvideCredentials for Slow {
         fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
         where
             Self: 'a,
         {
-            *self.0.lock().unwrap() += 1;
+            *self.1.lock().unwrap() += 1;
             future::ProvideCredentials::new(async {
-                tokio::time::sleep(Duration::from_secs(8)).await;
+                tokio::time::sleep(self.0).await;
                 Ok(aws_credential_types::Credentials::new(
                     "test", "test", None, None, "fixture",
                 ))
@@ -472,32 +472,36 @@ async fn credentials_that_are_being_loaded_outlast_cancellation() {
             HttpConnectorFuture::ready(Ok(HttpResponse::new(204.try_into().unwrap(), body)))
         }
     }
-    let slow = Slow::default();
-    let cancellation = Arc::new(Cancellation::default());
-    let sdk = crate::s3::client::throttling_tests::cancellable(Accepts, cancellation.clone());
-    // The SDK derives its limit from the attempts and the time to connect.
-    let config = sdk.config().to_builder().credentials_provider(slow.clone());
-    let config = config
-        .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1))
-        .timeout_config(crate::s3::client::request_timeouts());
-    let sdk = aws_sdk_s3::Client::from_conf(config.build());
-    let heads = futures_util::future::join_all((0..4).map(|key| {
-        sdk.head_object()
-            .bucket("bucket")
-            .key(key.to_string())
-            .send()
-    }));
-    tokio::pin!(heads);
-    let waited = tokio::time::timeout(Duration::from_secs(4), &mut heads).await;
-    assert!(waited.is_err());
+    for (seconds, ends) in [(8, 4), (60, ABORT_GRACE.as_secs())] {
+        let slow = Slow(Duration::from_secs(seconds), Default::default());
+        let cancellation = Arc::new(Cancellation::default());
+        let sdk = crate::s3::client::throttling_tests::cancellable(Accepts, cancellation.clone());
+        // The SDK derives its limit from the attempts and the time to connect.
+        let config = sdk
+            .config()
+            .to_builder()
+            .credentials_provider(slow.clone())
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1))
+            .timeout_config(crate::s3::client::request_timeouts());
+        let sdk = aws_sdk_s3::Client::from_conf(config.build());
+        let heads = futures_util::future::join_all((0..4).map(|key| {
+            let head = sdk.head_object().bucket("bucket").key(key.to_string());
+            head.send()
+        }));
+        tokio::pin!(heads);
+        let waited = tokio::time::timeout(Duration::from_secs(4), &mut heads).await;
+        assert!(waited.is_err());
 
-    let cancelled = tokio::time::Instant::now();
-    cancellation.cancel();
-    let (heads, abort) = tokio::join!(heads, abort_upload(&sdk, "bucket", "key", "upload"));
-    assert!(heads.iter().all(Result::is_err));
-    assert!(abort.is_ok());
-    assert_eq!(cancelled.elapsed().as_secs(), 4);
-    assert_eq!(*slow.0.lock().unwrap(), 1);
+        let cancelled = tokio::time::Instant::now();
+        cancellation.cancel();
+        let (heads, abort) = tokio::join!(heads, abort_upload(&sdk, "bucket", "key", "upload"));
+        assert_eq!(cancelled.elapsed().as_secs(), ends);
+        assert!(heads.iter().all(Result::is_err));
+        assert_eq!(abort.is_ok(), seconds == 8);
+        if abort.is_ok() {
+            assert_eq!(*slow.1.lock().unwrap(), 1);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

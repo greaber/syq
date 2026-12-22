@@ -763,20 +763,18 @@ fn an_interrupted_copy_asks_for_credentials_only_once() {
     let temp = crate::test_support::tempdir().unwrap();
     let server = Server::start("ok");
     let path = |name: &str| temp.path().join(name);
-    let helper = format!(
-        r#"#!/bin/sh
-echo run >> '{}'
+    // The SDK runs the helper with a shell, in the directory of the copy.
+    let helper = r#"#!/bin/sh
+echo run >> runs
 sleep 1
-echo '{{"Version": 1, "AccessKeyId": "test-access", "SecretAccessKey": "test-secret"}}'
-"#,
-        path("runs").display()
-    );
-    crate::executable::write_executable(&path("helper"), &helper, 0o755);
-    let config = format!(
-        "[default]\ncredential_process = {}\n",
-        path("helper").display()
-    );
-    std::fs::write(path("aws-config"), config).unwrap();
+echo '{"Version": 1, "AccessKeyId": "test-access", "SecretAccessKey": "test-secret"}'
+"#;
+    crate::executable::write_executable(&path("helper"), helper, 0o755);
+    std::fs::write(
+        path("aws-config"),
+        "[default]\ncredential_process = ./helper\n",
+    )
+    .unwrap();
     let files = ["a", "b", "c", "d"];
     for name in files {
         std::fs::write(path(name), name).unwrap();
