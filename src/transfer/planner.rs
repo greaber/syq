@@ -6435,11 +6435,19 @@ impl Planner<'_> {
     }
 
     pub(super) fn apply(&mut self, ops: Vec<Op>) -> Result<Vec<Option<WireError>>> {
+        Ok(self
+            .apply_results(ops)?
+            .into_iter()
+            .map(Result::err)
+            .collect())
+    }
+
+    pub(super) fn apply_results(&mut self, ops: Vec<Op>) -> Result<Vec<ApplyResult>> {
         let mut results = Vec::with_capacity(ops.len());
         for ops in request_sized(ops) {
             let count = ops.len();
             let response = self.dst.call(Request::Apply { ops })?;
-            results.extend(self.applied(response, count)?);
+            results.extend(self.applied_results(response, count)?);
         }
         Ok(results)
     }
@@ -6450,13 +6458,21 @@ impl Planner<'_> {
         response: Response,
         count: usize,
     ) -> Result<Vec<Option<WireError>>> {
+        Ok(self
+            .applied_results(response, count)?
+            .into_iter()
+            .map(Result::err)
+            .collect())
+    }
+
+    fn applied_results(&self, response: Response, count: usize) -> Result<Vec<ApplyResult>> {
         match response {
             // A restricted receiver refuses a request whole when it would
             // break the grant, a limit say, and lists that refusal itself:
             // its operations fail as one, and the copy goes on to end its
             // results.
             Response::Err(error) if self.opts.restricted_receiver => {
-                Ok(vec![Some(WireError::from(error)); count])
+                Ok(vec![Err(WireError::from(error)); count])
             }
             response => match ok(response, "apply")? {
                 Response::Applied(v) if v.len() == count => Ok(v),
@@ -7782,7 +7798,7 @@ mod directory_metadata_tests {
                 assert!(encoded_len(&request) < METADATA_BATCH_BYTES);
                 assert!(fits_its_frame(&request));
                 let errors = receiver.apply(&ops);
-                assert!(errors.iter().all(Option::is_some), "{errors:?}");
+                assert!(errors.iter().all(Result::is_err), "{errors:?}");
                 let reply = Response::Applied(errors);
                 assert!(encoded_len(&reply) <= METADATA_REPLY_BYTES);
                 assert!(fits_its_frame(&reply));
@@ -7837,15 +7853,18 @@ mod directory_metadata_tests {
             let mut longest = Vec::new();
             for (index, ((path, meta, ..), error)) in directories.iter().zip(&errors).enumerate() {
                 let allowed = failed_set_meta_hint(path, meta);
-                let error = error.as_ref().expect("no such directory exists");
+                let error = error.as_ref().expect_err("no such directory exists");
                 // What the receiver said, and the most it could have said.
-                assert!(encoded_len(&Some(error)) <= allowed, "{error:?}");
+                assert!(
+                    encoded_len(&Err::<Applied, _>(error)) <= allowed,
+                    "{error:?}"
+                );
                 assert!(error.message.len() > 3 * 4095, "{error:?}");
                 let worst = longest_error(path, &beneath(sent + index));
-                assert!(encoded_len(&Some(&worst)) <= allowed);
-                longest.push(Some(worst));
+                assert!(encoded_len(&Err::<Applied, _>(&worst)) <= allowed);
+                longest.push(Err(worst));
             }
-            one_failure = errors[0].clone();
+            one_failure = Some(errors[0].clone());
             for reply in [Response::Applied(errors), Response::Applied(longest)] {
                 assert!(encoded_len(&reply) <= METADATA_REPLY_BYTES);
                 assert!(fits_its_frame(&reply));
@@ -7855,6 +7874,7 @@ mod directory_metadata_tests {
         assert_eq!(sent, entries.len());
         // The number of directories alone would not have kept these replies
         // within their frame: not 4,096 of these failures, nor 1,000.
+        let one_failure = one_failure.unwrap();
         for count in [4096, 1000] {
             assert!(!fits_its_frame(&Response::Applied(vec![
                 one_failure.clone();
@@ -7903,9 +7923,12 @@ mod directory_metadata_tests {
             .iter()
             .zip(&paths)
             .map(|(error, path)| {
-                let error = error.as_ref().expect("each operation fails");
+                let error = error.as_ref().expect_err("each operation fails");
                 let allowed = failed_set_meta_hint(&join(&root, path), &meta);
-                assert!(encoded_len(&Some(error)) <= allowed, "{error:?}");
+                assert!(
+                    encoded_len(&Err::<Applied, _>(error)) <= allowed,
+                    "{error:?}"
+                );
                 error.message.as_str()
             })
             .collect();
@@ -7997,14 +8020,17 @@ mod directory_metadata_tests {
         ];
         for (op, expected) in ops.iter().zip(expected) {
             let error = receiver.apply(std::slice::from_ref(op)).remove(0);
-            let error = error.unwrap_or_else(|| panic!("{expected}: the operation succeeded"));
+            let error = error.expect_err("the operation succeeded");
             assert!(error.message.contains(expected), "{error:?}");
             let allowed = failed_path_hint(&join(&root, apply_path(op)));
-            assert!(encoded_len(&Some(&error)) <= allowed, "{error:?}");
+            assert!(
+                encoded_len(&Err::<Applied, _>(&error)) <= allowed,
+                "{error:?}"
+            );
             assert!(error.message.len() > 3 * 3300, "{error:?}");
         }
         // The no-replace creation's error names the path twice.
-        let twice = receiver.apply(&ops[..1]).remove(0).unwrap();
+        let twice = receiver.apply(&ops[..1]).remove(0).unwrap_err();
         assert!(twice.message.len() > 2 * 3 * 3300, "{twice:?}");
     }
 

@@ -438,7 +438,9 @@ impl Conn for PipelineConn {
                 Request::PutSmallBatch(_) if state.reject_small_puts => {
                     Response::Err("denied".into())
                 }
-                Request::PutSmallBatch(puts) => Response::Applied(vec![None; puts.len()]),
+                Request::PutSmallBatch(puts) => {
+                    Response::Applied(vec![Ok(Applied::Done); puts.len()])
+                }
                 Request::StatMany { paths, .. } => Response::Stats(
                     paths
                         .iter()
@@ -2490,6 +2492,7 @@ fn whole_file_groups_overlap_and_drain_both_endpoint_windows() {
                     .map(|file| {
                         (failure == "write-file" && group == 1 && file == 0)
                             .then(|| "injected file write error".into())
+                            .map_or(Ok(Applied::Done), Err)
                     })
                     .collect();
                 dst.lock()
@@ -2617,7 +2620,7 @@ fn small_batch_reports_acknowledged_bytes_and_rolls_back_uncertain_credit() {
                 dst.lock()
                     .unwrap()
                     .replies
-                    .push_back(Response::Applied(vec![None]));
+                    .push_back(Response::Applied(vec![Ok(Applied::Done)]));
             }
         }
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
@@ -2778,11 +2781,11 @@ fn small_batch_tuning_counts_empty_files_but_not_failed_publications() {
         .unwrap()
         .replies
         .push_back(Response::Applied(vec![
-            None,
-            Some(crate::fsops::wire_error(&anyhow::anyhow!(
+            Ok(Applied::Done),
+            Err(crate::fsops::wire_error(&anyhow::anyhow!(
                 "publication failed"
             ))),
-            None,
+            Ok(Applied::Done),
         ]));
     let mut results = vec![None, None, None];
     assert!(worker
@@ -2851,7 +2854,7 @@ fn later_batch_read_error_keeps_publications_and_requeues_unwritten_files() {
         dst.lock()
             .unwrap()
             .replies
-            .push_back(Response::Applied(vec![None]));
+            .push_back(Response::Applied(vec![Ok(Applied::Done)]));
     }
     src.lock()
         .unwrap()
@@ -2950,7 +2953,7 @@ fn same_machine_batches_reach_the_receiver_in_groups_idle_workers_can_take() {
             dst.lock()
                 .unwrap()
                 .replies
-                .push_back(Response::Applied(vec![None; files]));
+                .push_back(Response::Applied(vec![Ok(Applied::Done); files]));
         }
 
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
@@ -3020,7 +3023,7 @@ fn stolen_file_groups_are_excluded_from_results_and_transport_retries() {
             dst.lock()
                 .unwrap()
                 .replies
-                .push_back(Response::Applied(vec![None; 4]));
+                .push_back(Response::Applied(vec![Ok(Applied::Done); 4]));
         }
 
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
@@ -3117,7 +3120,7 @@ fn stalled_source_drains_read_ahead_before_claiming_more_file_groups() {
             dst.lock()
                 .unwrap()
                 .replies
-                .push_back(Response::Applied(vec![None]));
+                .push_back(Response::Applied(vec![Ok(Applied::Done)]));
         }
         let mut worker = pipeline_worker(&Arc::new(Sched::new(512, 8192)), &src, &dst, false);
         if adaptive {
@@ -3154,7 +3157,10 @@ fn empty_file_groups_only_request_metadata() {
     dst.lock()
         .unwrap()
         .replies
-        .push_back(Response::Applied(vec![None, None]));
+        .push_back(Response::Applied(vec![
+            Ok(Applied::Done),
+            Ok(Applied::Done),
+        ]));
     let mut worker = pipeline_worker(&Arc::new(Sched::new(512, 8192)), &src, &dst, false);
     let algorithm = crate::hashing::HashAlgorithm::Sha256;
     Arc::get_mut(&mut worker.opts)
@@ -4142,7 +4148,7 @@ fn mkdir_apply_error_preserves_endpoint_os_kind() {
         raw_os_error: Some(libc::ENOSPC),
         condition_not_met: false,
     };
-    let error = mkdir_apply_result(vec![None, Some(error)]).unwrap_err();
+    let error = mkdir_apply_result(vec![Ok(Applied::Done), Err(error)]).unwrap_err();
     assert_eq!(os_kind_of(&error), Some("no_space"));
     assert_eq!(format!("{error:#}"), "mkdir: destination is full");
 }
@@ -4810,7 +4816,9 @@ fn large_small_file_batches_bound_long_path_frames_and_preserve_every_file() {
                         })
                         .collect(),
                 ),
-                Request::PutSmallBatch(puts) => Response::Applied(vec![None; puts.len()]),
+                Request::PutSmallBatch(puts) => {
+                    Response::Applied(vec![Ok(Applied::Done); puts.len()])
+                }
                 Request::StatMany { paths, .. } => Response::Stats(
                     paths
                         .iter()
@@ -5583,7 +5591,7 @@ fn retiring_small_batch_stops_issuing_and_excludes_its_draining_traffic() {
             dst.lock()
                 .unwrap()
                 .replies
-                .push_back(Response::Applied(vec![None; 32]));
+                .push_back(Response::Applied(vec![Ok(Applied::Done); 32]));
         }
 
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
@@ -6325,7 +6333,13 @@ fn local_capacity_error_survives_connection_loss_during_drain() {
             condition_not_met: false,
         });
         let dst = Arc::new(Mutex::new(PipelineState {
-            replies: [Response::Applied(reply)].into(),
+            replies: [Response::Applied(
+                reply
+                    .into_iter()
+                    .map(|error| error.map_or(Ok(Applied::Done), Err))
+                    .collect(),
+            )]
+            .into(),
             fail_send: send_failure.then_some(2),
             fail_receive: Some(2),
             ..Default::default()

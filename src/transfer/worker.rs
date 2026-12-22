@@ -257,7 +257,7 @@ impl Worker {
             if self.cached_clone_staging {
                 match self.dst.call(Request::Apply { ops: Vec::new() })? {
                     Response::Applied(errors) => {
-                        if let Some(error) = errors.into_iter().flatten().next() {
+                        if let Some(error) = errors.into_iter().find_map(Result::err) {
                             return Err(endpoint_error(error));
                         }
                     }
@@ -1019,7 +1019,7 @@ impl Worker {
         let applied = change_ok(response, "put small batch").and_then(|response| match response {
             Response::Applied(applied) if applied.len() == sent.len() => Ok(applied
                 .into_iter()
-                .map(|e| e.map_or(Ok(None), Err))
+                .map(|e| e.map(|_| None))
                 .collect::<Vec<_>>()),
             Response::PublishedBatch(applied) if applied.len() == sent.len() => Ok(applied),
             other => bail!("unexpected response {other:?}"),
@@ -4379,7 +4379,7 @@ impl Worker {
         )?;
         match response {
             Response::Applied(results) if results.len() == 1 => {
-                if let Some(error) = &results[0] {
+                if let Err(error) = &results[0] {
                     // A refusal to change the file in place stays readable
                     // for `replacing`.
                     return Err(ChangeFailed::replying(

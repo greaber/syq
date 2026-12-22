@@ -2927,7 +2927,7 @@ fn the_enrollment_session_installs_with_a_stored_build_instead_of_an_upload() {
 }
 /// Execute authorized Apply operations as a connection of `authority`'s
 /// copy executes them.
-fn execute_ops(authority: &RestrictedAuthority, ops: &[Op]) -> Vec<Option<proto::WireError>> {
+fn execute_ops(authority: &RestrictedAuthority, ops: &[Op]) -> Vec<proto::ApplyResult> {
     match authority
         .test_ops()
         .handle(&Request::Apply { ops: ops.to_vec() })
@@ -4883,7 +4883,7 @@ fn restricted_widening_follows_the_approved_mode() {
         };
         let response = execute_authorized(&authority, &mut ops, restore);
         assert!(
-            matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+            matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
             "{response:?}"
         );
         assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o500);
@@ -4961,7 +4961,7 @@ fn a_keep_grant_widens_no_existing_directory_of_the_copy() {
         let made = target.join("made");
         let response = execute_authorized(&authority, &mut ops, apply(mkdir(&made)));
         assert!(
-            matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+            matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
             "{response:?}"
         );
         read_only(&made);
@@ -5247,7 +5247,10 @@ fn signed_only_new_rejects_existing_directory_mutation() {
     let mut create = apply(mkdir(&new_dir));
     let settlement = authority.authorize(&mut create, false).unwrap();
     assert_eq!(op_condition(&create), proto::TargetCondition::Absent);
-    authority.settle(settlement, &proto::Response::Applied(vec![None]));
+    authority.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
     authority
         .authorize(&mut apply(set_meta(&new_dir)), false)
         .unwrap();
@@ -5273,7 +5276,7 @@ fn signed_skip_records_directory_created_after_foreign_directory_disappears() {
         unreachable!()
     };
     let results = execute_ops(&authority, ops);
-    assert!(results.iter().all(Option::is_none), "{results:?}");
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
     authority.settle(settlement, &proto::Response::Applied(results));
     assert!(dir.is_dir());
     authority
@@ -5317,8 +5320,8 @@ fn signed_skip_directory_race_preserves_metadata_and_allows_siblings() {
             unreachable!()
         };
         let results = execute_ops(&authority, ops);
-        assert!(results[0].is_some());
-        assert!(results[1].is_none(), "{results:?}");
+        assert!(results[0].is_err());
+        assert!(results[1].is_ok(), "{results:?}");
         authority.settle(settlement, &proto::Response::Applied(results));
         assert!(sibling.is_dir());
         let after = fs::metadata(&raced).unwrap();
@@ -5386,7 +5389,7 @@ fn mapping_parents_cannot_be_recreated_under_only_existing() {
             authority.settle(settlement, &response);
             assert!(
                 matches!(response, proto::Response::Applied(ref errors)
-                    if errors.iter().all(Option::is_some)),
+                    if errors.iter().all(Result::is_err)),
                 "{response:?}"
             );
         }
@@ -5431,7 +5434,7 @@ fn mapping_parent_reopening_keeps_requested_identity() {
         let response = authority.test_ops().handle(&request);
         authority.settle(settlement, &response);
         assert!(
-            matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_some)),
+            matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_err)),
             "{response:?}"
         );
         assert!(!parent.exists());
@@ -5471,7 +5474,7 @@ fn mapping_parents_reopen_and_restore_receiver_permissions() {
             authority.settle(settlement, &response);
             if policy == ExistingDestinationPolicy::Skip {
                 assert!(
-                    matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_some))
+                    matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_err))
                 );
                 assert_eq!(fs::metadata(&parent).unwrap().mode(), original.mode());
                 assert!(authority
@@ -5479,7 +5482,7 @@ fn mapping_parents_reopen_and_restore_receiver_permissions() {
                     .is_err());
             } else {
                 assert!(
-                    matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+                    matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
                     "{response:?}"
                 );
                 assert_eq!(fs::metadata(&parent).unwrap().mode(), original.mode());
@@ -5529,7 +5532,7 @@ fn mapping_parents_reopen_and_restore_receiver_permissions() {
                 let response = ops.handle(&restore);
                 authority.settle(settlement, &response);
                 assert!(
-                    matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+                    matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
                     "{response:?}"
                 );
                 let restored = fs::metadata(&parent).unwrap();
@@ -5574,7 +5577,7 @@ fn mapping_new_parents_have_final_modes_without_metadata_updates() {
         let response = authority.test_ops().handle(&request);
         authority.settle(settlement, &response);
         assert!(
-            matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+            matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
             "{response:?}"
         );
         assert_eq!(
@@ -5639,7 +5642,7 @@ fn mapping_failed_parent_creation_cannot_authorize_foreign_metadata() {
     let response = authority.test_ops().handle(&create);
     authority.settle(settlement, &response);
     assert!(
-        matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_some)),
+        matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_err)),
         "{response:?}"
     );
     let mut restore = apply(Op::SetMeta {
@@ -5728,19 +5731,19 @@ fn mapping_receiver_confines_entries_and_protects_existing_parents() {
     };
     let created = run(apply(mkdir(&target.join("fresh")))).unwrap();
     assert!(
-        matches!(created, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+        matches!(created, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
         "{created:?}"
     );
     assert!(run(apply(set_meta(&target.join("fresh")))).is_ok());
     let written = run(small_put(&target.join("fresh/item"))).unwrap();
     assert!(
-        matches!(written, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+        matches!(written, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
         "{written:?}"
     );
     assert_eq!(fs::read(target.join("fresh/item")).unwrap(), b"new");
     let escaped = run(small_put(&target.join("escape/item")));
     assert!(
-        !matches!(escaped, Ok(proto::Response::Applied(ref errors)) if errors.iter().all(Option::is_none))
+        !matches!(escaped, Ok(proto::Response::Applied(ref errors)) if errors.iter().all(Result::is_ok))
     );
     assert!(!outside.path().join("item").exists());
 }
@@ -6560,7 +6563,10 @@ fn signed_skip_policy_retains_preexisting_objects() {
     assert_eq!(op_condition(&create_link), Absent);
     // As executing the creation leaves it.
     symlink("target", &link).unwrap();
-    authority.settle(settlement, &proto::Response::Applied(vec![None]));
+    authority.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
     let mut meta_link = apply(set_meta(&link));
     authority.authorize(&mut meta_link, false).unwrap();
     let mut meta_dir = apply(set_meta(&dir));
@@ -6713,7 +6719,10 @@ fn provisional_creations_are_forgotten_when_execution_fails() {
     // A successful one stays this grant's own.
     let mut publish = small_put(&kept);
     let settlement = authority.authorize(&mut publish, false).unwrap();
-    authority.settle(settlement, &proto::Response::Applied(vec![None]));
+    authority.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
     authority
         .authorize(&mut prepare_request(&kept), false)
         .unwrap();
@@ -6727,7 +6736,7 @@ fn provisional_creations_are_forgotten_when_execution_fails() {
     let settlement = authority.authorize(&mut batch, false).unwrap();
     authority.settle(
         settlement,
-        &proto::Response::Applied(vec![None, Some("raced".into())]),
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done), Err("raced".into())]),
     );
     let mut again_a = apply(mkdir(&dir_a));
     authority.authorize(&mut again_a, false).unwrap();
@@ -6926,7 +6935,7 @@ fn must_exist_replacement_and_metadata_execute_as_one_batch() {
     ));
     assert_eq!(ops.len(), 1);
     let results = execute_ops(&authority, ops);
-    assert!(results.iter().all(Option::is_none), "{results:?}");
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
     authority.settle(settlement, &proto::Response::Applied(results));
     assert_eq!(
         fs::read_link(&link).unwrap().as_os_str().as_bytes(),
@@ -7032,7 +7041,10 @@ fn results_report_confirmed_changes_and_end_the_grant() {
     });
     let settlement = authority.authorize(&mut delete, false).unwrap();
     fs::remove_file(&gone).unwrap();
-    authority.settle(settlement, &proto::Response::Applied(vec![None]));
+    authority.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
     let mut outside = prepare_request(&root.join("elsewhere"));
     assert!(authority.authorize(&mut outside, false).is_err());
 
@@ -7098,7 +7110,10 @@ fn results_report_confirmed_changes_and_end_the_grant() {
         path: path_bytes(&vanished),
     });
     let settlement = racing.authorize(&mut delete, false).unwrap();
-    racing.settle(settlement, &proto::Response::Applied(vec![None]));
+    racing.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
     let results = finish_results(&racing, &mut reader);
     assert!(results.has("transfer_file", b"vanished", "succeeded"));
     assert!(results.has("delete", b"vanished", "succeeded"));
@@ -7120,7 +7135,10 @@ fn results_start_before_any_change_or_not_at_all() {
         condition: proto::TargetCondition::Any,
     });
     let settlement = late.authorize(&mut mkdir, false).unwrap();
-    late.settle(settlement, &proto::Response::Applied(vec![None]));
+    late.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
     assert!(late.start_results(true).is_err());
     // Nor after a refusal.
     let refused = existence_authority_with_results(&root, &policy, 5_000);
@@ -7309,7 +7327,10 @@ fn results_count_directories_as_an_ordinary_copy_does() {
             });
             let settlement = authority.authorize(&mut mkdir, false).unwrap();
             fs::create_dir(&path).unwrap();
-            authority.settle(settlement, &proto::Response::Applied(vec![None]));
+            authority.settle(
+                settlement,
+                &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+            );
         }
         let results = finish_results(&authority, &mut reader);
         // The directory a copy goes into is neither counted nor listed; a
@@ -7436,14 +7457,20 @@ fn results_list_each_settled_change_in_ordinary_form() {
     fs::write(&copied, b"new").unwrap();
     authority.settle(
         settlement,
-        &proto::Response::Applied(vec![None, Some("executor rejected it".into())]),
+        &proto::Response::Applied(vec![
+            Ok(proto::Applied::Done),
+            Err("executor rejected it".into()),
+        ]),
     );
     let mut delete = apply(Op::Unlink {
         path: path_bytes(&removed),
     });
     let settlement = authority.authorize(&mut delete, false).unwrap();
     fs::remove_file(&removed).unwrap();
-    authority.settle(settlement, &proto::Response::Applied(vec![None]));
+    authority.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
     assert!(authority
         .authorize(&mut prepare_request(&root.join("outside")), false)
         .is_err());
@@ -7511,10 +7538,7 @@ fn results_report_a_declined_metadata_change_as_the_replacement() {
         },
     });
     let settlement = authority.authorize(&mut repair, false).unwrap();
-    authority.settle(
-        settlement,
-        &proto::Response::Applied(vec![Some(declined())]),
-    );
+    authority.settle(settlement, &proto::Response::Applied(vec![Err(declined())]));
     let mut prepare = prepare_request(&linked);
     let settlement = authority.authorize(&mut prepare, false).unwrap();
     authority.settle(settlement, &proto::Response::Ok);
@@ -7552,7 +7576,10 @@ fn results_report_a_declined_metadata_change_as_the_replacement() {
     );
     let mut put = small_put(&small);
     let settlement = authority.authorize(&mut put, false).unwrap();
-    authority.settle(settlement, &proto::Response::Applied(vec![None]));
+    authority.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
 
     let results = finish_results(&authority, &mut reader);
     assert_eq!(results.totals.failed, 0, "{:?}", results.records);
@@ -7894,7 +7921,7 @@ fn restricted_executor_honors_creation_conditions() {
         }
     };
     let mut run = |op: Op| match receiver.handle(&Request::Apply { ops: vec![op] }) {
-        proto::Response::Applied(mut results) => results.remove(0),
+        proto::Response::Applied(mut results) => results.remove(0).err(),
         other => panic!("unexpected response {other:?}"),
     };
     let with = |op: Op, condition| match op {
@@ -8057,7 +8084,10 @@ fn signed_root_existence_is_checked_at_redemption_and_forced_on_creation() {
     let settlement = authority.authorize(&mut create_root, false).unwrap();
     assert_eq!(op_condition(&create_root), Absent);
     fs::create_dir(&target).unwrap();
-    authority.settle(settlement, &proto::Response::Applied(vec![None]));
+    authority.settle(
+        settlement,
+        &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+    );
     let mut revisit_root = apply(mkdir(&target));
     authority.authorize(&mut revisit_root, false).unwrap();
     assert_eq!(op_condition(&revisit_root), Any);
@@ -8226,7 +8256,7 @@ fn receiver_chosen_modes_keep_existing_objects_and_limit_new_ones() {
     authority.rules.copy.options.widen_dirs = DirectoryWidening::Rsync;
     let mut ops = authority.test_ops();
     let path = |path: &Path| path.as_os_str().as_bytes().to_vec();
-    let applied = |response: proto::Response| matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none));
+    let applied = |response: proto::Response| matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok));
 
     // The sender's special bits never reach a directory it creates, and
     // an existing directory is left alone.
@@ -8392,7 +8422,7 @@ fn receiver_chosen_mode_opens_a_private_directory_with_its_inherited_setgid() {
         }),
     );
     assert!(
-        matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+        matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
         "{response:?}"
     );
     assert_eq!(
@@ -8426,7 +8456,7 @@ fn receiver_chosen_mode_opens_a_private_directory_with_its_inherited_setgid() {
     // The connection that created it private gives it its creation mode.
     let response = execute_authorized(&authority, &mut ops, receiver_meta());
     assert!(
-        matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Option::is_none)),
+        matches!(response, proto::Response::Applied(ref errors) if errors.iter().all(Result::is_ok)),
         "{response:?}"
     );
     assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, opened);
@@ -10587,7 +10617,7 @@ fn a_failed_patch_is_listed_unless_the_senders_retry_settles_it() {
             else {
                 panic!("{case}: unexpected put response")
             };
-            assert_eq!(errors, [None], "{case}");
+            assert_eq!(errors, [Ok(proto::Applied::Done)], "{case}");
             assert_eq!(fs::read(&file).unwrap(), b"new", "{case}");
         }
 
@@ -10696,7 +10726,10 @@ fn a_metadata_change_does_not_settle_a_failed_patch() {
         };
         let mut request = apply(op);
         let settlement = authority.authorize(&mut request, false).unwrap();
-        authority.settle(settlement, &proto::Response::Applied(vec![None]));
+        authority.settle(
+            settlement,
+            &proto::Response::Applied(vec![Ok(proto::Applied::Done)]),
+        );
         assert_eq!(fs::read(&file).unwrap(), b"old", "{case}");
 
         let results = finish_results(&authority, &mut reader);
@@ -10754,11 +10787,11 @@ fn data_corrupted_in_transit_is_listed_as_an_integrity_failure() {
         panic!("unexpected put response")
     };
     assert_eq!(
-        errors[0].as_ref().and_then(|error| error.io_kind),
+        errors[0].as_ref().err().and_then(|error| error.io_kind),
         Some(proto::WireIoKind::CorruptedInTransit),
         "{errors:?}"
     );
-    assert!(errors[1].is_some(), "{errors:?}");
+    assert!(errors[1].is_err(), "{errors:?}");
     // A range of a file copied per file fails the same way. The file is
     // listed unfinished when the results end, with that failure.
     let image = target.join("image");
@@ -11257,7 +11290,7 @@ impl ParityReceiver {
         };
         assert!(
             match &response {
-                proto::Response::Applied(errors) => errors.iter().all(Option::is_none),
+                proto::Response::Applied(errors) => errors.iter().all(Result::is_ok),
                 proto::Response::WidenedDirectories(outcomes) => outcomes.iter().all(Result::is_ok),
                 proto::Response::Err(_) | proto::Response::EndpointError(_) => false,
                 _ => true,
@@ -11664,7 +11697,7 @@ fn both_receivers_write_only_files_they_created() {
             matches!(
                 &response,
                 proto::Response::Applied(errors)
-                    if matches!(errors.as_slice(), [Some(error)]
+                    if matches!(errors.as_slice(), [Err(error)]
                         if crate::fsops::vouch::is_replace_required_wire(error))
             ),
             "{case}: {response:?}"
@@ -12689,7 +12722,7 @@ fn execute(authority: &RestrictedAuthority, mut request: Request) -> Result<prot
 }
 
 /// The result of each operation of an executed `Apply`.
-fn applied(response: &proto::Response) -> &[Option<crate::proto::WireError>] {
+fn applied(response: &proto::Response) -> &[proto::ApplyResult] {
     let proto::Response::Applied(results) = response else {
         panic!("{response:?}")
     };
@@ -12698,15 +12731,15 @@ fn applied(response: &proto::Response) -> &[Option<crate::proto::WireError>] {
 
 /// Whether every operation of an executed `Apply` succeeded.
 fn all_applied(response: &proto::Response) -> bool {
-    applied(response).iter().all(Option::is_none)
+    applied(response).iter().all(Result::is_ok)
 }
 
 /// Whether `result` is the refusal of a hard link to a file this copy did
 /// not create.
-fn refused_link(result: &Option<crate::proto::WireError>) -> bool {
+fn refused_link(result: &proto::ApplyResult) -> bool {
     result
         .as_ref()
-        .is_some_and(|error| error.as_str().contains("a file this copy did not create"))
+        .is_err_and(|error| error.as_str().contains("a file this copy did not create"))
 }
 
 /// A grant under `existing` that copies hard links and permissions and may
@@ -12866,7 +12899,7 @@ fn keeping_existing_files_refuses_links_it_cannot_tie_to_a_created_file() {
     assert!(
         applied(&response)[0]
             .as_ref()
-            .is_some_and(|error| error.as_str().contains("cannot be tied")),
+            .is_err_and(|error| error.as_str().contains("cannot be tied")),
         "{response:?}"
     );
     assert!(fs::symlink_metadata(root.join("target/stolen")).is_err());
@@ -13004,7 +13037,7 @@ fn kept_files_take_no_content() {
     run(prepare_request(&root.join("target/kept"))).unwrap();
     let response = run(small_put(&root.join("target/kept"))).unwrap();
     assert!(
-        matches!(&response, proto::Response::Applied(errors) if errors[0].as_ref().is_some_and(|error| error.condition_not_met)),
+        matches!(&response, proto::Response::Applied(errors) if errors[0].as_ref().is_err_and(|error| error.condition_not_met)),
         "{response:?}"
     );
     // A file that appears after its approval keeps its contents.
@@ -13642,7 +13675,7 @@ fn files_the_keep_policy_keeps_are_neither_refused_nor_failed() {
     let response = authority.test_ops().handle(&late);
     authority.settle(settlement, &response);
     assert!(
-        matches!(&response, proto::Response::Applied(errors) if errors[0].is_some())
+        matches!(&response, proto::Response::Applied(errors) if errors[0].is_err())
             || matches!(&response, proto::Response::PublishedBatch(results) if results[0].is_err()),
         "{response:?}"
     );
@@ -13939,7 +13972,7 @@ fn follow_dst_copies_into_the_directory_a_destination_link_leads_to() {
         plain.authorize(&mut put, false).is_err()
             || {
                 let response = plain.test_ops().handle(&put);
-                !matches!(&response, proto::Response::Applied(errors) if errors[0].is_none())
+                !matches!(&response, proto::Response::Applied(errors) if errors[0].is_ok())
                     && !matches!(&response, proto::Response::PublishedBatch(results) if results[0].is_ok())
             }
     );
@@ -14335,14 +14368,14 @@ fn changes_that_made_nothing_stay_counted() {
     authority.settle(
         settlement,
         &proto::Response::Applied(vec![
-            Some(proto::WireError {
+            Err(proto::WireError {
                 condition_not_met: true,
                 ..proto::WireError::from("the name was taken")
             }),
-            Some(proto::WireError::from(
+            Err(proto::WireError::from(
                 "set metadata: failed after creating it",
             )),
-            None,
+            Ok(proto::Applied::Done),
         ]),
     );
     assert_eq!(
@@ -14968,8 +15001,8 @@ fn carry_out(
     authority.settle(settlement, &response);
     match response {
         proto::Response::Applied(results) if results.len() == 1 => match &results[0] {
-            None => Ok(()),
-            Some(error) => Err(anyhow::anyhow!("{error:?}")),
+            Ok(_) => Ok(()),
+            Err(error) => Err(anyhow::anyhow!("{error:?}")),
         },
         proto::Response::DestinationFilesystemInfo(_) => Ok(()),
         other => Err(anyhow::anyhow!("{other:?}")),
@@ -15029,7 +15062,7 @@ fn keeping_files_renames_unchecked_beneath_directories_found_empty_or_made() {
     let response = ops.handle(&second);
     assert!(
         matches!(&response, proto::Response::Applied(results)
-            if matches!(&results[0], Some(error) if error.condition_not_met)),
+            if matches!(&results[0], Err(error) if error.condition_not_met)),
         "{response:?}"
     );
     authority.settle(second_settlement, &response);
@@ -15425,8 +15458,8 @@ fn keeping_files_renames_unchecked_only_names_the_receiver_found_absent() {
         authority.settle(settlement, &response);
         match response {
             proto::Response::Applied(results) if results.len() == 1 => match &results[0] {
-                None => Ok(()),
-                Some(error) => Err(anyhow::anyhow!("{error:?}")),
+                Ok(_) => Ok(()),
+                Err(error) => Err(anyhow::anyhow!("{error:?}")),
             },
             other => Err(anyhow::anyhow!("{other:?}")),
         }
@@ -15467,7 +15500,7 @@ fn keeping_files_renames_unchecked_only_names_the_receiver_found_absent() {
     let response = ops.handle(&second);
     assert!(
         matches!(&response, proto::Response::Applied(results)
-            if matches!(&results[0], Some(error) if error.condition_not_met)),
+            if matches!(&results[0], Err(error) if error.condition_not_met)),
         "{response:?}"
     );
     authority.settle(second_settlement, &response);
@@ -15478,7 +15511,7 @@ fn keeping_files_renames_unchecked_only_names_the_receiver_found_absent() {
     let settlement = authority.authorize(&mut request, false).unwrap();
     authority.settle(
         settlement,
-        &proto::Response::Applied(vec![Some(proto::WireError::from("failed"))]),
+        &proto::Response::Applied(vec![Err(proto::WireError::from("failed"))]),
     );
     fs::write(target.join("failed"), b"theirs").unwrap();
     let mut request = small_put_with(&target.join("failed"), Any);

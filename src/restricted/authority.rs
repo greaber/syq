@@ -724,7 +724,7 @@ fn operation_failure(
             .as_ref()
             .err()
             .map(|error| (Failure::of(error), None)),
-        proto::Response::Applied(results) => results.get(index)?.as_ref().map(typed),
+        proto::Response::Applied(results) => results.get(index)?.as_ref().err().map(typed),
         proto::Response::PatchedBatch(results) => match results.get(index) {
             Some(Ok(_)) => None,
             Some(Err(error)) => Some(typed(&error.error)),

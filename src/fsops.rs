@@ -1789,7 +1789,7 @@ impl FsOps {
                                             flags: checked,
                                         }])
                                         .pop()
-                                        .flatten(),
+                                        .and_then(Result::err),
                                     Err(error) => Some(wire_error(&error)),
                                 }
                             };
@@ -3146,7 +3146,7 @@ impl FsOps {
     /// its parent's Mkdir in the same batch. Creations in a wave share each
     /// directory between at most two threads. A short phase runs on this
     /// thread unless its operations reach a network filesystem.
-    pub fn apply(&mut self, ops: &[Op]) -> Vec<Option<WireError>> {
+    pub fn apply(&mut self, ops: &[Op]) -> Vec<ApplyResult> {
         if ops
             .iter()
             .all(|op| matches!(op, Op::Unlink { .. } | Op::Rmdir { .. }))
@@ -3169,19 +3169,23 @@ impl FsOps {
                     Vec::new()
                 };
             let selected = apply::selected_removals(ops, self.destination_scope());
-            let results: Vec<Option<WireError>> = self
+            let results: Vec<ApplyResult> = self
                 .deletions
                 .get_or_insert_with(Default::default)
                 .run(selected)
                 .map(|results| {
                     results
                         .into_iter()
-                        .map(|result| result.err().as_ref().map(wire_error))
+                        .map(|result| {
+                            result
+                                .map(|()| Applied::Done)
+                                .map_err(|error| wire_error(&error))
+                        })
                         .collect()
                 })
-                .unwrap_or_else(|error| (0..ops.len()).map(|_| Some(wire_error(&error))).collect());
+                .unwrap_or_else(|error| vec![Err(wire_error(&error)); ops.len()]);
             for (identity, result) in removed_identities.iter().zip(&results) {
-                if let (Some(identity), None) = (identity, result) {
+                if let (Some(identity), Ok(_)) = (identity, result) {
                     self.receiver_directories.forget_widened(*identity);
                 }
             }
@@ -3223,7 +3227,7 @@ impl FsOps {
         let owned = self.owned.as_deref();
         let scope = self.destination_scope();
         let lookups = self.planning_lookups.as_deref();
-        let mut out: Vec<Option<WireError>> = vec![None; ops.len()];
+        let mut out = vec![Ok(Applied::Done); ops.len()];
         // A directory this request creates and then gives a group starts
         // private when its starting group may differ, so that group cannot
         // open it, and list what is created in it, before the change. Its
@@ -3292,9 +3296,13 @@ impl FsOps {
                         }
                     })
                 }
-                _ => apply_one(op, scope, (owned, made)),
+                _ => {
+                    return apply_one(op, scope, (owned, made)).map_err(|error| wire_error(&error))
+                }
             };
-            result.err().as_ref().map(wire_error)
+            result
+                .map(|()| Applied::Done)
+                .map_err(|error| wire_error(&error))
         };
         let gres = parallel_map_from(minimum, &guarded_idx, |&i| create(&ops[i]));
         for (i, r) in guarded_idx.iter().zip(gres) {
@@ -3305,7 +3313,7 @@ impl FsOps {
         // there were meant for the new object. Other operations go ahead.
         let failed: Vec<&[u8]> = guarded_idx
             .iter()
-            .filter(|&&i| out[i].is_some())
+            .filter(|&&i| out[i].is_err())
             .map(|&i| op_path(&ops[i]))
             .collect();
         let under_failed = |i: usize| {
@@ -3315,11 +3323,11 @@ impl FsOps {
                     || (path.starts_with(failed) && path.get(failed.len()) == Some(&b'/'))
             })
         };
-        let skip = |indices: &[usize], out: &mut [Option<WireError>]| -> Vec<usize> {
+        let skip = |indices: &[usize], out: &mut [ApplyResult]| -> Vec<usize> {
             let (skipped, run): (Vec<usize>, Vec<usize>) =
                 indices.iter().partition(|&&i| under_failed(i));
             for i in skipped {
-                out[i] = Some(WireError::from(
+                out[i] = Err(WireError::from(
                     "operation skipped because the no-replace creation it depends on failed",
                 ));
             }
@@ -3348,10 +3356,8 @@ impl FsOps {
                 _ => None,
             };
             result
-                .and(opened.unwrap_or(Ok(())))
-                .err()
-                .as_ref()
-                .map(wire_error)
+                .and_then(|applied| opened.unwrap_or(Ok(())).map(|()| applied))
+                .map_err(|error| wire_error(&error))
         });
         for (i, r) in meta_idx.iter().zip(mres) {
             out[*i] = r;

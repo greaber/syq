@@ -7016,8 +7016,8 @@ fn mkdir_root(
         .with_context(|| format!("created target {shown} is not a directory"))
 }
 
-fn mkdir_apply_result(errors: Vec<Option<WireError>>) -> Result<()> {
-    if let Some(error) = errors.into_iter().flatten().next() {
+fn mkdir_apply_result(results: Vec<ApplyResult>) -> Result<()> {
+    if let Some(error) = results.into_iter().find_map(Result::err) {
         return Err(endpoint_error(error)).context("mkdir");
     }
     Ok(())

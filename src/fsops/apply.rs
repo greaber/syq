@@ -28,7 +28,7 @@ pub(super) fn apply_one(
     op: &Op,
     scope: DestinationScope<'_>,
     (owned, made): (Option<&owned::OwnedObjects>, MadeDirectory<'_>),
-) -> Result<()> {
+) -> Result<Applied> {
     let target = scope.target(op_path(op))?;
     hold_before_destination_mutation_for_test(&target.label)?;
     #[cfg(debug_assertions)]
@@ -266,7 +266,7 @@ fn apply_one_rooted(
     target: &RootedTarget,
     owned: Option<&owned::OwnedObjects>,
     made: MadeDirectory<'_>,
-) -> Result<()> {
+) -> Result<Applied> {
     let root = &target.root;
     let path = &target.relative;
     match op {
@@ -285,7 +285,7 @@ fn apply_one_rooted(
                 Ok(target.root.read_link(&target.relative)? == *link)
             })?;
             let Some((meta, flags)) = existing.settle(meta, *flags)? else {
-                return Ok(());
+                return Ok(Applied::Done);
             };
             root.publish_symlink(path, link, replacement, |directory, name| {
                 set_new_leaf_metadata(root, directory, name, MODE_SYMLINK, &meta, flags)
@@ -306,7 +306,7 @@ fn apply_one_rooted(
                     Ok(current.rdev() == *rdev)
                 })?;
             let Some((meta, flags)) = existing.settle(meta, *flags)? else {
-                return Ok(());
+                return Ok(Applied::Done);
             };
             // A node created again starts with the permissions it ends with.
             let mode = if flags & flags::MODE != 0 {
@@ -396,7 +396,8 @@ fn apply_one_rooted(
             None,
         ),
         Op::Remove { .. } => bail!("recursive remove cannot use a confined destination root"),
-    }
+    }?;
+    Ok(Applied::Done)
 }
 
 /// The type bits of a symlink.

@@ -7,6 +7,7 @@ use super::*;
 pub(super) struct MetadataReport {
     updated: bool,
     owner_kept: bool,
+    group_kept: bool,
     unconfirmed: bool,
 }
 
@@ -30,6 +31,15 @@ impl Opts {
 }
 
 impl MetadataReport {
+    pub(super) fn confirmed(outcome: MetadataOutcome, inode_changed: bool) -> Self {
+        Self {
+            updated: inode_changed || outcome.changed != 0,
+            owner_kept: outcome.kept & flags::OWNER != 0,
+            group_kept: outcome.kept & flags::GROUP != 0,
+            unconfirmed: false,
+        }
+    }
+
     /// Only changed fields belong here, before the receiver's ownership
     /// checks add the other selected fields back to the request.
     pub(super) fn new(changed: u8, other: bool, remote: bool) -> Self {
@@ -42,6 +52,7 @@ impl MetadataReport {
         Self {
             updated: other || changed & !(flags::OWNER | flags::GROUP) != 0 || local_root,
             owner_kept: optional_owner && !remote && !local_root,
+            group_kept: false,
             // An owner change sent to chown makes denial of that whole
             // call fatal, including a group requested alongside it.
             unconfirmed: (optional_owner && remote)
@@ -82,29 +93,34 @@ impl MetadataReport {
         if self.owner_kept {
             progress.owners_kept.fetch_add(1, Relaxed);
         }
+        if self.group_kept {
+            progress.groups_kept.fetch_add(1, Relaxed);
+        }
         if self.unconfirmed {
             progress.ownership_unconfirmed.fetch_add(1, Relaxed);
         }
     }
 
     pub(super) fn line(self, target: &str, kind: &str, opts: &Opts) -> String {
+        let kept = match (self.owner_kept, self.group_kept) {
+            (true, true) => "owner and group",
+            (true, false) => "owner",
+            (false, true) => "group",
+            (false, false) => "",
+        };
         let mut line = if self.updated {
             let mut line = if opts.dry_run {
                 format!("update metadata {target} (requested {kind} metadata differs)")
             } else {
                 format!("updated metadata {target}")
             };
-            if self.owner_kept {
-                line.push_str(" (owner kept)");
+            if !kept.is_empty() {
+                line.push_str(&format!(" ({kept} kept)"));
             }
             line
-        } else if self.owner_kept {
-            let action = if opts.dry_run {
-                "keep existing owner"
-            } else {
-                "kept existing owner"
-            };
-            format!("{action} {target}")
+        } else if !kept.is_empty() {
+            let action = if opts.dry_run { "keep" } else { "kept" };
+            format!("{action} existing {kept} {target}")
         } else {
             return format!("{} for {target}", ownership_status(opts));
         };
@@ -115,6 +131,9 @@ impl MetadataReport {
     }
 
     pub(super) fn settled(self, opts: &Opts, progress: &Progress, target: impl FnOnce() -> String) {
+        if !(self.updated || self.owner_kept || self.group_kept || self.unconfirmed) {
+            return;
+        }
         self.count(progress);
         if opts.verbose > 0 && !opts.rsync_creation {
             progress.println(&self.line(&target(), "", opts));
@@ -130,6 +149,13 @@ pub(super) fn ownership_notes(p: &Progress, opts: &Opts, parts: &mut Vec<String>
         parts.push(format!(
             "owner kept on {}",
             count_label(kept, "entry", "entries")
+        ));
+    }
+    let groups = p.groups_kept.load(Relaxed);
+    if groups > 0 {
+        parts.push(format!(
+            "group kept on {}",
+            count_label(groups, "entry", "entries")
         ));
     }
     let repairs = p.metadata_unconfirmed.load(Relaxed);

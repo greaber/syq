@@ -2053,6 +2053,25 @@ impl Request {
     }
 }
 
+/// What changed on a kept entry. Only actual differences are reported.
+/// The coordinator compares inode metadata separately using its scan.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetadataOutcome {
+    /// Successfully applied fields (MODE, TIMES, OWNER, GROUP).
+    pub changed: u8,
+    /// Best-effort ownership fields the receiver left unchanged.
+    pub kept: u8,
+}
+
+/// The successful outcome of one operation in an Apply batch.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    Done,
+    Metadata(MetadataOutcome),
+}
+
+pub type ApplyResult = Result<Applied, WireError>;
+
 pub type Response = WireResponse<Payload>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2105,7 +2124,7 @@ pub enum WireResponse<Data> {
         /// caller must apply directory changes before inspecting leaves.
         others: Option<Vec<Option<Entry>>>,
     },
-    Applied(Vec<Option<WireError>>),
+    Applied(Vec<ApplyResult>),
     PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
     HeldHashes {

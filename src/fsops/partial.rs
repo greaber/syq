@@ -4370,7 +4370,10 @@ impl FsOps {
                     Ok(Response::PublishedBatch(results))
                 } else {
                     Ok(Response::Applied(
-                        results.into_iter().map(Result::err).collect(),
+                        results
+                            .into_iter()
+                            .map(|r| r.map(|_| Applied::Done))
+                            .collect(),
                     ))
                 }
             }
@@ -4521,9 +4524,9 @@ impl FsOps {
         };
         let mut response = r.unwrap_or_else(|error| Response::EndpointError(wire_error(&error)));
         match (&*req, &mut response) {
-            (Request::Apply { ops }, Response::Applied(errors)) => {
-                for (op, error) in ops.iter().zip(errors) {
-                    if let Some(error) = error {
+            (Request::Apply { ops }, Response::Applied(results)) => {
+                for (op, result) in ops.iter().zip(results) {
+                    if let Err(error) = result {
                         let access =
                             if matches!(op, Op::SetMeta { .. } | Op::SetFileMetaIfSame { .. }) {
                                 0o100
@@ -4567,9 +4570,9 @@ impl FsOps {
             (Request::CopyLocal { dst, inplace, .. }, Response::EndpointError(error)) => {
                 self.annotate_permission_failure(dst, if *inplace { 0o100 } else { 0o300 }, error)
             }
-            (Request::PutSmallBatch(puts), Response::Applied(errors)) => {
-                for (put, error) in puts.iter().zip(errors) {
-                    if let Some(error) = error {
+            (Request::PutSmallBatch(puts), Response::Applied(results)) => {
+                for (put, result) in puts.iter().zip(results) {
+                    if let Err(error) = result {
                         self.annotate_permission_failure(&put.path, 0o300, error);
                     }
                 }
