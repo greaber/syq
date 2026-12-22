@@ -1749,6 +1749,32 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Some(std::sync::Arc::new(listing)),
                 )?
             }
+            Request::ScanFiles(sources) => {
+                if authority.is_some()
+                    || source_permit.is_some()
+                    || ops.comparison
+                    || ops.preserving_inode_metadata()
+                    || !(1..=MAX_FILE_SCANS).contains(&sources.len())
+                {
+                    w.write_msg(&Response::Err("invalid file scan batch".into()))?;
+                    continue;
+                }
+                // Keep the normal per-root streams. An error in a later
+                // lookup must not discard an earlier result, and a slow
+                // lookup must not hold up an earlier error.
+                for source in sources {
+                    match ops.scan_registered_file(&source) {
+                        Ok(entry) => {
+                            w.write_owned(Response::ScanBatch(vec![entry]))?;
+                            w.write_msg(&Response::ScanDone)?;
+                        }
+                        Err(error) => {
+                            w.write_msg(&Response::Err(format!("{error:#}")))?;
+                            break;
+                        }
+                    }
+                }
+            }
             Request::Scan {
                 root,
                 source,

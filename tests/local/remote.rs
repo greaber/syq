@@ -84,6 +84,129 @@ fn source_fd_preflight_accounts_for_independent_ssh_broker_claims() {
 }
 
 #[cfg(debug_assertions)]
+fn named_file_pull(t: &Tmp) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(["cp", "--from", "fake"])
+        .args(["--no-tcp", "--no-progress"])
+        .arg("--rsh")
+        .arg(fake_rsh(t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_REGISTERED_STATS", t.path("stats"));
+    command
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_file_pulls_validate_only_regular_operands_in_batches() {
+    for directory in [false, true] {
+        let t = Tmp::new();
+        let names: Vec<_> = (0..if directory { 8 } else { 65 })
+            .map(|i| format!("name{i}"))
+            .collect();
+        for name in &names {
+            if directory && name == "name3" {
+                write(&t.path("src/name3/child"), b"child");
+            } else {
+                write(&t.path(&format!("src/{name}")), name.as_bytes());
+            }
+        }
+        let out = named_file_pull(&t)
+            .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+            .args(["--into", &t.s("dst")])
+            .arg("--dry-run")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let stats = fs::read_to_string(t.path("stats")).unwrap();
+        assert_eq!(
+            stats,
+            if directory {
+                "1\n".repeat(names.len())
+            } else {
+                "31\n31\n3\n".into()
+            }
+        );
+        assert!(!t.path("dst").exists());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_file_pulls_keep_the_first_selector_error_before_a_later_stat_failure() {
+    let t = Tmp::new();
+    let names = ["first", "second", "third", "fourth", "fifth"];
+    let mut command = named_file_pull(&t);
+    for name in names {
+        let path = t.path(&format!("src/{name}"));
+        write(&path, name.as_bytes());
+        command
+            .arg(if name == "first" {
+                "--src-dir"
+            } else {
+                "--src-non-dir"
+            })
+            .arg(path);
+    }
+    let ready = t.path("registered");
+    let release = t.path("continue");
+    let mut child = command
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
+    fs::remove_file(t.path("src/second")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(stderr_of(&out).contains("--src-dir selector"), "{out:?}");
+    assert!(!t.path("dst").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_file_pulls_validate_held_leaves_before_creating_the_destination() {
+    let t = Tmp::new();
+    let names = ["z", "y", "x", "w", "v", "u"].map(String::from);
+    for name in &names {
+        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    }
+    let ready = t.path("registered");
+    let release = t.path("continue");
+    let mut child = named_file_pull(&t)
+        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
+    fs::rename(t.path("src/y"), t.path("src/saved")).unwrap();
+    write(&t.path("src/y"), b"substitute");
+    fs::remove_file(t.path("src/v")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("registered source leaf changed identity"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("stats")).unwrap(), "6\n");
+    assert!(!t.path("dst").exists());
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn pull_scans_queue_only_independent_selected_roots() {
     for (listed, filtered) in [(false, false), (true, false), (false, true)] {
@@ -314,6 +437,98 @@ fn overlapping_pull_list_preserves_a_child_after_a_partial_walk() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_file_pulls_scan_in_bounded_groups_across_parents() {
+    for native in [true, false] {
+        let t = Tmp::new();
+        let paths: Vec<_> = (0..131)
+            .map(|i| {
+                let path = t.path(&format!("src/set{}/file{i}", i % 8));
+                write(&path, format!("contents {i}").as_bytes());
+                path
+            })
+            .collect();
+        let mut command = if native {
+            let mut command = named_file_pull(&t);
+            command.args(&paths).args(["--into", &t.s("dst")]);
+            command
+        } else {
+            let mut command = confinement_remote_command(&t, false);
+            command
+                .arg("-rt")
+                .args(paths.iter().map(|p| format!("fake:{}", p.display())))
+                .arg(t.s("dst/"));
+            command
+        };
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "64\n64\n3\n"
+        );
+        for i in 0..paths.len() {
+            assert_eq!(
+                read(&t.path(&format!("dst/file{i}"))),
+                format!("contents {i}").as_bytes()
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_file_pulls_scan_again_after_selector_validation() {
+    for replace in [false, true] {
+        let t = Tmp::new();
+        let names = ["left/a", "right/b", "left/c", "right/d", "left/e"];
+        for name in names {
+            write(&t.path(name), b"same");
+            set_mtime(&t.path(name), 1_700_000_000);
+            let dst = t.path(&format!("dst/{}", name.rsplit('/').next().unwrap()));
+            write(&dst, b"same");
+            set_mtime(&dst, 1_700_000_000);
+        }
+        let ready = t.path("ready");
+        let release = t.path("continue");
+        let mut child = named_file_pull(&t)
+            .args(names.map(|name| t.path(name)))
+            .args(["--into-existing", &t.s("dst")])
+            .env("SYQ_TEST_TARGET_PRECONDITION_READY_FILE", &ready)
+            .env("SYQ_TEST_TARGET_PRECONDITION_CONTINUE_FILE", &release)
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "selector validation");
+        write(&t.path("left/a"), b"changed in place");
+        if replace {
+            fs::rename(t.path("right/d"), t.path("saved")).unwrap();
+            write(&t.path("right/d"), b"replacement");
+            fs::remove_file(t.path("left/e")).unwrap();
+        }
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "5\n");
+        if replace {
+            assert!(!out.status.success());
+            assert!(
+                stderr_of(&out).contains("registered source leaf changed identity"),
+                "{out:?}"
+            );
+            assert_eq!(read(&t.path("dst/a")), b"same");
+            assert_eq!(read(&t.path("dst/d")), b"same");
+        } else {
+            assert_output_ok(&out);
+            assert_eq!(read(&t.path("dst/a")), b"changed in place");
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn queued_pull_scans_reject_a_replaced_leaf_before_applying_any_source() {
     let t = Tmp::new();
     let names = ["first", "second", "third", "fourth", "fifth"];
@@ -344,7 +559,7 @@ fn queued_pull_scans_reject_a_replaced_leaf_before_applying_any_source() {
         stderr_of(&out).contains("registered source leaf changed identity"),
         "{out:?}"
     );
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "5\n");
     assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
 }
 
@@ -1869,6 +2084,66 @@ fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
         .arg(format!("{}/", t.s("src")))
         .arg(format!("fake:{}/", t.s("dst")));
     command
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn small_delayed_ssh_updates_share_the_login_but_keep_their_workers() {
+    for (pull, ms, fixed, shared) in [
+        (false, "30", false, true),
+        (true, "60", false, true),
+        (true, "29", false, false),
+        (false, "60", true, false),
+    ] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        let contents = prng(64 << 10, 9582);
+        for i in 0..8 {
+            write(&t.path(&format!("src/file-{i}")), &contents);
+        }
+        write(&t.path("dst/file-0"), &vec![0; contents.len()]);
+        set_mtime(&t.path("dst/file-0"), 1);
+        let setting = if fixed {
+            "--performance-tuning=workers=4"
+        } else {
+            "--resource-limits=workers=4"
+        };
+        let (src, dst) = if pull { ("fake:", "") } else { ("", "fake:") };
+        // Hold the comparison so even a fast copy cannot cancel a worker
+        // that is still starting. All four must finish connecting.
+        let release = t.path("release");
+        let mut child = delayed_upload_command(&t, &ssh)
+            .arg(setting)
+            .arg(format!("{src}{}/", t.s("src")))
+            .arg(format!("{dst}{}/", t.s("dst")))
+            .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_SMALL_HASHED_READY_FILE", t.path("hashed"))
+            .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &release)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for(
+            "the four update workers",
+            std::time::Duration::from_secs(30),
+            || {
+                child.try_wait().unwrap().is_some()
+                    || fs::read_to_string(t.path("events"))
+                        .is_ok_and(|s| (0..4).all(|id| s.contains(&format!("connected {id} 0"))))
+            },
+        );
+        release_confinement_barrier(&release);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert!(t.path("hashed").exists());
+        let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+        assert_eq!(log.contains("ControlPath=none"), !shared, "{log}");
+        if shared {
+            assert_eq!(log.matches("ControlMaster=no -S").count(), 4, "{log}");
+        }
+        for i in 0..8 {
+            assert_eq!(read(&t.path(&format!("dst/file-{i}"))), contents);
+        }
+    }
 }
 
 #[cfg(debug_assertions)]

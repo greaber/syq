@@ -735,8 +735,7 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
     Arc::get_mut(&mut worker.opts).unwrap().same_host = true;
     assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     assert_eq!(compact.1, COMPACT_PATCH_BYTES);
-    // An older helper uses a single ordinary reply, still comparing
-    // every file needed for the write-only replacement fallback.
+    // Compact windows change the group budget but keep the per-file limit.
     assert_eq!(compact.0, normal.0);
     worker.gate = Gate::new(1);
     // Retiring peers cannot widen the pending read of this group.
@@ -4184,6 +4183,46 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
     for id in [0, 1, 2, 63, 64, 128, 1000] {
         assert_eq!(reuse_startup_ssh(id, true), id < 2);
         assert_eq!(reuse_startup_ssh(id, false), id == 0);
+    }
+}
+
+#[test]
+fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
+    use crate::inode_metadata::Selection;
+
+    let plain = Selection::default();
+    let xattrs = Selection {
+        xattrs: true,
+        ..plain
+    };
+    let acls = Selection {
+        acls: true,
+        ..plain
+    };
+    let channels = SshChannels::default();
+    assert!(!channels.can_share_update(8, 8, 1, 0, plain));
+    for (micros, share) in [(29_999, false), (30_000, true)] {
+        let channels = SshChannels::default();
+        channels
+            .setup
+            .set(std::time::Duration::from_micros(micros))
+            .unwrap();
+        assert_eq!(channels.can_share_update(8, 8, 512 << 10, 0, plain), share);
+        assert_eq!(
+            channels.can_share_update(8, STREAMING_START_FILES - 1, 1, 1, plain),
+            share
+        );
+        assert_eq!(
+            channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES, plain),
+            share
+        );
+        assert!(!channels.can_share_update(8, 8, 1, STARTUP_BATCH_FILES + 1, plain));
+        assert!(!channels.can_share_update(8, STREAMING_START_FILES, 1, 0, plain));
+        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1, 0, plain));
+        assert!(!channels.can_share_update(8, 7, 1, 0, plain));
+        assert!(!channels.can_share_update(2, 8, 1, 0, plain));
+        assert!(!channels.can_share_update(8, 8, 1, 0, xattrs));
+        assert!(!channels.can_share_update(8, 8, 1, 0, acls));
     }
 }
 

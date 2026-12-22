@@ -2,10 +2,13 @@
 //!
 //! Every connection (control or data) begins each direction with a plain-byte
 //! preamble containing a fixed magic string and the sender's build identity.
-//! Only after that identity matches do frames begin. Frames are
-//! `u32 len | u8 codec | payload`: 0 is raw postcard, 1 is Zstd, and 2 is
-//! an LZ4 block prefixed by its decoded u32 little-endian size. Each direction
-//! selects compression independently; readers accept all three representations.
+//! Readers reject a different build before decoding frames. Request and
+//! response layouts, including variant indexes, are private to the build.
+//!
+//! Each frame is `u32 len | u8 codec | payload`. Codec 0 is raw postcard,
+//! 1 is Zstd, and 2 is an LZ4 block prefixed by its decoded u32 little-endian
+//! size. Each direction selects compression independently. Readers accept
+//! all three representations.
 
 mod payload;
 pub use payload::{FrameBuffer, Payload};
@@ -158,8 +161,8 @@ pub type PathBytes = Vec<u8>;
 
 /// A syntactically strict descriptor-relative source path.
 ///
-/// Source discovery and stat operations use this reference as their authority;
-/// the parallel legacy pathname is only a display/compatibility spelling.
+/// This reference authorizes source discovery and stat operations. Any
+/// accompanying pathname is for display only.
 #[derive(Serialize, Clone, Debug, Eq, PartialEq)]
 pub struct RegisteredPath {
     root: RegisteredRootId,
@@ -414,8 +417,7 @@ pub use syq_rooted::TargetCondition;
 pub struct SmallRead {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
-    /// Authoritative source capability. `path` is only a diagnostic/legacy
-    /// spelling when this is present.
+    /// Authoritative source capability. When present, `path` is for diagnostics only.
     pub source: Option<RegisteredPath>,
     pub attempt: u32,
     pub len: u32,
@@ -687,7 +689,7 @@ pub struct TcpSocketStats {
     pub ecn_ce_delivered: Option<u64>,
 }
 
-/// Exact-build helper telemetry; never read before Hello identity acceptance.
+/// Helper telemetry decoded after the preamble's build identity check.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TransportStatsReply {
     pub tcp: Option<TcpSocketStats>,
@@ -1173,6 +1175,9 @@ pub(crate) fn expand_sparse(len: u32, extents: Vec<SparseExtent>) -> Vec<u8> {
 
 pub type Request = WireRequest<Payload>;
 
+/// Maximum number of exact regular files in one scan request.
+pub(crate) const MAX_FILE_SCANS: usize = 64;
+
 // The writer and borrowed receiver view share one enum and field order.
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1538,7 +1543,6 @@ pub enum WireRequest<Data> {
         #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
         paths: Vec<PathBytes>,
     },
-    // Append new variants: released completion payloads retain their indexes.
     ConfigureHashing(crate::hashing::HashPolicy),
     ValidateDigest {
         path: PathBytes,
@@ -1727,8 +1731,7 @@ pub enum WireRequest<Data> {
     },
     /// Add entries to the listing that the next `NativeRemoveListed` is
     /// limited to, each by the `listed_key` of a dry run's outcome. A
-    /// listing larger than one request takes several. Last, with the next
-    /// one, so that adding them moved no other request's tag.
+    /// large listing can span multiple requests.
     NativeRemoveListing(Vec<[u8; 16]>),
     /// `NativeRemove` without a dry run, limited to the entries that the
     /// `NativeRemoveListing` requests before it named, as they were then,
@@ -1770,6 +1773,9 @@ pub enum WireRequest<Data> {
     /// Control setup for an automatic transfer. As `ConfigureHashing`,
     /// but a successful peer may include its estimated worker budget.
     ConfigureTransferHashing(crate::hashing::HashPolicy),
+    /// Scan exact registered regular files in order. Each has the usual
+    /// ScanBatch and ScanDone replies. The first error ends the request.
+    ScanFiles(Vec<RegisteredPath>),
     /// Like TrySnapshot, on the local receiver only. Keep the other
     /// candidates of this group open, starting a new group at `first`.
     /// PublishSnapshot consumes a candidate by its rooted destination.
@@ -2041,6 +2047,7 @@ impl Request {
         matches!(
             self,
             Request::ConfigureTransferHashing(_)
+                | Request::ScanFiles(_)
                 | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)
@@ -2244,8 +2251,7 @@ pub enum WireResponse<Data> {
     },
     Snapshot(SnapshotReply),
     SnapshotNotices(u8),
-    /// A successful ConfigureTransferHashing response with optional
-    /// worker limits. Obey the released preamble identity (see server).
+    /// A successful ConfigureTransferHashing response with optional worker limits.
     Configured(crate::resources::Capacity),
 }
 
@@ -3201,7 +3207,7 @@ impl<R: Read> FrameReader<R> {
     /// several frames in one body, bounding the output by this reader's limit.
     fn decode_zstd_stream(&self, body: &[u8], first: Option<usize>) -> io::Result<Vec<u8>> {
         // Bound zstd's advertised window as well as its output. Level-1
-        // frames from the released writer use windows below this ceiling.
+        // frames from our writer use windows below this ceiling.
         let mut decoder = zstd::stream::read::Decoder::new(body)?;
         decoder.window_log_max(23)?;
         let mut output = Vec::new();

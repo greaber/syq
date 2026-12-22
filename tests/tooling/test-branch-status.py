@@ -5,6 +5,7 @@ from support import SCRIPTS
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -31,6 +32,12 @@ pages[0].insert(0, dict(fields, creator={"login": "maintainer"},
 path.write_text(json.dumps(pages))
 print("{}")
 FAKE_POST
+    ;;
+  api:repos/*/actions/runs/*/attempts/*/jobs*)
+    attempt=${2#*/runs/}
+    attempt=${attempt%/jobs*}
+    printf '%s\\n' "$attempt" >> "$SYQ_TEST_RUNS_DIR/job-requests"
+    cat "$SYQ_TEST_RUNS_DIR/jobs-${attempt%%/*}-${attempt##*/}.json"
     ;;
   api:repos/*/commits/*)
     if [ -f "$SYQ_TEST_RUNS_DIR/fail-status-read" ]; then
@@ -69,9 +76,6 @@ FAKE_POST
       cat "$file"
     fi
     ;;
-  run:view)
-    cat "$SYQ_TEST_RUNS_DIR/jobs-$3.json"
-    ;;
   pr:view)
     printf '%s\n' "$SYQ_TEST_PR_JSON"
     ;;
@@ -100,6 +104,7 @@ class BranchStatusTests(unittest.TestCase):
         work = Path(self.temp.name)
         self.fakebin = work / "fakebin"
         self.runs = work / "runs"
+        self.cache = work / "cache"
         self.fakebin.mkdir()
         self.runs.mkdir()
         self.write_fake("gh", FAKE_GH)
@@ -128,7 +133,7 @@ class BranchStatusTests(unittest.TestCase):
             self.set_run(workflow, "completed", "success")
             self.set_run(workflow, "completed", "success", "schedule")
         # The master runs above are not full-suite runs.
-        (self.runs / "jobs-1.json").write_text('{"jobs": []}')
+        (self.runs / "jobs-1-1.json").write_text('[{"jobs": []}]')
         self.pr = {
             "number": 7, "url": "https://example.invalid/pull/7", "state": "OPEN",
             "isDraft": False, "baseRefName": "master", "headRefOid": self.head,
@@ -159,7 +164,7 @@ class BranchStatusTests(unittest.TestCase):
             "createdAt": "2026-01-01T00:00:00Z", "databaseId": run_id, "attempt": attempt}]))
 
     def dispatch(self, workflow, run_id, created, jobs, branch="task", status="completed",
-                 head=None):
+                 head=None, attempt=1):
         """Record a manually dispatched run and its jobs as {name: conclusion}."""
         # As on GitHub, one cancelled job makes the whole run cancelled.
         conclusions = [conclusion for conclusion in jobs.values() if conclusion]
@@ -167,15 +172,21 @@ class BranchStatusTests(unittest.TestCase):
                       else "failure" if set(conclusions) & {"failure", "timed_out"}
                       else "success")
         self.dispatched.setdefault(workflow, []).append({
-            "databaseId": run_id, "headBranch": branch, "headSha": head or self.head,
+            "databaseId": run_id, "attempt": attempt, "headBranch": branch,
+            "headSha": head or self.head,
             "createdAt": created, "status": status, "conclusion": conclusion,
             "url": f"https://example.invalid/runs/{run_id}"})
         (self.runs / f"{workflow}.workflow_dispatch.json").write_text(
             json.dumps(self.dispatched[workflow]))
-        (self.runs / f"jobs-{run_id}.json").write_text(json.dumps({"jobs": [
-            {"name": name, "conclusion": conclusion, "databaseId": run_id * 100 + index,
-             "url": f"https://example.invalid/runs/{run_id}/{name}"}
-            for index, (name, conclusion) in enumerate(jobs.items())]}))
+        self.set_jobs(run_id, attempt, jobs)
+
+    def set_jobs(self, run_id, attempt, jobs):
+        """Serve an attempt's jobs one per page; a rerun's jobs have new IDs."""
+        (self.runs / f"jobs-{run_id}-{attempt}.json").write_text(json.dumps([{"jobs": [
+            {"name": name, "conclusion": conclusion,
+             "id": (run_id + 1000 * (attempt - 1)) * 100 + index,
+             "html_url": f"https://example.invalid/runs/{run_id}/{name}"}]}
+            for index, (name, conclusion) in enumerate(jobs.items())]))
 
     def full_run(self, workflow, run_id, created, event="schedule", jobs=None):
         """Add a successful run on master with the given (default certified) jobs,
@@ -183,18 +194,18 @@ class BranchStatusTests(unittest.TestCase):
         path = self.runs / f"{workflow}.{event}.json"
         runs = json.loads(path.read_text()) if path.exists() else []
         path.write_text(json.dumps(runs + [{
-            "databaseId": run_id, "headSha": self.master, "createdAt": created,
+            "databaseId": run_id, "attempt": 1, "headSha": self.master, "createdAt": created,
             "status": "completed", "conclusion": "success",
             "url": f"https://example.invalid/runs/{run_id}"}]))
         jobs = jobs or {"rust": "success", "release-certification": "success"}
-        (self.runs / f"jobs-{run_id}.json").write_text(json.dumps({"jobs": [
-            {"name": name, "conclusion": conclusion} for name, conclusion in jobs.items()]}))
+        self.set_jobs(run_id, 1, jobs)
 
     def status(self, *args, pr=None, expected=0, split=False, script=STATUS):
         result = subprocess.run(
             [str(script), *args], cwd=self.repo, text=True, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if split else subprocess.STDOUT,
             env={**os.environ, "SYQ_TEST_RUNS_DIR": str(self.runs),
+                 "XDG_CACHE_HOME": str(self.cache),
                  "SYQ_TEST_MERGED_JSON": json.dumps(self.merged),
                  "SYQ_TEST_BRANCH_MERGED_JSON": "" if self.branch_merged is None
                  else json.dumps(self.branch_merged),
@@ -655,6 +666,53 @@ class BranchStatusTests(unittest.TestCase):
         report = json.loads(self.pr_checks("--json", expected=1))
         self.assertEqual([run["databaseId"] for run in report["running"]], [63])
         self.assertEqual(report["exit_status"], 1)
+
+    def job_requests(self):
+        """The run attempts whose jobs were read from GitHub since the last call."""
+        requests = self.runs / "job-requests"
+        attempts = requests.read_text().split() if requests.exists() else []
+        requests.unlink(missing_ok=True)
+        return sorted(attempts)
+
+    def test_finished_jobs_are_read_from_github_once(self):
+        self.dispatch("ci.yml", 65, "2026-02-01T00:00:00Z", {"s3": "failure"})
+        self.dispatch("macos.yml", 66, "2026-02-02T00:00:00Z", {"macos": None},
+                      status="in_progress")
+        first = self.pr_checks(expected=1)
+        self.assertEqual(self.job_requests(), ["65/attempts/1", "66/attempts/1"])
+        # Another command reuses the finished run's jobs; the unfinished run is read again.
+        self.assertIn("ci.yml s3 failure", self.status(pr=self.pr, expected=1))
+        self.assertEqual(self.pr_checks(expected=1), first)
+        self.assertEqual(self.job_requests(), ["66/attempts/1"] * 2)
+
+    def test_a_rerun_replaces_kept_jobs_and_their_resolution(self):
+        self.dispatch("ci.yml", 67, "2026-02-01T00:00:00Z", {"s3": "failure"})
+        (self.runs / "statuses.json").write_text(json.dumps([[{
+            "context": "dispatched-resolution/7/6700", "state": "success",
+            "description": "Mistaken runner setup"}]]))
+        self.assertIn("  resolved ci.yml s3", self.pr_checks())
+        self.dispatched["ci.yml"].clear()
+        self.dispatch("ci.yml", 67, "2026-02-01T00:00:00Z", {"s3": "failure"}, attempt=2)
+        self.assertIn("  failed   ci.yml s3", self.pr_checks(expected=1))
+        self.assertEqual(self.job_requests(), ["67/attempts/1", "67/attempts/2"])
+
+    def test_jobs_missing_from_a_finished_run_are_read_again(self):
+        self.dispatch("ci.yml", 69, "2026-02-01T00:00:00Z", {"s3": "failure"})
+        for incomplete in ({}, {"s3": None}):
+            self.set_jobs(69, 1, incomplete)
+            self.pr_checks()
+        self.set_jobs(69, 1, {"s3": "failure"})
+        self.assertIn("  failed   ci.yml s3", self.pr_checks(expected=1))
+
+    def test_an_unusable_cache_does_not_change_the_report(self):
+        self.dispatch("ci.yml", 68, "2026-02-01T00:00:00Z", {"s3": "failure"})
+        expected = self.pr_checks(expected=1)
+        [cached] = self.cache.rglob("68-1.json")
+        cached.write_text("{truncated")
+        self.assertEqual(self.pr_checks(expected=1), expected)
+        shutil.rmtree(self.cache)
+        self.cache.write_text("not a directory")
+        self.assertEqual(self.pr_checks(expected=1), expected)
 
     def test_pr_checks_of_a_merged_pull_request(self):
         # Runs dispatched before the merge still count while they finish; a

@@ -604,7 +604,7 @@ impl Worker {
         }
     }
 
-    /// When planning a fresh SSH tree, a worker can outgrow the shared
+    /// With an SSH channel plan, a worker can outgrow the shared
     /// login even with small files. Otherwise it moves when it gets
     /// a file too large for a small-file batch.
     pub(super) fn needs_own_login(&self, item: &Item) -> bool {
