@@ -322,6 +322,15 @@ pub trait Conn: Send {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// Read a registered tree in path order (`diff::read`). A remote
+    /// endpoint does all of it, hashing included, before it answers.
+    fn read_tree(
+        &mut self,
+        _tree: crate::diff::Tree,
+        _sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+    ) -> Result<()> {
+        bail!("this connection cannot compare trees")
+    }
     #[allow(clippy::too_many_arguments)]
     fn native_remove(
         &mut self,
@@ -1071,7 +1080,15 @@ fn validate_remote_scan_batch(
     saw_root: &mut bool,
     matcher: Option<&ignore::gitignore::Gitignore>,
 ) -> Result<()> {
-    for entry in batch {
+    validate_remote_entries(batch, saw_root, matcher)
+}
+
+fn validate_remote_entries<'a>(
+    entries: impl IntoIterator<Item = &'a Entry>,
+    saw_root: &mut bool,
+    matcher: Option<&ignore::gitignore::Gitignore>,
+) -> Result<()> {
+    for entry in entries {
         if !*saw_root {
             if !entry.path.is_empty() {
                 bail!("scan response did not begin with the root entry");
@@ -1947,6 +1964,30 @@ impl Conn for RemoteConn {
                 Response::ScanDone if saw_root => return Ok(ignored_count),
                 Response::ScanDone => bail!("{}: remote scan returned no root entry", self.label),
                 Response::Err(e) => bail!("{}: scan: {e}", self.label),
+                other => bail!("{}: unexpected response during scan: {other:?}", self.label),
+            }
+        }
+    }
+
+    fn read_tree(
+        &mut self,
+        tree: crate::diff::Tree,
+        sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+    ) -> Result<()> {
+        let matcher = crate::scan::build_ignore(&tree.ignore)?;
+        let mut saw_root = false;
+        self.send(Request::ReadTree(tree))?;
+        loop {
+            match self.recv()? {
+                Response::TreeRows(rows) => {
+                    let entries = rows.iter().map(|(entry, _)| entry);
+                    validate_remote_entries(entries, &mut saw_root, matcher.as_ref())
+                        .with_context(|| format!("{}: unsafe remote scan", self.label))?;
+                    sink(rows)?;
+                }
+                // A selection can leave out a named file, the only entry.
+                Response::ScanDone => return Ok(()),
+                Response::Err(error) => bail!("{}: scan: {error}", self.label),
                 other => bail!("{}: unexpected response during scan: {other:?}", self.label),
             }
         }

@@ -201,6 +201,26 @@ impl Server {
         }
         command
     }
+    /// As `command`, but an object has eight parts in flight, not three:
+    /// enough failures in a row to look like an outage.
+    fn command_with_eight_parts_at_once(&self, temp: &Path) -> Command {
+        let usual = self.command(temp);
+        let mut command = Command::new(usual.get_program());
+        command.current_dir(temp).args(usual.get_args().map(|arg| {
+            if arg == "s3-parts-per-object=3" {
+                "s3-parts-per-object=8".as_ref()
+            } else {
+                arg
+            }
+        }));
+        for (name, value) in usual.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
+    }
     fn cp(&self, temp: &Path, args: &[&str]) -> Output {
         self.command(temp)
             .args(["--s3-endpoint", &self.address])
@@ -1983,6 +2003,30 @@ fn serve(
         }
         return;
     }
+    if fault == "unreadable-object" {
+        let bad = first.contains("/bucket/bad");
+        let mut fields = vec![("ETag".into(), "\"fixture\"".into())];
+        match method {
+            "HEAD" => {
+                let size = if bad { 64 << 20 } else { 4 };
+                fields.push(("Content-Length".into(), size.to_string()));
+                reply(&mut socket, 200, &fields, b"", true);
+            }
+            "GET" if bad => {
+                // Fail its eight ranges together: one that failed first would
+                // keep those not sent yet from being sent at all.
+                probes.fetch_add(1, Ordering::Relaxed);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while probes.load(Ordering::Relaxed) < 8 && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let body = b"<Error><Code>InternalError</Code></Error>";
+                reply(&mut socket, 500, &[], body, false);
+            }
+            _ => reply(&mut socket, 200, &fields, b"good", false),
+        }
+        return;
+    }
     if fault == "unavailable-put" || fault == "unavailable-copy" {
         // Planning succeeds, then every upload, or every source HEAD a
         // server-side copy starts with, fails as if the service were down.
@@ -2220,7 +2264,7 @@ fn serve(
         reply(&mut socket, 404, &[], b"", false);
         return;
     }
-    let size = if fault == "prefix-recovery-balanced" {
+    let size = if matches!(fault, "prefix-recovery-balanced" | "denied-get") {
         65 << 20
     } else if fault == "single-swap" {
         // Above the 128 KiB inline single-GET buffer so `.partial` exists while streaming.
@@ -2351,6 +2395,10 @@ fn serve(
         return;
     }
     assert_eq!(method, "GET");
+    if fault == "denied-get" {
+        reply(&mut socket, 403, &[], b"", false);
+        return;
+    }
     let Some(range) = headers.get("range") else {
         if fault == "single-swap" {
             let mut head =
@@ -2423,7 +2471,12 @@ fn serve(
                 head.push_str(&format!("{name}: {value}\r\n"));
             }
             head.push_str("\r\n");
-            socket.write_all(head.as_bytes()).unwrap();
+            // The HEAD that found an object by its key described it already:
+            // its ranges need not wait for the first one's headers either.
+            let named = fault == "initial-range-overlap";
+            if !named {
+                socket.write_all(head.as_bytes()).unwrap();
+            }
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut report = std::time::Instant::now() + Duration::from_secs(1);
             while !gate.1.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
@@ -2437,6 +2490,9 @@ fn serve(
                 gate.1.load(Ordering::Acquire),
                 "next range did not overlap first body"
             );
+            if named {
+                let _ = socket.write_all(head.as_bytes());
+            }
             let _ = socket.write_all(&body);
             return;
         }
@@ -2831,7 +2887,7 @@ fn s3_prefix_discovery_overlaps_reads_and_checks_both_results() {
     }
 }
 #[test]
-fn s3_first_range_supplies_metadata_without_serializing_the_remaining_ranges() {
+fn s3_named_multipart_download_starts_every_range_at_once() {
     let server = Server::start("initial-range-overlap");
     let temp = crate::test_support::tempdir().unwrap();
     let output = server.cp(
@@ -2908,6 +2964,80 @@ fn s3_late_close_preserves_download_destination() {
             );
         }
     }
+}
+
+/// An object that can be found but not read, for lack of a decryption
+/// permission for example, leaves nothing for a rerun to go on with.
+#[test]
+fn s3_refused_multipart_download_leaves_no_partial_or_record() {
+    let server = Server::start("denied-get");
+    let temp = crate::test_support::tempdir().unwrap();
+    let output = server
+        .command_with_part_size(temp.path(), 0, true)
+        .args(["--s3-endpoint", &server.address])
+        .args(["--resource-limits", "s3-requests=1"])
+        .args(["--from", "s3://bucket", "data/file", "--as", "download"])
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("HTTP 403"),
+        "{}",
+        output_text(&output)
+    );
+    // The HEAD, and the first of thirteen ranges.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+    assert_nothing_to_resume(temp.path());
+}
+
+fn assert_nothing_to_resume(temp: &Path) {
+    let names = |directory: &Path| -> Vec<_> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    assert_eq!(names(temp), ["cache"]);
+    let records = names(&temp.join("cache/syq/s3"));
+    assert!(
+        records.iter().all(|name| name.ends_with(".lock")),
+        "{records:?}"
+    );
+}
+
+/// Nor does one that the destination has no room for.
+#[test]
+fn s3_download_too_large_for_its_destination_leaves_nothing() {
+    use std::os::unix::process::CommandExt;
+    let server = Server::start("denied-get");
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut command = server.command_with_part_size(temp.path(), 0, true);
+    command.args(["--s3-endpoint", &server.address]).args([
+        "--from",
+        "s3://bucket",
+        "data/file",
+        "--as",
+        "download",
+    ]);
+    // The 65 MiB object is larger than any file this process may make.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 32 << 20,
+                rlim_max: 32 << 20,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.capture_output().unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    // Only the HEAD: there was no file to put a range in.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    assert_nothing_to_resume(temp.path());
 }
 
 #[test]
@@ -5068,6 +5198,32 @@ fn s3_upload_retries_corrupted_data_with_a_warning_within_the_budget() {
             output_text(&output)
         );
     }
+}
+
+/// Every range of an object that the service cannot read fails. By itself that
+/// is no outage: the objects after it are still copied.
+#[test]
+fn one_object_that_cannot_be_read_does_not_stop_the_others() {
+    let server = Server::start("unreadable-object");
+    let temp = crate::test_support::tempdir().unwrap();
+    let names = ["good0", "good1", "good2"];
+    let output = server
+        .command_with_eight_parts_at_once(temp.path())
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-objects=1"])
+        .args(["--performance-tuning", "s3-requests=64"])
+        .args(["--from", "s3://bucket", "bad"])
+        .args(names)
+        .args(["--into", "copies"])
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    for name in names {
+        let copy = temp.path().join("copies").join(name);
+        assert_eq!(std::fs::read(copy).unwrap(), b"good");
+    }
+    // Its eight ranges in flight fail; the five others send nothing.
+    assert_eq!(server.probes.load(Ordering::Relaxed), 8);
 }
 
 #[test]

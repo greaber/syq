@@ -117,7 +117,8 @@ and is retried, when the service sends nothing for 60 seconds; a copy inside
 the service, or the request that completes a multipart upload, may take 10
 minutes to answer. A transfer that keeps making progress has no time limit.
 If 8 requests in a row still fail, syq stops; rerun the command once the
-service is back.
+service is back. In an upload or a download, one object that the service can't
+store or read doesn't stop the others by itself, however many parts it has.
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more

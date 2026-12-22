@@ -1368,6 +1368,138 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
         retained_upload_files: Default::default(),
         upload_buffer_bytes: 1,
         upload_buffers: Arc::new(tokio::sync::Semaphore::new(1)),
+        object_parts: AtomicUsize::new(OBJECT_PARTS),
+        upload_part: AtomicU64::new(UPLOAD_PART),
+        download_part: AtomicU64::new(DOWNLOAD_PART),
+    }
+}
+
+#[test]
+fn a_few_objects_share_the_request_ceiling_and_their_room() {
+    let tuning = new_tuning(false, true);
+    let parts = |objects, room| {
+        tuning.usual_parts();
+        tuning.share(objects, || room);
+        tuning.object_parts()
+    };
+    tuning.configure(OBJECT_PARTS, 256, false);
+    assert_eq!(parts(1, usize::MAX), 256);
+    assert_eq!(parts(2, usize::MAX), 128);
+    assert_eq!(parts(3, usize::MAX), 85);
+    // The room is for all of them together, but little memory or few open
+    // files never leave an object less than the usual parts.
+    assert_eq!(parts(1, 170), 170);
+    assert_eq!(parts(2, 170), 85);
+    assert_eq!(parts(3, 170), OBJECT_PARTS);
+    assert_eq!(parts(1, 0), OBJECT_PARTS);
+    // Enough objects fill the limit by themselves, without looking at room.
+    for objects in [4, 32] {
+        tuning.usual_parts();
+        tuning.share(objects, || unreachable!());
+        assert_eq!(tuning.object_parts(), OBJECT_PARTS);
+    }
+    assert!(part_room() <= 256);
+}
+
+#[test]
+fn parts_divide_a_batch_evenly_among_the_requests_it_starts_with() {
+    const MIB: u64 = 1 << 20;
+    let tuning = new_tuning(false, true);
+    let parts = |objects, bytes, slots| {
+        tuning.divide(objects, bytes, slots);
+        (tuning.upload_part() / MIB, tuning.download_part() / MIB)
+    };
+    tuning.configure(OBJECT_PARTS, 256, false);
+    for (mib, expected) in [
+        (0, (5, 4)),
+        (100, (5, 4)),
+        (320, (5, 5)),
+        (400, (7, 7)),
+        (512, (8, 8)),
+        // 65 parts of the usual size would take as long as 128.
+        (520, (9, 5)),
+        (1024, (16, 8)),
+        (1040, (9, 8)),
+        (2048, (16, 8)),
+        // The limit has moved before a third round.
+        (2064, (16, 8)),
+        (1 << 20, (16, 8)),
+    ] {
+        assert_eq!(parts(1, mib * MIB, 256), expected, "{mib} MiB");
+    }
+    assert_eq!(parts(1, u64::MAX, 256), (16, 8));
+    // Several objects fill one round, but not a second.
+    assert_eq!(parts(3, 300 * MIB, 192), (5, 5));
+    assert_eq!(parts(3, 520 * MIB, 192), (9, 8));
+    assert_eq!(parts(3, 1040 * MIB, 192), (16, 8));
+    // Fewer parts at once, or a lower request limit, make larger ones, and
+    // more requests smaller ones.
+    assert_eq!(parts(1, 100 * MIB, 4), (13, 8));
+    assert_eq!(parts(1, 100 * MIB, 0), (16, 8));
+    tuning.configure(OBJECT_PARTS, 4, false);
+    assert_eq!(parts(1, 100 * MIB, 256), (13, 8));
+    tuning.configure(128, 256, false);
+    assert_eq!(parts(1, 1024 * MIB, 256), (8, 8));
+
+    // A record's size is taken only if an automatic upload may use it, and
+    // it leaves more than one part: a single request has no upload to resume.
+    for (part, size, usable) in [
+        (4, 100, false),
+        (5, 100, true),
+        (16, 100, true),
+        (17, 100, false),
+        (16, 17, true),
+        (16, 16, false),
+        (5, 50_000, true),
+        (5, 50_001, false),
+    ] {
+        assert_eq!(automatic_upload_part(part * MIB, size * MIB), usable);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_starts_again_after_a_time_without_requests() {
+    let budget = new_budget(None, None);
+    budget.configure(32, 4096, false);
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    // One request checks a destination, and then a file is hashed.
+    let check = poll_permit(&budget, &mut cx);
+    tokio::time::advance(Duration::from_millis(10)).await;
+    drop(check);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    // The first requests for its parts fill the limit, and are enough to
+    // show it: ten idle seconds in their window would hide them.
+    let mut held: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    held.drain(..31);
+    assert_eq!(budget.limit(), 32);
+    held.clear();
+    assert_eq!(budget.limit(), 64);
+
+    // One request at a time leaves an instant between them. Only a real
+    // pause starts the window again, or the limit could never leave one.
+    budget.configure(1, 4096, false);
+    for _ in 0..MIN_COMPLETIONS {
+        assert_eq!(budget.limit(), 1);
+        let request = poll_permit(&budget, &mut cx);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        drop(request);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    assert_eq!(budget.limit(), 2);
+
+    // Even with a real pause after each, a low limit adds up its requests.
+    for limit in [1, 2, 4] {
+        budget.configure(limit, 4096, false);
+        for _ in 0..MIN_COMPLETIONS.div_ceil(limit) {
+            assert_eq!(budget.limit(), limit);
+            let wave: Vec<_> = (0..limit).map(|_| poll_permit(&budget, &mut cx)).collect();
+            tokio::time::advance(Duration::from_millis(500)).await;
+            drop(wave);
+            tokio::time::advance(SAMPLE).await;
+        }
+        assert_eq!(budget.limit(), 2 * limit);
     }
 }
 
