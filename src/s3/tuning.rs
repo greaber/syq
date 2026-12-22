@@ -208,6 +208,17 @@ impl Tuning {
         self.control_latency()
             .is_some_and(|latency| latency < LOCAL_LATENCY)
     }
+    /// Estimate how long another request will take on a connection
+    /// we already have. Only use this when setup was a substantial part
+    /// of the only control response, and we saw the connection in time.
+    pub fn connected_response(&self) -> Option<Duration> {
+        let &(elapsed, setup) = self.control.setup.get()?;
+        (self.control.warm.load(Relaxed) == u64::MAX
+            && self.control.first.load(Relaxed) == nanos(elapsed)
+            && setup >= elapsed / 3
+            && setup < elapsed)
+            .then(|| elapsed - setup)
+    }
     pub fn tigris(&self) -> bool {
         self.tigris
     }
@@ -244,6 +255,7 @@ impl Tuning {
 /// endpoint's wide start.
 #[derive(Debug)]
 pub(super) struct ControlSamples {
+    setup: std::sync::OnceLock<(Duration, Duration)>,
     first: AtomicU64,
     warm: AtomicU64,
 }
@@ -251,6 +263,7 @@ impl Default for ControlSamples {
     fn default() -> Self {
         Self {
             first: AtomicU64::new(u64::MAX),
+            setup: Default::default(),
             warm: AtomicU64::new(u64::MAX),
         }
     }
@@ -259,6 +272,9 @@ impl ControlSamples {
     /// Records a client's first control response.
     pub fn observe_first(&self, elapsed: Duration) {
         self.first.fetch_min(nanos(elapsed), Relaxed);
+    }
+    pub fn observe_setup(&self, elapsed: Duration, setup: Duration) {
+        let _ = self.setup.set((elapsed, setup));
     }
     /// Records a control response on an established client.
     pub fn observe(&self, elapsed: Duration) {

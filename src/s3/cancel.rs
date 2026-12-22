@@ -177,7 +177,7 @@ impl HttpConnector for Connector {
             request,
             self.header_timeout,
             self.body_idle_timeout,
-            |request| self.inner.call(request),
+            |request| super::client::observe_setup(request, &self.inner),
         )
     }
 }

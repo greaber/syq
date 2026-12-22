@@ -189,6 +189,52 @@ impl ControlLatency {
 }
 #[derive(Debug)]
 struct ControlStart(tokio::time::Instant);
+
+#[derive(Clone, Copy)]
+struct MeasureSetup;
+
+#[derive(Clone, Copy)]
+struct SetupTime(Duration);
+
+/// Observe when the SDK first reports a connection during the ordinary
+/// polls of a control request. No extra wakeups, and no sample when
+/// the transport does not publish connection information in time.
+pub(super) fn observe_setup(
+    request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    inner: &aws_smithy_runtime_api::client::http::SharedHttpConnector,
+) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+    use aws_smithy_runtime_api::client::{
+        connection::CaptureSmithyConnection,
+        http::{HttpConnector, HttpConnectorFuture},
+    };
+    use std::future::Future;
+    let capture = request
+        .extension::<MeasureSetup>()
+        .and_then(|_| request.extension::<CaptureSmithyConnection>())
+        .cloned();
+    let next = inner.call(request);
+    let Some(capture) = capture else {
+        return next;
+    };
+    HttpConnectorFuture::new(async move {
+        let start = tokio::time::Instant::now();
+        let mut request = std::pin::pin!(next);
+        let mut setup = None;
+        let mut response = std::future::poll_fn(|cx| {
+            let status = request.as_mut().poll(cx);
+            if status.is_pending() && setup.is_none() && capture.get().is_some() {
+                setup = Some(start.elapsed());
+            }
+            status
+        })
+        .await?;
+        if let Some(elapsed) = setup {
+            response.add_extension(SetupTime(elapsed));
+        }
+        Ok(response)
+    })
+}
+
 impl aws_smithy_types::config_bag::Storable for ControlStart {
     type Storer = aws_smithy_types::config_bag::StoreReplace<Self>;
 }
@@ -253,6 +299,13 @@ impl Intercept for ControlLatency {
         {
             cfg.interceptor_state()
                 .store_put(ControlStart(tokio::time::Instant::now()));
+            if request.uri().starts_with("https://")
+                && !self
+                    .seen_response
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                context.request_mut().add_extension(MeasureSetup);
+            }
         }
         Ok(())
     }
@@ -279,6 +332,9 @@ impl Intercept for ControlLatency {
                     self.samples.observe(elapsed);
                 } else {
                     self.samples.observe_first(elapsed);
+                    if let Some(SetupTime(setup)) = response.extension::<SetupTime>() {
+                        self.samples.observe_setup(elapsed, *setup);
+                    }
                 }
             }
         }

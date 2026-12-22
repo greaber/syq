@@ -12,6 +12,36 @@ const MULTIPART_REQUESTS: usize = 64;
 /// upload starts on a far endpoint.
 const FAR_SMALL_REQUESTS: usize = 256;
 
+/// Opening a connection per file can cost more CPU and round trips
+/// than sending the next file on a connection just opened. Start with
+/// roughly one connection per millisecond of the cold response per CPU.
+/// Give each connection at least two files. For short batches distribute
+/// the last files among the other rounds, without growing into a new
+/// set of connections just as the copy finishes.
+fn connection_start(
+    count: u64,
+    response: Duration,
+    cpus: usize,
+    initial: usize,
+    capacity: usize,
+) -> Option<(usize, usize, bool)> {
+    // At roughly two requests per millisecond of CPU, this many slots
+    // can keep the client busy while a connected request waits for the
+    // service. Allow extra parallelism on small machines and keep the
+    // normal wide start when a long response needs all of it.
+    let ms = response.as_millis().min(4096) as usize;
+    let start = (2 * cpus.clamp(3, 32) * ms).max(FAR_SMALL_REQUESTS);
+    let rounds = count / start as u64;
+    if rounds < 2 || start >= initial {
+        return None;
+    }
+    if rounds <= 8 {
+        let width = count.div_ceil(rounds) as usize;
+        return (width < initial).then_some((width, width, true));
+    }
+    Some((start, capacity, true))
+}
+
 const LOCAL_PART: u64 = 64 << 20;
 const LOCAL_WORKERS: usize = 4;
 // Stay within the same bound as the parallel writer (8 MiB in active
@@ -327,6 +357,28 @@ impl Engine {
         };
         let (initial, gradual) =
             self.initial_requests(tiny, small_upload, single_request, capacity);
+        let (initial, capacity, gradual) = if small_upload
+            && initial > FAR_SMALL_REQUESTS
+            && count >= 768
+            && fixed_workers.is_none()
+            && self
+                .args
+                .transfer
+                .tuning_options
+                .is_none_or(|t| t.s3_requests.is_none())
+            && self.authorization.is_none()
+            && !self.args.delete
+        {
+            self.tuning
+                .connected_response()
+                .and_then(|response| {
+                    let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+                    connection_start(count, response, cpus, initial, capacity)
+                })
+                .unwrap_or((initial, capacity, gradual))
+        } else {
+            (initial, capacity, gradual)
+        };
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
         // Bound preparation by the usual pool. The smaller memory budget
