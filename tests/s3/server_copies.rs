@@ -314,6 +314,37 @@ fn upload_with_limited_descriptors(
 }
 
 #[test]
+fn an_empty_signed_upload_needs_no_worker_capacity_to_prune() {
+    let lab = Lab::start("prune");
+    std::fs::create_dir(lab.path("server-home/empty")).unwrap();
+    let mut command = lab.command(Path::new(env!("CARGO_BIN_EXE_syq")));
+    nofile::set_child_nofile_limit(&mut command, 64);
+    let output = command
+        .args([
+            "--from",
+            "server",
+            "--srcs-in",
+            "empty",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "backup",
+            "--prune-before",
+            "--performance-tuning",
+            "s3-objects=1,s3-requests=1",
+        ])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let requests = lab.requests();
+    assert!(
+        requests.contains("DELETE /bucket/backup/extra0"),
+        "{requests}"
+    );
+    assert!(!requests.contains("PUT "), "{requests}");
+}
+
+#[test]
 fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
     // 1,200 descriptors allow the 257 workers and the usual headroom,
     // but not the 192 connections that can stay open after deletion.

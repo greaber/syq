@@ -736,7 +736,9 @@ impl Engine {
                     let deletes = self.prepare_pruning(&prune).await?;
                     self.finish_authorization().await?;
                     if self.args.copy_policy.prune_before {
-                        early = self.workers_before_pruning(largest, sizes(), deletes)?;
+                        if !prepared.is_empty() {
+                            early = self.workers_before_pruning(largest, sizes(), deletes)?;
+                        }
                         self.prune(std::mem::take(&mut prune), None).await?;
                     }
                     Ok::<_, anyhow::Error>(())
