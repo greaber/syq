@@ -1190,6 +1190,8 @@ mod tests {
     fn every_final_record_field_is_read_leniently_when_relayed() {
         let record = ResultRecord {
             bytes_total_known: Some(true),
+            metadata_updates: Some(1),
+            container_created: Some(true),
             deletions_planned: Some(1),
             deletions_completed: Some(1),
             deletions_blocked: Some(1),

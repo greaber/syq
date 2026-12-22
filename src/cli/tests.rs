@@ -3058,6 +3058,7 @@ mod coordinator_argv_roundtrip {
             "detach",
             "peer-auth",
             "pscope",
+            "json",
             "results",
             "results-fd",
             "receiver-max-entries",
