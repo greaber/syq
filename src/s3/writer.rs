@@ -163,10 +163,10 @@ impl Writer {
         self.cache_room = 0;
         self
     }
-    /// Count a range whose data is arriving, until this is dropped.
+    /// Count a range whose data is arriving, until this is dropped, if the
+    /// file can change over.
     pub fn range(&self) -> Option<Counted> {
-        let large = self.direct.is_some();
-        large.then(|| Counted::new(self.load, |load| &mut load.ranges))
+        (self.cache_room > 0).then(|| Counted::new(self.load, |load| &mut load.ranges))
     }
     /// Write a block of a range that started out with direct writes. It goes
     /// through the page cache as soon as other ranges do, since each kind of
@@ -191,6 +191,8 @@ impl Writer {
             drop(slot);
             let block = bytes::Bytes::from_owner(Block(buffer, length));
             self.write(block, offset).await?;
+            // Each range has one block at a time, as with direct writes.
+            self.flush().await?;
             return Aligned::pooled();
         };
         let load = self.load;
