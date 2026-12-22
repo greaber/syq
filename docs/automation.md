@@ -487,9 +487,9 @@ and save [retry_mapping.py](https://github.com/greaber/syq/blob/master/sdk/pytho
 It prepares a new manifest without running syq. It checks every failure
 against the original source and destination paths, kind, expected hash and
 destination metadata. It keeps the original order and optional fields.
-If you omitted the kind, the script adds it from the result, except for
-`not_found` errors. A missing source can be reported as a file before syq
-knows its type. Check the type in the preview after restoring the source.
+If you omitted the kind, the script leaves it out. A failed lookup can
+report a file before syq knows the source type. Check the type in the
+preview after restoring access to the source.
 
 For example, suppose the original copy used `--mapping big.ndjson -C src
 --into backup --results r.ndjson`. After investigating the errors and

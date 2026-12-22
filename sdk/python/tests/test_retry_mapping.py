@@ -94,6 +94,18 @@ class RetryMappingTests(unittest.TestCase):
                                            dict(last, seq=3), self.result))
             self.reject()
 
+    def test_s3_lookup_failure_does_not_invent_a_file_kind(self):
+        endpoints = [dict(kind="s3", role=role, host=f"s3://{role}") for role in ("source", "destination")]
+        header = dict(self.header, endpoints=endpoints)
+        error = self.error | {"class": "transport"}
+        failed = self.failure | {"class": "transport", "retryable": "yes"}
+        del error["os_kind"], failed["os_kind"]
+        self.results.write_text(ndjson(header, error, failed, self.success, self.result))
+        entry = dict(src=self.entry["src"], dst=self.entry["dst"], size=5)
+        self.manifest.write_text(ndjson(entry))
+        prepare(self.manifest, self.results, 23, self.output)
+        self.assertEqual(json.loads(self.output.read_text()), entry)
+
     def test_s3_prefixes_cannot_select_another_mapping_entry(self):
         def path(name):
             return {"encoding": "utf-8", "value": name}

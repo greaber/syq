@@ -84,7 +84,7 @@ def failed_entries(results, exit_code, seen):
         entry = event.retry_entry()
         if entry is None or event.retryable is None or event.class_ is syq.ErrorClass.SAFETY_LIMIT:
             raise ValueError(f"cannot retry {event.dst.raw!r} from results line {number}")
-        failures[event.dst.raw] = (entry, event.os_kind)
+        failures[event.dst.raw] = entry
         classified[event.class_, event.os_kind] += 1
 
     result = decoder.finish(exit_code)
@@ -98,7 +98,7 @@ def failed_entries(results, exit_code, seen):
 def check_s3_prefixes(paths, failures):
     # A reported path can include an endpoint prefix. Even an exact match
     # is ambiguous if a shorter entry could have produced the same pair.
-    for dst, (entry, _) in failures.items():
+    for dst, entry in failures.items():
         suffix = dst
         while b"/" in suffix:
             suffix = suffix.partition(b"/")[2]
@@ -122,12 +122,12 @@ def select_entries(manifest, failures, output, s3_paths):
                 raise ValueError(f"duplicate mapping destination at manifest line {number}") from None
         parent = dst.rpartition(b"/")[0]
         while parent:
-            if parent in failures and failures[parent][0].kind is not syq.EntryKind.DIR:
+            if parent in failures and failures[parent].kind is not syq.EntryKind.DIR:
                 raise ValueError(f"failed non-directory {parent!r} has mapped children")
             parent = parent.rpartition(b"/")[0]
-        if dst not in failures:
+        failed = failures.get(dst)
+        if failed is None:
             continue
-        failed, os_kind = failures[dst]
         if dst in matched:
             raise ValueError(f"duplicate mapping destination at manifest line {number}")
         if (original.src != failed.src or original.kind not in (None, failed.kind)
@@ -139,10 +139,8 @@ def select_entries(manifest, failures, output, s3_paths):
             path = record[key]
             if set(path) - {"encoding", "value", "display"} or not isinstance(path.get("display", ""), str):
                 raise ValueError(f"unexpected {key} path fields at manifest line {number}")
-        # A missing source can be reported as a file before syq has seen
-        # its kind. Keep any explicit constraint, but don't invent one.
-        if os_kind is not syq.OsKind.NOT_FOUND:
-            record["kind"] = failed.kind.value
+        # Keep the original kind constraint, if any. A failed lookup can
+        # report a file before syq knows the source type.
         output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
     if len(matched) != len(failures):
         raise ValueError("missing failed destinations in the original manifest")
