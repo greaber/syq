@@ -17,7 +17,14 @@ use std::path::{Path, PathBuf};
 pub(super) struct Plan<'a> {
     engine: Md5Many,
     width: usize,
-    read_ahead: Option<&'a File>,
+    reads: Reads<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Reads<'a> {
+    Cached,
+    Advise(&'a File),
+    OnDemand,
 }
 
 impl Plan<'_> {
@@ -25,7 +32,7 @@ impl Plan<'_> {
         Self {
             engine,
             width,
-            read_ahead: None,
+            reads: Reads::Cached,
         }
     }
 }
@@ -82,7 +89,11 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_
     allows_scattered_reads(Path::new(&device)).then_some(Plan {
         engine,
         width,
-        read_ahead: probe.then_some(file),
+        reads: if probe {
+            Reads::Advise(file)
+        } else {
+            Reads::OnDemand
+        },
     })
 }
 
@@ -245,7 +256,7 @@ where
     let Plan {
         engine,
         width,
-        read_ahead,
+        reads,
     } = plan;
     let count = size.div_ceil(part_size) as usize;
     // Only equal, full lanes use the library's fast kernel. A short group
@@ -269,8 +280,17 @@ where
             let mut states = vec![Md5State::new(); parts.len()];
             let mut scratch = crate::s3::file_body::scratch();
             let step = scratch.len() / parts.len();
-            let prefetch =
-                read_ahead.filter(|_| parts.len() > 1 && step as u64 <= WINDOW && can_probe());
+            let (step, prefetch) = match reads {
+                Reads::Advise(file) if parts.len() > 1 && step as u64 <= WINDOW && can_probe() => {
+                    (step, Some(file))
+                }
+                Reads::Cached => (step, None),
+                // Without advice, interleaved 128 KiB reads can each block
+                // for the entire read. Smaller reads let the kernel fetch
+                // the following pages while we work on the other lanes.
+                _ if parts.len() == 8 => (step.min(32 * 1024), None),
+                _ => (step, None),
+            };
             let mut next = 0;
             for offset in (0..length).step_by(step) {
                 if let Some(file) = prefetch {
@@ -540,7 +560,7 @@ mod tests {
         let plan = Plan {
             engine,
             width: engine.lanes(),
-            read_ahead: Some(&file),
+            reads: Reads::Advise(&file),
         };
         let advised = hash(size, part, plan, false, read).unwrap();
         assert_eq!(ordinary.whole, advised.whole);
@@ -550,21 +570,38 @@ mod tests {
     #[test]
     fn one_read_and_one_end_check_per_part_with_short_lanes_and_groups() {
         let engine = Md5Many::new();
-        check_parts(engine, engine.lanes());
+        let chunk = crate::s3::file_body::scratch().len();
+        check_parts(
+            engine,
+            engine.lanes(),
+            Reads::Cached,
+            chunk / engine.lanes(),
+        );
         if engine.lanes() > 8 {
-            check_parts(engine, 8);
+            check_parts(engine, 8, Reads::Cached, chunk / 8);
         }
     }
 
-    fn check_parts(engine: Md5Many, width: usize) {
+    #[test]
+    fn eight_lanes_use_shorter_reads_when_advice_is_unavailable() {
+        let engine = Md5Many::new();
+        if engine.lanes() >= 8 {
+            check_parts(engine, 8, Reads::OnDemand, 32 * 1024);
+        }
+    }
+
+    fn check_parts(engine: Md5Many, width: usize, reads: Reads<'_>, step: usize) {
         let part = 256 * 1024;
-        let step = crate::s3::file_body::scratch().len() / width;
         let group = width * part;
         let data: Vec<u8> = (0..(2 * group + part)).map(|i| (i % 251) as u8).collect();
         for size in [group + 1, group + part + 65_591, 2 * group - 1, 2 * group] {
             let bytes = &data[..size];
             let checked = Mutex::new(Vec::new());
-            let plan = Plan::cached(engine, width);
+            let plan = Plan {
+                engine,
+                width,
+                reads,
+            };
             let hashes = hash(size as u64, part as u64, plan, false, |end| {
                 let mut next = (end - 1) / part as u64 * part as u64;
                 let checked = &checked;
