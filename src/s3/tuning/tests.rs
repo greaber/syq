@@ -861,7 +861,7 @@ async fn a_free_place_in_a_shared_ceiling_does_not_restart_the_quiet_time() {
     assert_eq!(budget.limit(), 8);
 }
 
-/// Nor does a slot that was given back unused.
+/// A slot that was given back unused does not count as accepted.
 #[tokio::test(start_paused = true)]
 async fn an_unused_slot_does_not_count_as_accepted() {
     let budget = new_budget(None, None);
