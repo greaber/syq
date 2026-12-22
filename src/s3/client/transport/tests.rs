@@ -4,8 +4,9 @@ use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection, Stre
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    sync::{Arc, Barrier, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
+    time::Duration,
 };
 
 /// Read a request without a body, unless the client is gone.
@@ -34,10 +35,11 @@ async fn get(client: &SharedHttpClient, url: &str) -> Result<HttpResponse, Conne
 }
 
 /// Many services offer HTTP/2 and prefer it. A request must get a connection of
-/// its own all the same, and leave it to the next one.
+/// its own all the same, and leave it to a later one.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_request_in_flight_has_a_connection_of_its_own() {
     const REQUESTS: usize = 3;
+    const LATER: usize = 5;
     let certified = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
     let certificate = certified.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into();
@@ -59,23 +61,27 @@ async fn each_request_in_flight_has_a_connection_of_its_own() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("https://{}/bucket/object", listener.local_addr().unwrap());
-    let protocols = Arc::new(Mutex::new(Vec::new()));
-    let chosen = protocols.clone();
-    let config = Arc::new(config);
+    // The protocol of each connection on which a request arrived.
+    let arrived = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+    let (seen, config) = (arrived.clone(), Arc::new(config));
     thread::spawn(move || {
-        // The first requests are answered once all of them are there.
-        let together = Arc::new(Barrier::new(REQUESTS));
         for socket in listener.incoming() {
-            let (config, together, chosen) = (config.clone(), together.clone(), chosen.clone());
+            let (config, seen) = (config.clone(), seen.clone());
             thread::spawn(move || {
                 let session = ServerConnection::new(config).unwrap();
                 let mut connection = StreamOwned::new(session, socket.unwrap());
                 let mut first = true;
                 while request(&mut connection).is_some() {
                     if std::mem::take(&mut first) {
+                        let (protocols, more) = &*seen;
                         let protocol = connection.conn.alpn_protocol().map(<[u8]>::to_vec);
-                        chosen.lock().unwrap().push(protocol);
-                        together.wait();
+                        let mut protocols = protocols.lock().unwrap();
+                        protocols.push(protocol);
+                        more.notify_all();
+                        // None of the first is answered before all are there.
+                        let missing = |seen: &mut Vec<_>| seen.len() < REQUESTS;
+                        let limit = Duration::from_secs(20);
+                        drop(more.wait_timeout_while(protocols, limit, missing));
                     }
                     let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata";
                     connection.write_all(answer).unwrap();
@@ -85,16 +91,19 @@ async fn each_request_in_flight_has_a_connection_of_its_own() {
     });
 
     let client = with_trust(trust);
-    for _ in 0..2 {
-        let requests = (0..REQUESTS).map(|_| get(&client, &url));
-        for response in futures_util::future::join_all(requests).await {
-            let body =
-                aws_smithy_types::byte_stream::ByteStream::new(response.unwrap().into_body());
-            assert_eq!(body.collect().await.unwrap().to_vec(), b"data");
-        }
+    let fetch = || async {
+        let response = get(&client, &url).await.unwrap();
+        let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body());
+        assert_eq!(body.collect().await.unwrap().to_vec(), b"data");
+    };
+    let seen = || arrived.0.lock().unwrap().clone();
+    futures_util::future::join_all((0..REQUESTS).map(|_| fetch())).await;
+    assert_eq!(seen(), vec![Some(b"http/1.1".to_vec()); REQUESTS]);
+    // A connection may still be on its way back when the next request starts.
+    for _ in 0..LATER {
+        fetch().await;
     }
-    let protocols = protocols.lock().unwrap();
-    assert_eq!(*protocols, vec![Some(b"http/1.1".to_vec()); REQUESTS]);
+    assert!(seen().len() < REQUESTS + LATER, "{}", seen().len());
 }
 
 /// The SDK gives a connection up if it may be at fault for an error.
@@ -117,17 +126,28 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
         }
     });
     let connector = connector(&http_client());
-    for give_up in [false, true, false] {
+    // Which connection a request took, which is then given up or not.
+    let send = |give_up: bool| {
         let request = http::Request::head(&url).body(SdkBody::empty()).unwrap();
         let mut request = HttpRequest::try_from(request).unwrap();
         let capture = CaptureSmithyConnection::new();
         request.add_extension(capture.clone());
-        connector.call(request).await.unwrap();
-        if give_up {
-            capture.get().unwrap().poison();
+        let (connector, connections) = (&connector, &connections);
+        async move {
+            connector.call(request).await.unwrap();
+            if give_up {
+                capture.get().unwrap().poison();
+            }
+            *connections.lock().unwrap().last().unwrap()
         }
+    };
+    // A connection may still be on its way back when the next request starts.
+    let mut last = send(false).await;
+    while std::mem::replace(&mut last, send(false).await) != last {}
+    let bad = send(true).await;
+    for _ in 0..10 {
+        assert_ne!(send(false).await, bad);
     }
-    assert_eq!(*connections.lock().unwrap(), [0, 0, 1]);
 }
 
 /// Whether the SDK and syq try a request again depends on the kind of error.

@@ -10,6 +10,7 @@ use aws_sdk_s3::{
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
+        http::{http_client_fn, HttpClient, SharedHttpClient},
         interceptors::{
             context::{
                 BeforeDeserializationInterceptorContextRef,
@@ -19,7 +20,8 @@ use aws_smithy_runtime_api::{
             Intercept,
         },
         retries::classifiers::{ClassifyRetry, RetryAction, RetryClassifierPriority},
-        runtime_components::RuntimeComponents,
+        runtime_components::{RuntimeComponents, RuntimeComponentsBuilder},
+        runtime_plugin::RuntimePlugin,
     },
 };
 use aws_smithy_types::config_bag::ConfigBag;
@@ -632,7 +634,8 @@ async fn local_config(options: &Options) -> Result<aws_types::SdkConfig> {
     if !options.ambient() {
         return isolated_config(options).await;
     }
-    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    let mut loader =
+        aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(sdk_http_client());
     if let Some(profile) = &options.profile {
         loader = loader.profile_name(profile);
     }
@@ -643,6 +646,22 @@ async fn local_config(options: &Options) -> Result<aws_types::SdkConfig> {
         loader = loader.credentials_provider(credentials.provider());
     }
     Ok(loader.load().await)
+}
+
+/// The SDK's own client, for services that hand out credentials. It follows the
+/// proxy settings in the environment. Making it loads the system's certificates
+/// once more, which can take long, so that waits until a credential needs it.
+fn sdk_http_client() -> SharedHttpClient {
+    static CLIENT: std::sync::LazyLock<SharedHttpClient> = std::sync::LazyLock::new(|| {
+        let version = aws_config::BehaviorVersion::latest();
+        aws_smithy_runtime::client::defaults::default_http_client_plugin_v2(version)
+            .and_then(|plugin| {
+                let components = RuntimeComponentsBuilder::new("syq");
+                plugin.runtime_components(&components).http_client()
+            })
+            .expect("the SDK has a default HTTP client")
+    });
+    http_client_fn(|settings, components| CLIENT.http_connector(settings, components))
 }
 
 /// A prefix other than `s3` uses only its own settings: its access keys or

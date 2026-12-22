@@ -5,10 +5,12 @@
 //! all wait for a packet that one of them lost, and are held back together by
 //! what either end allows to be under way on a connection. How many requests
 //! are in flight then hardly matters, although syq tunes the speed of a copy
-//! by it. So this client asks for HTTP/1.1, which every S3 service speaks.
+//! by it. So this client only speaks HTTP/1.1, and each request in flight has
+//! a connection of its own.
 //!
-//! It bounds how long a connection takes. `cancel::client` wraps it, and
-//! bounds how long a response does.
+//! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
+//! request asks for, since all share one pool. `cancel::client` wraps it, and
+//! bounds how long a response takes.
 use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
 use aws_smithy_runtime_api::{
     box_error::BoxError,

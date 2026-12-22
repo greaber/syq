@@ -202,6 +202,41 @@ fn s3_upload_and_download_share_system_trust() {
         .any(|(request, _)| request.starts_with("GET /bucket/object")));
 }
 
+/// The client for credentials and the one for S3 share the certificates. On
+/// some systems it takes long to load them, and a pipe gives them only once.
+#[test]
+fn s3_loads_the_certificates_once() {
+    use std::io::Write as _;
+    let temp = test_support::tempdir().unwrap();
+    let server = Server::start("127.0.0.1");
+    std::fs::write(temp.path().join("source"), b"data").unwrap();
+    let mut child = server
+        .command(temp.path(), Path::new("/dev/stdin"))
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("AWS_PROFILE")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_CONFIG_FILE", temp.path().join("no-config"))
+        .env(
+            "AWS_SHARED_CREDENTIALS_FILE",
+            temp.path().join("no-credentials"),
+        )
+        .args(["cp", "source", "--to", "s3://bucket", "--as", "object"])
+        .args(["--s3-endpoint", &server.url(), "--s3-region", "us-east-1"])
+        .args(["--s3-retries", "0", "--no-progress"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(server.ca.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[test]
 fn http_source_refuses_https_downgrade_before_sending_another_request() {
     let temp = test_support::tempdir().unwrap();

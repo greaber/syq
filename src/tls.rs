@@ -40,8 +40,7 @@ static TRUST: LazyLock<Trust> = LazyLock::new(|| {
     }
 });
 
-/// The configuration of a client that trusts the system's certificates.
-pub(crate) fn client_config() -> ClientConfig {
+static CLIENT: LazyLock<ClientConfig> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
     roots.add_parsable_certificates(ROOTS.certs.iter().cloned());
     ClientConfig::builder_with_provider(Arc::new(default_provider()))
@@ -49,6 +48,11 @@ pub(crate) fn client_config() -> ClientConfig {
         .expect("the provider supports the default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
+});
+
+/// The configuration of a client that trusts the system's certificates.
+pub(crate) fn client_config() -> ClientConfig {
+    CLIENT.clone()
 }
 
 pub(crate) fn config_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {

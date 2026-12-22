@@ -490,7 +490,7 @@ pub(super) mod tests {
     }
 
     /// A request body's permanent error reaches the classifier through the
-    /// SDK's own HTTP client, as it would from a body that reads a file.
+    /// HTTP client, as it would from a body that reads a file.
     #[tokio::test]
     async fn a_body_can_mark_its_error_permanent() {
         use tokio::io::AsyncReadExt;

@@ -101,7 +101,7 @@ http-body = "1"
 http-body-util = "0.1"
 aws-config = { version = "1.13.0", default-features = false, features = ["rt-tokio", "default-https-client", "credentials-process", "sso"] }
 aws-runtime = { version = "1", default-features = false }
-aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio"] }
 aws-smithy-checksums = "0.65.0"
 aws-smithy-runtime = { version = "1", default-features = false, features = ["client"] }
 aws-smithy-runtime-api = { version = "1.19.0", features = ["client", "http-1x"] }

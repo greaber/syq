@@ -72,8 +72,8 @@ syq cp data --to s3://backups --into archive \
 
 The request count includes checks for whether an object needs copying.
 Other metadata requests count only for individual objects in copies between
-buckets. Each request in flight has a connection of its own, and idle
-connections don't count.
+buckets. Each request in flight has an HTTP/1.1 connection of its own, also
+with services that offer HTTP/2. Idle connections don't count.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
