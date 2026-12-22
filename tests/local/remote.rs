@@ -1873,6 +1873,66 @@ fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
 
 #[cfg(debug_assertions)]
 #[test]
+fn small_delayed_ssh_updates_share_the_login_but_keep_their_workers() {
+    for (pull, ms, fixed, shared) in [
+        (false, "30", false, true),
+        (true, "60", false, true),
+        (true, "29", false, false),
+        (false, "60", true, false),
+    ] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        let contents = prng(64 << 10, 9582);
+        for i in 0..8 {
+            write(&t.path(&format!("src/file-{i}")), &contents);
+        }
+        write(&t.path("dst/file-0"), &vec![0; contents.len()]);
+        set_mtime(&t.path("dst/file-0"), 1);
+        let setting = if fixed {
+            "--performance-tuning=workers=4"
+        } else {
+            "--resource-limits=workers=4"
+        };
+        let (src, dst) = if pull { ("fake:", "") } else { ("", "fake:") };
+        // Hold the comparison so even a fast copy cannot cancel a worker
+        // that is still starting. All four must finish connecting.
+        let release = t.path("release");
+        let mut child = delayed_upload_command(&t, &ssh)
+            .arg(setting)
+            .arg(format!("{src}{}/", t.s("src")))
+            .arg(format!("{dst}{}/", t.s("dst")))
+            .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_SMALL_HASHED_READY_FILE", t.path("hashed"))
+            .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &release)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for(
+            "the four update workers",
+            std::time::Duration::from_secs(30),
+            || {
+                child.try_wait().unwrap().is_some()
+                    || fs::read_to_string(t.path("events"))
+                        .is_ok_and(|s| (0..4).all(|id| s.contains(&format!("connected {id} 0"))))
+            },
+        );
+        release_confinement_barrier(&release);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert!(t.path("hashed").exists());
+        let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+        assert_eq!(log.contains("ControlPath=none"), !shared, "{log}");
+        if shared {
+            assert_eq!(log.matches("ControlMaster=no -S").count(), 4, "{log}");
+        }
+        for i in 0..8 {
+            assert_eq!(read(&t.path(&format!("dst/file-{i}"))), contents);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn shared_ssh_upload_compares_a_discovered_partial_with_a_worker_window() {
     let t = Tmp::new();
     let ssh = fake_ssh(&t);

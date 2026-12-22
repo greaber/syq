@@ -125,7 +125,12 @@ counts and leaves that copy out of future recommendations.
 history off, set `SYQ_TUNING_CACHE` to an empty value.
 
 When data travels over SSH, several workers can share a login during one
-copy. On a high-latency connection, automatic tuning can split the upload
+copy. On a high-latency connection, automatic tuning can use one login
+for a small update in either direction. The workers still compare and
+transfer files in parallel. If the server limits channels per login,
+SSH may open another login.
+
+On these connections, automatic tuning can also split the upload
 of a new file among up to three workers. One of them uses the channel
 that planned the copy. This also works when a few small files accompany
 the large one. If syq finds a partial file during setup, it uses the
@@ -137,7 +142,7 @@ time. If the planning channel drops during the upload,
 [rerun the copy](copy-files.md#resume-an-interrupted-copy). The partial file
 can take up the full size of the file on disk even when only a few blocks
 have arrived.
-If the server limits channels per login, SSH may open another login.
+
 To reuse connections across commands, see [Keep connections open](persistence.md).
 
 ## Inspect tuning history

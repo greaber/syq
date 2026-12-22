@@ -4188,6 +4188,23 @@ fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
 }
 
 #[test]
+fn shared_ssh_updates_need_a_small_plan_and_work_for_each_starter() {
+    let channels = SshChannels::default();
+    assert!(!channels.can_share_update(8, 8, 1));
+    for (micros, share) in [(29_999, false), (30_000, true)] {
+        let channels = SshChannels::default();
+        channels
+            .setup
+            .set(std::time::Duration::from_micros(micros))
+            .unwrap();
+        assert_eq!(channels.can_share_update(8, 8, 512 << 10), share);
+        assert!(!channels.can_share_update(8, 8, (512 << 10) + 1));
+        assert!(!channels.can_share_update(8, 7, 1));
+        assert!(!channels.can_share_update(2, 8, 1));
+    }
+}
+
+#[test]
 fn independent_ssh_logins_increase_gradually_with_the_size_of_the_plan() {
     // At every additional login, check both neighbouring byte counts.
     // The usual first two automatic workers still share even for bulk work.
