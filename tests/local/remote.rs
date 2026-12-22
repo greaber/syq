@@ -5075,6 +5075,7 @@ fn files_from_overlap_refreshes_later_files_after_an_earlier_repair() {
         .args(["-rpt", "--files-from", &t.s("list"), &t.s("src/")])
         .arg(format!("fake:{}", t.s("dst")))
         .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+        .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
         .env("SYQ_TEST_QUICK_META_READY_FILE", &held)
         .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &release)
         .stdout(Stdio::piped())
@@ -5094,6 +5095,14 @@ fn files_from_overlap_refreshes_later_files_after_an_earlier_repair() {
     assert!(
         lookups.lines().any(|line| line == "batch 0 2 false"),
         "{lookups}"
+    );
+    let early = fs::read_to_string(t.path("early")).unwrap();
+    assert_eq!(
+        early
+            .lines()
+            .filter(|s| s.starts_with("shared "))
+            .collect::<Vec<_>>(),
+        ["shared used", "shared repeated"]
     );
 }
 

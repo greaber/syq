@@ -154,6 +154,15 @@ impl BatchSelection {
 }
 
 impl EarlyLookup {
+    // A slice of a shared lookup has no separate send event.
+    #[cfg(debug_assertions)]
+    fn trace_prefix(reply: &PendingReply) -> &'static str {
+        match reply {
+            PendingReply::Ready(_) => "shared ",
+            PendingReply::Queued(_) => "",
+        }
+    }
+
     pub(super) fn take_selection(
         &mut self,
         batch: &[Entry],
@@ -173,11 +182,15 @@ impl EarlyLookup {
 
     fn discard_reply(&mut self, dst: &mut dyn Conn, rich: bool, deferred: &mut bool, _fate: &str) {
         if let Some((reply, _)) = self.reply.take() {
+            #[cfg(debug_assertions)]
+            let prefix = Self::trace_prefix(&reply);
             let response = dst.take_reply(reply);
             *deferred |= rich && matches!(response, Ok(Response::BatchPlanDeferred));
             #[cfg(debug_assertions)]
-            let _ =
-                crate::fsops::record_test_event("SYQ_TEST_EARLY_LOOKUPS", format_args!("{_fate}"));
+            let _ = crate::fsops::record_test_event(
+                "SYQ_TEST_EARLY_LOOKUPS",
+                format_args!("{prefix}{_fate}"),
+            );
         }
     }
 }
@@ -342,6 +355,8 @@ impl Planner<'_> {
         mapped: &Mapped,
     ) -> Option<(Vec<PathBytes>, Vec<PathBytes>, Response)> {
         let (reply, after) = early.reply?;
+        #[cfg(debug_assertions)]
+        let prefix = EarlyLookup::trace_prefix(&reply);
         // Taken whether or not it is used, so that it is not kept.
         let response = self.dst.take_reply(reply);
         let current = after == self.other_requests()
@@ -364,7 +379,7 @@ impl Planner<'_> {
         let _ = crate::fsops::record_test_event(
             "SYQ_TEST_EARLY_LOOKUPS",
             format_args!(
-                "{}",
+                "{prefix}{}",
                 match &response {
                     Some(Response::BatchPlan { .. }) => "used",
                     Some(Response::BatchPlanDeferred) => "deferred",
