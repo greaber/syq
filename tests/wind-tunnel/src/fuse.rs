@@ -174,9 +174,9 @@ impl Volume {
         children.get(name).ok_or(libc::ENOENT)
     }
 
-    /// Which stage-one class a request belongs to, the file it is about, the
-    /// part of the file, and its payload. None is answered at once: the
-    /// kernel asks these of no remote storage, or expects no answer.
+    /// What kind of request this is, the file it is about, which part of the
+    /// file, and its payload in bytes. One without a kind is answered at
+    /// once: no remote storage would be asked it.
     fn classify(&mut self, request: &Request) -> Option<(Kind, u64, u64, u64)> {
         let node = request.node;
         Some(match request.opcode {
