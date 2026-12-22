@@ -45,6 +45,13 @@ def changes(judged, base, new):
                 note = f"{times(ratio)} as long" + (" at worst" if verdict == "mixed" else "")
             rows.append((entry["title"], span(before), "→", span(after), note))
         parts.append(f"{heading} in {len(chosen)}\n{table(rows)}")
+    late = []
+    for entry in judged:
+        before, after = (entry["builds"][build]["first_s"] for build in (base, new))
+        if after > 1.25 * before and after - before > judge.SECONDS:
+            late.append((entry["title"], span(before), "→", span(after)))
+    if late:
+        parts.append(f"First file later in {len(late)}\n{table(late)}")
     return "\n\n".join(parts)
 
 
@@ -60,9 +67,13 @@ def standings(judged, builds):
     lost = [("", *rows[0][1:])]
     for cause, text in judge.CAUSES.items():
         lost.append((text, *(f"{one['lost'][cause]:+.0%}" for one in found)))
+    memory = [("", *rows[0][1:])]
+    for text, pick in (("in the middle", judge.middle), ("at most", max)):
+        memory.append((text, *(f"{pick([entry['builds'][build]['peak_mb'] for entry in judged]):.0f} MB"
+                               for build in builds)))
     return ("Time taken, against the best fixed worker count\n" + table(rows)
             + "\n\nWhat the extra time went to, on average, as a share of that best time\n"
-            + table(lost))
+            + table(lost) + "\n\nPeak memory, coordinator and receiver together\n" + table(memory))
 
 
 def details(judged, builds):
@@ -153,12 +164,7 @@ def reality(chosen, virtual, real, builds, best, kernels):
 
 
 def cost_words(results):
-    cpu, memory = ([typical_cost(results, role, what) for role in ("coordinator", "receiver")]
-                   for what in ("cpu_s", "peak_kb"))
+    cpu, memory = ([judge.middle([judge.cost(result, role, what) for result in results])
+                    for role in judge.ROLES] for what in ("cpu_s", "peak_kb"))
     return (f"{cpu[0]:.1f}+{cpu[1]:.1f} s, "
             f"{memory[0] / 1024:.0f}+{memory[1] / 1024:.0f} MB")
-
-
-def typical_cost(results, role, what):
-    values = sorted(judge.cost(result, role, what) for result in results)
-    return values[len(values) // 2]

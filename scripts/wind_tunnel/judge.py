@@ -25,6 +25,13 @@ CAUSES = {
 }
 
 
+ROLES = ("coordinator", "receiver")
+
+
+def middle(values):
+    return sorted(values)[len(values) // 2]
+
+
 def typical(values):
     """The geometric mean, which treats twice and half as long alike."""
     return math.exp(sum(math.log(value) for value in values) / len(values))
@@ -186,13 +193,10 @@ def judge(situation, runs, base, new=None):
                          situation.dials) for draw, result in enumerate(results)]
         out["builds"][build] = {
             "s": typical(seconds(results)), "behind": typical(ratios), "worst": max(ratios),
-            "first_s": typical([(result["arrived_s"] or [result["elapsed_s"]])[0]
-                                for result in results]),
-            "peak_mb": {role: max(cost(result, role, "peak_kb") for result in results) / 1024
-                        for role in ("coordinator", "receiver")},
-            "cpu_s": {role: sum(cost(result, role, "cpu_s") for result in results) / len(results)
-                      for role in ("coordinator", "receiver")},
-            "requests_waiting": typical([max(0.1, waiting(result)) for result in results]),
+            "first_s": middle([(result["arrived_s"] or [result["elapsed_s"]])[0]
+                               for result in results]),
+            "peak_mb": max(sum(cost(result, role, "peak_kb") for role in ROLES)
+                           for result in results) / 1024,
             # As shares of the best fixed time, so long copies do not drown
             # out short ones when these are averaged.
             "lost": {cause: sum(part[cause] / least for part, least in zip(causes, reference))
@@ -210,12 +214,6 @@ def cost(result, role, what):
     return result["costs"].get(role, {}).get(what, 0)
 
 
-def waiting(result):
-    """Requests the storage had outstanding, on average."""
-    return sum((result[side] or {}).get("mean_outstanding", 0)
-               for side in ("source", "destination"))
-
-
 def standing(judged, build):
     """How a build does over all situations."""
     behind = sorted(entry["builds"][build]["behind"] for entry in judged)
@@ -223,7 +221,7 @@ def standing(judged, build):
     return {
         "within": {limit: sum(ratio <= 1 + limit for ratio in behind)
                    for limit in (0.1, 0.25, 0.5, 1.0)},
-        "middle": behind[len(behind) // 2], "worst": behind[-1], "worst_in": worst["title"],
+        "middle": middle(behind), "worst": behind[-1], "worst_in": worst["title"],
         "lost": {cause: sum(entry["builds"][build]["lost"][cause] for entry in judged)
                  / len(judged) for cause in CAUSES},
     }

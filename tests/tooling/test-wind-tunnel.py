@@ -114,6 +114,10 @@ class Judging(unittest.TestCase):
         text = report.changes(judged, "build", "other") + report.standings(judged, ["build"])
         self.assertIn("Faster in 1", text)
         self.assertIn("4.0× as fast", text)
+        self.assertNotIn("First file later", text)
+        self.assertIn("First file later in 1", report.changes([judge.judge(
+            situation, runs | {"late": [result(3, curve=[2.0] * 100 + [3.0])]}, "other", "late")],
+            "other", "late"))
 
 
 class Situations(unittest.TestCase):
