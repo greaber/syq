@@ -2129,6 +2129,7 @@ impl Engine {
                         let uploaded = &uploaded;
                         let acknowledged = &acknowledged;
                         let save = &save;
+                        let failed = &failed;
                         // Without request checksums any precomputed value is a
                         // Content-MD5 fallback, not part of the recovery identity.
                         let checksum = checksums.get(index as usize).map(String::as_str);
@@ -2163,6 +2164,11 @@ impl Engine {
                                 }
                             }
                             let mut slot = self.tuning.requests.acquire().await;
+                            // The failure itself is already among the results.
+                            anyhow::ensure!(
+                                !failed.load(Relaxed),
+                                "another part of this S3 upload failed"
+                            );
                             let payload = request_payload(payload.as_ref(), source).await?;
                             let payload = &payload;
                             let output = self
@@ -3694,10 +3700,26 @@ impl Engine {
             saved: tokio::time::Instant::now(),
             dirty: false,
         }));
+        // Without a part, as when there is no room for the object or it can be
+        // found but not read, there is no progress for a rerun to keep.
+        let abandon = |record: &DownloadRecord| {
+            if record.state.parts.is_empty() {
+                let _ = remove_partial(root, &record.state);
+                let _ = state.clear();
+            }
+        };
         let file = Arc::new(file);
         let allocation = file.clone();
         let size = object.size;
-        tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size)).await??;
+        let allocated =
+            tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|allocated| allocated);
+        if let Err(error) = allocated {
+            abandon(&*record.lock().await);
+            return Err(error);
+        }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
             && object.size > range_size
@@ -3706,19 +3728,24 @@ impl Engine {
                 .iter()
                 .any(|digest| digest.algorithm == HashAlgorithm::Blake3);
         let workers = self.part_workers();
-        let output = super::writer::Writer::with_readback(
+        let output = match super::writer::Writer::with_readback(
             file.clone(),
             object.size,
             !part_size.is_multiple_of(4096)
                 || digests
                     .iter()
                     .any(|digest| !stream_blake3 || digest.algorithm != HashAlgorithm::Blake3),
-        )?
-        .with_parallel_ranges(self.parallel_buffered_ranges(workers));
+        ) {
+            Ok(output) => output.with_parallel_ranges(self.parallel_buffered_ranges(workers)),
+            Err(error) => {
+                abandon(&*record.lock().await);
+                return Err(error);
+            }
+        };
         let object = Arc::new(object);
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
-        let failed = std::sync::atomic::AtomicBool::new(false);
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let limit = local_limit
             .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
             .unwrap_or(workers);
@@ -3732,6 +3759,7 @@ impl Engine {
                 let record = record.clone();
                 let object = object.clone();
                 let engine = self.clone();
+                let failed = failed.clone();
                 let state = &state;
                 let initial = if index == 0 { initial.take() } else { None };
                 // The metadata GET can have buffered data while the partial
@@ -3782,19 +3810,25 @@ impl Engine {
                                 Some((range_algorithm, part_size)),
                                 tree.as_mut(),
                                 sample.as_deref().map(|r| (r, index)),
+                                Some(&failed),
                             )
                             .await?;
                         output.flush().await?;
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
-                    let ((hash, second), pieces) = if parallel {
+                    let result = if parallel {
                         // Dropping a JoinHandle detaches the range. A JoinSet
                         // aborts it if the enclosing download is cancelled.
                         let mut task = tokio::task::JoinSet::new();
                         task.spawn(Box::pin(range));
-                        task.join_next().await.expect("one download range")??
+                        task.join_next().await.expect("one download range")?
                     } else {
-                        range.await?
+                        range.await
+                    };
+                    let ((hash, second), pieces) = match result {
+                        // The range that failed reports why.
+                        Err(error) if error.is::<fast::Stopped>() => return Ok((index, None)),
+                        result => result?,
                     };
                     let mut record = record.lock().await;
                     record.state.parts.insert(index, hash);
@@ -3888,12 +3922,8 @@ impl Engine {
         .await;
         if let Err(error) = published {
             let record = record.lock().await;
-            if record.state.parts.is_empty() {
-                // No part arrived, as when an object can be found but not
-                // read: there is no progress for a rerun to keep.
-                let _ = remove_partial(root, &record.state);
-                let _ = state.clear();
-            } else if record.dirty {
+            abandon(&record);
+            if record.dirty {
                 // Keep the download or publication failure as the reported error.
                 let _ = state.save(&record.state);
             }
@@ -4034,6 +4064,7 @@ impl Engine {
                     initial,
                     initial_slot,
                     algorithm.map(|algorithm| (algorithm, object.size)),
+                    None,
                     None,
                     None,
                 )

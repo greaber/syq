@@ -1983,6 +1983,24 @@ fn serve(
         }
         return;
     }
+    if fault == "one-unreadable-object" {
+        let bad = first.contains("/bucket/bad");
+        let mut fields = vec![("ETag".into(), "\"fixture\"".into())];
+        match method {
+            "HEAD" => {
+                let size = if bad { 64 << 20 } else { 4 };
+                fields.push(("Content-Length".into(), size.to_string()));
+                reply(&mut socket, 200, &fields, b"", true);
+            }
+            "GET" if bad => {
+                probes.fetch_add(1, Ordering::Relaxed);
+                let body = b"<Error><Code>InternalError</Code></Error>";
+                reply(&mut socket, 500, &[], body, false);
+            }
+            _ => reply(&mut socket, 200, &fields, b"good", false),
+        }
+        return;
+    }
     if fault == "unavailable-put" || fault == "unavailable-copy" {
         // Planning succeeds, then every upload, or every source HEAD a
         // server-side copy starts with, fails as if the service were down.
@@ -2220,7 +2238,7 @@ fn serve(
         reply(&mut socket, 404, &[], b"", false);
         return;
     }
-    let size = if fault == "prefix-recovery-balanced" {
+    let size = if matches!(fault, "prefix-recovery-balanced" | "denied-get") {
         65 << 20
     } else if fault == "single-swap" {
         // Above the 128 KiB inline single-GET buffer so `.partial` exists while streaming.
@@ -2931,10 +2949,18 @@ fn s3_refused_multipart_download_leaves_no_partial_or_record() {
     let output = server
         .command_with_part_size(temp.path(), 0, true)
         .args(["--s3-endpoint", &server.address])
+        .args(["--resource-limits", "s3-requests=1"])
         .args(["--from", "s3://bucket", "data/file", "--as", "download"])
         .capture_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("HTTP 403"),
+        "{}",
+        output_text(&output)
+    );
+    // The HEAD, and the first of thirteen ranges.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2);
     let left: Vec<_> = std::fs::read_dir(temp.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -5108,6 +5134,31 @@ fn s3_upload_retries_corrupted_data_with_a_warning_within_the_budget() {
             output_text(&output)
         );
     }
+}
+
+/// Every range of one object that the service cannot read fails. That is one
+/// failure, not an outage: the objects after it are still copied.
+#[test]
+fn one_unreadable_object_does_not_look_like_an_outage() {
+    let server = Server::start("one-unreadable-object");
+    let temp = crate::test_support::tempdir().unwrap();
+    let names = ["good0", "good1", "good2"];
+    let output = server
+        .command_with_part_size(temp.path(), 0, true)
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-objects=1"])
+        .args(["--performance-tuning", "s3-requests=64"])
+        .args(["--from", "s3://bucket", "bad"])
+        .args(names)
+        .args(["--into", "copies"])
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    for name in names {
+        let copy = temp.path().join("copies").join(name);
+        assert_eq!(std::fs::read(copy).unwrap(), b"good");
+    }
+    assert!(server.probes.load(Ordering::Relaxed) >= 1);
 }
 
 #[test]

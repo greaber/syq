@@ -200,7 +200,13 @@ impl Engine {
         let hold_limit = limited.then(|| HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT)));
         let mut held = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
+        // Objects moved in several parts, and the bytes they hold.
+        let mut divided = (0usize, 0u64);
+        self.tuning.usual_parts();
         for (i, size) in sizes.enumerate() {
+            if size > self.part_size(size) && !self.options.route.between_buckets() {
+                divided = (divided.0 + 1, divided.1.saturating_add(size));
+            }
             if let Some(max) = hold_limit {
                 // A matching size often needs just a HEAD. Use the listing
                 // already available to estimate buffer demand without waiting
@@ -329,10 +335,12 @@ impl Engine {
             self.initial_requests(tiny, small_upload, single_request, capacity);
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
-        let active = objects.min(count as usize);
-        self.tuning.share(active, tuning::part_room);
-        self.tuning
-            .divide(bytes, active.saturating_mul(self.part_workers()));
+        if let (divided @ 1.., bytes) = divided {
+            let active = objects.min(divided);
+            self.tuning.share(active, tuning::part_room);
+            let slots = active.saturating_mul(self.part_workers());
+            self.tuning.divide(divided, bytes, slots);
+        }
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
@@ -410,7 +418,11 @@ impl Engine {
                 // Each part passes through memory on its way.
                 Route::Relay { .. } => 16 * 1024 * 1024,
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
-                Route::Upload if size > tuning::UPLOAD_PART => self.tuning.upload_part(),
+                // Nearby, no connection's rate is limited: more would only cost
+                // more to open.
+                Route::Upload if size > tuning::UPLOAD_PART && !self.tuning.local() => {
+                    self.tuning.upload_part()
+                }
                 Route::Upload => tuning::UPLOAD_PART,
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
@@ -465,7 +477,8 @@ impl Engine {
                 && [planned, saved].map(tuning::automatic_download_part) == [true; 2])
             || self.balanced_part(size).is_some_and(|balanced| {
                 (saved == balanced || planned == balanced)
-                    && [8 << 20, 16 << 20, LOCAL_PART, balanced].contains(&saved)
+                    && (tuning::automatic_download_part(saved)
+                        || [16 << 20, LOCAL_PART, balanced].contains(&saved))
             })
     }
 
@@ -552,10 +565,13 @@ impl Engine {
             algorithm.map(|algorithm| (algorithm, length)),
             tree,
             None,
+            None,
         )
         .await
         .map(|(hash, _)| hash)
     }
+    /// `failed` is shared by the ranges of one object. Once one has failed for
+    /// good, those that have yet to send a request return [`Stopped`].
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn download_fast_range_into(
         &self,
@@ -568,6 +584,7 @@ impl Engine {
         hashing: Option<(HashAlgorithm, u64)>,
         mut tree: Option<&mut subtrees::Part>,
         mut sample: Option<(&RangeRamp, u64)>,
+        failed: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(String, Option<String>)> {
         let mut slot = match initial_slot {
             Some(slot) => slot,
@@ -587,6 +604,9 @@ impl Engine {
         let mut fragments = bytes::BytesMut::new();
         loop {
             self.check_cancelled()?;
+            if failed.is_some_and(|failed| failed.load(Relaxed)) {
+                return Err(Stopped.into());
+            }
             let started = crate::s3::diagnostics::start();
             let body_started = tokio::time::Instant::now();
             let mut waited = Duration::ZERO;
@@ -834,9 +854,13 @@ impl Engine {
                 }
                 Err(e) => {
                     // A permanent GET error is still an answer from the service;
-                    // a GET that never reached it says nothing about it.
-                    if !unanswerable {
-                        self.outage.failed(!answered && !permanent(&e));
+                    // a GET that never reached it says nothing about it. One
+                    // object that cannot be read, however many ranges it has,
+                    // counts once: it must not look like an outage.
+                    let exhausted = !answered && !permanent(&e);
+                    let first = failed.is_none_or(|failed| !failed.swap(true, Relaxed));
+                    if !unanswerable && (first || !exhausted) {
+                        self.outage.failed(exhausted);
                     }
                     return Err(e);
                 }
@@ -856,6 +880,16 @@ fn flush_fragments(batch: &mut Vec<bytes::Bytes>, fragments: &mut bytes::BytesMu
         batch.push(std::mem::take(fragments).freeze());
     }
 }
+
+/// A range that sent no request because another of its object had failed.
+#[derive(Debug)]
+pub(super) struct Stopped;
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another range of this S3 object failed")
+    }
+}
+impl std::error::Error for Stopped {}
 
 #[derive(Debug)]
 struct SlowRead;

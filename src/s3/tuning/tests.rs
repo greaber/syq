@@ -730,21 +730,26 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
 }
 
 #[test]
-fn a_few_objects_share_the_request_ceiling_within_their_room() {
+fn a_few_objects_share_the_request_ceiling_and_their_room() {
     let tuning = new_tuning(false, true);
     let parts = |objects, room| {
+        tuning.usual_parts();
         tuning.share(objects, || room);
         tuning.object_parts()
     };
     tuning.configure(OBJECT_PARTS, 256, false);
     assert_eq!(parts(1, usize::MAX), 256);
     assert_eq!(parts(2, usize::MAX), 128);
-    assert_eq!(parts(3, usize::MAX), 86);
-    // Little memory or few open files never leave less than the usual.
+    assert_eq!(parts(3, usize::MAX), 85);
+    // The room is for all of them together, but little memory or few open
+    // files never leave an object less than the usual parts.
     assert_eq!(parts(1, 170), 170);
+    assert_eq!(parts(2, 170), 85);
+    assert_eq!(parts(3, 170), OBJECT_PARTS);
     assert_eq!(parts(1, 0), OBJECT_PARTS);
     // Enough objects fill the limit by themselves, without looking at room.
     for objects in [4, 32] {
+        tuning.usual_parts();
         tuning.share(objects, || unreachable!());
         assert_eq!(tuning.object_parts(), OBJECT_PARTS);
     }
@@ -755,39 +760,56 @@ fn a_few_objects_share_the_request_ceiling_within_their_room() {
 fn parts_divide_a_batch_evenly_among_the_requests_it_starts_with() {
     const MIB: u64 = 1 << 20;
     let tuning = new_tuning(false, true);
-    let parts = |bytes, slots| {
-        tuning.divide(bytes, slots);
+    let parts = |objects, bytes, slots| {
+        tuning.divide(objects, bytes, slots);
         (tuning.upload_part() / MIB, tuning.download_part() / MIB)
     };
     tuning.configure(OBJECT_PARTS, 256, false);
-    for (bytes, expected) in [
+    for (mib, expected) in [
         (0, (5, 4)),
-        (100 * MIB, (5, 4)),
-        (320 * MIB, (5, 5)),
-        (400 * MIB, (7, 7)),
-        (512 * MIB, (8, 8)),
-        // One more part than the requests take at once would add a round of
-        // the usual size: two rounds of smaller parts take less time.
-        (512 * MIB + 1, (9, 5)),
-        (1024 * MIB, (16, 8)),
-        (1024 * MIB + 1, (9, 6)),
-        (1 << 40, (16, 8)),
-        (u64::MAX, (16, 8)),
+        (100, (5, 4)),
+        (320, (5, 5)),
+        (400, (7, 7)),
+        (512, (8, 8)),
+        // 65 parts of the usual size would take as long as 128.
+        (520, (9, 5)),
+        (1024, (16, 8)),
+        (1040, (9, 8)),
+        (2048, (16, 8)),
+        // The limit has moved before a third round.
+        (2064, (16, 8)),
+        (1 << 20, (16, 8)),
     ] {
-        assert_eq!(parts(bytes, 256), expected, "{bytes}");
-        let (upload, download) = expected;
-        assert!(automatic_upload_part(upload * MIB, bytes.min(1 << 36)));
-        assert!(automatic_download_part(download * MIB));
+        assert_eq!(parts(1, mib * MIB, 256), expected, "{mib} MiB");
     }
-    // Fewer parts at once, or a lower request limit, make larger ones.
-    assert_eq!(parts(100 * MIB, 4), (13, 7));
-    assert_eq!(parts(100 * MIB, 0), (15, 8));
+    assert_eq!(parts(1, u64::MAX, 256), (16, 8));
+    // Several objects fill one round, but not a second.
+    assert_eq!(parts(3, 300 * MIB, 192), (5, 5));
+    assert_eq!(parts(3, 520 * MIB, 192), (9, 8));
+    assert_eq!(parts(3, 1040 * MIB, 192), (16, 8));
+    // Fewer parts at once, or a lower request limit, make larger ones, and
+    // more requests smaller ones.
+    assert_eq!(parts(1, 100 * MIB, 4), (13, 8));
+    assert_eq!(parts(1, 100 * MIB, 0), (16, 8));
     tuning.configure(OBJECT_PARTS, 4, false);
-    assert_eq!(parts(100 * MIB, 256), (13, 7));
-    // Sizes no automatic upload uses are not taken from a record.
-    assert!(!automatic_upload_part(4 * MIB, 100 * MIB));
-    assert!(!automatic_upload_part(17 * MIB, 100 * MIB));
-    assert!(!automatic_upload_part(5 * MIB, 50_001 * MIB));
+    assert_eq!(parts(1, 100 * MIB, 256), (13, 8));
+    tuning.configure(128, 256, false);
+    assert_eq!(parts(1, 1024 * MIB, 256), (8, 8));
+
+    // A record's size is taken only if an automatic upload may use it, and
+    // it leaves more than one part: a single request has no upload to resume.
+    for (part, size, usable) in [
+        (4, 100, false),
+        (5, 100, true),
+        (16, 100, true),
+        (17, 100, false),
+        (16, 17, true),
+        (16, 16, false),
+        (5, 50_000, true),
+        (5, 50_001, false),
+    ] {
+        assert_eq!(automatic_upload_part(part * MIB, size * MIB), usable);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -821,6 +843,19 @@ async fn a_window_starts_again_after_a_time_without_requests() {
         tokio::time::advance(Duration::from_millis(1)).await;
     }
     assert_eq!(budget.limit(), 2);
+
+    // Even with a real pause after each, a low limit adds up its requests.
+    for limit in [1, 2, 4] {
+        budget.configure(limit, 4096, false);
+        for _ in 0..MIN_COMPLETIONS.div_ceil(limit) {
+            assert_eq!(budget.limit(), limit);
+            let wave: Vec<_> = (0..limit).map(|_| poll_permit(&budget, &mut cx)).collect();
+            tokio::time::advance(Duration::from_millis(500)).await;
+            drop(wave);
+            tokio::time::advance(SAMPLE).await;
+        }
+        assert_eq!(budget.limit(), 2 * limit);
+    }
 }
 
 #[test]

@@ -88,9 +88,11 @@ requests at once and reduce how much data a failed request has to resend.
 Part size grows when needed to stay within S3's limit of 10,000 parts per
 upload. See [Retries](object-storage.md#retries).
 
-A copy of up to three large objects can have more than the usual 64 parts of
-each in progress, up to 256 requests in all, when that keeps making it
-faster. This uses more memory, up to an eighth of what is available. Use
+One object usually has at most 64 parts in progress. When only one to three
+large objects are being copied, they share up to 256 requests instead, as long
+as more requests keep making the copy faster. That can take a few hundred
+megabytes more memory. On Linux, syq allows the extra requests only within
+about an eighth of the available memory. Use
 `--resource-limits s3-parts-per-object=N` for a lower limit.
 
 On low-latency links, syq can split a single download between 64 and

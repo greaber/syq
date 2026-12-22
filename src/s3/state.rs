@@ -42,13 +42,9 @@ impl State {
         Self::peek_at(&crate::user_dirs::cache_dir()?.join("syq/s3"), identity)
     }
     fn peek_at<T: DeserializeOwned>(path: &std::path::Path, identity: &[u8]) -> Option<T> {
-        let record = format!("{}.json", record_name(identity));
-        let file = Root::open(path)
-            .ok()?
-            .open_regular_read(&RelativePath::new(record.as_bytes()).ok()?)
-            .ok()?;
-        let mut text = Vec::new();
-        file.take(MAX_RECORD).read_to_end(&mut text).ok()?;
+        check_private(path).ok()?;
+        let record = RelativePath::new(format!("{}.json", record_name(identity)).as_bytes());
+        let text = read_record(&Root::open(path).ok()?, &record.ok()?).ok()??;
         serde_json::from_slice(&text).ok()
     }
     fn open_at(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
@@ -152,10 +148,7 @@ pub(super) fn warn(reason: &str) {
     }
 }
 
-/// The recovery cache's directory at `path`, created if it is missing: a
-/// directory of this user's that no one else can read, and no symlink.
-pub(super) fn private_directory(path: &std::path::Path) -> Result<Arc<Root>> {
-    std::fs::create_dir_all(path).context("create S3 recovery directory")?;
+fn check_private(path: &std::path::Path) -> Result<std::fs::Metadata> {
     let m = std::fs::symlink_metadata(path)?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
         bail!(
@@ -163,6 +156,14 @@ pub(super) fn private_directory(path: &std::path::Path) -> Result<Arc<Root>> {
             path.display()
         );
     }
+    Ok(m)
+}
+
+/// The recovery cache's directory at `path`, created if it is missing: a
+/// directory of this user's that no one else can read, and no symlink.
+pub(super) fn private_directory(path: &std::path::Path) -> Result<Arc<Root>> {
+    std::fs::create_dir_all(path).context("create S3 recovery directory")?;
+    let m = check_private(path)?;
     // A private, searchable cache can already be used read-only. Avoid
     // chmod on every open: even an unchanged mode fails on a read-only FS.
     if m.mode() & 0o777 != 0o700 && m.mode() & 0o777 != 0o500 {
@@ -204,6 +205,23 @@ const MAX_RECORD: u64 = 16 * 1024 * 1024;
 fn record_name(identity: &[u8]) -> String {
     blake3::hash(identity).to_hex().to_string()
 }
+/// The text of a record, `None` if there is none, or an empty one if it is
+/// too large to be a record.
+fn read_record(root: &Root, path: &RelativePath) -> Result<Option<Vec<u8>>> {
+    if root.metadata_optional(path)?.is_none() {
+        return Ok(None);
+    }
+    let file = root.open_regular_read(path)?;
+    let m = file.metadata()?;
+    if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
+        bail!("S3 recovery record is not a private file owned by this user");
+    }
+    let mut text = Vec::new();
+    if m.len() <= MAX_RECORD {
+        file.take(MAX_RECORD + 1).read_to_end(&mut text)?;
+    }
+    Ok(Some(text))
+}
 
 struct PersistentState {
     directory: std::path::PathBuf,
@@ -241,26 +259,15 @@ impl PersistentState {
         RelativePath::new(format!("{}.json", self.name).as_bytes())
     }
     pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
-        let path = self.path()?;
-        if self.root.metadata_optional(&path)?.is_none() {
+        let Some(text) = read_record(&self.root, &self.path()?)? else {
             return Ok(None);
-        }
-        let file = self.root.open_regular_read(&path)?;
-        let m = file.metadata()?;
-        if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
-            bail!("S3 recovery record is not a private file owned by this user");
-        }
+        };
         let invalid = || {
             Blocked(format!(
                 "invalid S3 recovery record {}; preserve it for recovery or remove it to restart",
                 self.directory.join(format!("{}.json", self.name)).display()
             ))
         };
-        if m.len() > MAX_RECORD {
-            return Err(invalid().into());
-        }
-        let mut text = Vec::new();
-        file.take(MAX_RECORD + 1).read_to_end(&mut text)?;
         match serde_json::from_slice(&text) {
             Ok(value) => Ok(Some(value)),
             Err(error) => Err(anyhow::Error::new(error).context(invalid())),

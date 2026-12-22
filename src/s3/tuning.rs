@@ -113,9 +113,10 @@ pub(super) const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
 /// that hashes each file to the request that sends it.
 pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
 
-/// Whether `part` is a size that automatic uploads of `size` bytes may use.
+/// Whether `part` is a size that automatic uploads may divide `size` bytes
+/// into, leaving more than one.
 pub(super) fn automatic_upload_part(part: u64, size: u64) -> bool {
-    (MIN_UPLOAD_PART..=UPLOAD_PART).contains(&part) && size.div_ceil(part) <= 10_000
+    (MIN_UPLOAD_PART..=UPLOAD_PART).contains(&part) && part < size && size.div_ceil(part) <= 10_000
 }
 /// Whether `part` is a size that automatic downloads may use, other than
 /// from Tigris or a nearby endpoint.
@@ -124,21 +125,26 @@ pub(super) fn automatic_download_part(part: u64) -> bool {
 }
 
 /// The part size, from `least` to `most`, that divides `bytes` evenly among
-/// `slots` requests. S3 limits the rate of each connection, so parts that
-/// leave requests unused, or one more part than they can take at once, cost
-/// as much time as a whole round of parts.
-fn even_part(bytes: u64, slots: usize, least: u64, most: u64) -> u64 {
+/// `slots` requests in at most `rounds` rounds, or `most` if they need more.
+/// S3 limits the rate of each connection, so parts that leave requests
+/// unused, or a few more parts than they can take at once, cost as much time
+/// as a whole round of parts.
+fn even_part(bytes: u64, slots: usize, rounds: u64, least: u64, most: u64) -> u64 {
     let slots = slots.max(1) as u64;
-    let rounds = bytes.div_ceil(slots * most).max(1);
+    let needed = bytes.div_ceil(slots * most).max(1);
+    if needed > rounds {
+        return most;
+    }
     bytes
-        .div_ceil(rounds.saturating_mul(slots))
+        .div_ceil(needed * slots)
         .next_multiple_of(1 << 20)
         .max(least)
 }
 
-/// The parts that the open files left and an eighth of the memory allow,
-/// at the 3 MiB each has been seen to hold while downloading: a direct
-/// write buffer, and what its connection has received beyond that.
+/// The parts of all objects together that the open files left and an eighth
+/// of the memory allow, at the 3 MiB each has been seen to hold while
+/// downloading: a direct write buffer, and what its connection has received
+/// beyond that. Where the memory is unknown, only open files count.
 pub(super) fn part_room() -> usize {
     let memory = usize::try_from(initial_memory() / 8 / (3 << 20)).unwrap_or(usize::MAX);
     small_object_capacity(1 << 20).map_or(0, |parts| parts.min(memory))
@@ -266,24 +272,33 @@ impl Tuning {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
     }
-    /// Share the ceiling `configure` set among the batch's `objects` in
-    /// progress. The request limit finds how many requests pay, but only
-    /// while it is full: a few objects at the usual parts each would hold it
-    /// down. `room` bounds the parts beyond the usual ones.
-    pub fn share(&self, objects: usize, room: impl FnOnce() -> usize) {
-        let mut parts = self.request_capacity().div_ceil(objects.max(1));
-        if parts > OBJECT_PARTS {
-            parts = parts.min(room());
-        }
-        self.object_parts.store(parts.max(OBJECT_PARTS), Relaxed);
+    /// Plan a batch from the usual parts, whatever the last one used.
+    pub fn usual_parts(&self) {
+        self.object_parts.store(OBJECT_PARTS, Relaxed);
+        self.upload_part.store(UPLOAD_PART, Relaxed);
+        self.download_part.store(DOWNLOAD_PART, Relaxed);
     }
-    /// Size the parts of a batch that moves `bytes` in all, with at most
-    /// `slots` parts in flight when it starts.
-    pub fn divide(&self, bytes: u64, slots: usize) {
-        let slots = slots.min(self.request_limit()).min(OBJECT_PARTS);
-        let part = even_part(bytes, slots, MIN_UPLOAD_PART, UPLOAD_PART);
+    /// Share the ceiling `configure` set among the `objects` in progress that
+    /// take several parts. The request limit finds how many requests pay, but
+    /// only while it is full: a few objects at the usual parts each would
+    /// hold it down. Beyond those, all their parts fit in `room`.
+    pub fn share(&self, objects: usize, room: impl FnOnce() -> usize) {
+        let capacity = self.request_capacity();
+        if capacity / objects > OBJECT_PARTS {
+            let parts = capacity.min(room()) / objects;
+            self.object_parts.store(parts.max(OBJECT_PARTS), Relaxed);
+        }
+    }
+    /// Size the parts of the batch's `objects` that take several, which hold
+    /// `bytes` in all, for at most `slots` parts in flight when it starts.
+    /// The limit has moved by a third round, and the short last parts of
+    /// several objects would not fill a second.
+    pub fn divide(&self, objects: usize, bytes: u64, slots: usize) {
+        let slots = slots.min(self.request_limit());
+        let rounds = if objects == 1 { 2 } else { 1 };
+        let part = even_part(bytes, slots, rounds, MIN_UPLOAD_PART, UPLOAD_PART);
         self.upload_part.store(part, Relaxed);
-        let part = even_part(bytes, slots, MIN_DOWNLOAD_PART, DOWNLOAD_PART);
+        let part = even_part(bytes, slots, rounds, MIN_DOWNLOAD_PART, DOWNLOAD_PART);
         self.download_part.store(part, Relaxed);
     }
     /// The parts one object of the batch may have in flight.
@@ -533,11 +548,15 @@ impl Window {
     }
     /// Bring the window up to `now`, with `active` requests in flight since
     /// it was last brought up to date, or start it once `settled`. Call
-    /// before `active` changes. A window starts again after a while without
-    /// requests, as when a file is hashed between the check of its
-    /// destination and its first part: that time says nothing of the limit.
-    fn advance(&mut self, now: Instant, active: usize, settled: bool) {
-        let idle = active == 0 && now.saturating_duration_since(self.last) >= SAMPLE;
+    /// before `active` changes. A window starts again after a pause if fewer
+    /// requests than `limit` have finished in it, as when a file is hashed
+    /// between the check of its destination and its first part: that says
+    /// nothing of the limit. Once that many have, it goes on, so that a low
+    /// limit adds up enough requests across pauses to grow again.
+    fn advance(&mut self, now: Instant, active: usize, limit: usize, settled: bool) {
+        let idle = active == 0
+            && self.completed < limit
+            && now.saturating_duration_since(self.last) >= SAMPLE;
         if self.start.is_some() && !idle {
             self.area += active as f64 * now.saturating_duration_since(self.last).as_secs_f64();
             self.last = now;
@@ -626,7 +645,7 @@ impl State {
             let window = &mut control.window;
             let settled = old <= limit / STRAGGLERS
                 || now >= changed + STRAGGLER_WINDOWS * SAMPLE.max(window.response);
-            window.advance(now, active, settled);
+            window.advance(now, active, limit, settled);
         }
     }
     /// The limit changed: what is in flight now was admitted before, and
