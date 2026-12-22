@@ -418,13 +418,7 @@ async fn execute(
         if let Some(id) = upload_id {
             let abort = async {
                 let _request = plan.session.requests.acquire().await?;
-                client
-                    .abort_multipart_upload()
-                    .bucket(&plan.options.bucket)
-                    .key(&plan.key)
-                    .upload_id(&id)
-                    .send()
-                    .await?;
+                super::cancel::abort_upload(client, &plan.options.bucket, &plan.key, &id).await?;
                 Ok::<_, anyhow::Error>(())
             };
             if !matches!(
