@@ -1602,6 +1602,38 @@ fn json_counts_metadata_only_changes_and_zero_on_rerun() {
 }
 
 #[test]
+fn quiet_json_counts_directory_repairs_once() {
+    let t = Tmp::new();
+    for (name, mode) in [("src", 0o755), ("dst", 0o700)] {
+        let path = t.path(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    for (flag, expected) in [("-nq", 1), ("-q", 1), ("-q", 0)] {
+        let out = syq_cp_in(
+            &t.path(""),
+            &[
+                "src",
+                "--as",
+                "dst",
+                "--copy-metadata=permissions",
+                "--json",
+                flag,
+            ],
+            None,
+        );
+        let records = json_records(&out, 0);
+        let result = records.last().unwrap();
+        assert_eq!(result["metadata_updates"], expected, "{result}");
+        assert_eq!(result["directories_created"], 0);
+        assert_eq!(
+            fs::metadata(t.path("dst")).unwrap().permissions().mode() & 0o777,
+            if flag == "-q" { 0o755 } else { 0o700 }
+        );
+    }
+}
+
+#[test]
 fn json_stdout_covers_previews_live_runs_and_refusals() {
     let t = Tmp::new();
     write(&t.path("src/file"), b"new");

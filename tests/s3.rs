@@ -7645,6 +7645,59 @@ fn s3_a_temporarily_widened_directory_reports_only_permanent_mode_changes() {
 }
 
 #[test]
+fn s3_quiet_results_distinguish_a_real_marker_repair_from_child_writes() {
+    let server = Server::start("copy-root-marker-owned");
+    let temp = crate::test_support::tempdir().unwrap();
+    let dir = temp.path().join("output");
+    std::fs::create_dir(&dir).unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+    for changed in [false, true] {
+        let start = if changed {
+            time + std::time::Duration::from_secs(60)
+        } else {
+            time
+        };
+        for flag in ["-nq", "-q"] {
+            std::fs::write(dir.join("extra"), b"remove").unwrap();
+            std::fs::File::open(&dir)
+                .unwrap()
+                .set_modified(start)
+                .unwrap();
+            let out = server.cp(
+                temp.path(),
+                &[
+                    "--copy-metadata=mtime",
+                    "--from",
+                    "s3://source",
+                    "--src-dir",
+                    "data",
+                    "--as",
+                    "output",
+                    "--prune-before",
+                    "--json",
+                    flag,
+                ],
+            );
+            assert!(out.status.success(), "{}", output_text(&out));
+            let result: serde_json::Value = serde_json::from_str(
+                std::str::from_utf8(&out.stdout)
+                    .unwrap()
+                    .lines()
+                    .last()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(result["metadata_updates"], u64::from(changed), "{result}");
+            assert_eq!(dir.join("extra").exists(), flag == "-nq");
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().modified().unwrap(),
+                if flag == "-nq" { start } else { time }
+            );
+        }
+    }
+}
+
+#[test]
 fn restoring_a_marker_time_after_writing_a_child_is_not_a_permanent_change() {
     let server = Server::start("copy-root-marker-owned");
     for order in ["", "--prune", "--prune-before", "child-first"] {
