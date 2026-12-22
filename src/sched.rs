@@ -1114,7 +1114,7 @@ pub struct Sched {
     direct_fallback_workers: AtomicUsize,
     batch_start: AtomicUsize,
     batch_readers: AtomicUsize,
-    slow_batch_reads: OnceLock<Instant>,
+    local_batches: OnceLock<syq_tune::LocalBatches>,
     uploading: AtomicUsize,
     /// The one file sharing an upload across the planner's channel and
     /// workers. Keep its identity even after the initial ranges are claimed.
@@ -1344,7 +1344,7 @@ impl Sched {
             direct_fallback_workers: AtomicUsize::new(0),
             batch_start: AtomicUsize::new(0),
             batch_readers: AtomicUsize::new(0),
-            slow_batch_reads: OnceLock::new(),
+            local_batches: OnceLock::new(),
             uploading: AtomicUsize::new(0),
             shared_upload: OnceLock::new(),
             initial_range_workers: AtomicUsize::new(0),
@@ -1572,7 +1572,15 @@ impl Sched {
     }
 
     pub fn set_batch_start(&self, workers: usize) {
+        if workers > 0 {
+            self.local_batches
+                .get_or_init(|| syq_tune::LocalBatches::new(crate::server::MAX_WORKER_CONNECTIONS));
+        }
         self.batch_start.store(workers, Relaxed);
+    }
+
+    pub fn local_batches(&self) -> Option<&syq_tune::LocalBatches> {
+        self.local_batches.get()
     }
 
     pub fn batch_read<T>(&self, read: impl FnOnce() -> T) -> T {
@@ -1598,7 +1606,9 @@ impl Sched {
         if target == 0 || self.batch_readers.load(Relaxed) <= active / 2 {
             return 0;
         }
-        self.slow_batch_reads.get_or_init(Instant::now);
+        self.local_batches()
+            .expect("armed local batches")
+            .mark_slow();
         if target <= active {
             return 0;
         }
@@ -1606,13 +1616,13 @@ impl Sched {
     }
 
     pub fn slow_batch_reads(&self) -> bool {
-        self.slow_batch_reads.get().is_some()
+        self.local_batches().and_then(|b| b.slow_since()).is_some()
     }
 
     pub fn initial_batch(&self, started: Instant) -> bool {
-        self.slow_batch_reads
-            .get()
-            .is_some_and(|&detected| started <= detected)
+        self.local_batches()
+            .and_then(|b| b.slow_since())
+            .is_some_and(|detected| started <= detected)
     }
 
     pub fn plan_shared_upload(&self, idx: usize) {

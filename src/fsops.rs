@@ -665,6 +665,7 @@ pub struct FsOps {
     /// Files this receiver created for a grant that keeps existing objects,
     /// the only files it then gives new names by hard link.
     owned: Option<Arc<owned::OwnedObjects>>,
+    pub(crate) batch_worker: Option<Arc<syq_tune::BatchWorker>>,
     pub(crate) observations: Arc<crate::transfer_observations::Registry>,
     operation: Arc<crate::transfer_observations::Actor>,
     #[cfg(target_os = "linux")]
@@ -1061,6 +1062,7 @@ impl FsOps {
                 transfer_integrity: true,
                 transfer_hash_type: None,
             },
+            batch_worker: None,
             observations: observations.clone(),
             operation: operation.clone(),
             #[cfg(target_os = "linux")]

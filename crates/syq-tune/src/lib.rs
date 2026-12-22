@@ -12,6 +12,10 @@
 //! of how many measurements stabilize. Upward wins ties; small inconclusive
 //! increases stay active while uncertain reductions restore the higher count.
 //!
+//! Slow local batch updates can try extra workers before the first
+//! delivery score. Further early growth requires completed reads and
+//! acknowledged writes by the new workers. See `local`.
+//!
 //! Candidate workers are connected while the current count remains active.
 //! They become active only when the whole candidate set is ready. On SSH,
 //! two steady readings can start a prepared doubling near the end of a copy.
@@ -31,6 +35,8 @@
 
 mod evidence;
 pub mod history;
+mod local;
+pub use local::{BatchWorker, LocalBatches};
 mod network;
 #[cfg(test)]
 mod test_support;
@@ -135,6 +141,9 @@ pub trait WorkSource: Send + Sync {
     fn is_aborted(&self) -> bool;
     fn finished(&self) -> bool;
     fn take_worker_count_request(&self) -> usize;
+    fn local_batches(&self) -> Option<&LocalBatches> {
+        None
+    }
     fn take_batch_start(&self, _active: usize) -> usize {
         0
     }
@@ -197,7 +206,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 16;
+pub const POLICY_VERSION: u32 = 17;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -1906,6 +1915,7 @@ pub fn run_with_interval<S: WorkSource>(
     let policy_start = Instant::now();
     let mut observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
     meter.set_active(active);
+    let mut local = local::Growth::default();
     let mut ready_growth = false;
     // A shortened baseline can use ready workers but cannot justify
     // opening the next set of connections before measuring the gain.
@@ -1922,6 +1932,7 @@ pub fn run_with_interval<S: WorkSource>(
             break;
         }
         if gate.resource_limit() < policy.max {
+            local = Default::default();
             short_ssh_probe = false;
             active = gate.active().min(gate.resource_limit());
             policy = Policy {
@@ -1947,6 +1958,7 @@ pub fn run_with_interval<S: WorkSource>(
         let restore_batch = batch_start > requested;
         let requested = requested.max(batch_start);
         if requested > active {
+            local = Default::default();
             short_ssh_probe = false;
             policy = Policy {
                 // Resumable SSH data also requests this reset after a limited
@@ -1985,6 +1997,10 @@ pub fn run_with_interval<S: WorkSource>(
             continue;
         }
 
+        if let Some(reason) = local.poll(&mut policy, &gate, sched.as_ref(), Instant::now()) {
+            trace.transition(&policy, reason);
+        }
+
         // A proposed candidate is part of plan.connect, even if it wasn't
         // prepared. Check the tail before opening connections for it. A
         // rollback (Hold) always bypasses probe admission.
@@ -1993,6 +2009,22 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
             immediate && gate.ready_through(policy.n),
         );
+        let required = if local.last_comparison(&policy) {
+            let work = sched.tuning_work(policy.n, 0, FILE_CREDIT);
+            if work.queued_files + work.unread_batch_files >= 6 * policy.n {
+                // Leave two delivery windows and setup for the comparison.
+                required.min(activity_for_samples(
+                    observations.last_rate,
+                    policy.n,
+                    sample,
+                    2.3,
+                ))
+            } else {
+                required
+            }
+        } else {
+            required
+        };
         if policy.n != active
             && matches!(policy.state, State::Explore { .. })
             && !trace.enough_work_for(sched.as_ref(), policy.n, required)
@@ -2017,15 +2049,22 @@ pub fn run_with_interval<S: WorkSource>(
                         .last_rate
                         .map_or(0, |rate| (rate * lead.as_secs_f64()).ceil() as u64),
                 );
-        let plan = policy.connection_plan(
-            &observations.evidence,
-            sample,
-            observations.start.elapsed(),
-            lead,
-            !short_ssh_probe
-                && gate.ready_through(active)
-                && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT),
-        );
+        let plan = if local.preparing() {
+            ConnectionPlan {
+                connect: 2 * active,
+                keep: usize::MAX,
+            }
+        } else {
+            policy.connection_plan(
+                &observations.evidence,
+                sample,
+                observations.start.elapsed(),
+                lead,
+                !short_ssh_probe
+                    && gate.ready_through(active)
+                    && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT),
+            )
+        };
         gate.prepare(plan);
         if sched.needs_worker_capacity() {
             let warming = gate.begin_warming(plan.connect);
@@ -2040,10 +2079,23 @@ pub fn run_with_interval<S: WorkSource>(
             }
         }
 
+        let local_trial = local.preparing();
+        if local_trial && !local.ready(&mut policy, &gate, sched.as_ref(), Instant::now()) {
+            if gate.permanent_failure_through(active) {
+                sched.abort();
+                break;
+            }
+            if !local.preparing() {
+                gate.clear_failed_from(active);
+                trace.transition(&policy, "local_trial_cancelled");
+            }
+            continue;
+        }
+
         // Apply reductions immediately. An increase leaves the current set
         // active while its candidate workers connect in the background.
         if policy.n != active {
-            if policy.n > active {
+            if policy.n > active && !local_trial {
                 for id in gate.begin_warming(policy.n) {
                     spawn(id);
                 }
@@ -2063,7 +2115,7 @@ pub fn run_with_interval<S: WorkSource>(
                     continue;
                 }
             }
-            if policy.n < active || gate.ready_through(policy.n) {
+            if local_trial || policy.n < active || gate.ready_through(policy.n) {
                 let reason = if policy.n < active {
                     "decrease_activated"
                 } else {
@@ -2108,6 +2160,7 @@ pub fn run_with_interval<S: WorkSource>(
                     && score.seconds < sample.as_secs_f64();
                 let accelerate =
                     congestion.is_none() && (short_ssh_probe || policy.strong_ssh_gain(score.rate));
+                local.before_score(&mut policy);
                 trace.observe_with_congestion(
                     &mut policy,
                     score.rate,

@@ -251,6 +251,9 @@ impl Worker {
             }
             // A prepared connection has sent its helper configuration before
             // the tuner can activate it or use its setup time as a forecast.
+            if let Some(worker) = self.sched.local_batches().and_then(|b| b.worker(self.id)) {
+                self.src.track_local_reads(worker);
+            }
             self.gate.mark_ready(self.id);
             // The control may already be sending. Whichever finishes last,
             // this setup or Prepare, can now request the optional channel.
@@ -1120,6 +1123,10 @@ impl Worker {
             self.settle_publications(true)?;
         }
         let early = self.dst.track_small_batches(self.progress.clone())?;
+        let worker = self.sched.local_batches().and_then(|b| b.worker(self.id));
+        if let (Some(scope), Some(worker)) = (&early, &worker) {
+            scope.track_worker(worker.clone());
+        }
         let window = if self.compact_windows {
             2
         } else {
@@ -1321,6 +1328,11 @@ impl Worker {
                     });
                     sent.push(idx);
                 }
+                if puts.len() != count {
+                    if let Some(worker) = &worker {
+                        worker.invalidate();
+                    }
+                }
                 if !puts.is_empty() {
                     if self.opts.same_host {
                         if self.bwlimit.is_some() {
@@ -1376,7 +1388,13 @@ impl Worker {
             }
             Ok(())
         })();
-        result.and(source_end).and(destination_end)
+        let result = result.and(source_end).and(destination_end);
+        if result.is_err() || early.is_none() {
+            if let Some(worker) = worker {
+                worker.invalidate();
+            }
+        }
+        result
     }
 
     pub(super) fn minimum_download_buffers(&self) -> bool {

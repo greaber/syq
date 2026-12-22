@@ -205,6 +205,10 @@ impl Conn for LocalConn {
     fn reuse_read_buffer(&mut self, buffer: Vec<u8>) {
         self.ops.reuse_read_buffer(buffer);
     }
+    fn track_local_reads(&mut self, worker: std::sync::Arc<syq_tune::BatchWorker>) {
+        self.ops.batch_worker = Some(worker);
+    }
+
     fn release_read_buffer(&mut self) {
         self.ops.release_read_buffer();
     }

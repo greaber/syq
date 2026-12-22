@@ -17,6 +17,7 @@ pub(crate) struct BatchReceipts {
     active: Mutex<Option<Active>>,
 }
 struct Active {
+    worker: Option<Arc<syq_tune::BatchWorker>>,
     progress: Arc<Progress>,
     next_initial: bool,
     pending: VecDeque<(Vec<u64>, bool)>,
@@ -34,6 +35,7 @@ impl BatchReceipts {
         let mut active = self.active.lock().unwrap();
         anyhow::ensure!(active.is_none(), "batch progress already active");
         *active = Some(Active {
+            worker: None,
             progress,
             next_initial: false,
             pending: VecDeque::new(),
@@ -53,6 +55,9 @@ impl BatchReceipts {
                 anyhow::bail!("only batch writes are valid while batch progress is active");
             };
             // Register before writing: a fast helper may reply before send returns.
+            if let Some(worker) = &active.worker {
+                worker.issued(puts.len());
+            }
             let sizes = puts.iter().map(|put| put.data.len() as u64).collect();
             active
                 .pending
@@ -89,6 +94,13 @@ impl BatchReceipts {
             // which reports the error. They do not earn any progress credit.
             _ => (0, 0),
         };
+        if let Some(worker) = &active.worker {
+            if credit.1 == sizes.len() as u64 {
+                worker.published(sizes.len());
+            } else {
+                worker.invalidate();
+            }
+        }
         active
             .progress
             .credit_small_batch(credit.0, credit.1, initial);
@@ -107,6 +119,16 @@ fn totals(sizes: &[u64], success: impl Iterator<Item = bool>) -> (u64, u64) {
         })
 }
 impl BatchProgress {
+    pub(crate) fn track_worker(&self, worker: Arc<syq_tune::BatchWorker>) {
+        self.0
+            .active
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("active batch")
+            .worker = Some(worker);
+    }
+
     pub(crate) fn mark_next_initial(&self) {
         let mut active = self.0.active.lock().unwrap();
         active
@@ -144,6 +166,11 @@ impl Drop for BatchProgress {
     fn drop(&mut self) {
         self.0.enabled.store(false, Release);
         if let Some(active) = self.0.active.lock().unwrap().take() {
+            if !active.received.is_empty() || !active.pending.is_empty() {
+                if let Some(worker) = active.worker {
+                    worker.invalidate();
+                }
+            }
             let (bytes, files) = active
                 .received
                 .iter()

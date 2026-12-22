@@ -50,6 +50,10 @@ impl WorkSource for Sched {
         Sched::take_worker_count_request(self)
     }
 
+    fn local_batches(&self) -> Option<&syq_tune::LocalBatches> {
+        Sched::local_batches(self)
+    }
+
     fn take_batch_start(&self, active: usize) -> usize {
         Sched::take_batch_start(self, active)
     }
@@ -248,6 +252,70 @@ mod integration_tests {
         });
         assert_eq!(policy.history, [1, 6]);
         assert_eq!(gate.active(), 6);
+    }
+
+    #[test]
+    fn slow_local_readers_can_try_more_workers_before_the_first_reply() {
+        struct Reading {
+            sched: Arc<Sched>,
+            samples: AtomicUsize,
+        }
+        impl Meter for Reading {
+            fn bytes(&self) -> u64 {
+                0
+            }
+            fn files(&self) -> u64 {
+                0
+            }
+            fn set_active(&self, n: usize) {
+                if n > 4 {
+                    self.sched.abort();
+                }
+            }
+            fn take_tuning_sample(&self) -> ((u64, u64), bool) {
+                if self.samples.fetch_add(1, Relaxed) > 8 {
+                    self.sched.abort();
+                }
+                for id in 0..4 {
+                    let worker = self.sched.local_batches().unwrap().worker(id).unwrap();
+                    for _ in 0..4 {
+                        worker.read();
+                    }
+                }
+                ((0, 0), false)
+            }
+        }
+        let sched = Arc::new(Sched::new(64, 128));
+        for index in 0..512 {
+            sched.push_file(crate::sched::tests::test_job(
+                format!("file{index}").as_bytes(),
+                4096,
+            ));
+        }
+        sched.set_batch_start(4);
+        sched.scan_done();
+        let batches = sched.local_batches().unwrap();
+        batches.mark_slow();
+        let gate = Gate::new(4);
+        for id in 0..4 {
+            gate.mark_ready(id);
+        }
+        let policy = run_with_interval(
+            Policy::new(4, 1, 16).with_transport(TransportProfile::Local),
+            gate.clone(),
+            sched.clone(),
+            Arc::new(Reading {
+                sched: sched.clone(),
+                samples: AtomicUsize::new(0),
+            }),
+            |id| {
+                batches.worker(id).unwrap();
+                gate.mark_ready(id);
+            },
+            Duration::from_millis(2500),
+        );
+        assert_eq!(policy.history, [4, 8]);
+        assert!(!policy.measured());
     }
 
     #[test]

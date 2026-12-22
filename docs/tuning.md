@@ -124,6 +124,12 @@ workers active on downloads and can adjust the count on uploads.
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
 history off, set `SYQ_TUNING_CACHE` to an empty value.
 
+When you update many small files on the same machine, syq can try more
+workers if several workers are making slow progress reading files in
+parallel. It checks how much the extra workers read and how many files
+they finish. This can use more CPU and memory, even if the storage is
+already at full speed.
+
 When data travels over SSH, several workers can share a login during one
 copy. On a high-latency connection, automatic tuning can use one login
 for a small update in either direction and start fewer workers when only

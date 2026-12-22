@@ -1,0 +1,244 @@
+use super::*;
+use crate::{TransportProfile, TuningWork};
+
+struct Queue {
+    batches: LocalBatches,
+    files: usize,
+    aborted: bool,
+}
+
+impl WorkSource for Queue {
+    fn local_batches(&self) -> Option<&LocalBatches> {
+        Some(&self.batches)
+    }
+
+    fn tuning_work(&self, workers: usize, minimum_activity: u64, _: u64) -> TuningWork {
+        TuningWork {
+            workers,
+            scan_done: true,
+            parallel: self.files >= workers,
+            queued_files: self.files / 2,
+            unread_batch_files: self.files - self.files / 2,
+            work_units: self.files,
+            activity: 0,
+            minimum_activity,
+            remaining_bytes: 0,
+            unread_batch_bytes: 0,
+            minimum_split: 0,
+            sufficient: false,
+        }
+    }
+    fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+        unreachable!()
+    }
+    fn wait_for_tuning(&self, _: Duration) {
+        unreachable!()
+    }
+    fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+    fn finished(&self) -> bool {
+        false
+    }
+    fn take_worker_count_request(&self) -> usize {
+        0
+    }
+    fn needs_worker_capacity(&self) -> bool {
+        true
+    }
+    fn abort(&self) {
+        unreachable!()
+    }
+}
+
+struct Copy {
+    gate: Arc<Gate>,
+    work: Queue,
+    growth: Growth,
+    policy: Policy,
+    at: Instant,
+}
+
+impl Copy {
+    fn new() -> Self {
+        let work = Queue {
+            batches: LocalBatches::new(32),
+            files: 4000,
+            aborted: false,
+        };
+        let gate = Gate::new(4);
+        for id in 0..4 {
+            work.batches.worker(id).unwrap();
+            gate.mark_ready(id);
+        }
+        let mut copy = Self {
+            gate,
+            work,
+            policy: Policy::new(4, 1, 32).with_transport(TransportProfile::Local),
+            growth: Growth::default(),
+            at: Instant::now(),
+        };
+        copy.poll();
+        copy
+    }
+
+    fn poll(&mut self) -> Option<&'static str> {
+        self.growth
+            .poll(&mut self.policy, &self.gate, &self.work, self.at)
+    }
+
+    fn window(&mut self, reads: usize, writes: usize) -> Option<&'static str> {
+        for id in 0..self.policy.active() {
+            let w = self.work.batches.worker(id).unwrap();
+            for _ in 0..reads {
+                w.read();
+            }
+            w.issued(writes);
+            w.published(writes);
+        }
+        self.at += CONFIRM;
+        self.poll()
+    }
+
+    fn propose(&mut self) {
+        self.work.batches.mark_slow();
+        assert_eq!(self.window(10, 0), Some("local_read_trial"));
+        assert!(!self.ready());
+        assert_eq!(self.policy.n, 4);
+        self.connect();
+    }
+
+    fn connect(&self) {
+        for id in self.gate.begin_warming(2 * self.policy.active()) {
+            self.work.batches.worker(id).unwrap();
+            self.gate.mark_ready(id);
+        }
+    }
+
+    fn ready(&mut self) -> bool {
+        self.growth
+            .ready(&mut self.policy, &self.gate, &self.work, self.at)
+    }
+
+    fn activate(&mut self) {
+        assert!(self.ready());
+        self.gate.set_active(self.policy.n);
+        self.policy.activated();
+    }
+}
+
+#[test]
+fn busy_reads_need_the_local_detector_and_a_coarse_start() {
+    let mut copy = Copy::new();
+    let mut other = Copy::new();
+    other.propose();
+    assert_eq!(copy.window(10, 0), None);
+    assert!(!copy.growth.preparing());
+    for policy in [
+        Policy::refine(4, 1, 32).with_transport(TransportProfile::Local),
+        Policy::new(4, 1, 32).with_transport(TransportProfile::Ssh),
+        Policy::new(4, 1, 4).with_transport(TransportProfile::Local),
+    ] {
+        let mut copy = Copy::new();
+        copy.policy = policy;
+        copy.work.batches.mark_slow();
+        assert_eq!(copy.window(10, 0), None);
+        assert!(!copy.growth.preparing());
+    }
+}
+
+#[test]
+fn recheck_work_readiness_and_limits_before_activation() {
+    for case in ["tail", "failed", "timeout", "ceiling", "retry", "cancel"] {
+        let mut copy = Copy::new();
+        copy.propose();
+        match case {
+            "tail" => copy.work.files = 79, // 40 files/s needs two seconds.
+            "cancel" => copy.work.aborted = true,
+            "failed" => copy.gate.mark_failed(7),
+            "timeout" => copy.at += SETUP_TIMEOUT + TRIAL,
+            "ceiling" => {
+                copy.gate.limit_resources(6);
+            }
+            "retry" => copy.work.batches.worker(1).unwrap().invalidate(),
+            _ => unreachable!(),
+        }
+        assert!(!copy.ready(), "{case}");
+        assert!(!copy.growth.preparing());
+        assert_eq!(copy.policy.history, [4]);
+    }
+}
+
+#[test]
+fn late_original_deliveries_cannot_confirm_growth() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    for _ in 0..2 {
+        for id in 0..4 {
+            let worker = copy.work.batches.worker(id).unwrap();
+            worker.issued(20);
+            worker.published(20);
+        }
+        copy.window(10, 0);
+        assert!(!copy.growth.preparing());
+    }
+    assert_eq!(copy.policy.n, 4);
+}
+
+#[test]
+fn retreat_immediately_on_collapse_and_recheck_a_smaller_loss() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    assert_eq!(copy.window(2, 2), Some("local_read_retreat"));
+    assert_eq!(copy.policy.n, 4);
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    assert_eq!(copy.window(4, 4), None);
+    assert_eq!(copy.window(4, 4), Some("local_read_retreat"));
+    assert_eq!(copy.policy.n, 4);
+}
+
+#[test]
+fn a_modest_gain_can_reopen_once_when_the_source_accelerates() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    // 44/s at eight workers after 40/s at four.
+    for _ in 0..2 {
+        for id in 0..4 {
+            copy.work.batches.worker(id).unwrap().read();
+        }
+        copy.window(5, 5);
+    }
+    assert!(matches!(copy.policy.state, State::Hold));
+    assert_eq!(copy.window(5, 50), None);
+    assert_eq!(copy.window(9, 9), Some("local_reads_recovered"));
+    copy.connect();
+    copy.activate();
+    assert_eq!(copy.window(5, 5), None);
+    assert_eq!(copy.window(5, 5), Some("local_read_hold"));
+    assert_eq!(copy.window(10, 10), None);
+    assert!(!copy.growth.preparing());
+}
+
+#[test]
+fn leave_a_long_final_comparison_to_delivery_and_keep_the_confirmed_count() {
+    let mut copy = Copy::new();
+    copy.propose();
+    copy.activate();
+    assert_eq!(copy.window(10, 10), Some("local_read_trial"));
+    copy.connect();
+    copy.activate();
+    assert_eq!(copy.window(10, 10), None);
+    assert!(!copy.growth.preparing());
+    assert!(!copy.policy.measured());
+    assert_eq!(copy.policy.observe(100.0), 32);
+    assert!(copy.growth.last_comparison(&copy.policy));
+    copy.policy.activated();
+    copy.growth.before_score(&mut copy.policy);
+    assert_eq!(copy.policy.observe(30.0), 16);
+    assert!(copy.policy.measured());
+}

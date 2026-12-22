@@ -2466,10 +2466,15 @@ impl FsOps {
     }
 
     fn read_small_batch(&mut self, reads: &[SmallRead]) -> Result<Response> {
-        let blocks = self.read_small_sources(reads, |_, _, data, hash| SmallBlock {
-            source: None,
-            data,
-            hash,
+        let blocks = self.read_small_sources(reads, |ops, _, data, hash| {
+            if let Some(worker) = &ops.batch_worker {
+                worker.read();
+            }
+            SmallBlock {
+                source: None,
+                data,
+                hash,
+            }
         })?;
         Ok(Response::SmallBlocks(blocks))
     }

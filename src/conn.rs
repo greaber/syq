@@ -88,6 +88,8 @@ pub trait Conn: Send {
     fn reuse_read_buffer(&mut self, _buffer: Vec<u8>) {}
     /// Release the shared read buffer once range reads pause.
     fn release_read_buffer(&mut self) {}
+    /// Only a synchronous local source can report files inside a batch.
+    fn track_local_reads(&mut self, _worker: std::sync::Arc<syq_tune::BatchWorker>) {}
     fn recv(&mut self) -> Result<Response>;
     /// Arrival timestamp excludes time a reply spent queued behind other
     /// worker operations. Used to time payload-free write acknowledgments.
