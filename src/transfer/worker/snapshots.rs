@@ -6,14 +6,15 @@
 use super::*;
 use crate::transfer::publication::{source_recheck_reply, source_recheck_request};
 
-/// Until settled, each file is an ordinary probe. A connection failure
-/// returns exactly those probes, including misses still waiting for a read.
+/// A lost connection must preserve both a rejected donor and a prepared
+/// receiver stage. Only unselected files can start over at lookup.
 enum Probe {
     Lookup,
     Shared((u64, u64)),
     Ready,
     Copy,
     CopyAlone,
+    Prepared(u64),
     Alone,
     Settled,
 }
@@ -65,6 +66,9 @@ impl Worker {
             .min(crate::fsops::FD_CACHE_MAX)
             .min(self.fast_batch_files)
             .min(self.opts.tuning.pipeline_depth.unwrap_or(usize::MAX));
+        if window < 2 {
+            return self.handle_file(idx).or_else(|e| self.file_error(idx, e));
+        }
         let budget = self
             .opts
             .tuning
@@ -81,16 +85,25 @@ impl Worker {
                 self.sched.return_unstarted(Item::File(i));
             }
         }
-        if window < 2 {
-            return self.handle_file(idx).or_else(|e| self.file_error(idx, e));
-        }
-
         let result = self
             .check_snapshots(&mut files)
             .and_then(|()| self.copy_misses(&mut files));
         for (i, probe) in files {
-            if !matches!(probe, Probe::Settled) {
-                self.sched.requeue_probed(i);
+            match probe {
+                Probe::Settled => {}
+                Probe::Prepared(size) => {
+                    // The receiver already owns the stage. Retry the same
+                    // single block, as for an interrupted individual read.
+                    let range = self.sched.ranges_ready(i, vec![(0, size)]).unwrap();
+                    self.sched.retry_range(&range, 0);
+                }
+                Probe::Shared(_) | Probe::Ready | Probe::Copy | Probe::CopyAlone => {
+                    // A worker can retire between selection and Prepare.
+                    // Never let its replacement select a different donor.
+                    self.sched.jobs.lock().unwrap()[i].compare_per_file = true;
+                    self.sched.requeue_probed(i);
+                }
+                Probe::Lookup | Probe::Alone => self.sched.requeue_probed(i),
             }
         }
         result
@@ -101,10 +114,21 @@ impl Worker {
         // Reuse those three slots. Do not prepare another group until the
         // receiver has answered every Finalize for this one.
         const STAGES: usize = crate::transfer::publication::DEFERRED_PUBLICATIONS + 1;
+        // A whole block cannot be split or stolen on a reconnect.
+        let block = self
+            .sched
+            .block
+            .min(self.transfer_block())
+            .min(COMPACT_PATCH_BYTES);
         let mut copies: Vec<_> = files
             .iter_mut()
             .filter(|(_, p)| matches!(p, Probe::Copy))
             .collect();
+        // A single miss can overlap its publication with subsequent work
+        // on the ordinary path. Only drain before a group of reads.
+        if copies.len() % STAGES == 1 {
+            copies.pop().unwrap().1 = Probe::CopyAlone;
+        }
         if !copies.is_empty() {
             self.settle_publications(true)?;
         }
@@ -116,9 +140,7 @@ impl Worker {
                 }
                 let job = self.job(*idx);
                 let size = job.entry.size;
-                if size == 0
-                    || size > self.transfer_block().min(COMPACT_PATCH_BYTES)
-                    || self.opts.ssh_channels.split_download.load(Relaxed)
+                if size == 0 || size > block || self.opts.ssh_channels.split_download.load(Relaxed)
                 {
                     *probe = Probe::CopyAlone;
                     continue;
@@ -128,7 +150,7 @@ impl Worker {
                         *probe = Probe::CopyAlone;
                         continue;
                     }
-                    Ok(_) => {}
+                    Ok(_) => *probe = Probe::Prepared(size),
                     Err(error) => {
                         self.snapshot_error(*idx, error)?;
                         *probe = Probe::Settled;
@@ -235,6 +257,9 @@ impl Worker {
             if !deferred || self.sched.is_aborted() || !self.gate.allowed(self.id) {
                 return Ok(());
             }
+            // A wait for a shared donor can span many round trips. Finish
+            // earlier publications before waiting, between donor groups.
+            self.settle_publications(true)?;
             first = true;
         }
     }

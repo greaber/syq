@@ -1820,7 +1820,7 @@ pub enum SnapshotReply {
     },
     /// Try this file individually once the other candidates have settled.
     TryAlone,
-    /// Recheck this multiply linked donor after reserving its identity.
+    /// Recheck this potentially shared donor after reserving its identity.
     Shared((u64, u64)),
 }
 

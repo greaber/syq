@@ -685,6 +685,73 @@ fn snapshot_pull_replaced_exact_source_fails_only_that_miss() {
 }
 
 #[test]
+fn snapshot_pull_coordinates_a_single_name_reachable_from_two_snapshot_roots() {
+    let tree = Tmp::new();
+    fixture(&tree, "old/nested/item", b"good");
+    fixture(&tree, "src/item", b"good");
+    fixture(&tree, "src/nested/item", b"good");
+    let output = ssh_pull_command(&tree, "--link-dest=old/nested")
+        .arg("--link-dest=old")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst", "--performance-tuning=workers=1"])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    for name in ["dst/item", "dst/nested/item"] {
+        assert_eq!(inode(&tree, name), inode(&tree, "old/nested/item"));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_reconnect_cannot_reselect_a_rejected_donor() {
+    for lost in ["1", "2"] {
+        let tree = Tmp::new();
+        let names = ["a", "b", "c", "d"];
+        for name in names {
+            fixture(&tree, &format!("old/{name}"), b"good");
+            fixture(&tree, &format!("src/{name}"), b"good");
+        }
+        let ready = tree.path("ready");
+        let go = tree.path("continue");
+        let drop = tree.path("dropped");
+        let mut child = ssh_pull_command(&tree, "--link-dest=old")
+            .arg("--srcs-in")
+            .arg(tree.path("src"))
+            .args(["--into", "dst", "--performance-tuning=workers=1"])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
+            .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", lost)
+            .env("SYQ_TEST_DROP_MARKER", &drop)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "held donors before reconnect");
+        for name in names {
+            fs::remove_file(tree.path(&format!("old/{name}"))).unwrap();
+            fixture(&tree, &format!("old/{name}"), b"evil");
+        }
+        release_confinement_barrier(&go);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        assert!(drop.exists(), "{output:?}");
+        for name in names {
+            let dst = format!("dst/{name}");
+            let donor = format!("old/{name}");
+            assert_eq!(read(&tree.path(&dst)), b"good", "{dst}, lost reply {lost}");
+            assert_eq!(read(&tree.path(&donor)), b"evil");
+            assert_ne!(inode(&tree, &dst), inode(&tree, &donor));
+        }
+        assert!(partial_files(&tree.path("dst")).is_empty());
+    }
+}
+
+#[test]
 fn snapshot_pull_coordinates_aliases_between_workers() {
     let tree = Tmp::new();
     fixture(&tree, "old/basis", b"good");

@@ -258,6 +258,10 @@ impl FsOps {
             self.make_cache_room();
         }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
+        // With overlapping snapshot roots even a single name can be
+        // reached by two different relative paths.
+        let reserve_from_nlink =
+            (ahead && reserved.is_none()).then_some(if snapshots.roots.len() > 1 { 1 } else { 2 });
         // Notices for directories passed over, raised only if no later one
         // gives the link.
         let mut passed_over = 0;
@@ -272,7 +276,7 @@ impl FsOps {
                     &mut file,
                     plan,
                     &mut passed_over,
-                    ahead && reserved.is_none(),
+                    reserve_from_nlink,
                 ) {
                     Ok(Some(Candidate::Shared(key))) => {
                         return Ok(Response::Snapshot(SnapshotReply::Shared(key)));
@@ -319,7 +323,7 @@ impl FsOps {
         file: &mut File,
         plan: &SnapshotPlan,
         passed_over: &mut u8,
-        discover_shared: bool,
+        reserve_from_nlink: Option<u64>,
     ) -> Result<Option<Candidate>> {
         let metadata = file.metadata()?;
         let before = root_metadata_from_std(&metadata)?;
@@ -381,7 +385,7 @@ impl FsOps {
         // A peer may already have linked the same inode while we inspected
         // its metadata. This is only discovery. Repeat the entire lookup and
         // both metadata checks under the reservation before holding a donor.
-        if discover_shared && before.nlink > 1 {
+        if reserve_from_nlink.is_some_and(|minimum| before.nlink >= minimum) {
             return Ok(Some(Candidate::Shared((before.dev, before.ino))));
         }
         let after = root_metadata_from_std(&file.metadata()?)?;

@@ -2207,6 +2207,11 @@ impl Worker {
         let plan = match planned {
             Ok(plan) => plan,
             Err(e) => {
+                if snapshot_checked && self.transport_dead() {
+                    // This individual copy already rejected its donor. Keep
+                    // that decision if Prepare itself lost its reply.
+                    self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
+                }
                 if self.end_failed_probe(idx, &e) {
                     return Ok(());
                 }
