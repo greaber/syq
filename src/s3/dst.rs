@@ -81,7 +81,8 @@ async fn tick(sim: &mut Sim) {
 
 async fn service(sim: &mut Sim) {
     let ceiling = 8 + sim.rng.below(12) as usize;
-    let budget = Arc::new(Budget::new(None, Some(ceiling)));
+    let retries = 1 + sim.rng.below(5) as u32;
+    let budget = Arc::new(Budget::new(None, Some(ceiling)).retries(retries));
     budget.configure(ceiling, ceiling, false);
     assert_eq!(budget.capacity(), ceiling);
     let outage = Outage::default();
@@ -98,7 +99,6 @@ async fn service(sim: &mut Sim) {
     let mut lowest = before;
     for exhaust in [true, false] {
         let permit = held.pop().unwrap();
-        let retries = 1 + sim.rng.below(5) as u32;
         let failures = if exhaust {
             retries + 1
         } else {

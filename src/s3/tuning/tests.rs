@@ -336,6 +336,77 @@ async fn early_turns_are_counted_while_most_requests_are_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_waiting_request_is_sent_once_the_service_counts_as_down() {
+    let budget = new_budget(None, None);
+    budget.configure(4, 4096, false);
+    let long = budget.acquire().await;
+    let (first, second) = (budget.acquire().await, budget.acquire().await);
+    // After refusals that took half a minute, a quiet round lasts a minute.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    answer(&first, 503);
+    answer(&second, 503);
+    let first = back_off(first, Duration::from_secs(1));
+    let second = back_off(second, Duration::from_secs(5));
+    let first = first.await.unwrap();
+    answer(&first, 200);
+    drop(first);
+    let start = Instant::now();
+    drop(second.await.unwrap());
+    // The long request takes the only slot, but nothing else is accepted.
+    let waited = start.elapsed().as_secs_f64();
+    assert!((10.0..10.1).contains(&waited), "{waited}");
+    drop(long);
+}
+
+/// While nothing is in flight, the clock looks only when the service would
+/// count as down.
+#[tokio::test(start_paused = true)]
+async fn a_long_request_after_a_break_counts_as_accepted_soon() {
+    let budget = new_budget(None, None);
+    budget.configure(4, 4096, false);
+    let (refused, accepted) = (budget.acquire().await, budget.acquire().await);
+    answer(&refused, 503);
+    answer(&accepted, 200);
+    drop((refused, accepted));
+    assert_eq!(budget.limit(), 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let long = budget.acquire().await;
+    let start = Instant::now();
+    // Three quiet rounds show that one is fine, and try another.
+    drop(budget.acquire().await);
+    let waited = start.elapsed().as_secs_f64();
+    assert!((1.0..4.0).contains(&waited), "{waited}");
+    drop(long);
+}
+
+/// A request that waits for a place within a shared ceiling is not in flight.
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_shared_ceiling_does_not_count_as_accepted() {
+    let shared = Arc::new(tokio::sync::Semaphore::new(1));
+    let (a, b) = (new_budget(None, Some(2)), new_budget(None, Some(2)));
+    a.share(shared.clone());
+    b.share(shared.clone());
+    let refused = a.acquire().await;
+    let start = Instant::now();
+    answer(&refused, 503);
+    let long = b.acquire().await;
+    let refused = back_off(refused, Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert!(!refused.is_finished());
+    let accepted = |budget: &Budget| {
+        let state = budget.state.lock().unwrap();
+        let pressure = state.pressure.as_ref();
+        pressure.is_none_or(|p| p.accepting(start, 1, Instant::now()))
+    };
+    assert!(!accepted(&a));
+    drop(long);
+    let request = refused.await.unwrap();
+    answer(&request, 200);
+    drop(request);
+    assert!(accepted(&a));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_service_that_names_the_time_to_wait_is_obeyed() {
     let budget = new_budget(None, None);
     budget.configure(2, 4096, false);
@@ -632,6 +703,12 @@ async fn scattered_refusals_do_not_slow_a_copy_down() {
         assert_eq!(copied.failed, 0);
         assert!(copied.seconds < 3.0 * healthy.seconds, "{copied:?}");
     }
+    // So do as many refusals as acceptances, from 32 requests at a time.
+    for count in [3, 2] {
+        let copied = copy(12_000, 32, ROUND_TRIP, Limit::OneIn(count)).await;
+        let best = 12_000.0 / 32.0 * 0.025 * count as f64 / (count - 1) as f64;
+        assert!(copied.most < 2.0 * best, "{copied:?}, best {best}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -663,11 +740,20 @@ async fn long_requests_do_not_hold_the_limit_down_after_an_outage() {
 /// others were accepted.
 #[tokio::test(start_paused = true)]
 async fn a_last_attempt_waits_out_its_backoff() {
-    for (retries, before) in [(1, &[503][..]), (2, &[500, 503]), (2, &[503, 503])] {
+    for (retries, before) in [
+        (1, &[503][..]),
+        (2, &[500, 503]),
+        (2, &[503, 503]),
+        // An answer that broke off.
+        (2, &[200, 503]),
+    ] {
         let budget = Arc::new(Budget::new(None, None).retries(retries));
         budget.configure(4, 64, false);
         let request = budget.acquire().await;
         for status in before {
+            if request.turn.place.lock().unwrap().accepted {
+                request.back_off(Duration::ZERO).await;
+            }
             answer(&request, *status);
         }
         let start = Instant::now();
@@ -696,8 +782,10 @@ async fn slots_survive_whatever_happens_to_their_requests() {
         let places = 1 + random.below(ceiling as u64) as usize;
         let shared = Arc::new(tokio::sync::Semaphore::new(places));
         let budget = new_budget(None, Some(ceiling));
+        let mut most = ceiling;
         if seed % 2 == 0 {
             budget.share(shared.clone());
+            most = places;
         }
         budget.configure(ceiling, ceiling, false);
         let in_use = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -716,12 +804,14 @@ async fn slots_survive_whatever_happens_to_their_requests() {
                         continue;
                     };
                     loop {
-                        assert!(in_use.fetch_add(1, Relaxed) < ceiling);
+                        assert!(in_use.fetch_add(1, Relaxed) < most);
                         tokio::time::sleep(ms(random.below(2))).await;
                         in_use.fetch_sub(1, Relaxed);
                         match random.below(8) {
                             0..=3 => answer(&permit, 503),
                             4 => answer(&permit, 500),
+                            // It timed out, or the connection broke.
+                            5 => permit.run(async { attempted(None, ms(0)) }).await,
                             _ => {
                                 answer(&permit, 200);
                                 permit.completed(4096);

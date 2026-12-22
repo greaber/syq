@@ -553,8 +553,8 @@ struct State {
     /// Sets the limit from the service's first refusal until it accepts as
     /// many requests as before.
     pressure: Option<Pressure>,
-    /// A task runs `Budget::keep_time`.
-    timed: bool,
+    /// When the task that runs `Budget::keep_time` looks again, if one does.
+    alarm: Option<Instant>,
     /// New requests waiting for a slot.
     new: usize,
     /// Refused requests that will be sent again.
@@ -708,7 +708,7 @@ impl State {
                 Next::Nobody => None,
                 Next::Due => self.due.pop_front(),
                 Next::New if new => None,
-                Next::New | Next::Refused => self.next_refused(now),
+                Next::New | Next::Refused => self.next_refused(active, now),
             };
             let Some(turn) = turn else {
                 if new && matches!(next, Next::New | Next::Refused) {
@@ -725,13 +725,13 @@ impl State {
     /// The first request in line whose backoff has ended, or else the first
     /// that need not wait for that. These are in the order they were refused,
     /// so if the first may not go yet, none may.
-    fn next_refused(&mut self, now: Instant) -> Option<Arc<Turn>> {
+    fn next_refused(&mut self, active: usize, now: Instant) -> Option<Arc<Turn>> {
         if let Some(turn) = self.due.pop_front() {
             return Some(turn);
         }
         let mut place = self.early.front()?.place.lock().unwrap();
         let pressure = self.pressure.as_ref();
-        if pressure.is_some_and(|p| !p.accepting(place.since, self.active, now)) {
+        if pressure.is_some_and(|p| !p.accepting(place.since, active, now)) {
             return None;
         }
         place.skipped += 1;
@@ -741,8 +741,8 @@ impl State {
     /// A request is in flight from now on.
     fn send(&mut self, place: &mut Place, now: Instant) {
         self.advance(now);
-        if let Some(pressure) = self.pressure.as_mut().filter(|_| self.active == 0) {
-            pressure.resumed(now);
+        if let Some(pressure) = &mut self.pressure {
+            pressure.sent(self.active, now);
         }
         self.active += 1;
         place.status = Status::Sent;
@@ -760,8 +760,8 @@ pub(super) struct Budget {
     changed: Notify,
     /// The limit for objects in progress to follow (see `room`).
     room: watch::Sender<usize>,
-    /// Wakes `keep_time` when a pause may have begun.
-    paused: Arc<Notify>,
+    /// Wakes `keep_time` when it should look earlier than it means to.
+    earlier: Arc<Notify>,
     /// How often a request is sent again at most.
     retries: u32,
     /// A ceiling this budget's requests share with another's, as the
@@ -885,10 +885,16 @@ impl Permit {
     /// service refused gives its slot up and waits for its turn.
     pub async fn back_off(&self, delay: Duration) {
         if self.turn.refused() {
-            self.turn.back_off(delay).await;
-        } else {
-            tokio::time::sleep(delay).await;
+            return self.turn.back_off(delay).await;
         }
+        {
+            // An answer that broke off or was not the right one costs a retry
+            // as well.
+            let mut place = self.turn.place.lock().unwrap();
+            let answered = std::mem::take(&mut place.accepted);
+            place.retries = place.retries.saturating_sub(answered.into());
+        }
+        tokio::time::sleep(delay).await;
     }
 }
 impl Drop for Permit {
@@ -915,8 +921,10 @@ impl Turn {
             state.early.retain(|turn| !Arc::ptr_eq(turn, self));
         }
         if place.status != Status::Sent {
+            let now = Instant::now();
             state.refused -= 1;
-            state.send(&mut place, Instant::now());
+            state.send(&mut place, now);
+            self.budget.keep_up(&state, now);
         }
     }
     async fn back_off(self: &Arc<Self>, delay: Duration) {
@@ -969,7 +977,7 @@ impl Budget {
                 old: 0,
                 control,
                 pressure: None,
-                timed: false,
+                alarm: None,
                 new: 0,
                 refused: 0,
                 room: limit,
@@ -978,7 +986,7 @@ impl Budget {
             }),
             changed: Notify::new(),
             room: watch::Sender::new(limit),
-            paused: Default::default(),
+            earlier: Default::default(),
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
         }
@@ -1039,6 +1047,15 @@ impl Budget {
         if state.room != room {
             state.room = room;
             self.room.send_replace(room);
+        }
+        self.keep_up(state, now);
+    }
+    /// Have `keep_time` look earlier than it means to, if it should.
+    fn keep_up(&self, state: &State, now: Instant) {
+        if let (Some(pressure), Some(alarm)) = (&state.pressure, state.alarm) {
+            if pressure.alarm(now) < alarm {
+                self.earlier.notify_one();
+            }
         }
     }
     pub fn limit(&self) -> usize {
@@ -1108,6 +1125,7 @@ impl Budget {
                         shared: None,
                     };
                     state.send(&mut place, now);
+                    self.keep_up(&state, now);
                     break place;
                 }
                 if waiting.is_none() {
@@ -1162,10 +1180,9 @@ impl Budget {
         place.since = now;
         drop(place);
         self.publish(&mut state, before, now);
-        if !std::mem::replace(&mut state.timed, true) {
-            tokio::spawn(Self::keep_time(Arc::downgrade(self), self.paused.clone()));
-        } else if state.active == 0 {
-            self.paused.notify_one();
+        if state.alarm.is_none() {
+            state.alarm = Some(now);
+            tokio::spawn(Self::keep_time(Arc::downgrade(self), self.earlier.clone()));
         }
     }
     /// Put a refused request in line for a slot, once its backoff ended or
@@ -1199,9 +1216,6 @@ impl Budget {
             if place.accepted {
                 state.answered(false, &place, now);
             }
-            if state.active == 0 && state.pressure.is_some() {
-                self.paused.notify_one();
-            }
             state.finished(now, place.since, bytes);
         } else {
             // It was refused for the last time.
@@ -1217,11 +1231,11 @@ impl Budget {
     }
     /// End pauses and quiet rounds, which no answer does, for as long as the
     /// service refuses requests.
-    async fn keep_time(budget: std::sync::Weak<Self>, paused: Arc<Notify>) {
+    async fn keep_time(budget: std::sync::Weak<Self>, earlier: Arc<Notify>) {
         while let Some(at) = budget.upgrade().and_then(|budget| budget.tick()) {
             tokio::select! {
                 () = tokio::time::sleep_until(at) => {}
-                () = paused.notified() => {}
+                () = earlier.notified() => {}
             }
         }
     }
@@ -1229,14 +1243,18 @@ impl Budget {
     fn tick(&self) -> Option<Instant> {
         let mut state = self.state.lock().unwrap();
         let (now, before, active) = (Instant::now(), state.limit, state.active);
-        if let Some(pressure) = &mut state.pressure {
-            let change = pressure.tick(active, now);
-            state.apply(change, now);
+        // Requests may be waiting for a place within a shared ceiling that is
+        // full, rather than for an answer. More of them would not help then.
+        let full = |shared: &Arc<tokio::sync::Semaphore>| shared.available_permits() == 0;
+        if !self.shared.get().is_some_and(full) {
+            if let Some(pressure) = &mut state.pressure {
+                let change = pressure.tick(active, now);
+                state.apply(change, now);
+            }
         }
         self.publish(&mut state, before, now);
-        let alarm = state.pressure.as_ref().map(|pressure| pressure.alarm(now));
-        state.timed = alarm.is_some();
-        alarm
+        state.alarm = state.pressure.as_ref().map(|pressure| pressure.alarm(now));
+        state.alarm
     }
 }
 
