@@ -1017,3 +1017,62 @@ async fn get_small_and_remote_hash_verify_etag_without_if_match_and_retry_stalls
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_compared_download_holds_its_request_slot_while_paced() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let root = Arc::new(Root::open(dir.path()).unwrap());
+    let path = RelativePath::new(b"destination").unwrap();
+    let mut engine = super::buffer_tests::planning_engine(&["--performance-tuning=s3-requests=1"]);
+    engine.bandwidth = Some(crate::bwlimit::BandwidthLimit::new(1));
+    let engine = Arc::new(engine);
+    let metadata = Metadata {
+        kind: crate::s3::client::ObjectKind::File,
+        mode: 0o644,
+        uid: unsafe { libc::geteuid() },
+        gid: unsafe { libc::getegid() },
+        mtime: 10,
+        nsec: 0,
+        hash: None,
+        hash_algorithm: HashAlgorithm::Blake3,
+    };
+    let object = Object {
+        key: "object".into(),
+        size: 12,
+        etag: "selected".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: metadata.mtime,
+    };
+    let body = ComparedBody {
+        bytes: b"target-bytes".to_vec(),
+        _space: engine.comparison_space(object.size, true).unwrap(),
+    };
+    let mut permit = engine.tuning.requests.acquire().await;
+    permit.completed(object.size);
+    let copy = engine.download_single(
+        &object,
+        &root,
+        &path,
+        (&metadata, None, Default::default()),
+        (None, None),
+        SingleBody::Compared(body, permit),
+    );
+    tokio::pin!(copy);
+    assert!(futures_util::poll!(&mut copy).is_pending());
+    let limit = engine.bandwidth.as_ref().unwrap();
+    assert_eq!(limit.reservations.load(Relaxed), 1);
+    let next = engine.tuning.requests.acquire();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    assert!(!dir.path().join("destination").exists());
+    tokio::time::advance(Duration::from_secs(15)).await;
+    assert_eq!(copy.await.unwrap(), Some(object.size));
+    assert!(futures_util::poll!(&mut next).is_ready());
+    assert_eq!(limit.reservations.load(Relaxed), 1);
+    assert_eq!(
+        std::fs::read(dir.path().join("destination")).unwrap(),
+        b"target-bytes"
+    );
+}

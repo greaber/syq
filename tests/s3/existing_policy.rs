@@ -34,6 +34,10 @@ pub(super) fn serve(
     ];
     if let Some(algorithm) = fault.strip_prefix("existing-policy-hash-") {
         use sha2::Digest as _;
+        let (algorithm, body) = match algorithm {
+            "sha256-mismatch" => ("sha256", b"absent"),
+            _ => (algorithm, b"stored"),
+        };
         if algorithm == "blake3" {
             fields.push((
                 "x-amz-meta-syq-blake3".into(),
@@ -44,7 +48,7 @@ pub(super) fn serve(
             fields.push(("x-amz-meta-syq-format".into(), "2".into()));
             fields.push(("x-amz-meta-syq-hash-algorithm".into(), algorithm.into()));
             let hash = match algorithm {
-                "sha256" => sha2::Sha256::digest(b"stored")
+                "sha256" => sha2::Sha256::digest(body)
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>(),
@@ -1257,10 +1261,14 @@ fn a_hash_comparison_can_supply_the_changed_download() {
                 "--compare=hash",
                 "--integrity-checking=transfer=blake3",
                 "--resource-limits=s3-requests=1",
+                "--results",
+                "results.jsonl",
             ],
         );
         assert!(output.status.success(), "{fault}: {}", output_text(&output));
         assert_eq!(std::fs::read(local).unwrap(), b"stored");
+        let records = parsed_results(temp.path());
+        assert_eq!(records.last().unwrap()["bytes_transferred"], 6);
         assert!(server.gate.0.load(Ordering::Relaxed));
         // One HEAD and one GET, even when the object has a hash of
         // another algorithm that the download must check too.
@@ -1270,12 +1278,16 @@ fn a_hash_comparison_can_supply_the_changed_download() {
 
 #[test]
 fn a_compared_download_still_checks_the_mapping_digest_before_replacement() {
-    for correct in [false, true] {
+    for (fault, mapping_ok, accepted) in [
+        ("existing-policy-hash-sha256", false, false),
+        ("existing-policy-hash-sha256", true, true),
+        ("existing-policy-hash-sha256-mismatch", true, false),
+    ] {
         let temp = test_support::tempdir().unwrap();
-        let server = Server::start("existing-policy-hash-sha256");
+        let server = Server::start(fault);
         let local = temp.path().join("local");
         file(&local, b"change", 20);
-        let expected = if correct { b"stored" } else { b"absent" };
+        let expected = if mapping_ok { b"stored" } else { b"absent" };
         let digest = format!("blake3:{}", blake3::hash(expected).to_hex());
         let mapping = expected_mapping(temp.path(), "object", "local", &digest);
         let output = server.cp(
@@ -1292,10 +1304,15 @@ fn a_compared_download_still_checks_the_mapping_digest_before_replacement() {
                 "--integrity-checking=transfer=blake3",
             ],
         );
-        assert_eq!(output.status.success(), correct, "{}", output_text(&output));
+        assert_eq!(
+            output.status.success(),
+            accepted,
+            "{}",
+            output_text(&output)
+        );
         assert_eq!(
             std::fs::read(local).unwrap(),
-            if correct { b"stored" } else { b"change" }
+            if accepted { b"stored" } else { b"change" }
         );
         assert!(server.gate.0.load(Ordering::Relaxed));
         assert_eq!(server.requests.load(Ordering::Relaxed), 2);
