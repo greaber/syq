@@ -16,7 +16,7 @@ enum Probe {
 }
 
 impl Worker {
-    pub(super) fn snapshot_candidate(&self, idx: usize) -> bool {
+    pub(in crate::transfer) fn snapshot_candidate(&self, idx: usize) -> bool {
         if !self.opts.snapshots.enabled()
             || self.opts.snapshots.dedupe
             || !self.opts.src_remote
