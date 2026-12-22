@@ -289,7 +289,8 @@ impl Reading {
         if let Some(parent) = directory.parent.upgrade() {
             let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(&path);
             let seen = directory.seen;
-            // Whatever is wrong, its path tells it in the same words.
+            // If this fails, opening it by its path says why, in words that do
+            // not depend on what happens to be open.
             if let Ok(file) = self.root.open_child_directory_verified(&parent, name, seen) {
                 return Ok(Arc::new(file));
             }
@@ -628,7 +629,7 @@ impl Reader {
 
     /// Have threads read a directory before any other that they have not
     /// begun, since the walk takes it next.
-    pub fn hurry(&mut self, directory: &Arc<Directory>) {
+    pub fn hurry(&self, directory: &Arc<Directory>) {
         let mut state = self.ahead.lock();
         if state.wanted.contains(directory.place.as_slice()) {
             state.soon.push_back(directory.clone());
@@ -690,7 +691,8 @@ impl Reader {
     }
 
     /// The next entries of a wide directory, or `None` after the last. The
-    /// walk takes a part once it is done with the one before.
+    /// walk takes a part once it is done with the one before, and may have
+    /// begun it.
     pub fn take_part(&mut self, wide: &mut Wide) -> Option<Contents> {
         self.begin_part(wide);
         Some(match wide.next.take()? {
