@@ -100,7 +100,7 @@ def kernel():
                 for command in (["make", "x86_64_defconfig"],
                                 ["scripts/kconfig/merge_config.sh", "-m", ".config", str(config)],
                                 ["make", "olddefconfig"],
-                                ["make", f"-j{os.cpu_count()}", "linux"]):
+                                ["nice", "make", f"-j{os.cpu_count()}", "linux"]):
                     if subprocess.run(command, cwd=source, env=environment, stdout=messages,
                                       stderr=subprocess.STDOUT, check=False).returncode:
                         raise ToolError(f"the kernel did not build; see {log}")
@@ -180,7 +180,7 @@ def compile_revision(revision, kind, program):
                         "CARGO_PROFILE_RELEASE_LTO": "off",
                         "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "256",
                         "CARGO_PROFILE_RELEASE_OPT_LEVEL": "1"}
-    output("cargo", "build", "--release", "--locked", "--quiet", "--bin", "syq",
+    output("nice", "cargo", "build", "--release", "--locked", "--quiet", "--bin", "syq",
            cwd=tree, env=environment)
     program.parent.mkdir(parents=True, exist_ok=True)
     partial = program.with_suffix(".partial")
