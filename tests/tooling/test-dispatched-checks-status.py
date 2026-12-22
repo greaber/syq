@@ -100,6 +100,7 @@ class DispatchedChecksStatusTests(unittest.TestCase):
         (self.data / "merged.json").write_text(json.dumps(self.merged))
         (self.data / "posted.jsonl").unlink(missing_ok=True)
         env = {**os.environ, "PATH": self.path, "SYQ_TEST_DATA": str(self.data),
+               "XDG_CACHE_HOME": str(self.data / "cache"),
                "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_EVENT_PATH": ""}
         if event is not None:
             (self.data / "event.json").write_text(json.dumps(event))

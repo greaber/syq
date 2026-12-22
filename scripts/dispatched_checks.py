@@ -9,6 +9,9 @@ job; its original conclusion remains visible. Used by scripts/branch-status.py,
 scripts/pr-checks.py, and the dispatched-checks commit status on pull requests.
 """
 from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
 
 from tooling import ToolError, json_output, output
 
@@ -35,7 +38,7 @@ def dispatched_runs(repository, workflow, branch=None):
         "gh", "run", "list", "--repo", repository, "--workflow", workflow, "--event",
         "workflow_dispatch", *(["--branch", branch] if branch else []), "--limit",
         str(DISPATCHED_RUNS), "--json",
-        "databaseId,headBranch,headSha,createdAt,status,conclusion,url", status=2)]
+        "databaseId,attempt,headBranch,headSha,createdAt,status,conclusion,url", status=2)]
 
 
 def merged_pull_requests(repository):
@@ -56,9 +59,39 @@ def merged_from_branch(repository, branch):
         status=2) if not pr.get("isCrossRepository")]
 
 
+def cached_jobs_path(repository, run):
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(cache, "syq", "run-jobs", repository,
+                f"{run.get('databaseId')}-{run.get('attempt')}.json")
+
+
 def run_jobs(repository, run):
-    return json_output("gh", "run", "view", str(run.get("databaseId")), "--repo", repository,
-                       "--json", "jobs", status=2).get("jobs") or []
+    """The jobs of a run's latest attempt. A finished attempt's jobs never
+    change, so each is read from GitHub once and kept for every checkout:
+    reading one takes three requests from an hourly quota that all agents on
+    the account share."""
+    if run.get("status") == "completed" and run.get("attempt"):
+        try:
+            return json.loads(cached_jobs_path(repository, run).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    # A rerun can start after the run was listed, so file the jobs under the
+    # attempt they came from.
+    run = json_output("gh", "run", "view", str(run.get("databaseId")), "--repo", repository,
+                      "--json", "attempt,databaseId,jobs,status", status=2)
+    jobs = [{key: job.get(key) for key in ("name", "conclusion", "databaseId", "url")}
+            for job in run.get("jobs") or []]
+    if (run.get("status") == "completed" and run.get("attempt")
+            and all(job["conclusion"] for job in jobs)):
+        path = cached_jobs_path(repository, run)
+        partial = path.with_name(f"{path.name}.{os.getpid()}")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_text(json.dumps(jobs), encoding="utf-8")
+            partial.replace(path)
+        except OSError:
+            pass  # The cache only saves requests.
+    return jobs
 
 
 def undecided(runs):
