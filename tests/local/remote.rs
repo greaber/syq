@@ -5282,6 +5282,98 @@ fn named_uploads_recheck_later_new_roots_after_a_creation_request() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_uploads_recheck_a_previously_empty_container_between_creations() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..66).map(|i| format!("d{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    fs::create_dir(t.path("dst")).unwrap();
+    let held = t.path("held");
+    let release = t.path("release");
+    let mut child = named_file_push(&t, &names)
+        .arg("--widen-dirs=rsync")
+        .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "/d0")
+        .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &held)
+        .env("SYQ_TEST_CREATED_DIRECTORY_CONTINUE_FILE", &release)
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "initially empty container");
+    write(&t.path("dst/d64/keep"), b"keep");
+    fs::set_permissions(t.path("dst/d64"), fs::Permissions::from_mode(0o500)).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert_eq!(
+        fs::metadata(t.path("dst/d64"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o500
+    );
+    assert_eq!(read(&t.path("dst/d64/keep")), b"keep");
+    assert_eq!(read(&t.path("dst/d64/file")), b"d64");
+    assert_eq!(read(&t.path("dst/d65/file")), b"d65");
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "64\n1\n");
+    fs::set_permissions(t.path("dst/d64"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_keep_possible_aliases_out_of_parallel_creations() {
+    for second in ["photo", "é", "name.", "DIRNAM~1"] {
+        let t = Tmp::new();
+        write(&t.path("src/Photo/file"), b"first");
+        write(&t.path(&format!("src/other/{second}/child")), b"second");
+        write(&t.path("dst/extra"), b"keep");
+        let out = named_file_push(&t, &["Photo".into(), format!("other/{second}")])
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // A case-insensitive receiver finds the first directory on recheck.
+        let requests = fs::read_to_string(t.path("requests")).unwrap();
+        assert!(
+            requests == "1\n1\n" || requests == "1\n",
+            "{second}: {requests}"
+        );
+        assert_eq!(read(&t.path("dst/Photo/file")), b"first");
+        assert_eq!(read(&t.path(&format!("dst/{second}/child"))), b"second");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_stop_after_the_first_full_creation_request() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..66).map(|i| format!("d{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    write(&t.path("dst/extra"), b"keep");
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "/d0")
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("injected capacity failure"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "64\n");
+    assert!(!t.path("dst/d0").exists());
+    assert!(!t.path("dst/d64").exists());
+    assert!(!t.path("dst/d65").exists());
+    assert!(!t.path("dst/d1/file").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn named_uploads_keep_permission_preserving_creations_separate() {
     let t = Tmp::new();
     write(&t.path("dst/extra"), b"keep");

@@ -2380,17 +2380,29 @@ impl Planner<'_> {
         }
         before_apply();
         let mut buffered = buffered.into_iter();
-        while !buffered.as_slice().is_empty() {
-            let count = self.replay_lookup_len(buffered.as_slice());
-            if count == 1 {
-                self.apply_mapped(buffered.next().unwrap())?;
-                continue;
-            }
-            if self.destination_children_known_missing {
+        // An initially empty container establishes absence only for the
+        // first request. A later sibling could appear during that request.
+        if self.destination_children_known_missing
+            && buffered.len() >= 2
+            && self.can_replay_plain()
+            && self.can_create_siblings()
+            && self.independent_siblings(buffered.as_slice())
+        {
+            let count = Self::replay_lookup_len(buffered.as_slice()).min(Self::MAX_NEW_ROOTS);
+            if count > 1 {
                 self.apply_new_roots(&mut buffered, count)?;
-            } else {
-                self.replay_group(&mut buffered, count)?;
+                self.destination_children_known_missing = false;
             }
+        }
+        while !buffered.as_slice().is_empty() {
+            if buffered.len() >= 2 && self.can_share_lookups() {
+                let count = Self::replay_lookup_len(buffered.as_slice());
+                if count > 1 {
+                    self.replay_group(&mut buffered, count)?;
+                    continue;
+                }
+            }
+            self.apply_mapped(buffered.next().unwrap())?;
         }
         if !self.collision {
             self.finish_hardlink_planning()?;
@@ -2449,23 +2461,12 @@ impl Planner<'_> {
 
     const MAX_NEW_ROOTS: usize = 64;
 
-    fn replay_lookup_len(&self, buffered: &[Mapped]) -> usize {
-        let fresh = self.destination_children_known_missing;
-        if buffered.len() < 2 || !self.can_replay_plain() || (fresh && !self.can_create_siblings())
-        {
-            return 1;
-        }
+    fn replay_lookup_len(buffered: &[Mapped]) -> usize {
         // Bound both the paths we clone and the results held for replay.
         let mut entries = 0;
         let mut bytes = 0;
         let mut count = 0;
-        let mut reply_bytes = 0;
         for mapped in buffered {
-            if fresh
-                && (count == Self::MAX_NEW_ROOTS || !self.new_sibling(mapped, &mut reply_bytes))
-            {
-                break;
-            }
             entries += mapped.dirs.len() + mapped.others.len();
             if entries > crate::scan::BATCH || !mapped.plain_root() {
                 break;
@@ -2486,22 +2487,32 @@ impl Planner<'_> {
         count.max(1)
     }
 
-    /// Transfer preflight rejects repeated basenames. Only whole named
-    /// roots are independent here: a contents selection could contribute
-    /// another root's ancestors. Keep the mkdirs within one Apply, even
-    /// if every creation fails (the reply bound exceeds the request cost).
-    fn new_sibling(&self, mapped: &Mapped, reply_bytes: &mut usize) -> bool {
-        let Some((path, name, _)) = mapped.dirs.first() else {
-            return false;
-        };
-        mapped.dst_root == self.dst_root
-            && !matches!(name.as_slice(), b"" | b"." | b"..")
-            && !name.contains(&b'/')
-            && !self.created_dirs.contains(path)
-            && mapped.dirs.iter().all(|(p, _, e)| {
-                *reply_bytes += crate::proto::failed_path_hint(p);
-                *reply_bytes <= crate::proto::METADATA_REPLY_BYTES && e.mode & 0o700 == 0o700
-            })
+    /// The receiver may create siblings in parallel. Require whole
+    /// named trees with distinct names even on a case-insensitive volume.
+    /// Keep other spellings (including Unicode normalization and short
+    /// name aliases) on the ordered path. Bound the failure reply as well
+    /// as the request so all the mkdirs can fit in one Apply.
+    fn independent_siblings(&self, group: &[Mapped]) -> bool {
+        let mut names = std::collections::HashSet::new();
+        let mut reply_bytes = 0;
+        group.iter().all(|mapped| {
+            let Some((path, name, _)) = mapped.dirs.first() else {
+                return false;
+            };
+            mapped.dst_root == self.dst_root
+                && mapped.plain_root()
+                && !name.is_empty()
+                && !name.ends_with(b".")
+                && name
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+                && names.insert(name.to_ascii_lowercase())
+                && !self.created_dirs.contains(path)
+                && mapped.dirs.iter().all(|(p, _, e)| {
+                    reply_bytes += crate::proto::failed_path_hint(p);
+                    reply_bytes <= crate::proto::METADATA_REPLY_BYTES && e.mode & 0o700 == 0o700
+                })
+        })
     }
 
     /// The claims are settled and all of these directories were absent
@@ -2557,10 +2568,7 @@ impl Planner<'_> {
         let Some(BatchStats { dirs, others: None }) = &stats else {
             return self.replay_observed(buffered, count, stats);
         };
-        let mut reply_bytes = 0;
-        if !self.can_create_siblings()
-            || !group.iter().all(|m| self.new_sibling(m, &mut reply_bytes))
-        {
+        if !self.can_create_siblings() || !self.independent_siblings(group) {
             return self.replay_observed(buffered, count, stats);
         }
 
