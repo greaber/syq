@@ -296,7 +296,7 @@ fn pull_scans_queue_only_independent_selected_roots() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn pull_scans_keep_metadata_filters_and_long_lists_sequential() {
+fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots() {
     for filter in ["--min-size=100", "--max-size=1", "--files-from"] {
         let t = Tmp::new();
         for path in ["one/file", "two/file", "parent/child/file"] {
@@ -321,7 +321,12 @@ fn pull_scans_keep_metadata_filters_and_long_lists_sequential() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert!(!t.path("windows").exists(), "{filter}");
+        if filter == "--files-from" {
+            // Only one and two are independent of every other listed root.
+            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
+        } else {
+            assert!(!t.path("windows").exists(), "{filter}");
+        }
     }
     let t = Tmp::new();
     for path in ["one/file", "two/file"] {
@@ -445,7 +450,109 @@ fn overlapping_pull_list_stops_and_restarts_windows_at_every_related_root() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn overlapping_pull_list_checks_both_sides_of_chunk_boundaries() {
+    for (first, last) in [("tree", "tree/sub"), ("tree/sub", "tree")] {
+        let t = Tmp::new();
+        for dir in [
+            "a", "b", "c", "d", "tree", "tree/sub", "tree2", "tree-2", "out",
+        ] {
+            write(&t.path(&format!("src/{dir}/file")), dir.as_bytes());
+        }
+        // The middle chunk consists entirely of duplicate names. A
+        // completed parent can suppress its child but not the reverse.
+        let list = format!(
+            "a\nb\n{first}\n{}c\nd\n./{last}/\ntree2\ntree-2\n",
+            "a\n".repeat(8192 - 3)
+        );
+        write(&t.path("list"), list.as_bytes());
+        let out = confinement_remote_command(&t, false)
+            .args(["-rt", "--files-from", &t.s("list")])
+            .arg(format!("fake:{}/", t.s("src")))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(
+            windows,
+            if first == "tree" {
+                "2\n4\n"
+            } else {
+                "2\n2\n2\n"
+            }
+        );
+        for dir in ["a", "b", "c", "d", "tree", "tree/sub", "tree2", "tree-2"] {
+            assert_eq!(read(&t.path(&format!("dst/{dir}/file"))), dir.as_bytes());
+        }
+        assert!(!t.path("dst/out").exists());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn long_pull_lists_check_for_independent_roots_in_each_chunk() {
+    for (first, last, expected) in [
+        ("a\nb\n", "c\nd\n", "2\n2\n"),
+        // Both parents have listed children. The next chunk still has
+        // an independent pair and needs to check for later overlaps.
+        ("x\ny\nx/file\ny/file\n", "a\nb\n", "2\n"),
+        // The completed tree suppresses tree/sub. The separate x and
+        // x/sub overlap keeps this chunk on the per-root walk path.
+        ("tree\n", "a\nb\ntree/sub\nc\nd\nx\nx/sub\n", "2\n2\n"),
+    ] {
+        let t = Tmp::new();
+        for dir in ["a", "b", "c", "d", "x", "x/sub", "y", "tree/sub"] {
+            write(&t.path(&format!("src/{dir}/file")), dir.as_bytes());
+        }
+        let pad = first.lines().next().unwrap();
+        let padding = format!("{pad}\n").repeat(4096 - first.lines().count());
+        write(
+            &t.path("list"),
+            format!("{first}{padding}{last}").as_bytes(),
+        );
+        let out = confinement_remote_command(&t, false)
+            .args(["-rt", "--files-from", &t.s("list")])
+            .arg(format!("fake:{}/", t.s("src")))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), expected);
+        for dir in ["a", "b", "c", "d", "x", "x/sub", "y", "tree/sub"] {
+            let selected = first
+                .lines()
+                .chain(last.lines())
+                .any(|root| Path::new(dir).starts_with(root));
+            let path = t.path(&format!("dst/{dir}/file"));
+            if selected {
+                assert_eq!(read(&path), dir.as_bytes());
+            } else {
+                assert!(!path.exists());
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn overlapping_pull_list_preserves_a_child_in_a_later_chunk_after_a_warning() {
+    let list = format!(
+        "one\ntwo\nparent\n{}parent/child\nthree\nfour\n",
+        "one\n".repeat(4096 - 3)
+    );
+    check_partial_pull_list(list.as_bytes());
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn overlapping_pull_list_preserves_a_child_after_a_partial_walk() {
+    check_partial_pull_list(b"one\ntwo\nparent\nthree\nfour\nparent/child\n");
+}
+
+#[cfg(debug_assertions)]
+fn check_partial_pull_list(list: &[u8]) {
     if unsafe { libc::geteuid() } == 0 {
         return; // root can enumerate the otherwise unreadable parent
     }
@@ -453,10 +560,7 @@ fn overlapping_pull_list_preserves_a_child_after_a_partial_walk() {
     for dir in ["one", "two", "parent/child", "three", "four"] {
         write(&t.path(&format!("src/{dir}/file")), dir.as_bytes());
     }
-    write(
-        &t.path("list"),
-        b"one\ntwo\nparent\nthree\nfour\nparent/child\n",
-    );
+    write(&t.path("list"), list);
     fs::set_permissions(t.path("src/parent"), fs::Permissions::from_mode(0o111)).unwrap();
     let out = confinement_remote_command(&t, false)
         .args(["-rt", "--files-from", &t.s("list")])
