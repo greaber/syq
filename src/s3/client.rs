@@ -1027,6 +1027,23 @@ impl Object {
             ..Default::default()
         }
     }
+    /// The stored metadata, or what a copy gives an object without any.
+    pub fn metadata_or_plain(&self) -> Metadata {
+        self.metadata.clone().unwrap_or(Metadata {
+            kind: self.kind(),
+            mode: if self.kind() == ObjectKind::Dir {
+                0o777
+            } else {
+                0o666
+            },
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            mtime: self.mtime,
+            nsec: 0,
+            hash: None,
+            hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
+        })
+    }
     pub fn kind(&self) -> ObjectKind {
         self.metadata.as_ref().map_or(
             if is_directory_marker(&self.key, self.size) {

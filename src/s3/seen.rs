@@ -52,20 +52,18 @@ const RECORD: usize = 64;
 const SAME: u8 = 1;
 const CHANGED: u8 = 2;
 
-/// An object's size and ETag, in 12 bytes.
-type Tag = [u8; 12];
-fn tag(size: u64, etag: &str) -> Tag {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&size.to_le_bytes());
+/// An object's ETag, in 8 bytes.
+type Tag = [u8; 8];
+fn tag(etag: &str) -> Tag {
     // Some services quote ETags in responses to HEAD but not in listings.
-    hash.update(etag.trim_matches('"').as_bytes());
-    hash.finalize().as_bytes()[..12].try_into().unwrap()
+    first(blake3::hash(etag.trim_matches('"').as_bytes()))
 }
-
-fn key_id(key: &str) -> [u8; 16] {
-    blake3::hash(key.as_bytes()).as_bytes()[..16]
-        .try_into()
-        .unwrap()
+type KeyId = [u8; 12];
+fn key_id(key: &str) -> KeyId {
+    first(blake3::hash(key.as_bytes()))
+}
+fn first<const N: usize>(hash: blake3::Hash) -> [u8; N] {
+    *hash.as_bytes().first_chunk().unwrap()
 }
 fn today() -> u16 {
     (time::OffsetDateTime::now_utc().unix_timestamp() / 86_400) as u16
@@ -73,8 +71,9 @@ fn today() -> u16 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Record {
-    key: [u8; 16],
+    key: KeyId,
     tag: Tag,
+    size: u64,
     /// The object's Last-Modified time, or the latest it can be.
     modified: i64,
     mtime: i64,
@@ -92,10 +91,16 @@ struct Record {
     stored: bool,
 }
 impl Record {
-    fn new(key: &str, tag: Tag, (modified, span): (i64, u8), stored: Option<&Metadata>) -> Self {
+    fn new(
+        key: &str,
+        (size, etag): (u64, &str),
+        (modified, span): (i64, u8),
+        stored: Option<&Metadata>,
+    ) -> Self {
         Self {
             key: key_id(key),
-            tag,
+            tag: tag(etag),
+            size,
             modified,
             mtime: stored.map_or(modified, |m| m.mtime),
             nsec: stored.map_or(0, |m| m.nsec),
@@ -114,15 +119,16 @@ impl Record {
             return false;
         };
         (self.modified - i64::from(self.span)..=self.modified).contains(&modified)
-            && tag(entry.size, etag) == self.tag
+            && entry.size == self.size
+            && tag(etag) == self.tag
     }
     /// The object as the request described it, without what only a request
     /// can tell: its ETag, version, and stored hash or checksums. It can show
     /// that nothing needs copying, and nothing else.
-    fn object(&self, key: &str, size: u64) -> Object {
+    fn object(&self, key: &str) -> Object {
         Object {
             key: key.to_owned(),
-            size,
+            size: self.size,
             etag: String::new(),
             version: None,
             metadata: self.stored.then_some(Metadata {
@@ -149,6 +155,7 @@ impl Record {
         for field in [
             &self.key[..],
             &self.tag,
+            &self.size.to_le_bytes(),
             &self.nsec.to_le_bytes(),
             &self.mode.to_le_bytes(),
             &self.uid.to_le_bytes(),
@@ -166,8 +173,9 @@ impl Record {
         let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let time = |at: usize| i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         Self {
-            key: bytes[..16].try_into().unwrap(),
-            tag: bytes[16..28].try_into().unwrap(),
+            key: bytes[..12].try_into().unwrap(),
+            tag: bytes[12..20].try_into().unwrap(),
+            size: u64::from_le_bytes(bytes[20..28].try_into().unwrap()),
             nsec: number(28),
             mode: number(32),
             uid: number(36),
@@ -354,11 +362,11 @@ impl Seen {
     fn find(&self, key: &str) -> Option<usize> {
         self.find_id(key_id(key))
     }
-    fn find_id(&self, id: [u8; 16]) -> Option<usize> {
+    fn find_id(&self, id: KeyId) -> Option<usize> {
         let (mut low, mut high) = (0, self.len());
         while low < high {
             let middle = low + (high - low) / 2;
-            match self.at(middle)[..16].cmp(&id) {
+            match self.at(middle)[..id.len()].cmp(&id) {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
                 std::cmp::Ordering::Equal => return Some(middle),
@@ -366,12 +374,11 @@ impl Seen {
         }
         None
     }
-    /// The object last seen at `key`, taking its size from the caller
-    /// ([`Record::object`]). With `metadata`, only if a listing can show that
-    /// its metadata is still the same too.
-    pub fn object(&self, key: &str, size: u64, metadata: bool) -> Option<Object> {
+    /// The object last seen at `key` ([`Record::object`]). With `metadata`,
+    /// only if a listing can show that its metadata is still the same too.
+    pub fn object(&self, key: &str, metadata: bool) -> Option<Object> {
         let record = Record::decode(self.at(self.find(key)?));
-        (!metadata || record.span == 0).then(|| record.object(key, size))
+        (!metadata || record.span == 0).then(|| record.object(key))
     }
     /// Note what a listing shows. Returns whether the object is still the
     /// one last seen at its key.
@@ -385,9 +392,9 @@ impl Seen {
         same
     }
     /// [`Self::object`], if a listing has shown that it is still there.
-    pub fn current(&self, key: &str, size: u64, metadata: bool) -> Option<Object> {
+    pub fn current(&self, key: &str, metadata: bool) -> Option<Object> {
         let same = self.current[self.find(key)?].load(Relaxed) == SAME;
-        same.then(|| self.object(key, size, metadata))?
+        same.then(|| self.object(key, metadata))?
     }
     /// Remember what a request reported about `object`, if a later object at
     /// its key would look different in a listing. `clock` is the service's
@@ -395,11 +402,15 @@ impl Seen {
     pub fn learn(&self, object: &Object, clock: i64) {
         // No service omits the time; without it there is nothing to compare.
         if object.mtime != 0 && clock >= object.mtime.saturating_add(SETTLED) {
-            let tag = tag(object.size, &object.etag);
             let when = (object.mtime, 0);
             self.add(
                 &object.etag,
-                Record::new(&object.key, tag, when, object.metadata.as_ref()),
+                Record::new(
+                    &object.key,
+                    (object.size, &object.etag),
+                    when,
+                    object.metadata.as_ref(),
+                ),
             );
         }
     }
@@ -418,11 +429,11 @@ impl Seen {
             .end()
             .saturating_sub(*sent.start())
             .saturating_add(2 * SKEW);
-        // One that took minutes is asked about once, as is one before which
-        // no response told the time.
-        if let Ok(span) = u8::try_from(span) {
+        // One that took longer is asked about once, as is one before which no
+        // response told the time.
+        if let Ok(span @ ..=60) = u8::try_from(span) {
             let when = (sent.end() + SKEW, span);
-            self.add(etag, Record::new(key, tag(size, etag), when, Some(stored)));
+            self.add(etag, Record::new(key, (size, etag), when, Some(stored)));
         }
     }
     fn add(&self, etag: &str, record: Record) {
@@ -552,24 +563,21 @@ mod tests {
         save(&seen);
 
         let seen = open(temp.path());
-        assert!(seen.object("c", 4, false).is_none());
-        let a = seen.object("a", 4, true).unwrap();
+        assert!(seen.object("c", false).is_none());
+        let a = seen.object("a", true).unwrap();
         assert_eq!((a.size, a.mtime), (4, NOW));
         assert_eq!(a.metadata, Some(metadata(-5)));
         // An upload's exact time is unknown, so its stored metadata could
         // have been replaced since.
-        assert!(seen.object("b", 4, true).is_none());
-        assert_eq!(
-            seen.object("b", 4, false).unwrap().metadata,
-            Some(metadata(8))
-        );
+        assert!(seen.object("b", true).is_none());
+        assert_eq!(seen.object("b", false).unwrap().metadata, Some(metadata(8)));
 
         // Another copy adds to them.
         seen.learn(&object("c", "2", NOW), NOW + SETTLED);
         seen.save();
         let seen = open(temp.path());
         assert_eq!(seen.len(), FEW + 3);
-        assert!(seen.object("a", 4, true).is_some() && seen.object("c", 4, true).is_some());
+        assert!(seen.object("a", true).is_some() && seen.object("c", true).is_some());
     }
 
     #[test]
@@ -582,7 +590,7 @@ mod tests {
         let shows = |entry: Entry| {
             let seen = open(temp.path());
             let same = seen.listed(&entry);
-            assert_eq!(seen.current(&entry.key, 4, false).is_some(), same);
+            assert_eq!(seen.current(&entry.key, false).is_some(), same);
             same
         };
         assert!(shows(entry("a", "1", NOW)));
@@ -613,7 +621,7 @@ mod tests {
         assert!(seen.listed(&entry("a", "1", NOW)));
         assert!(!seen.listed(&entry("a", "2", NOW + 1)));
         assert!(seen.listed(&entry("a", "1", NOW)));
-        assert!(seen.current("a", 4, false).is_none());
+        assert!(seen.current("a", false).is_none());
     }
 
     #[test]
@@ -648,7 +656,7 @@ mod tests {
         seen.learn(&object("a", "1", NOW), NOW + SETTLED);
         save(&seen);
         assert!(!small(1000).is_empty());
-        assert!(open(temp.path()).object("a", 4, true).is_none());
+        assert!(open(temp.path()).object("a", true).is_none());
     }
 
     /// Copies that learn nothing still keep what they use.
@@ -704,8 +712,8 @@ mod tests {
         seen.learn(&object("new", "1", NOW), NOW + SETTLED);
         seen.save();
         let seen = open(temp.path());
-        assert!(seen.object("used", 4, true).is_some());
-        assert!(seen.object("unused", 4, true).is_none());
+        assert!(seen.object("used", true).is_some());
+        assert!(seen.object("unused", true).is_none());
         assert!(gone.iter().all(|path| !path.exists()));
         assert!(kept.iter().all(|path| path.exists()));
     }

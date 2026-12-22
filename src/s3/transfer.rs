@@ -1724,20 +1724,7 @@ impl Engine {
         } else {
             (object, head)
         };
-        let mut metadata = object.metadata.clone().unwrap_or(Metadata {
-            kind: object.kind(),
-            mode: if object.kind() == ObjectKind::Dir {
-                0o777
-            } else {
-                0o666
-            },
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
-            mtime: object.mtime,
-            nsec: 0,
-            hash: None,
-            hash_algorithm: HashAlgorithm::Blake3,
-        });
+        let mut metadata = object.metadata_or_plain();
         if flags & crate::proto::flags::TIMES != 0 {
             metadata.mtime = desired.mtime;
             metadata.nsec = desired.nsec;
@@ -3419,6 +3406,17 @@ impl Engine {
         out.retain(|_| iter.next().unwrap());
         Ok(())
     }
+    /// The outcome of keeping a file of `size` that has the object's contents.
+    fn kept(&self, size: u64, change: local::MetadataChange, basis: MatchBasis) -> Outcome {
+        self.progress.bytes_unchanged.fetch_add(size, Relaxed);
+        match change {
+            local::MetadataChange::None => Outcome::Matched(basis),
+            local::MetadataChange::Updated => Outcome::Metadata(None),
+            local::MetadataChange::ConditionalGroup => Outcome::ConditionalGroup(None),
+            local::MetadataChange::OwnershipKept => Outcome::OwnershipKept(None),
+        }
+    }
+
     async fn download(
         self: &Arc<Self>,
         job: &mut Download,
@@ -3552,16 +3550,24 @@ impl Engine {
             None
         };
         // A condition on stored metadata is judged by the object itself.
-        let unchanged = (selected == Some(true) && permitted == Some(true))
+        let mut marker = (selected == Some(true) && permitted == Some(true))
             .then(|| self.unchanged_download(job, existing))
             .flatten();
-        if unchanged
-            .as_ref()
-            .is_some_and(|object| object.kind() == ObjectKind::File)
-        {
-            self.progress.bytes_unchanged.fetch_add(job.size, Relaxed);
-            let basis = MatchBasis::quick(ObjectKind::File, self.args.copy_policy.compare);
-            return Ok(Outcome::Matched(basis));
+        if let Some(object) = marker.take_if(|object| object.kind() == ObjectKind::File) {
+            let metadata = object.metadata_or_plain();
+            let (args, preview) = (&self.args, self.args.dry_run);
+            // One that must be replaced for its metadata needs the object.
+            if let Some(change) = local::keep_unchanged_file(
+                root,
+                &path,
+                &metadata,
+                args,
+                Default::default(),
+                preview,
+            )? {
+                let basis = MatchBasis::quick(ObjectKind::File, args.copy_policy.compare);
+                return Ok(self.kept(object.size, change, basis));
+            }
         }
         let mut initial_slot = None;
         let clock = self.tuning.service_clock();
@@ -3601,7 +3607,7 @@ impl Engine {
             object
         } else if let Some(object) = job.source_object.as_deref() {
             object.clone()
-        } else if let Some(marker) = unchanged {
+        } else if let Some(marker) = marker {
             marker
         } else {
             // The check is a request like any other, within the same limit;
@@ -3652,20 +3658,7 @@ impl Engine {
             }
         }
         let mut initial = initial.map(|output| output.body);
-        let mut metadata = object.metadata.clone().unwrap_or(Metadata {
-            kind: object.kind(),
-            mode: if object.kind() == ObjectKind::Dir {
-                0o777
-            } else {
-                0o666
-            },
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
-            mtime: object.mtime,
-            nsec: 0,
-            hash: None,
-            hash_algorithm: HashAlgorithm::Blake3,
-        });
+        let mut metadata = object.metadata_or_plain();
         let source_time = (metadata.mtime, metadata.nsec);
         let explicit = job.metadata().unwrap_or_default();
         explicit.validate_kind(match object.kind() {
@@ -3908,15 +3901,7 @@ impl Engine {
             }
         }
         if let Some(change) = kept {
-            self.progress
-                .bytes_unchanged
-                .fetch_add(object.size, Relaxed);
-            return Ok(match change {
-                local::MetadataChange::None => Outcome::Matched(basis),
-                local::MetadataChange::Updated => Outcome::Metadata(None),
-                local::MetadataChange::ConditionalGroup => Outcome::ConditionalGroup(None),
-                local::MetadataChange::OwnershipKept => Outcome::OwnershipKept(None),
-            });
+            return Ok(self.kept(object.size, change, basis));
         }
         if self.args.dry_run {
             self.progress.add_bytes(object.size);

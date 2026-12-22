@@ -77,9 +77,7 @@ async fn found(service: &mut Service, expected: &[String]) -> (usize, usize) {
     keys.sort_unstable();
     service.asked.get_mut().unwrap().clear();
     read(service, "p/", &keys, &seen).await.unwrap();
-    let found = keys
-        .iter()
-        .filter(|key| seen.current(key, 4, true).is_some());
+    let found = keys.iter().filter(|key| seen.current(key, true).is_some());
     (found.count(), service.asked.lock().unwrap().len())
 }
 
@@ -120,9 +118,9 @@ async fn other_keys_between_cost_pages_only_while_they_pay() {
     };
     // Two others for each expected key: three pages, each worth reading.
     assert_eq!(found(&mut between(2), &expected).await, (950, 3));
-    // Hundreds: the first page shows too few.
-    let (some, pages) = found(&mut between(200), &expected).await;
-    assert!(some < FEW && pages == 1, "{some} {pages}");
+    // Many: the first page shows too few to wait for another.
+    let (some, pages) = found(&mut between(20), &expected).await;
+    assert!(some < DENSE && pages == 1, "{some} {pages}");
 }
 
 /// Directory buckets list in no useful order and refuse to start after a key.
@@ -135,8 +133,8 @@ async fn a_directory_bucket_is_listed_once_from_its_start() {
         asked: Mutex::default(),
     };
     assert_eq!(found(&mut service, &expected).await, (3000, 3));
-    // No further than asking about each key would cost.
-    let few = &expected[2900..2924];
+    // But no further than a few files are worth.
+    let few = &expected[..24];
     service.keys.reverse();
-    assert_eq!(found(&mut service, few).await, (0, 2));
+    assert_eq!(found(&mut service, few).await, (0, 1));
 }

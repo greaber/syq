@@ -280,10 +280,8 @@ impl Store {
     fn wait(&self, seconds: i64) {
         self.state.clock.fetch_add(seconds, Ordering::Relaxed);
     }
-    /// Run a copy that must succeed, and count its requests by kind.
-    fn cp(&self, args: &[&str]) -> BTreeMap<String, usize> {
-        self.state.log.lock().unwrap().clear();
-        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_syq"))
             .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
             .args(["--s3-endpoint", &self.address])
             .args(args)
@@ -299,7 +297,12 @@ impl Store {
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
             .current_dir(self.temp.path())
             .capture_output()
-            .unwrap();
+            .unwrap()
+    }
+    /// Run a copy that must succeed, and count its requests by kind.
+    fn cp(&self, args: &[&str]) -> BTreeMap<String, usize> {
+        self.state.log.lock().unwrap().clear();
+        let output = self.run(args);
         assert!(
             output.status.success(),
             "{}\n{:?}",
@@ -514,6 +517,57 @@ fn an_upload_notices_what_changed_on_either_side() {
     assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
     assert_eq!(asked(&again, "COPY"), 0, "{again:?}");
     assert_eq!(store.stored("backup/tree/00008", "syq-mtime"), "1700000008");
+}
+
+/// A tool can change a file and set its old time again.
+#[test]
+fn a_changed_size_is_noticed_at_an_unchanged_time() {
+    for option in [&[][..], &["--compare", "size"], &TIMES] {
+        let store = uploaded(20);
+        store.wait(60);
+        store.upload(option);
+        store.download();
+        let (source, copy) = (store.path("tree/00003"), store.path("out/00004"));
+        std::fs::write(&source, "longer contents than before").unwrap();
+        set_time(&source, 1_700_000_003);
+        assert_eq!(asked(&store.upload(option), "PUT"), 1, "{option:?}");
+        std::fs::write(&copy, "longer contents than before").unwrap();
+        set_time(&copy, 1_700_000_004);
+        let args = [
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "backup/tree",
+            "--as",
+            "out",
+        ];
+        store.cp(&[&args[..], option].concat());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"contents 4", "{option:?}");
+    }
+}
+
+/// Matching metadata opens each file, as it does without the records.
+#[test]
+fn a_download_that_matches_times_reports_a_file_it_cannot_open() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let store = uploaded(20);
+    store.wait(10);
+    store.download();
+    let closed = std::fs::Permissions::from_mode(0);
+    std::fs::set_permissions(store.path("out/00004"), closed).unwrap();
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--src-dir",
+        "backup/tree",
+        "--as",
+        "out",
+    ];
+    let output = store.run(&[&args[..], &TIMES].concat());
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
 }
 
 /// An upload that also matches times needs the stored one, which can change

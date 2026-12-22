@@ -20,7 +20,6 @@ use super::super::{
 };
 use super::{discovery::predecessor, Download, Engine, Object, ObjectKind};
 use crate::cli::{CopyCompare, IfExists, Location};
-use crate::proto::flags;
 use anyhow::Result;
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::sync::{atomic::Ordering::Relaxed, Arc};
@@ -30,6 +29,9 @@ const PAGE: usize = 1000;
 /// Keys to leave room for on each page, so that some others among those
 /// expected do not cost another one.
 const ROOM: usize = 50;
+/// Expected keys a page must show for the one after it to be worth waiting
+/// for. The copy starts only when these pages have been read.
+const DENSE: usize = PAGE / 8;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
@@ -84,7 +86,7 @@ impl Engine {
         }
         let mut keys: Vec<&str> = plan
             .iter()
-            .filter(|source| self.upload_matches(source, |key, size, m| seen.object(key, size, m)))
+            .filter(|source| self.upload_matches(source, |key, m| seen.object(key, m)))
             .map(|source| source.key.as_str())
             .collect();
         if keys.len() < FEW {
@@ -108,16 +110,11 @@ impl Engine {
     fn upload_matches(
         &self,
         source: &Source,
-        find: impl FnOnce(&str, u64, bool) -> Option<Object>,
+        find: impl FnOnce(&str, bool) -> Option<Object>,
     ) -> bool {
         source.expected_hash.is_none()
-            && find(
-                &source.key,
-                source.object_size(),
-                self.matches_metadata(source.metadata),
-            )
-            .is_some_and(|object| {
-                self.upload_contents_match(source, object.size, &object)
+            && find(&source.key, self.matches_metadata(source.metadata)).is_some_and(|object| {
+                self.upload_contents_match(source, source.object_size(), &object)
                     && self.upload_requested_metadata_matches(source, &object)
             })
     }
@@ -128,13 +125,18 @@ impl Engine {
             return Vec::new();
         };
         plan.extract_if(.., |source| {
-            self.upload_matches(source, |key, size, m| seen.current(key, size, m))
+            self.upload_matches(source, |key, m| seen.current(key, m))
         })
         .collect()
     }
     pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
+        let transfer = &self.args.transfer;
+        let fixed = transfer.tuning_options.and_then(|t| t.s3_object_workers);
+        let limits = transfer.resource_limits.as_ref();
+        let most = limits.and_then(|limits| limits.s3_object_workers);
+        let objects = [fixed, most].into_iter().flatten().fold(CHECKS, usize::min);
         let workers = Concurrency {
-            objects: CHECKS,
+            objects,
             ready: usize::MAX,
             requests: None,
         };
@@ -176,8 +178,7 @@ impl Engine {
         }
     }
     /// The listed object of `job`, from what is remembered about it, if the
-    /// existing file or directory at its path needs nothing from it. It
-    /// shows that and nothing else ([`Seen::object`]).
+    /// existing file or directory at its path needs no contents from it.
     pub(super) fn unchanged_download(
         &self,
         job: &Download,
@@ -185,34 +186,17 @@ impl Engine {
     ) -> Option<Object> {
         let existing = existing.filter(|_| job.mapping.is_none())?;
         let seen = self.seen.get()?;
-        let object = seen.current(&job.key, job.size, self.matches_metadata(None))?;
-        let selected = self.args.matching_meta_flags();
-        let time = (existing.mtime, existing.mtime_nsec);
+        let object = seen.current(&job.key, self.matches_metadata(None))?;
         let same = match object.kind() {
-            // The directory gets its marker's metadata once it is filled.
             ObjectKind::Dir => existing.is_dir(),
             ObjectKind::Symlink => false,
             ObjectKind::File => {
-                let (stored, kept) = match &object.metadata {
-                    Some(metadata) => (
-                        (metadata.mtime, metadata.nsec),
-                        local::metadata_change(
-                            metadata,
-                            selected,
-                            existing.mode,
-                            time,
-                            (existing.uid, existing.gid),
-                            None,
-                        ) == local::MetadataChange::None,
-                    ),
-                    None => ((object.mtime, 0), selected & !flags::TIMES == 0),
-                };
-                let sizes_do = self.args.copy_policy.compare == CopyCompare::Size
-                    && selected & flags::TIMES == 0;
+                let stored = object.metadata_or_plain();
+                let same_time =
+                    (existing.mtime, existing.mtime_nsec) == (stored.mtime, stored.nsec);
                 existing.is_file()
-                    && existing.len == job.size
-                    && kept
-                    && (time == stored || sizes_do)
+                    && (existing.len, job.size) == (object.size, object.size)
+                    && (same_time || self.args.copy_policy.compare == CopyCompare::Size)
             }
         };
         same.then_some(object)
@@ -234,8 +218,7 @@ async fn read(store: &impl Store, prefix: &str, keys: &[&str], seen: &Seen) -> R
         .await
 }
 
-/// List `prefix` from `after` for as long as that costs less than asking
-/// about each of `keys`.
+/// List `prefix` from `after` for as long as the pages show enough of `keys`.
 async fn walk(
     store: &impl Store,
     prefix: &str,
@@ -245,7 +228,7 @@ async fn walk(
 ) -> Result<()> {
     let mut missing = keys.len();
     let mut token: Option<String> = None;
-    for _ in 0..keys.len().div_ceil(FEW) {
+    for _ in 0..keys.len().div_ceil(DENSE) {
         let start = after.as_deref().filter(|_| token.is_none());
         let page = store.page(prefix, false, token.as_deref(), start).await?;
         let mut found = 0;
@@ -256,7 +239,7 @@ async fn walk(
         missing = missing.saturating_sub(found);
         // Where a listing starts after a key, it goes on in some order.
         let passed = after.is_some()
-            && (found < FEW
+            && (found < DENSE
                 || page.entries.last().map(|entry| entry.key.as_str()) >= keys.last().copied());
         if missing == 0 || passed || page.next.is_none() || page.next == token {
             break;
