@@ -7577,6 +7577,8 @@ fn stat_and_canonicalize(
 
 /// What a source scan gives the planner (`scan_into_planner`).
 enum Scanned<'a> {
+    /// Apply any earlier work before reporting a scan diagnostic.
+    BeforeWarning,
     /// The next batch to plan. `shown` when it was `Upcoming` before.
     Batch { entries: Vec<Entry>, shown: bool },
     /// A batch the scan has complete while earlier ones are still to be
@@ -7601,19 +7603,6 @@ fn scan_into_planner(
     let progress = pl.progress;
     let quiet = pl.opts.quiet;
     let warned = std::cell::Cell::new(false);
-    let mut warn = |w: crate::proto::ScanWarning| {
-        let w = w.to_string();
-        // "skipping …" is a notice (nothing the copy owes is missing);
-        // anything else from the scanner means an entry was lost.
-        if w.starts_with("skipping ") {
-            if !quiet {
-                progress.eprintln(&format!("syq: {w}"));
-            }
-        } else {
-            warned.set(true);
-            progress.error(&format!("syq: {w}"));
-        }
-    };
     use crate::scan::Batching;
     // Existing remote trees still need large batches and overlapping
     // lookups even when we retire completed jobs between batches.
@@ -7626,10 +7615,35 @@ fn scan_into_planner(
         src.set_scan_batches(batches);
     }
     let ahead = ahead && pl.looks_up_early();
-    // The planner, `f`, and how many batches were shown and not yet planned.
-    let state = std::cell::RefCell::new((pl, f, 0usize));
+    // The planner, callback, number of shown batches and any error from
+    // draining earlier work. The warning callback itself cannot return it.
+    let state = std::cell::RefCell::new((pl, f, 0usize, None));
+    let mut warn = |w: crate::proto::ScanWarning| {
+        let (pl, f, _, error) = &mut *state.borrow_mut();
+        if error.is_some() {
+            return;
+        }
+        if let Err(e) = f(pl, Scanned::BeforeWarning) {
+            *error = Some(e);
+            return;
+        }
+        let w = w.to_string();
+        // "skipping …" is a notice (nothing the copy owes is missing);
+        // anything else from the scanner means an entry was lost.
+        if w.starts_with("skipping ") {
+            if !quiet {
+                progress.eprintln(&format!("syq: {w}"));
+            }
+        } else {
+            warned.set(true);
+            progress.error(&format!("syq: {w}"));
+        }
+    };
     let mut sink = |entries: Vec<Entry>| {
-        let (pl, f, shown) = &mut *state.borrow_mut();
+        let (pl, f, shown, error) = &mut *state.borrow_mut();
+        if let Some(error) = error.take() {
+            return Err(error);
+        }
         let was_shown = *shown > 0;
         *shown -= usize::from(was_shown);
         f(
@@ -7641,9 +7655,9 @@ fn scan_into_planner(
         )
     };
     let mut upcoming = |entries: &[Entry]| {
-        let (pl, f, shown) = &mut *state.borrow_mut();
+        let (pl, f, shown, error) = &mut *state.borrow_mut();
         // Only a hint: the batch's own turn reports what goes wrong.
-        if f(pl, Scanned::Upcoming(entries)).is_ok() {
+        if error.is_none() && f(pl, Scanned::Upcoming(entries)).is_ok() {
             *shown += 1;
         }
     };
@@ -7658,11 +7672,14 @@ fn scan_into_planner(
         &mut |_| Ok(()),
         &mut warn,
     );
-    let (pl, ..) = state.into_inner();
+    let (pl, _, _, error) = state.into_inner();
     // Batches shown but never planned leave their lookups unanswered.
     pl.drop_early_lookups();
     if warned.get() {
         pl.scan_warned = true;
+    }
+    if let Some(error) = error {
+        return Err(error);
     }
     progress.paths_ignored.fetch_add(res?, Relaxed);
     Ok(())
