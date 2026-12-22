@@ -98,15 +98,14 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// The parts one object has in flight at most when a batch has others to
 /// fill the request limit, and the requests a batch in parts starts with.
 pub(super) const OBJECT_PARTS: usize = 64;
-/// The most of the available memory that the parts of one object may fill,
-/// at what each of them has been seen to hold while downloading: a direct
-/// write buffer, and what the connection has received beyond it.
-const PARTS_MEMORY_SHARE: u64 = 8;
-const PART_MEMORY: u64 = 3 << 20;
-/// The largest automatic upload part, which is also the largest file sent
-/// in one request, and the smallest part S3 accepts.
+/// The usual upload part, which is also the largest file sent in one
+/// request, and the smallest part S3 accepts.
 pub(super) const UPLOAD_PART: u64 = 16 << 20;
 const MIN_UPLOAD_PART: u64 = 5 << 20;
+/// The usual download part, and the smallest. Smaller ones shorten only
+/// downloads faster than about 15 Gbit/s.
+pub(super) const DOWNLOAD_PART: u64 = 8 << 20;
+const MIN_DOWNLOAD_PART: u64 = 4 << 20;
 
 /// The largest file kept in memory between hashing and a single PUT.
 pub(super) const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
@@ -117,6 +116,32 @@ pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
 /// Whether `part` is a size that automatic uploads of `size` bytes may use.
 pub(super) fn automatic_upload_part(part: u64, size: u64) -> bool {
     (MIN_UPLOAD_PART..=UPLOAD_PART).contains(&part) && size.div_ceil(part) <= 10_000
+}
+/// Whether `part` is a size that automatic downloads may use, other than
+/// from Tigris or a nearby endpoint.
+pub(super) fn automatic_download_part(part: u64) -> bool {
+    (MIN_DOWNLOAD_PART..=DOWNLOAD_PART).contains(&part)
+}
+
+/// The part size, from `least` to `most`, that divides `bytes` evenly among
+/// `slots` requests. S3 limits the rate of each connection, so parts that
+/// leave requests unused, or one more part than they can take at once, cost
+/// as much time as a whole round of parts.
+fn even_part(bytes: u64, slots: usize, least: u64, most: u64) -> u64 {
+    let slots = slots.max(1) as u64;
+    let rounds = bytes.div_ceil(slots * most).max(1);
+    bytes
+        .div_ceil(rounds.saturating_mul(slots))
+        .next_multiple_of(1 << 20)
+        .max(least)
+}
+
+/// The parts that the open files left and an eighth of the memory allow,
+/// at the 3 MiB each has been seen to hold while downloading: a direct
+/// write buffer, and what its connection has received beyond that.
+pub(super) fn part_room() -> usize {
+    let memory = usize::try_from(initial_memory() / 8 / (3 << 20)).unwrap_or(usize::MAX);
+    small_object_capacity(1 << 20).map_or(0, |parts| parts.min(memory))
 }
 
 /// Memory available when the copy started, or `u64::MAX` where unknown.
@@ -136,9 +161,10 @@ pub(super) struct Tuning {
     retained_upload_files: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     pub upload_buffer_bytes: u64,
     pub upload_buffers: Arc<tokio::sync::Semaphore>,
-    /// What `share` chose for the current batch.
+    /// What `share` and `divide` chose for the current batch.
     object_parts: AtomicUsize,
     upload_part: AtomicU64,
+    download_part: AtomicU64,
 }
 impl Tuning {
     /// `control` receives the client's HEAD and LIST response times, and
@@ -194,6 +220,7 @@ impl Tuning {
             requests,
             object_parts: AtomicUsize::new(OBJECT_PARTS),
             upload_part: AtomicU64::new(UPLOAD_PART),
+            download_part: AtomicU64::new(DOWNLOAD_PART),
         }
     }
     /// Keep at most one file per request slot across hashing and sending.
@@ -239,25 +266,25 @@ impl Tuning {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
     }
-    /// Fit parts to a batch that has `objects` in progress at most and moves
-    /// `bytes` in all, once `configure` has set its ceiling. Batches with
-    /// enough of both keep the usual settings.
-    pub fn share(&self, objects: usize, bytes: u64, available: impl FnOnce() -> u64) {
-        // The request limit finds how many requests pay, but only while it is
-        // full: a few objects at the usual parts each would hold it down.
+    /// Share the ceiling `configure` set among the batch's `objects` in
+    /// progress. The request limit finds how many requests pay, but only
+    /// while it is full: a few objects at the usual parts each would hold it
+    /// down. `room` bounds the parts beyond the usual ones.
+    pub fn share(&self, objects: usize, room: impl FnOnce() -> usize) {
         let mut parts = self.request_capacity().div_ceil(objects.max(1));
         if parts > OBJECT_PARTS {
-            let room = available() / PARTS_MEMORY_SHARE / PART_MEMORY;
-            parts = parts.min(usize::try_from(room).unwrap_or(usize::MAX));
+            parts = parts.min(room());
         }
         self.object_parts.store(parts.max(OBJECT_PARTS), Relaxed);
-        // S3 limits the rate of each connection, so a small batch in large
-        // parts leaves most of the starting requests, and the path, unused.
-        let part = bytes
-            .div_ceil(OBJECT_PARTS as u64)
-            .next_multiple_of(1 << 20)
-            .clamp(MIN_UPLOAD_PART, UPLOAD_PART);
+    }
+    /// Size the parts of a batch that moves `bytes` in all, with at most
+    /// `slots` parts in flight when it starts.
+    pub fn divide(&self, bytes: u64, slots: usize) {
+        let slots = slots.min(self.request_limit()).min(OBJECT_PARTS);
+        let part = even_part(bytes, slots, MIN_UPLOAD_PART, UPLOAD_PART);
         self.upload_part.store(part, Relaxed);
+        let part = even_part(bytes, slots, MIN_DOWNLOAD_PART, DOWNLOAD_PART);
+        self.download_part.store(part, Relaxed);
     }
     /// The parts one object of the batch may have in flight.
     pub fn object_parts(&self) -> usize {
@@ -266,6 +293,10 @@ impl Tuning {
     /// The part size for the batch's files over `UPLOAD_PART`.
     pub fn upload_part(&self) -> u64 {
         self.upload_part.load(Relaxed)
+    }
+    /// The part size for the batch's objects over `DOWNLOAD_PART`.
+    pub fn download_part(&self) -> u64 {
+        self.download_part.load(Relaxed)
     }
     /// The most requests that may be in flight: the count the user fixed, or
     /// the batch's ceiling.

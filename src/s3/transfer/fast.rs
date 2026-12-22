@@ -329,8 +329,10 @@ impl Engine {
             self.initial_requests(tiny, small_upload, single_request, capacity);
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
+        let active = objects.min(count as usize);
+        self.tuning.share(active, tuning::part_room);
         self.tuning
-            .share(objects.min(count as usize), bytes, tuning::initial_memory);
+            .divide(bytes, active.saturating_mul(self.part_workers()));
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
@@ -414,7 +416,8 @@ impl Engine {
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
                 Route::Download if self.tuning.tigris() => 16 * 1024 * 1024,
-                Route::Download => 8 * 1024 * 1024,
+                Route::Download if size > tuning::DOWNLOAD_PART => self.tuning.download_part(),
+                Route::Download => tuning::DOWNLOAD_PART,
             }
         };
         seed.max(size.div_ceil(10_000).next_multiple_of(1024 * 1024))
@@ -454,9 +457,12 @@ impl Engine {
     }
 
     /// The HEAD needed for recovery can change the latency estimate. Keep
-    /// the original plan outside the window where balancing changes it.
+    /// the original plan outside the window where balancing changes it. The
+    /// rest of a batch, which may have changed, only divides parts further.
     pub(super) fn reusable_part(&self, size: u64, planned: u64, saved: u64) -> bool {
         saved == planned
+            || (self.options.automatic_part_size
+                && [planned, saved].map(tuning::automatic_download_part) == [true; 2])
             || self.balanced_part(size).is_some_and(|balanced| {
                 (saved == balanced || planned == balanced)
                     && [8 << 20, 16 << 20, LOCAL_PART, balanced].contains(&saved)

@@ -725,48 +725,69 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
         upload_buffers: Arc::new(tokio::sync::Semaphore::new(1)),
         object_parts: AtomicUsize::new(OBJECT_PARTS),
         upload_part: AtomicU64::new(UPLOAD_PART),
+        download_part: AtomicU64::new(DOWNLOAD_PART),
     }
 }
 
 #[test]
-fn a_few_objects_share_the_request_ceiling_within_memory() {
-    const MIB: u64 = 1 << 20;
+fn a_few_objects_share_the_request_ceiling_within_their_room() {
     let tuning = new_tuning(false, true);
-    let parts = |objects, memory| {
-        tuning.share(objects, 1 << 40, || memory);
+    let parts = |objects, room| {
+        tuning.share(objects, || room);
         tuning.object_parts()
     };
     tuning.configure(OBJECT_PARTS, 256, false);
-    assert_eq!(parts(1, u64::MAX), 256);
-    assert_eq!(parts(2, u64::MAX), 128);
-    assert_eq!(parts(3, u64::MAX), 86);
-    // An eighth of the memory, at 3 MiB a part, but never below the usual.
-    assert_eq!(parts(1, 4 << 30), 170);
-    assert_eq!(parts(1, 1 << 30), OBJECT_PARTS);
-    // Enough objects fill the limit by themselves, without a memory sample.
+    assert_eq!(parts(1, usize::MAX), 256);
+    assert_eq!(parts(2, usize::MAX), 128);
+    assert_eq!(parts(3, usize::MAX), 86);
+    // Little memory or few open files never leave less than the usual.
+    assert_eq!(parts(1, 170), 170);
+    assert_eq!(parts(1, 0), OBJECT_PARTS);
+    // Enough objects fill the limit by themselves, without looking at room.
     for objects in [4, 32] {
-        tuning.share(objects, 1 << 40, || unreachable!());
+        tuning.share(objects, || unreachable!());
         assert_eq!(tuning.object_parts(), OBJECT_PARTS);
     }
-    // A ceiling below the usual parts still bounds requests, not parts.
-    tuning.configure(OBJECT_PARTS, 16, false);
-    assert_eq!(parts(1, u64::MAX), OBJECT_PARTS);
-    assert_eq!(tuning.request_limit(), 16);
+    assert!(part_room() <= 256);
+}
 
-    // Small batches are divided among the starting requests.
-    for (bytes, part) in [
-        (0, 5),
-        (17 * MIB, 5),
-        (320 * MIB, 5),
-        (320 * MIB + 1, 6),
-        (400 * MIB, 7),
-        (1024 * MIB - 1, 16),
-        (1024 * MIB, 16),
-        (1 << 50, 16),
+#[test]
+fn parts_divide_a_batch_evenly_among_the_requests_it_starts_with() {
+    const MIB: u64 = 1 << 20;
+    let tuning = new_tuning(false, true);
+    let parts = |bytes, slots| {
+        tuning.divide(bytes, slots);
+        (tuning.upload_part() / MIB, tuning.download_part() / MIB)
+    };
+    tuning.configure(OBJECT_PARTS, 256, false);
+    for (bytes, expected) in [
+        (0, (5, 4)),
+        (100 * MIB, (5, 4)),
+        (320 * MIB, (5, 5)),
+        (400 * MIB, (7, 7)),
+        (512 * MIB, (8, 8)),
+        // One more part than the requests take at once would add a round of
+        // the usual size: two rounds of smaller parts take less time.
+        (512 * MIB + 1, (9, 5)),
+        (1024 * MIB, (16, 8)),
+        (1024 * MIB + 1, (9, 6)),
+        (1 << 40, (16, 8)),
+        (u64::MAX, (16, 8)),
     ] {
-        tuning.share(1, bytes, || 0);
-        assert_eq!(tuning.upload_part(), part * MIB, "{bytes}");
+        assert_eq!(parts(bytes, 256), expected, "{bytes}");
+        let (upload, download) = expected;
+        assert!(automatic_upload_part(upload * MIB, bytes.min(1 << 36)));
+        assert!(automatic_download_part(download * MIB));
     }
+    // Fewer parts at once, or a lower request limit, make larger ones.
+    assert_eq!(parts(100 * MIB, 4), (13, 7));
+    assert_eq!(parts(100 * MIB, 0), (15, 8));
+    tuning.configure(OBJECT_PARTS, 4, false);
+    assert_eq!(parts(100 * MIB, 256), (13, 7));
+    // Sizes no automatic upload uses are not taken from a record.
+    assert!(!automatic_upload_part(4 * MIB, 100 * MIB));
+    assert!(!automatic_upload_part(17 * MIB, 100 * MIB));
+    assert!(!automatic_upload_part(5 * MIB, 50_001 * MIB));
 }
 
 #[tokio::test(start_paused = true)]

@@ -505,8 +505,13 @@ fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
         assert!(engine.reusable_part(128 * MIB, other * MIB, 32 * MIB));
     }
     assert!(!engine.reusable_part(128 * MIB, 32 * MIB, 29 * MIB));
+    // The rest of a batch changes how far the usual parts are divided.
+    assert!(engine.reusable_part(1024 * MIB, 8 * MIB, 5 * MIB));
+    assert!(engine.reusable_part(1024 * MIB, 5 * MIB, 8 * MIB));
+    assert!(!engine.reusable_part(1024 * MIB, 8 * MIB, 3 * MIB));
     let explicit = planning_engine(&["--performance-tuning=s3-part-size=9M"]);
     assert!(!explicit.reusable_part(128 * MIB, 9 * MIB, 32 * MIB));
+    assert!(!explicit.reusable_part(128 * MIB, 5 * MIB, 8 * MIB));
 }
 
 #[test]
