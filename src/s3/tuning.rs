@@ -31,10 +31,11 @@
 //! change have finished, so a change is never judged by the requests that
 //! caused it. It ends once as many requests have finished as were in flight
 //! on average, which by Little's law takes a mean response time, and once
-//! the finished requests' time within the window accounts for most of the
-//! window's request-seconds in flight, so that quick checks finishing beside
-//! long transfers do not stand for the transfers. Requests that stay in
-//! flight only bound that wait, to at most `UNCOVERED_WAIT`.
+//! released slots account for most of the window's time in flight, so that
+//! quick checks finishing beside long transfers do not stand for the
+//! transfers. A released slot that needed no request contributes only to
+//! that accounting. It adds no work or completed request. Requests that
+//! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
 use super::{outage::Outage, Options, Route};
 use std::{
     sync::{
@@ -63,9 +64,8 @@ const MIN_COMPLETIONS: usize = 16;
 /// windows' time, so that a few slow ones cannot hold back every decision.
 const STRAGGLERS: usize = 16;
 const STRAGGLER_WINDOWS: u32 = 4;
-/// The share of the window's request-seconds in flight that the finished
-/// requests' time within the window must account for before it describes
-/// the limit.
+/// The share of the window's time in flight that released slots must
+/// account for before the window describes the limit.
 const COVERED: f64 = 0.7;
 /// The longest a window that has seen enough requests finish waits for the
 /// rest to account for its time. A request may take hours, so one still in
@@ -473,12 +473,10 @@ impl Window {
         if (self.completed as f64) < in_flight.max(MIN_COMPLETIONS as f64) {
             return None;
         }
-        // Little's law holds for the requests that finished only once their
-        // time within the window accounts for most of the time requests
-        // spent in flight in it: quick checks finishing beside long
-        // transfers would otherwise stand for the transfers too, and so
-        // would one long transfer from before the window finishing early in
-        // it while the others are still in flight.
+        // Wait for most of the time in flight to be accounted for. Quick
+        // checks finishing beside long transfers would otherwise stand for
+        // the transfers too, as would one long transfer from before the
+        // window finishing early while the others are still in flight.
         let covered = self.covered >= COVERED * self.area;
         // Once the window has waited long enough for its stragglers, those
         // still in flight count as having carried nothing yet, and the rate
