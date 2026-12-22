@@ -189,6 +189,31 @@ async fn idle_time_before_the_first_request_is_not_measured() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_place_given_back_unused_is_not_measured_as_a_request() {
+    let (budget, _) = new_budget(None, None);
+    budget.configure(2, 4096, false);
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let state = || {
+        let state = budget.state.lock().unwrap();
+        (
+            state.active,
+            state.control.as_ref().unwrap().window.completed,
+        )
+    };
+    let (sent, unsent) = (poll_permit(&budget, &mut cx), poll_permit(&budget, &mut cx));
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(state(), (2, 0));
+    unsent.unused();
+    assert_eq!(state(), (1, 0));
+    // Its place is free for a request that waits.
+    drop(poll_permit(&budget, &mut cx));
+    assert_eq!(state(), (1, 1));
+    drop(sent);
+    assert_eq!(state(), (0, 2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_burst_of_refusals_halves_once_until_the_requests_before_it_drain() {
     let (budget, outage) = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 4096, false);

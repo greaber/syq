@@ -117,7 +117,8 @@ and is retried, when the service sends nothing for 60 seconds; a copy inside
 the service, or the request that completes a multipart upload, may take 10
 minutes to answer. A transfer that keeps making progress has no time limit.
 If 8 requests in a row still fail, syq stops; rerun the command once the
-service is back.
+service is back. The parts of an object that the service can't read or store
+at all count as one failed request.
 
 ### Listing large prefixes
 

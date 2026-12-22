@@ -570,8 +570,6 @@ impl Engine {
         .await
         .map(|(hash, _)| hash)
     }
-    /// `failed` is shared by the ranges of one object. Once one has failed for
-    /// good, those that have yet to send a request return [`Stopped`].
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn download_fast_range_into(
         &self,
@@ -584,7 +582,7 @@ impl Engine {
         hashing: Option<(HashAlgorithm, u64)>,
         mut tree: Option<&mut subtrees::Part>,
         mut sample: Option<(&RangeRamp, u64)>,
-        failed: Option<&std::sync::atomic::AtomicBool>,
+        siblings: Option<&Siblings>,
     ) -> Result<(String, Option<String>)> {
         let mut slot = match initial_slot {
             Some(slot) => slot,
@@ -604,7 +602,8 @@ impl Engine {
         let mut fragments = bytes::BytesMut::new();
         loop {
             self.check_cancelled()?;
-            if failed.is_some_and(|failed| failed.load(Relaxed)) {
+            if attempt == 0 && siblings.is_some_and(|s| s.failed.load(Relaxed)) {
+                slot.unused();
                 return Err(Stopped.into());
             }
             let started = crate::s3::diagnostics::start();
@@ -616,6 +615,14 @@ impl Engine {
             // Whether this attempt's GET succeeded. A body or local write that
             // fails afterwards is not a sign that the service is down.
             let mut answered = initial.is_some();
+            let served = || {
+                if let Some(siblings) = siblings {
+                    siblings.parts.answered();
+                }
+            };
+            if answered {
+                served();
+            }
             let mut retry_delay = None;
             // Whether the GET failed in a way no resend can fix.
             let mut unanswerable = false;
@@ -678,6 +685,7 @@ impl Engine {
                     )
                     .map_err(|error| Permanent(error.to_string()))?;
                     answered = true;
+                    served();
                     if response.content_length() != Some(attempt_length as i64)
                         || response.e_tag() != Some(object.etag.as_str())
                         || (length > 0
@@ -853,14 +861,14 @@ impl Engine {
                     attempt += 1;
                 }
                 Err(e) => {
+                    if let Some(siblings) = siblings {
+                        siblings.failed.store(true, Relaxed);
+                    }
                     // A permanent GET error is still an answer from the service;
-                    // a GET that never reached it says nothing about it. One
-                    // object that cannot be read, however many ranges it has,
-                    // counts once: it must not look like an outage.
-                    let exhausted = !answered && !permanent(&e);
-                    let first = failed.is_none_or(|failed| !failed.swap(true, Relaxed));
-                    if !unanswerable && (first || !exhausted) {
-                        self.outage.failed(exhausted);
+                    // a GET that never reached it says nothing about it.
+                    if !unanswerable {
+                        let parts = siblings.map(|siblings| &siblings.parts);
+                        self.outage.part_failed(parts, !answered && !permanent(&e));
                     }
                     return Err(e);
                 }
@@ -879,6 +887,15 @@ fn flush_fragments(batch: &mut Vec<bytes::Bytes>, fragments: &mut bytes::BytesMu
     if !fragments.is_empty() {
         batch.push(std::mem::take(fragments).freeze());
     }
+}
+
+/// What the ranges of one object share.
+#[derive(Default)]
+pub(super) struct Siblings {
+    /// One has failed for good, and the object with it: those that have yet
+    /// to send a request return [`Stopped`] instead.
+    pub failed: std::sync::atomic::AtomicBool,
+    parts: crate::s3::outage::Parts,
 }
 
 /// A range that sent no request because another of its object had failed.

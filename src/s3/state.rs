@@ -350,6 +350,10 @@ mod tests {
         // Another copy's lock does not matter to a hint.
         assert_eq!(peek(b"upload"), Some(record));
         assert_eq!(peek(b"other"), None);
+        // Like the copy itself, it does not trust a cache behind a symlink.
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        assert!(State::peek_at::<serde_json::Value>(&link, b"upload").is_none());
         assert_eq!(entries(), before + 1);
         std::fs::write(cache.join(format!("{}.json", record_name(b"upload"))), b"{").unwrap();
         assert_eq!(peek(b"upload"), None);

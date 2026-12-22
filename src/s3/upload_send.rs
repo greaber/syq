@@ -19,6 +19,8 @@ pub(super) struct Upload<'a> {
     /// Set once Content-MD5 fixed a rejection, so later uploads send it.
     pub content_md5: &'a AtomicBool,
     pub outage: Option<&'a super::outage::Outage>,
+    /// Shared by the parts of one upload, for `outage`.
+    pub parts: Option<&'a super::outage::Parts>,
     /// The copy's cancellation flag and the notice that sets it: a wait
     /// before the next attempt ends early once the copy is cancelled, so the
     /// copy can still abort its uploads.
@@ -80,6 +82,9 @@ impl Upload<'_> {
                 .or_else(|| fallback.clone());
             match send(header).await? {
                 Ok(output) => {
+                    if let Some(parts) = self.parts {
+                        parts.answered();
+                    }
                     if let Some(outage) = self.outage {
                         outage.responded();
                     }
@@ -118,7 +123,7 @@ impl Upload<'_> {
                     // about whether it is down.
                     let local = super::retry::permanent(&e);
                     if let Some(outage) = self.outage.filter(|_| !local) {
-                        outage.failed(super::transfer::retryable(&e));
+                        outage.part_failed(self.parts, super::transfer::retryable(&e));
                     }
                     return Ok(Err(e));
                 }
@@ -152,6 +157,7 @@ pub(super) mod tests {
             retries: 2,
             content_md5: flag,
             outage: Some(outage),
+            parts: None,
             cancel: None,
         }
     }
@@ -178,6 +184,45 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(attempts, 3);
         assert_eq!(result.unwrap_err().code(), Some("BadDigest"));
+    }
+
+    /// Every part of an upload that the service cannot store fails, which is
+    /// no outage. Once it has stored one, each of the others counts.
+    #[tokio::test(start_paused = true)]
+    async fn an_uploads_parts_count_as_one_failure_until_one_is_stored() {
+        use super::super::outage::{Outage, Parts, LIMIT};
+        use futures_util::FutureExt;
+        let (flag, outage) = (AtomicBool::new(false), Outage::default());
+        let parts = Parts::default();
+        let send = |fails: bool| {
+            let part = Upload {
+                parts: Some(&parts),
+                retries: 0,
+                ..upload(&flag, &outage)
+            };
+            async move {
+                let reply = move || {
+                    std::future::ready(Ok(if fails {
+                        Err(error(500, "InternalError"))
+                    } else {
+                        Ok(())
+                    }))
+                };
+                part.send(async { unreachable!() }, |_| reply())
+                    .await
+                    .unwrap()
+                    .is_ok()
+            }
+        };
+        for _ in 0..2 * LIMIT {
+            assert!(!send(true).await);
+        }
+        assert!(outage.stopped().now_or_never().is_none());
+        assert!(send(false).await);
+        for _ in 0..LIMIT {
+            assert!(!send(true).await);
+        }
+        assert!(outage.stopped().now_or_never().is_some());
     }
 
     /// A rejection for a missing checksum adds Content-MD5, computed once,

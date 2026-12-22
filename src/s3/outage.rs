@@ -32,6 +32,24 @@ impl std::fmt::Debug for Requests {
     }
 }
 
+/// How the parts of one object count towards the stop. An object that the
+/// service cannot read or store fails every one of them, which says no more
+/// about the service than one failure does. Once a part was answered the
+/// object is being served, and each part that fails after that counts.
+#[derive(Debug, Default)]
+pub(crate) struct Parts {
+    answered: AtomicBool,
+    counted: AtomicBool,
+}
+impl Parts {
+    pub(crate) fn answered(&self) {
+        self.answered.store(true, Relaxed);
+    }
+    fn counts(&self) -> bool {
+        self.answered.load(Relaxed) || !self.counted.swap(true, Relaxed)
+    }
+}
+
 impl Outage {
     /// The service answered, even with an error such as 404 or 403.
     pub(crate) fn responded(&self) {
@@ -45,6 +63,13 @@ impl Outage {
             self.exhausted();
         } else {
             self.responded();
+        }
+    }
+
+    /// As [`Self::failed`], for a part of an object that has several.
+    pub(crate) fn part_failed(&self, parts: Option<&Parts>, retryable: bool) {
+        if !retryable || parts.is_none_or(Parts::counts) {
+            self.failed(retryable);
         }
     }
 
@@ -98,6 +123,35 @@ pub(crate) fn transient_status(status: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_objects_parts_count_once_until_one_is_answered() {
+        let outage = Outage::default();
+        let failures = || outage.failures.load(Relaxed);
+        // Every part of two objects fails: two failures.
+        for object in [Parts::default(), Parts::default()] {
+            for _ in 0..2 * LIMIT {
+                outage.part_failed(Some(&object), true);
+            }
+        }
+        assert_eq!(failures(), 2);
+        // The service goes away while it is serving an object.
+        let served = Parts::default();
+        outage.part_failed(Some(&served), true);
+        served.answered();
+        for _ in 0..LIMIT - 4 {
+            outage.part_failed(Some(&served), true);
+        }
+        assert_eq!(failures(), LIMIT - 1);
+        assert!(!outage.stopped.load(Relaxed));
+        // A refusal is an answer, whichever part it is for.
+        outage.part_failed(Some(&Parts::default()), false);
+        assert_eq!(failures(), 0);
+        for _ in 0..LIMIT {
+            outage.part_failed(None, true);
+        }
+        assert!(outage.stopped.load(Relaxed));
+    }
 
     #[tokio::test]
     async fn stops_only_after_consecutive_exhausted_requests() {

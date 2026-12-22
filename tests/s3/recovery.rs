@@ -81,6 +81,10 @@ pub(super) fn serve_upload(
             return reply(socket, 403, &[], b"", false);
         }
         ("recovery-upload-denied-part", "PUT") => return reply(socket, 403, &[], b"", false),
+        ("recovery-upload-unwritable", "PUT") if target.contains("/bad") => {
+            let body = b"<Error><Code>InternalError</Code></Error>";
+            return reply(socket, 500, &[], body, false);
+        }
         ("recovery-upload-conflict", "POST") if target.contains("uploadId=") => {
             assert_eq!(headers["if-none-match"], "*");
             return reply(socket, 412, &[], b"", false);
@@ -210,7 +214,9 @@ pub(super) fn serve_upload(
     }
 }
 
-const LARGE_PART: usize = 16 << 20;
+// A size that neither a nearby nor a distant server's plan would choose.
+const RECORDED_PART: usize = 12 << 20;
+const LAST_PART: usize = 5 << 20;
 /// Refuse the second part of an upload once. The next run lists the first,
 /// which must not be sent again, and sends the second at the same size.
 fn serve_interrupted_upload(
@@ -225,7 +231,7 @@ fn serve_interrupted_upload(
         "HEAD" => (404, String::new()),
         "GET" if target.contains("uploadId=new-upload") => {
             listed.store(true, Ordering::SeqCst);
-            (200, format!("<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>\"part\"</ETag><Size>{LARGE_PART}</Size></Part></ListPartsResult>"))
+            (200, format!("<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>\"part\"</ETag><Size>{RECORDED_PART}</Size></Part></ListPartsResult>"))
         }
         "GET" => (
             200,
@@ -239,11 +245,11 @@ fn serve_interrupted_upload(
             fields.push(("ETag".into(), "\"part\"".into()));
             if target.contains("partNumber=1&") {
                 assert!(!listed.load(Ordering::SeqCst), "a listed part was resent");
-                assert_eq!(length, LARGE_PART);
+                assert_eq!(length, RECORDED_PART);
                 (200, String::new())
             } else {
                 assert!(target.contains("partNumber=2&"), "{target}");
-                assert_eq!(length, 1 << 20);
+                assert_eq!(length, LAST_PART);
                 let first = !refused.swap(true, Ordering::SeqCst);
                 (if first { 403 } else { 200 }, String::new())
             }
@@ -605,6 +611,51 @@ fn ordinary_multipart_upload_stores_whole_file_hash() {
     assert!(server.gate.0.load(Ordering::Relaxed));
 }
 
+/// Eight parts of one upload that the service cannot store fail together. They
+/// are not an outage: the file after it is still copied.
+#[test]
+fn one_upload_that_cannot_be_stored_does_not_stop_the_others() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("bad"), vec![b'x'; 40 << 20]).unwrap();
+    std::fs::write(source.join("good"), vec![b'x'; SIZE]).unwrap();
+    let server = Server::start("recovery-upload-unwritable");
+    // The usual three parts at once would fail too few requests.
+    let usual = server.command(temp.path());
+    let mut command = Command::new(usual.get_program());
+    command
+        .current_dir(temp.path())
+        .args(usual.get_args().map(|arg| {
+            if arg == "s3-parts-per-object=3" {
+                "s3-parts-per-object=8".as_ref()
+            } else {
+                arg
+            }
+        }));
+    for (name, value) in usual.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let output = command
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-objects=1"])
+        .args([
+            "--srcs-in",
+            "source",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "prefix",
+        ])
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert!(server.gate.0.load(Ordering::Relaxed), "good was completed");
+}
+
 /// Parts waiting for their turn when one is refused are not sent.
 #[test]
 fn a_refused_part_stops_those_still_waiting_for_a_request() {
@@ -641,7 +692,7 @@ fn an_interrupted_upload_keeps_its_part_size() {
     let server = Server::start("recovery-upload-resume");
     std::fs::write(
         temp.path().join("source"),
-        vec![b'x'; LARGE_PART + (1 << 20)],
+        vec![b'x'; RECORDED_PART + LAST_PART],
     )
     .unwrap();
     let copy = |tuning: &[&str]| {
@@ -653,14 +704,14 @@ fn an_interrupted_upload_keeps_its_part_size() {
             .capture_output()
             .unwrap()
     };
-    let first = copy(&["--performance-tuning", "s3-part-size=16M"]);
+    let first = copy(&["--performance-tuning", "s3-part-size=12M"]);
     assert!(!first.status.success(), "{}", output_text(&first));
     assert!(
         server.gate.0.load(Ordering::SeqCst),
         "{}",
         output_text(&first)
     );
-    // On its own this file would now be sent in 6 MiB parts.
+    // On its own this file would now be sent in parts of 6 or 16 MiB.
     let rerun = copy(&[]);
     assert!(rerun.status.success(), "{}", output_text(&rerun));
     assert!(

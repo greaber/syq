@@ -572,6 +572,7 @@ impl Engine {
             retries: self.options.retries,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
+            parts: None,
             cancel: Some((&self.cancelled, &self.cancel_wake)),
         }
     }
@@ -2120,6 +2121,7 @@ impl Engine {
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = std::sync::atomic::AtomicBool::new(false);
+                let parts = super::outage::Parts::default();
                 let results = stream::iter(0..size.div_ceil(part_size))
                     .take_while(|_| std::future::ready(!failed.load(Relaxed)))
                     .map(|index| {
@@ -2130,6 +2132,7 @@ impl Engine {
                         let acknowledged = &acknowledged;
                         let save = &save;
                         let failed = &failed;
+                        let parts = &parts;
                         // Without request checksums any precomputed value is a
                         // Content-MD5 fallback, not part of the recovery identity.
                         let checksum = checksums.get(index as usize).map(String::as_str);
@@ -2164,15 +2167,23 @@ impl Engine {
                                 }
                             }
                             let mut slot = self.tuning.requests.acquire().await;
-                            // The failure itself is already among the results.
-                            anyhow::ensure!(
-                                !failed.load(Relaxed),
-                                "another part of this S3 upload failed"
-                            );
+                            if failed.load(Relaxed) {
+                                // The failure is already among the results.
+                                slot.unused();
+                                bail!("another part of this S3 upload failed");
+                            }
                             let payload = request_payload(payload.as_ref(), source).await?;
                             let payload = &payload;
-                            let output = self
-                                .upload_request(&source.key, Some(number), algorithm, checksum)
+                            let request = super::upload_send::Upload {
+                                parts: Some(parts),
+                                ..self.upload_request(
+                                    &source.key,
+                                    Some(number),
+                                    algorithm,
+                                    checksum,
+                                )
+                            };
+                            let output = request
                                 .send(
                                     content_md5(payload, offset, length),
                                     |content_md5| async move {
@@ -3703,8 +3714,7 @@ impl Engine {
         // Without a part, as when there is no room for the object or it can be
         // found but not read, there is no progress for a rerun to keep.
         let abandon = |record: &DownloadRecord| {
-            if record.state.parts.is_empty() {
-                let _ = remove_partial(root, &record.state);
+            if record.state.parts.is_empty() && remove_partial(root, &record.state).is_ok() {
                 let _ = state.clear();
             }
         };
@@ -3745,21 +3755,21 @@ impl Engine {
         let object = Arc::new(object);
         let parts = object.size.div_ceil(part_size);
         let _interval = self.progress.copying_interval();
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let siblings = Arc::new(fast::Siblings::default());
         let limit = local_limit
             .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
             .unwrap_or(workers);
         let ramp = (limit > workers).then(|| Arc::new(fast::RangeRamp::new(limit)));
         let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
             .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
-            .take_while(|_| std::future::ready(!failed.load(Relaxed)))
+            .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
                 let output = output.clone();
                 let file = file.clone();
                 let record = record.clone();
                 let object = object.clone();
                 let engine = self.clone();
-                let failed = failed.clone();
+                let siblings = siblings.clone();
                 let state = &state;
                 let initial = if index == 0 { initial.take() } else { None };
                 // The metadata GET can have buffered data while the partial
@@ -3810,7 +3820,7 @@ impl Engine {
                                 Some((range_algorithm, part_size)),
                                 tree.as_mut(),
                                 sample.as_deref().map(|r| (r, index)),
-                                Some(&failed),
+                                Some(&siblings),
                             )
                             .await?;
                         output.flush().await?;
@@ -3850,7 +3860,7 @@ impl Engine {
             .buffer_unordered(limit)
             .inspect(|result| {
                 if result.is_err() {
-                    failed.store(true, Relaxed);
+                    siblings.failed.store(true, Relaxed);
                 }
             })
             .collect::<Vec<Result<_>>>()
@@ -4196,7 +4206,6 @@ impl Engine {
         getrandom::fill(&mut random)?;
         let partial = local::join(parent, &super::prune::partial_name(&random));
         let file = root.create_file(&RelativePath::new(partial.as_bytes())?, 0o600)?;
-        file.set_len(object.size)?;
         let m = file.metadata()?;
         crate::rooted::note_created_owner(m.dev(), m.uid());
         let record = DownloadState {
@@ -4211,6 +4220,10 @@ impl Engine {
             parts: BTreeMap::new(),
             hash_algorithm: self.args.hashing.algorithm,
         };
+        if let Err(error) = file.set_len(object.size) {
+            let _ = remove_partial(root, &record);
+            return Err(error.into());
+        }
         if save {
             state.save(&record)?;
         }

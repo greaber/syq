@@ -2961,19 +2961,57 @@ fn s3_refused_multipart_download_leaves_no_partial_or_record() {
     );
     // The HEAD, and the first of thirteen ranges.
     assert_eq!(server.requests.load(Ordering::Relaxed), 2);
-    let left: Vec<_> = std::fs::read_dir(temp.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .filter(|name| name != "cache")
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
-    assert!(!std::fs::read_dir(temp.path().join("cache/syq/s3"))
-        .unwrap()
-        .any(|entry| entry
+    assert_nothing_to_resume(temp.path());
+}
+
+fn assert_nothing_to_resume(temp: &Path) {
+    let names = |directory: &Path| -> Vec<_> {
+        std::fs::read_dir(directory)
             .unwrap()
-            .path()
-            .extension()
-            .is_some_and(|e| e == "json")));
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    assert_eq!(names(temp), ["cache"]);
+    let records = names(&temp.join("cache/syq/s3"));
+    assert!(
+        records.iter().all(|name| name.ends_with(".lock")),
+        "{records:?}"
+    );
+}
+
+/// Nor does one that the destination has no room for.
+#[test]
+fn s3_download_too_large_for_its_destination_leaves_nothing() {
+    use std::os::unix::process::CommandExt;
+    let server = Server::start("denied-get");
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut command = server.command_with_part_size(temp.path(), 0, true);
+    command.args(["--s3-endpoint", &server.address]).args([
+        "--from",
+        "s3://bucket",
+        "data/file",
+        "--as",
+        "download",
+    ]);
+    // The 65 MiB object is larger than any file this process may make.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 32 << 20,
+                rlim_max: 32 << 20,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.capture_output().unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    // Only the HEAD: there was no file to put a range in.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    assert_nothing_to_resume(temp.path());
 }
 
 #[test]
