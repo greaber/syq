@@ -78,6 +78,11 @@ def number(value):
     return f"{value:.3g}"
 
 
+def times(factor):
+    """How many times more, or less."""
+    return f"{number(tidy(max(factor, 1 / factor)))} times"
+
+
 def size_words(kilobytes):
     if kilobytes >= 1024:
         return f"{number(kilobytes / 1024)} MB"
@@ -95,14 +100,10 @@ def change_words(change):
     by, what = change["by"], "it" if change.get("of", "all") == "all" else "its capacity"
     if by == 0:
         effect = "it stops responding"
-    elif by < 1:
-        effect = f"{what} drops {number(1 / by)}-fold"
-        if what == "it":
-            effect = f"it is {number(1 / by)} times slower"
     elif what == "it":
-        effect = f"it is {number(by)} times faster"
+        effect = f"it is {times(by)} {'slower' if by < 1 else 'faster'}"
     else:
-        effect = f"its capacity grows {number(by)}-fold"
+        effect = f"its capacity is {times(by)} {'lower' if by < 1 else 'higher'}"
     lasting = f" for {number(change['for_s'])} s" if change.get("for_s") else ""
     if not change["at_s"]:
         return f"at first {effect}{lasting}"
@@ -133,8 +134,12 @@ def words(dials):
     if s["link_mb_s"]:
         facts.append(f"sends {number(s['link_mb_s'])} MB/s")
     if s["crowd"]:
-        facts.append(f"loses {s['crowd'][1]:.0%} of its speed with every doubling "
-                     f"past {number(s['crowd'][0])} requests")
+        most, loss = number(s["crowd"][0]), f"{s['crowd'][1]:.0%}"
+        if s["requests_per_s"]:
+            facts.append(f"loses {loss} of that with every doubling past {most} requests at once")
+        else:
+            facts.append(f"is fastest with {most} at once, losing {loss} of its speed with every "
+                         "doubling")
     text += f". {'Each' if s['slow'] == 'both' else 'It'} {listed(facts)}"
     more = []
     if s["stragglers"]:
@@ -154,8 +159,8 @@ def words(dials):
         more.append(f"the machine has {' and '.join(machine)}")
     if s["earlier"]:
         before = {dial: value for dial, value in s["earlier"].items() if dial != "copies"}
-        when = "just like it" if not before else "made before it had these limits"
-        more.append(f"syq remembers {s['earlier']['copies']} copies {when}")
+        when = "just like it ran before" if not before else "ran before it had these limits"
+        more.append(f"{s['earlier']['copies']} copies {when}")
     return ". ".join([text] + [part[0].upper() + part[1:] for part in more]) + "."
 
 

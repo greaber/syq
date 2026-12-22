@@ -155,6 +155,38 @@ class Situations(unittest.TestCase):
         self.assertEqual(place("nfs"), (True, False))
         self.assertEqual(place("memory"), (False, True))
 
+    def test_sentences_say_what_is_run(self):
+        for dials, sentence in (
+                ({"files": 1500, "request_ms": 20, "at_once": 8,
+                  "change": {"at_s": 4, "by": 0.25, "of": "capacity"}},
+                 "Update 1,500 files of 4 KB from a network mount. It takes 20 ms a request and "
+                 "serves 8 at once. After 4 s its capacity is 4 times lower."),
+                ({"files": 100, "crowd": [16, 0.5], "place": "disk", "slow": "destination",
+                  "new": True, "change": {"at_s": 0, "by": 0, "for_s": 2}},
+                 "Copy 100 files of 4 KB to a local disk. It takes 10 ms a request and is fastest "
+                 "with 16 at once, losing 50% of its speed with every doubling. At first it stops "
+                 "responding for 2 s."),
+                ({"files": 0, "large_files": 2, "place": "ssh", "slow": "destination",
+                  "request_ms": 50, "link_mb_s": 12, "memory_gb": 4, "earlier": {"copies": 2}},
+                 "Update 2 files of 64 MB to a server over SSH. It is 50 ms away and sends "
+                 "12 MB/s. The machine has 4 GB of free memory. 2 copies just like it ran "
+                 "before.")):
+            self.assertEqual(situations.words(dials), sentence)
+
+    def test_timing_given_to_the_guest_matches_the_dials(self):
+        dials = situations.full({"request_ms": 20, "crowd": [16, 0.5]})
+        place = situations.volume(dials, 1, 1)
+        # Storage is at its fastest with exactly the count it is said to be.
+        self.assertAlmostEqual(place["requests_per_second"], 16 / 0.020)
+        self.assertNotIn("disk", place)
+        change = {"at_s": 4, "by": 0.25, "for_s": 3, "of": "capacity"}
+        place = situations.volume(situations.full({"at_once": 8, "change": change}), 1, 1)
+        self.assertEqual(place["schedule"], [
+            {"at_s": 4, "speed": 1, "shared_speed": 0.25, "channels": 2}, {"at_s": 7}])
+        far = situations.link(situations.full(
+            {"place": "nfs", "request_ms": 10, "link_mb_s": 100, "change": change}), 1)
+        self.assertEqual(far["schedule"][0]["megabytes_per_second"], 25)
+
     def test_a_calm_dial_goes_unmentioned(self):
         plain = situations.words({"files": 500})
         self.assertNotIn("CPU", plain)
