@@ -118,6 +118,8 @@ def real(options):
     # Copies that wait for storage can share the machine. Those that only
     # compute would slow each other down, so they run alone.
     alone = [situation for situation in chosen if situation not in both]
+    load = report.load_words(os.getloadavg()[0], os.cpu_count())
+    machine.say(load)
     for group, jobs in ((both, options.jobs and max(1, options.jobs // 4)), (alone, 1)):
         if not group:
             continue
@@ -125,6 +127,7 @@ def real(options):
         runs.add([(situation, arm, evaluate.draws_of(situation, options.draws))
                   for situation in group for arm in [*automatic, best.get(situation.name)] if arm],
                  "copies in real time")
+    print(load + "\n")
     print(report.reality(chosen, virtual, runs.results, [build.name for build in automatic], best,
                          (machine.KERNEL, os.uname().release)))
     if not options.only:

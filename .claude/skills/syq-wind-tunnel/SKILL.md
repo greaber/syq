@@ -72,9 +72,14 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
    recorded.
 5. Repeat with `real` the ones that matter before claiming a speedup or a
    regression, and a few that looked harmless. What both the simulator and the
-   wind tunnel miss shows only there. Leave the machine to it meanwhile. It
-   also gives the coordinator's and the receiver's CPU time and peak memory.
-   It cannot run NFS, SSH or TCP situations. Those need a real second machine.
+   wind tunnel miss shows only there. It also gives the coordinator's and the
+   receiver's CPU time and peak memory. It cannot run NFS, SSH or TCP
+   situations. Those need a real second machine.
+
+   Run `real` only on a quiet machine, where nobody else is measuring
+   anything. It says how high the load was when it began. `compare` and
+   `search` do not care, but slow down what others measure, so keep `--jobs`
+   low where others work.
 6. Add a find worth keeping to `KNOWN` in `scripts/wind_tunnel/situations.py`,
    or in `simulator.py` if it is one of the simulator's. Leave out the
    simulator's `holdout` suite, which is for independent checks.

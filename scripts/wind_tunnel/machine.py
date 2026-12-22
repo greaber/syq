@@ -270,9 +270,9 @@ class Tunnel:
 
     def __init__(self, jobs=None, real=False):
         self.real = real
-        # Leave most of a shared machine alone, though the virtual machines
-        # only take time nothing else wants.
-        self.jobs = jobs or max(2, os.cpu_count() // (8 if real else 3))
+        # Leave most of a shared machine alone. Virtual machines only take time
+        # nothing else wants, but still get in the way of what others measure.
+        self.jobs = jobs or max(2, os.cpu_count() // (8 if real else 6))
         require("cargo", "unshare" if real else "chrt")
         self.program, self.preload = guest()
         self.kernel = None if real else kernel()

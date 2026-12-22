@@ -357,6 +357,11 @@ class Judging(unittest.TestCase):
         self.assertIn("1.00 times as long as virtual ones", text)
         self.assertIn("Versions differ", text)
 
+    def test_real_copies_say_how_busy_the_machine_was(self):
+        self.assertEqual(report.load_words(3.2, 96),
+                         "Load when the real copies began: 3 on 96 CPUs.")
+        self.assertIn("150 on 96 CPUs. That is too much", report.load_words(149.6, 96))
+
     def test_real_copies_say_whether_the_verdict_on_a_change_was_right(self):
         chosen = [situations.Situation(name, name.capitalize(), {"files": 10})
                   for name in ("right", "partly", "wrong", "memory")]
@@ -1009,7 +1014,8 @@ class CommandLine(unittest.TestCase):
             return machine.Build(name, "", Path(f"{name}-{release}"))
         options = argparse.Namespace(only=["far", "fast-small"], build="new", base="old", draws=1,
                                      jobs=8)
-        with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str),
+        with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
+                                  say=lambda _text: None),
               contextlib.redirect_stdout(io.StringIO()) as said):
             command_line().real(options)
         # Real copies: two builds and the best fixed count, then two builds.

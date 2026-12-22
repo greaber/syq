@@ -224,6 +224,15 @@ def finds(found, new):
     return "\n".join(lines)
 
 
+def load_words(load, cpus):
+    """How busy the machine was before real copies began, as they themselves
+    raise its load by waiting for storage."""
+    text = f"Load when the real copies began: {load:.0f} on {cpus} CPUs."
+    if load > cpus / 4:
+        text += " That is too much to rely on their times. Repeat them on a quiet machine."
+    return text
+
+
 def reality(chosen, virtual, real, builds, best, kernels):
     """Virtual against real seconds, and what the real copies cost. `kernels`
     names the virtual machine's version and this machine's."""
