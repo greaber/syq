@@ -299,6 +299,9 @@ impl std::error::Error for LinkUnavailable {}
 pub struct Root {
     directory: File,
     identity: RootIdentity,
+    /// Different for each opened root, which `identity` is not: bind mounts
+    /// of one directory share it, and can show different entries below.
+    instance: u64,
     #[cfg(target_os = "linux")]
     partial_name_limits: OnceLock<Mutex<HashMap<Vec<u8>, usize>>>,
     /// What the root's filesystem type implies, once read: its descriptor
@@ -386,8 +389,10 @@ impl Root {
         if !metadata.is_dir() {
             bail!("confined root descriptor is not a directory");
         }
+        static INSTANCES: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             directory,
+            instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             #[cfg(target_os = "linux")]
             partial_name_limits: OnceLock::new(),
             #[cfg(target_os = "linux")]
@@ -935,8 +940,13 @@ impl Root {
         if path.is_empty() {
             return self.open_metadata(path);
         }
-        let (parent, leaf) = self.hold_parent(path, held)?;
-        open_metadata_at(&parent.directory, &component_cstring(leaf))
+        let (parents, leaf) = path.leaf()?;
+        let directory = if parents.is_empty() {
+            &self.directory
+        } else {
+            &self.hold_parent(path, held)?.0.directory
+        };
+        open_metadata_at(directory, &component_cstring(leaf))
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
@@ -1736,7 +1746,7 @@ impl Root {
         held: &'a mut Option<HeldParent>,
     ) -> Result<(&'a mut HeldParent, &'p [u8])> {
         let (parents, leaf) = path.leaf()?;
-        let root = (self.identity.dev, self.identity.ino);
+        let root = self.instance;
         if !held
             .as_ref()
             .is_some_and(|parent| parent.root == root && parent.components == parents)
@@ -3474,7 +3484,7 @@ impl std::ops::Deref for DirectoryHandle<'_> {
 /// keeps open between names, with the permissions its default ACL lets new
 /// entries have, once read.
 pub struct HeldParent {
-    root: (u64, u64),
+    root: u64,
     components: Vec<u8>,
     directory: File,
     permitted: Option<u32>,

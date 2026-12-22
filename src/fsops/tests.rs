@@ -7183,6 +7183,36 @@ fn metadata_parent_cache_distinguishes_opened_roots_with_same_inode() {
     );
 }
 
+/// As the test above, for the inode metadata of files from several roots.
+#[test]
+fn inode_metadata_reads_distinguish_opened_roots_with_same_inode() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let base = temporary.path();
+    let replace_parent = |to: &str, contents: &[u8]| {
+        if base.join("parent").exists() {
+            fs::rename(base.join("parent"), base.join(to)).unwrap();
+        }
+        fs::create_dir(base.join("parent")).unwrap();
+        fs::write(base.join("parent/file"), contents).unwrap();
+    };
+    replace_parent("", b"old");
+    let first = Root::open(base).unwrap();
+    let second = Root::open(base).unwrap();
+    assert_eq!(first.identity(), second.identity());
+    let path = RelativePath::new(b"parent/file").unwrap();
+    let mut held = None;
+    let mut size = |root: &Root| {
+        let file = root.open_metadata_held(&path, &mut held).unwrap();
+        file.metadata().unwrap().len()
+    };
+    assert_eq!(size(&first), 3);
+    // Without mount privileges, a replaced directory stands in for a bind
+    // mount that shows another one there.
+    replace_parent("old-parent", b"replacement");
+    assert_eq!(size(&first), 3);
+    assert_eq!(size(&second), 11);
+}
+
 #[test]
 fn metadata_chunk_pins_parent_and_new_request_resolves_replacement() {
     let temporary = crate::test_support::tempdir().unwrap();

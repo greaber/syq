@@ -207,11 +207,21 @@ impl FsOps {
         if !self.inode_preservation.any() {
             return Ok(());
         }
-        let root_directory = match source {
-            Some(source) => Some(&self.registered_source_handle(source)?.root),
-            None => self.destination_root.as_ref(),
+        let network = if let Some(source) = source {
+            let handle = self.registered_source_handle(source)?;
+            handle.root.on_network_file_system()
+        } else {
+            // A scan of a mount beneath the destination root names it first.
+            self.destination_root.as_ref().is_some_and(|directory| {
+                let device = directory.identity().dev;
+                let top = root.split(|byte| *byte == b'/').next().unwrap_or_default();
+                directory.on_network_file_system()
+                    || entries.first().is_some_and(|entry| entry.dev != device)
+                        && !top.is_empty()
+                        && directory.entry_on_network_file_system(top)
+            })
         };
-        let readers = Readers::of(root_directory.is_some_and(|root| root.on_network_file_system()));
+        let readers = Readers::of(network);
         let captured = self.capture_in_parallel(entries, readers, |held, entry| {
             let path = join(root, &entry.path);
             let reference = source.map(|s| s.join(&entry.path)).transpose()?;
@@ -244,7 +254,11 @@ impl FsOps {
             // process's descriptor table: more of them take little less time
             // and several times the CPU time. Below the minimum, waking the
             // pool takes longer than the reads.
-            Readers::Local => (256, 8),
+            Readers::Local => (256, LOCAL_READERS),
+            // Each thread holds a directory and an entry open.
+            Readers::Network if nofile_limits().is_ok_and(|limits| limits.rlim_cur < 1024) => {
+                (parallel_minimum(true), LOCAL_READERS)
+            }
             Readers::Network => (parallel_minimum(true), PAR_THREADS),
         };
         let threads = if reads_files && items.len() >= minimum {
@@ -372,7 +386,7 @@ impl FsOps {
         if *bytes > LIMIT || found.is_empty() {
             return *bytes <= LIMIT;
         }
-        let readers = self.destination_readers(paths);
+        let readers = self.destination_readers(paths, entries);
         // Threads share the count, so that all of them stop reading once the
         // reply has outgrown its frame or one of them has failed.
         let used = AtomicUsize::new(*bytes);
@@ -406,9 +420,24 @@ impl FsOps {
         true
     }
 
-    fn destination_readers(&mut self, paths: &[PathBytes]) -> Readers {
-        let first: Vec<_> = paths.first().into_iter().map(Vec::as_slice).collect();
-        Readers::of(self.destination_on_network_file_system(&first))
+    /// The threads to read the entries found at `paths` with. Only entries on
+    /// another device than the destination root's can be on a network
+    /// filesystem when the root is not.
+    fn destination_readers(&mut self, paths: &[PathBytes], entries: &[Option<Entry>]) -> Readers {
+        let Some(root) = &self.destination_root else {
+            return Readers::Local;
+        };
+        let device = root.identity().dev;
+        let mut mounted: Vec<&[u8]> = Vec::new();
+        for (path, entry) in paths.iter().zip(entries) {
+            if entry.as_ref().is_some_and(|entry| entry.dev != device) {
+                let top = path.split(|byte| *byte == b'/').next().unwrap_or_default();
+                if mounted.last() != Some(&top) {
+                    mounted.push(top);
+                }
+            }
+        }
+        Readers::of(self.destination_on_network_file_system(&mounted))
     }
 
     pub(super) fn stat_many_request(
@@ -453,12 +482,14 @@ impl FsOps {
                 self.registered_source_handle(source)
                     .is_ok_and(|handle| handle.root.on_network_file_system())
             })),
-            None => self.destination_readers(paths),
+            None => self.destination_readers(paths, &entries),
         };
         self.capture_found(paths, sources, follow, readers, &mut entries)?;
         Ok(entries)
     }
 }
+
+const LOCAL_READERS: usize = 8;
 
 /// The threads that read a batch's inode metadata.
 #[derive(Clone, Copy)]
