@@ -822,6 +822,11 @@ impl RangeQueue {
         Some(self.remove(len, idx, off))
     }
 
+    fn pop_for(&mut self, idx: usize) -> Option<QueuedRange> {
+        let &(len, off) = self.by_file.get(&idx)?.last()?;
+        Some(self.remove(len, idx, off))
+    }
+
     fn take_short(&mut self, idx: usize, max_size: u64) -> Option<QueuedRange> {
         let &(len, off) = self.by_file.get(&idx)?.first()?;
         (len <= max_size).then(|| self.remove(len, idx, off))
@@ -932,7 +937,6 @@ impl FileQueue {
         self.pop_group(group)
     }
 
-    #[cfg(test)]
     fn peek(&self) -> Option<&(u64, Reverse<FileOrder>)> {
         self.heads.last().map(|(item, _)| item)
     }
@@ -1045,7 +1049,8 @@ impl Inner {
 /// How waiting workers are woken. `cv` has one kind of waiter, a worker in
 /// `take`, so a change that makes some number of items takeable wakes that
 /// many waiters (`wake_takers`) and the rest sleep on. A waiter woken for an
-/// item that another worker took looks, finds nothing and waits again. All
+/// item that another worker took looks, finds nothing and waits again.
+/// A borrowed control that can't take a companion passes the wakeup on. All
 /// of them are woken together only by a change every waiter waits for: work
 /// is released, the scan ends, or the copy is aborted or finishes.
 ///
@@ -1078,6 +1083,9 @@ pub struct Sched {
     batch_readers: AtomicUsize,
     slow_batch_reads: OnceLock<Instant>,
     uploading: AtomicUsize,
+    /// The one file sharing an upload across the planner's channel and
+    /// workers. Keep its identity even after the initial ranges are claimed.
+    shared_upload: OnceLock<usize>,
     initial_range_workers: AtomicUsize,
     tune_request: AtomicUsize,
     pub jobs: Mutex<Jobs>,
@@ -1303,6 +1311,7 @@ impl Sched {
             batch_readers: AtomicUsize::new(0),
             slow_batch_reads: OnceLock::new(),
             uploading: AtomicUsize::new(0),
+            shared_upload: OnceLock::new(),
             initial_range_workers: AtomicUsize::new(0),
             tune_request: AtomicUsize::new(0),
             jobs: Mutex::new(Jobs::default()),
@@ -1571,15 +1580,35 @@ impl Sched {
             .is_some_and(|&detected| started <= detected)
     }
 
+    pub fn plan_shared_upload(&self, idx: usize) {
+        self.shared_upload.set(idx).expect("one shared upload");
+        self.defer_spare_until_ranges();
+    }
+
+    pub fn shares_upload(&self, idx: usize) -> bool {
+        self.shared_upload.get() == Some(&idx)
+    }
+
+    /// Only a plan with companions needs a separate choice of work for
+    /// the control. Single-file resumes can use ordinary range stealing.
+    pub fn upload_with_companions(&self) -> Option<usize> {
+        let idx = *self.shared_upload.get()?;
+        self.jobs.lock().unwrap().multiple_files().then_some(idx)
+    }
+
+    pub fn is_upload_companion(&self, idx: usize) -> bool {
+        self.shared_upload.get().is_some_and(|&file| file != idx)
+    }
+
     pub fn reserve_initial_ranges(&self, workers: usize) {
         // Reserve runnable work, not workers: an early connection can take
         // another queued range if its peers are still connecting.
         self.initial_range_workers.store(workers, Relaxed);
     }
 
-    pub fn request_direct_fallback(&self) {
+    pub fn request_direct_fallback(&self, idx: usize) {
         let workers = self.direct_fallback_workers.load(Relaxed);
-        if workers > 0 {
+        if workers > 0 && !self.is_upload_companion(idx) {
             self.request_worker_count(workers);
         }
     }
@@ -1994,9 +2023,9 @@ impl Sched {
             parallel: false,
             sufficient: false,
         };
-        // While scanning, the queue is incomplete and none of its totals qualify
-        // a probe. Preserve the existing early return and mark that explicitly.
-        if !g.scan_done {
+        // A probe needs the full queue. Companion progress during Prepare
+        // must not start more logins before we know which ranges can run.
+        if !g.scan_done || (g.defer_spare_until_ranges && self.shared_upload.get().is_some()) {
             return evidence;
         }
         let mut bytes = g.files.bytes + g.ranges.bytes;
@@ -2134,17 +2163,23 @@ impl Sched {
         self.wake_takers(g, 1);
     }
 
+    #[cfg(test)]
     pub fn next(&self) -> Item {
-        self.take(true).expect("a waiting take returns an item")
+        self.take(true, None)
+            .expect("a waiting take returns an item")
     }
 
     /// `next` without waiting: None when there is no work yet, though the
     /// copy has not finished.
+    #[cfg(test)]
     pub fn try_next(&self) -> Option<Item> {
-        self.take(false)
+        self.take(false, None)
     }
 
-    fn take(&self, wait: bool) -> Option<Item> {
+    /// A borrowed control owns the destination stages and cannot reconnect.
+    /// Give it only the large file and its queued ranges. Ordinary workers
+    /// can retry a companion batch even if its reply was lost.
+    pub fn take(&self, wait: bool, upload_only: Option<usize>) -> Option<Item> {
         let mut g = self.inner.lock().unwrap();
         let mut woken = false;
         loop {
@@ -2152,12 +2187,32 @@ impl Sched {
                 self.tune_cv.notify_one();
                 return Some(Item::Exit);
             }
-            if g.scan_done || g.work_released {
-                if let Some((idx, off, end, split)) = g.ranges.pop() {
+            let released = g.scan_done || g.work_released;
+            if released {
+                let queued = match upload_only {
+                    Some(idx) => g.ranges.pop_for(idx),
+                    None => g.ranges.pop(),
+                };
+                if let Some((idx, off, end, split)) = queued {
                     let range = g.claim_range(idx, off, end, split);
                     self.wake_thief_for(&g, &range);
                     return Some(Item::Range(range));
                 }
+            }
+            if let Some(idx) = upload_only.filter(|_| released) {
+                // A shared upload is fully planned, with the largest file first.
+                if g.files
+                    .peek()
+                    .is_some_and(|(_, Reverse(order))| order.index() == idx)
+                {
+                    g.files.pop();
+                    g.probing += 1;
+                    return Some(Item::File(idx));
+                }
+                if woken {
+                    self.cv.notify_one();
+                }
+            } else if released {
                 if let Some((idx, matched)) = g.finishes.pop() {
                     g.finishing += 1;
                     return Some(Item::Finish { idx, matched });
@@ -2387,12 +2442,18 @@ impl Sched {
     ) -> Option<RangeHandle> {
         let mut g = self.inner.lock().unwrap();
         g.probing -= 1;
-        let workers = self.initial_range_workers.swap(0, Relaxed) as u64;
-        g.defer_spare_until_ranges = false;
-        g.upload_workers = None;
+        // A small companion can reach the per-file path on a retry.
+        // Leave the large file's reservation and sender count intact.
+        let workers = if self.is_upload_companion(idx) {
+            0
+        } else {
+            g.defer_spare_until_ranges = false;
+            g.upload_workers = None;
+            self.initial_range_workers.swap(0, Relaxed) as u64
+        };
         // Expose the initial parallelism before any worker's progress
         // makes balanced stealing impossible.
-        if workers > 1 && g.files.is_empty() && ranges.len() == 1 {
+        if workers > 1 && (g.files.is_empty() || self.shares_upload(idx)) && ranges.len() == 1 {
             let (start, end) = ranges[0];
             // While SSH channels or independent logins open, let the first
             // workers refill their pipelines. Count the senders, not the

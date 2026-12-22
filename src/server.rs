@@ -2414,6 +2414,7 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
             Request::WriteRange { .. } | Request::WriteSparseRange { .. }
         ),
         "prepare" => matches!(request, Request::Prepare { .. }),
+        "put-small-batch" => matches!(request, Request::PutSmallBatch(_)),
         "finalize" => matches!(request, Request::Finalize { .. }),
         "patch-data" => matches!(request, Request::PatchData { .. }),
         _ => false,

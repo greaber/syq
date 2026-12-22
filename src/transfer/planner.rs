@@ -644,36 +644,51 @@ impl Planner<'_> {
     pub(super) fn lend_upload_control(
         &mut self,
         jobs: &crate::sched::Jobs,
+        bytes: u64,
         available: usize,
         capacity: crate::resources::Capacity,
-    ) -> bool {
-        let job = &jobs[0];
+    ) -> Option<usize> {
         let opts = self.opts;
         if available < SHARED_UPLOAD_WORKERS
-            || jobs.multiple_files()
-            || jobs.destination(0).is_some()
+            || jobs.len() > STARTUP_BATCH_FILES + 1
             || !self.directory_restorations.is_empty()
             // An already-open control may have a smaller reply queue.
             || self.dst.reply_queue().unwrap_or(0) < crate::transfer_tuning::COMPARE_REQUESTS
-            || !opts.ssh_channels.can_lend_control(job.entry.size, capacity)
             || opts.snapshots.enabled()
-            || opts.has_expected_for(job)
             || opts.protects_existing_contents()
             || opts.source_removals.is_some()
-            || job.inplace
-            || job.compare_per_file
-            || job.compared
-            || job.attempt != 0
-            || !matches!(job.target_condition, TargetCondition::Any)
         {
-            return false;
+            return None;
+        }
+        // Queued ranges take priority over companions. Bound the work
+        // left at the end to one startup batch of tiny files. Leave a
+        // second resumable file to the ordinary multi-file worker plan.
+        let (idx, main) = jobs
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, job)| job.entry.size)?;
+        if bytes - main.entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN
+            || !opts
+                .ssh_channels
+                .can_lend_control(main.entry.size, capacity)
+            || jobs.iter().enumerate().any(|(i, job)| {
+                jobs.destination(i).is_some()
+                    || opts.has_expected_for(job)
+                    || job.inplace
+                    || job.compare_per_file
+                    || job.compared
+                    || job.attempt != 0
+                    || !matches!(job.target_condition, TargetCondition::Any)
+            })
+        {
+            return None;
         }
         let control = self.dst.0.take().expect("planning owns the control");
         opts.ssh_channels
             .upload_control
             .set(Mutex::new(Some(control)))
             .unwrap_or_else(|_| unreachable!("one upload plan"));
-        true
+        Some(idx)
     }
 
     /// All workers have joined. Only a clean return permits finalization.
