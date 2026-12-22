@@ -141,6 +141,7 @@ pub(crate) fn leases_trusted_on(file: &File) -> bool {
 }
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use stages::new_scope as new_stage_scope;
+pub(crate) use stages::MAX_HELD as MAX_HELD_STAGES;
 
 /// Let go of what the copy `scope` holds in this process when its control
 /// ends: the files it is writing, and the files it created that hard links

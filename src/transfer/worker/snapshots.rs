@@ -4,7 +4,8 @@
 //! their checks after writing. Every file gets its own error and retry.
 
 use super::*;
-use crate::transfer::publication::{source_recheck_reply, source_recheck_request};
+use crate::conn::PendingReply;
+use crate::transfer::publication::{source_recheck_reply, source_recheck_request, SNAPSHOT_GROUP};
 
 /// A lost connection must preserve both a rejected donor and a prepared
 /// receiver stage. Only unselected files can start over at lookup.
@@ -112,10 +113,6 @@ impl Worker {
     }
 
     fn copy_misses(&mut self, files: &mut [(usize, Probe)]) -> Result<()> {
-        // A worker can hold its current stage and two pending publications.
-        // Reuse those three slots. Do not prepare another group until the
-        // receiver has answered every Finalize for this one.
-        const STAGES: usize = crate::transfer::publication::DEFERRED_PUBLICATIONS + 1;
         // A whole block cannot be split or stolen on a reconnect.
         let block = self
             .sched
@@ -136,14 +133,36 @@ impl Worker {
         }
         // A single miss can overlap its publication with subsequent work
         // on the ordinary path. Only drain before a group of reads.
-        if copies.len() % STAGES == 1 {
+        if copies.len() % SNAPSHOT_GROUP == 1 {
             copies.pop().unwrap().1 = Probe::CopyAlone;
         }
         if !copies.is_empty() {
             self.settle_publications(true)?;
+            self.copy_snapshot_groups(&mut copies)?;
         }
-        for group in copies.chunks_mut(STAGES) {
-            let mut reads = Vec::new();
+        for (idx, probe) in files {
+            if matches!(probe, Probe::Alone | Probe::CopyAlone)
+                && !self.sched.is_aborted()
+                && self.gate.allowed(self.id)
+            {
+                // Never look up a donor again after a failed validation.
+                let checked = matches!(probe, Probe::CopyAlone);
+                *probe = Probe::Settled;
+                self.handle_with_hash(*idx, &mut None, checked)
+                    .or_else(|e| self.file_error(*idx, e))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_snapshot_groups(&mut self, copies: &mut [&mut (usize, Probe)]) -> Result<()> {
+        let overlap = self.id < self.opts.snapshot_overlap_workers && copies.len() > SNAPSHOT_GROUP;
+        let mut reads = Vec::new();
+        let mut prepared = Vec::new();
+        for group in copies.chunks_mut(SNAPSHOT_GROUP) {
+            // The previous reads are in flight. Prepare before starting
+            // their checks so no local setup delays publication.
+            let previous = !reads.is_empty();
             for (idx, probe) in group.iter_mut().map(|p| &mut **p) {
                 if self.sched.is_aborted() || !self.gate.allowed(self.id) {
                     break;
@@ -162,53 +181,77 @@ impl Worker {
                         continue;
                     }
                 }
-                let reply = self.src.send_pending(Request::ReadRange {
-                    path: job.src(),
-                    source: self.source_reference(&job),
-                    attempt: job.attempt,
-                    off: 0,
-                    len: size as u32,
-                })?;
-                self.benchmark.range_requests += 1;
-                self.benchmark.max_request_bytes = self.benchmark.max_request_bytes.max(size);
-                reads.push((*idx, probe, job, reply));
+                if previous {
+                    prepared.push((*idx, probe, job));
+                } else {
+                    let reply = self.read_snapshot_miss(&job)?;
+                    reads.push((*idx, probe, job, reply));
+                }
             }
-            for (idx, probe, job, reply) in reads {
-                let response = self.src.take_reply(reply)?;
+            if previous {
+                self.write_snapshot_reads(&mut reads)?;
+            }
+            // Queue the next reads *behind* the checks. The checks can
+            // now travel with them, without waiting for any new payload.
+            for (idx, probe, job) in prepared.drain(..) {
                 if self.sched.is_aborted() {
-                    continue;
+                    break;
                 }
-                let write = ok(response, "read").and_then(|block| {
-                    let bytes = job.entry.size;
-                    let request = self.range_write_request(&job, 0, bytes, block)?;
-                    self.send_range_write(request)?;
-                    change_ok(self.dst.recv()?, "write")?;
-                    job.done().store(bytes, Relaxed);
-                    self.progress.add_bytes(bytes);
-                    Ok(())
-                });
-                if let Err(error) = write {
-                    self.snapshot_error(idx, error)?;
-                    *probe = Probe::Settled;
-                    continue;
-                }
-                self.sched.ranges_ready(idx, vec![]);
-                *probe = Probe::Settled;
-                self.begin_publication(idx, None)?;
+                let reply = self.read_snapshot_miss(&job)?;
+                reads.push((idx, probe, job, reply));
+            }
+            if !overlap {
+                self.write_snapshot_reads(&mut reads)?;
             }
             self.settle_publications(true)?;
         }
-        for (idx, probe) in files {
-            if matches!(probe, Probe::Alone | Probe::CopyAlone)
-                && !self.sched.is_aborted()
-                && self.gate.allowed(self.id)
-            {
-                // Never look up a donor again after a failed validation.
-                let checked = matches!(probe, Probe::CopyAlone);
-                *probe = Probe::Settled;
-                self.handle_with_hash(*idx, &mut None, checked)
-                    .or_else(|e| self.file_error(*idx, e))?;
+        if !reads.is_empty() {
+            self.write_snapshot_reads(&mut reads)?;
+            self.settle_publications(true)?;
+        }
+        Ok(())
+    }
+
+    fn read_snapshot_miss(&mut self, job: &WorkerJob) -> Result<PendingReply> {
+        let size = job.entry.size;
+        let reply = self.src.send_pending(Request::ReadRange {
+            path: job.src(),
+            source: self.source_reference(job),
+            attempt: job.attempt,
+            off: 0,
+            len: size as u32,
+        })?;
+        self.benchmark.range_requests += 1;
+        self.benchmark.max_request_bytes = self.benchmark.max_request_bytes.max(size);
+        Ok(reply)
+    }
+
+    fn write_snapshot_reads(
+        &mut self,
+        reads: &mut Vec<(usize, &mut Probe, WorkerJob, PendingReply)>,
+    ) -> Result<()> {
+        for (idx, probe, job, reply) in reads.drain(..) {
+            let response = self.src.take_reply(reply)?;
+            if self.sched.is_aborted() {
+                continue;
             }
+            let write = ok(response, "read").and_then(|block| {
+                let bytes = job.entry.size;
+                let request = self.range_write_request(&job, 0, bytes, block)?;
+                self.send_range_write(request)?;
+                change_ok(self.dst.recv()?, "write")?;
+                job.done().store(bytes, Relaxed);
+                self.progress.add_bytes(bytes);
+                Ok(())
+            });
+            if let Err(error) = write {
+                self.snapshot_error(idx, error)?;
+                *probe = Probe::Settled;
+                continue;
+            }
+            self.sched.ranges_ready(idx, vec![]);
+            *probe = Probe::Settled;
+            self.begin_publication(idx, None)?;
         }
         Ok(())
     }
