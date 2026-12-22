@@ -1,7 +1,7 @@
 """Linux calibration for evaluate-tuner.py, using disposable local replacements.
 
-strace holds each process at exit_group long enough to read its kernel high
-water mark. Time to exit_group excludes this pause. Wall time includes it.
+strace holds each process at exit_group long enough to read its CPU counters
+and kernel high water mark. Time to exit_group excludes this pause. Wall time includes it.
 Tracing and --stats have a cost even without injected delay. All variants
 of a case use the same instrumentation.
 """
@@ -85,6 +85,13 @@ def evict_source(directory):
                     f"{path.name} still cached, use a disk-backed scratch directory")
 
 
+def cpu_times(line, hz):
+    # The comm field can itself contain spaces and closing parentheses.
+    fields = line.rsplit(b")", 1)[1].split()
+    return dict(user_ns=int(fields[11]) * 10**9 // hz,
+                system_ns=int(fields[12]) * 10**9 // hz)
+
+
 def exit_snapshot(pid, pgid, binary):
     proc = Path("/proc") / str(pid)
     require(os.getpgid(pid) == pgid and (proc / "exe").samefile(binary),
@@ -93,7 +100,8 @@ def exit_snapshot(pid, pgid, binary):
     role = "coordinator" if b"--results-fd" in args else "receiver"
     fields = dict(re.findall(r"^(VmHWM|VmRSS):\s+(\d+) kB$", (proc / "status").read_text(), re.M))
     require(len(fields) == 2, f"missing live RSS for {role}")
-    return role, {"peak_bytes": 1024 * max(map(int, fields.values()))}
+    cpu = cpu_times((proc / "stat").read_bytes(), os.sysconf("SC_CLK_TCK"))
+    return role, dict(peak_bytes=1024 * max(map(int, fields.values())), **cpu)
 
 
 def monitor(command, env, root, binary, timeout):
@@ -151,7 +159,10 @@ def trace_calls(lines):
             continue
         tid, sec, usec, call = match.groups()
         at = int(sec) * 10**6 + int(usec)
-        if call.startswith(("exit_group(", "<... exit_group ")):
+        # A thread can disappear during exit_group. strace may then emit
+        # an unfinished "???(" with no return. Only the explicitly traced
+        # file calls are timed, and we check each one's exact count below.
+        if call.startswith(("exit_group(", "<... exit_group ", "???(", "<... ??? ")):
             continue
         if call.endswith("<unfinished ...>"):
             require(tid not in pending, "overlapping syscall for the same thread")
@@ -169,7 +180,7 @@ def trace_calls(lines):
 
 def publications(lines, spec, epoch_us):
     times = {}
-    reads = 0
+    reads = stamps = 0
     for at, call in trace_calls(lines):
         if call.startswith("pread64("):
             # Dynamic loaders and SQLite can also call pread64. Even one
@@ -177,6 +188,10 @@ def publications(lines, spec, epoch_us):
             require(re.search(r",\s*4096, 0\)\s+= 4096 \(DELAYED\)", call),
                     "unmatched delayed read (use the static build without history)")
             reads += 1
+        if call.startswith("utimensat("):
+            require(re.search(r"^utimensat\(\d+, NULL, .*?, 0\)\s+= 0 \(DELAYED\)", call),
+                    "unmatched timestamp delay")
+            stamps += 1
         if call.startswith("renameat("):
             match = re.search(r'"f(\d{6})"\)\s+= 0 (\(DELAYED\) )?<([\d.]+)>$', call)
             require(match and bool(match[2]) == bool(spec.get("write_us")),
@@ -185,11 +200,12 @@ def publications(lines, spec, epoch_us):
             require(index not in times and index < spec["files"], "wrong publication")
             times[index] = at - epoch_us + round(float(match[3]) * 10**6)
     require(reads == (spec["files"] if spec.get("read_us") else 0), "wrong read count")
+    require(stamps == (spec["files"] if spec.get("stamp_us") else 0), "wrong timestamp count")
     require(len(times) == spec["files"], "missing final renames")
     return sorted(times.values())
 
 
-def measurements(root, files, total, snapshots):
+def measurements(root, files, total):
     progress = None
     with (root / "records").open() as records:
         run = json.loads(records.readline())
@@ -205,12 +221,8 @@ def measurements(root, files, total, snapshots):
             and result["errors"] == 0, "missing or incomplete copy result")
     require(progress and progress["files_done"] == files, "incomplete progress")
     activity = progress["activity"]
-    for process in activity["processes"]:
-        role = "coordinator" if process["local"] else "receiver"
-        require("user_ns" not in snapshots[role] and process["cumulative_cpu"],
-                f"duplicate or missing {role} CPU")
-        snapshots[role].update(process["cumulative_cpu"], sample_age_ms=process["sample_age_ms"])
-    require(len(activity["processes"]) == 2, "expected two syq processes")
+    require(sorted(p["local"] for p in activity["processes"]) == [False, True],
+            "expected two syq processes")
     return run["syq_version"], result["timings"], activity["workers"]["observed"]
 
 
@@ -247,7 +259,10 @@ def copy(binary, spec, seed, fixed, limit, scratch, timeout, history=None, index
             trace += ",pread64"
             inject.extend(["-e", f"inject=pread64:delay_exit={delay}us"])
         if delay := spec.get("write_us"):
-            inject.extend(["-e", f"inject=renameat:delay_exit={delay}us"])
+            inject.extend(["-e", f"inject=renameat:delay_enter={delay}us"])
+        if delay := spec.get("stamp_us"):
+            trace += ",utimensat"
+            inject.extend(["-e", f"inject=utimensat:delay_exit={delay}us"])
         setting = (["--performance-tuning", f"workers={fixed}"] if fixed
                    else ["--resource-limits", f"workers={limit}"])
         command = [shutil.which("strace"), "-qq", "-f", "--kill-on-exit", "--seccomp-bpf", "-ttt", "-T",
@@ -261,7 +276,7 @@ def copy(binary, spec, seed, fixed, limit, scratch, timeout, history=None, index
         with (root / "trace").open() as stream:
             times = publications(stream, spec, epoch_us)
         n = spec["files"]
-        version, timings, observed = measurements(root, n, total, processes)
+        version, timings, observed = measurements(root, n, total)
         learned = history_summary(binary, root, env, index) if history and not fixed else {}
         require(manifest(root / "src") == manifest(root / "dst") == expected,
                 "source or destination verification failed")

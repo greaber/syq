@@ -27,23 +27,13 @@ use super::*;
 // For wall-clock policy decisions driven by file reads and batch receipts,
 // including setup, scan starvation and the remaining-work gate.
 mod batches;
+mod rng;
+use rng::Rng;
 
 const SAMPLE_SECS: f64 = SAMPLE.as_secs_f64();
 const LIMIT: usize = 64;
 
-/// SplitMix64, as in the `syq` binary's `dst` module. This crate builds
-/// without `syq`, so it keeps its own copy.
-struct Rng(u64);
-
 impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
     fn unit(&mut self) -> f64 {
         ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }

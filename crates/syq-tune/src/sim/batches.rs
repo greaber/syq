@@ -186,13 +186,14 @@ impl Worker {
     }
 }
 
-// One output can come from an already queued write. Also measure progress
-// through the next 256 publications, with missing values for short tails.
+// One output can come from an already queued write. A burst can also mask
+// a later retreat. Track two horizons and leave short tails unobserved.
 #[derive(Default, Debug, Serialize, PartialEq)]
 struct Recovery {
     at_us: u64,
     first_us: Option<u64>,
     next_256_us: Option<u64>,
+    next_2048_us: Option<u64>,
     #[serde(skip)]
     files: usize,
 }
@@ -476,11 +477,13 @@ impl Transfer {
         }
         self.outcome.last_us = self.now;
         for event in &mut self.outcome.recovery {
-            if self.now >= event.at_us && event.files < 256 {
+            if self.now >= event.at_us && event.files < 2048 {
                 event.files += 1;
                 event.first_us.get_or_insert(self.now - event.at_us);
                 if event.files == 256 {
                     event.next_256_us = Some(self.now - event.at_us);
+                } else if event.files == 2048 {
+                    event.next_2048_us = Some(self.now - event.at_us);
                 }
             }
         }

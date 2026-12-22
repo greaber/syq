@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 r"""Compare automatic tuning with fixed worker counts and another revision.
 
-Run from the repo root after eval "$(scripts/setup.sh env)"
+Run from the repo root after eval "$(scripts/setup.sh env)". Both simulated
+revisions need this evaluator, including its Rust test and clock hooks.
 
   python3 scripts/evaluate-tuner.py simulate target/base --suite matrix --rounds 9
   # Repeat in the candidate checkout, with the same evaluator and arguments.
@@ -10,9 +11,12 @@ Run from the repo root after eval "$(scripts/setup.sh env)"
 
 Run the named development matrix before freezing a candidate. Reserve --suite
 holdout for an independent check. Expand with --suite random --samples 1000.
-Replay a case by adding --case random-42 to the original arguments,
-retaining the original seed and sample count and choosing a fresh directory.
-Rounds change the seed for file timing within each randomized case.
+Replay one pair in a fresh directory with its reported workload and seed.
+
+  python3 scripts/evaluate-tuner.py simulate target/replay --suite random \
+      --case random-42 --seed 6 --rounds 1
+
+The case number determines the workload. Rounds change the file timing seed.
 The manifest records every input. Simulation uses the checkout's syq-tune
 driver, real evidence windows and SQLite learning. Files move in groups. The model omits
 range splitting, OS caches, CPU, the full scheduler and actual SSH or TCP.
@@ -24,7 +28,7 @@ For local calibration on Linux, build the same profile at both revisions.
   RUSTFLAGS='-C target-feature=+crt-static' cargo build --locked --release \
       --target x86_64-unknown-linux-gnu -p syq --bin syq
   python3 scripts/evaluate-tuner.py copy target/copies --binary /path/to/new/syq \
-      --baseline /path/to/old/syq --scratch /path/to/scratch --rounds 5 \
+      --baseline /path/to/old/syq --scratch /path/to/scratch --rounds 4 \
       --case read-511 read-512 read-513 --workers 16 32 64 128 256
 
 Use a quiet machine and the same CPU affinity throughout. Fixtures use new
@@ -34,13 +38,16 @@ The runner makes local copies and leaves system cache settings alone.
 with mincore, and leaves metadata, device and destination caches alone.
 Requires strace with --seccomp-bpf, --kill-on-exit and delay injection, plus
 /proc. Use a static binary for read delays. Never mix syscall delays with
-claims about real storage latency. A write delay holds the successful rename
-reply. First output approximates the first completed final rename. The middle
+claims about real storage latency. A write delay holds entry into renameat.
+The balanced case instead delays metadata on the staged file. First output
+approximates the first completed final rename. The middle
 half can be a single burst. Elapsed includes tracing through coordinator exit
-entry. wall_us includes an additional 80 ms exit pause for VmHWM. CPU is
-cumulative at the last --stats sample per process. Observed workers include
+entry. wall_us includes an additional 80 ms exit pause for VmHWM. User and
+system CPU come from /proc at exit in clock ticks. Observed workers include
 parked workers. Multi-copy cases use isolated history and restore the original
 destination, so an unchanged tree cannot turn a repeat into a no-op.
+Compare real revisions together with copy --baseline. Separate directories
+cannot establish that real copies ran on the same host and storage.
 
 Results are descriptive. The best fixed count minimizes median elapsed time
 per case and copy. Cross-fit selects that count on odd rounds and scores it on
@@ -86,8 +93,16 @@ def plan(args):
         raise ToolError("out of range seed, rounds, samples or worker limit")
     real = args.mode == "copy"
     selected = "calibration" if real else args.suite
-    cases = tuner_cases.suite(selected, args.samples, args.seed)
-    if args.case:
+    if args.case and selected == "random":
+        cases = {}
+        for name in args.case:
+            number = name.removeprefix("random-")
+            if not (number.isdecimal() and len(number) <= 20 and name == f"random-{int(number)}"):
+                raise ToolError("random cases must use a name like random-42")
+            cases.update(tuner_cases.suite(selected, 1, int(number)))
+    else:
+        cases = tuner_cases.suite(selected, args.samples, args.seed)
+    if args.case and selected != "random":
         for name in args.case:
             if name not in cases:
                 raise ToolError(f"unknown case {name}, choose from {', '.join(cases)}")
@@ -108,9 +123,24 @@ def trials(plan):
             yield dict(case=name, copies=copies, seed=seed, limit=plan["limit"], fixed=plan["workers"])
 
 
+def chunks(config):
+    """Keep long multi-copy sequences well inside each nextest timeout."""
+    batch = []
+    files = 0
+    for trial in trials(config):
+        work = sum(c["files"] for c in trial["copies"]) * (1 + len(trial["fixed"]))
+        if batch and (len(batch) == 64 or files + work > 3_000_000):
+            yield batch
+            batch, files = [], 0
+        batch.append(trial)
+        files += work
+    if batch:
+        yield batch
+
+
 def simulate(directory, config, log):
     children = ForwardSignals()
-    for chunk, batch in enumerate(itertools.batched(trials(config), 64)):
+    for chunk, batch in enumerate(chunks(config)):
         # Keep each nextest invocation independently bounded. No history is
         # shared across rows of the input, even within a chunk.
         plan_path = directory / f"part-{chunk}.ndjson"
@@ -171,13 +201,16 @@ def run(args):
             raise ToolError("copy requires a scratch directory and strace")
         evaluator.append(Path(tuner_copy.__file__))
         environment = dict(kernel=platform.release(), cpus=sorted(os.sched_getaffinity(0)),
+                           ticks_per_second=os.sysconf("SC_CLK_TCK"),
                            machine=platform.machine(), cold=args.cold,
                            scratch_device=args.scratch.stat().st_dev, timeout=args.timeout,
                            strace=output("strace", "--version").splitlines()[0])
         def sources():
             return {key: sha256_file(path) for key, path in binaries.items()}
     else:
-        evaluator += [TUNE / "sim.rs", *(TUNE / "sim").rglob("*.rs")]
+        # A new policy often changes its tests. Hash only the shared event
+        # model and its driver, leaving unrelated test assertions out.
+        evaluator += [TUNE / "sim" / path for path in ("batches.rs", "batches/driver.rs", "rng.rs")]
         environment = dict(rustc=output("rustc", "-V").strip())
         def sources():
             return {"candidate": fingerprint(TUNE.rglob("*.rs"))}
@@ -206,15 +239,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     modes = parser.add_subparsers(dest="mode", required=True)
     for mode in ("simulate", "copy", "report"):
-        p = modes.add_parser(mode)
+        p = modes.add_parser(mode, usage="%(prog)s directory [options]",
+                             formatter_class=argparse.ArgumentDefaultsHelpFormatter)
         p.add_argument("directory", type=Path, help="result directory (must be new except for report)")
         if mode == "report":
-            p.add_argument("--baseline", type=Path, help="matching single-variant result directory")
+            p.add_argument("--baseline", type=Path, help="matching simulation result directory")
             p.add_argument("--json", action="store_true", help="print the full paired summary")
             continue
         p.add_argument("--case", nargs="+", help="limit to these case names")
-        p.add_argument("--seed", type=int, default=1)
-        p.add_argument("--rounds", type=int, default=3 if mode == "copy" else 7)
+        p.add_argument("--seed", type=int, default=1, help="first timing seed and first random case ID")
+        p.add_argument("--rounds", type=int, default=4 if mode == "copy" else 7,
+                       help="matched rounds per case, use an even number for real copies")
         p.add_argument("--limit", type=int, default=256, help="automatic worker ceiling")
         p.add_argument("--workers", type=int, nargs="+", help="fixed counts to compare within the ceiling")
         if mode == "copy":
@@ -226,7 +261,7 @@ def main():
             p.set_defaults(samples=1)
         else:
             p.add_argument("--suite", choices=["smoke", "calibration", "matrix", "holdout", "random"],
-                           default="smoke")
+                           default="smoke", help="workload family")
             p.add_argument("--samples", type=int, default=100, help="number of random workload shapes")
     args = parser.parse_args()
     try:

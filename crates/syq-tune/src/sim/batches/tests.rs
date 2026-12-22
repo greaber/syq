@@ -126,6 +126,8 @@ fn seeded_stragglers_stalls_and_capacity_change_replay_exactly() {
     assert_ne!(result, run(&s, 83, 0, 64, None));
     assert!(result.peak_read_queue > 0);
     assert_eq!(result.recovery.len(), 3);
+    let first = &result.recovery[0];
+    assert!(first.next_2048_us.unwrap() > first.next_256_us.unwrap());
     for event in &result.recovery {
         assert!(event.next_256_us.unwrap() >= event.first_us.unwrap());
     }

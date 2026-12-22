@@ -11,14 +11,15 @@ def job(files, sizes=(4096,), **costs):
 
 
 # These cases also run against a real local binary. read_us delays a source
-# pread64, write_us delays the reply to a successful publication. The real
-# copy's setup, host load, metadata and bandwidth are not controlled.
+# pread64, write_us delays entry into the publication syscall and stamp_us
+# delays setting the staged file's timestamp before publication.
 CALIBRATION = {
     "warm": [job(4096)],
     "read-511": [job(511, read_us=60_000)],
     "read-512": [job(512, read_us=60_000)],
     "read-513": [job(513, read_us=60_000)],
     "short-slow": [job(512, read_us=240_000)],
+    "balanced-short": [job(512, read_us=35_000, stamp_us=35_000)],
     "read-medium": [job(2048, read_us=60_000)],
     "read-long": [job(4096, read_us=180_000)],
     "write": [job(1024, write_us=5_000)],
@@ -75,7 +76,6 @@ def suite(name, samples, first_seed):
                                 setup_gap_us=30_000, read_slots=48)],
             "loss": [local(change=[1_400_000, 12], contention_pct=25)],
             "lift": [local(read_slots=36, change=[4_000_000, 192])],
-            "balanced-short": [local(512, read_us=35_000, write_us=35_000, write_slots=64)],
             "intermittent": [local(stalls=[[i, i + 400_000] for i in range(900_000, 16_000_000, 2_200_000)])],
             "repeat": [fast, fast],
             "stale-high": [fast, constrained, constrained],
@@ -124,4 +124,8 @@ def simulated(spec):
     # A slow publication in one directory can serialize across workers.
     if "write_us" in spec and "read_us" not in spec:
         defaults["write_slots"] = 2
+    # Staged writes can proceed in parallel before the directory turn.
+    if "stamp_us" in spec:
+        spec = spec.copy()
+        spec["write_us"] = spec.pop("stamp_us")
     return defaults | spec

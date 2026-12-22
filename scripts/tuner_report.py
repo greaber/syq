@@ -42,19 +42,20 @@ def profile(rows, files):
             samples = [r["processes"][role] for r in rows]
             result["processes"][role] = {
                 k: distribution([sample[k] for sample in samples]) for k in
-                ("user_ns", "system_ns", "peak_bytes", "sample_age_ms")}
+                ("user_ns", "system_ns", "peak_bytes")}
         result["cpu_ns"] = measure(lambda r: sum(p["user_ns"] + p["system_ns"]
                                                 for p in r["processes"].values()))
         result["timings_ms"] = {
             k: measure(lambda r: r["timings_ms"][k]) for k in ("setup_ms", "planning_ms", "transfer_ms")}
     else:
         for k in ("connections", "peak_open", "peak_read_queue", "peak_write_queue",
-                  "peak_unacknowledged", "active_worker_us", "open_worker_us"):
+                  "peak_unacknowledged", "active_worker_us", "open_worker_us", "busy_worker_us"):
             result[k] = field(k)
         result["recovery"] = []
         for batch in zip(*(row["recovery"] for row in rows), strict=True):
             event = {"at_us": batch[0]["at_us"]}
-            for k in ("first_us", "next_256_us"):
+            require(all(r["at_us"] == event["at_us"] for r in batch), "misaligned recovery events")
+            for k in ("first_us", "next_256_us", "next_2048_us"):
                 observed = [r[k] for r in batch if r[k] is not None]
                 event[k] = dict(observed=len(observed), delay=distribution(observed) if observed else None)
             result["recovery"].append(event)
@@ -81,6 +82,20 @@ def compare(arms, seeds, files):
         out_of_sample = [arms[choices[i % 2]][i] for i in range(len(seeds))]
         result["cross_fit"] = dict(choices=choices, **paired(arms[0], out_of_sample, seeds))
     return result
+
+
+def recovery_change(candidate, baseline):
+    """Paired delay difference in microseconds. A delay can be zero or absent."""
+    events = []
+    for batch in zip(*(row["recovery"] for row in candidate + baseline), strict=True):
+        event = {"at_us": batch[0]["at_us"]}
+        require(all(r["at_us"] == event["at_us"] for r in batch), "misaligned recovery events")
+        for k in ("first_us", "next_256_us", "next_2048_us"):
+            pairs = zip(batch[:len(candidate)], batch[len(candidate):], strict=True)
+            delta = [a[k] - b[k] for a, b in pairs if a[k] is not None and b[k] is not None]
+            event[k] = dict(paired=len(delta), delta=distribution(delta) if delta else None)
+        events.append(event)
+    return events
 
 
 def read(directory, writing=False):
@@ -132,6 +147,8 @@ def report(directory, baseline=None, display=True, writing=False):
         variants = set(meta["sources"])
         prior = None
         if baseline:
+            require(meta["mode"] == "simulate",
+                    "compare real copies together using copy --baseline")
             prior, old = read(baseline)
             require(all(meta[k] == prior[k] for k in ("mode", "plan", "environment", "evaluator")),
                     "baseline has different inputs, environment or evaluator")
@@ -162,6 +179,8 @@ def report(directory, baseline=None, display=True, writing=False):
                     row["change"] = paired(arms["candidate"][0], old[0], seeds)
                     row["first_change"] = paired(arms["candidate"][0], old[0], seeds, "first_us")
                     row["controls"] = {n: paired(arms["candidate"][n], old[n], seeds) for n in counts}
+                    if meta["mode"] == "simulate":
+                        row["recovery_change"] = recovery_change(arms["candidate"][0], old[0])
                 results.append(row)
         require(not data, "unexpected measurements in results")
     except (ValueError, KeyError, TypeError, IndexError) as error:
@@ -174,10 +193,26 @@ def report(directory, baseline=None, display=True, writing=False):
         summary["long_fixed"] = aggregate(long, "ratio")
     if "baseline" in variants:
         summary["change"] = aggregate(results, "change")
+        summary["first_change"] = aggregate(results, "first_change")
         # A fixed-count change is a negative control for the policy comparison.
+        tolerance = 0 if meta["mode"] == "simulate" else 0.1
         summary["control_shifts"] = [
-            (r["case"], r["copy"], count, d["median"]) for r in results
-            for count, d in r["controls"].items() if not 0.9 <= d["median"] <= 1.1]
+            (r["case"], r["copy"], count, seed, ratio) for r in results
+            for count, d in r["controls"].items() for seed, ratio in zip(seeds, d["ratios"], strict=True)
+            if not 1 - tolerance <= ratio <= 1 + tolerance]
+        if long:
+            summary["long_change"] = aggregate(long, "change")
+        # A bad round can disappear from the fixed median. Include that
+        # round's controls next to the largest automatic slowdowns.
+        examples = summary["slowdowns"] = []
+        index = {(r["case"], r["copy"]): r for r in results}
+        for ratio, name, i, seed in summary["change"]["paired_worst"]:
+            if ratio <= 1.10:
+                break
+            controls = index[name, i]["controls"]
+            n = seeds.index(seed)
+            examples.append(dict(case=name, copy=i, seed=seed, change=ratio,
+                                 fixed={count: d["ratios"][n] for count, d in controls.items()}))
     if len(seeds) > 1:
         summary["cross_fit"] = aggregate(results, "cross_fit")
     if display:
@@ -192,7 +227,29 @@ def report(directory, baseline=None, display=True, writing=False):
             print(f"{r['case']}/{r['copy']}  {auto['elapsed_us']['median']/1e6:.3f} "
                   f"{auto['first_us']['median']/1e6:.3f} {r['best']} {r['within_5']} "
                   f"{r['ratio']['median']:.2f} {cross} {change}")
-        for key in ("fixed", "long_fixed", "cross_fit", "change"):
+            if "processes" in auto:
+                profiles = {"auto": auto, "fixed": r["arms"][r["best"]]}
+                if "baseline" in r:
+                    profiles["base"] = r["baseline"]["arms"][0]
+                for label, p in profiles.items():
+                    peaks = ", ".join(f"{role} {s['peak_bytes']['median']/2**20:.1f}"
+                                      for role, s in p["processes"].items())
+                    print(f"  {label} CPU {p['cpu_ns']['median']/1e9:.3f}s, peak MiB {peaks}, "
+                          f"workers observed {p['observed_workers']['median']}")
+            for i, event in enumerate(auto.get("recovery", [])):
+                for files in (256, 2048):
+                    key = f"next_{files}_us"
+                    progress = event[key]
+                    delay = progress["delay"]
+                    seconds = f"{delay['median']/1e6:.3f}s" if delay else "unobserved"
+                    line = (f"  after {event['at_us']/1e6:.3f}s, next {files} in {seconds} "
+                            f"({progress['observed']}/{len(seeds)} rounds)")
+                    if "recovery_change" in r:
+                        check = r["recovery_change"][i][key]
+                        if delta := check["delta"]:
+                            line += f", change {delta['median']/1e6:+.3f}s ({check['paired']} pairs)"
+                    print(line)
+        for key in ("fixed", "long_fixed", "cross_fit", "change", "long_change", "first_change"):
             if key in summary:
                 s = summary[key]
                 print(f"{key} median {s['median']:.2f}, p90 {s['p90']:.2f}, "
@@ -200,6 +257,11 @@ def report(directory, baseline=None, display=True, writing=False):
                 ratio, name, i, seed = s["paired_worst"][0]
                 print(f"  worst individual pair {ratio:.2f} at {name}/{i}, seed {seed}")
         if shifts := summary.get("control_shifts"):
-            print(f"{len(shifts)} fixed-count controls also moved over 10%. "
+            threshold = " by over 10%" if meta["mode"] == "copy" else ""
+            print(f"{len(shifts)} fixed-count seed pairs also moved{threshold}. "
                   "Check host noise and non-policy changes before attributing differences.")
+        for r in summary.get("slowdowns", []):
+            fixed = r["fixed"].values()
+            print(f"  {r['case']}/{r['copy']} seed {r['seed']} auto {r['change']:.2f} "
+                  f"fixed changes [{min(fixed):.2f}..{max(fixed):.2f}]")
     return summary

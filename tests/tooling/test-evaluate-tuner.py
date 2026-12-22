@@ -25,7 +25,7 @@ spec.loader.exec_module(evaluate)
 def sample(t, workers=4):
     return dict(first_us=10, p25_us=20, p75_us=40, last_us=50, elapsed_us=t,
                 bytes=4096, peak_open=workers, connections=workers, learned=None,
-                active_worker_us=t * workers, open_worker_us=t * workers,
+                active_worker_us=t * workers, open_worker_us=t * workers, busy_worker_us=t,
                 peak_read_queue=0, peak_write_queue=0, peak_unacknowledged=4,
                 recovery=[], path=[[0, workers]])
 
@@ -69,14 +69,39 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(result["change"]["paired_worst"][0], (2.2, "stall", 1, 2))
             self.assertEqual(result["change"]["paired_above_1_1"], 1)
             self.assertEqual(stall["controls"][4]["high"], 1)
+            self.assertEqual(result["slowdowns"], [
+                dict(case="stall", copy=1, seed=2, change=2.2, fixed={4: 1.0})])
+            # A single slow fixed run must stay visible even when the
+            # fixed median is unchanged and the automatic run also slowed.
+            file = new / "runs.ndjson"
+            samples = [json.loads(line) for line in file.read_text().splitlines()]
+            for r in samples:
+                if r["case"] == "stall" and r["workers"] == 4 and r["seed"] == 2:
+                    r["metrics"]["elapsed_us"] = 101
+            file.write_text("\n".join(map(json.dumps, samples)))
+            result = tuner_report.report(new, old, display=False)
+            self.assertEqual(result["control_shifts"], [("stall", 1, 4, 2, 1.01)])
+            self.assertEqual(result["slowdowns"][0]["fixed"], {4: 1.01})
 
     def test_short_tail_is_missing_recovery_evidence(self):
-        a = sample(300) | {"recovery": [dict(at_us=200, first_us=1, next_256_us=None)]}
-        b = sample(400) | {"recovery": [dict(at_us=200, first_us=0, next_256_us=80)]}
+        a = sample(300) | {"recovery": [dict(at_us=200, first_us=1, next_256_us=None, next_2048_us=None)]}
+        b = sample(400) | {"recovery": [dict(at_us=200, first_us=0, next_256_us=80, next_2048_us=None)]}
         recovery = tuner_report.profile([a, b], 1024)["recovery"][0]
         self.assertEqual(recovery["first_us"]["observed"], 2)
         self.assertEqual(recovery["next_256_us"]["observed"], 1)
         self.assertEqual(recovery["next_256_us"]["delay"]["median"], 80)
+        change = tuner_report.recovery_change([a, b], [b, b])[0]
+        self.assertEqual(change["first_us"]["paired"], 2)
+        self.assertEqual(change["first_us"]["delta"]["high"], 1)
+        self.assertEqual(change["next_256_us"]["paired"], 1)
+        self.assertEqual(change["next_256_us"]["delta"]["median"], 0)
+        self.assertEqual(change["next_2048_us"], dict(paired=0, delta=None))
+
+    def test_require_interleaving_for_real_copies(self):
+        with mock.patch.object(tuner_report, "read", return_value=(
+                dict(mode="copy", sources={"candidate": "binary"}), {})):
+            with self.assertRaisesRegex(ToolError, "copy --baseline"):
+                tuner_report.report(Path("new"), Path("old"))
 
     def test_reject_incomplete_inconsistent_and_mismatched_results(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -109,14 +134,37 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(replay["cases"]["random-14"], all_cases["cases"]["random-14"])
         self.assertEqual([r["seed"] for r in evaluate.trials(replay)], [7, 8, 9])
         self.assertEqual(replay["workers"], [1, 4, 8, 16, 17])
+        args.seed = 19
+        args.rounds = 1
+        self.assertEqual(evaluate.plan(args)["cases"], replay["cases"])
+        self.assertEqual(evaluate.plan(args)["seeds"], [19])
+        args.case = ["random--12"]
+        with self.assertRaisesRegex(ToolError, "random-42"):
+            evaluate.plan(args)
+        args.case = ["random-14"]
         args.workers = [17, 18]
         with self.assertRaisesRegex(ToolError, "within the limit"):
             evaluate.plan(args)
         self.assertFalse(set(tuner_cases.suite("matrix", 1, 0)) &
                          set(tuner_cases.suite("holdout", 1, 0)))
 
+    def test_limit_work_per_chunk_without_splitting_a_copy_sequence(self):
+        config = dict(seeds=list(range(70)), workers=[1, 4, 16, 32, 64, 128, 256], limit=256,
+                      cases={"repeat": [dict(files=16384)] * 3, "tiny": [dict(files=4)]})
+        chunks = list(evaluate.chunks(config))
+        self.assertEqual([r for part in chunks for r in part], list(evaluate.trials(config)))
+        for part in chunks:
+            self.assertLessEqual(len(part), 64)
+            work = sum(sum(c["files"] for c in r["copies"]) * 8 for r in part)
+            self.assertLessEqual(work, 3_000_000)
+
 
 class CopyTests(unittest.TestCase):
+    def test_process_cpu_includes_startup_and_excludes_child_ticks(self):
+        stat = b"202 (syq) worker) R 1 2 3 4 5 6 7 8 9 10 23 61 47 99 0 0"
+        self.assertEqual(tuner_copy.cpu_times(stat, 100),
+                         dict(user_ns=230_000_000, system_ns=610_000_000))
+
     def test_require_the_final_progress_of_both_processes_and_all_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -134,11 +182,9 @@ class CopyTests(unittest.TestCase):
 
             def measure():
                 (root / "records").write_text("\n".join(map(json.dumps, rows)))
-                snapshots = {"receiver": {}, "coordinator": {}}
-                self.assertEqual(tuner_copy.measurements(root, 4, 100, snapshots), ("v", {}, 3))
-                return snapshots
+                self.assertEqual(tuner_copy.measurements(root, 4, 100), ("v", {}, 3))
 
-            self.assertEqual(measure()["receiver"]["user_ns"], 50)
+            measure()
             rows[-1]["files_transferred"] -= 1
             with self.assertRaisesRegex(ToolError, "incomplete copy"):
                 measure()
@@ -167,6 +213,7 @@ class CopyTests(unittest.TestCase):
             '2 123.000020 renameat(5, "b", 5, "f000001") = 0 (DELAYED) <0.000005>\n',
             '1 123.000030 <... renameat resumed>) = 0 (DELAYED) <0.000020>\n',
             '1 123.000040 exit_group(0) = ?\n',
+            '3 123.000041 ???( <unfinished ...>\n',
         ]
         spec = dict(files=2, write_us=1)
         self.assertEqual(tuner_copy.publications(lines, spec, 123000000), [25, 30])
@@ -174,6 +221,19 @@ class CopyTests(unittest.TestCase):
                 '3 123.000050 pread64(3, ""..., 512, 0) = 512 (DELAYED) <0.000009>\n']):
             with self.assertRaises(ToolError):
                 tuner_copy.publications(bad, spec, 123000000)
+
+    def test_balanced_case_requires_every_staged_write_delay(self):
+        spec = tuner_cases.CALIBRATION["balanced-short"][0]
+        self.assertEqual(tuner_cases.simulated(spec)["write_us"], spec["stamp_us"])
+        lines = [
+            '1 123.000010 pread64(3, ""..., 4096, 0) = 4096 (DELAYED) <0.000002>\n',
+            '2 123.035020 utimensat(4, NULL, [...], 0) = 0 (DELAYED) <0.000003>\n',
+            '2 123.070030 renameat(4, "a", 4, "f000000") = 0 <0.000005>\n',
+        ]
+        self.assertEqual(tuner_copy.publications(lines, spec | {"files": 1}, 123000000), [70035])
+        del lines[1]
+        with self.assertRaisesRegex(ToolError, "wrong timestamp count"):
+            tuner_copy.publications(lines, spec | {"files": 1}, 123000000)
 
     def test_fixture_includes_metadata_contents_and_exact_set_of_files(self):
         with tempfile.TemporaryDirectory() as temp:
