@@ -16,13 +16,15 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct Plan<'a> {
     engine: Md5Many,
+    width: usize,
     read_ahead: Option<&'a File>,
 }
 
 impl Plan<'_> {
-    fn cached(engine: Md5Many) -> Self {
+    fn cached(engine: Md5Many, width: usize) -> Self {
         Self {
             engine,
+            width,
             read_ahead: None,
         }
     }
@@ -42,31 +44,32 @@ pub(super) fn matches_request(
         && comparison.is_none_or(|algorithm| algorithm == ComparisonAlgorithm::Hash(whole))
 }
 
-fn enough_groups(parts: u64, lanes: usize, workers: usize) -> bool {
-    // Trade some thread parallelism for vectorization, but keep enough
-    // full groups for at least half the workers. Short tails run separately.
-    lanes >= 8 && parts / lanes as u64 >= workers.div_ceil(2) as u64
+fn group_width(parts: u64, lanes: usize, workers: usize) -> Option<usize> {
+    // Keep at least half the workers busy with full groups. When 16 lanes
+    // spread the work too thinly, the same engine can batch eight parts.
+    let groups = workers.div_ceil(2) as u64;
+    [16, 8]
+        .into_iter()
+        .find(|&width| width <= lanes && parts / width as u64 >= groups)
 }
 
 pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_>> {
-    if part_size != 16 << 20 || size / part_size < 32 {
+    if part_size != 16 << 20 || size / part_size < 16 {
         return None;
     }
     let engine = Md5Many::new();
-    if !enough_groups(
+    let width = group_width(
         size / part_size,
         engine.lanes(),
         rayon::current_num_threads(),
-    ) {
-        return None;
-    }
+    )?;
     // fstatfs itself can cost a server round trip on a network mount.
     let id = syq_rooted::btrfs::fdinfo_mount_id(file)?;
     let mounts = BufReader::new(File::open("/proc/self/mountinfo").ok()?);
     let mount = local_mount(mounts, id)?;
     let probe = can_probe();
     if probe && cached(file, size) {
-        return Some(Plan::cached(engine));
+        return Some(Plan::cached(engine, width));
     }
     // A guest can see a network volume as a PCIe device. Decline this
     // optimization when CPUID reports a hypervisor. As with the queue
@@ -78,6 +81,7 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_
     let device = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
     allows_scattered_reads(Path::new(&device)).then_some(Plan {
         engine,
+        width,
         read_ahead: probe.then_some(file),
     })
 }
@@ -238,8 +242,11 @@ pub(super) fn hash<R>(
 where
     R: FnMut(&mut [u8], u64) -> Result<()>,
 {
-    let Plan { engine, read_ahead } = plan;
-    let width = engine.lanes();
+    let Plan {
+        engine,
+        width,
+        read_ahead,
+    } = plan;
     let count = size.div_ceil(part_size) as usize;
     // Only equal, full lanes use the library's fast kernel. A short group
     // can otherwise occupy a single worker longer than all the full groups.
@@ -350,14 +357,25 @@ mod tests {
 
     #[test]
     fn require_full_groups_for_at_least_half_the_workers() {
-        for lanes in [8, 16] {
-            for workers in [1usize, 4, 5, 8, 16, 96] {
-                let minimum = (lanes * workers.div_ceil(2)) as u64;
-                assert!(enough_groups(minimum, lanes, workers));
-                assert!(!enough_groups(minimum - 1, lanes, workers));
+        for (workers, minimum, wide) in [
+            (1, 8, 16),
+            (2, 8, 16),
+            (4, 16, 32),
+            (5, 24, 48),
+            (8, 32, 64),
+            (16, 64, 128),
+            (96, 384, 768),
+        ] {
+            for lanes in [8, 16] {
+                assert_eq!(group_width(minimum - 1, lanes, workers), None);
             }
+            assert_eq!(group_width(minimum, 8, workers), Some(8));
+            assert_eq!(group_width(wide, 8, workers), Some(8));
+            assert_eq!(group_width(minimum, 16, workers), Some(8));
+            assert_eq!(group_width(wide - 1, 16, workers), Some(8));
+            assert_eq!(group_width(wide, 16, workers), Some(16));
         }
-        assert!(!enough_groups(512, 4, 4));
+        assert_eq!(group_width(512, 4, 4), None);
     }
 
     #[test]
@@ -367,7 +385,7 @@ mod tests {
         let data: Vec<_> = (0..engine.lanes() * part + 37)
             .map(|n| (n % 251) as u8)
             .collect();
-        let plan = Plan::cached(engine);
+        let plan = Plan::cached(engine, engine.lanes());
         let hashes = hash(data.len() as u64, part as u64, plan, true, |_| {
             Ok(|buffer: &mut [u8], offset| {
                 let start = offset as usize;
@@ -517,9 +535,11 @@ mod tests {
                 Ok(())
             })
         };
-        let ordinary = hash(size, part, Plan::cached(engine), false, read).unwrap();
+        let cached = Plan::cached(engine, engine.lanes());
+        let ordinary = hash(size, part, cached, false, read).unwrap();
         let plan = Plan {
             engine,
+            width: engine.lanes(),
             read_ahead: Some(&file),
         };
         let advised = hash(size, part, plan, false, read).unwrap();
@@ -530,13 +550,21 @@ mod tests {
     #[test]
     fn one_read_and_one_end_check_per_part_with_short_lanes_and_groups() {
         let engine = Md5Many::new();
+        check_parts(engine, engine.lanes());
+        if engine.lanes() > 8 {
+            check_parts(engine, 8);
+        }
+    }
+
+    fn check_parts(engine: Md5Many, width: usize) {
         let part = 256 * 1024;
-        let group = engine.lanes() * part;
+        let step = crate::s3::file_body::scratch().len() / width;
+        let group = width * part;
         let data: Vec<u8> = (0..(2 * group + part)).map(|i| (i % 251) as u8).collect();
         for size in [group + 1, group + part + 65_591, 2 * group - 1, 2 * group] {
             let bytes = &data[..size];
             let checked = Mutex::new(Vec::new());
-            let plan = Plan::cached(engine);
+            let plan = Plan::cached(engine, width);
             let hashes = hash(size as u64, part as u64, plan, false, |end| {
                 let mut next = (end - 1) / part as u64 * part as u64;
                 let checked = &checked;
@@ -545,6 +573,8 @@ mod tests {
                     // Each leftover part fits in one unsplit scratch buffer.
                     if offset >= (size / group * group) as u64 {
                         assert_eq!(offset + buffer.len() as u64, end);
+                    } else {
+                        assert_eq!(buffer.len(), part.min(step));
                     }
                     next += buffer.len() as u64;
                     assert!(next <= end);
@@ -577,7 +607,8 @@ mod tests {
         let engine = Md5Many::new();
         let full = engine.lanes() as u64 * 1024;
         for size in [full, full + 1] {
-            let result = hash(size, 1024, Plan::cached(engine), false, |end| {
+            let plan = Plan::cached(engine, engine.lanes());
+            let result = hash(size, 1024, plan, false, |end| {
                 Ok(move |buffer: &mut [u8], offset| {
                     buffer.fill(0);
                     anyhow::ensure!(
