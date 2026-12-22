@@ -1442,11 +1442,22 @@ impl Planner<'_> {
                             continue;
                         }
                     }
-                    // A disjoint run cannot skip a later selection as a
-                    // result of completing an earlier one. The paths already
-                    // covered by previous chunks were removed above.
-                    // This disjointness check only covers the current chunk.
-                    let queue_scans = disjoint && read_ahead && lines.len() <= crate::scan::BATCH;
+                    // Only queue roots known to be independent of the entire
+                    // list. A completed ancestor can suppress a child, and a
+                    // partial walk can leave that same child to scan later.
+                    let queue_scans = read_ahead && lines.len() <= crate::scan::BATCH;
+                    let mut overlaps = HashSet::new();
+                    if queue_scans && !disjoint {
+                        for &rel in &current.subtrees {
+                            for ancestor in FilesFromState::ancestors(rel) {
+                                if selected.contains(ancestor) {
+                                    overlaps.insert(ancestor);
+                                    overlaps.insert(rel);
+                                }
+                            }
+                        }
+                    }
+                    let mut queued_until = 0;
                     // Keep the walk and the completion decision for each
                     // root. Only plain files from short walks can share
                     // their destination observations across roots.
@@ -1469,14 +1480,16 @@ impl Planner<'_> {
                         {
                             continue;
                         }
-                        if queue_scans && index.is_multiple_of(crate::server::REQUEST_QUEUE) {
+                        if queue_scans && index >= queued_until && !overlaps.contains(rel) {
                             let scans = current.subtrees[index..]
                                 .iter()
                                 .take(crate::server::REQUEST_QUEUE)
+                                .take_while(|path| !overlaps.contains(**path))
                                 .map(|path| {
                                     Ok((join(src_root, path), state.source_base.join(path)?))
                                 })
-                                .collect::<Result<_>>()?;
+                                .collect::<Result<Vec<_>>>()?;
+                            queued_until = index + scans.len();
                             src.queue_scans(scans)?;
                         }
                         let scan = self.scan_subtree(

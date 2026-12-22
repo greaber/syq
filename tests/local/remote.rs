@@ -233,7 +233,83 @@ fn overlapping_pull_list_keeps_ordered_subtree_walks() {
         assert_eq!(read(&t.path(&format!("dst/{path}"))), path.as_bytes());
     }
     assert!(!t.path("dst/outside").exists());
-    assert!(!t.path("windows").exists());
+    // Only one and two are independent of every other listed subtree.
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn overlapping_pull_list_stops_and_restarts_windows_at_every_related_root() {
+    for (first, last) in [("tree", "tree/sub/leaf"), ("tree/sub/leaf", "tree")] {
+        let t = Tmp::new();
+        for path in [
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "g",
+            "h",
+            "i",
+            "j",
+            "k",
+            "tree",
+            "tree/sub",
+            "tree/sub/leaf",
+            "outside",
+        ] {
+            write(&t.path(&format!("src/{path}/file")), path.as_bytes());
+        }
+        let list = format!("a\nb\nc\n{first}\nd\ne\ntree/sub\nf\ng\nh\ni\nj\nk\n{last}\n");
+        write(&t.path("list"), list.as_bytes());
+        let out = confinement_remote_command(&t, false)
+            .args(["-rt", "--files-from", &t.s("list")])
+            .arg(format!("fake:{}/", t.s("src")))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "3\n2\n4\n2\n"
+        );
+        for path in list.lines() {
+            assert_eq!(read(&t.path(&format!("dst/{path}/file"))), path.as_bytes());
+        }
+        assert!(!t.path("dst/outside").exists());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn overlapping_pull_list_preserves_a_child_after_a_partial_walk() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can enumerate the otherwise unreadable parent
+    }
+    let t = Tmp::new();
+    for dir in ["one", "two", "parent/child", "three", "four"] {
+        write(&t.path(&format!("src/{dir}/file")), dir.as_bytes());
+    }
+    write(
+        &t.path("list"),
+        b"one\ntwo\nparent\nthree\nfour\nparent/child\n",
+    );
+    fs::set_permissions(t.path("src/parent"), fs::Permissions::from_mode(0o111)).unwrap();
+    let out = confinement_remote_command(&t, false)
+        .args(["-rt", "--files-from", &t.s("list")])
+        .arg(format!("fake:{}/", t.s("src")))
+        .arg(t.s("dst/"))
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+        .run()
+        .unwrap();
+    fs::set_permissions(t.path("src/parent"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n2\n");
+    for dir in ["one", "two", "parent/child", "three", "four"] {
+        assert_eq!(read(&t.path(&format!("dst/{dir}/file"))), dir.as_bytes());
+    }
 }
 
 #[cfg(debug_assertions)]
