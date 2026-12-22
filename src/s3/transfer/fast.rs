@@ -25,12 +25,12 @@ fn connection_start(
     initial: usize,
     capacity: usize,
 ) -> Option<(usize, usize, bool)> {
-    // At roughly two requests per millisecond of CPU, this many slots
-    // can keep the client busy while a connected request waits for the
-    // service. Allow extra parallelism on small machines and keep the
-    // normal wide start when a long response needs all of it.
+    // At roughly 1,500 small uploads per CPU second, this many slots
+    // can keep the client busy while a request waits for the service.
+    // Allow extra parallelism on smaller machines. A sufficiently long
+    // wait needs the whole usual start.
     let ms = response.as_millis().min(4096) as usize;
-    let start = (2 * cpus.clamp(3, 32) * ms).max(FAR_SMALL_REQUESTS);
+    let start = (3 * cpus.clamp(4, 32) * ms / 2).max(FAR_SMALL_REQUESTS);
     let rounds = count / start as u64;
     if rounds < 2 || start >= initial {
         return None;

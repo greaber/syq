@@ -1038,11 +1038,11 @@ fn opening_connections_for_short_and_long_batches() {
     let pick =
         |count, wait, cpus| connection_start(count, Duration::from_millis(wait), cpus, 2048, 4096);
     // Fewer than two rounds, and a long wait where every connection can help.
-    assert_eq!(pick(1535, 96, 4), None);
-    assert_eq!(pick(10_000, 256, 4), None);
+    assert_eq!(pick(1535, 128, 4), None);
+    assert_eq!(pick(10_000, 400, 4), None);
     // Share out the last files. Avoid a growth step that opens a connection
     // for just one request at the end of a copy.
-    assert_eq!(pick(1537, 96, 4), Some((769, 769, true)));
+    assert_eq!(pick(1537, 128, 4), Some((769, 769, true)));
     assert_eq!(pick(2048, 1, 1), Some((256, 256, true)));
     // A longer batch can profit from growth. Keep the existing ceiling.
     assert_eq!(pick(2304, 1, 1), Some((256, 4096, true)));
