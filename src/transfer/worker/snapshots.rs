@@ -97,13 +97,15 @@ impl Worker {
                     let range = self.sched.ranges_ready(i, vec![(0, size)]).unwrap();
                     self.sched.retry_range(&range, 0);
                 }
-                Probe::Shared(_) | Probe::Ready | Probe::Copy | Probe::CopyAlone => {
+                Probe::Ready | Probe::Copy | Probe::CopyAlone => {
                     // A worker can retire between selection and Prepare.
                     // Never let its replacement select a different donor.
                     self.sched.jobs.lock().unwrap()[i].compare_per_file = true;
                     self.sched.requeue_probed(i);
                 }
-                Probe::Lookup | Probe::Alone => self.sched.requeue_probed(i),
+                // Discovery has neither selected nor rejected a donor. A
+                // parked worker can leave the entire lookup to its peer.
+                Probe::Lookup | Probe::Shared(_) | Probe::Alone => self.sched.requeue_probed(i),
             }
         }
         result
@@ -120,10 +122,18 @@ impl Worker {
             .block
             .min(self.transfer_block())
             .min(COMPACT_PATCH_BYTES);
-        let mut copies: Vec<_> = files
-            .iter_mut()
-            .filter(|(_, p)| matches!(p, Probe::Copy))
-            .collect();
+        let mut copies = Vec::new();
+        for file in files.iter_mut() {
+            if matches!(file.1, Probe::Copy) {
+                let size = self.job(file.0).entry.size;
+                if size == 0 || size > block || self.opts.ssh_channels.split_download.load(Relaxed)
+                {
+                    file.1 = Probe::CopyAlone;
+                } else {
+                    copies.push(file);
+                }
+            }
+        }
         // A single miss can overlap its publication with subsequent work
         // on the ordinary path. Only drain before a group of reads.
         if copies.len() % STAGES == 1 {
@@ -140,11 +150,6 @@ impl Worker {
                 }
                 let job = self.job(*idx);
                 let size = job.entry.size;
-                if size == 0 || size > block || self.opts.ssh_channels.split_download.load(Relaxed)
-                {
-                    *probe = Probe::CopyAlone;
-                    continue;
-                }
                 match self.prepare_file(*idx, &job, true) {
                     Ok(prepared) if prepared.partial_size.is_some() || prepared.has_candidates => {
                         *probe = Probe::CopyAlone;

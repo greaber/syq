@@ -12343,6 +12343,58 @@ fn snapshot_pull_aborted_during_reads_drains_without_publishing_misses() {
 }
 
 #[test]
+fn snapshot_pull_parking_during_discovery_keeps_link_eligibility() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    worker.gate = Gate::new(2);
+    worker.gate.mark_ready(0);
+    worker.gate.mark_ready(1);
+    worker.id = 1;
+    {
+        let mut dst = dst.lock().unwrap();
+        dst.gate_changes.push((1, worker.gate.clone(), 1));
+        let mut answer = dst.answer.take().unwrap();
+        dst.answer = Some(Box::new(move |request| match request {
+            Request::TrySnapshotAhead {
+                path,
+                reserved: None,
+                ..
+            } => Response::Snapshot(SnapshotReply::Shared((1, path[0].into()))),
+            other => answer(other),
+        }));
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert!(!worker.gate.allowed(1));
+    assert!(src.lock().unwrap().requests.is_empty());
+    worker.id = 0;
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
+}
+
+#[test]
+fn snapshot_pull_empty_miss_leaves_a_single_read_publication_deferred() {
+    let (sched, src, _, mut worker) = snapshot_pull_fixture(4);
+    sched.jobs.lock().unwrap()[3].entry.size = 0;
+    {
+        let mut src = src.lock().unwrap();
+        let mut answer = src.answer.take().unwrap();
+        src.answer = Some(Box::new(move |request| match &request {
+            Request::StatMany { paths, .. } if paths[0][0] == b'd' => {
+                Response::Stats(vec![Some(pipeline_job(b"d", 0).data.entry.to_entry())])
+            }
+            _ => answer(request),
+        }));
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(worker.publications.len(), 2);
+    worker.settle_publications(true).unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 512);
+}
+
+#[test]
 fn snapshot_pull_requeues_only_unfinished_probes_after_a_lost_reply() {
     let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
     src.lock().unwrap().fail_receive = Some(2);

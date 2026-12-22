@@ -286,6 +286,7 @@ impl FsOps {
                         if reserved.is_some_and(|expected| key != expected) {
                             // The old name changed while waiting for a peer.
                             // Do not link the replacement.
+                            notice(passed_over);
                             return Ok(Response::Snapshot(SnapshotReply::Unused));
                         }
                         self.snapshot_links.push(PendingLink {

@@ -580,6 +580,7 @@ fn snapshot_pull_rechecks_each_held_donor_source_and_destination() {
         .arg(tree.path("src"))
         .args(["--into", "dst"])
         .args(["--if-exists=keep", "--performance-tuning=workers=1"])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
         .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
         .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
         .stdout(Stdio::piped())
@@ -652,6 +653,7 @@ fn snapshot_pull_replaced_exact_source_fails_only_that_miss() {
     let mut child = ssh_pull_command(&tree, "--link-dest=old")
         .args(names.map(|name| tree.path(&format!("src/{name}"))))
         .args(["--into", "dst", "--performance-tuning=workers=1"])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
         .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
         .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go)
         .stdout(Stdio::piped())
@@ -792,6 +794,7 @@ fn snapshot_pull_missing_source_keeps_its_os_error_and_healthy_peer() {
             "--results=result.ndjson",
             "--performance-tuning=workers=1",
         ])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
         .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
         .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
         .stdout(Stdio::piped())
