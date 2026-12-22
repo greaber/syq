@@ -139,9 +139,8 @@ impl Opened {
             _retained: retained,
         })
     }
-    /// Pass `length` bytes from `offset` to `each`, failing if the source no
-    /// longer matches what was selected once they are read. `go_on` can end this
-    /// before each read with an error.
+    /// Pass `length` bytes from `offset` to `each`. `go_on` can end this before
+    /// each read with an error.
     fn scan(
         &self,
         offset: u64,
@@ -163,7 +162,7 @@ impl Opened {
             each(&buffer[..n]);
             done += n as u64;
         }
-        self.source.check(&self.file)
+        Ok(())
     }
     /// Read a range into memory, where the body that sends it then finds it.
     /// Any failure is left for that body to report, which reads it again.
@@ -179,6 +178,7 @@ impl Opened {
     ) -> anyhow::Result<String> {
         let mut hash = super::checksum::Algorithm::Md5.hasher().unwrap();
         self.scan(offset, length, go_on, |bytes| hash.update(bytes))?;
+        self.source.check(&self.file)?;
         Ok(hash.finish())
     }
     /// The hash that a body of `length` bytes from `offset` would leave in its
@@ -193,6 +193,7 @@ impl Opened {
         self.scan(offset, length, go_on, |bytes| {
             hash.update(bytes);
         })?;
+        self.source.check(&self.file)?;
         Ok(hash.finalize().to_hex().to_string())
     }
 }

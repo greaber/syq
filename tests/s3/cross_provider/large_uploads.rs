@@ -18,12 +18,11 @@ fn upload(temp: &Path, store: &Store, args: &[&str]) -> Output {
     upload_from(false, temp, store, args)
 }
 
-fn upload_from(slow_storage: bool, temp: &Path, store: &Store, args: &[&str]) -> Output {
+/// The same, from storage that a debug build takes for slow or not.
+fn upload_from(slow: bool, temp: &Path, store: &Store, args: &[&str]) -> Output {
     syq(temp)
-        .env(
-            "SYQ_TEST_S3_SLOW_STORAGE",
-            if slow_storage { "1" } else { "" },
-        )
+        .env("SYQ_TEST_S3_SLOW_STORAGE", if slow { "1" } else { "" })
+        .env("SYQ_S3_DIAGNOSTICS", if slow { "1" } else { "" })
         .env("AWS_ACCESS_KEY_ID", "key")
         .env("AWS_SECRET_ACCESS_KEY", "secret")
         .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
@@ -258,10 +257,10 @@ fn a_new_time_alone_resends_only_an_object_without_a_hash() {
     }
 }
 
-/// Parts from slow storage give their requests' slots back and are read ahead,
-/// a few at a time. All of them still get their turn, even to use one slot.
+/// Parts from slow storage are read ahead of their requests, a few at a time.
+/// All of them get their turn, even with a single slot for requests.
 #[test]
-fn parts_from_slow_storage_are_all_sent() {
+fn parts_from_slow_storage_are_read_ahead_of_their_requests() {
     let temp = crate::test_support::tempdir().unwrap();
     let files: Vec<_> = (0..10u8)
         .map(|seed| {
@@ -274,14 +273,19 @@ fn parts_from_slow_storage_are_all_sent() {
     for (name, data) in &files {
         std::fs::write(temp.path().join(name), data).unwrap();
     }
-    for limit in [&[][..], &["--resource-limits", "s3-requests=1"]] {
+    for requests in ["s3-requests=1", "s3-requests=20"] {
         let store = Store::start("key", &[]);
         // One part is refused at first, and read ahead again.
         store.faults.lock().unwrap().fail_part_once = Some(2);
-        let mut args = limit.to_vec();
+        let mut args = vec!["--performance-tuning", "s3-objects=10"];
+        args.extend(["--resource-limits", requests]);
         args.extend(files.iter().map(|(name, _)| name.as_str()));
-        succeeds(upload_from(true, temp.path(), &store, &args));
-        assert_eq!(parts_sent(&store).len(), 2 * files.len() + 1, "{limit:?}");
+        let output = upload_from(true, temp.path(), &store, &args);
+        let text = output_text(&output);
+        succeeds(output);
+        let parts = 2 * files.len() + 1;
+        assert_eq!(parts_sent(&store).len(), parts, "{requests}");
+        assert_eq!(text.matches("part_read_ahead").count(), parts, "{text}");
         for (name, data) in &files {
             assert_stored(&store, name, data);
         }

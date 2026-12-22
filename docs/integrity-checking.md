@@ -32,9 +32,9 @@ only its metadata is updated. `--hash-or-copy` (rsync `-I`) also stops trusting
 size and timestamp, but can rewrite files that already match; see
 [Check file contents](copy-files.md#check-file-contents).
 
-When syq uploads a file to S3, it stores a hash of the contents in the
+When syq uploads a file to S3, it usually stores a hash of the contents in the
 object's metadata. S3 takes metadata only at the start of an upload, so syq
-has to read the whole file before it can send any of it. To save that time,
+then has to read the whole file before it can send any of it. To save time,
 `syq cp` sends large local files over HTTPS while it reads them, and stores no
 hash with them unless it had to compare the file first. Large files are those
 sent in several parts: usually over 16 MiB, or over 8 MiB on Tigris.
