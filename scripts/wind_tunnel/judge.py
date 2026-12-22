@@ -8,10 +8,14 @@ import bisect
 import math
 import statistics
 
+# The fixed counts to start from. `between` then closes in on the best, which
+# rarely is a power of two.
 FIXED = (2, 4, 8, 16, 32, 64, 128, 256)
 # A difference has to pass both to count. Virtual time charges nothing for
 # computing, so a real copy can differ by a tenth of a second or two.
 RELATIVE, SECONDS = 0.05, 0.25
+# A single draw counts as lost from here on.
+LOST = 1.1
 # A worker count is good enough at this share of the best one's speed.
 GOOD = 0.9
 
@@ -35,12 +39,33 @@ def seconds(results):
     return [result["elapsed_s"] for result in results]
 
 
+def counts_of(runs):
+    return sorted(arm for arm in runs if isinstance(arm, int))
+
+
+def first_times(runs):
+    """How long the first draw took with each fixed count that finished it."""
+    return {count: seconds(runs[count])[0] for count in counts_of(runs)
+            if not stopped(runs[count][0])}
+
+
 def best_fixed(runs):
     """The fewest workers within 3% of the shortest time, in the first draw,
     which every count has. None if no count finished it."""
-    times = {count: seconds(runs[count])[0] for count in FIXED if not stopped(runs[count][0])}
+    times = first_times(runs)
     least = min(times.values(), default=None)
     return min((count for count, time in times.items() if time <= least * 1.03), default=None)
+
+
+def between(runs):
+    """Counts halfway from the fastest one so far to those beside it."""
+    times, counts = first_times(runs), counts_of(runs)
+    if not times:
+        return []
+    fastest = counts.index(min(times, key=times.get))
+    beside = [pair for pair in zip(counts, counts[1:]) if counts[fastest] in pair]
+    middles = {round(math.sqrt(low * high)) for low, high in beside}
+    return sorted(middles - set(counts))
 
 
 def stopped(result):
@@ -73,7 +98,9 @@ def compare(base, new):
         verdict = "better"
     else:
         verdict = "same"
-    return {"verdict": verdict, "ratio": ratio, "worst": max(ratios), "ratios": ratios}
+    lost = sum(b / a > LOST and b - a > SECONDS for a, b in zip(before, after))
+    return {"verdict": verdict, "ratio": ratio, "worst": max(ratios), "ratios": ratios,
+            "lost": lost}
 
 
 def arrived_by(result, at):
@@ -125,18 +152,13 @@ def speed_of(row, workers):
     return math.exp((1 - share) * math.log(row[low]) + share * math.log(row[high]))
 
 
-def periods_of(dials):
-    change = dials.get("change")
-    if not change:
-        return [(0, math.inf)]
-    edges = [0, change["at_s"]]
-    if change.get("for_s"):
-        edges.append(change["at_s"] + change["for_s"])
-    edges = sorted(set(edges))
+def periods_of(moments):
+    """The spans between the moments when the storage changes."""
+    edges = sorted({0, *moments})
     return list(zip(edges, edges[1:] + [math.inf]))
 
 
-def losses(automatic, fixed, best, dials):
+def losses(automatic, fixed, best, moments):
     """Seconds an automatic copy took beyond the best fixed count, by cause.
 
     This is an estimate. Each moment with a worker count that moved files more
@@ -148,7 +170,7 @@ def losses(automatic, fixed, best, dials):
     extra = end - fixed[best]["elapsed_s"]
     if not trace or not trace["workers"]:
         return lost | {"rest": extra}
-    periods = periods_of(dials)
+    periods = periods_of(moments)
     table = standings_of(fixed, best, periods)
     steps = trace["workers"]
     last_climb = max((at for (_, low), (at, high) in zip(steps, steps[1:]) if high > low),
@@ -186,9 +208,9 @@ def judge(situation, runs, base, new=None):
     best = best_fixed(runs)
     draws = len(runs[base])
     fixed = {count: [runs[count][draw % len(runs[count])] for draw in range(draws)]
-             for count in FIXED}
+             for count in counts_of(runs)}
     reference = seconds(fixed[best])
-    out = {"name": situation.name, "title": situation.title, "dials": situation.dials,
+    out = {"name": situation.name, "title": situation.title, "words": situation.sentence(),
            "best": best, "best_s": typical(reference),
            "best_arrived_s": [result["arrived_s"] for result in fixed[best]],
            "fixed_s": {count: typical(seconds(results)) for count, results in fixed.items()},
@@ -197,7 +219,7 @@ def judge(situation, runs, base, new=None):
         results = runs[build]
         ratios = [time / least for time, least in zip(seconds(results), reference)]
         causes = [losses(result, {count: found[draw] for count, found in fixed.items()}, best,
-                         situation.dials) for draw, result in enumerate(results)]
+                         situation.moments(draw + 1)) for draw, result in enumerate(results)]
         out["builds"][build] = summary(results) | {
             "behind": typical(ratios),
             "first_s": statistics.median(result["arrived_s"][0] for result in results)

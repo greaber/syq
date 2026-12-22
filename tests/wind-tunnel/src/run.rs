@@ -1,7 +1,7 @@
 //! One measured copy: prepare the trees, run the program, check the result.
 
 use crate::far::Far;
-use crate::fuse::{now, Load, Mounted};
+use crate::fuse::{now, Load, Mounted, Timing};
 use crate::model::{Change, Spec, KINDS};
 use crate::tree::{pattern, FileSet, Tree};
 use serde_json::{json, Value};
@@ -22,7 +22,15 @@ fn number(value: &Value, default: f64) -> f64 {
 }
 
 /// A volume's timing from its JSON description.
-fn spec(volume: &Value) -> Spec {
+fn timing(volume: &Value) -> Timing {
+    let seed = volume["seed"].as_u64().unwrap_or(1);
+    match &volume["rules"] {
+        Value::Null => Timing::Model(spec(volume, seed)),
+        rules => Timing::Rules(rules.clone(), seed),
+    }
+}
+
+fn spec(volume: &Value, seed: u64) -> Spec {
     let channels = |value: &Value| value.as_u64().map_or(usize::MAX, |n| n as usize);
     let per = |rate: &Value, scale: f64| rate.as_f64().map_or(0.0, |rate| 1e9 / (rate * scale));
     let normal = channels(&volume["channels"]);
@@ -50,7 +58,7 @@ fn spec(volume: &Value) -> Spec {
                 },
             })
             .collect(),
-        seed: volume["seed"].as_u64().unwrap_or(1),
+        seed,
     }
 }
 
@@ -58,7 +66,7 @@ fn spec(volume: &Value) -> Spec {
 /// machine, or plain memory.
 struct Place {
     path: PathBuf,
-    mount: Option<(Mounted, Spec)>,
+    mount: Option<(Mounted, Timing)>,
     nfs: bool,
 }
 
@@ -88,14 +96,14 @@ impl Place {
         let mount = Mounted::new(&path, tree, volume["disk"].as_u64())?;
         Ok(Self {
             path,
-            mount: Some((mount, spec(volume))),
+            mount: Some((mount, timing(volume))),
             nfs: false,
         })
     }
 
     fn start(&self, at: u64) {
-        if let Some((mount, spec)) = &self.mount {
-            mount.start(spec.clone(), at);
+        if let Some((mount, timing)) = &self.mount {
+            mount.start(timing, at);
         }
     }
 
@@ -498,6 +506,14 @@ impl Drop for Trees {
 
 fn file_set(description: &Value) -> FileSet {
     let number = |value: &Value| value.as_u64().unwrap_or(0);
+    if let Some(sizes) = description["in_turn"].as_array() {
+        let sizes: Vec<u64> = sizes.iter().map(number).collect();
+        return FileSet::in_turn(
+            number(&description["count"]),
+            &sizes,
+            number(&description["seed"]),
+        );
+    }
     let groups: Vec<(u64, u64)> = (description["groups"].as_array().into_iter().flatten())
         .map(|group| (number(&group[0]), number(&group[1])))
         .collect();

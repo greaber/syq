@@ -36,7 +36,7 @@ CALM = {
     "change": None,         # {"at_s", "by", "for_s", "of"}: see `change_words`
     "cpus": 16,
     "memory_gb": 64,
-    "earlier": None,        # {"copies": how many came before, and dials that differed}
+    "earlier": None,        # {"copies": how many came before, and `EARLIER` dials that differed}
 }
 
 
@@ -58,12 +58,56 @@ FAR = ("nfs", "ssh", "tcp")
 SERVED_ONLY = ("jitter", "stragglers", "at_once", "requests_per_s", "crowd")
 LIMITS = ("at_once", "requests_per_s", "link_mb_s", "crowd")
 COUNTS = ("files", "large_files", "per_directory", "at_once", "cpus")
+EARLIER = ("files", "file_kb", "request_ms", *LIMITS)
+# Draws of a situation whose storage changes midway, for each of any other.
+# How a copy fares there can hinge on tenths of a second.
+TIMINGS = 3
 
 
 class Situation(NamedTuple):
     name: str
     title: str
     dials: dict
+
+    def sentence(self):
+        return words(self.dials)
+
+    def cases(self, draw, workers):
+        return cases(self.dials, draw, workers)
+
+    def moments(self, draw):
+        """When the storage changes in one draw, in seconds."""
+        return moved(moments(self.dials.get("change")), draw)
+
+    def possible(self, real):
+        """Whether it can be judged in real time, or in virtual time. A far
+        machine needs a network and mounts that only the virtual one can have."""
+        place = self.dials.get("place", CALM["place"])
+        return place not in FAR if real else place != "memory"
+
+    def over_tcp(self):
+        return self.dials.get("place") == "tcp"
+
+    def writes_slowly(self):
+        return self.dials.get("slow", CALM["slow"]) != "source"
+
+
+def moments(change):
+    if not change:
+        return []
+    return [change["at_s"]] + ([change["at_s"] + change["for_s"]] if change.get("for_s") else [])
+
+
+def moved(times, draw):
+    """The moments of a storage's changes as one draw meets them: all of them
+    up to half a second earlier or later than said. Starting up takes a real
+    copy a few tenths longer than a virtual one, and no two copies as long.
+    The first draw keeps to the letter, and more spread evenly."""
+    first = next((at for at in times if at > 0), None)
+    if draw == 1 or first is None:
+        return times
+    by = (2 * (draw * 0.6180339887 % 1) - 1) * min(0.5, first / 2)
+    return [round(at + by, 4) if at > 0 else at for at in times]
 
 
 def full(dials):
@@ -101,8 +145,9 @@ def full(dials):
     if s["change"] and s["change"].get("of") == "capacity" and crowds_without_rate(s):
         raise ValueError("a change of capacity needs requests_per_s where storage crowds")
     if s["earlier"] and (not isinstance(s["earlier"].get("copies"), int)
-                         or any(dial not in LIMITS or value for dial, value in lifted(s).items())):
-        raise ValueError("earlier says how many copies there were, and any limits they lacked")
+                         or set(before(s)) - set(EARLIER) or before(s).get("crowd")):
+        raise ValueError(f"earlier says how many copies there were, and may change "
+                         f"{listed(EARLIER)} except to add a crowd")
     return s
 
 
@@ -126,9 +171,25 @@ def at_once(s, by):
     return max(1, round(s["at_once"] * by))
 
 
-def lifted(s):
-    """The limits that earlier copies did not have, as dials."""
+def before(s):
+    """The dials that differed for earlier copies."""
     return {dial: value for dial, value in s["earlier"].items() if dial != "copies"}
+
+
+def earlier_words(s):
+    dials, then = before(s), s | before(s)
+    copies = f"{s['earlier']['copies']} copies"
+    if "files" in dials or "file_kb" in dials:
+        copies += f" of {number(then['files'])} files of {size_words(then['file_kb'])}"
+    if not dials:
+        return f"{copies} just like it ran before"
+    text = f"{copies} ran before"
+    if any(dial in dials and not dials[dial] for dial in LIMITS):
+        text += " it had these limits"
+    storage = [f"{number(dials[dial])} {unit}" for dial, unit in
+               (("request_ms", "ms a request"), ("at_once", "at once"),
+                ("requests_per_s", "requests a second"), ("link_mb_s", "MB/s")) if dials.get(dial)]
+    return text + (f", at {listed(storage)}" if storage else "")
 
 
 def number(value):
@@ -225,8 +286,7 @@ def words(dials):
     if machine:
         more.append(f"the machine has {' and '.join(machine)}")
     if s["earlier"]:
-        when = "ran before it had these limits" if lifted(s) else "just like it ran before"
-        more.append(f"{s['earlier']['copies']} copies {when}")
+        more.append(earlier_words(s))
     return ". ".join([text] + [part[0].upper() + part[1:] for part in more]) + "."
 
 
@@ -279,12 +339,15 @@ def volume(s, seed, disk):
 
 
 def cases(dials, seed, workers):
-    """What the guest runs: any earlier copies, then the one to measure.
-    `workers` is a fixed count, or None to let syq choose."""
+    """What the guest runs in one draw: any earlier copies, then the one to
+    measure. `workers` is a fixed count, or None to let syq choose."""
     s = full(dials)
+    if s["change"]:
+        at, *end = moved(moments(s["change"]), seed)
+        s["change"] = s["change"] | {"at_s": at} | ({"for_s": end[0] - at} if end else {})
     steps = [s]
     if s["earlier"] and workers is None:
-        steps = [s | lifted(s)] * s["earlier"]["copies"] + [s]
+        steps = [s | before(s)] * s["earlier"]["copies"] + [s]
     out = []
     for version, step in enumerate(steps, 1):
         server = ["far"] if s["place"] in ("ssh", "tcp") else []
@@ -403,13 +466,6 @@ def _known():
 KNOWN = [Situation(*entry) for entry in _known()]
 
 
-def possible(situation, real):
-    """Whether it can be judged in real time, or in virtual time. A far
-    machine needs a network and mounts that only the virtual one can have."""
-    place = situation.dials.get("place", CALM["place"])
-    return place not in FAR if real else place != "memory"
-
-
 def _between(rng, low, high):
     """Spread evenly over orders of magnitude, to two digits."""
     return tidy(math.exp(rng.uniform(math.log(low), math.log(high))))
@@ -477,6 +533,11 @@ def _draw(rng):
     for dial, option in options.items():
         if rng.random() < {"new": 0.5, "place": 0.35}.get(dial, 0.15):
             dials[dial] = option()
+    if dials.get("place") == "disk" and rng.random() < 0.5:
+        # Counts are remembered for local disks only.
+        dials["earlier"] = {"copies": rng.choice([1, 2])} | {
+            dial: _between(rng, *RANGES[dial]) for dial in ("files", "request_ms")
+            if rng.random() < 0.5}
     limit = rng.choice(["at_once", "requests_per_s", "link_mb_s", None])
     if limit:
         dials[limit] = _between(rng, *RANGES[limit])
@@ -531,6 +592,8 @@ def repair(dials):
     """Drop dials that say nothing and keep the copy affordable."""
     s = {dial: value for dial, value in dials.items()
          if value != CALM[dial] or dial in ("files", "request_ms")}
+    if s.get("place") != "disk":
+        s.pop("earlier", None)
     if s.get("place") in FAR:
         s = {dial: value for dial, value in s.items() if dial not in SERVED_ONLY}
         s.setdefault("link_mb_s", 100)

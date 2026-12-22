@@ -9,6 +9,7 @@
 mod far;
 mod fuse;
 mod model;
+mod rules;
 mod run;
 mod tree;
 

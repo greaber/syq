@@ -2,6 +2,7 @@
 //! (`include/uapi/linux/fuse.h`), each request answered when `model` says.
 
 use crate::model::{mix, Kind, Model, Spec, KINDS};
+use crate::rules::Rules;
 use crate::tree::{Body, Children, Content, FileSet, Node, Tree};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -108,13 +109,60 @@ pub struct Load {
     pub request_nanoseconds: u64,
 }
 
+/// What decides when requests are answered.
+pub enum Timing {
+    Model(Spec),
+    Rules(serde_json::Value, u64),
+}
+
+enum Clock {
+    Model(Model),
+    Rules(Rules),
+}
+
+impl Clock {
+    fn outstanding(&self) -> usize {
+        match self {
+            Self::Model(model) => model.outstanding(),
+            Self::Rules(rules) => rules.outstanding(),
+        }
+    }
+
+    fn next(&self, now: u64) -> Option<u64> {
+        match self {
+            Self::Model(model) => model.next(now),
+            Self::Rules(rules) => rules.next(),
+        }
+    }
+
+    fn advance(&mut self, from: u64, now: u64, finished: impl FnMut(u64, u64)) {
+        match self {
+            Self::Model(model) => model.advance(from, now, finished),
+            Self::Rules(rules) => rules.advance(now, finished),
+        }
+    }
+
+    fn submit(&mut self, now: u64, id: u64, (kind, file, part, bytes): Work) {
+        match self {
+            Self::Model(model) => model.submit(now, id, kind, file, part, bytes),
+            Self::Rules(rules) if part == 0 => rules.serve(now, id, file, bytes),
+            Self::Rules(rules) if kind == Kind::Read => rules.send(now, id, bytes),
+            Self::Rules(rules) => rules.stamp(now, id),
+        }
+    }
+}
+
+/// What a request asks for, the file it is about, which part of the file, and
+/// its payload in bytes.
+type Work = (Kind, u64, u64, u64);
+
 struct Volume {
     device: OwnedFd,
     tree: Tree,
     /// The local disk this volume plays, if it does (`preload::DISKS`).
     disk: Option<u64>,
     /// Requests cost no time until the copy starts.
-    model: Option<Model>,
+    model: Option<Clock>,
     started: u64,
     clock: u64,
     pending: HashMap<u64, Request>,
@@ -196,10 +244,34 @@ impl Volume {
         children.get(name).ok_or(libc::ENOENT)
     }
 
-    /// What kind of request this is, the file it is about, which part of the
-    /// file, and its payload in bytes. One without a kind is answered at
-    /// once: no remote storage would be asked it.
-    fn classify(&mut self, request: &Request) -> Option<(Kind, u64, u64, u64)> {
+    /// What a request costs by the simulator's rules, where files count from
+    /// zero. Part zero is what a file takes its own time for.
+    fn ruled(&mut self, request: &Request) -> Option<Work> {
+        match request.opcode {
+            op::READ => {
+                let (_, _, offset, bytes) = self.classify(request)?;
+                Some((Kind::Read, request.node - Tree::FIRST, offset, bytes))
+            }
+            op::RENAME | op::RENAME2 => {
+                let mut names = request.names(if request.opcode == op::RENAME { 8 } else { 16 });
+                let moved = self.child(request.node, names.next()?).ok()?;
+                let name = std::str::from_utf8(names.next()?).ok()?;
+                let file = name.strip_prefix('f')?.parse().ok()?;
+                let bytes = match &self.tree.nodes.get(&moved)?.body {
+                    Body::File(content) => content.len(),
+                    _ => return None,
+                };
+                Some((Kind::Change, file, 0, bytes))
+            }
+            // Setting the time of a file's last change.
+            op::SETATTR if request.u32(0) & (1 << 5) != 0 => Some((Kind::Change, 0, 1, 0)),
+            _ => None,
+        }
+    }
+
+    /// What a request costs, or nothing for one that is answered at once: no
+    /// remote storage would be asked it.
+    fn classify(&mut self, request: &Request) -> Option<Work> {
         let node = request.node;
         // The file that a name in this directory stands for. A program may
         // make up new names at random, so times must not depend on them.
@@ -567,15 +639,16 @@ impl Volume {
         ) {
             return;
         }
-        let work = if self.model.is_some() {
-            self.classify(&request)
-        } else {
-            None
+        let work = match self.model {
+            Some(Clock::Model(_)) => self.classify(&request),
+            Some(Clock::Rules(_)) => self.ruled(&request),
+            None => None,
         };
-        let (Some((kind, file, part, bytes)), Some(model)) = (work, self.model.as_mut()) else {
+        let (Some(work), Some(model)) = (work, self.model.as_mut()) else {
             self.reply(unique, &request);
             return;
         };
+        let (kind, _, _, bytes) = work;
         self.load.requests[kind as usize] += 1;
         match kind {
             Kind::Read => self.load.read += bytes,
@@ -583,7 +656,7 @@ impl Volume {
             _ => {}
         }
         self.pending.insert(unique, request);
-        model.submit(self.clock, unique, kind, file, part, bytes);
+        model.submit(self.clock, unique, work);
         self.load.most_outstanding = self.load.most_outstanding.max(model.outstanding());
     }
 }
@@ -653,9 +726,12 @@ impl Mounted {
     }
 
     /// Requests take time from now on, on a schedule that starts now.
-    pub fn start(&self, spec: Spec, at: u64) {
+    pub fn start(&self, timing: &Timing, at: u64) {
         let mut volume = self.volume.lock().unwrap();
-        volume.model = Some(Model::new(spec));
+        volume.model = Some(match timing {
+            Timing::Model(spec) => Clock::Model(Model::new(spec.clone())),
+            Timing::Rules(rules, seed) => Clock::Rules(Rules::new(rules, *seed)),
+        });
         volume.started = at;
         volume.clock = 0;
         volume.load = Load::default();

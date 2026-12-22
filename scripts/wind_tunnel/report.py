@@ -4,6 +4,7 @@ from pathlib import Path
 import statistics
 
 from wind_tunnel import judge, search, situations
+from wind_tunnel.situations import number
 
 HEADINGS = {"worse": "Slower", "mixed": "Slower in some draws",
             "unfinished": "Stopped at the time limit both before and after",
@@ -29,21 +30,22 @@ def lasted(summary):
 def in_words(entry, base, new):
     """The verdict on one situation. How many times as long a stopped copy
     would have taken is not known."""
-    change = entry["change"]
+    change, draws = entry["change"], len(entry["change"]["ratios"])
+    often = f", slower in {change['lost']} of {draws} draws" if 0 < change["lost"] < draws else ""
     before, after = (entry["builds"][build]["stopped"] for build in (base, new))
     if change["verdict"] == "same":
         return "no real difference"
     if change["verdict"] == "unfinished":
         return "stopped at the time limit both before and after"
     if change["verdict"] == "mixed":
-        return f"{times(change['worst'])} as long at worst"
+        return f"{times(change['worst'])} as long at worst{often}"
     if change["verdict"] == "worse" and after:
         return "stopped at the time limit"
     if change["verdict"] == "better" and before:
         return "no longer stopped at the time limit"
     if change["verdict"] == "better":
-        return f"{times(1 / change['ratio'])} as fast"
-    return f"{times(change['ratio'])} as long"
+        return f"{times(1 / change['ratio'])} as fast{often}"
+    return f"{times(change['ratio'])} as long{often}"
 
 
 def table(rows):
@@ -136,8 +138,7 @@ def page(judged, builds, about):
         for build in builds:
             entry["builds"][build]["took"] = lasted(entry["builds"][build])
     data = {"headline": title, "about": about, "builds": builds, "limit": situations.LIMIT_S,
-            "situations": [entry | {"words": situations.words(entry["dials"]),
-                                    "verdict": in_words(entry, *builds) if "change" in entry
+            "situations": [entry | {"verdict": in_words(entry, *builds) if "change" in entry
                                     else ""} for entry in judged],
             "causes": [(text, *(one["lost"][cause] for one in found))
                        for cause, text in judge.CAUSES.items()]}
@@ -145,15 +146,41 @@ def page(judged, builds, about):
     return template.replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
 
 
+def scouted(tried, simulated, chosen, changes, runs):
+    """What the simulator made of its situations, and real copies of the ones
+    it was worried about. `simulated` has its ratios, or None if the wind
+    tunnel had to try the situations itself."""
+    count = len(tried)
+    slower, faster = (sum(verdict(ratio) for ratio in tried.values())
+                      for verdict in (lambda ratio: ratio > judge.LOST,
+                                      lambda ratio: ratio < 1 / judge.LOST))
+    text = (f"{'The simulator' if simulated else 'The wind tunnel'} tried {number(count)} of the "
+            f"simulator's situations. Over 10% slower: {slower}. Over 10% faster: {faster}.")
+    if not chosen:
+        return text + " None needs a closer look."
+    rows = []
+    for situation, change in zip(chosen, changes):
+        before, after = (judge.summary(runs.of(situation, build))
+                         for build in (runs.base, runs.new))
+        entry = {"change": change, "builds": {"base": before, "new": after}}
+        row = (situation.name, lasted(before), "→", lasted(after), in_words(entry, "base", "new"))
+        rows.append(row + ((f"simulator {times(simulated[situation.name])}",) if simulated else ()))
+    text += f"\nReal copies of the {len(chosen)} it did worst in:\n" + table(rows)
+    lost = [situation for situation, change in zip(chosen, changes)
+            if change["verdict"] in ("worse", "mixed")]
+    return "\n".join([text] + [f"\n{situation.name}\n  {situation.sentence()}"
+                               for situation in lost])
+
+
 def finds(found, new):
     """What the search turned up."""
     if not found:
         return "Nothing found."
     lines = []
-    for number, find in enumerate(found, 1):
+    for place, find in enumerate(found, 1):
         few = situations.listed([str(count) for count in search.FEW])
         against = "before the change" if new else f"with the best of {few} workers"
-        lines.append(f"{number}. {'Over ' if find.stopped else ''}{times(find.ratio)} as long as "
+        lines.append(f"{place}. {'Over ' if find.stopped else ''}{times(find.ratio)} as long as "
                      f"{against}\n"
                      f"   {situations.words(find.dials)}\n   {find.dials}")
     return "\n".join(lines)
@@ -189,7 +216,7 @@ def reality(chosen, virtual, real, builds, best, kernels):
     if ratios:
         text += (f"Real copies took {statistics.median(ratios):.2f} times as long as virtual ones "
                  f"in the middle, from {ratios[0]:.2f} to {ratios[-1]:.2f}.\n")
-        if (any(situation.dials.get("slow", "source") != "source" for situation in chosen)
+        if (any(situation.writes_slowly() for situation in chosen)
                 and len({tuple(kernel.split(".")[:2]) for kernel in kernels}) > 1):
             text += (f"The virtual machine runs Linux {kernels[0]} and this one {kernels[1]}. "
                      "Versions differ in what they ask\na slow destination after writing to it, "

@@ -8,6 +8,7 @@ from run to run. That is less than a difference that counts, so results are
 kept instead of being measured again.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import inspect
@@ -42,6 +43,8 @@ class Build(NamedTuple):
     name: str
     revision: str
     program: Path
+    # The whole commit, unless it was given as an executable.
+    commit: str = None
 
 
 class Locked:
@@ -199,12 +202,17 @@ def build(name, source, release=False):
     flags |= {} if release else QUICK
     recipe = hashlib.sha256(json.dumps(flags, sort_keys=True).encode()).hexdigest()[:8]
     program = WORK / "builds" / f"{revision}-{kind}-{recipe}"
-    with Locked(WORK / f"build-{kind}.lock"):
-        if not program.exists():
+    if not program.exists():
+        with checkout(revision, kind) as tree:
             started = time.monotonic()
-            compile_revision(revision, kind, flags, program)
-            say(f"Built {name} ({revision[:9]}, {kind}) in {time.monotonic() - started:.0f} s")
-    return Build(name, revision[:9], program)
+            if not program.exists():
+                target = WORK / f"cargo-{kind}"
+                output("nice", "cargo", "build", "--release", "--locked", "--quiet", "--bin", "syq",
+                       cwd=tree, env=os.environ | flags | {"CARGO_TARGET_DIR": str(target)})
+                install(target / "release/syq", program)
+                say(f"Built {name} ({revision[:9]}, {kind}) in "
+                    f"{time.monotonic() - started:.0f} s")
+    return Build(name, revision[:9], program, revision)
 
 
 # Compiling for speed would change nothing in virtual time.
@@ -213,21 +221,21 @@ QUICK = {"CARGO_INCREMENTAL": "1", "SCCACHE_ALLOW_INCREMENTAL": "1",
          "CARGO_PROFILE_RELEASE_OPT_LEVEL": "1"}
 
 
-def compile_revision(revision, kind, flags, program):
-    # Every revision is checked out in the same place, through an index of
-    # its own. Git then touches only the files that differ from the revision
-    # built before, and Cargo rebuilds only what they affect.
-    tree, target = WORK / f"tree-{kind}", WORK / f"cargo-{kind}"
-    tree.mkdir(parents=True, exist_ok=True)
-    output("git", "-C", str(ROOT), f"--work-tree={tree}", "read-tree", "--reset", "-u", revision,
-           env=dict(os.environ, GIT_INDEX_FILE=str(WORK / f"index-{kind}")))
-    # Without this the build would take the identity of the checkout around it.
-    (tree / ".cargo_vcs_info.json").write_text(
-        json.dumps({"git": {"sha1": revision}, "path_in_vcs": ""}), encoding="utf-8")
-    environment = os.environ | flags | {"CARGO_TARGET_DIR": str(target)}
-    output("nice", "cargo", "build", "--release", "--locked", "--quiet", "--bin", "syq",
-           cwd=tree, env=environment)
-    install(target / "release/syq", program)
+@contextmanager
+def checkout(revision, kind):
+    """The files of a revision, for one user at a time. Every revision goes in
+    the same place, through an index of its own. Git then touches only the
+    files that differ from the one before, and Cargo rebuilds only what they
+    affect."""
+    tree = WORK / f"tree-{kind}"
+    with Locked(WORK / f"build-{kind}.lock"):
+        tree.mkdir(parents=True, exist_ok=True)
+        git(f"--work-tree={tree}", "read-tree", "--reset", "-u", revision,
+            env=os.environ | {"GIT_INDEX_FILE": str(WORK / f"index-{kind}")})
+        # Without this a build would take the identity of the checkout around it.
+        (tree / ".cargo_vcs_info.json").write_text(
+            json.dumps({"git": {"sha1": revision}, "path_in_vcs": ""}), encoding="utf-8")
+        yield tree
 
 
 class Copy(NamedTuple):

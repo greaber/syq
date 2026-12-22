@@ -3,14 +3,18 @@
 
 compare  Run the known situations. Say where a change helps and hurts, and how
          close automatic counts come to the best fixed one.
-search   Hunt for the situations that treat a build worst, and simplify them.
+search   Hunt for the situations that treat a build worst. For a change, the
+         tuner's simulator first looks at many of its own situations, and
+         real copies check the ones it did worst in.
 real     Repeat situations in real time on this machine, with the builds users
          run. Say how well virtual time predicted them, and what they cost.
          Leaves out those with a second machine.
 list     Describe the known situations.
 
 A build is a Git revision, a syq executable, or `worktree` for this checkout
-as it is. It is compared with the commit its branch started from.
+as it is. It is compared with the commit its branch started from. A situation
+has a name from `list`, or `sim:` and a case of the simulator, such as
+`sim:late-pause` or `sim:random-42`.
 """
 import argparse
 import ast
@@ -22,7 +26,7 @@ import signal
 import sys
 
 from tooling import ToolError, report_errors
-from wind_tunnel import evaluate, judge, machine, report, situations
+from wind_tunnel import evaluate, judge, machine, report, simulator, situations
 from wind_tunnel.search import Hunt
 
 
@@ -42,9 +46,14 @@ def builds(chosen, release=False):
     return made if made[0].program != made[-1].program else (made[-1], None)
 
 
+def everything():
+    return [*situations.KNOWN, *simulator.known()]
+
+
 def choose(names, real=False):
-    """Known situations by name, or ones written out as the search does."""
-    known = {situation.name: situation for situation in situations.KNOWN}
+    """Known situations by name, the simulator's by theirs, or ones written
+    out as the search does."""
+    known = {situation.name: situation for situation in everything()}
     chosen = []
     for name in dict.fromkeys(names):
         if name.startswith("{"):
@@ -55,13 +64,14 @@ def choose(names, real=False):
                 raise ToolError(f"cannot run {name}: {error}") from error
         elif name in known:
             chosen.append(known[name])
+        elif name.startswith(simulator.PREFIX):
+            chosen.append(simulator.find(name.removeprefix(simulator.PREFIX)))
         else:
             raise ToolError(f"no situation named {name}; see `scripts/wind-tunnel.py list`")
-        if not situations.possible(chosen[-1], real):
+        if not chosen[-1].possible(real):
             raise ToolError(f"{name} needs a second machine, which only virtual time has" if real
                             else f"{name} is all computing, which only `real` can time")
-    return chosen or [situation for situation in situations.KNOWN
-                      if situations.possible(situation, real)]
+    return chosen or [situation for situation in everything() if situation.possible(real)]
 
 
 def compare(options):
@@ -72,10 +82,10 @@ def compare(options):
     about = f"{base.name}, {base.revision}."
     if new:
         about = f"Before: {base.revision}. After: {new.name}, {new.revision}."
-    draws = "1 draw" if options.draws == 1 else f"{options.draws} draws"
-    about += (f" {len(judged)} situations, {draws} each, run as real copies in "
-              "virtual time. The best fixed count is out of "
-              f"{situations.listed([str(count) for count in judge.FIXED])}.")
+    about += (f" {len(judged)} situations, run as real copies in virtual time: {options.draws} "
+              f"of each kind, or {options.draws * situations.TIMINGS} where the storage changes "
+              "midway, at slightly different times. The best fixed count is out of "
+              f"{situations.listed([str(count) for count in judge.FIXED])}, and four in between.")
     print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")
@@ -88,12 +98,13 @@ def compare(options):
 
 def real(options):
     chosen, judged = choose(options.only, real=True), subjects(options)
-    both = [situation for situation in chosen if situations.possible(situation, real=False)]
+    both = [situation for situation in chosen if situation.possible(real=False)]
     virtual, best = {}, {}
     if both:
         runs = evaluate.Runs(machine.Tunnel(options.jobs), *builds(judged))
-        runs.add([(situation, build, options.draws) for situation in both
-                  for build in (runs.base, runs.new) if build], "automatic copies")
+        runs.add([(situation, build, evaluate.draws_of(situation, options.draws))
+                  for situation in both for build in (runs.base, runs.new) if build],
+                 "automatic copies")
         runs.sweep(both, options.draws)
         virtual = runs.results
         best = {name: judge.best_fixed(found) for name, found in virtual.items()}
@@ -104,28 +115,51 @@ def real(options):
     alone = [situation for situation in chosen if situation not in both]
     for group, jobs in ((both, options.jobs and max(1, options.jobs // 4)), (alone, 1)):
         runs.tunnel = machine.Tunnel(jobs, real=True)
-        runs.add([(situation, arm, options.draws) for situation in group
-                  for arm in [*automatic, best.get(situation.name)] if arm],
+        runs.add([(situation, arm, evaluate.draws_of(situation, options.draws))
+                  for situation in group for arm in [*automatic, best.get(situation.name)] if arm],
                  "copies in real time")
     print(report.reality(chosen, virtual, runs.results, [build.name for build in automatic], best,
                          (machine.KERNEL, os.uname().release)))
     if not options.only:
-        left = [situation.title for situation in situations.KNOWN if situation not in chosen]
+        left = [situation.title for situation in everything() if situation not in chosen]
         print(f"\nLeft out, for want of a second machine: {', '.join(left)}")
+
+
+def scout(runs, options):
+    """Have the simulator look at many of its situations, or, if it cannot
+    judge these builds, the wind tunnel at a few of them. Then give the worst
+    a closer look with real copies."""
+    ratios = None
+    try:
+        times = simulator.scout((runs.base, runs.new), options.scout)
+        tried = ratios = simulator.ratios(times)
+        worst = simulator.suspects(times)
+    except ToolError as error:
+        print(f"The simulator cannot scout this change: {error}\n")
+        some = [simulator.find(f"random-{number}") for number in range(1, options.width + 1)]
+        tried = {situation.name: change["ratio"]
+                 for situation, change in zip(some, evaluate.changes(runs, some, 1))}
+        worst = sorted((name for name in tried if tried[name] > 1 + judge.RELATIVE),
+                       key=lambda name: -tried[name])
+    chosen = [simulator.find(name.removeprefix(simulator.PREFIX))
+              for name in worst[:2 * options.finds]]
+    print(report.scouted(tried, ratios, chosen, evaluate.changes(runs, chosen, 3), runs) + "\n")
 
 
 def search(options):
     base, new = builds(subjects(options))
     runs = evaluate.Runs(machine.Tunnel(options.jobs), base, new)
+    if new:
+        scout(runs, options)
     hunt = Hunt(runs, random.Random(options.seed))
     hunt.explore(options.rounds, options.width)
-    print(f"Tried {len(hunt.seen)} situations.\n")
+    print(f"The wind tunnel tried {len(hunt.seen)} situations of its own.\n")
     print(report.finds(hunt.finds(options.finds), new))
 
 
 def describe(_):
-    for situation in situations.KNOWN:
-        print(f"{situation.name}: {situation.title}\n  {situations.words(situation.dials)}")
+    for situation in everything():
+        print(f"{situation.name}: {situation.title}\n  {situation.sentence()}")
 
 
 def positive(text):
@@ -147,10 +181,14 @@ def main():
         if name != "search":
             command.add_argument("--only", nargs="+", default=[], metavar="SITUATION",
                                  help="names from `list`, or dials as `search` prints them")
-            command.add_argument("--draws", type=positive, default=3 if name == "compare" else 2)
+            command.add_argument("--draws", type=positive, default=3 if name == "compare" else 2,
+                                 help="copies of each kind, or three times as many where storage "
+                                 "changes midway")
         if name == "compare":
             command.add_argument("--html", metavar="FILE", help="also write a page of charts")
         if name == "search":
+            command.add_argument("--scout", type=positive, default=1000,
+                                 help="situations for the simulator to try")
             command.add_argument("--rounds", type=positive, default=5)
             command.add_argument("--width", type=positive, default=60,
                                  help="situations in each round")

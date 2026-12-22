@@ -23,10 +23,8 @@ class Runs:
         build."""
         plan = [(situation, arm, draw) for situation, arm, draws in wanted
                 for draw in range(len(self.of(situation, arm)) + 1, draws + 1)]
-        copies = [Copy(self.base, situations.cases(situation.dials, draw, arm))
-                  if isinstance(arm, int) else
-                  Copy(arm, situations.cases(situation.dials, draw, None))
-                  for situation, arm, draw in plan]
+        copies = [Copy(self.base, situation.cases(draw, arm)) if isinstance(arm, int)
+                  else Copy(arm, situation.cases(draw, None)) for situation, arm, draw in plan]
         for (situation, arm, draw), result in zip(plan, self.tunnel.run(copies, label)):
             # A copy that had to be stopped counts as taking that long. A
             # change that never finishes somewhere is a result, not an error.
@@ -41,15 +39,20 @@ class Runs:
         return self.results.setdefault(situation.name, {}).setdefault(name_of(arm), [])
 
     def sweep(self, chosen, draws):
-        """Run every fixed count once, and each situation's best one in all
-        draws, to compare like with like."""
+        """Find each situation's best fixed count, and run it in all draws, to
+        compare like with like."""
         self.add([(situation, count, 1) for situation in chosen for count in judge.FIXED],
                  "copies with fixed counts")
+        for _ in range(2):
+            self.add([(situation, count, 1) for situation in chosen
+                      for count in judge.between(self.results[situation.name])],
+                     "copies with counts in between")
         best = {}
         for situation in chosen:
             best[situation.name] = judge.best_fixed(self.results[situation.name])
-        self.add([(situation, best[situation.name], draws) for situation in chosen
-                  if best[situation.name]], "copies with the best fixed counts")
+        self.add([(situation, best[situation.name], draws_of(situation, draws))
+                  for situation in chosen if best[situation.name]],
+                 "copies with the best fixed counts")
         for situation in chosen:
             count = best[situation.name]
             if count is None or any(map(judge.stopped, self.of(situation, count))):
@@ -61,18 +64,30 @@ class Runs:
                             self.new and self.new.name) for situation in chosen]
 
 
+def draws_of(situation, draws):
+    return draws * (situations.TIMINGS if situation.moments(1) else 1)
+
+
 def strayed(situation, results):
     """Whether copies meant to go over TCP did not, or cannot show it, as one
     that was stopped cannot. What counts is the way a copy set out. A worker
     that turns to SSH while the link is down is part of the situation."""
-    return situation.dials.get("place") == "tcp" and not all(
+    return situation.over_tcp() and not all(
         result["trace"] and any("Tcp" in transport for transport in result["trace"]["transports"])
         for result in results)
 
 
+def changes(runs, chosen, draws):
+    """What the new build changes in each situation, without fixed counts."""
+    runs.add([(situation, build, draws_of(situation, draws)) for situation in chosen
+              for build in (runs.base, runs.new)], "copies of suspects")
+    return [judge.compare(runs.of(situation, runs.base), runs.of(situation, runs.new))
+            for situation in chosen]
+
+
 def compare(tunnel, chosen, draws, base, new):
     runs = Runs(tunnel, base, new)
-    runs.add([(situation, build, draws) for situation in chosen
+    runs.add([(situation, build, draws_of(situation, draws)) for situation in chosen
               for build in (base, new) if build], "automatic copies")
     runs.sweep(chosen, draws)
     for situation in chosen:

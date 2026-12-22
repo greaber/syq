@@ -174,6 +174,15 @@ impl FileSet {
         }
     }
 
+    /// Files whose sizes follow one another in turn, all in one directory.
+    pub fn in_turn(count: u64, sizes: &[u64], seed: u64) -> Self {
+        Self {
+            sizes: sizes.iter().copied().cycle().take(count as usize).collect(),
+            per_directory: u64::MAX,
+            seed,
+        }
+    }
+
     pub fn count(&self) -> u64 {
         self.sizes.len() as u64
     }
@@ -195,6 +204,9 @@ pub struct Tree {
 }
 
 impl Tree {
+    /// The first file of a tree whose files are all in one directory.
+    pub const FIRST: u64 = ROOT + 2;
+
     /// The node at a path of two names.
     pub fn find(&mut self, directory: &str, name: &str) -> Option<&Node> {
         let parent = self.children(ROOT)?.get(directory.as_bytes())?;
