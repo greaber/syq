@@ -226,3 +226,72 @@ fn rejects_closed_write_only_and_reserved_descriptors() {
         }
     }
 }
+
+#[test]
+fn explicit_streams_require_inherited_standard_descriptors() {
+    let t = copy_inputs();
+    write(&t.path("dst/keep"), b"protected");
+    for (redirect, args) in [
+        (
+            "exec \"$@\" 0<&-",
+            &[
+                "cp",
+                "--srcs-in",
+                "src",
+                "--into",
+                "dst",
+                "--prune",
+                "--ignore-from-fd",
+                "0",
+            ][..],
+        ),
+        (
+            "exec \"$@\" 0<&-",
+            &["find", "--ignore-from-fd", "0", "src"],
+        ),
+        (
+            "exec \"$@\" 0<&-",
+            &["cp", "-C", "src", "--mapping-fd", "0", "--into", "new"],
+        ),
+        ("exec \"$@\" 0<&-", &["cp", "--src-fd", "0", "--as", "new"]),
+        ("exec \"$@\" 1>&-", &["cp", "src/file", "--as-fd", "1"]),
+        (
+            "exec \"$@\" 1>&-",
+            &["cp", "src/file", "--into", "dst", "--results-fd", "1"],
+        ),
+    ] {
+        let out = Command::new("sh")
+            .current_dir(&t.0)
+            .args(["-c", redirect, "sh", env!("CARGO_BIN_EXE_syq")])
+            .args(args)
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(stderr_of(&out).contains("open"), "{args:?}: {out:?}");
+        assert!(!t.path("new").exists());
+        assert_eq!(listing(&t.path("dst")), ["keep"]);
+        assert_eq!(fs::read(t.path("dst/keep")).unwrap(), b"protected");
+    }
+
+    // Intentionally empty input and a valid output sink are both allowed.
+    let output = syq_in(
+        &t,
+        &[
+            "cp",
+            "--srcs-in",
+            "src",
+            "--into",
+            "dst",
+            "--ignore-from-fd",
+            "0",
+            "--results-fd",
+            "1",
+        ],
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .run()
+    .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(fs::read(t.path("dst/file")).unwrap(), b"data");
+}

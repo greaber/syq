@@ -4,6 +4,51 @@ use anyhow::{bail, ensure, Context, Result};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{FromRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+static STDIN_CLOSED: AtomicBool = AtomicBool::new(false);
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+
+// Rust replaces closed standard descriptors with /dev/null before main.
+// For explicit -fd inputs that can turn missing ignore rules into permission
+// to prune. Remember which streams were absent, without rejecting an actual
+// redirection to /dev/null or changing ordinary commands' stdio handling.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+static CHECK_STDIO: extern "C" fn() = {
+    // SAFETY: this initializer has the platform's C constructor ABI. It runs
+    // before Rust startup and uses only fcntl and statically initialized atomics.
+    extern "C" fn check() {
+        STDIN_CLOSED.store(unsafe { libc::fcntl(0, libc::F_GETFD) } < 0, Relaxed);
+        STDOUT_CLOSED.store(unsafe { libc::fcntl(1, libc::F_GETFD) } < 0, Relaxed);
+    }
+    check
+};
+
+/// Check caller-owned channels before a handoff can inherit replacement fds.
+/// Mapping and ignore inputs also have callers outside the copy commands.
+pub(crate) fn check_standard_streams(args: &super::Args) -> Result<()> {
+    use crate::descriptor_copy::fd::Source;
+    if let Some(plan) = &args.streams.plan {
+        if matches!(plan.source, Some(Source::Descriptor(0))) {
+            ensure!(!STDIN_CLOSED.load(Relaxed), "--src-fd 0 needs open stdin");
+        }
+        if plan.as_fd == Some(1) {
+            ensure!(!STDOUT_CLOSED.load(Relaxed), "--as-fd 1 needs open stdout");
+        }
+    }
+    if matches!(
+        args.output.results,
+        Some(super::ResultsTarget::Descriptor(1))
+    ) {
+        ensure!(
+            !STDOUT_CLOSED.load(Relaxed),
+            "--results-fd 1 needs open stdout"
+        );
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct InputFd(pub(crate) RawFd);
@@ -24,6 +69,9 @@ impl InputFd {
     /// Check every input before consuming any of them or starting helpers.
     /// F_SETFD is process-local. Do not change the caller's file status flags.
     pub(crate) fn protect(self) -> Result<()> {
+        if self.0 == libc::STDIN_FILENO {
+            ensure!(!STDIN_CLOSED.load(Relaxed), "stdin is not open");
+        }
         let flags = unsafe { libc::fcntl(self.0, libc::F_GETFL) };
         if flags < 0 {
             bail!("descriptor is not open");

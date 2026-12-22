@@ -6,7 +6,7 @@ use crate::mapping::MappingInput;
 use crate::proto::OperatorSymlinkPolicy;
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
-pub(crate) use input_fd::InputFd;
+pub(crate) use input_fd::{check_standard_streams, InputFd};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;

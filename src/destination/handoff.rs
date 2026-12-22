@@ -227,6 +227,7 @@ pub(crate) fn command_line() -> Result<&'static [OsString]> {
 static COPY_INPUT_FDS: OnceLock<Vec<crate::cli::InputFd>> = OnceLock::new();
 
 pub(crate) fn protect_copy_inputs(args: &crate::cli::Args) -> Result<()> {
+    crate::cli::check_standard_streams(args)?;
     if handed_off()
         && matches!(&args.mapping.input, Some(crate::mapping::MappingInput::Path(path)) if path == b"-")
     {
