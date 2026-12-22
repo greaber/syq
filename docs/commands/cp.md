@@ -247,9 +247,15 @@ the group counts as an update, as does changing permissions while keeping
 the owner. If the receiver kept both the owner and group and nothing else
 changed, the entry doesn't count as an update.
 
-A preview can mark ownership changes as subject to permissions.
-Previews predict which files the receiver can update in place. If the
-receiver can't verify that it's safe, it replaces the file instead.
+If a symlink already points to the right target and only ownership differs,
+syq keeps the original link when it can't apply either change. The receiver
+can check the group on a temporary symlink before replacing the original.
+This check needs write access to the parent directory and can change its
+modification time.
+
+A preview can mark ownership changes as subject to permissions. It also
+predicts which files the receiver can update in place. If the receiver
+can't verify that it's safe, it replaces the file instead.
 
 By default, a new `--into` directory, and any missing directory above an
 `--into` or `--as` target, gets the mode `mkdir` would give it: `0777` limited
