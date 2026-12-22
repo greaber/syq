@@ -1631,22 +1631,22 @@ impl Engine {
 
     async fn upload_head(
         &self,
+        slot: &super::tuning::Permit,
         key: &str,
         ask_checksums: bool,
     ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-        let head = || async {
-            let slot = self.tuning.requests.acquire().await;
-            slot.run(client::head_output(
+        let head = || {
+            client::head_output(
                 &self.client,
                 &self.options.bucket,
                 key,
                 ask_checksums.then_some(&self.checksum_unsupported),
-            ))
-            .await
+            )
         };
         // On an upload-only role, let the first comparison discover whether it
         // can read checksums before a batch of uploads all try the same probe.
-        // The others hold no slot while they wait: the first may need one.
+        // It keeps its slot even if it is refused, because the others hold all
+        // the other slots while they wait for it.
         if ask_checksums && !self.first_upload_checksum_head.initialized() {
             let mut first = None;
             self.first_upload_checksum_head
@@ -1658,7 +1658,7 @@ impl Engine {
                 return result;
             }
         }
-        head().await
+        slot.run(head()).await
     }
 
     async fn reserve_upload_buffer(
@@ -1705,7 +1705,8 @@ impl Engine {
                     Listed::Absent => false,
                     Listed::Present(listed_size) => listed_size == source.meta.len,
                 };
-            self.upload_head(&source.key, ask_checksums).await?
+            let slot = self.tuning.requests.acquire().await;
+            self.upload_head(&slot, &source.key, ask_checksums).await?
         };
         let existing = head
             .as_ref()
@@ -5022,6 +5023,11 @@ impl Drop for PartialCleanup<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_smithy_runtime_api::client::{
+        http::{HttpConnector, HttpConnectorFuture},
+        orchestrator::{HttpRequest, HttpResponse},
+    };
+    use futures_util::FutureExt;
 
     /// An engine for `argv`, a `syq` command line, that sends nothing.
     pub(super) fn engine(argv: &[&str]) -> Engine {
@@ -5070,6 +5076,60 @@ mod tests {
             cancel_wake: Default::default(),
             uploads: Default::default(),
         }
+    }
+
+    /// Refuses the first request, and finds nothing for the others.
+    #[derive(Debug, Clone, Default)]
+    struct RefusesFirst(Arc<std::sync::atomic::AtomicUsize>);
+    impl HttpConnector for RefusesFirst {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let first = self.0.fetch_add(1, Relaxed) == 0;
+            HttpConnectorFuture::new(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let status = if first { 503u16 } else { 404 };
+                Ok(HttpResponse::new(
+                    status.try_into().unwrap(),
+                    aws_smithy_types::body::SdkBody::empty(),
+                ))
+            })
+        }
+    }
+
+    /// Uploads wait in their slots for the first one's checksum HEAD, so that
+    /// the request limit sees them. The first one must not need another slot
+    /// then, even if it is refused.
+    #[tokio::test(start_paused = true)]
+    async fn uploads_wait_for_a_first_checksum_head_that_is_refused() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("source");
+        std::fs::write(&path, b"selected").unwrap();
+        let mut engine = engine(&[
+            "cp",
+            path.to_str().unwrap(),
+            "--to",
+            "s3://bucket",
+            "--as",
+            "object",
+            "--resource-limits=s3-requests=4",
+        ]);
+        let service = RefusesFirst::default();
+        engine.client = client::throttling_tests::client(service.clone());
+        let heads = futures_util::future::join_all(["a", "b", "c", "d"].map(|key| {
+            let engine = &engine;
+            async move {
+                let slot = engine.tuning.requests.acquire().await;
+                engine.upload_head(&slot, key, true).await
+            }
+        }));
+        tokio::pin!(heads);
+        assert!(futures_util::poll!(&mut heads).is_pending());
+        assert_eq!(service.0.load(Relaxed), 1);
+        let fifth = engine.tuning.requests.acquire().now_or_never();
+        assert!(fifth.is_none(), "the four hold their slots");
+        for head in heads.await {
+            assert!(head.unwrap().is_none());
+        }
+        assert_eq!(service.0.load(Relaxed), 5);
     }
 
     #[tokio::test]

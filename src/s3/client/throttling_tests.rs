@@ -87,11 +87,9 @@ impl Drop for Late {
     }
 }
 
-/// Make `count` requests, each in a slot of `budget`. Returns when each was
-/// accepted.
-async fn requests(service: &Limited, budget: Budget, count: usize) -> Vec<Duration> {
-    let connector = service.clone();
-    let client = Client::from_conf(
+/// A client for `service`, whose requests give their slots up when refused.
+pub(in crate::s3) fn client(service: impl HttpConnector + Clone + 'static) -> Client {
+    Client::from_conf(
         aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .region(Region::new("us-east-1"))
@@ -107,11 +105,16 @@ async fn requests(service: &Limited, budget: Budget, count: usize) -> Vec<Durati
             ))))
             .interceptor(ObserveOutage(Arc::default()))
             .http_client(http_client_fn(move |_, _| {
-                SharedHttpConnector::new(connector.clone())
+                SharedHttpConnector::new(service.clone())
             }))
             .build(),
-    );
-    let budget = Arc::new(budget);
+    )
+}
+
+/// Make `count` requests, each in a slot of `budget`. Returns when each was
+/// accepted.
+async fn requests(service: &Limited, budget: Budget, count: usize) -> Vec<Duration> {
+    let (client, budget) = (client(service.clone()), Arc::new(budget));
     let start = Instant::now();
     let mut tasks = tokio::task::JoinSet::new();
     for key in 0..count {

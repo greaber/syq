@@ -35,8 +35,9 @@
 //! - a request that was refused before another was accepted, even if its
 //!   backoff has not ended, up to `EARLY_TURNS` times. More refusals than
 //!   that have to do with the request rather than with how many there are,
-//!   and need the longer backoffs. So do a last attempt, and a service that
-//!   names the time to wait;
+//!   and need the longer backoffs. So does a service that names the time to
+//!   wait, and a last attempt, which also makes up for the time saved before:
+//!   no request gives up sooner than it would have alone;
 //! - a new request.
 //!
 //! Where a refusal is likely, new requests go first, as they have all their
@@ -97,9 +98,9 @@ const UNCOVERED_WAIT: Duration = Duration::from_secs(30);
 const REQUEST_CREDIT: u64 = crate::tune::FILE_CREDIT;
 /// How often a refused request may go again before its backoff ends. With
 /// fewer turns, one or two of a thousand files that were refused by chance
-/// sleep on after all others are done. The SDK's first five backoffs take 15
-/// of the 65 seconds that ten retries last on average, so a request with
-/// troubles of its own keeps most of its patience.
+/// sleep on after all others are done. With more, the last attempt of a
+/// request with troubles of its own has too much time to make up for. The
+/// SDK's first five backoffs take 15 seconds on average, and all ten 65.
 const EARLY_TURNS: u32 = 5;
 
 /// The fastest control response at which an endpoint counts as far away, so
@@ -789,9 +790,11 @@ struct Place {
     /// of its own.
     accepted: bool,
     /// Retries left after the next one, how often it went again before its
-    /// backoff ended, and until when the service asked it to wait.
+    /// backoff ended, how much time that saved, and until when the service
+    /// asked it to wait.
     retries: u32,
     skipped: u32,
+    saved: Duration,
     until: Instant,
     /// Its place within a ceiling shared with another budget, while in flight.
     shared: Option<OwnedSemaphorePermit>,
@@ -935,12 +938,23 @@ impl Turn {
                 self.0.resume();
             }
         }
-        // The SDK heeds the time a service names only with HTTP 429.
-        let due = (Instant::now() + delay).max(self.place.lock().unwrap().until);
+        let due = {
+            let mut place = self.place.lock().unwrap();
+            let saved = match place.retries {
+                0 => std::mem::take(&mut place.saved),
+                _ => Duration::ZERO,
+            };
+            // The SDK heeds the time a service names only with HTTP 429.
+            (Instant::now() + delay + saved).max(place.until)
+        };
         let in_line = InLine(self);
         self.budget.line_up(self, false);
         tokio::select! {
-            () = self.granted.notified() => {}
+            () = self.granted.notified() => {
+                let mut place = self.place.lock().unwrap();
+                let saved = due.saturating_duration_since(place.since);
+                place.saved += saved;
+            }
             () = tokio::time::sleep_until(due) => {
                 self.budget.line_up(self, true);
                 self.granted.notified().await;
@@ -1121,6 +1135,7 @@ impl Budget {
                         accepted: false,
                         retries: self.retries,
                         skipped: 0,
+                        saved: Duration::ZERO,
                         until: now,
                         shared: None,
                     };

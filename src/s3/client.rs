@@ -2406,4 +2406,4 @@ mod payload_signing_tests;
 mod response_header_tests;
 
 #[cfg(test)]
-mod throttling_tests;
+pub(super) mod throttling_tests;

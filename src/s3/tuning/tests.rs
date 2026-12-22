@@ -288,12 +288,9 @@ async fn without_an_acceptance_requests_keep_their_backoffs() {
     assert_eq!(start.elapsed(), Duration::from_secs(1));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_request_refused_time_and_again_waits_out_its_backoffs() {
-    let budget = new_budget(None, None);
-    budget.configure(8, 4096, false);
-    let mut unlucky = budget.acquire().await;
-    // The service accepts plenty of others.
+/// The service accepts plenty of other requests, for as long as the result
+/// is kept.
+fn accept_others(budget: &Arc<Budget>) -> tokio::task::JoinSet<()> {
     let mut others = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let budget = budget.clone();
@@ -305,6 +302,15 @@ async fn a_request_refused_time_and_again_waits_out_its_backoffs() {
             }
         });
     }
+    others
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_refused_time_and_again_waits_out_its_backoffs() {
+    let budget = new_budget(None, None);
+    budget.configure(8, 4096, false);
+    let mut unlucky = budget.acquire().await;
+    let _others = accept_others(&budget);
     for refusal in 1..=EARLY_TURNS + 1 {
         tokio::time::sleep(ROUND_TRIP).await;
         answer(&unlucky, 503);
@@ -767,6 +773,25 @@ async fn a_last_attempt_waits_out_its_backoff() {
         assert!(!request.is_finished());
         drop(request.await.unwrap());
         assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+}
+
+/// However early a request went again, it gives up no sooner than it would
+/// have alone.
+#[tokio::test(start_paused = true)]
+async fn a_last_attempt_makes_up_for_the_time_saved() {
+    let budget = Arc::new(Budget::new(None, None).retries(4));
+    budget.configure(8, 4096, false);
+    let mut request = budget.acquire().await;
+    let _others = accept_others(&budget);
+    let start = Instant::now();
+    for left in (0..4).rev() {
+        tokio::time::sleep(ROUND_TRIP).await;
+        answer(&request, 503);
+        request = back_off(request, Duration::from_secs(5)).await.unwrap();
+        let waited = start.elapsed().as_secs_f64();
+        let expected = if left > 0 { 0.0..1.0 } else { 20.0..21.0 };
+        assert!(expected.contains(&waited), "{waited}, {left} left");
     }
 }
 
