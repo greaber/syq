@@ -6846,9 +6846,10 @@ fn foreign_sources_are_shared_among_copy_workers_only() {
     let mut reader = FsOps::with_descriptor_session(session.clone());
     assert!(reader.initialize_sources(&roots).is_err());
     session.close();
+    let kept = || session.sources.0.lock().unwrap().is_some();
+    assert!(!kept());
     let late = connect().unwrap().source_roots;
-    assert!(!Arc::ptr_eq(&first, &late));
-    assert!(session.sources.0.lock().unwrap().is_none());
+    assert!(!Arc::ptr_eq(&first, &late) && !kept());
     source_session.close();
     assert!(connect().is_err());
 }
