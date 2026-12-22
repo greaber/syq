@@ -19,6 +19,7 @@ from .errors import (
 )
 from .models import (
     AutomationEvent,
+    BlockedDeletion,
     ProtocolMetadata,
     CpResult,
     Disposition,
@@ -75,6 +76,7 @@ __all__ = [
     "AsyncFindStream",
     "AsyncMapStream",
     "AutomationEvent",
+    "BlockedDeletion",
     "ProtocolMetadata",
     "SyqError",
     "Client",

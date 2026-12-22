@@ -548,6 +548,8 @@ unsuccessful copy. Besides the common result fields below, it has:
 | `files_unchanged` | `int` | Regular files skipped as unchanged |
 | `files_excluded` | `int` | Source entries excluded from copying, including ignore matches; an ignored directory counts once |
 | `directories_created` | `int` | Directories created |
+| `container_created` | `bool` or `None` | Whether syq created the destination directory itself, or would create it in a dry run |
+| `metadata_updates` | `int` or `None` | Entries with metadata-only changes planned in a dry run or confirmed in a live copy |
 | `symlinks_created` | `int` | Symbolic links created |
 | `specials_created` | `int` | Special filesystem objects created |
 | `bytes_transferred` | `int` | File-content bytes transferred, not compressed network traffic |
@@ -557,6 +559,13 @@ unsuccessful copy. Besides the common result fields below, it has:
 | `deletions_completed` | `int` or `None` | Entries pruned; `None` without pruning |
 | `deletions_blocked` | `int` or `None` | Deletions blocked by a safety limit; `None` without pruning |
 | `replaced_not_in_place` | `dict[str, int]` or `None` | With `in_place="update"`, existing files replaced instead of updated in place, by [reason](https://greaber.github.io/syq/automation.html#result) |
+
+Copies between filesystem paths report `container_created` separately from
+`directories_created` for `into`, `into_new`, and `into_existing`.
+Filesystem and S3 copies can report `metadata_updates`. This count excludes
+conditional changes in a dry run and unconfirmed best-effort changes in a
+live copy. `container_created` and `metadata_updates` are `None` when
+unavailable, including on a live copy through a restricted receiver.
 
 ### RmResult
 
@@ -668,6 +677,10 @@ Each event type lists its `protocol.type` and its fields besides `protocol`.
 Sent first. `started_at` is Unix seconds, `mode` is `"cp"` or `"rm"`, and
 `prune` and `mapping` are `None` for removal.
 
+When `prune` is true, `prune_before` tells you whether deletions come before
+copying. `max_delete` gives the requested limit, if specified. An approver
+can lower it. Both fields are `None` when omitted.
+
 `protocol.type = "run"`:
 
 ```python
@@ -679,6 +692,8 @@ prune: bool | None
 mapping: bool | None
 dry_run: bool
 endpoints: tuple[Endpoint, ...]
+prune_before: bool | None
+max_delete: int | None
 ```
 
 ### ProgressEvent
@@ -719,6 +734,22 @@ src: PathValue | None
 kind: EntryKind
 bytes: int | None
 reason: TraceReason
+```
+
+### BlockedDeletion
+
+A pruning dry run reports each destination entry that a safety limit would
+prevent syq from deleting. `dst` is relative to the destination directory and
+`class_` is `ErrorClass.SAFETY_LIMIT`. Only deletions that would proceed
+appear as `TraceEvent` changes. A live copy reports blocked deletions as
+`OperationResult` events.
+
+`protocol.type = "blocked_deletion"`
+
+```python
+dst: PathValue
+kind: EntryKind
+class_: ErrorClass
 ```
 
 ### OperationResult

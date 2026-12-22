@@ -327,6 +327,8 @@ class RunEvent:
     mapping: bool | None
     dry_run: bool
     endpoints: tuple[Endpoint, ...]
+    prune_before: bool | None = None
+    max_delete: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +374,16 @@ class TraceEvent:
     kind: EntryKind
     bytes: int | None
     reason: TraceReason
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedDeletion:
+    """A destination entry a safety limit would prevent pruning in a dry run."""
+
+    protocol: ProtocolMetadata
+    dst: PathValue
+    kind: EntryKind
+    class_: ErrorClass
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,6 +506,8 @@ class CpResult(OperationSummary):
     # With in_place="update": existing files replaced instead of updated in
     # place, by reason, such as "other_names" or "wider_permissions".
     replaced_not_in_place: dict[str, int] | None = None
+    metadata_updates: int | None = None
+    container_created: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,6 +550,7 @@ AutomationEvent = (
     RunEvent
     | ProgressEvent
     | TraceEvent
+    | BlockedDeletion
     | OperationResult
     | MappingStreamResult
     | SelectionResult

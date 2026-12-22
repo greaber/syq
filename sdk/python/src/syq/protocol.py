@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 from .errors import SyqProtocolError
 from .models import (
     AutomationEvent,
+    BlockedDeletion,
     CpResult,
     ProtocolMetadata,
     Disposition,
@@ -151,6 +152,10 @@ def _boolean(record: dict[str, Any], key: str) -> bool:
     if not isinstance(value, bool):
         raise SyqProtocolError(f"automation field {key!r} must be a boolean")
     return value
+
+
+def _optional_boolean(record: dict[str, Any], key: str) -> bool | None:
+    return _boolean(record, key) if key in record else None
 
 
 def _optional_string(
@@ -456,6 +461,8 @@ class AutomationDecoder:
                     )
             if record.get("verify_only", False):
                 raise SyqProtocolError("verify-only result streams are no longer supported")
+            if not prune and ("prune_before" in record or "max_delete" in record):
+                raise SyqProtocolError("prune_before and max_delete require a pruning run")
             event = RunEvent(
                 **common,
                 run_id=run_id,
@@ -466,6 +473,8 @@ class AutomationDecoder:
                 mapping=mapping,
                 dry_run=dry_run,
                 endpoints=_endpoints(record),
+                prune_before=_optional_boolean(record, "prune_before"),
+                max_delete=_optional_integer(record, "max_delete"),
             )
             if mode == "rm" and (
                 len(event.endpoints) != 1
@@ -511,6 +520,18 @@ class AutomationDecoder:
                 kind=_enum(record, "kind", EntryKind),
                 bytes=_optional_integer(record, "bytes"),
                 reason=_enum(record, "reason", TraceReason),
+            )
+        if record_type == "blocked_deletion":
+            if not (self.run.prune and self.run.dry_run):
+                raise SyqProtocolError("blocked_deletion requires a pruning dry run")
+            class_ = _enum(record, "class", ErrorClass)
+            if class_ is not ErrorClass.SAFETY_LIMIT:
+                raise SyqProtocolError("blocked_deletion class must be safety_limit")
+            return BlockedDeletion(
+                **common,
+                dst=_tagged(record.get("dst"), label="dst"),
+                kind=_enum(record, "kind", EntryKind),
+                class_=class_,
             )
         if record_type == "stream_result" and self.stream_entries is not None:
             index = _integer(record, "entry")
@@ -885,6 +906,8 @@ class AutomationDecoder:
                 deletions_completed=deletion_values[1],
                 deletions_blocked=deletion_values[2],
                 replaced_not_in_place=_optional_counts(record, "replaced_not_in_place"),
+                metadata_updates=_optional_integer(record, "metadata_updates"),
+                container_created=_optional_boolean(record, "container_created"),
             )
             self.result = result
             return result
