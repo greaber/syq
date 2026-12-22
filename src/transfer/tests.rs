@@ -12633,6 +12633,19 @@ fn snapshot_pull_sends_next_reads_behind_checks_before_waiting() {
 }
 
 #[test]
+fn snapshot_pull_trailing_read_travels_with_the_previous_checks() {
+    let (sched, src, _, mut worker) = snapshot_pull_fixture(6);
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    let src = src.lock().unwrap();
+    // Two links, three reads and their checks, then one read and its check.
+    assert_eq!(src.requests.len(), 10);
+    assert_eq!(src.sent_at_receive[5], 9);
+    assert!(matches!(src.requests[8], Request::ReadRange { .. }));
+    assert!(matches!(src.requests[9], Request::StatMany { .. }));
+}
+
+#[test]
 fn snapshot_pull_keeps_one_group_when_stages_are_tight() {
     assert_eq!(snapshot_overlap_workers(1, 0), 0);
     assert_eq!(snapshot_overlap_workers(1, 63), 0);
@@ -12656,6 +12669,59 @@ fn snapshot_pull_keeps_one_group_when_stages_are_tight() {
         assert!(held <= 3);
     }
     assert_eq!(held, 0);
+}
+
+#[test]
+fn snapshot_pull_full_destination_stops_at_the_next_group() {
+    for (kind, lost) in [
+        (WireIoKind::NoSpace, false),
+        (WireIoKind::QuotaExceeded, false),
+        (WireIoKind::QuotaExceeded, true),
+    ] {
+        let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
+        let mut answer = dst.lock().unwrap().answer.take().unwrap();
+        let mut prepares = 0;
+        dst.lock().unwrap().answer = Some(Box::new(move |request| {
+            if matches!(request, Request::Prepare { .. }) {
+                prepares += 1;
+                if prepares == 4 {
+                    return Response::EndpointError(WireError {
+                        message: "full destination".into(),
+                        io_kind: Some(kind),
+                        raw_os_error: None,
+                        condition_not_met: false,
+                    });
+                }
+            }
+            answer(request)
+        }));
+        if lost {
+            src.lock().unwrap().fail_receive = Some(6);
+        }
+        let result = worker.process_item(sched.next());
+        if lost {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("injected connection loss"));
+            worker.abandon_publications(&error);
+        } else {
+            result.unwrap();
+        }
+        assert!(sched.is_aborted());
+        assert_eq!(worker.progress.errors.load(Relaxed), 1);
+        assert_eq!(
+            worker.progress.files_done.load(Relaxed),
+            if lost { 2 } else { 5 }
+        );
+        let dst = dst.lock().unwrap();
+        assert_eq!(
+            dst.requests
+                .iter()
+                .filter(|r| matches!(r, Request::Prepare { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(src.lock().unwrap().requests.len(), 8);
+    }
 }
 
 #[test]

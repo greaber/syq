@@ -131,14 +131,15 @@ impl Worker {
                 }
             }
         }
-        // A single miss can overlap its publication with subsequent work
-        // on the ordinary path. Only drain before a group of reads.
-        if copies.len() % SNAPSHOT_GROUP == 1 {
+        // A trailing read can travel with earlier checks. With no such
+        // overlap, a lone file keeps ordinary deferred publication.
+        let overlap = self.id < self.opts.snapshot_overlap_workers && copies.len() > SNAPSHOT_GROUP;
+        if !overlap && copies.len() % SNAPSHOT_GROUP == 1 {
             copies.pop().unwrap().1 = Probe::CopyAlone;
         }
         if !copies.is_empty() {
             self.settle_publications(true)?;
-            self.copy_snapshot_groups(&mut copies)?;
+            self.copy_snapshot_groups(&mut copies, overlap)?;
         }
         for (idx, probe) in files {
             if matches!(probe, Probe::Alone | Probe::CopyAlone)
@@ -155,8 +156,11 @@ impl Worker {
         Ok(())
     }
 
-    fn copy_snapshot_groups(&mut self, copies: &mut [&mut (usize, Probe)]) -> Result<()> {
-        let overlap = self.id < self.opts.snapshot_overlap_workers && copies.len() > SNAPSHOT_GROUP;
+    fn copy_snapshot_groups(
+        &mut self,
+        copies: &mut [&mut (usize, Probe)],
+        overlap: bool,
+    ) -> Result<()> {
         let mut reads = Vec::new();
         let mut prepared = Vec::new();
         for group in copies.chunks_mut(SNAPSHOT_GROUP) {
@@ -175,6 +179,23 @@ impl Worker {
                         continue;
                     }
                     Ok(_) => *probe = Probe::Prepared(size),
+                    Err(error)
+                        if previous
+                            && ChangeFailed::is(&error)
+                            && capacity_os_kind(os_kind_of(&error)) =>
+                    {
+                        // This Prepare would normally follow the previous
+                        // publications. Finish only those already issued,
+                        // then report the confirmed error and abort even
+                        // if the connection failed while settling them.
+                        let result = self
+                            .write_snapshot_reads(&mut reads)
+                            .and_then(|()| self.settle_publications(true));
+                        self.record_file_failure(*idx, &error);
+                        self.sched.ranges_ready(*idx, vec![]);
+                        *probe = Probe::Settled;
+                        return result;
+                    }
                     Err(error) => {
                         self.snapshot_error(*idx, error)?;
                         *probe = Probe::Settled;

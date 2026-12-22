@@ -714,6 +714,15 @@ fn snapshot_pull_retries_a_written_miss_and_respects_a_new_target_in_the_next_gr
         .unwrap();
     wait_for_confinement_marker(&mut child, &ready, "first miss awaiting source recheck");
     let partials = partial_files(&tree.path("dst"));
+    // At a high enough descriptor limit f's stage must already exist.
+    // Its final publication, not a later Prepare, must respect the race.
+    if syq_rooted::limits::nofile_limits().unwrap().rlim_cur >= 4096 {
+        assert!(partials.iter().any(|p| p
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(b".f.syq-tmp.")));
+    }
     let first = partials.iter().find(|p| {
         p.file_name()
             .unwrap()
