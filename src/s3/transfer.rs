@@ -1710,7 +1710,10 @@ impl Engine {
                     Listed::Present(listed_size) => listed_size == source.meta.len,
                 };
             let unresolved = position.filter(|_| {
-                ask_checksums && listed == Listed::Unknown && discovery::trusts_absence(&self.args)
+                ask_checksums
+                    && listed == Listed::Unknown
+                    && self.args.native.target_existence == Existence::Any
+                    && discovery::trusts_absence(&self.args)
             });
             self.upload_head(&source.key, ask_checksums, unresolved)
                 .await?

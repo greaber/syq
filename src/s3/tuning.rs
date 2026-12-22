@@ -420,9 +420,9 @@ struct Window {
     completed: usize,
     /// The finished requests' response times, in seconds.
     responses: f64,
-    /// The part of those response times since `start`, in seconds: the
-    /// finished requests' share of `area`. A request admitted before the
-    /// window counts only its time within it.
+    /// The share of `area` accounted for by released slots, in seconds.
+    /// Include slots returned unused, so their wait does not look like a
+    /// slow request that is still in flight.
     covered: f64,
     /// The mean time a request spent in flight in the last complete window,
     /// which bounds the wait for stragglers.
@@ -556,10 +556,9 @@ impl State {
         }
         std::mem::replace(&mut self.limit, after)
     }
-    /// Count a request admitted at `started` that finished having moved
-    /// `bytes`, and decide once the window allows. Returns the limit before
-    /// and after a change.
-    fn finished(&mut self, now: Instant, started: Instant, bytes: u64) -> Option<(usize, usize)> {
+    /// Account for a released slot and decide once the window allows.
+    /// Returns the limit before and after a change.
+    fn finished(&mut self, now: Instant, permit: &Permit) -> Option<(usize, usize)> {
         let limit = self.limit;
         let control = self.control.as_mut()?;
         let window = &mut control.window;
@@ -568,14 +567,17 @@ impl State {
         if start == now {
             return None;
         }
-        window.completed += 1;
-        window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.covered += now
-            .saturating_duration_since(started.max(start))
+            .saturating_duration_since(permit.started.max(start))
             .as_secs_f64();
+        if permit.unused {
+            return None;
+        }
+        window.completed += 1;
+        window.responses += now.saturating_duration_since(permit.started).as_secs_f64();
         window.work = window
             .work
-            .saturating_add(bytes.saturating_add(REQUEST_CREDIT));
+            .saturating_add(permit.bytes.saturating_add(REQUEST_CREDIT));
         let (sample, response) = window.sample(now)?;
         window.response = response;
         let after = control.policy.observe(limit, control.max, sample);
@@ -644,14 +646,15 @@ pub(super) struct Budget {
 pub(super) struct Permit {
     budget: Arc<Budget>,
     generation: u64,
-    started: Option<Instant>,
+    started: Instant,
+    unused: bool,
     bytes: u64,
     _shared: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Permit {
     /// Release a slot without counting a request we no longer need to send.
     pub fn unused(mut self) {
-        self.started = None;
+        self.unused = true;
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
@@ -773,7 +776,8 @@ impl Budget {
                     break Permit {
                         budget: self.clone(),
                         generation: state.generation,
-                        started: Some(now),
+                        started: now,
+                        unused: false,
                         bytes: 0,
                         _shared: None,
                     };
@@ -791,7 +795,7 @@ impl Budget {
                     .await
                     .expect("the shared request ceiling is never closed"),
             );
-            permit.started = Some(Instant::now());
+            permit.started = Instant::now();
         }
         permit
     }
@@ -800,9 +804,7 @@ impl Budget {
         let now = Instant::now();
         state.advance(now);
         state.released(permit.generation);
-        let change = permit
-            .started
-            .and_then(|started| state.finished(now, started, permit.bytes));
+        let change = state.finished(now, permit);
         // One completion frees one slot. Waking the entire queue makes every
         // waiting request compete for that slot; growth wakes them all.
         self.changed.notify_one();
