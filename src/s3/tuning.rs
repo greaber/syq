@@ -560,6 +560,9 @@ struct Control {
     /// The ceiling the user set, if any.
     ceiling: Option<usize>,
     burst: Burst,
+    /// After an additional reduction, payload completions since the
+    /// last refusal. The next ordinary halving ends this accounting.
+    progress: Option<usize>,
     policy: Policy,
     window: Window,
 }
@@ -569,6 +572,7 @@ impl Control {
             max,
             ceiling,
             burst: Burst::default(),
+            progress: None,
             policy: Policy::default(),
             window: Window::new(now),
         }
@@ -619,6 +623,9 @@ impl State {
     fn finished(&mut self, now: Instant, started: Instant, bytes: u64) -> Option<(usize, usize)> {
         let limit = self.limit;
         let control = self.control.as_mut()?;
+        if let Some(progress) = &mut control.progress {
+            *progress = progress.saturating_add(usize::from(bytes > 0));
+        }
         let window = &mut control.window;
         let start = window.start?;
         // A request that finished as the window started belongs before it.
@@ -660,6 +667,7 @@ impl State {
     ) -> Option<(usize, usize)> {
         let limit = self.limit;
         let control = self.control.as_mut()?;
+        let progress = control.progress.as_mut().map(std::mem::take);
         // A single burst can produce many refusals. Subsequent ones
         // count only while its permits remain, up to the straggler bound.
         if self.refused > 0 && now < self.cut.1 + UNCOVERED_WAIT {
@@ -669,10 +677,22 @@ impl State {
             if self.active < limit || after >= limit {
                 return None;
             }
+            control.progress = Some(0);
             super::diagnostics::request_throttled(limit, after);
             self.changed(after, now);
             return Some((limit, after));
         }
+        // A shorter retry tail also ends the coalescing above earlier.
+        // Don't halve on every scattered refusal once the service is
+        // making progress. A second refusal before a step's worth of
+        // successes still halves immediately, as does a new episode.
+        if initial_get.is_some()
+            && now < self.cut.1 + UNCOVERED_WAIT
+            && progress.is_some_and(|n| n >= (limit / 8).max(1))
+        {
+            return None;
+        }
+        control.progress = None;
         let after = control.policy.throttled(limit);
         control.burst = Burst {
             limit: after,
