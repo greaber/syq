@@ -193,6 +193,7 @@ impl Engine {
         let mut count = 0u64;
         let mut bytes = 0u64;
         let mut largest = 0u64;
+        let mut empty = 0u64;
         let budget = self.tuning.upload_buffer_bytes;
         let limited = budget < tuning::UPLOAD_BUFFER_BYTES
             && self.authorization.is_none()
@@ -224,6 +225,7 @@ impl Engine {
                 }
             }
             count += 1;
+            empty += u64::from(size == 0);
             largest = largest.max(size);
             bytes = bytes.saturating_add(size);
         }
@@ -285,8 +287,19 @@ impl Engine {
         } else {
             256
         };
-        if small_upload && fixed_workers.is_some_and(|n| n > capacity) {
-            bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
+        if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
+            // The largest file can overstate the memory needed for a mix
+            // of sizes. If every payload fits together (one byte even for
+            // an empty file), only the descriptor and task limits can rule
+            // out this explicit count. Keep automatic request sizing intact.
+            let capacity = if bytes.saturating_add(empty) <= budget {
+                tuning::small_object_capacity(0)?
+            } else {
+                capacity
+            };
+            if requested > capacity {
+                bail!("s3-objects exceeds the available small-upload capacity ({capacity}); lower it or increase the open-file limit");
+            }
         }
         // Count whole chunks, including a short last one. A streamed file
         // uses no buffer here, but the other files in its batch still do.
