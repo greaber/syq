@@ -31,10 +31,11 @@
 //! change have finished, so a change is never judged by the requests that
 //! caused it. It ends once as many requests have finished as were in flight
 //! on average, which by Little's law takes a mean response time, and once
-//! the finished requests' time within the window accounts for most of the
-//! window's request-seconds in flight, so that quick checks finishing beside
-//! long transfers do not stand for the transfers. Requests that stay in
-//! flight only bound that wait, to at most `UNCOVERED_WAIT`.
+//! released slots account for most of the window's time in flight, so that
+//! quick checks finishing beside long transfers do not stand for the
+//! transfers. A released slot that needed no request contributes only to
+//! that accounting. It adds no work or completed request. Requests that
+//! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
 use super::{outage::Outage, Options, Route};
 use std::{
     sync::{
@@ -63,9 +64,8 @@ const MIN_COMPLETIONS: usize = 16;
 /// windows' time, so that a few slow ones cannot hold back every decision.
 const STRAGGLERS: usize = 16;
 const STRAGGLER_WINDOWS: u32 = 4;
-/// The share of the window's request-seconds in flight that the finished
-/// requests' time within the window must account for before it describes
-/// the limit.
+/// The share of the window's time in flight that released slots must
+/// account for before the window describes the limit.
 const COVERED: f64 = 0.7;
 /// The longest a window that has seen enough requests finish waits for the
 /// rest to account for its time. A request may take hours, so one still in
@@ -457,9 +457,9 @@ struct Window {
     completed: usize,
     /// The finished requests' response times, in seconds.
     responses: f64,
-    /// The part of those response times since `start`, in seconds: the
-    /// finished requests' share of `area`. A request admitted before the
-    /// window counts only its time within it.
+    /// The share of `area` accounted for by released slots, in seconds.
+    /// Include slots returned unused, so their wait does not look like a
+    /// slow request that is still in flight.
     covered: f64,
     /// The mean time a request spent in flight in the last complete window,
     /// which bounds the wait for stragglers.
@@ -510,12 +510,10 @@ impl Window {
         if (self.completed as f64) < in_flight.max(MIN_COMPLETIONS as f64) {
             return None;
         }
-        // Little's law holds for the requests that finished only once their
-        // time within the window accounts for most of the time requests
-        // spent in flight in it: quick checks finishing beside long
-        // transfers would otherwise stand for the transfers too, and so
-        // would one long transfer from before the window finishing early in
-        // it while the others are still in flight.
+        // Wait for most of the time in flight to be accounted for. Quick
+        // checks finishing beside long transfers would otherwise stand for
+        // the transfers too, as would one long transfer from before the
+        // window finishing early while the others are still in flight.
         let covered = self.covered >= COVERED * self.area;
         // Once the window has waited long enough for its stragglers, those
         // still in flight count as having carried nothing yet, and the rate
@@ -593,10 +591,9 @@ impl State {
         }
         std::mem::replace(&mut self.limit, after)
     }
-    /// Count a request admitted at `started` that finished having moved
-    /// `bytes`, and decide once the window allows. Returns the limit before
-    /// and after a change.
-    fn finished(&mut self, now: Instant, started: Instant, bytes: u64) -> Option<(usize, usize)> {
+    /// Account for a released slot and decide once the window allows.
+    /// Returns the limit before and after a change.
+    fn finished(&mut self, now: Instant, permit: &Permit) -> Option<(usize, usize)> {
         let limit = self.limit;
         let control = self.control.as_mut()?;
         let window = &mut control.window;
@@ -605,14 +602,17 @@ impl State {
         if start == now {
             return None;
         }
-        window.completed += 1;
-        window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.covered += now
-            .saturating_duration_since(started.max(start))
+            .saturating_duration_since(permit.started.max(start))
             .as_secs_f64();
+        if permit.unused {
+            return None;
+        }
+        window.completed += 1;
+        window.responses += now.saturating_duration_since(permit.started).as_secs_f64();
         window.work = window
             .work
-            .saturating_add(bytes.saturating_add(REQUEST_CREDIT));
+            .saturating_add(permit.bytes.saturating_add(REQUEST_CREDIT));
         let (sample, response) = window.sample(now)?;
         window.response = response;
         let after = control.policy.observe(limit, control.max, sample);
@@ -682,10 +682,15 @@ pub(super) struct Permit {
     budget: Arc<Budget>,
     generation: u64,
     started: Instant,
+    unused: bool,
     bytes: u64,
     _shared: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Permit {
+    /// Release a slot without counting a request we no longer need to send.
+    pub fn unused(mut self) {
+        self.unused = true;
+    }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
@@ -807,6 +812,7 @@ impl Budget {
                         budget: self.clone(),
                         generation: state.generation,
                         started: now,
+                        unused: false,
                         bytes: 0,
                         _shared: None,
                     };
@@ -833,7 +839,7 @@ impl Budget {
         let now = Instant::now();
         state.advance(now);
         state.released(permit.generation);
-        let change = state.finished(now, permit.started, permit.bytes);
+        let change = state.finished(now, permit);
         // One completion frees one slot. Waking the entire queue makes every
         // waiting request compete for that slot; growth wakes them all.
         self.changed.notify_one();

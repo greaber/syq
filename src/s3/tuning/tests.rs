@@ -36,6 +36,35 @@ fn sample(in_flight: f64, time: f64) -> Sample {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn unused_slots_do_not_count_as_requests_or_delay_the_first_increase() {
+    let (budget, _) = new_budget(None, None);
+    budget.configure(32, 64, false);
+    let mut slots = Vec::new();
+    for _ in 0..32 {
+        slots.push(budget.acquire().await);
+    }
+    // One HEAD answers. A listing spared the other 31 while they waited.
+    tokio::time::advance(Duration::from_millis(40)).await;
+    drop(slots.pop().unwrap());
+    for slot in slots.drain(..) {
+        slot.unused();
+    }
+    {
+        let state = budget.state.lock().unwrap();
+        let window = &state.control.as_ref().unwrap().window;
+        assert_eq!((window.completed, window.work), (1, REQUEST_CREDIT));
+    }
+    // The next wave fills the limit and completes the first 50 ms window.
+    // Waiting for the 31 unused slots again would keep it open.
+    for _ in 0..32 {
+        slots.push(budget.acquire().await);
+    }
+    tokio::time::advance(Duration::from_millis(15)).await;
+    drop(slots);
+    assert_eq!(budget.limit(), 64);
+}
+
 #[test]
 fn growth_doubles_while_requests_fill_the_limit_and_keep_paying() {
     let mut policy = Policy::default();

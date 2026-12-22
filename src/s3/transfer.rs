@@ -645,7 +645,7 @@ impl Engine {
                         let kind = source.kind();
                         let expected = source.expected_hash.clone();
                         match engine
-                            .prepare_upload(source, listed.await, multipart_files)
+                            .prepare_upload(source, listed.await, multipart_files, None)
                             .await
                         {
                             Ok(work) => prepared
@@ -708,7 +708,8 @@ impl Engine {
                 }
                 let mut position = 0..;
                 parallel(plan, workers, |source| {
-                    let listed = self.listed(position.next().unwrap(), &source.key);
+                    let index = position.next().unwrap();
+                    let listed = self.listed(index, &source.key);
                     let engine = self.clone();
                     async move {
                         let key = source.key.clone();
@@ -719,7 +720,7 @@ impl Engine {
                         let listed = listed.await;
                         engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed, multipart_files).await;
+                        let result = engine.upload(source, listed, multipart_files, index).await;
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -1637,7 +1638,9 @@ impl Engine {
         &self,
         key: &str,
         ask_checksums: bool,
+        unresolved: Option<usize>,
     ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+        let permit = self.tuning.requests.acquire().await;
         let head = || {
             client::head_output(
                 &self.client,
@@ -1658,6 +1661,13 @@ impl Engine {
             if let Some(result) = first {
                 return result;
             }
+        }
+        // The listing may have established absence while this file waited
+        // for its request slot or the first checksum probe. Apply the same
+        // decision as at admission without waiting for the listing.
+        if unresolved.is_some_and(|index| self.known(index, key) == Some(Listed::Absent)) {
+            permit.unused();
+            return Ok(None);
         }
         head().await
     }
@@ -1683,6 +1693,7 @@ impl Engine {
         source: Source,
         listed: Listed,
         multipart_files: usize,
+        position: Option<usize>,
     ) -> Result<UploadPreparation> {
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
             || (self.args.existing && listed == Listed::Absent)
@@ -1707,8 +1718,14 @@ impl Engine {
                     Listed::Absent => false,
                     Listed::Present(listed_size) => listed_size == source.meta.len,
                 };
-            let _permit = self.tuning.requests.acquire().await;
-            self.upload_head(&source.key, ask_checksums).await?
+            let unresolved = position.filter(|_| {
+                ask_checksums
+                    && listed == Listed::Unknown
+                    && self.args.native.target_existence == Existence::Any
+                    && discovery::trusts_absence(&self.args)
+            });
+            self.upload_head(&source.key, ask_checksums, unresolved)
+                .await?
         };
         let existing = head
             .as_ref()
@@ -2011,8 +2028,11 @@ impl Engine {
         source: Source,
         listed: Listed,
         multipart_files: usize,
+        index: usize,
     ) -> Result<Outcome> {
-        let prepared = self.prepare_upload(source, listed, multipart_files).await?;
+        let prepared = self
+            .prepare_upload(source, listed, multipart_files, Some(index))
+            .await?;
         self.execute_upload(prepared).await
     }
 
