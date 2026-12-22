@@ -102,6 +102,9 @@ impl Writer {
                         while let Some(message) = next {
                             match message {
                                 Message::Write(bytes, offset) if error.is_none() => {
+                                    if let Some(load) = load {
+                                        load.use_cache(Instant::now());
+                                    }
                                     let started = super::diagnostics::start();
                                     if let Err(e) = file.write_all_at(&bytes, offset) {
                                         error = Some(e.to_string());
@@ -112,10 +115,13 @@ impl Writer {
                                         bytes.len() as u64,
                                     );
                                     if let Some(load) = load {
-                                        load.wrote(Instant::now(), bytes.len() as u64, false);
+                                        load.wrote(Instant::now(), bytes.len() as u64);
                                     }
                                 }
                                 Message::WriteBatch(bytes, offset) if error.is_none() => {
+                                    if let Some(load) = load {
+                                        load.use_cache(Instant::now());
+                                    }
                                     let started = super::diagnostics::start();
                                     let length = bytes.iter().map(|b| b.len() as u64).sum();
                                     if let Err(e) = write_batch(&file, &bytes, offset) {
@@ -123,7 +129,7 @@ impl Writer {
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
                                     if let Some(load) = load {
-                                        load.wrote(Instant::now(), length, false);
+                                        load.wrote(Instant::now(), length);
                                     }
                                 }
                                 Message::Write(_, _) | Message::WriteBatch(_, _) => {}
@@ -175,11 +181,15 @@ impl Writer {
         let load = self.load;
         let direct = self.direct.as_ref().filter(|_| self.direct(left));
         let writing = direct.map(|_| load.write());
+        if writing.is_none() {
+            load.use_cache(Instant::now());
+        }
         let file = direct.unwrap_or(&self.file).clone();
         tokio::task::spawn_blocking(move || {
+            let _writing = writing;
             let started = super::diagnostics::start();
             file.write_all_at(&buffer.bytes()[..length], offset)?;
-            load.wrote(Instant::now(), length as u64, writing.is_some());
+            load.wrote(Instant::now(), length as u64);
             super::diagnostics::elapsed(started, "direct_write", length as u64);
             Ok(buffer)
         })
@@ -275,8 +285,8 @@ enum Phase {
 impl DiskLoad {
     /// Long enough to even out the bursts in which ranges fill their blocks.
     const WINDOW: Duration = Duration::from_millis(50);
-    /// Long enough for direct writes under way to end, which the page cache
-    /// has to wait for, and for data that had piled up in the sockets.
+    /// Long enough for the direct writes under way to end, and for data that
+    /// had piled up in the sockets.
     const TRIAL: Duration = Duration::from_millis(500);
 
     const fn new() -> Self {
@@ -313,13 +323,13 @@ impl DiskLoad {
             return;
         }
         let rate = load.bytes as f64 / load.window.as_secs_f64();
-        let waiting = load.spent_writing > load.spent * 3 / 4;
         let was = self.behind();
         let (phase, behind) = match load.phase {
-            Phase::Direct | Phase::Behind(_) if waiting => (Phase::Behind(rate), true),
-            Phase::Direct | Phase::Behind(_) => (Phase::Direct, false),
             Phase::Trial(disk) => (Phase::Settled, rate > disk),
             Phase::Settled => (Phase::Settled, was),
+            _ if load.spent_writing > load.spent * 3 / 4 => (Phase::Behind(rate), true),
+            _ if load.spent_writing < load.spent / 2 => (Phase::Direct, false),
+            phase => (phase, was),
         };
         load.phase = phase;
         self.behind.store(behind, Relaxed);
@@ -334,16 +344,18 @@ impl DiskLoad {
         self.change(Instant::now(), |load| load.writing += 1);
         DirectWrite(self)
     }
-    /// Count a finished write, and start the trial with the first one that
-    /// goes through the page cache.
-    fn wrote(&self, now: Instant, bytes: u64, direct: bool) {
+    /// The trial starts as the first write turns to the page cache, which
+    /// still has to wait for the direct writes under way.
+    fn use_cache(&self, now: Instant) {
         self.change(now, |load| {
-            if let (Phase::Behind(disk), false) = (load.phase, direct) {
+            if let Phase::Behind(disk) = load.phase {
                 load.phase = Phase::Trial(disk);
                 load.start_window();
             }
-            load.bytes += bytes;
         });
+    }
+    fn wrote(&self, now: Instant, bytes: u64) {
+        self.change(now, |load| load.bytes += bytes);
     }
 }
 
@@ -903,7 +915,7 @@ mod tests {
             for round in 0..10 {
                 load.change(at(from + 10 * round), |load| load.writing = 4);
                 load.change(at(from + 10 * round + writing), |load| load.writing = 0);
-                load.wrote(at(from + 10 * round + writing), 1_000_000, true);
+                load.wrote(at(from + 10 * round + writing), 1_000_000);
             }
             load.change(at(from + 100), |load| load.ranges = 0);
         };
@@ -912,22 +924,35 @@ mod tests {
             direct(&load, 0, writing);
             assert_eq!(load.behind(), behind, "{writing} of 10 ms");
         }
-        // The disk takes 100 MB/s. While the copy is too large for the page
-        // cache, only that is known, for as long as it lasts. Half a second
-        // of cached writes then decides for good.
-        for (bytes, stays) in [(900_000, false), (1_100_000, true)] {
+        // While the copy is too large for the page cache, this follows the
+        // disk, but not every dip.
+        let load = DiskLoad::new();
+        for (from, writing, behind) in [(0, 9, true), (1000, 6, true), (2000, 1, false)] {
+            direct(&load, from, writing);
+            assert_eq!(
+                load.behind(),
+                behind,
+                "{writing} of 10 ms after another rate"
+            );
+        }
+        // The disk takes 100 MB/s. The ranges turn to the page cache but get
+        // nothing written before the last direct writes end, then more or
+        // less than that. Half a second decides for good.
+        for (bytes, stays) in [(1_700_000, false), (2_300_000, true)] {
             let load = DiskLoad::new();
-            for (from, writing) in [(0, 9), (2000, 1), (4000, 9), (6000, 9)] {
-                direct(&load, from, writing);
-                assert_eq!(load.behind(), writing == 9, "from {from}");
-            }
+            direct(&load, 0, 9);
+            load.change(at(100), |load| load.ranges = 4);
             for round in 0..60 {
+                load.use_cache(at(100 + 10 * round));
+                if round > 25 {
+                    load.wrote(at(100 + 10 * round), bytes);
+                }
                 assert!(load.behind() || round > 49, "too early, at {round}");
-                load.wrote(at(9000 + 10 * round), bytes, false);
             }
+            load.change(at(800), |load| load.ranges = 0);
             assert_eq!(load.behind(), stays, "{bytes}");
             for writing in [1, 9] {
-                direct(&load, 20_000 * writing, writing);
+                direct(&load, 1000 * writing, writing);
                 assert_eq!(load.behind(), stays, "{bytes}, then {writing}");
             }
         }
