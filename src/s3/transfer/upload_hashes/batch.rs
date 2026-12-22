@@ -1,7 +1,8 @@
 //! Use independent Content-MD5 streams to fill SIMD lanes. A worker still
 //! uses one scratch buffer, so it makes smaller reads at scattered offsets.
-//! Keep sequential 1 MiB reads for uncached sources on rotational or
-//! unknown storage, where interleaving many part reads can be expensive.
+//! For uncached sources, keep 1 MiB reads within each part unless the
+//! device reports local PCIe NVMe. Scattered reads can cost much more on
+//! rotating or network storage, even under a local filesystem.
 use super::super::subtrees::{self, Part};
 use super::{Algorithm, ComparisonAlgorithm, Digest, HashAlgorithm, Hashes, Result};
 use base64::Engine as _;
@@ -11,7 +12,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) struct Plan<'a> {
     engine: Md5Many,
@@ -69,23 +70,64 @@ pub(super) fn for_file(file: &File, size: u64, part_size: u64) -> Option<Plan<'_
     if probe && cached(file, size) {
         return Some(Plan::cached(engine));
     }
+    // A guest can see a network volume as a PCIe device. Decline this
+    // optimization when CPUID reports a hypervisor. As with the queue
+    // attributes below, this is a performance hint, not a guarantee.
+    if std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 {
+        return None;
+    }
     let dev = file.metadata().ok()?.dev();
     let device = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
-    nonrotational(Path::new(&device)).then_some(Plan {
+    allows_scattered_reads(Path::new(&device)).then_some(Plan {
         engine,
         read_ahead: probe.then_some(file),
     })
 }
 
-fn nonrotational(device: &Path) -> bool {
-    // Partitions share the queue of the containing disk. Follow the
-    // kernel's device link before stepping up to that disk.
-    let path = if device.join("partition").is_file() {
-        device.join("../queue/rotational")
+fn disk(device: &Path) -> PathBuf {
+    // Use the partition's containing disk, following any sysfs link first.
+    if device.join("partition").is_file() {
+        device.join("..")
     } else {
-        device.join("queue/rotational")
+        device.to_owned()
+    }
+}
+
+fn nonrotational(disk: &Path) -> bool {
+    std::fs::read(disk.join("queue/rotational")).is_ok_and(|value| value == b"0\n")
+}
+
+fn pcie_nvme(disk: &Path) -> bool {
+    std::fs::read_link(disk.join("device/subsystem")).is_ok_and(|path| path.ends_with("nvme"))
+        && std::fs::read(disk.join("device/transport")).is_ok_and(|value| value == b"pcie\n")
+}
+
+// Network block devices can report a nonrotational queue too. Accept only
+// PCIe NVMe namespaces or a Linux software RAID directly over such disks.
+fn allows_scattered_reads(device: &Path) -> bool {
+    let drive = disk(device);
+    if !nonrotational(&drive) {
+        return false;
+    }
+    if pcie_nvme(&drive) {
+        return true;
+    }
+    if !drive.join("md").is_dir() {
+        return false;
+    }
+    let Ok(members) = std::fs::read_dir(drive.join("slaves")) else {
+        return false;
     };
-    std::fs::read(path).is_ok_and(|value| value == b"0\n")
+    let mut found = false;
+    for member in members {
+        let Ok(member) = member else { return false };
+        let drive = disk(&member.path());
+        if !nonrotational(&drive) || !pcie_nvme(&drive) {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 fn can_probe() -> bool {
@@ -196,7 +238,8 @@ where
             let mut states = vec![Md5State::new(); parts.len()];
             let mut scratch = crate::s3::file_body::scratch();
             let step = scratch.len() / parts.len();
-            let prefetch = read_ahead.filter(|_| parts.len() > 1 && can_probe());
+            let prefetch =
+                read_ahead.filter(|_| parts.len() > 1 && step as u64 <= WINDOW && can_probe());
             let mut next = 0;
             for offset in (0..length).step_by(step) {
                 if let Some(file) = prefetch {
@@ -329,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn require_an_explicit_nonrotational_queue_on_the_disk_or_partition_parent() {
+    fn scattered_reads_require_a_nonrotational_pcie_nvme_disk_or_partition() {
         use std::fs;
         let tmp = crate::test_support::tempdir().unwrap();
         let disk = tmp.path().join("disk");
@@ -339,17 +382,60 @@ mod tests {
         fs::create_dir(&partition).unwrap();
         let device = tmp.path().join("device");
         std::os::unix::fs::symlink(&partition, &device).unwrap();
-        assert!(!nonrotational(&disk));
+        fs::create_dir(disk.join("device")).unwrap();
+        std::os::unix::fs::symlink("../../class/nvme", disk.join("device/subsystem")).unwrap();
+        let transport = disk.join("device/transport");
+        fs::write(&transport, b"pcie\n").unwrap();
+        assert!(!allows_scattered_reads(&disk));
         fs::write(queue.join("rotational"), b"0\n").unwrap();
-        assert!(nonrotational(&disk));
-        assert!(!nonrotational(&device));
+        assert!(allows_scattered_reads(&disk));
+        assert!(!allows_scattered_reads(&device));
         fs::write(partition.join("partition"), b"1\n").unwrap();
-        assert!(nonrotational(&device));
+        assert!(allows_scattered_reads(&device));
+        for kind in ["tcp\n", "rdma\n", "fc\n", ""] {
+            fs::write(&transport, kind).unwrap();
+            assert!(!allows_scattered_reads(&device));
+        }
+        fs::write(&transport, "pcie\n").unwrap();
         for value in ["1\n", "", "00\n", "?\n"] {
             fs::write(queue.join("rotational"), value).unwrap();
-            assert!(!nonrotational(&disk));
-            assert!(!nonrotational(&device));
+            assert!(!allows_scattered_reads(&disk));
+            assert!(!allows_scattered_reads(&device));
         }
+    }
+
+    #[test]
+    fn reject_network_disks_and_mixed_or_unknown_raid_members() {
+        use std::{fs, os::unix::fs::symlink};
+        let tmp = crate::test_support::tempdir().unwrap();
+        let make = |name| {
+            let path = tmp.path().join(name);
+            fs::create_dir_all(path.join("queue")).unwrap();
+            fs::write(path.join("queue/rotational"), b"0\n").unwrap();
+            path
+        };
+        let nbd = make("nbd0");
+        let rbd = make("rbd0");
+        assert!(!allows_scattered_reads(&nbd));
+        assert!(!allows_scattered_reads(&rbd));
+        let array = make("md0");
+        fs::create_dir(array.join("md")).unwrap();
+        let members = array.join("slaves");
+        fs::create_dir(&members).unwrap();
+        assert!(!allows_scattered_reads(&array));
+        for name in ["nvme0n1", "nvme1n1"] {
+            let drive = make(name);
+            fs::create_dir(drive.join("device")).unwrap();
+            symlink("../../class/nvme", drive.join("device/subsystem")).unwrap();
+            fs::write(drive.join("device/transport"), b"pcie\n").unwrap();
+            let part = drive.join("p1");
+            fs::create_dir(&part).unwrap();
+            fs::write(part.join("partition"), b"1\n").unwrap();
+            symlink(part, members.join(name)).unwrap();
+        }
+        assert!(allows_scattered_reads(&array));
+        symlink(rbd, members.join("rbd0")).unwrap();
+        assert!(!allows_scattered_reads(&array));
     }
 
     #[test]
@@ -371,6 +457,32 @@ mod tests {
                 assert_eq!(covered, length);
             }
         }
+    }
+
+    #[test]
+    fn advised_file_ranges_produce_the_same_hashes_as_cached_ranges() {
+        use std::os::unix::fs::FileExt;
+        let engine = Md5Many::new();
+        let part = 3 * WINDOW;
+        let size = part * engine.lanes() as u64 + 37;
+        let root = crate::test_support::tempdir().unwrap();
+        let file = File::create_new(root.path().join("input")).unwrap();
+        let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        file.write_all_at(&data, 0).unwrap();
+        let read = |_| {
+            Ok(|buffer: &mut [u8], offset| {
+                file.read_exact_at(buffer, offset)?;
+                Ok(())
+            })
+        };
+        let ordinary = hash(size, part, Plan::cached(engine), false, read).unwrap();
+        let plan = Plan {
+            engine,
+            read_ahead: Some(&file),
+        };
+        let advised = hash(size, part, plan, false, read).unwrap();
+        assert_eq!(ordinary.whole, advised.whole);
+        assert_eq!(ordinary.checksums, advised.checksums);
     }
 
     #[test]
