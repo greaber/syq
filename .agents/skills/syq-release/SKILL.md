@@ -158,8 +158,8 @@ for significant fixes worth restarting the release for; otherwise continue
 with the pinned commit and its existing validation. Once CI and local SSH
 validation pass, tag even if the candidate binaries are still building: the
 release workflow waits for the candidate binaries and source crate.
-Restore tmux SSH-agent variables per `AGENTS.md` if
-signing is unavailable. Sign and push the matching annotated tag after preflight.
+If signing is unavailable, run the signing command through
+`tmux-ssh`. Sign and push the matching annotated tag after preflight.
 
 Use `scripts/release-status.py v<version>` to follow the exact release run,
 approve its eligible deployment, and verify every configured destination.
