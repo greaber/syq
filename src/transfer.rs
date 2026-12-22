@@ -2253,8 +2253,12 @@ fn attempt_small_copy(
     drop(_native_work);
     drop(finalization);
     progress.finish(exit_code == 0);
-    // The shortcut neither plans directories nor prunes.
-    let terminal = progress.result_record(status, exit_code, false, false, false);
+    // The shortcut can only publish into an existing directory. A missing
+    // container sends the copy through the ordinary planner.
+    let mut terminal = progress.result_record(status, exit_code, false, false, false);
+    if args.native.placement == Placement::Into {
+        terminal.container_created = Some(false);
+    }
     let elapsed = progress.display_elapsed().as_secs_f64();
     if !args.quiet && !args.output.suppress_summary {
         print_transfer_summary(
