@@ -382,6 +382,8 @@ fn a_separately_authorized_upload_checks_the_remaining_files_before_pruning() {
         // The small files fit in memory, but even with no open files
         // 1,024 descriptors could only admit 240 workers.
         ("prune-skip", 4096, 1024, false),
+        // Even when 257 * 4 + 64 exactly fits, other descriptors are in use.
+        ("prune-skip", 4096, 1092, false),
         ("prune-skip", 4096, 1200, true),
     ] {
         let lab = Lab::start(case);

@@ -195,10 +195,11 @@ impl Engine {
         self.plan_batch(sizes, listed, 0)
     }
 
-    /// Recheck a fixed count before deleting if the original or remaining
-    /// small batch needs the whole-batch allowance, or if the count cannot
-    /// possibly fit the descriptor limit. Other batches keep the check
-    /// after pruning, when we know how many sockets were actually reused.
+    /// If either small batch needs the whole-batch allowance, plan its
+    /// workers before deleting and reserve room for the DELETE connections.
+    /// Check against the descriptors open now, including the ones held by
+    /// preparation. A count that already fails must not trigger deletions.
+    /// Other batches keep the usual check after pruning.
     pub(super) fn workers_before_pruning(
         &self,
         largest: u64,
@@ -221,7 +222,7 @@ impl Engine {
         } else {
             return Ok(None);
         };
-        if largest <= SMALL_UPLOAD && workers > tuning::small_object_ceiling(largest)? {
+        if largest <= SMALL_UPLOAD && workers > tuning::small_object_capacity(largest)? {
             return self
                 .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
                 .map(Some);
