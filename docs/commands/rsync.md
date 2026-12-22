@@ -11,9 +11,9 @@ As in rsync, trailing slashes matter and `-h` means human-readable sizes; use
 `--help` for help. `SYQ_RSYNC_OPTIONS` adds
 [extra arguments](../environment.md#add-options-through-the-environment).
 
-With [`--remove-source-files`](../rsync-compat.md#remove-source-files),
-use `--checksum` to avoid deleting a source just because the destination
-has the same size and modification time.
+If you use [`--remove-source-files`](../rsync-compat.md#remove-source-files)
+with `-t` or `-a`, add `--checksum` to avoid deleting a source just because
+the destination has the same size and modification time.
 
 <!-- CLI: rsync -->
 ```text
