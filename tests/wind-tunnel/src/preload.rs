@@ -43,3 +43,85 @@ pub unsafe extern "C" fn listen(socket: libc::c_int, backlog: libc::c_int) -> li
     // SAFETY: the system call checks its own arguments.
     unsafe { libc::syscall(libc::SYS_listen, socket, backlog) as libc::c_int }
 }
+
+/// A volume that plays a local disk says which one in its count of files,
+/// above this number.
+pub const DISKS: u64 = 1 << 40;
+
+/// Report such a volume as the ext4 filesystem it stands for. syq treats
+/// every FUSE mount as remote storage and keeps no history for it.
+unsafe fn disguise(result: libc::c_int, facts: *mut libc::statfs) -> libc::c_int {
+    if result == 0 {
+        // SAFETY: the call succeeded, so the caller's buffer is filled.
+        let facts = unsafe { &mut *facts };
+        if facts.f_type == libc::FUSE_SUPER_MAGIC && facts.f_files > DISKS {
+            facts.f_type = libc::EXT4_SUPER_MAGIC;
+            // SAFETY: a filesystem ID is two plain integers.
+            facts.f_fsid =
+                unsafe { std::mem::transmute::<[i32; 2], libc::fsid_t>([1, facts.f_files as i32]) };
+        }
+    }
+    result
+}
+
+/// # Safety
+/// Called in place of the C library's function, with its arguments.
+#[no_mangle]
+pub unsafe extern "C" fn fstatfs(file: libc::c_int, facts: *mut libc::statfs) -> libc::c_int {
+    // SAFETY: the system call checks its own arguments.
+    unsafe {
+        disguise(
+            libc::syscall(libc::SYS_fstatfs, file, facts) as libc::c_int,
+            facts,
+        )
+    }
+}
+
+/// # Safety
+/// Called in place of the C library's function, with its arguments.
+#[no_mangle]
+pub unsafe extern "C" fn statfs(
+    path: *const libc::c_char,
+    facts: *mut libc::statfs,
+) -> libc::c_int {
+    // SAFETY: the system call checks its own arguments.
+    unsafe {
+        disguise(
+            libc::syscall(libc::SYS_statfs, path, facts) as libc::c_int,
+            facts,
+        )
+    }
+}
+
+/// Append this process's parent, highest resident memory in kilobytes, and
+/// CPU time in seconds to the file in `WIND_TUNNEL_COSTS`. Read from inside
+/// just before the end, they are exact.
+extern "C" fn report_costs() {
+    let Some(path) = std::env::var_os("WIND_TUNNEL_COSTS") else {
+        return;
+    };
+    // SAFETY: the kernel fills the whole structure, which is plain data.
+    let usage = unsafe {
+        let mut usage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage
+    };
+    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+    let cpu = seconds(usage.ru_utime) + seconds(usage.ru_stime);
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        (status.lines())
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("0")
+            .to_owned()
+    };
+    let line = format!("{} {} {cpu}\n", field("PPid:"), field("VmHWM:"));
+    let file = std::fs::OpenOptions::new().append(true).open(path);
+    let _ = file.and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+}
+
+// Run when the process exits, as `atexit` handlers are.
+#[used]
+#[link_section = ".fini_array"]
+static REPORT_COSTS: extern "C" fn() = report_costs;

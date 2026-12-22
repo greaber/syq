@@ -1,0 +1,358 @@
+"""What a copy can meet: its files, the storage, the machine, and what changes.
+
+A situation sets a few dials and leaves the rest calm. That keeps every
+situation short enough to say in a sentence, and gives the search a direction
+in which to simplify what it finds.
+"""
+import math
+from typing import NamedTuple
+
+LARGE_MB = 64
+# Requests and bytes one copy may cost the host in real work.
+MOST_FILES = 12_000
+MOST_MB = 600
+
+CALM = {
+    "files": 2000,
+    "file_kb": 4,
+    "large_files": 0,       # files of 64 MB among them
+    "per_directory": 64,
+    "new": False,           # a new destination, not an update of every file
+    "slow": "source",       # or "destination", or "both"
+    "disk": False,          # looks like a local disk, not a network mount
+    "request_ms": 10,       # what each request takes on its own
+    "jitter": 0.1,          # how much that varies
+    "stragglers": 0,        # the share of files that take 20 times as long
+    "at_once": None,        # requests served at the same time
+    "requests_per_s": None,
+    "link_mb_s": None,
+    "crowd": None,          # [requests, share of speed each doubling past them costs]
+    "change": None,         # {"at_s", "by", "for_s", "of"}: see `change_words`
+    "cpus": 16,
+    "memory_gb": 64,
+    "earlier": None,        # {"copies": how many came before, and dials that differed}
+}
+
+
+class Situation(NamedTuple):
+    name: str
+    title: str
+    dials: dict
+
+
+def full(dials):
+    unknown = set(dials) - set(CALM)
+    if unknown:
+        raise ValueError(f"no such dial: {', '.join(sorted(unknown))}")
+    return CALM | dials
+
+
+def number(value):
+    """A count or a size without noise: 1,500 or 0.25."""
+    if value >= 100:
+        return f"{value:,.0f}"
+    return f"{value:.3g}"
+
+
+def size_words(kilobytes):
+    if kilobytes >= 1024:
+        return f"{number(kilobytes / 1024)} MB"
+    return f"{number(kilobytes)} KB"
+
+
+def listed(parts):
+    """`a`, `a and b`, or `a, b and c`."""
+    return " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
+
+
+def change_words(change):
+    """`by` scales speed: 0 pauses, 0.2 is five times slower. `of` is `all`,
+    or `capacity` for only what requests share. Without `for_s` it lasts."""
+    by, what = change["by"], "it" if change.get("of", "all") == "all" else "its capacity"
+    if by == 0:
+        effect = "it stops responding"
+    elif by < 1:
+        effect = f"{what} drops {number(1 / by)}-fold"
+        if what == "it":
+            effect = f"it is {number(1 / by)} times slower"
+    elif what == "it":
+        effect = f"it is {number(by)} times faster"
+    else:
+        effect = f"its capacity grows {number(by)}-fold"
+    lasting = f" for {number(change['for_s'])} s" if change.get("for_s") else ""
+    if not change["at_s"]:
+        return f"at first {effect}{lasting}"
+    return f"after {number(change['at_s'])} s {effect}{lasting}"
+
+
+def words(dials):
+    """One sentence that says everything about a situation."""
+    s = full(dials)
+    files = []
+    if s["files"]:
+        files.append(f"{number(s['files'])} files of {size_words(s['file_kb'])}")
+    if s["large_files"]:
+        files.append(f"{s['large_files']} files of {LARGE_MB} MB")
+    kind = "local disk" if s["disk"] else "network mount"
+    place = {"source": f"from a {kind}", "destination": f"to a {kind}",
+             "both": f"from one {kind} to another"}[s["slow"]]
+    text = f"{'Copy' if s['new'] else 'Update'} {' and '.join(files)} {place}"
+    facts = [f"takes {number(s['request_ms'])} ms a request"]
+    if s["at_once"]:
+        facts.append(f"serves {number(s['at_once'])} at once")
+    if s["requests_per_s"]:
+        facts.append(f"allows {number(s['requests_per_s'])} a second")
+    if s["link_mb_s"]:
+        facts.append(f"sends {number(s['link_mb_s'])} MB/s")
+    if s["crowd"]:
+        facts.append(f"loses {s['crowd'][1]:.0%} of its speed with every doubling "
+                     f"past {number(s['crowd'][0])} requests")
+    text += f". {'Each' if s['slow'] == 'both' else 'It'} {listed(facts)}"
+    more = []
+    if s["stragglers"]:
+        more.append(f"{s['stragglers']:.1%} of the files take 20 times as long")
+    if s["jitter"] > 2 * CALM["jitter"]:
+        more.append("request times vary widely")
+    if s["change"]:
+        more.append(change_words(s["change"]))
+    if s["per_directory"] != CALM["per_directory"]:
+        more.append(f"{number(s['per_directory'])} files are in each directory")
+    machine = []
+    if s["cpus"] != CALM["cpus"]:
+        machine.append(f"{s['cpus']} CPU{'s' if s['cpus'] > 1 else ''}")
+    if s["memory_gb"] != CALM["memory_gb"]:
+        machine.append(f"{number(s['memory_gb'])} GB of free memory")
+    if machine:
+        more.append(f"the machine has {' and '.join(machine)}")
+    if s["earlier"]:
+        before = {dial: value for dial, value in s["earlier"].items() if dial != "copies"}
+        when = "just like it" if not before else "made before it had these limits"
+        more.append(f"syq remembers {s['earlier']['copies']} copies {when}")
+    return ". ".join([text] + [part[0].upper() + part[1:] for part in more]) + "."
+
+
+def volume(s, seed, disk):
+    """The guest's description of a slow place."""
+    rate = s["requests_per_s"]
+    if s["crowd"] and not rate:
+        # Full speed at exactly the number of requests that begin to crowd.
+        rate = s["crowd"][0] / (s["request_ms"] / 1000)
+    place = {"latency_ms": s["request_ms"], "jitter": s["jitter"], "seed": seed,
+             "slow_share": s["stragglers"], "slow_factor": 20, "channels": s["at_once"],
+             "requests_per_second": rate, "megabytes_per_second": s["link_mb_s"],
+             "disk": disk if s["disk"] else None}
+    if s["crowd"]:
+        place |= {"crowd_from": s["crowd"][0], "crowd_loss": s["crowd"][1]}
+    if s["change"]:
+        change, by = s["change"], s["change"]["by"]
+        capacity = change.get("of", "all") == "capacity"
+        during = {"at_s": change["at_s"], "speed": 1 if capacity else by, "shared_speed": by}
+        if capacity and s["at_once"]:
+            during["channels"] = max(1, round(s["at_once"] * by))
+        place["schedule"] = [during]
+        if change.get("for_s"):
+            place["schedule"].append({"at_s": change["at_s"] + change["for_s"]})
+    return {key: value for key, value in place.items() if value is not None}
+
+
+def cases(dials, seed, workers):
+    """What the guest runs: any earlier copies, then the one to measure.
+    `workers` is a fixed count, or None to let syq choose."""
+    s = full(dials)
+    steps = [s]
+    if s["earlier"] and workers is None:
+        before = {dial: value for dial, value in s["earlier"].items() if dial != "copies"}
+        steps = [s | before] * s["earlier"]["copies"] + [s]
+    out = []
+    for version, step in enumerate(steps, 1):
+        arguments = ["cp", "--srcs-in", "{source}", "--into", "{destination}"]
+        if workers is not None:
+            arguments += ["--performance-tuning", f"workers={workers}"]
+        groups = [[step["files"], round(step["file_kb"] * 1024)],
+                  [step["large_files"], LARGE_MB << 20]]
+        out.append({
+            "arguments": arguments, "automatic": workers is None, "version": version,
+            "files": {"groups": [group for group in groups if group[0]],
+                      "per_directory": step["per_directory"], "seed": seed},
+            "update": not step["new"],
+            "source": volume(step, 2 * seed, 1) if step["slow"] != "destination" else None,
+            "destination": volume(step, 2 * seed + 1, 2) if step["slow"] != "source" else None,
+            "cpus": step["cpus"], "memory_gb": step["memory_gb"], "history": "kept",
+            "limit_s": 7200,
+        })
+    return out
+
+
+def _known():
+    far = {"files": 4000, "request_ms": 20}
+    pause = {"at_s": 2, "by": 0, "for_s": 1}
+    return [
+        # Storage that behaves the same throughout.
+        ("far", "Far mount", far),
+        ("far-long", "Far mount, long copy", {"files": 12000, "request_ms": 75}),
+        ("far-511", "Far mount, 511 files", {"files": 511, "request_ms": 20}),
+        ("far-512", "Far mount, 512 files", {"files": 512, "request_ms": 20}),
+        ("far-new", "Far mount, new destination", far | {"new": True}),
+        ("far-to", "To a far mount", {"files": 2000, "request_ms": 20, "slow": "destination"}),
+        ("far-to-new", "To a far mount, new destination",
+         {"files": 2000, "request_ms": 20, "slow": "destination", "new": True}),
+        ("far-both", "Between far mounts", {"files": 2000, "request_ms": 20, "slow": "both"}),
+        ("office", "Office file server", {"files": 8000, "request_ms": 0.5, "at_once": 64}),
+        ("small-server", "Server with 8 threads", {"files": 6000, "request_ms": 5, "at_once": 8}),
+        ("throttled", "Request limit", {"files": 6000, "requests_per_s": 800}),
+        ("slow-link", "Slow link", {"files": 1500, "file_kb": 128, "request_ms": 20,
+                                    "link_mb_s": 25}),
+        ("crowded", "Slows down when crowded", {"files": 6000, "crowd": [8, 0.35]}),
+        ("one-disk", "Single spinning disk", {"files": 3000, "request_ms": 8, "at_once": 1,
+                                              "disk": True}),
+        ("disk-writes", "Slow local disk, writing", {"files": 3000, "request_ms": 4,
+                                                     "at_once": 32, "slow": "destination",
+                                                     "disk": True}),
+        ("stragglers", "A few very slow files", far | {"stragglers": 0.01}),
+        ("jittery", "Unsteady network", far | {"jitter": 0.7}),
+        ("medium", "Medium files", {"files": 500, "file_kb": 1024, "request_ms": 20,
+                                    "link_mb_s": 200}),
+        ("large", "Large files", {"files": 0, "large_files": 8, "request_ms": 5,
+                                  "link_mb_s": 400}),
+        ("mixed", "Small and large files", {"files": 3000, "large_files": 4, "request_ms": 10,
+                                            "link_mb_s": 200}),
+        # Storage that changes during the copy.
+        ("pause", "Short pause", far | {"change": pause}),
+        ("long-pause", "Long pause", far | {"change": pause | {"for_s": 5}}),
+        ("speeds-up", "Capacity comes back",
+         {"files": 8000, "requests_per_s": 2000,
+          "change": {"at_s": 0, "by": 0.15, "for_s": 5, "of": "capacity"}}),
+        ("slows-down", "Capacity goes away",
+         {"files": 8000, "requests_per_s": 4000,
+          "change": {"at_s": 3, "by": 0.15, "of": "capacity"}}),
+        ("slow-start", "Slow to wake up", far | {"change": {"at_s": 0, "by": 0.1, "for_s": 3}}),
+        # Small machines and remembered counts.
+        ("two-cpus", "Two CPUs", far | {"cpus": 2}),
+        ("laptop", "Little free memory", far | {"memory_gb": 4}),
+        ("again", "Same copy again", {"files": 4000, "request_ms": 20, "disk": True,
+                                      "earlier": {"copies": 3}}),
+        ("again-mount", "Same copy again, network mount", far | {"earlier": {"copies": 3}}),
+        ("stale", "Remembered from better days",
+         {"files": 6000, "crowd": [8, 0.35], "disk": True,
+          "earlier": {"copies": 3, "crowd": None}}),
+    ]
+
+
+KNOWN = [Situation(*entry) for entry in _known()]
+
+
+def _between(rng, low, high):
+    """Spread evenly over orders of magnitude, to two digits."""
+    return tidy(math.exp(rng.uniform(math.log(low), math.log(high))))
+
+
+def tidy(value, digits=2):
+    if value == 0:
+        return 0
+    scale = digits - 1 - math.floor(math.log10(abs(value)))
+    value = round(value, scale)
+    return int(value) if value == int(value) else value
+
+
+# The range of each dial that takes a number, for the search.
+RANGES = {"files": (200, MOST_FILES), "file_kb": (1, 2048), "request_ms": (0.3, 300),
+          "jitter": (0.05, 0.8), "stragglers": (0.002, 0.03), "at_once": (1, 256),
+          "requests_per_s": (30, 10_000), "link_mb_s": (2, 2000)}
+
+
+def _change(rng):
+    kind = rng.choice(["pause", "slower", "faster", "busy"])
+    change = {"at_s": _between(rng, 0.3, 20)}
+    if kind == "pause":
+        return change | {"by": 0, "for_s": _between(rng, 0.3, 8)}
+    change["by"] = tidy(_between(rng, 2, 15) ** (1 if kind == "faster" else -1))
+    change["of"] = rng.choice(["all", "capacity"])
+    if kind == "busy":
+        change["for_s"] = _between(rng, 1, 15)
+    return change
+
+
+def draw(rng):
+    """A random situation. Most dials stay calm."""
+    dials = {dial: _between(rng, *RANGES[dial]) for dial in ("files", "request_ms")}
+    if rng.random() < 0.4:
+        dials["file_kb"] = _between(rng, *RANGES["file_kb"])
+    options = {
+        "large_files": lambda: rng.choice([1, 2, 4]),
+        "per_directory": lambda: rng.choice([4, 1000]),
+        "new": lambda: True,
+        "slow": lambda: rng.choice(["destination", "both"]),
+        "disk": lambda: True,
+        "jitter": lambda: _between(rng, *RANGES["jitter"]),
+        "stragglers": lambda: _between(rng, *RANGES["stragglers"]),
+        "crowd": lambda: [_between(rng, 2, 128), tidy(rng.uniform(0.1, 0.6))],
+        "cpus": lambda: rng.choice([1, 2, 4]),
+        "memory_gb": lambda: rng.choice([2, 4, 8, 16]),
+    }
+    for dial, option in options.items():
+        if rng.random() < 0.15:
+            dials[dial] = option()
+    limit = rng.choice(["at_once", "requests_per_s", "link_mb_s", None])
+    if limit:
+        dials[limit] = _between(rng, *RANGES[limit])
+    if rng.random() < 0.45:
+        dials["change"] = _change(rng)
+    return repair(dials)
+
+
+def nudge(dials, rng):
+    """A situation near this one."""
+    changed = dict(dials)
+    for dial in rng.sample(sorted(changed), min(len(changed), rng.choice([1, 1, 2, 3]))):
+        value = changed[dial]
+        if dial in RANGES and value:
+            low, high = RANGES[dial]
+            changed[dial] = tidy(min(high, max(low, value * math.exp(rng.gauss(0, 0.5)))))
+        elif dial == "change":
+            changed[dial] = value | {part: tidy(value[part] * math.exp(rng.gauss(0, 0.4)))
+                                     for part in ("at_s", "for_s", "by") if value.get(part)}
+        elif dial == "crowd":
+            changed[dial] = [tidy(max(2, value[0] * math.exp(rng.gauss(0, 0.5)))),
+                             tidy(min(0.7, max(0.05, value[1] + rng.gauss(0, 0.1))))]
+    if rng.random() < 0.35:
+        # Borrow a dial from an unrelated situation.
+        other = draw(rng)
+        dial = rng.choice(sorted(other))
+        changed[dial] = other[dial]
+    return repair(changed)
+
+
+def repair(dials):
+    """Drop dials that say nothing and keep the copy affordable."""
+    s = {dial: value for dial, value in dials.items()
+         if value != CALM[dial] or dial in ("files", "request_ms")}
+    s["files"] = int(s.get("files", CALM["files"]))
+    each = s.get("file_kb", CALM["file_kb"]) / 1024
+    room = MOST_MB - LARGE_MB * s.get("large_files", 0)
+    if s["files"] * each > room:
+        s["files"] = int(tidy(max(1, room / each)))
+    if s.get("at_once"):
+        s["at_once"] = max(1, round(s["at_once"]))
+    limited = any(s.get(dial) for dial in ("at_once", "requests_per_s", "link_mb_s", "crowd"))
+    if s.get("change") and not limited and s["change"].get("of") == "capacity":
+        s["change"] = s["change"] | {"of": "all"}
+    return s
+
+
+def simpler(dials):
+    """Each way to bring one dial closer to calm, simplest first."""
+    options = []
+    for dial, value in dials.items():
+        calm = CALM[dial]
+        if value == calm:
+            continue
+        options.append((dial, {**dials, dial: calm}))
+        if dial in RANGES and value and calm:
+            middle = tidy(math.sqrt(value * calm))
+            if middle not in (value, calm):
+                options.append((dial, {**dials, dial: middle}))
+        elif dial == "change":
+            for part, plain in (("at_s", 2), ("for_s", 1), ("by", 0)):
+                if value.get(part) not in (None, plain):
+                    options.append((dial, {**dials, dial: value | {part: plain}}))
+    return [(dial, repair(option)) for dial, option in options]

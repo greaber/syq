@@ -6,13 +6,13 @@ use crate::tree::{pattern, FileSet, Tree};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -87,7 +87,7 @@ impl Place {
             tree.fill(files, version);
         }
         let seed = volume["seed"].as_u64().unwrap_or(1);
-        let mount = Mounted::new(&path, tree)?;
+        let mount = Mounted::new(&path, tree, volume["disk"].as_u64())?;
         Ok(Self {
             path,
             mount: Some((mount, spec(volume, seed))),
@@ -150,23 +150,19 @@ fn write_files(path: &Path, files: &FileSet, version: u64) -> io::Result<()> {
 /// and entries that should not be there.
 fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> {
     let (mut wrong, mut found) = (0, 0);
-    let mut expected = Vec::new();
+    let (mut expected, mut bytes) = (Vec::new(), Vec::new());
     for index in 0..files.count() {
         let file = files.file(index, version);
-        let target = path.join(&file.directory).join(&file.name);
-        let right = match (fs::read(&target), fs::metadata(&target)) {
-            (Ok(bytes), Ok(metadata)) => {
-                expected.resize(file.size as usize, 0);
-                pattern(file.seed, 0, &mut expected);
-                let modified = metadata
-                    .modified()?
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                bytes == expected && modified.as_secs() == file.modified.0
-            }
-            _ => false,
+        let mut right = || -> io::Result<bool> {
+            let mut copied = fs::File::open(path.join(&file.directory).join(&file.name))?;
+            let metadata = copied.metadata()?;
+            expected.resize(file.size as usize, 0);
+            pattern(file.seed, 0, &mut expected);
+            bytes.resize(metadata.len() as usize, 0);
+            copied.read_exact(&mut bytes)?;
+            Ok(bytes == expected && metadata.mtime() as u64 == file.modified.0)
         };
-        wrong += u64::from(!right);
+        wrong += u64::from(!right().unwrap_or(false));
     }
     for directory in fs::read_dir(path)? {
         let directory = directory?.path();
@@ -182,8 +178,9 @@ fn verify(path: &Path, files: &FileSet, version: u64) -> io::Result<(u64, u64)> 
 /// Notes when each file reaches its final name, as a user would see it.
 struct Arrivals {
     times: Arc<Mutex<(Vec<Option<u64>>, bool)>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// Closing the pipe's other end stops the thread.
+    running: io::PipeWriter,
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl Arrivals {
@@ -200,7 +197,7 @@ impl Arrivals {
             .map(|index| (files.file(index, 0).name.into_bytes(), index as usize))
             .collect();
         let times = Arc::new(Mutex::new((vec![None; names.len()], true)));
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, running) = io::pipe()?;
         let mut watcher = Watcher {
             inotify,
             directories: HashMap::new(),
@@ -210,26 +207,18 @@ impl Arrivals {
         // The destination may not exist yet, so its parent is watched too.
         watcher.add(root.parent().unwrap(), false);
         watcher.add(root, true);
-        let thread = {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                while !stop.load(Relaxed) {
-                    watcher.wait();
-                }
-                watcher.read();
-            })
-        };
+        let thread = std::thread::spawn(move || while watcher.wait(&stopped) {});
         Ok(Self {
             times,
-            stop,
-            thread: Some(thread),
+            running,
+            thread,
         })
     }
 
     /// Nanoseconds from `start` until each percent of the files had arrived.
-    fn finish(mut self, start: u64) -> Value {
-        self.stop.store(true, Relaxed);
-        let _ = self.thread.take().unwrap().join();
+    fn finish(self, start: u64) -> Value {
+        drop(self.running);
+        let _ = self.thread.join();
         let (times, complete) = &*self.times.lock().unwrap();
         let mut arrived: Vec<u64> = times
             .iter()
@@ -276,16 +265,17 @@ impl Watcher {
         }
     }
 
-    fn wait(&mut self) {
-        let mut ready = libc::pollfd {
-            fd: self.inotify.as_raw_fd(),
+    /// Note what arrives next. False once `stopped` has closed.
+    fn wait(&mut self, stopped: &io::PipeReader) -> bool {
+        let mut ready = [self.inotify.as_raw_fd(), stopped.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
             events: libc::POLLIN,
             revents: 0,
-        };
-        // SAFETY: one valid descriptor entry.
-        if unsafe { libc::poll(&mut ready, 1, 50) } > 0 {
-            self.read();
-        }
+        });
+        // SAFETY: two valid descriptor entries.
+        unsafe { libc::poll(ready.as_mut_ptr(), 2, -1) };
+        self.read();
+        ready[1].revents == 0
     }
 
     fn read(&mut self) {
@@ -329,102 +319,28 @@ impl Watcher {
     }
 }
 
-/// The highest resident memory of the program and each of its children.
-struct Memory {
-    peaks: Arc<Mutex<HashMap<u32, (String, u64, u64)>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Memory {
-    fn watch(program: u32) -> Self {
-        let peaks = Arc::new(Mutex::new(HashMap::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let (peaks, stop) = (peaks.clone(), stop.clone());
-            std::thread::spawn(move || {
-                while !stop.load(Relaxed) {
-                    let mut pids = vec![program];
-                    while let Some(pid) = pids.pop() {
-                        Self::note(pid, &mut peaks.lock().unwrap());
-                        for task in fs::read_dir(format!("/proc/{pid}/task"))
-                            .into_iter()
-                            .flatten()
-                            .flatten()
-                        {
-                            let children = fs::read_to_string(task.path().join("children"))
-                                .unwrap_or_default();
-                            pids.extend(
-                                children
-                                    .split_whitespace()
-                                    .filter_map(|p| p.parse::<u32>().ok()),
-                            );
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            })
+/// The most resident memory and the CPU time of the program and of the
+/// processes it started, which each reported as it ended.
+fn costs(file: &Path) -> Value {
+    let harness = std::process::id().to_string();
+    let mut costs: HashMap<&str, (u64, f64)> = HashMap::new();
+    for line in fs::read_to_string(file).unwrap_or_default().lines() {
+        let mut fields = line.split(' ');
+        let role = if fields.next() == Some(&harness) {
+            "coordinator"
+        } else {
+            "receiver"
         };
-        Self {
-            peaks,
-            stop,
-            thread: Some(thread),
-        }
+        let mut next = || fields.next().and_then(|field| field.parse::<f64>().ok());
+        let cost = costs.entry(role).or_default();
+        cost.0 = cost.0.max(next().unwrap_or(0.0) as u64);
+        cost.1 += next().unwrap_or(0.0);
     }
-
-    fn note(pid: u32, peaks: &mut HashMap<u32, (String, u64, u64)>) {
-        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        let field = |name: &str| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix(name))
-                .map(|rest| rest.trim().trim_end_matches(" kB").to_owned())
-        };
-        let Some(memory) = field("VmHWM:").and_then(|kb| kb.parse::<u64>().ok()) else {
-            return;
-        };
-        let threads = field("Threads:")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_default();
-        let entry = (peaks.entry(pid)).or_insert_with(|| {
-            let role = if peaks_is_first(pid, &status) {
-                "coordinator"
-            } else {
-                "receiver"
-            };
-            (role.to_owned(), 0, 0)
-        });
-        entry.1 = entry.1.max(memory);
-        entry.2 = entry.2.max(threads);
-    }
-
-    fn finish(mut self) -> Value {
-        self.stop.store(true, Relaxed);
-        let _ = self.thread.take().unwrap().join();
-        let peaks = self.peaks.lock().unwrap();
-        let mut total: HashMap<&str, (u64, u64)> = HashMap::new();
-        for (role, memory, threads) in peaks.values() {
-            let entry = total.entry(role).or_default();
-            entry.0 = entry.0.max(*memory);
-            entry.1 = entry.1.max(*threads);
-        }
-        total
-            .into_iter()
-            .map(|(role, (kb, threads))| {
-                (role.to_owned(), json!({"peak_kb": kb, "threads": threads}))
-            })
-            .collect::<serde_json::Map<_, _>>()
-            .into()
-    }
-}
-
-/// Whether this process is the one the harness started.
-fn peaks_is_first(_pid: u32, status: &str) -> bool {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("PPid:"))
-        .and_then(|parent| parent.trim().parse::<u32>().ok())
-        == Some(std::process::id())
+    costs
+        .into_iter()
+        .map(|(role, (peak, cpu))| (role.to_owned(), json!({"peak_kb": peak, "cpu_s": cpu})))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 fn wait(child: &std::process::Child, limit: Duration) -> io::Result<bool> {
@@ -544,9 +460,12 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
             );
         }
     };
+    let cost_file = work.join("costs");
+    fs::write(&cost_file, "")?;
     let mut command = Command::new(program);
     environment(&mut command);
     command
+        .env("WIND_TUNNEL_COSTS", &cost_file)
         .args(
             case["arguments"]
                 .as_array()
@@ -565,7 +484,6 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
     source.start(started);
     destination.start(started);
     let mut child = command.spawn()?;
-    let memory = Memory::watch(child.id());
     let limit = Duration::from_secs_f64(number(&case["limit_s"], 600.0));
     let ended = wait(&child, limit)?;
     let elapsed = now() - started;
@@ -574,7 +492,6 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     }
     let status = child.wait()?;
-    let memory = memory.finish();
     let (source_load, destination_load) = (source.stop(elapsed), destination.stop(elapsed));
     let arrived = arrivals.finish(started);
     let (wrong, extra) = verify(&destination.path, &files, version)?;
@@ -601,7 +518,7 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         "files": files.count(),
         "bytes": files.bytes(),
         "arrived_s": arrived,
-        "memory": memory,
+        "costs": costs(&cost_file),
         "refused_connections": refused_connections() - refused,
         "source": source_load,
         "destination": destination_load,

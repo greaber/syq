@@ -103,6 +103,8 @@ pub struct Load {
 struct Volume {
     device: OwnedFd,
     tree: Tree,
+    /// The local disk this volume plays, if it does (`preload::DISKS`).
+    disk: Option<u64>,
     /// Requests cost no time until the copy starts.
     model: Option<Model>,
     started: u64,
@@ -473,7 +475,8 @@ impl Volume {
             }
             op::STATFS => {
                 let mut out = Vec::with_capacity(80);
-                for value in [1u64 << 30, 1 << 29, 1 << 29, 1 << 30, 1 << 30] {
+                let files = self.disk.map_or(1 << 30, |disk| (1 << 40) + disk);
+                for value in [1u64 << 30, 1 << 29, 1 << 29, files, files] {
                     out.extend(value.to_le_bytes());
                 }
                 for value in [4096u32, 255, 4096] {
@@ -574,7 +577,7 @@ fn check(result: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 impl Mounted {
-    pub fn new(path: &Path, tree: Tree) -> io::Result<Self> {
+    pub fn new(path: &Path, tree: Tree, disk: Option<u64>) -> io::Result<Self> {
         std::fs::create_dir_all(path)?;
         // SAFETY: plain system calls on valid strings; the new descriptors
         // are owned from here.
@@ -605,6 +608,7 @@ impl Mounted {
         let volume = Arc::new(Mutex::new(Volume {
             device,
             tree,
+            disk,
             model: None,
             started: 0,
             clock: 0,

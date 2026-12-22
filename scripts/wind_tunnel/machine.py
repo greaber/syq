@@ -1,0 +1,337 @@
+"""The machine copies run in, the builds that run there, and their results.
+
+Copies run in User-Mode Linux with a clock that jumps to the next event when
+nothing is left to do. Waiting for slow storage takes no real time, computing
+takes no virtual time, and a run repeats to the nanosecond however busy the
+host is. So a result never has to be measured twice.
+"""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import NamedTuple
+
+from tooling import ToolError, output, sha256_file
+
+ROOT = Path(__file__).resolve().parents[2]
+GUEST = ROOT / "tests/wind-tunnel"
+WORK = ROOT / "target/wind-tunnel"
+
+KERNEL = "6.18.70"
+KERNEL_SHA256 = "92226180b2aebb92a50e71842f84d94d032ac5bbca38adbb9fd975ddeba4c31c"
+KERNEL_URL = f"https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-{KERNEL}.tar.xz"
+# Real seconds one virtual machine may take before it is stopped.
+PATIENCE = 600
+
+
+class Build(NamedTuple):
+    """A syq executable. `name` is what the user called it."""
+    name: str
+    revision: str
+    program: Path
+
+
+class Locked:
+    """Keep two runs of this tool from building the same thing at once."""
+
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+
+    def __enter__(self):
+        self.file = open(self.path, "w", encoding="utf-8")
+        fcntl.flock(self.file, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        self.file.close()
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def tools_directory():
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(os.environ.get("SYQ_TOOLS_DIR") or Path(cache) / "syq/tools")
+
+
+def generators():
+    """Directories holding flex and bison, which configuring a kernel needs."""
+    if shutil.which("flex") and shutil.which("bison"):
+        return []
+    if not shutil.which("nix"):
+        raise ToolError("building the kernel needs flex and bison, or nix to fetch them")
+    paths = output("nix", "--extra-experimental-features", "nix-command flakes", "build",
+                   "--no-link", "--print-out-paths", "--inputs-from", str(ROOT),
+                   "nixpkgs#flex", "nixpkgs#bison")
+    return [f"{path}/bin" for path in paths.split()]
+
+
+def kernel():
+    """The virtual machine's kernel, built once for every checkout."""
+    config = GUEST / "kernel.config"
+    installed = tools_directory() / f"wind-tunnel-kernel-{KERNEL}-{sha256_file(config)[:12]}"
+    program = installed / "linux"
+    with Locked(tools_directory() / "wind-tunnel-kernel.lock"):
+        if program.exists():
+            return program
+        say(f"Building the virtual machine's kernel, Linux {KERNEL} (once, about a minute)")
+        with tempfile.TemporaryDirectory(dir=tools_directory()) as scratch:
+            scratch = Path(scratch)
+            archive = scratch / "linux.tar.xz"
+            output("curl", "-fsSL", "--retry", "3", "-o", str(archive), KERNEL_URL)
+            if sha256_file(archive) != KERNEL_SHA256:
+                raise ToolError(f"{KERNEL_URL} does not have the expected SHA-256")
+            output("tar", "-xJf", str(archive), "-C", str(scratch))
+            source = scratch / f"linux-{KERNEL}"
+            environment = dict(os.environ, ARCH="um")
+            environment["PATH"] = os.pathsep.join([*generators(), environment["PATH"]])
+            log = installed.with_suffix(".log")
+            with open(log, "w", encoding="utf-8") as messages:
+                for command in (["make", "x86_64_defconfig"],
+                                ["scripts/kconfig/merge_config.sh", "-m", ".config", str(config)],
+                                ["make", "olddefconfig"],
+                                ["make", f"-j{os.cpu_count()}", "linux"]):
+                    if subprocess.run(command, cwd=source, env=environment, stdout=messages,
+                                      stderr=subprocess.STDOUT, check=False).returncode:
+                        raise ToolError(f"the kernel did not build; see {log}")
+            built = scratch / "installed"
+            built.mkdir()
+            shutil.copy2(source / "linux", built)
+            built.rename(installed)
+    return program
+
+
+def guest():
+    """The guest program and the library it preloads, from this checkout."""
+    target = WORK / "guest"
+    output("cargo", "build", "--release", "--locked", "--quiet",
+           "--manifest-path", str(GUEST / "Cargo.toml"),
+           env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
+    return target / "release/wind-tunnel", target / "release/libwind_tunnel_preload.so"
+
+
+def revision_of(name):
+    """The commit a name stands for. `worktree` is this checkout as it is,
+    including uncommitted changes to tracked files."""
+    def git(*args):
+        return output("git", "-C", str(ROOT), *args).strip()
+    if name != "worktree":
+        return git("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}")
+    untracked = git("ls-files", "--others", "--exclude-standard", "--", "src", "crates")
+    if untracked:
+        raise ToolError(f"add these new files to Git first, so the build has them:\n{untracked}")
+    # A commit of the tracked changes that no branch or stash list refers to.
+    return git("stash", "create") or git("rev-parse", "HEAD")
+
+
+def build(name, release=False):
+    """Build a revision, or take an existing executable's path. Compiler
+    optimization changes nothing in virtual time, so those builds skip most
+    of it; `release` builds what users run."""
+    if os.sep in name and os.access(name, os.X_OK) and Path(name).is_file():
+        return Build(name, sha256_file(name)[:12], Path(name).resolve())
+    revision = revision_of(name)
+    kind = "release" if release else "quick"
+    program = WORK / "builds" / f"{revision}-{kind}"
+    with Locked(WORK / f"build-{kind}.lock"):
+        if not program.exists():
+            started = time.monotonic()
+            compile_revision(revision, kind, program)
+            say(f"Built {name} ({revision[:9]}, {kind}) in {time.monotonic() - started:.0f} s")
+    return Build(name, revision[:9], program)
+
+
+def compile_revision(revision, kind, program):
+    # Every revision is checked out in the same place, through an index of
+    # its own. Git then touches only the files that differ from the revision
+    # built before, and Cargo rebuilds only what they affect.
+    tree, target = WORK / f"tree-{kind}", WORK / f"cargo-{kind}"
+    tree.mkdir(parents=True, exist_ok=True)
+    output("git", "-C", str(ROOT), f"--work-tree={tree}", "read-tree", "--reset", "-u", revision,
+           env=dict(os.environ, GIT_INDEX_FILE=str(WORK / f"index-{kind}")))
+    # Without this the build would take the identity of the checkout around it.
+    (tree / ".cargo_vcs_info.json").write_text(
+        json.dumps({"git": {"sha1": revision}, "path_in_vcs": ""}), encoding="utf-8")
+    environment = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    if kind == "quick":
+        environment |= {"CARGO_INCREMENTAL": "1", "SCCACHE_ALLOW_INCREMENTAL": "1",
+                        "CARGO_PROFILE_RELEASE_LTO": "off",
+                        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "256",
+                        "CARGO_PROFILE_RELEASE_OPT_LEVEL": "1"}
+    output("cargo", "build", "--release", "--locked", "--quiet", "--bin", "syq",
+           cwd=tree, env=environment)
+    program.parent.mkdir(parents=True, exist_ok=True)
+    partial = program.with_suffix(".partial")
+    shutil.copy2(target / "release/syq", partial)
+    partial.rename(program)
+
+
+class Copy(NamedTuple):
+    """Copies to run one after another, the last of which is measured."""
+    build: Build
+    cases: list
+
+
+class Tunnel:
+    """Runs copies in virtual time, or in real time on this machine."""
+
+    def __init__(self, jobs=None, real=False):
+        self.real = real
+        # Leave most of a shared machine alone, though the virtual machines
+        # only take time nothing else wants.
+        self.jobs = jobs or max(2, os.cpu_count() // (8 if real else 3))
+        self.program, self.preload = guest()
+        self.kernel = None if real else kernel()
+        parts = [self.program, self.preload, *([] if real else [self.kernel])]
+        self.digest = "".join(sha256_file(part) for part in parts)
+        self.digests = {}
+        self.processes = set()
+        self.lock = threading.Lock()
+        self.stopping = False
+
+    def _key(self, copy):
+        program = copy.build.program
+        with self.lock:
+            digest = self.digests.get(program) or sha256_file(program)
+            self.digests[program] = digest
+        identity = json.dumps([self.digest, digest, copy.cases], sort_keys=True)
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    def _command(self, directory, copy):
+        plan, program = str(directory / "plan.json"), str(self.program)
+        if self.real:
+            return ["unshare", "--user", "--map-root-user", "--mount", "--net", "--propagation",
+                    "private", "--", program, "native", plan, str(directory)]
+        size = max(sum(count * size for count, size in case["files"]["groups"])
+                   for case in copy.cases)
+        # The files at the destination, their replacements, and as much again.
+        memory = 2048 + 4 * (size >> 20)
+        return ["chrt", "--idle", "0", str(self.kernel), f"mem={memory}M", "seccomp=on",
+                "time-travel=inf-cpu", f"uml_dir={directory}", "root=/dev/root",
+                "rootfstype=hostfs", "rootflags=/", "ro", f"init={program}", "con=null",
+                "con0=fd:0,fd:1", "quiet", "--", "guest", plan, str(directory)]
+
+    def _run(self, copy):
+        (WORK / "vm").mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=WORK / "vm") as directory:
+            directory = Path(directory)
+            cases = [dict(case, id=str(index), program=str(copy.build.program),
+                          preload=str(self.preload)) for index, case in enumerate(copy.cases)]
+            if cases[-1].get("automatic"):
+                cases[-1]["trace"] = "trace"
+            (directory / "plan.json").write_text(json.dumps({"runs": cases}), encoding="utf-8")
+            with open(directory / "console", "wb") as console, self.lock:
+                if self.stopping:
+                    raise ToolError("stopped")
+                process = subprocess.Popen(self._command(directory, copy), stdout=console,
+                                           stderr=console, stdin=subprocess.DEVNULL,
+                                           start_new_session=True)
+                self.processes.add(process)
+            try:
+                process.wait(PATIENCE)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                self._stop(process)
+            lines = []
+            if (directory / "results.ndjson").exists():
+                lines = (directory / "results.ndjson").read_text(encoding="utf-8").splitlines()
+            if len(lines) < len(cases):
+                tail = (directory / "console").read_text(errors="replace")[-1500:]
+                return {"error": f"the machine stopped before the copy ended:\n{tail}"}
+            result = json.loads(lines[-1])
+            if (directory / "trace").exists():
+                result["trace"] = condense((directory / "trace").read_text(encoding="utf-8"))
+            return result
+
+    def _stop(self, process):
+        # A virtual machine's helpers share its process group.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        with self.lock:
+            self.processes.discard(process)
+
+    def run(self, copies, label="copies"):
+        """Results in the order of `copies`, from the cache where it has them."""
+        results = [None] * len(copies)
+        missing = {}
+        for index, copy in enumerate(copies):
+            path = WORK / "results" / f"{self._key(copy)}.json"
+            if not self.real and path.exists():
+                results[index] = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                missing.setdefault(path, []).append(index)
+        if not missing:
+            return results
+        (WORK / "results").mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
+        pool = ThreadPoolExecutor(self.jobs)
+        try:
+            running = {pool.submit(self._run, copies[indexes[0]]): (path, indexes)
+                       for path, indexes in missing.items()}
+            for done, future in enumerate(as_completed(running), 1):
+                path, indexes = running[future]
+                result = future.result()
+                for index in indexes:
+                    results[index] = result
+                if not self.real and "error" not in result:
+                    partial = path.with_suffix(f".{os.getpid()}")
+                    partial.write_text(json.dumps(result), encoding="utf-8")
+                    partial.rename(path)
+                progress(done, len(missing), started, label)
+        finally:
+            with self.lock:
+                self.stopping = True
+                processes = list(self.processes)
+            for process in processes:
+                self._stop(process)
+            pool.shutdown(cancel_futures=True)
+            self.stopping = False
+        return results
+
+
+def progress(done, total, started, label):
+    if sys.stderr.isatty():
+        left = (time.monotonic() - started) * (total - done) / done
+        end = "\n" if done == total else ""
+        print(f"\r{done} of {total} {label}, {left:.0f} s left \033[K", end=end,
+              file=sys.stderr, flush=True)
+    elif done == total or done * 4 // total != (done - 1) * 4 // total:
+        say(f"{done} of {total} {label} after {time.monotonic() - started:.0f} s")
+
+
+def condense(export):
+    """What a build recorded about its last copy's worker count."""
+    rows = [json.loads(line) for line in export.splitlines()]
+    events = [(row["run"], row["event"]) for row in rows if row.get("type") == "event"]
+    if not events:
+        return None
+    last = max(run for run, _ in events)
+    workers, decisions, start = [], [], None
+    for run, event in events:
+        if run != last:
+            continue
+        kind, data, at = event["kind"], event["data"], round(event["elapsed_us"] / 1e6, 4)
+        if kind == "starting_count":
+            start = data.get("reason")
+        elif kind in ("workers_start", "transition"):
+            if not workers or workers[-1][1] != data["active"]:
+                workers.append([at, data["active"]])
+            if kind == "transition":
+                decisions.append([at, data["reason"], data["active"]])
+        elif kind == "decision":
+            decisions.append([at, data["reason"], data["requested"]])
+    return {"start": start, "workers": workers, "decisions": decisions}
