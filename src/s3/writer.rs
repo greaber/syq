@@ -1,11 +1,13 @@
 //! One bounded queue per destination keeps range downloads from competing on
 //! the same inode's buffered-write locks. Errors cross the completion barrier.
 use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::{
     fs::File,
     os::unix::fs::FileExt,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicU8, Ordering::Relaxed},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
