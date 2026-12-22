@@ -94,6 +94,41 @@ class RetryMappingTests(unittest.TestCase):
                                            dict(last, seq=3), self.result))
             self.reject()
 
+    def test_s3_lookup_failure_does_not_invent_a_file_kind(self):
+        endpoints = [dict(kind="s3", role=role, host=f"s3://{role}") for role in ("source", "destination")]
+        header = dict(self.header, endpoints=endpoints)
+        error = self.error | {"class": "transport"}
+        failed = self.failure | {"class": "transport", "retryable": "yes"}
+        del error["os_kind"], failed["os_kind"]
+        self.results.write_text(ndjson(header, error, failed, self.success, self.result))
+        entry = dict(src=self.entry["src"], dst=self.entry["dst"], size=5)
+        self.manifest.write_text(ndjson(entry))
+        prepare(self.manifest, self.results, 23, self.output)
+        self.assertEqual(json.loads(self.output.read_text()), entry)
+
+    def test_s3_prefixes_cannot_select_another_mapping_entry(self):
+        def path(name):
+            return {"encoding": "utf-8", "value": name}
+
+        source = {"role": "source", "kind": "s3", "host": "s3://bucket"}
+        header = dict(self.header, endpoints=[source, self.header["endpoints"][1]])
+        # Under --from s3://bucket/tree --into out, the failed entry's
+        # reported paths happen to be another entry's original paths.
+        second = dict(self.entry, src=path("tree/missing.txt"), dst=path("out/missing.txt"))
+        failed = self.failure | second
+        success = dict(self.success, src=path("tree/tree/missing.txt"), dst=path("out/out/missing.txt"))
+        self.results.write_text(ndjson(header, self.error, failed, success, self.result))
+        for order in [(self.entry, second), (second, self.entry)]:
+            self.manifest.write_text(ndjson(*order))
+            self.reject()
+
+        # The same basename alone is not ambiguous. Both paths must agree.
+        other = dict(self.entry, src=path("other.txt"))
+        self.results.write_text(ndjson(header, self.error, failed, self.success | other, self.result))
+        self.manifest.write_text(ndjson(other, second))
+        prepare(self.manifest, self.results, 23, self.output)
+        self.assertEqual(json.loads(self.output.read_text()), second)
+
     def test_missing_source_reported_as_file_cannot_be_a_parent(self):
         child = {"encoding": "utf-8", "value": "missing.txt/child"}
         self.results.write_text(ndjson(
@@ -167,6 +202,28 @@ class RetryMappingTests(unittest.TestCase):
         )
         self.assertEqual(copied.returncode, 0, copied.stderr)
         self.assertEqual((self.root / "backup" / self.entry["dst"]["value"]).read_bytes(), b"recovered")
+
+    @unittest.skipUnless(EXECUTABLE, "candidate binary required")
+    def test_missing_source_can_return_as_a_symlink_when_kind_was_omitted(self):
+        src = self.root / "src"
+        src.mkdir()
+        (src / "ok").write_bytes(b"ok")
+        ok = {"encoding": "utf-8", "value": "ok"}
+        missing = {key: self.entry[key] for key in ("src", "dst")}
+        self.manifest.write_text(ndjson({"src": ok, "dst": ok}, missing))
+        self.results.unlink()
+        copy = [EXECUTABLE, "cp", "-C", "src", "--mapping"]
+        initial = subprocess.run(copy + [self.manifest, "--into", "backup", "--results", self.results],
+                                 cwd=self.root, capture_output=True, timeout=30)
+        self.assertEqual(initial.returncode, 23, initial.stderr)
+        prepare(self.manifest, self.results, initial.returncode, self.output)
+        (src / "missing.txt").symlink_to("ok")
+        preview = subprocess.run(copy + [self.output, "--into", "backup", "--dry-run", "--results-fd", "1"],
+                                 cwd=self.root, capture_output=True, timeout=30)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(json.loads(self.output.read_bytes()), missing)
+        self.assertEqual(json.loads(preview.stdout.splitlines()[-1])["symlinks_created"], 1)
+        self.assertFalse((self.root / "backup/missing.txt").is_symlink())
 
     @unittest.skipUnless(EXECUTABLE, "candidate binary required")
     def test_documented_retry_and_preview_after_a_real_partial_copy(self):

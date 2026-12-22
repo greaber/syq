@@ -1554,13 +1554,7 @@ impl Worker {
                 } else {
                     crate::results::ReceiverListing::Unlisted
                 };
-                self.progress.entry_error_classified(
-                    &format!("syq: {}: {}", j.rel(), failure.message),
-                    Some(failure.class),
-                    failure.os_kind,
-                    Some((j.rel_bytes(), listing)),
-                );
-                self.emit_file_result_failed(j, &failure, listing);
+                self.report_file_failure(j, &failure, listing);
                 self.sched.fail_file(*idx);
                 if capacity_os_kind(failure.os_kind) {
                     self.sched.abort();
@@ -1633,11 +1627,7 @@ impl Worker {
             self.refresh_unpublished(idx, j, e);
             self.sched.requeue(idx);
         } else {
-            self.progress.error(&format!(
-                "syq: {}: source changed during transfer (or vanished)",
-                j.rel()
-            ));
-            self.emit_file_result_failed(
+            self.report_file_failure(
                 j,
                 &CopyFailure {
                     class: "io",
@@ -1680,13 +1670,7 @@ impl Worker {
             let job = self.job(idx);
             let failure = CopyFailure::of(error, self.opts.failure_hint_at(&job.dst()));
             let listing = self.receiver_listing(idx, error);
-            self.progress.entry_error_classified(
-                &format!("syq: {}: {}", job.rel(), failure.message),
-                Some(failure.class),
-                failure.os_kind,
-                Some((job.rel_bytes(), listing)),
-            );
-            self.emit_file_result_failed(&job, &failure, listing);
+            self.report_file_failure(&job, &failure, listing);
             if capacity_os_kind(failure.os_kind) {
                 self.sched.abort();
             }
@@ -1759,14 +1743,19 @@ impl Worker {
         }
     }
 
-    /// One failed-transfer result record; the error itself was already
-    /// counted and printed by the caller.
-    pub(super) fn emit_file_result_failed(
+    /// Count the error and describe the same failure in both results records.
+    fn report_file_failure(
         &self,
         job: &WorkerJob,
         failure: &CopyFailure,
         listing: crate::results::ReceiverListing,
     ) {
+        self.progress.entry_error_classified(
+            &format!("syq: {}: {}", job.rel(), failure.message),
+            Some(failure.class),
+            failure.os_kind,
+            Some((job.rel_bytes(), listing)),
+        );
         // Verification reports differences and inspection failures as errors,
         // never as a transfer operation that could be mistaken for a write.
         if self.opts.dry_run {

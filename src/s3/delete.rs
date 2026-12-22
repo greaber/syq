@@ -33,7 +33,7 @@ pub(super) struct Failure {
 }
 impl Failure {
     fn new(message: String, code: Option<&str>, status: Option<u16>) -> Self {
-        let (class, retryable, os_kind) = failure_classification(code, status);
+        let (class, retryable, os_kind) = client::failure_classification(code, status);
         Self {
             message,
             class,
@@ -59,35 +59,6 @@ impl Failure {
         }
     }
 }
-fn failure_classification(
-    code: Option<&str>,
-    status: Option<u16>,
-) -> (&'static str, &'static str, Option<&'static str>) {
-    match code {
-        Some("AccessDenied" | "InvalidAccessKeyId" | "SignatureDoesNotMatch") => {
-            ("io", "no", Some("permission_denied"))
-        }
-        Some("NoSuchBucket") => ("io", "no", Some("not_found")),
-        Some("InvalidArgument" | "InvalidRequest" | "InvalidBucketName") => {
-            ("usage", "no", Some("invalid_input"))
-        }
-        Some(
-            "SlowDown"
-            | "Throttling"
-            | "ThrottlingException"
-            | "RequestTimeout"
-            | "InternalError"
-            | "ServiceUnavailable"
-            | "503",
-        ) => ("transport", "yes", None),
-        _ => match status {
-            Some(403) => ("io", "no", Some("permission_denied")),
-            Some(429 | 500 | 502 | 503 | 504) => ("transport", "yes", None),
-            _ => ("transport", "unknown", None),
-        },
-    }
-}
-
 pub(super) struct Deleter<'a> {
     pub client: &'a Client,
     pub bucket: &'a str,

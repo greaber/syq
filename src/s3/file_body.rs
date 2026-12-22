@@ -362,6 +362,21 @@ impl Chunks {
         })
     }
 }
+/// Identify a local upload read even after the SDK wraps it as a
+/// connection failure. Keep the cause for the request retry checks.
+#[derive(Debug)]
+pub(super) struct ReadFailure(pub std::io::Error);
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for ReadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.get_ref().map(|e| e as _)
+    }
+}
+
 impl http_body::Body for Chunks {
     type Data = Bytes;
     type Error = aws_smithy_runtime_api::box_error::BoxError;
@@ -378,7 +393,7 @@ impl http_body::Body for Chunks {
         let read = self.pending.as_mut().expect("read started");
         let result = std::task::ready!(Pin::new(read).poll(cx));
         self.pending = None;
-        let buffer = result??;
+        let buffer = result?.map_err(ReadFailure)?;
         self.offset += buffer.len as u64;
         Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_owner(buffer)))))
     }

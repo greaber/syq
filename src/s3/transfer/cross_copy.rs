@@ -653,8 +653,7 @@ impl Engine {
                 }
             })
             .await?
-            .map_err(|error| error.into_service_error())
-            .context("S3 PUT failed")?;
+            .map_err(client::put_error)?;
         slot.completed(size);
         self.progress.add_bytes(size);
         Ok(size)
@@ -811,7 +810,7 @@ impl Engine {
                 })
                 .send()
                 .await
-                .map_err(|error| error.into_service_error())
+                .map_err(|error| client::request_error("S3 CreateMultipartUpload", error))
                 .context("start multipart upload")?
                 .upload_id
                 .context("S3 omitted the multipart upload ID")?
@@ -1016,7 +1015,7 @@ impl Engine {
                     return Ok(Uploaded::Gone)
                 }
                 Err(error) if retryable(&error) || self.cancelled.load(Relaxed) => {
-                    return Err(error.into_service_error())
+                    return Err(client::request_error("S3 ListParts", error))
                         .context("list the parts of an unfinished multipart upload; rerun the command to resume it")
                 }
                 // Such as a policy that lets this copy upload parts but not
@@ -1242,7 +1241,7 @@ impl Engine {
         tokio::select! {
             result = complete => result.map(drop).map_err(|error| Stopped {
                 transient: retryable(&error),
-                error: anyhow::Error::new(error.into_service_error())
+                error: client::request_error("S3 CompleteMultipartUpload", error)
                     .context("complete multipart upload"),
             }),
             () = cancelled => Err(anyhow::anyhow!("S3 copy cancelled").into()),
@@ -1300,7 +1299,7 @@ impl Engine {
             .await?
             .map_err(|error| Stopped {
                 transient: retryable(&error),
-                error: anyhow::Error::new(error.into_service_error())
+                error: client::request_error("S3 UploadPart", error)
                     .context(format!("upload part {number}")),
             })?;
         slot.completed(length);
