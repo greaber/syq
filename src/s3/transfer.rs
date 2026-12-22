@@ -610,7 +610,8 @@ impl Engine {
             let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
                 self.known(i, &plan[i].key)
             })?;
-            self.progress.files_total.store(plan.len() as u64, Relaxed);
+            let objects = plan.len();
+            self.progress.files_total.store(objects as u64, Relaxed);
             self.progress.bytes_total.store(
                 plan.iter()
                     .filter(|s| s.kind() == ObjectKind::File)
@@ -639,7 +640,7 @@ impl Engine {
                         let label = source.label.clone();
                         let kind = source.kind();
                         let expected = source.expected_hash.clone();
-                        match engine.prepare_upload(source, listed.await).await {
+                        match engine.prepare_upload(source, listed.await, objects).await {
                             Ok(work) => prepared
                                 .lock()
                                 .await
@@ -711,7 +712,7 @@ impl Engine {
                         let listed = listed.await;
                         engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed).await;
+                        let result = engine.upload(source, listed, objects).await;
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -1674,6 +1675,7 @@ impl Engine {
         self: &Arc<Self>,
         source: Source,
         listed: Listed,
+        objects: usize,
     ) -> Result<UploadPreparation> {
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
             || (self.args.existing && listed == Listed::Absent)
@@ -1842,9 +1844,11 @@ impl Engine {
         };
         // A streamed single PUT opens the pathname for each attempt anyway.
         // Only multipart files benefit from keeping the hashing descriptor.
-        let retain_file = (size > part_size && self.authorization.is_none())
-            .then(|| self.tuning.retain_upload_file())
-            .flatten();
+        let (retain_file, readers) = if size > part_size && self.authorization.is_none() {
+            self.tuning.multipart_files(objects)
+        } else {
+            (None, None)
+        };
         self.check_cancelled()?;
         let source_clone = source.clone();
         let (hashes, payload) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1878,7 +1882,7 @@ impl Engine {
             let hashes = upload_hashes::file(
                 &source_clone,
                 &file,
-                retain_file.as_ref(),
+                readers.as_deref(),
                 part_size,
                 checksums,
                 whole_algorithm,
@@ -1992,8 +1996,13 @@ impl Engine {
         Ok(UploadPreparation::Ready(Box::new(prepared)))
     }
 
-    async fn upload(self: &Arc<Self>, source: Source, listed: Listed) -> Result<Outcome> {
-        let prepared = self.prepare_upload(source, listed).await?;
+    async fn upload(
+        self: &Arc<Self>,
+        source: Source,
+        listed: Listed,
+        objects: usize,
+    ) -> Result<Outcome> {
+        let prepared = self.prepare_upload(source, listed, objects).await?;
         self.execute_upload(prepared).await
     }
 

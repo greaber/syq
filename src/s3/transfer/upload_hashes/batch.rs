@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(super) struct Plan<'a> {
     md5: Option<Md5Many>,
@@ -56,10 +56,17 @@ impl<'a> Reopen<'a> {
     // again so each stream has its own sequential history. Never wait for
     // slots held by other files. The last lane can use our original file.
     fn streams(self) -> Result<Option<Streams<'a>>> {
-        let Ok(slots) = self
-            .budget
-            .try_acquire_many(self.width as u32)
-            .or_else(|_| self.budget.try_acquire_many(self.width as u32 - 1))
+        let acquire = |n: usize| {
+            self.budget
+                .try_acquire_many(n as u32)
+                .or_else(|_| self.budget.try_acquire_many(n as u32 - 1))
+                .ok()
+                .map(|slots| (n, slots))
+        };
+        // Even a single sixteen-lane group can reuse eight streams when
+        // another worker or a low file limit leaves fewer than 15 slots.
+        let Some((width, slots)) =
+            acquire(self.width).or_else(|| if self.width == 16 { acquire(8) } else { None })
         else {
             return Ok(None);
         };
@@ -74,7 +81,7 @@ impl<'a> Reopen<'a> {
         Ok(Some(Streams {
             source: self.source,
             files,
-            width: self.width,
+            width,
             _slots: slots,
         }))
     }
@@ -135,7 +142,7 @@ pub(super) fn for_file<'a>(
     file: &'a File,
     part_size: u64,
     need_md5: bool,
-    retained: Option<&'a OwnedSemaphorePermit>,
+    readers: Option<&'a Semaphore>,
 ) -> Option<Plan<'a>> {
     let size = source.meta.len;
     let engine = Md5Many::new();
@@ -157,9 +164,9 @@ pub(super) fn for_file<'a>(
         reads: if probe {
             Reads::Advise(file)
         } else {
-            Reads::OnDemand(retained.map(|permit| Reopen {
+            Reads::OnDemand(readers.map(|budget| Reopen {
                 source,
-                budget: permit.semaphore(),
+                budget,
                 // At most 32 descriptors can be retained across uploads.
                 // With more than two groups running, reuse eight streams
                 // for both halves of a sixteen-lane group.
@@ -851,6 +858,10 @@ mod tests {
             (true, 8, 6, size),
             (true, 8, 7, (1 << 20) + 2 * (part - (64 << 10))),
             (true, 8, 8, 1 << 20),
+            (true, 16, 6, size),
+            (true, 16, 7, (1 << 20) + 2 * (part - (64 << 10))),
+            (true, 16, 14, 1 << 20),
+            (true, 16, 15, (1 << 20) + part - (64 << 10)),
             (true, 16, 16, 1 << 20),
         ] {
             let budget = Semaphore::new(slots);
@@ -888,13 +899,16 @@ mod tests {
         }
         std::fs::write(&path, b"changed").unwrap();
         let budget = Semaphore::new(8);
-        let result = Reopen {
+        let reopen = Reopen {
             source: &source,
             budget: &budget,
             width: 8,
-        }
-        .streams();
+        };
+        let result = reopen.streams();
         assert!(result.is_err_and(|e| e.is::<crate::s3::local::SourceChanged>()));
+        assert_eq!(budget.available_permits(), 8);
+        std::fs::remove_file(&path).unwrap();
+        assert!(reopen.streams().unwrap().is_none());
         assert_eq!(budget.available_permits(), 8);
     }
 

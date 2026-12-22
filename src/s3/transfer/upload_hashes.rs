@@ -103,7 +103,7 @@ fn read_part(
 pub(super) fn file(
     source: &super::Source,
     file: &std::fs::File,
-    _retained: Option<&tokio::sync::OwnedSemaphorePermit>,
+    _readers: Option<&tokio::sync::Semaphore>,
     part_size: u64,
     checksums: PartChecksums,
     whole: HashAlgorithm,
@@ -127,7 +127,7 @@ pub(super) fn file(
     ) {
         Some(batch::Mode::BatchMd5) => {
             let need_md5 = part_checksums == Algorithm::Md5;
-            if let Some(plan) = batch::for_file(source, file, part_size, need_md5, _retained) {
+            if let Some(plan) = batch::for_file(source, file, part_size, need_md5, _readers) {
                 return batch::hash(size, part_size, plan, comparison.is_some(), open);
             }
             if !need_md5 {

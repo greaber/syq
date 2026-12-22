@@ -101,13 +101,31 @@ pub(super) const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
 /// that hashes each file to the request that sends it.
 pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
 
+struct UploadFiles {
+    retained: Arc<tokio::sync::Semaphore>,
+    readers: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl UploadFiles {
+    fn new(slots: usize, objects: usize) -> Self {
+        // Every active object may keep one file through its final request.
+        // Only slots that cannot be needed for that are available to hashers.
+        let retained = slots.min(objects);
+        Self {
+            retained: Arc::new(tokio::sync::Semaphore::new(retained)),
+            readers: (slots > retained)
+                .then(|| Arc::new(tokio::sync::Semaphore::new(slots - retained))),
+        }
+    }
+}
+
 pub(super) struct Tuning {
     control: Arc<ControlSamples>,
     tigris: bool,
     upload: bool,
     pub requests: Arc<Budget>,
     pub reads: crate::s3::read_recovery::Recovery,
-    retained_upload_files: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    retained_upload_files: std::sync::OnceLock<UploadFiles>,
     pub upload_buffer_bytes: u64,
     pub upload_buffers: Arc<tokio::sync::Semaphore>,
 }
@@ -177,18 +195,37 @@ impl Tuning {
     /// Keep at most one file per request slot across hashing and sending.
     /// Size this after source selection so its pinned roots count against
     /// descriptor headroom. A full budget just means reopening per request.
+    fn upload_files(&self, objects: usize) -> &UploadFiles {
+        self.retained_upload_files.get_or_init(|| {
+            let slots = small_object_capacity(1)
+                .unwrap_or(0)
+                .min(self.request_limit())
+                .min(32);
+            UploadFiles::new(slots, objects)
+        })
+    }
+    /// Partition the budget using the full plan, including objects whose
+    /// preparation has not started yet. The first call sets both limits.
+    pub fn multipart_files(
+        &self,
+        objects: usize,
+    ) -> (
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        Option<Arc<tokio::sync::Semaphore>>,
+    ) {
+        let files = self.upload_files(if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            objects
+        } else {
+            usize::MAX
+        });
+        (
+            files.retained.clone().try_acquire_owned().ok(),
+            files.readers.clone(),
+        )
+    }
     pub fn retain_upload_file(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.retained_upload_files
-            .get_or_init(|| {
-                let slots = small_object_capacity(1)
-                    .unwrap_or(0)
-                    .min(self.request_limit())
-                    .min(32);
-                Arc::new(tokio::sync::Semaphore::new(slots))
-            })
-            .clone()
-            .try_acquire_owned()
-            .ok()
+        // Storage-authorized uploads only retain files while sending.
+        self.multipart_files(usize::MAX).0
     }
     #[cfg(test)]
     pub fn observe_control(&self, elapsed: Duration) {
