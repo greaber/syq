@@ -12,7 +12,7 @@
 //! whose body the connection has taken is left alone, however long the answer
 //! takes: the service may have stored it.
 use super::{Budget, ControlSamples, InLine, Permit, Status};
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_types::body::SdkBody;
 use std::{
@@ -50,9 +50,11 @@ const STEPS: f64 = (4 << 20) as f64;
 /// A request goes again if it would take this much longer than the rest of the
 /// copy, and than the next attempt at it would.
 const OUTLASTS: f64 = 1.5;
-const FASTER: f64 = 1.5;
-/// How much longer a request's speed has to show each time it goes again.
-const LONGER: i32 = 2;
+const FASTER: f64 = 2.0;
+/// An upload that starts over loses the time it has taken so far if it was not
+/// its connection that was slow, but the path, or the service for just this
+/// part. That may be at most this share of what it still needs.
+const LOSES: f64 = 0.25;
 /// What uploads may send twice, as a share of what has been sent.
 const TWICE: u64 = 8;
 /// Requests in flight below which those that go again do not lower the limit.
@@ -64,7 +66,9 @@ pub(super) struct Overdue {
     moving: Vec<Arc<Moving>>,
     /// Whether a task looks at them.
     watched: bool,
-    /// The bytes of those that have finished, and the speeds of the last.
+    /// What all attempts have moved that have ended.
+    moved: u64,
+    /// The bytes of the requests that succeeded, and the speeds of the last.
     done: u64,
     speeds: VecDeque<f64>,
     /// The bytes that uploads sent in vain.
@@ -136,8 +140,8 @@ struct Moving {
     /// have moved.
     size: u64,
     done: u64,
-    /// How often it went again before.
-    tries: u32,
+    /// The seconds that earlier attempts took.
+    spent: f64,
     progress: Mutex<Moved>,
     /// Wakes the request when it is to go again.
     overdue: Notify,
@@ -154,6 +158,8 @@ struct Moved {
     /// Where it was once its connection had come up to speed.
     first: Option<Mark>,
     again: bool,
+    /// The connection has met the end of a body that is overdue.
+    cut: bool,
 }
 impl Moved {
     fn add(&mut self, bytes: usize) {
@@ -185,20 +191,19 @@ impl Moving {
     }
     /// How long this attempt will still take, if that is so long that the
     /// request had better go again.
-    fn outlasts(&self, pace: Pace) -> Option<f64> {
+    fn outlasts(&self, now: Instant, pace: Pace) -> Option<f64> {
         let moved = &mut *self.progress();
-        let took = moved.took(Instant::now());
+        let took = moved.took(now);
         let took = took.filter(|took| *took >= RAMP * pace.round)?;
         let rest = self.size.saturating_sub(self.done + moved.bytes);
         let again = if self.upload { self.size } else { rest };
         let next = CONNECT * pace.round + again as f64 / pace.usual;
-        let mut span = pace.span.max(next / 4.0);
+        // Each attempt counts for as long as those before it took. The more of
+        // them were slow, the less likely are their connections to blame.
+        let mut span = pace.span.max(next / 4.0).max(self.spent);
         if self.upload {
             span = span.max(STEPS / pace.usual);
         }
-        // If other connections are no faster, the path or the service is slow
-        // for it. Then going again only costs time.
-        span *= f64::from(LONGER).powi(self.tries as i32);
         let mark = Mark {
             took,
             bytes: moved.bytes,
@@ -228,6 +233,9 @@ impl Moving {
             speed = speed.max(since(first));
         }
         let left = rest as f64 / speed.max(1.0);
+        if self.upload && self.spent + took > LOSES * left {
+            return None;
+        }
         (left > OUTLASTS * end + RAMP * pace.round && left > FASTER * next + 0.05).then_some(left)
     }
 }
@@ -241,29 +249,31 @@ impl Overdue {
             ..Self::default()
         };
     }
-    /// `moving` has finished, at `speed`.
-    fn finish(&mut self, moving: &Arc<Moving>, speed: f64) {
-        self.remove(moving);
-        self.done += moving.size;
-        if self.speeds.len() == 32 {
-            self.speeds.pop_front();
-        }
-        self.speeds.push_back(speed);
-    }
-    fn remove(&mut self, moving: &Arc<Moving>) {
+    /// The attempt `moving` has ended, and moved all at `speed` if it succeeded.
+    fn ended(&mut self, moving: &Arc<Moving>, speed: Option<f64>) {
         self.moving.retain(|other| !Arc::ptr_eq(other, moving));
+        self.moved += moving.progress().bytes;
+        if let Some(speed) = speed {
+            self.done += moving.size;
+            if self.speeds.len() == 32 {
+                self.speeds.pop_front();
+            }
+            self.speeds.push_back(speed);
+        }
     }
     /// Have requests go again that hold the copy up, which has `left` bytes to
     /// move, all those of the requests in flight included. `full` if hardly any
     /// slot is free.
-    fn look(&mut self, now: Instant, round: f64, left: u64, full: bool) {
-        let began = *self.began.get_or_insert(now);
-        let now = now.saturating_duration_since(began).as_secs_f64();
+    fn look(&mut self, at: Instant, round: f64, left: u64, full: bool) {
+        let began = *self.began.get_or_insert(at);
+        let now = at.saturating_duration_since(began).as_secs_f64();
         let flight = self.moving.len();
-        let (mut flying, mut total) = (0, self.done);
+        let (mut total, mut flying, mut there) = (self.moved, 0, 0);
         for moving in &self.moving {
+            let bytes = moving.progress().bytes;
+            total += bytes;
             flying += moving.size;
-            total += moving.done + moving.progress().bytes;
+            there += moving.done + bytes;
         }
         let least = LEAST.max(LEAST_ROUNDS * round);
         let span = (self.end / 8.0).clamp(least, least.max(MOST));
@@ -298,7 +308,7 @@ impl Overdue {
             Some(median) if speeds.len() >= 4 => median.min(self.share),
             _ => self.share,
         };
-        let left = left.saturating_sub(total - self.done) as f64;
+        let left = left.saturating_sub(there) as f64;
         self.end = if self.rate > 0.0 {
             left / self.rate
         } else {
@@ -318,7 +328,7 @@ impl Overdue {
         let mut overdue: Vec<_> = self
             .moving
             .iter()
-            .filter_map(|moving| Some((moving.outlasts(pace)?, moving.clone())))
+            .filter_map(|moving| Some((moving.outlasts(at, pace)?, moving.clone())))
             .collect();
         overdue.sort_by(|a, b| b.0.total_cmp(&a.0));
         // A few at a time, since the others gain from each.
@@ -414,7 +424,7 @@ impl Permit {
             upload,
             size,
             done,
-            tries: self.turn.place.lock().unwrap().tries,
+            spent: self.turn.place.lock().unwrap().spent.as_secs_f64(),
             progress: Default::default(),
             overdue: Notify::new(),
         });
@@ -425,31 +435,32 @@ impl Permit {
         Attempt(Some(Followed {
             budget: budget.clone(),
             moving,
+            speed: None,
         }))
     }
     /// Upload `length` bytes with one call of `send`, or with more as long as
     /// the request is overdue. Each has to `Report` on its body.
-    pub async fn upload<O, E, F>(
+    pub async fn upload<O, E, R, F>(
         &self,
         length: u64,
         send: impl Fn(Report) -> F,
-    ) -> anyhow::Result<Result<O, E>>
+    ) -> anyhow::Result<Result<O, SdkError<E, R>>>
     where
-        F: Future<Output = anyhow::Result<Result<O, E>>>,
+        F: Future<Output = anyhow::Result<Result<O, SdkError<E, R>>>>,
     {
         loop {
             let attempt = self.attempt(true, length, 0);
             tokio::select! {
                 biased;
                 () = attempt.overdue() => {}
-                result = send(attempt.report()) => {
-                    // If it is overdue, its body has just ended in an error.
-                    if !attempt.is_overdue() {
-                        if matches!(result, Ok(Ok(_))) {
-                            attempt.succeeded();
-                        }
+                result = send(attempt.report()) => match result {
+                    // The connection was first to find that it is overdue.
+                    Ok(Err(error)) if attempt.is_cut() && error.raw_response().is_none() => {}
+                    Ok(Ok(_)) => {
+                        attempt.succeeded();
                         return result;
                     }
+                    _ => return result,
                 }
             }
             drop(attempt);
@@ -460,31 +471,29 @@ impl Permit {
     /// again. The others carry on as fast without it, so one fewer will do.
     pub async fn go_again(&self) {
         let turn = &self.turn;
+        if turn.refused() {
+            // By the service, just before it was found overdue.
+            return turn.back_off(Duration::ZERO).await;
+        }
         let in_line = InLine(turn);
         {
             let mut state = turn.budget.state.lock().unwrap();
             let mut place = turn.place.lock().unwrap();
-            place.tries += 1;
-            // Unless the service refused it at the same moment.
-            if place.status == Status::Sent {
-                let now = Instant::now();
-                state.advance(now);
-                state.leave(&place);
-                state.tried(&mut place, None, now);
-                if place.accepted {
-                    state.answered(false, &place, now);
-                }
-                // It took all that time. Its bytes count once they are there.
-                state.finished(now, place.since, Some(0));
-                state.refused += 1;
-                place.status = Status::Refused { early: false };
-                place.shared = None;
-                if state.pressure.is_none() && state.limit > FEW {
-                    state.limit -= 1;
-                }
-                if let Some(control) = &mut state.control {
-                    control.policy.settled = true;
-                }
+            let now = Instant::now();
+            let took = now.saturating_duration_since(place.since);
+            place.spent += took;
+            state.advance(now);
+            state.leave(&place);
+            state.tried(&mut place, None, now);
+            if place.accepted {
+                state.answered(false, &place, now);
+            }
+            state.given_up(now, place.since);
+            state.refused += 1;
+            place.status = Status::Refused { early: false };
+            place.shared = None;
+            if state.pressure.is_none() && state.limit > FEW {
+                state.limit -= 1;
             }
         }
         turn.budget.line_up(turn, true);
@@ -499,11 +508,13 @@ pub(in crate::s3) struct Attempt(Option<Followed>);
 struct Followed {
     budget: Arc<Budget>,
     moving: Arc<Moving>,
+    /// How fast it was, once it has succeeded.
+    speed: Option<f64>,
 }
 impl Drop for Followed {
     fn drop(&mut self) {
         let mut state = self.budget.state.lock().unwrap();
-        state.overdue.remove(&self.moving);
+        state.overdue.ended(&self.moving, self.speed);
     }
 }
 impl Attempt {
@@ -552,15 +563,17 @@ impl Attempt {
         let followed = self.0.as_ref();
         followed.is_some_and(|followed| followed.moving.progress().again)
     }
-    pub fn succeeded(self) {
-        let Some(Followed { budget, moving }) = &self.0 else {
-            return;
-        };
-        let progress = moving.progress();
-        let took = progress.took(Instant::now()).unwrap_or(0.0).max(1e-3);
-        let speed = progress.bytes as f64 / took;
-        drop(progress);
-        budget.state.lock().unwrap().overdue.finish(moving, speed);
+    /// The connection has met the end of an overdue upload's body.
+    fn is_cut(&self) -> bool {
+        let followed = self.0.as_ref();
+        followed.is_some_and(|followed| followed.moving.progress().cut)
+    }
+    pub fn succeeded(mut self) {
+        if let Some(followed) = &mut self.0 {
+            let progress = followed.moving.progress();
+            let took = progress.took(Instant::now()).unwrap_or(0.0).max(1e-3);
+            followed.speed = Some(progress.bytes as f64 / took);
+        }
     }
 }
 
@@ -589,17 +602,19 @@ impl http_body::Body for Reporting {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let frame = Pin::new(&mut self.body).poll_frame(cx);
-        let mut progress = self.moving.progress();
+        let Self { body, moving } = &mut *self;
+        let mut progress = moving.progress();
+        // The connection must not get all of a body that will be sent again.
+        if progress.again {
+            progress.cut = true;
+            return Poll::Ready(Some(Err("the request goes again".into())));
+        }
+        let frame = Pin::new(body).poll_frame(cx);
         match &frame {
-            // The connection could take more than the file has given so far.
+            // It could take more than the file has given so far.
             Poll::Pending => progress.pause(),
             Poll::Ready(Some(Ok(piece))) => {
                 progress.resume();
-                // It must not get all of a body that will be sent again.
-                if progress.again {
-                    return Poll::Ready(Some(Err("the request goes again".into())));
-                }
                 progress.add(piece.data_ref().map_or(0, bytes::Bytes::len));
             }
             Poll::Ready(_) => {}

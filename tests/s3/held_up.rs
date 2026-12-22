@@ -112,7 +112,8 @@ pub(super) fn serve(
         "PUT" => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
-            if stuck(part, gate) {
+            let held = stuck(part, gate);
+            if held {
                 // The connection takes what fits in its buffers.
                 hold(gate);
             }
@@ -122,13 +123,21 @@ pub(super) fn serve(
                 return;
             }
             assert!(body == data((part - 1) * PART, PART), "{target}");
-            let etag = vec![("ETag".into(), format!("\"part-{part}\""))];
+            let held = if held { "-held" } else { "" };
+            let etag = vec![("ETag".into(), format!("\"part-{part}{held}\""))];
             reply(socket, 200, &etag, b"", false);
         }
-        "POST" => xml(
-            socket,
-            "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
-        ),
+        "POST" => {
+            let mut parts = vec![0; headers["content-length"].parse().unwrap()];
+            socket.read_exact(&mut parts).unwrap();
+            let parts = String::from_utf8(parts).unwrap();
+            assert_eq!(parts.matches("<PartNumber>").count(), PARTS, "{parts}");
+            assert!(!parts.contains("-held"), "{parts}");
+            xml(
+                socket,
+                "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
+            )
+        }
         _ => panic!("unexpected request {method} {target}"),
     }
 }

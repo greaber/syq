@@ -338,7 +338,7 @@ async fn the_last_uploads_go_again_only_if_they_were_always_slow() {
         let speed = if i == 0 { 2 * MIB } else { 20 * MIB };
         copy.send(true, 64 * MIB, speed).await;
     }
-    copy.run(2.0).await;
+    copy.run(1.5).await;
     assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
     copy.requests.truncate(2);
     copy.left.store(2 * 64 * MIB, Relaxed);
@@ -372,25 +372,91 @@ async fn long_requests_among_short_ones_stay() {
 }
 
 /// The connection can meet the end of an overdue body before the request does.
+/// What the service answered at that moment, or a file that changed, still
+/// counts.
 #[tokio::test(start_paused = true)]
-async fn the_error_of_an_overdue_body_is_not_the_requests() {
+async fn only_the_end_of_an_overdue_body_makes_an_upload_go_again() {
+    type Sent = anyhow::Result<Result<u32, SdkError<(), ()>>>;
     let copy = Fixture::new(4, 1000 * MIB);
     copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
     let permit = copy.budget.acquire().await;
     let calls = std::cell::Cell::new(0);
-    let result = permit
-        .upload(8 * MIB, |_report| async {
+    let upload = |first: fn() -> Sent| {
+        calls.set(0);
+        let (copy, calls) = (&copy, &calls);
+        permit.upload(8 * MIB, move |report| async move {
             calls.set(calls.get() + 1);
             if calls.get() > 1 {
                 return Ok(Ok(calls.get()));
             }
-            let mut state = copy.budget.state.lock().unwrap();
-            let moving = state.overdue.moving[0].clone();
-            assert!(state.overdue.send_again(&moving, 1.0));
-            Ok(Err("the body ended"))
+            {
+                let mut state = copy.budget.state.lock().unwrap();
+                let moving = state.overdue.moving[0].clone();
+                assert!(state.overdue.send_again(&moving, 1.0));
+            }
+            let mut body = report.on(vec![0; 8 << 20].into()).into_inner();
+            let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+            let frame = http_body::Body::poll_frame(Pin::new(&mut body), &mut cx);
+            assert!(matches!(frame, Poll::Ready(Some(Err(_)))));
+            first()
         })
-        .await;
-    assert_eq!(result.unwrap(), Ok(2));
+    };
+    let result = upload(|| Ok(Err(SdkError::timeout_error("the body ended"))));
+    assert_eq!(result.await.unwrap().unwrap(), 2);
+    let result = upload(|| Ok(Err(SdkError::service_error((), ()))));
+    assert!(result.await.unwrap().unwrap_err().raw_response().is_some());
+    assert_eq!(calls.get(), 1);
+    let result = upload(|| anyhow::bail!("the file changed"));
+    assert!(result.await.is_err() && calls.get() == 1);
+}
+
+/// A service that refuses a request may say how long to wait. That holds even if
+/// the request is found overdue before it is known.
+#[tokio::test(start_paused = true)]
+async fn one_that_was_refused_waits_as_the_service_asked() {
+    let copy = Fixture::new(4, 1000 * MIB);
+    let permit = copy.budget.acquire().await;
+    let refused = async { super::super::attempted(Some(503), Duration::from_secs(5)) };
+    permit.run(refused).await;
+    let started = Instant::now();
+    permit.go_again().await;
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// The service takes one part slowly on any connection. An upload that starts
+/// over then only loses time, so it must not do so too often.
+#[tokio::test(start_paused = true)]
+async fn a_slow_part_does_not_start_over_again_and_again() {
+    let mut copy = Fixture::new(16, 100_000 * MIB);
+    copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+    for i in 0..16 {
+        let speed = if i == 0 { 3 * MIB } else { 20 * MIB };
+        copy.send(true, 64 * MIB, speed).await;
+    }
+    let started = Instant::now();
+    copy.run(0.5).await;
+    copy.requests.truncate(1);
+    copy.left.store(64 * MIB, Relaxed);
+    let last = copy.requests.pop().unwrap();
+    let (mut attempt, mut moved, mut again) = (last.attempt, 3 * MIB / 2, 0);
+    while moved < 64 * MIB {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        attempt.moved((3 * MIB / 100) as usize);
+        moved += 3 * MIB / 100;
+        if attempt.is_overdue() {
+            (again, moved) = (again + 1, 0);
+            drop(attempt);
+            last.permit.go_again().await;
+            attempt = last.permit.attempt(true, 64 * MIB, 0);
+        }
+    }
+    // It takes 21 seconds without that.
+    let took = started.elapsed().as_secs_f64();
+    assert!(again >= 1 && took < 27.0, "{again} {took}");
 }
 
 /// The path slows down for the last request. Other connections are no faster,
@@ -417,7 +483,7 @@ async fn a_request_on_a_slow_path_does_not_go_again_and_again() {
             attempt = last.permit.attempt(false, 64 * MIB, done);
         }
     }
-    // In 8 seconds. It waits twice as long before each.
+    // In 8 seconds. It waits twice as long before each time.
     assert!((1..=5).contains(&again), "{again}");
 }
 
@@ -449,8 +515,6 @@ async fn one_that_goes_again_leaves_its_slot_and_is_first_in_line() {
     assert!(!new.is_finished());
     drop(again);
     new.await.unwrap();
-    // Growth no longer doubles.
-    assert!(budget.gradual());
 }
 
 /// Requests on a crowded path take longer, those that go again included. That
@@ -472,31 +536,32 @@ async fn the_time_of_one_that_goes_again_counts() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     slow.permit.completed(8 * MIB);
     drop(slow);
-    let (responses, work) = {
+    let (responses, completed, work) = {
         let state = copy.budget.state.lock().unwrap();
         let window = &state.control.as_ref().unwrap().window;
-        (window.responses, window.work)
+        (window.responses, window.completed, window.work)
     };
     // Two seconds and one for its attempts, and three for the other request.
     assert!((responses - 6.0).abs() < 0.1, "{responses}");
-    assert_eq!(work, 8 * MIB + 3 * super::super::REQUEST_CREDIT);
+    let credit = super::super::REQUEST_CREDIT;
+    assert_eq!((completed, work), (2, 8 * MIB + 2 * credit));
 }
 
-/// Growth settles once a request is overdue, but the last doubling still has to
-/// pay for itself.
-#[test]
-fn a_doubling_is_judged_as_one_after_growth_has_settled() {
-    let at = |requests: f64, rate: f64| super::super::Sample {
-        in_flight: requests,
-        time: requests / rate,
-        rate,
-    };
-    let mut policy = super::super::Policy::default();
-    assert_eq!(policy.observe(64, 256, at(64.0, 640.0)), 128);
-    policy.settled = true;
-    // A quarter more for twice as many, a few of which went again meanwhile.
-    assert_eq!(policy.observe(125, 256, at(126.0, 800.0)), 125);
-    assert_eq!(policy.observe(122, 256, at(123.0, 800.0)), 80);
+/// It may be the one that a measurement waits for, but it says nothing about how
+/// many requests pay.
+#[tokio::test(start_paused = true)]
+async fn one_that_goes_again_does_not_make_the_limit_grow() {
+    let mut copy = Fixture::new(16, 1000 * MIB);
+    for _ in 0..16 {
+        copy.send(false, 8 * MIB, 8 * MIB).await;
+    }
+    copy.run(1.0).await;
+    let slow = copy.requests.pop().unwrap();
+    for mut request in copy.requests.drain(..) {
+        request.permit.completed(8 * MIB);
+    }
+    slow.permit.go_again().await;
+    assert_eq!(copy.budget.limit(), 15);
 }
 
 /// A wait that is given up, as when the copy fails, leaves the count right.

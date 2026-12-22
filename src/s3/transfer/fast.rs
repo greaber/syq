@@ -901,6 +901,7 @@ impl Engine {
                 Err(e) if e.is::<SlowRead>() && following.is_overdue() => {
                     drop(following);
                     output.flush().await?;
+                    self.check_cancelled()?;
                     // The rest of a range says nothing about whole ones.
                     sample = None;
                     slot.go_again().await;

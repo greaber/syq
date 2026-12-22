@@ -485,8 +485,8 @@ impl Point {
 /// The decisions, apart from the accounting that measures each window.
 #[derive(Debug, Default)]
 pub(super) struct Policy {
-    /// A change has been undone, the service throttled, or a request was
-    /// overdue, so growth no longer doubles.
+    /// A change has been undone or the service throttled, so growth no
+    /// longer doubles.
     settled: bool,
     /// The service asked for fewer requests during this batch.
     throttled: bool,
@@ -511,9 +511,7 @@ impl Policy {
         };
         let step = (limit / 8).max(1);
         if let Some(before) = self.reference.filter(|before| before.limit != limit) {
-            // Growth may have doubled the limit just before it settled.
-            let doubled = limit > before.limit + before.limit / 2;
-            let paying = if self.settled && !self.throttled && !doubled {
+            let paying = if self.settled && !self.throttled {
                 GRADUAL_PAYING
             } else {
                 PAYING
@@ -743,10 +741,19 @@ impl State {
         }
         self.limit = after;
     }
-    /// Account for a slot that is released, whose request was sent at
-    /// `started` and moved `bytes`, and decide once the window allows. `None`
-    /// if there was no request to count.
-    fn finished(&mut self, now: Instant, started: Instant, bytes: Option<u64>) {
+    /// Account for the time of a request sent at `started` that is given up.
+    /// Its bytes count once they are there.
+    fn given_up(&mut self, now: Instant, started: Instant) {
+        let window = self.control.as_mut().map(|control| &mut control.window);
+        if let Some((start, window)) = window.and_then(|window| Some((window.start?, window))) {
+            let took = |from| now.saturating_duration_since(from).as_secs_f64();
+            window.covered += took(started.max(start));
+            window.responses += took(started);
+        }
+    }
+    /// Account for the slot of a request sent at `started`, which `permit`
+    /// releases, and decide once the window allows.
+    fn finished(&mut self, now: Instant, started: Instant, permit: &Permit) {
         if self.pressure.is_some() {
             return;
         }
@@ -762,14 +769,14 @@ impl State {
         window.covered += now
             .saturating_duration_since(started.max(start))
             .as_secs_f64();
-        let Some(bytes) = bytes else {
+        if permit.unused {
             return;
-        };
+        }
         window.completed += 1;
         window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.work = window
             .work
-            .saturating_add(bytes.saturating_add(REQUEST_CREDIT));
+            .saturating_add(permit.bytes.saturating_add(REQUEST_CREDIT));
         let Some((sample, response)) = window.sample(now) else {
             return;
         };
@@ -949,8 +956,8 @@ struct Place {
     early: Option<bool>,
     saved: Duration,
     until: Instant,
-    /// How often it went again because it was overdue.
-    tries: u32,
+    /// How long the attempts took that were overdue.
+    spent: Duration,
     /// Its place within a ceiling shared with another budget, while in flight.
     shared: Option<OwnedSemaphorePermit>,
 }
@@ -1311,7 +1318,7 @@ impl Budget {
                         early: None,
                         saved: Duration::ZERO,
                         until: now,
-                        tries: 0,
+                        spent: Duration::ZERO,
                         shared: None,
                     };
                     state.send(&mut place, now);
@@ -1416,8 +1423,7 @@ impl Budget {
             if place.accepted {
                 state.answered(false, &place, now);
             }
-            let bytes = (!permit.unused).then_some(permit.bytes);
-            state.finished(now, place.since, bytes);
+            state.finished(now, place.since, permit);
         } else {
             // It was refused for the last time.
             state.refused -= 1;
