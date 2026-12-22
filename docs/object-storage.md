@@ -119,6 +119,11 @@ minutes to answer. A transfer that keeps making progress has no time limit.
 If 8 requests in a row still fail, syq stops; rerun the command once the
 service is back.
 
+When a service refuses requests because there are too many (HTTP 429 or 503),
+syq finds how many it accepts, keeps to about that many, and tries a few more
+from time to time. A fixed [request count](tuning.md#s3-copies) doesn't adapt,
+so leave it automatic for a service that does this.
+
 ### Listing large prefixes
 
 Before copying or removing a prefix, for `--prune`, and for `syq find` without

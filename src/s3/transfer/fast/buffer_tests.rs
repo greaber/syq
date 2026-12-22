@@ -92,13 +92,10 @@ fn tight_uploads_budget_the_chunks_held_from_hashing_to_sending() {
     const MIB: u64 = 1 << 20;
     let plan = |available: u64, sizes: &[u64], extra: &[&str]| {
         let (mut engine, _temp) = route_engine("upload", extra);
-        engine.tuning = tuning::Tuning::with_memory(
-            &engine.options,
-            &engine.args,
-            Arc::default(),
-            Arc::default(),
-            || available,
-        );
+        engine.tuning =
+            tuning::Tuning::with_memory(&engine.options, &engine.args, Arc::default(), || {
+                available
+            });
         let workers = engine.object_workers(sizes.iter().copied()).unwrap();
         let budget = engine.tuning.upload_buffer_bytes;
         assert_eq!(
@@ -151,18 +148,22 @@ fn tight_uploads_budget_the_chunks_held_from_hashing_to_sending() {
     );
 }
 
-#[test]
-fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it() {
+/// Fill the request limit, and have the service refuse one of the requests.
+async fn refuse_one(engine: &Engine) {
+    let mut held = Vec::new();
+    for _ in 0..engine.tuning.request_limit() {
+        held.push(engine.tuning.requests.acquire().await);
+    }
+    held[0].run(async { tuning::answered(503, false) }).await;
+}
+
+#[tokio::test]
+async fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it() {
     crate::raise_nofile();
     const MIB: u64 = 1 << 20;
     let (mut engine, _temp) = route_engine("upload", &[]);
-    engine.tuning = tuning::Tuning::with_memory(
-        &engine.options,
-        &engine.args,
-        Arc::default(),
-        Arc::default(),
-        || 224 * MIB,
-    );
+    engine.tuning =
+        tuning::Tuning::with_memory(&engine.options, &engine.args, Arc::default(), || 224 * MIB);
     let files = || std::iter::repeat_n(8 * MIB, 128);
     let all_new = engine
         .batch_workers(files(), |_| Some(Listed::Absent))
@@ -170,8 +171,8 @@ fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it() {
     assert_eq!(all_new.limit(), 8);
     assert_eq!(engine.tuning.request_capacity(), 8);
     assert_eq!(engine.tuning.request_limit(), 8);
-    engine.tuning.requests.throttled();
-    assert_eq!(engine.tuning.request_limit(), 4);
+    refuse_one(&engine).await;
+    assert_eq!(engine.tuning.request_limit(), 7);
 
     // Rechecking a listing of matching sizes takes no upload slots.
     let checks = engine
@@ -193,13 +194,13 @@ fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it() {
         assert_eq!(work.limit(), 8);
         assert_eq!(engine.tuning.request_capacity(), requests);
         assert_eq!(engine.tuning.request_limit(), requests);
-        engine.tuning.requests.throttled();
-        assert_eq!(engine.tuning.request_limit(), requests / 2);
+        refuse_one(&engine).await;
+        assert_eq!(engine.tuning.request_limit(), requests - 1);
     }
 }
 
-#[test]
-fn mixed_uploads_count_only_parts_that_can_run_together() {
+#[tokio::test]
+async fn mixed_uploads_count_only_parts_that_can_run_together() {
     crate::raise_nofile();
     const MIB: u64 = 1 << 20;
     let defaults: &[&str] = &[];
@@ -220,13 +221,10 @@ fn mixed_uploads_count_only_parts_that_can_run_together() {
         (&["--resource-limits=s3-objects=3"][..], 9, absent, 3, 3),
     ] {
         let (mut engine, _temp) = route_engine("upload", flags);
-        engine.tuning = tuning::Tuning::with_memory(
-            &engine.options,
-            &engine.args,
-            Arc::default(),
-            Arc::default(),
-            || 224 * MIB,
-        );
+        engine.tuning =
+            tuning::Tuning::with_memory(&engine.options, &engine.args, Arc::default(), || {
+                224 * MIB
+            });
         let sizes = std::iter::repeat_n(8 * MIB, 192)
             .chain(std::iter::repeat_n(last.min(17) * MIB, 63))
             .chain([last * MIB]);
@@ -236,8 +234,8 @@ fn mixed_uploads_count_only_parts_that_can_run_together() {
         assert_eq!(work.limit(), objects);
         assert_eq!(engine.tuning.request_capacity(), requests);
         assert_eq!(engine.tuning.request_limit(), requests);
-        engine.tuning.requests.throttled();
-        assert_eq!(engine.tuning.request_limit(), requests / 2);
+        refuse_one(&engine).await;
+        assert_eq!(engine.tuning.request_limit(), requests - 1);
     }
 }
 
@@ -246,13 +244,8 @@ async fn pending_listings_leave_room_for_checks_and_uploads_wait_before_reading(
     crate::raise_nofile();
     const MIB: u64 = 1 << 20;
     let (mut engine, _temp) = route_engine("upload", &[]);
-    engine.tuning = tuning::Tuning::with_memory(
-        &engine.options,
-        &engine.args,
-        Arc::default(),
-        Arc::default(),
-        || 224 * MIB,
-    );
+    engine.tuning =
+        tuning::Tuning::with_memory(&engine.options, &engine.args, Arc::default(), || 224 * MIB);
     let checks = engine
         .batch_workers(std::iter::repeat_n(8 * MIB, 128), |_| None)
         .unwrap();
@@ -288,7 +281,6 @@ fn fixed_counts_and_other_routes_skip_the_upload_memory_sample() {
         let budget = tuning::Tuning::with_memory(
             &engine.options,
             &engine.args,
-            Arc::default(),
             Arc::default(),
             || unreachable!(),
         );
@@ -1017,18 +1009,18 @@ async fn whole_object_batches_start_conservatively_and_can_tune_higher() {
     assert!(concurrency.requests.is_none());
 }
 
-#[test]
-fn a_refusal_lowers_the_copy_request_limit_as_it_arrives() {
+#[tokio::test]
+async fn a_refusal_lowers_the_copy_request_limit_as_it_arrives() {
     let engine = planning_engine(&[]);
     engine
         .object_workers(std::iter::repeat_n(64 * 1024 * 1024u64, 4_000))
         .unwrap();
     let before = engine.tuning.request_limit();
     // The client reports the refusal while its request may still retry.
-    engine.outage.throttled();
-    assert_eq!(engine.tuning.request_limit(), before / 2);
+    refuse_one(&engine).await;
+    assert_eq!(engine.tuning.request_limit(), before - 1);
     // A count the user fixed stays.
     let fixed = planning_engine(&["--performance-tuning", "s3-requests=6"]);
-    fixed.outage.throttled();
+    refuse_one(&fixed).await;
     assert_eq!(fixed.tuning.request_limit(), 6);
 }

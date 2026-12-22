@@ -4,7 +4,7 @@
 //! and the same description is authorized and executed, so receivers whose
 //! requests must all be authorized before the source connection closes sign
 //! exactly what is later sent.
-use super::{authorization::Unsigned, client};
+use super::{authorization::Unsigned, client, tuning::Slot};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
@@ -315,6 +315,7 @@ impl Prepared {
     where
         F: Fn() -> A,
         A: Future<Output = Result<P>>,
+        P: Slot,
     {
         self.execute_counted(client, bucket, workers, acquire, || async {}, |_, _| {})
             .await
@@ -336,11 +337,15 @@ impl Prepared {
     where
         F: Fn() -> A,
         A: Future<Output = Result<P>>,
+        P: Slot,
         C: Future<Output = Q>,
+        Q: Slot,
     {
         let Some(Multipart { id, part_size }) = &self.multipart else {
             let mut permit = acquire().await?;
-            copy_object(client, bucket, self.request.clone()).await?;
+            permit
+                .run(copy_object(client, bucket, self.request.clone()))
+                .await?;
             copied(&mut permit, self.size);
             return Ok(());
         };
@@ -357,7 +362,7 @@ impl Prepared {
                         anyhow::ensure!(!failed.load(Relaxed), "another server-copy part failed");
                         let mut permit = acquire().await?;
                         anyhow::ensure!(!failed.load(Relaxed), "another server-copy part failed");
-                        let output = client
+                        let copy = client
                             .upload_part_copy()
                             .bucket(bucket)
                             .key(key)
@@ -368,7 +373,9 @@ impl Prepared {
                             .copy_source_range(format!("bytes={start}-{end}"))
                             .customize()
                             .config_override(super::client::long_response_timeouts())
-                            .send()
+                            .send();
+                        let output = permit
+                            .run(copy)
                             .await
                             .map_err(|error| copy_error(error, true))?;
                         let part = CompletedPart::builder()
@@ -397,8 +404,8 @@ impl Prepared {
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
             parts.sort_by_key(|part| part.part_number());
-            let _permit = acquire().await?;
-            client
+            let permit = acquire().await?;
+            let complete = client
                 .complete_multipart_upload()
                 .bucket(bucket)
                 .key(key)
@@ -417,15 +424,16 @@ impl Prepared {
                 )
                 .customize()
                 .config_override(super::client::long_response_timeouts())
-                .send()
+                .send();
+            permit
+                .run(complete)
                 .await
                 .map_err(|e| client::request_error("S3 server-side copy", e))?;
             Ok(())
         }
         .await;
         if result.is_err() {
-            let _permit = cleanup().await;
-            self.abort(client, bucket).await;
+            cleanup().await.run(self.abort(client, bucket)).await;
         }
         result
     }

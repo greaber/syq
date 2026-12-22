@@ -30,10 +30,19 @@ pub(super) fn delay(attempt: u32, throttled: bool) -> Duration {
     let base = if throttled { 1000u64 } else { 100 };
     let minimum = base.saturating_mul(1 << attempt.min(8)).min(10_000);
     let maximum = (minimum * 2).min(20_000);
+    Duration::from_millis(minimum + random() % (maximum - minimum + 1))
+}
+
+fn random() -> u64 {
     let mut random = [0; 8];
-    // Missing entropy must not prevent recovery; the minimum is still bounded.
+    // Missing entropy must not prevent recovery; every delay has a minimum.
     let _ = getrandom::fill(&mut random);
-    Duration::from_millis(minimum + u64::from_ne_bytes(random) % (maximum - minimum + 1))
+    u64::from_ne_bytes(random)
+}
+
+/// A random number from 0 to 1.
+pub(super) fn jitter() -> f64 {
+    random() as f64 / u64::MAX as f64
 }
 
 pub(super) fn error_delay<E: ProvideErrorMetadata>(

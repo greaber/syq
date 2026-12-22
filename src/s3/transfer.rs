@@ -475,7 +475,7 @@ impl Engine {
             }
             None => None,
         };
-        let tuning = super::tuning::Tuning::new(&options, &args, control, outage.clone());
+        let tuning = super::tuning::Tuning::new(&options, &args, control);
         // The two services' requests count against one ceiling together.
         if let (Some(source), Some(ceiling)) = (
             &source,
@@ -563,6 +563,7 @@ impl Engine {
         part: Option<i32>,
         algorithm: Algorithm,
         checksum: Option<&'a str>,
+        slot: &'a super::tuning::Permit,
     ) -> super::upload_send::Upload<'a> {
         super::upload_send::Upload {
             key,
@@ -572,6 +573,7 @@ impl Engine {
             retries: self.options.retries,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
+            slot: Some(slot),
             cancel: Some((&self.cancelled, &self.cancel_wake)),
         }
     }
@@ -1543,13 +1545,15 @@ impl Engine {
         let desired = source.metadata(None);
         let flags =
             self.args.matching_meta_flags() | source.metadata.map_or(0, |m| m.apply_flags());
-        let _slot = self.tuning.requests.acquire().await;
+        let slot = self.tuning.requests.acquire().await;
         // A metadata-only replacement may leave the ETag unchanged while
         // comparison reads the file. Preserve the current attributes.
         let refreshed;
         let current;
         let (object, head) = if refresh_head {
-            refreshed = client::head_output(&self.client, &self.options.bucket, &source.key, None)
+            let head = client::head_output(&self.client, &self.options.bucket, &source.key, None);
+            refreshed = slot
+                .run(head)
                 .await?
                 .context("destination disappeared during comparison")?;
             current = client::from_head(&source.key, &refreshed)?;
@@ -1605,9 +1609,9 @@ impl Engine {
             fields,
             self.part_size(size),
             self.copy_request_limit(size),
-        )
-        .await?;
-        drop(_slot);
+        );
+        let update = slot.run(update).await?;
+        drop(slot);
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
             size,
@@ -1630,16 +1634,19 @@ impl Engine {
         key: &str,
         ask_checksums: bool,
     ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-        let head = || {
-            client::head_output(
+        let head = || async {
+            let slot = self.tuning.requests.acquire().await;
+            slot.run(client::head_output(
                 &self.client,
                 &self.options.bucket,
                 key,
                 ask_checksums.then_some(&self.checksum_unsupported),
-            )
+            ))
+            .await
         };
         // On an upload-only role, let the first comparison discover whether it
         // can read checksums before a batch of uploads all try the same probe.
+        // The others hold no slot while they wait: the first may need one.
         if ask_checksums && !self.first_upload_checksum_head.initialized() {
             let mut first = None;
             self.first_upload_checksum_head
@@ -1698,7 +1705,6 @@ impl Engine {
                     Listed::Absent => false,
                     Listed::Present(listed_size) => listed_size == source.meta.len,
                 };
-            let _permit = self.tuning.requests.acquire().await;
             self.upload_head(&source.key, ask_checksums).await?
         };
         let existing = head
@@ -2038,7 +2044,7 @@ impl Engine {
         if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
-            self.upload_request(&source.key, None, algorithm, checksum)
+            self.upload_request(&source.key, None, algorithm, checksum, &slot)
                 .send(
                     async {
                         let body = request_payload(payload.as_ref(), &source).await?;
@@ -2167,7 +2173,13 @@ impl Engine {
                             let payload = request_payload(payload.as_ref(), source).await?;
                             let payload = &payload;
                             let output = self
-                                .upload_request(&source.key, Some(number), algorithm, checksum)
+                                .upload_request(
+                                    &source.key,
+                                    Some(number),
+                                    algorithm,
+                                    checksum,
+                                    &slot,
+                                )
                                 .send(
                                     content_md5(payload, offset, length),
                                     |content_md5| async move {
@@ -3132,24 +3144,20 @@ impl Engine {
         };
         let mut initial_slot = None;
         let initial = if get_first {
-            initial_slot = Some(self.tuning.requests.acquire().await);
-            Some(
-                self.client
-                    .get_object()
-                    .bucket(&self.options.bucket)
-                    .key(&job.key)
-                    .set_version_id(
-                        job.source_object
-                            .as_ref()
-                            .and_then(|object| object.version.clone()),
-                    )
-                    .set_range(
-                        (job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)),
-                    )
-                    .send()
-                    .await
-                    .map_err(client::get_error)?,
-            )
+            let slot = initial_slot.insert(self.tuning.requests.acquire().await);
+            let get = self
+                .client
+                .get_object()
+                .bucket(&self.options.bucket)
+                .key(&job.key)
+                .set_version_id(
+                    job.source_object
+                        .as_ref()
+                        .and_then(|object| object.version.clone()),
+                )
+                .set_range((job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)))
+                .send();
+            Some(slot.run(get).await.map_err(client::get_error)?)
         } else {
             None
         };
@@ -3839,8 +3847,13 @@ impl Engine {
             }
             // Fresh ranges validate the ETag, range, and total length.
             if object.version.is_none() && reused_partial {
-                let _slot = self.tuning.requests.acquire().await;
-                let final_object = client::head(&self.client, &self.options.bucket, &object.key)
+                let slot = self.tuning.requests.acquire().await;
+                let final_object = slot
+                    .run(client::head(
+                        &self.client,
+                        &self.options.bucket,
+                        &object.key,
+                    ))
                     .await?
                     .context("source disappeared during download")?;
                 if final_object.etag != object.etag || final_object.size != object.size {
@@ -4227,13 +4240,13 @@ impl Engine {
                 let mut body = match initial.take() {
                     Some(body) => body,
                     None => {
-                        self.get_pinned_body(
+                        slot.run(self.get_pinned_body(
                             object,
                             attempt,
                             &mut answered,
                             &mut retry_delay,
                             &mut unanswerable,
-                        )
+                        ))
                         .await?
                     }
                 };
@@ -4259,7 +4272,8 @@ impl Engine {
                 Err(e)
                     if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
                 {
-                    self.wait_unless_cancelled(
+                    self.back_off(
+                        &slot,
                         retry_delay.unwrap_or_else(|| super::retry::delay(attempt, false)),
                     )
                     .await;
@@ -4490,14 +4504,14 @@ impl Engine {
             let mut retry_delay = None;
             let mut unanswerable = false;
             let result: Result<(u64, String)> = async {
-                let mut body = self
-                    .get_pinned_body(
+                let mut body = slot
+                    .run(self.get_pinned_body(
                         object,
                         attempt,
                         &mut answered,
                         &mut retry_delay,
                         &mut unanswerable,
-                    )
+                    ))
                     .await?;
                 let mut hash = algorithm.hasher();
                 let mut n = 0u64;
@@ -4526,7 +4540,8 @@ impl Engine {
                 Err(e)
                     if attempt < self.options.retries && !unanswerable && !fast::permanent(&e) =>
                 {
-                    self.wait_unless_cancelled(
+                    self.back_off(
+                        &slot,
                         retry_delay.unwrap_or_else(|| super::retry::delay(attempt, false)),
                     )
                     .await;
@@ -5022,13 +5037,8 @@ mod tests {
         let options = args.storage.options.clone().unwrap();
         let outage = Arc::new(crate::s3::outage::Outage::default());
         // Hold the memory budget constant across test hosts.
-        let tuning = crate::s3::tuning::Tuning::with_memory(
-            &options,
-            &args,
-            Arc::default(),
-            outage.clone(),
-            || u64::MAX,
-        );
+        let tuning =
+            crate::s3::tuning::Tuning::with_memory(&options, &args, Arc::default(), || u64::MAX);
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .region(aws_sdk_s3::config::Region::new("us-east-1"))

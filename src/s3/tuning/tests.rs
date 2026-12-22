@@ -1,11 +1,18 @@
 use super::*;
+use futures_util::FutureExt;
 use std::{future::Future, task::Context};
 
-fn new_budget(fixed: Option<usize>, ceiling: Option<usize>) -> (Arc<Budget>, Arc<Outage>) {
-    let outage = Arc::new(Outage::default());
-    let budget = Arc::new(Budget::new(fixed, ceiling));
-    outage.slow_down(&budget);
-    (budget, outage)
+fn new_budget(fixed: Option<usize>, ceiling: Option<usize>) -> Arc<Budget> {
+    Arc::new(Budget::new(fixed, ceiling))
+}
+
+/// Have the service answer `permit`'s request with `status`, as the client's
+/// response interceptor reports it.
+fn answer(permit: &Permit, status: u16) {
+    permit
+        .run(async { answered(status, false) })
+        .now_or_never()
+        .unwrap();
 }
 
 /// A window with `in_flight` requests on average, which spent `time` seconds
@@ -65,7 +72,7 @@ fn gradual_steps_keep_a_modest_gain_unless_the_service_throttled() {
     assert_eq!(policy.observe(32, 256, at(32.0, 320.0)), 36);
 
     // After a refusal, a similar gain no longer justifies a full step.
-    assert_eq!(policy.throttled(36), 18);
+    policy.refused();
     assert_eq!(policy.observe(18, 256, at(18.0, 180.0)), 20);
     assert_eq!(policy.observe(20, 256, at(20.0, 186.0)), 20);
     assert_eq!(policy.observe(20, 256, at(20.0, 186.0)), 19);
@@ -108,16 +115,15 @@ fn a_slower_service_does_not_lower_a_judged_limit() {
 }
 
 #[test]
-fn throttling_halves_and_ends_doubling() {
+fn a_refusal_ends_doubling() {
     let mut policy = Policy::default();
-    assert_eq!(policy.throttled(100), 50);
-    assert_eq!(policy.throttled(1), 1);
+    policy.refused();
     assert_eq!(policy.observe(50, 4096, sample(50.0, 0.1)), 56);
 }
 
 #[test]
 fn each_batch_starts_where_planning_chose_within_its_ceiling() {
-    let (budget, _) = new_budget(None, None);
+    let budget = new_budget(None, None);
     assert_eq!(budget.limit(), INITIAL_REQUESTS);
     assert_eq!(budget.capacity(), DEFAULT_CEILING);
     budget.configure(INITIAL_REQUESTS, 4096, false);
@@ -134,24 +140,25 @@ fn each_batch_starts_where_planning_chose_within_its_ceiling() {
     assert_eq!(budget.limit(), 1);
 
     // A ceiling the user set bounds every batch.
-    let (capped, _) = new_budget(None, Some(16));
+    let capped = new_budget(None, Some(16));
     capped.configure(4096, 4096, false);
     assert_eq!((capped.limit(), capped.capacity()), (16, 16));
     capped.configure(INITIAL_REQUESTS, 4, false);
     assert_eq!((capped.limit(), capped.capacity()), (4, 4));
 
     // A count the user fixed stays.
-    let (fixed, _) = new_budget(Some(6), None);
+    let fixed = new_budget(Some(6), None);
     fixed.configure(4096, 4096, false);
     assert_eq!((fixed.limit(), fixed.capacity()), (6, 6));
 }
 
-#[test]
-fn refusals_before_a_batch_do_not_cut_it() {
-    let (budget, outage) = new_budget(None, None);
-    // Listing or discovery refusals arrive before transfers are configured.
-    outage.throttled();
-    outage.throttled();
+#[tokio::test(start_paused = true)]
+async fn refusals_before_a_batch_do_not_cut_it() {
+    let budget = new_budget(None, None);
+    // Checks of the last batch, or before this one, were refused.
+    let held = [budget.acquire().await, budget.acquire().await];
+    held.iter().for_each(|permit| answer(permit, 503));
+    assert!(budget.limit() < INITIAL_REQUESTS);
     budget.configure(INITIAL_REQUESTS, 64, false);
     assert_eq!(budget.limit(), INITIAL_REQUESTS);
 }
@@ -165,7 +172,7 @@ fn poll_permit(budget: &Arc<Budget>, cx: &mut Context<'_>) -> Permit {
 
 #[tokio::test(start_paused = true)]
 async fn idle_time_before_the_first_request_is_not_measured() {
-    let (budget, _) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 4096, false);
     // Planning, listing or preparation take a while before any request.
     tokio::time::advance(Duration::from_secs(10)).await;
@@ -188,151 +195,485 @@ async fn idle_time_before_the_first_request_is_not_measured() {
     assert_eq!(budget.limit(), 64);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_burst_of_refusals_halves_once_until_the_requests_before_it_drain() {
-    let (budget, outage) = new_budget(None, None);
-    budget.configure(INITIAL_REQUESTS, 4096, false);
-    let mut limits = budget.subscribe();
-    let waker = futures_util::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    let mut held: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
-    tokio::time::advance(Duration::from_millis(10)).await;
-    // The refusal halves the limit as it arrives, while every request,
-    // including the refused one being retried, still holds its permit, and
-    // admission sees the new limit at once.
-    outage.throttled();
-    assert_eq!(budget.limit(), 16);
-    assert!(limits.has_changed().unwrap());
-    assert_eq!(*limits.borrow_and_update(), 16);
-    // Responses to requests sent before the halving still ask the client
-    // to slow down, also once no more are in flight than it allows; the
-    // halving already answered them.
-    while !held.is_empty() {
-        outage.throttled();
-        held.pop();
-        assert_eq!(budget.limit(), 16);
-    }
-    // Once they have drained, the service refusing requests sent at the
-    // new limit asks for fewer still.
-    let held: Vec<_> = (0..16).map(|_| poll_permit(&budget, &mut cx)).collect();
-    tokio::time::advance(Duration::from_millis(10)).await;
-    outage.throttled();
-    assert_eq!(budget.limit(), 8);
-    drop(held);
+/// Back `permit`'s request off for `delay` in a task that then returns it.
+fn back_off(permit: Permit, delay: Duration) -> tokio::task::JoinHandle<Permit> {
+    tokio::spawn(async move {
+        permit.back_off(delay).await;
+        permit
+    })
 }
-
-#[tokio::test(start_paused = true)]
-async fn simultaneous_refusals_of_a_few_requests_halve_once() {
-    let (budget, outage) = new_budget(None, None);
-    budget.configure(256, 4096, false);
-    let waker = futures_util::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    // Far fewer requests are in flight than the limit allows, and all of
-    // them are refused at once: one halving answers them all.
-    let held: Vec<_> = (0..4).map(|_| poll_permit(&budget, &mut cx)).collect();
-    tokio::time::advance(Duration::from_millis(10)).await;
+async fn settle() {
     for _ in 0..4 {
-        outage.throttled();
+        tokio::task::yield_now().await;
     }
-    assert_eq!(budget.limit(), 128);
-    drop(held);
-    let held = poll_permit(&budget, &mut cx);
-    outage.throttled();
-    assert_eq!(budget.limit(), 64);
-    drop(held);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refusal_right_after_a_step_down_halves_at_once() {
-    let (budget, outage) = new_budget(None, None);
-    budget.configure(64, 4096, false);
-    let waker = futures_util::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    let held: Vec<_> = (0..64).map(|_| poll_permit(&budget, &mut cx)).collect();
-    // A measurement steps the limit down while more requests are in flight
-    // than it now allows. The service refusing one of them asks for fewer
-    // than that step chose.
-    budget.set_limit(41);
-    tokio::time::advance(Duration::from_millis(10)).await;
-    outage.throttled();
-    assert_eq!(budget.limit(), 20);
-    drop(held);
+async fn an_accepted_request_hands_its_slot_to_one_refused_before_any_new_one() {
+    let budget = new_budget(None, None);
+    budget.configure(4, 4096, false);
+    let mut permits = Vec::new();
+    for _ in 0..4 {
+        permits.push(budget.acquire().await);
+    }
+    // The service accepts one of four.
+    let accepted = permits.pop().unwrap();
+    let refused: Vec<_> = permits
+        .into_iter()
+        .map(|permit| {
+            answer(&permit, 503);
+            back_off(permit, Duration::from_secs(8))
+        })
+        .collect();
+    assert_eq!(budget.limit(), 1);
+    let new = tokio::spawn({
+        let budget = budget.clone();
+        async move { budget.acquire().await }
+    });
+    settle().await;
+    assert!(refused.iter().all(|request| !request.is_finished()));
+    // Objects in progress may have the refused requests besides new ones.
+    assert_eq!(budget.room(), 4);
+    let start = Instant::now();
+    answer(&accepted, 200);
+    drop(accepted);
+    settle().await;
+    // Its slot goes to the one refused first.
+    let finished: Vec<_> = refused
+        .iter()
+        .map(|request| request.is_finished())
+        .collect();
+    assert_eq!(finished, [true, false, false]);
+    assert!(!new.is_finished());
+    for request in refused {
+        let permit = request.await.unwrap();
+        answer(&permit, 200);
+    }
+    settle().await;
+    assert!(new.is_finished());
+    assert_eq!(start.elapsed(), Duration::ZERO, "nobody slept");
+    drop(new.await.unwrap());
+    let state = budget.state.lock().unwrap();
+    assert_eq!((state.active, state.refused, state.new), (0, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refusal_as_a_window_opens_still_counts() {
-    let (budget, outage) = new_budget(None, None);
-    budget.configure(INITIAL_REQUESTS, 4096, false);
-    let waker = futures_util::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    let mut held: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
-    tokio::time::advance(Duration::from_millis(10)).await;
-    outage.throttled();
-    assert_eq!(budget.limit(), 16);
-    // The requests from before the halving drain, and requests admitted
-    // after it are refused just as the next window opens.
-    held.clear();
-    held.extend((0..16).map(|_| poll_permit(&budget, &mut cx)));
-    tokio::time::advance(Duration::from_millis(10)).await;
-    outage.throttled();
-    assert_eq!(budget.limit(), 8);
-    drop(held);
+async fn without_an_acceptance_requests_keep_their_backoffs() {
+    // Three files while the service is briefly down: their limit is far
+    // above three, but sending them again at once would only use up their
+    // retries.
+    let budget = new_budget(None, None);
+    budget.configure(256, 4096, false);
+    let mut permits = Vec::new();
+    for seconds in [1, 2, 3] {
+        permits.push((seconds, budget.acquire().await));
+    }
+    let start = Instant::now();
+    let mut requests = Vec::new();
+    for (seconds, permit) in permits {
+        answer(&permit, 503);
+        requests.push((seconds, back_off(permit, Duration::from_secs(seconds))));
+    }
+    let mut requests = requests.into_iter();
+    let (_, first) = requests.next().unwrap();
+    let first = first.await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+    // Once the service accepts one, the others need not wait any longer.
+    answer(&first, 200);
+    drop(first);
+    for (_, request) in requests {
+        let permit = request.await.unwrap();
+        answer(&permit, 200);
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_request_hung_since_a_halving_does_not_hold_back_the_next() {
-    let (budget, outage) = new_budget(None, None);
-    budget.configure(INITIAL_REQUESTS, 4096, false);
-    let waker = futures_util::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    let mut held: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
-    outage.throttled();
-    assert_eq!(budget.limit(), 16);
-    // One request from before the halving stays in flight. Refusals soon
-    // after it may be its own retries, which the halving answered,
-    held.truncate(1);
-    held.extend((0..15).map(|_| poll_permit(&budget, &mut cx)));
-    tokio::time::advance(Duration::from_secs(1)).await;
-    outage.throttled();
-    assert_eq!(budget.limit(), 16);
-    // but it cannot hold back the next halving for good.
-    tokio::time::advance(UNCOVERED_WAIT).await;
-    outage.throttled();
-    assert_eq!(budget.limit(), 8);
-    drop(held);
+async fn a_request_refused_time_and_again_waits_out_its_backoffs() {
+    let budget = new_budget(None, None);
+    budget.configure(8, 4096, false);
+    let mut unlucky = budget.acquire().await;
+    // The service accepts plenty of others.
+    let mut others = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let budget = budget.clone();
+        others.spawn(async move {
+            loop {
+                let other = budget.acquire().await;
+                tokio::time::sleep(ROUND_TRIP).await;
+                answer(&other, 200);
+            }
+        });
+    }
+    for refusal in 1..=EARLY_TURNS + 1 {
+        tokio::time::sleep(ROUND_TRIP).await;
+        answer(&unlucky, 503);
+        let start = Instant::now();
+        unlucky = back_off(unlucky, Duration::from_secs(5)).await.unwrap();
+        let early = start.elapsed() < Duration::from_secs(1);
+        assert_eq!(early, refusal <= EARLY_TURNS, "refusal {refusal}");
+        assert!(start.elapsed() < Duration::from_secs(6));
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn throttling_after_growth_halves_while_older_requests_drain() {
-    let (budget, outage) = new_budget(None, None);
-    budget.configure(INITIAL_REQUESTS, 4096, false);
-    let waker = futures_util::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    let mut old: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
-    tokio::time::advance(Duration::from_millis(100)).await;
-    old.drain(..16);
-    old.extend((0..16).map(|_| poll_permit(&budget, &mut cx)));
-    tokio::time::advance(Duration::from_millis(100)).await;
-    old.drain(..16);
-    assert_eq!(budget.limit(), 64);
-    // Sixteen requests admitted at 32 are still in flight, enough to keep
-    // the next window from starting, when requests admitted at 64 are
-    // refused: the growth went too far, and halving must not wait for them.
-    let mut new: Vec<_> = (0..32).map(|_| poll_permit(&budget, &mut cx)).collect();
-    tokio::time::advance(Duration::from_millis(10)).await;
-    outage.throttled();
-    new.pop();
-    assert_eq!(budget.limit(), 32);
-    // More complaints from requests sent before the halving are answered.
-    outage.throttled();
-    new.pop();
-    assert_eq!(budget.limit(), 32);
-    drop((old, new));
+async fn a_service_that_names_the_time_to_wait_is_obeyed() {
+    let budget = new_budget(None, None);
+    budget.configure(2, 4096, false);
+    let (hinted, accepted) = (budget.acquire().await, budget.acquire().await);
+    let start = Instant::now();
+    hinted.run(async { answered(429, true) }).await;
+    let hinted = back_off(hinted, Duration::from_secs(2));
+    answer(&accepted, 200);
+    drop(accepted);
+    // New requests go on meanwhile.
+    for _ in 0..16 {
+        let new = budget.acquire().await;
+        answer(&new, 200);
+        drop(new);
+        settle().await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(!hinted.is_finished());
+    drop(hinted.await.unwrap());
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_that_give_up_leave_the_line_and_their_slot() {
+    let budget = new_budget(None, None);
+    budget.configure(2, 4096, false);
+    let (first, second) = (budget.acquire().await, budget.acquire().await);
+    let accepted = second;
+    answer(&first, 503);
+    let refused = back_off(first, Duration::from_secs(9));
+    let new: Vec<_> = (0..2)
+        .map(|_| {
+            let budget = budget.clone();
+            tokio::spawn(async move { budget.acquire().await })
+        })
+        .collect();
+    settle().await;
+    // The copy of one object ends while its request waits, and that of
+    // another while it waits for its first slot.
+    refused.abort();
+    let mut new = new.into_iter();
+    new.next().unwrap().abort();
+    settle().await;
+    {
+        let state = budget.state.lock().unwrap();
+        assert_eq!((state.active, state.refused, state.new), (1, 0, 1));
+        assert!(state.due.is_empty() && state.early.is_empty());
+    }
+    answer(&accepted, 200);
+    drop(accepted);
+    drop(new.next().unwrap().await.unwrap());
+    // A request that is out of retries does not wait at all.
+    let last = budget.acquire().await;
+    answer(&last, 503);
+    drop(last);
+    let state = budget.state.lock().unwrap();
+    assert_eq!((state.active, state.refused, state.new), (0, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn errors_other_than_refusals_keep_their_slot() {
+    let budget = new_budget(None, None);
+    budget.configure(4, 4096, false);
+    let permit = budget.acquire().await;
+    answer(&permit, 500);
+    let start = Instant::now();
+    permit.back_off(Duration::from_millis(100)).await;
+    assert_eq!(start.elapsed(), Duration::from_millis(100));
+    assert_eq!(budget.limit(), 4);
+    assert_eq!(budget.state.lock().unwrap().active, 1);
+}
+
+/// Two services' clients share a ceiling. Refused requests of one would
+/// otherwise hold all of it while they wait for a slot that a new request
+/// of the same client holds, waiting for the ceiling.
+#[tokio::test(start_paused = true)]
+async fn refused_requests_leave_a_shared_ceiling_to_others() {
+    let shared = Arc::new(tokio::sync::Semaphore::new(2));
+    let (a, b) = (new_budget(None, Some(2)), new_budget(None, Some(2)));
+    a.share(shared.clone());
+    b.share(shared.clone());
+    let refused: Vec<_> = [a.acquire().await, a.acquire().await]
+        .into_iter()
+        .map(|permit| {
+            answer(&permit, 503);
+            back_off(permit, Duration::from_secs(1))
+        })
+        .collect();
+    settle().await;
+    let others = [b.acquire().await, b.acquire().await];
+    assert_eq!(shared.available_permits(), 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop(others);
+    for request in refused {
+        let permit = request.await.unwrap();
+        answer(&permit, 200);
+    }
+    assert_eq!(shared.available_permits(), 2);
+}
+
+/// Refuses requests by one kind of limit.
+#[derive(Clone, Copy)]
+enum Limit {
+    None,
+    AtOnce(usize),
+    /// Per second, after a burst.
+    Rate(f64, f64),
+    /// All while there were more in the last second, refused ones included.
+    Counted(f64),
+    /// One in so many, whatever the client does.
+    OneIn(usize),
+    /// Everything until a time in seconds.
+    DownUntil(f64),
+}
+struct Limiter {
+    limit: Limit,
+    start: Instant,
+    busy: usize,
+    tokens: f64,
+    last: Instant,
+    seen: usize,
+    recent: VecDeque<Instant>,
+}
+impl Limiter {
+    fn accepts(&mut self) -> bool {
+        let now = Instant::now();
+        self.seen += 1;
+        match self.limit {
+            Limit::None => true,
+            Limit::AtOnce(most) => self.busy < most,
+            Limit::Rate(rate, burst) => {
+                let passed = (now - self.last).as_secs_f64();
+                self.last = now;
+                self.tokens = (self.tokens + passed * rate).min(burst);
+                let accepts = self.tokens >= 1.0;
+                self.tokens -= f64::from(u8::from(accepts));
+                accepts
+            }
+            Limit::Counted(most) => {
+                self.recent.push_back(now);
+                while self
+                    .recent
+                    .front()
+                    .is_some_and(|at| *at + Duration::from_secs(1) < now)
+                {
+                    self.recent.pop_front();
+                }
+                self.recent.len() as f64 <= most
+            }
+            Limit::OneIn(count) => !self.seen.is_multiple_of(count),
+            Limit::DownUntil(seconds) => (now - self.start).as_secs_f64() >= seconds,
+        }
+    }
+}
+#[derive(Debug)]
+struct Copied {
+    /// When the last file was copied, and all but one in fifty.
+    seconds: f64,
+    most: f64,
+    refused: usize,
+    failed: usize,
+    most_attempts: u32,
+}
+/// Copy `files` small files that take `took` each once accepted, starting at
+/// `limit` requests, with the SDK's backoffs for up to ten retries.
+async fn copy(files: usize, limit: usize, took: Duration, service: Limit) -> Copied {
+    let budget = new_budget(None, None);
+    budget.configure(limit, 4096, true);
+    let start = Instant::now();
+    let limiter = Arc::new(Mutex::new(Limiter {
+        limit: service,
+        start,
+        busy: 0,
+        tokens: if let Limit::Rate(_, burst) = service {
+            burst
+        } else {
+            0.0
+        },
+        last: start,
+        seen: 0,
+        recent: VecDeque::new(),
+    }));
+    let mut tasks = tokio::task::JoinSet::new();
+    for file in 0..files {
+        let (budget, limiter) = (budget.clone(), limiter.clone());
+        tasks.spawn(async move {
+            let mut permit = budget.acquire().await;
+            for attempt in 0..=10u32 {
+                let accepted = {
+                    let mut limiter = limiter.lock().unwrap();
+                    let accepted = limiter.accepts();
+                    limiter.busy += usize::from(accepted);
+                    accepted
+                };
+                let round_trip = Duration::from_millis(25);
+                tokio::time::sleep(if accepted { took } else { round_trip }).await;
+                if accepted {
+                    limiter.lock().unwrap().busy -= 1;
+                    answer(&permit, 200);
+                    permit.completed(4096);
+                    return (attempt, true, start.elapsed().as_secs_f64());
+                }
+                answer(&permit, 503);
+                if attempt < 10 {
+                    // As random as it needs to be, and the same in each run.
+                    let part = ((file * 7919 + attempt as usize * 104_729) % 1000) as f64 / 1000.0;
+                    let most = f64::from(1 << attempt).min(20.0);
+                    permit.back_off(Duration::from_secs_f64(part * most)).await;
+                }
+            }
+            (10, false, start.elapsed().as_secs_f64())
+        });
+    }
+    let (mut refused, mut failed, mut most_attempts) = (0, 0, 0);
+    let mut times = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        let (retries, copied, time) = result.unwrap();
+        times.push(time);
+        refused += retries as usize + usize::from(!copied);
+        failed += usize::from(!copied);
+        most_attempts = most_attempts.max(retries + 1);
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    let state = budget.state.lock().unwrap();
+    assert_eq!((state.active, state.refused, state.new), (0, 0, 0));
+    times.sort_by(f64::total_cmp);
+    let copied = Copied {
+        seconds,
+        most: times[files - 1 - files / 50],
+        refused,
+        failed,
+        most_attempts,
+    };
+    eprintln!("{files} files: {copied:?}");
+    copied
+}
+const ROUND_TRIP: Duration = Duration::from_millis(25);
+
+/// The backoffs of a few unlucky requests used to outlast the rest of the
+/// copy several times over.
+#[tokio::test(start_paused = true)]
+async fn copies_take_about_as_long_as_the_services_limit_allows() {
+    for (files, service, best) in [
+        (100, Limit::AtOnce(32), 0.1),
+        (512, Limit::AtOnce(32), 0.4),
+        (4096, Limit::AtOnce(32), 3.2),
+        (2048, Limit::AtOnce(8), 6.4),
+        (100, Limit::AtOnce(1), 2.5),
+        (4096, Limit::Rate(1200.0, 48.0), 3.4),
+        (1000, Limit::Rate(100.0, 10.0), 9.9),
+    ] {
+        let copied = copy(files, 256, ROUND_TRIP, service).await;
+        assert_eq!(copied.failed, 0);
+        assert!(copied.most < 1.25 * best + 0.3, "{copied:?}, best {best}");
+        // An unlucky file may wait out a backoff of its own at the end.
+        assert!(copied.seconds < 1.25 * best + 20.0, "{copied:?}");
+        // The start sends 256 at once. After it, few are refused.
+        assert!(copied.refused < 256 + files / 4, "{copied:?}");
+    }
+}
+
+/// One request after another is more than this service accepts.
+#[tokio::test(start_paused = true)]
+async fn a_low_rate_is_met_with_a_pause_after_each_request() {
+    let copied = copy(300, 256, ROUND_TRIP, Limit::Rate(10.0, 20.0)).await;
+    assert_eq!(copied.failed, 0);
+    // The best is 28 s.
+    assert!(copied.most < 35.0, "{copied:?}");
+    assert!(copied.seconds < 35.0 + 20.0, "{copied:?}");
+    // The first 236 are refused at once.
+    assert!(copied.refused < 236 + 300, "{copied:?}");
+}
+
+/// A limiter that counts refused requests too accepts nothing while too many
+/// arrive. Trying to grow past it time and again would fail requests.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_counts_refused_requests_is_not_pressed() {
+    let copied = copy(12_000, 256, ROUND_TRIP, Limit::Counted(750.0)).await;
+    assert_eq!(copied.failed, 0);
+    // The best is 16 s. Finding the limit costs a second or so each time.
+    assert!(copied.seconds < 30.0, "{copied:?}");
+    assert!(copied.refused < 2000, "{copied:?}");
+}
+
+/// Refusals now and then, whatever the client does, once kept halving the
+/// limit down to one request at a time.
+#[tokio::test(start_paused = true)]
+async fn scattered_refusals_do_not_slow_a_copy_down() {
+    let healthy = copy(12_000, 256, ROUND_TRIP, Limit::None).await;
+    for count in [100, 50, 20] {
+        let copied = copy(12_000, 256, ROUND_TRIP, Limit::OneIn(count)).await;
+        assert_eq!(copied.failed, 0);
+        assert!(copied.seconds < 3.0 * healthy.seconds, "{copied:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn copies_outlast_an_outage_and_give_up_on_a_lasting_one() {
+    for files in [1, 5, 2000] {
+        let copied = copy(files, 256, ROUND_TRIP, Limit::DownUntil(0.5)).await;
+        assert_eq!(copied.failed, 0);
+        assert!(copied.seconds < 3.0, "{copied:?}");
+        assert!(copied.most_attempts <= 5, "{copied:?}");
+    }
+    // Ten retries take 65 s on average on their own.
+    let copied = copy(64, 256, ROUND_TRIP, Limit::DownUntil(f64::MAX)).await;
+    assert_eq!((copied.failed, copied.most_attempts), (64, 11));
+    assert!((60.0..140.0).contains(&copied.seconds), "{copied:?}");
+}
+
+/// Answers to requests that take long say nothing for a long time. After an
+/// outage, requests not refused soon count as accepted.
+#[tokio::test(start_paused = true)]
+async fn long_requests_do_not_hold_the_limit_down_after_an_outage() {
+    let long = Duration::from_secs(60);
+    let copied = copy(64, 64, long, Limit::DownUntil(0.5)).await;
+    assert_eq!(copied.failed, 0);
+    // One after another, or doubling once per minute, would take far longer.
+    assert!(copied.seconds < 60.0 + 20.0, "{copied:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_last_attempt_waits_while_a_refusal_is_likely() {
+    let budget = Arc::new({
+        let mut budget = Budget::new(None, None);
+        budget.retries = 1;
+        budget
+    });
+    budget.configure(4, 64, false);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(budget.acquire().await);
+    }
+    let refused = held.pop().unwrap();
+    answer(&refused, 503);
+    let refused = back_off(refused, Duration::from_secs(9));
+    let new = tokio::spawn({
+        let budget = budget.clone();
+        async move { budget.acquire().await }
+    });
+    settle().await;
+    // The service has just refused one. A new request can be refused again.
+    let accepted = held.pop().unwrap();
+    answer(&accepted, 200);
+    drop(accepted);
+    settle().await;
+    assert!(new.is_finished());
+    assert!(!refused.is_finished());
+    // With nobody else in line, there is no reason to wait.
+    drop(new.await.unwrap());
+    settle().await;
+    assert!(refused.is_finished());
 }
 
 #[tokio::test(start_paused = true)]
 async fn growth_wakes_every_waiting_request_it_admits() {
-    let (budget, _) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 4096, false);
     let admitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let waker = futures_util::task::noop_waker();
@@ -381,7 +722,7 @@ fn releasing_one_slot_wakes_only_one_queued_request() {
     let wakes = Arc::new(Wakes(std::sync::atomic::AtomicUsize::new(0)));
     let waker = std::task::Waker::from(wakes.clone());
     let mut cx = Context::from_waker(&waker);
-    let (budget, _) = new_budget(Some(1), None);
+    let budget = new_budget(Some(1), None);
     let held = poll_permit(&budget, &mut cx);
     let mut waiting: Vec<_> = (0..64).map(|_| Box::pin(budget.acquire())).collect();
     for request in &mut waiting {
@@ -393,7 +734,7 @@ fn releasing_one_slot_wakes_only_one_queued_request() {
 
 #[test]
 fn cancelled_notified_request_passes_the_free_slot_to_another_waiter() {
-    let (budget, _) = new_budget(Some(1), None);
+    let budget = new_budget(Some(1), None);
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     let held = poll_permit(&budget, &mut cx);
@@ -435,15 +776,15 @@ impl Service {
             throttle_above: None,
         }
     }
-    /// Answer a request while `active()` requests are in flight, in slices
-    /// so that the path's bandwidth is shared as their number changes.
-    async fn respond(&self, outage: &Outage, active: impl Fn() -> usize) {
-        if self.throttle_above.is_some_and(|above| active() > above) {
-            outage.throttled();
-            // The retry follows the refusal.
-            tokio::time::sleep(2 * self.rtt).await;
+    /// Answer `permit`'s request while `active()` requests are in flight, in
+    /// slices so that the path's bandwidth is shared as their number changes.
+    async fn respond(&self, permit: &Permit, active: impl Fn() -> usize) {
+        while self.throttle_above.is_some_and(|above| active() > above) {
+            answer(permit, 503);
+            permit.back_off(2 * self.rtt).await;
         }
         tokio::time::sleep(self.rtt).await;
+        answer(permit, 200);
         const SLICES: u32 = 8;
         for _ in 0..SLICES {
             let rate = match (self.per_request, self.bandwidth) {
@@ -486,7 +827,6 @@ impl Run {
 /// the service at the given time.
 async fn simulate(
     budget: &Arc<Budget>,
-    outage: &Arc<Outage>,
     service: Service,
     demand: usize,
     seconds: u64,
@@ -497,18 +837,13 @@ async fn simulate(
     let end = Instant::now() + Duration::from_secs(seconds);
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..demand {
-        let (budget, outage, service, done) = (
-            budget.clone(),
-            outage.clone(),
-            service.clone(),
-            done.clone(),
-        );
+        let (budget, service, done) = (budget.clone(), service.clone(), done.clone());
         tasks.spawn(async move {
             while Instant::now() < end {
                 let mut permit = budget.acquire().await;
                 let service = *service.lock().unwrap();
                 service
-                    .respond(&outage, || budget.state.lock().unwrap().active)
+                    .respond(&permit, || budget.state.lock().unwrap().active)
                     .await;
                 permit.completed(service.bytes);
                 done.fetch_add(service.bytes, Relaxed);
@@ -552,17 +887,9 @@ async fn simulate(
 
 #[tokio::test(start_paused = true)]
 async fn far_small_objects_ramp_up_smoothly_from_a_small_start() {
-    let (budget, outage) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 4096, false);
-    let run = simulate(
-        &budget,
-        &outage,
-        Service::far_small_objects(),
-        8192,
-        6,
-        None,
-    )
-    .await;
+    let run = simulate(&budget, Service::far_small_objects(), 8192, 6, None).await;
     // No jump of more than a doubling, and never past the ceiling.
     for pair in run.limits.windows(2) {
         assert!(pair[1] <= pair[0] * 2, "{pair:?}");
@@ -577,17 +904,9 @@ async fn far_small_objects_ramp_up_smoothly_from_a_small_start() {
 
 #[tokio::test(start_paused = true)]
 async fn a_gradual_start_grows_by_eighths_and_still_reaches_the_ceiling() {
-    let (budget, outage) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(256, 4096, true);
-    let run = simulate(
-        &budget,
-        &outage,
-        Service::far_small_objects(),
-        8192,
-        12,
-        None,
-    )
-    .await;
+    let run = simulate(&budget, Service::far_small_objects(), 8192, 12, None).await;
     assert_eq!(run.at(0.0), 256);
     for pair in run.limits.windows(2) {
         assert!(pair[1] <= pair[0] + pair[0] / 8, "{pair:?}");
@@ -607,9 +926,9 @@ async fn requests_stop_growing_where_the_path_saturates() {
         bandwidth: Some(2048.0 * mib),
         throttle_above: None,
     };
-    let (budget, outage) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 256, false);
-    let run = simulate(&budget, &outage, service, 512, 20, None).await;
+    let run = simulate(&budget, service, 512, 20, None).await;
     // The limit overshoots by at most one doubling, then keeps within a
     // few steps of what the path needs, as it probes for changes,
     assert!(run.peak <= 64, "{}", run.peak);
@@ -639,9 +958,9 @@ async fn gradual_steps_follow_more_bandwidth_on_a_long_round_trip() {
         bandwidth: Some(512.0 * mib),
         ..service
     };
-    let (budget, outage) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 256, false);
-    let run = simulate(&budget, &outage, service, 256, 60, Some((20.0, faster))).await;
+    let run = simulate(&budget, service, 256, 60, Some((20.0, faster))).await;
     // Each extra request saves only a little waiting once the path is busy.
     // Keep enough in flight to use most of the path, even as it speeds up.
     for (from, to, capacity) in [(10.0, 20.0, 128.0), (40.0, 60.0, 512.0)] {
@@ -660,31 +979,21 @@ async fn throttling_backs_off_and_growth_resumes_once_it_stops() {
         throttle_above: Some(100),
         ..unthrottled
     };
-    let (budget, outage) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 4096, false);
-    let run = simulate(
-        &budget,
-        &outage,
-        throttled,
-        8192,
-        14,
-        Some((7.0, unthrottled)),
-    )
-    .await;
-    // The service lets 100 requests through. Each time more are in flight
-    // the limit halves as the refusal arrives, then grows by an eighth at a
-    // time.
+    let run = simulate(&budget, throttled, 8192, 14, Some((7.0, unthrottled))).await;
+    // The service lets 100 requests through. The limit settles there and
+    // tries for more now and then.
     let throttling = run.between(1.0, 7.0);
     assert!(
-        throttling.iter().all(|limit| *limit <= 101 + 101 / 8),
+        throttling.iter().all(|limit| (75..=125).contains(limit)),
         "{throttling:?}"
     );
     let average = throttling.iter().sum::<usize>() / throttling.len();
-    assert!((50..=110).contains(&average), "{average}");
-    assert!(outage.throttled_responses() > 0);
-    // Without throttling, growth resumes: by an eighth at a time, no
-    // longer doubling.
-    let after = run.between(7.0, 14.0);
+    assert!((95..=110).contains(&average), "{average}");
+    // Without throttling, growth resumes, by an eighth at a time once the
+    // limit is back where it was before.
+    let after = run.between(8.0, 14.0);
     for pair in after.windows(2) {
         assert!(pair[1] <= pair[0] + pair[0] / 8 + 1, "{pair:?}");
     }
@@ -694,7 +1003,7 @@ async fn throttling_backs_off_and_growth_resumes_once_it_stops() {
 #[tokio::test(start_paused = true)]
 async fn a_slower_service_does_not_starve_the_copy() {
     // Responses take four times as long from 5 s: nothing this copy did.
-    let (budget, outage) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 1024, false);
     let fast = Service {
         rtt: Duration::from_millis(20),
@@ -704,7 +1013,7 @@ async fn a_slower_service_does_not_starve_the_copy() {
         rtt: Duration::from_millis(80),
         ..fast
     };
-    let run = simulate(&budget, &outage, fast, 2048, 10, Some((5.0, slow))).await;
+    let run = simulate(&budget, fast, 2048, 10, Some((5.0, slow))).await;
     assert_eq!(run.at(4.9), 1024);
     // At most one halving before the next window shows that fewer requests
     // do not shorten the time,
@@ -718,7 +1027,7 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
         control: Arc::default(),
         tigris,
         upload,
-        requests: new_budget(None, None).0,
+        requests: new_budget(None, None),
         reads: crate::s3::read_recovery::Recovery::default(),
         retained_upload_files: Default::default(),
         upload_buffer_bytes: 1,
@@ -750,11 +1059,19 @@ fn a_lone_cold_response_keeps_the_wide_start_until_a_warm_one_arrives() {
     assert!(download.far());
 }
 
-#[test]
-fn a_fixed_request_count_ignores_refusals() {
-    let (budget, outage) = new_budget(Some(6), None);
-    outage.throttled();
+#[tokio::test(start_paused = true)]
+async fn a_fixed_request_count_ignores_refusals() {
+    let budget = new_budget(Some(6), None);
+    let permit = budget.acquire().await;
+    answer(&permit, 503);
     assert_eq!(budget.limit(), 6);
+    // Its requests keep their slots while they back off.
+    let backing_off = back_off(permit, Duration::from_secs(1));
+    settle().await;
+    assert_eq!(budget.state.lock().unwrap().active, 1);
+    let start = Instant::now();
+    drop(backing_off.await.unwrap());
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
 }
 
 #[test]
@@ -774,7 +1091,7 @@ fn small_object_budget_bounds_payload_memory_and_empty_objects() {
 
 #[tokio::test(start_paused = true)]
 async fn a_few_slow_requests_cannot_hold_back_the_next_decision() {
-    let (budget, _) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 4096, false);
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
@@ -832,7 +1149,7 @@ async fn slow_responses_do_not_lengthen_the_wait_for_hung_requests() {
 /// `hung_requests_cannot_freeze_the_limit`, after one request of the batch
 /// took `slow` to finish.
 async fn hung_requests_after(slow: Option<Duration>) {
-    let (budget, _) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 4096, false);
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
@@ -882,7 +1199,7 @@ async fn hung_requests_after(slow: Option<Duration>) {
 /// the window still does not describe the transfers.
 #[tokio::test(start_paused = true)]
 async fn a_transfer_from_before_a_window_covers_only_its_time_within_it() {
-    let (budget, _) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(64, 4096, false);
     let waker = futures_util::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
@@ -920,7 +1237,7 @@ async fn a_transfer_from_before_a_window_covers_only_its_time_within_it() {
 
 #[test]
 fn limit_changes_reach_admission_in_order() {
-    let (budget, _) = new_budget(None, None);
+    let budget = new_budget(None, None);
     let limits = budget.subscribe();
     let done = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -966,19 +1283,14 @@ async fn quick_checks_beside_long_transfers_do_not_drive_growth() {
         bandwidth: None,
         throttle_above: None,
     };
-    let (budget, outage) = new_budget(None, None);
+    let budget = new_budget(None, None);
     budget.configure(INITIAL_REQUESTS, 256, false);
     let transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let done = Arc::new(AtomicU64::new(0));
     let end = Instant::now() + Duration::from_secs(60);
     let mut tasks = tokio::task::JoinSet::new();
     for task in 0..512 {
-        let (budget, outage, transfers, done) = (
-            budget.clone(),
-            outage.clone(),
-            transfers.clone(),
-            done.clone(),
-        );
+        let (budget, transfers, done) = (budget.clone(), transfers.clone(), done.clone());
         // A few tasks check objects one after another.
         let service = if task < 4 { check } else { transfer };
         tasks.spawn(async move {
@@ -987,7 +1299,7 @@ async fn quick_checks_beside_long_transfers_do_not_drive_growth() {
                 if service.bytes > 0 {
                     transfers.fetch_add(1, Relaxed);
                 }
-                service.respond(&outage, || transfers.load(Relaxed)).await;
+                service.respond(&permit, || transfers.load(Relaxed)).await;
                 if service.bytes > 0 {
                     transfers.fetch_sub(1, Relaxed);
                 }

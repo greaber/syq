@@ -208,9 +208,9 @@ impl Intercept for ObserveOutage {
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if matches!(context.response().status().as_u16(), 429 | 503) {
-            self.0.throttled();
-        }
+        let response = context.response();
+        let asked = super::retry::server_delay(response).is_some_and(|delay| !delay.is_zero());
+        super::tuning::answered(response.status().as_u16(), asked);
         Ok(())
     }
     fn read_after_execution(
@@ -2399,3 +2399,6 @@ mod payload_signing_tests;
 
 #[cfg(test)]
 mod response_header_tests;
+
+#[cfg(test)]
+mod throttling_tests;

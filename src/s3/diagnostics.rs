@@ -235,14 +235,15 @@ pub(super) fn request_window(
     }
 }
 
-/// The S3 request limit fell because the service asked for fewer requests.
-pub(super) fn request_throttled(before: usize, after: usize) {
+/// The S3 request limit for the next round of requests, while the service
+/// refuses some.
+pub(super) fn request_pressure(limit: usize, pressure: &impl std::fmt::Debug) {
     if let Some(trace) = trace() {
         record(json!({
-            "phase": "request_throttled",
+            "phase": "request_pressure",
             "at_s": trace.start.elapsed().as_secs_f64(),
-            "before": before,
-            "after": after,
+            "limit": limit,
+            "state": format!("{pressure:?}"),
         }));
     }
 }
