@@ -379,7 +379,10 @@ fn apply_one_rooted(
             condition,
             directory,
             ..
-        } => set_meta_rooted(target, meta, *flags, *condition, *directory),
+        } => {
+            return set_meta_rooted(target, meta, *flags, *condition, *directory)
+                .map(Applied::Metadata)
+        }
         Op::SetFileMetaIfSame {
             condition,
             meta,
@@ -402,7 +405,7 @@ fn apply_one_rooted(
                 recheck_any: true,
                 setting: None,
             };
-            keep::keep_existing(
+            return keep::keep_existing(
                 target.into(),
                 &file,
                 &opened,
@@ -411,7 +414,7 @@ fn apply_one_rooted(
                 keeping,
             )?
             .required()
-            .map(drop)
+            .map(|file| Applied::Metadata(file.metadata));
         }
         Op::Rmdir { .. } | Op::Unlink { .. } => crate::deletion::DirectoryBatch::default().remove(
             root,
@@ -660,7 +663,7 @@ fn set_new_leaf_metadata(
     } else {
         flags
     };
-    set_handle_metadata(&handle, meta, flags, &current, Some((directory, name)))
+    set_handle_metadata(&handle, meta, flags, &current, Some((directory, name))).map(drop)
 }
 
 /// Apply `meta` under `flags` to the object `handle` refers to, whose
@@ -675,10 +678,10 @@ pub(crate) fn set_handle_metadata(
     flags: u8,
     current: &fs::Metadata,
     created: Option<(&File, &CStr)>,
-) -> Result<()> {
-    if flags & flags::TIMES != 0
-        && (current.mtime(), current.mtime_nsec() as u32) != (meta.mtime, meta.mtime_nsec)
-    {
+) -> Result<MetadataOutcome> {
+    let time_changed = flags & flags::TIMES != 0
+        && (current.mtime(), current.mtime_nsec() as u32) != (meta.mtime, meta.mtime_nsec);
+    if time_changed {
         let times = [
             timespec(0, libc::UTIME_OMIT as u32),
             timespec(meta.mtime, meta.mtime_nsec),
@@ -691,7 +694,11 @@ pub(crate) fn set_handle_metadata(
             (Err(error), _) => return Err(error.into()),
         }
     }
-    set_meta_handle_known(handle, meta, flags & !flags::TIMES, current)
+    let mut outcome = set_meta_handle_known(handle, meta, flags & !flags::TIMES, current)?;
+    if time_changed {
+        outcome.changed |= flags::TIMES;
+    }
+    Ok(outcome)
 }
 
 /// Set the times of the symlink `current` describes, which this receiver
@@ -781,7 +788,7 @@ pub(super) fn set_meta_rooted(
     flags: u8,
     condition: TargetCondition,
     directory: bool,
-) -> Result<()> {
+) -> Result<MetadataOutcome> {
     // Require a directory in the open itself, before even opening a device
     // someone put at the name. Check the name afresh after any change.
     let handle = target
@@ -811,17 +818,24 @@ pub(super) fn set_meta_rooted(
         condition => condition,
     };
     require_rooted_condition(root_metadata_from_std(&opened)?, condition, &target.label)?;
-    let owner_differs = (flags & flags::OWNER != 0
-        && (is_superuser() || flags & flags::REQUIRE_OWNER != 0)
-        && opened.uid() != meta.uid)
-        || (flags & flags::GROUP != 0 && opened.gid() != meta.gid);
+    let owner_differs = flags & flags::OWNER != 0 && opened.uid() != meta.uid;
+    let change_owner = owner_differs && (is_superuser() || flags & flags::REQUIRE_OWNER != 0);
+    let change_group = flags & flags::GROUP != 0 && opened.gid() != meta.gid;
     let mode_differs = flags & flags::MODE != 0 && opened.mode() & 0o7777 != meta.mode & 0o7777;
     let time_differs = flags & flags::TIMES != 0
         && (opened.mtime(), opened.mtime_nsec() as u32) != (meta.mtime, meta.mtime_nsec);
-    if !owner_differs && !mode_differs && !time_differs && meta.inode_metadata.is_none() {
-        return Ok(());
+    if !change_owner
+        && !change_group
+        && !mode_differs
+        && !time_differs
+        && meta.inode_metadata.is_none()
+    {
+        return Ok(MetadataOutcome {
+            changed: 0,
+            kept: if owner_differs { flags::OWNER } else { 0 },
+        });
     }
-    set_handle_metadata(&handle, meta, flags, &opened, None)?;
+    let outcome = set_handle_metadata(&handle, meta, flags, &opened, None)?;
     // The final lookup resolves from Root again.
     require_rooted_named_identity_known(
         &target.root,
@@ -829,7 +843,8 @@ pub(super) fn set_meta_rooted(
         &target.label,
         &opened,
         condition,
-    )
+    )?;
+    Ok(outcome)
 }
 
 /// The group and mode of the directories new ones are created in, observed
@@ -1390,7 +1405,7 @@ pub(super) fn set_meta_handle_known(
     meta: &Meta,
     flags: u8,
     current: &fs::Metadata,
-) -> Result<()> {
+) -> Result<MetadataOutcome> {
     set_meta_file_inner(
         file,
         keep::Handle::Path,

@@ -913,7 +913,7 @@ fn a_worker_on_the_shared_ssh_login_logs_in_on_its_own_for_larger_files() {
     assert!(worker.needs_own_login(&Item::File(2)));
     assert!(!worker.needs_own_login(&Item::Finish {
         idx: 2,
-        matched: false
+        matched: None
     }));
 
     // A login of its own that fails makes the worker leave the shared login
@@ -1494,7 +1494,7 @@ fn changed_source_exhausts_retries_without_publishing() {
             .replies
             .push_back(Response::Stats(vec![Some(changed)]));
         worker
-            .publish(0, false)
+            .publish(0, None)
             .and_then(|()| worker.settle_publications(true))
             .unwrap();
         if attempt + 1 == MAX_ATTEMPTS {
@@ -1555,7 +1555,7 @@ fn a_source_replaced_by_a_symlink_fails_instead_of_being_copied_again() {
                 .replies
                 .push_back(Response::Stats(vec![Some(replaced)]));
             worker
-                .publish(0, false)
+                .publish(0, None)
                 .and_then(|()| worker.settle_publications(true))
                 .unwrap();
         }
@@ -1606,7 +1606,7 @@ fn a_refused_finalize_whose_sidecar_is_gone_is_verified_by_contents() {
             hash,
         ]);
         worker
-            .publish(0, false)
+            .publish(0, None)
             .and_then(|()| worker.settle_publications(true))
             .unwrap();
         let destination = dst.lock().unwrap();
@@ -1914,7 +1914,7 @@ fn a_lost_connection_queues_publications_in_flight_again() {
             Item::Exit => break,
         }
     }
-    assert_eq!(finishes, [(idx, false)]);
+    assert_eq!(finishes, [(idx, None)]);
 }
 
 /// A recheck whose reply arrives after the copy was cancelled publishes
@@ -2072,7 +2072,7 @@ fn cancelled_range_drains_without_reporting_or_publishing_an_innocent_file() {
     let mut worker = pipeline_worker(&sched, &src, &dst, false);
     worker.transfer_range(&range, &mut 0).unwrap();
     assert!(!sched.range_done(&range));
-    worker.publish(0, false).unwrap();
+    worker.publish(0, None).unwrap();
     assert!(worker.publications.is_empty());
     assert!(!sched.is_failed(0));
     assert!(src.lock().unwrap().replies.is_empty());
@@ -5041,7 +5041,7 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
         if result.is_ok() {
             sched.ranges_ready(0, vec![]);
             worker
-                .publish(0, false)
+                .publish(0, None)
                 .and_then(|()| worker.settle_publications(true))
                 .unwrap();
         }
@@ -5769,7 +5769,7 @@ fn retired_dispatch_returns_unstarted_work_without_endpoint_requests() {
             "range" => Item::Range(sched.ranges_ready(0, vec![(0, 4096)]).unwrap()),
             _ => {
                 sched.ranges_ready(0, vec![]);
-                sched.requeue_finish(0, kind == "matched-finish");
+                sched.requeue_finish(0, (kind == "matched-finish").then(MetadataOutcome::default));
                 sched.next()
             }
         };
@@ -5803,7 +5803,7 @@ fn retired_dispatch_returns_unstarted_work_without_endpoint_requests() {
                 assert!(sched.range_done(&handle));
             }
             Item::Finish { idx: 0, matched } if kind.ends_with("finish") => {
-                assert_eq!(matched, kind == "matched-finish");
+                assert_eq!(matched.is_some(), kind == "matched-finish");
                 assert!(!sched.finished(), "claimed publication is still live");
                 sched.finish_done();
             }
@@ -5853,7 +5853,7 @@ fn publication_dispatch_excludes_retiring_workers_through_source_recheck() {
             worker.id = 1;
             worker.gate = gate.clone();
             worker.progress.files_total.store(1, Relaxed);
-            sched.requeue_finish(0, matched);
+            sched.requeue_finish(0, matched.then(MetadataOutcome::default));
             let item = sched.next();
             assert!(!sched.finished());
             worker.process_item(item).unwrap();
@@ -5899,7 +5899,7 @@ fn returned_last_publication_is_completed_by_the_remaining_worker() {
         sched.scan_done();
         assert!(matches!(sched.next(), Item::File(0)));
         sched.ranges_ready(0, vec![]);
-        sched.requeue_finish(0, matched);
+        sched.requeue_finish(0, matched.then(MetadataOutcome::default));
         let item = sched.next();
         let gate = Gate::new(2);
         gate.mark_ready(0);
@@ -5953,7 +5953,7 @@ fn publication_connection_failure_releases_claim_after_queuing_retry() {
         sched.scan_done();
         assert!(matches!(sched.next(), Item::File(0)));
         sched.ranges_ready(0, vec![]);
-        sched.requeue_finish(0, matched);
+        sched.requeue_finish(0, matched.then(MetadataOutcome::default));
         let src = Arc::new(Mutex::new(PipelineState {
             fail_receive: Some(1),
             ..Default::default()
@@ -8152,7 +8152,7 @@ fn matching_hashes_do_not_wait_for_rechecks_behind_the_window() {
                     refused: None,
                 }
             }
-            Request::FinishBasis { .. } => Response::Ok,
+            Request::FinishBasis { .. } => Response::BasisKept(KeptFile::default()),
             _ => panic!("unexpected destination request"),
         },
         replies: Default::default(),
@@ -11360,7 +11360,7 @@ fn kept_small_files_are_listed_by_whoever_saw_them_fail() {
             let result = crate::proto::SmallCopyFileResult {
                 disposition,
                 error: Some("failed".into()),
-                repaired,
+                repair: repaired.then(MetadataOutcome::default),
             };
             assert_eq!(
                 super::kept_small_file_listing(&result),

@@ -240,16 +240,14 @@ account. If an owner or group must match,
 [set it in a mapping](map.md#mapping-format).
 The copy fails for that entry if the receiver can't apply it.
 
-For a local copy, `owner kept` means the receiver left the owner alone.
-The receiver can accept a group request without saying whether it took
-effect. Over SSH, this also applies to the owner. Syq marks these changes
-as unconfirmed even if they succeeded. A confirmed permissions change to
-the same entry still counts as a metadata update.
+For existing files and directories, `owner kept` or `group kept` means the
+receiver left that field unchanged even though the requested value differed.
+Syq counts an entry once if any metadata changed. For example, changing only
+the group counts as an update, as does changing permissions while keeping
+the owner. If the receiver kept both the owner and group and nothing else
+changed, the entry doesn't count as an update.
 
-For a small SSH upload, the receiver can report a repair without naming the
-fields. If you ask for ownership along with permissions or modification
-times, syq may mark the whole metadata change as unconfirmed.
-
+A preview can mark ownership changes as subject to permissions.
 Previews predict which files the receiver can update in place. If the
 receiver can't verify that it's safe, it replaces the file instead.
 

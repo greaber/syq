@@ -3023,7 +3023,7 @@ fn acls_are_set_before_the_mode_so_inherited_entries_stay_masked() {
         })));
         let current = stage.metadata().unwrap();
         let applied = if directory {
-            set_meta_handle_known(&stage, &meta, flags::MODE, &current)
+            set_meta_handle_known(&stage, &meta, flags::MODE, &current).map(drop)
         } else {
             set_meta_written_file_for_publication(&stage, &meta, flags::MODE, &current, None)
         };
@@ -3459,7 +3459,7 @@ fn small_copy_staging_failure_keeps_all_partials_for_retry() {
                 SmallCopyFileResult {
                     disposition: SmallCopyDisposition::Copied,
                     error: None,
-                    repaired: false,
+                    repair: None,
                 };
                 2
             ]
@@ -3544,7 +3544,7 @@ fn small_copy_publishes_regular_files_and_declines_other_types() {
                     SmallCopyFileResult {
                         disposition: SmallCopyDisposition::Copied,
                         error: None,
-                        repaired: false,
+                        repair: None,
                     };
                     2
                 ]
@@ -11130,5 +11130,74 @@ fn tight_tmpfs_destinations_apply_and_stat_without_starting_a_pool() {
     assert_eq!(
         network.destination_parallel_minimum(paths.len(), paths.iter().map(Vec::as_slice)),
         parallel_minimum(true)
+    );
+}
+
+#[test]
+fn owner_and_group_results_distinguish_success_denial_and_required_fields() {
+    use super::partial::apply_owner_if_changed;
+    let meta = Meta {
+        uid: 7,
+        gid: 11,
+        ..Default::default()
+    };
+    let both = flags::OWNER | flags::GROUP;
+    let change = |requested, uid, gid, allowed| {
+        apply_owner_if_changed(requested, &meta, uid, gid, |owner, group| {
+            assert_eq!(
+                owner,
+                (uid != meta.uid && (is_superuser() || requested & flags::REQUIRE_OWNER != 0))
+                    .then_some(meta.uid)
+            );
+            assert_eq!(group, (gid != meta.gid).then_some(meta.gid));
+            if allowed {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        })
+    };
+    assert_eq!(
+        change(both, 7, 11, false).unwrap(),
+        MetadataOutcome::default()
+    );
+    assert_eq!(
+        change(both, 7, 10, true).unwrap(),
+        MetadataOutcome {
+            changed: flags::GROUP,
+            kept: 0
+        }
+    );
+    assert_eq!(
+        change(both, 7, 10, false).unwrap(),
+        MetadataOutcome {
+            changed: 0,
+            kept: flags::GROUP
+        }
+    );
+    if !is_superuser() {
+        assert_eq!(
+            change(both, 6, 10, true).unwrap(),
+            MetadataOutcome {
+                changed: flags::GROUP,
+                kept: flags::OWNER
+            }
+        );
+        assert_eq!(
+            change(both, 6, 10, false).unwrap(),
+            MetadataOutcome {
+                changed: 0,
+                kept: both
+            }
+        );
+    }
+    assert!(change(both | flags::REQUIRE_GROUP, 7, 10, false).is_err());
+    assert!(change(both | flags::REQUIRE_OWNER, 6, 10, false).is_err());
+    assert_eq!(
+        change(both | flags::REQUIRE_OWNER, 6, 10, true).unwrap(),
+        MetadataOutcome {
+            changed: both,
+            kept: 0
+        }
     );
 }

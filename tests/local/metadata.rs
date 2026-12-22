@@ -2656,6 +2656,47 @@ fn report_only_permanent_changes_to_widened_directories() {
     }
 }
 
+fn metadata_copy(t: &Tmp, ssh: Option<&Path>, source: &Path, dst: &Path, extra: &[&str]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .arg("cp")
+        .arg(source)
+        .arg("--as")
+        .arg(dst)
+        .arg("-v")
+        .args(extra);
+    if let Some(ssh) = ssh {
+        command
+            .args([
+                "--to",
+                "host",
+                "--no-tcp",
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--rsh",
+            ])
+            .arg(ssh)
+            .env("SYQ_DEBUG", "1")
+            .env("FAKE_REMOTE_HOME", t.path("home"))
+            .env("FAKE_REMOTE_BIN", t.path("bin"))
+            .env("FAKE_RSH_LOG", t.path("ssh.log"));
+    }
+    let out = command.run().unwrap();
+    assert_output_ok(&out);
+    if ssh.is_some() && source.is_file() {
+        let small = !extra
+            .iter()
+            .any(|arg| matches!(*arg, "-n" | "--compare=hash" | "--widen-dirs=all"));
+        assert_eq!(
+            stderr_of(&out).contains("small copy: published"),
+            small,
+            "{extra:?}: {}",
+            stderr_of(&out)
+        );
+    }
+    String::from_utf8(out.stdout).unwrap()
+}
+
 /// Read a system-owned executable as a source to exercise the receiver's
 /// unprivileged ownership policy without requiring root or changing users.
 #[test]
@@ -2670,94 +2711,80 @@ fn an_unprivileged_owner_request_is_not_a_confirmed_update() {
     }
     let t = Tmp::new();
     let dst = t.path("copy");
-    let copy = |extra: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .arg("cp")
-            .arg(source)
-            .arg("--as")
-            .arg(&dst)
-            .args(["--copy-metadata=ownership,mtime", "-v"])
-            .args(extra)
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        String::from_utf8(out.stdout).unwrap()
-    };
-    copy(&[]);
-    let inode = fs::metadata(&dst).unwrap().ino();
-    for extra in [
-        &["-n"][..],
-        &[],
-        &["--compare=hash", "-n"],
-        &["--compare=hash"],
-    ] {
-        let text = copy(extra);
-        assert!(text.contains("owner kept on 1 entry"), "{text}");
-        if extra.contains(&"-n") {
-            assert!(!text.contains("unconfirmed"), "{text}");
-        }
-        if !extra.contains(&"-n") && fs::metadata(&dst).unwrap().gid() != src.gid() {
-            assert!(
-                text.contains("group change unconfirmed on 1 entry"),
-                "{text}"
-            );
-        }
-        assert!(
-            !text.contains("updated metadata") && !text.contains("metadata-only entry"),
-            "{text}"
-        );
-        let after = fs::metadata(&dst).unwrap();
-        assert_eq!((after.uid(), after.ino()), (uid, inode));
-    }
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
-    let mixed = copy(&["--copy-metadata=permissions"]);
-    assert!(mixed.contains("updated metadata on 1 entry"), "{mixed}");
-    assert!(mixed.contains("owner kept on 1 entry"), "{mixed}");
-    assert_eq!(permission_bits(&dst), src.mode() & 0o7777);
-    assert_eq!(read(&dst), read(source));
-
-    // The SSH reply has no field describing whether chown took effect.
-    // Exercise the small upload shortcut and the ordinary transfer engine.
     let ssh = fake_ssh(&t);
-    for extra in [&["-n"][..], &[], &["--compare=hash"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args([
-                "cp",
-                "--no-tcp",
-                "--syq-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--rsh",
-            ])
-            .arg(&ssh)
-            .arg(source)
-            .args(["--to", "host", "--as"])
-            .arg(&dst)
-            .args(["--copy-metadata=ownership,mtime", "-v"])
-            .args(extra)
-            .env("FAKE_REMOTE_HOME", t.path("home"))
-            .env("FAKE_REMOTE_BIN", t.path("bin"))
-            .env("FAKE_RSH_LOG", t.path("ssh.log"))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        let text = String::from_utf8(out.stdout).unwrap();
-        let evidence = if extra.contains(&"-n") {
+    let request = "--copy-metadata=ownership,mtime,permissions";
+    metadata_copy(&t, None, source, &dst, &[request]);
+    let original = fs::metadata(&dst).unwrap();
+    let group_kept = original.gid() != src.gid();
+    // Exercise both the small SSH upload and the ordinary transfer engine.
+    for (remote, option) in [
+        (None, None),
+        (None, Some("--compare=hash")),
+        (Some(ssh.as_path()), None),
+        (Some(ssh.as_path()), Some("--widen-dirs=all")),
+        (Some(ssh.as_path()), Some("--compare=hash")),
+    ] {
+        let copy = |preview| {
+            let mut args = vec![request];
+            args.extend(option);
+            if preview {
+                args.push("-n");
+            }
+            metadata_copy(&t, remote, source, &dst, &args)
+        };
+        let preview = copy(true);
+        assert!(!preview.contains("unconfirmed"), "{preview}");
+        let prediction = if remote.is_some() {
             "ownership subject to permissions on 1 entry"
         } else {
-            "ownership unconfirmed on 1 entry"
+            "owner kept on 1 entry"
         };
-        assert!(text.contains(evidence), "{text}");
-        assert!(
-            !text.contains("updated metadata") && !text.contains("owner kept"),
-            "{text}"
-        );
-        let after = fs::metadata(&dst).unwrap();
-        assert_eq!((after.uid(), after.ino()), (uid, inode));
+        assert!(preview.contains(prediction), "{preview}");
+        assert!(!preview.contains("metadata-only entry"), "{preview}");
+
+        // Local copies can transfer a file again when its time differs.
+        // A hash comparison and a small upload both compare its contents.
+        let check_time = option == Some("--compare=hash") || (remote.is_some() && option.is_none());
+        for repair in ["none", "permissions"]
+            .into_iter()
+            .chain(check_time.then_some("mtime"))
+        {
+            match repair {
+                "permissions" => {
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap()
+                }
+                "mtime" => set_mtime(&dst, src.mtime() - 10),
+                _ => {}
+            }
+            let text = copy(false);
+            assert!(
+                !text.contains("unconfirmed") && !text.contains("subject to permissions"),
+                "{text}"
+            );
+            assert!(text.contains("owner kept on 1 entry"), "{text}");
+            assert_eq!(text.contains("group kept on 1 entry"), group_kept, "{text}");
+            assert_eq!(
+                text.contains("updated metadata on 1 entry"),
+                repair != "none",
+                "{text}"
+            );
+            if repair == "none" {
+                assert!(!text.contains("updated metadata"), "{text}");
+            }
+            let after = fs::metadata(&dst).unwrap();
+            assert_eq!(
+                (after.uid(), after.gid(), after.ino()),
+                (uid, original.gid(), original.ino())
+            );
+            assert_eq!(after.mode() & 0o7777, src.mode() & 0o7777);
+            assert_eq!(after.mtime(), src.mtime());
+            assert_eq!(read(&dst), read(source));
+        }
     }
 }
 
 #[test]
-fn small_upload_repairs_do_not_name_an_unknown_field() {
+fn small_upload_reports_confirmed_repairs_when_ownership_already_matches() {
     let t = Tmp::new();
     let ssh = fake_ssh(&t);
     write(&t.path("src"), b"small");
@@ -2767,48 +2794,31 @@ fn small_upload_repairs_do_not_name_an_unknown_field() {
     }
     fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(t.path("dst"), fs::Permissions::from_mode(0o644)).unwrap();
-    let run = |metadata: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args([
-                "cp",
-                "--no-tcp",
-                "--syq-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--rsh",
-            ])
-            .arg(&ssh)
-            .arg(t.path("src"))
-            .args(["--to", "host", "--as"])
-            .arg(t.path("dst"))
-            .args([metadata, "-v"])
-            .env("FAKE_REMOTE_HOME", t.path("home"))
-            .env("FAKE_REMOTE_BIN", t.path("bin"))
-            .env("FAKE_RSH_LOG", t.path("ssh.log"))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let run =
+        |metadata: &str| metadata_copy(&t, Some(&ssh), &t.path("src"), &t.path("dst"), &[metadata]);
     for (time, metadata) in [
         (1_000_000_000, "--copy-metadata=permissions,ownership"),
         (1_100_000_000, "--copy-metadata=mtime,ownership"),
     ] {
         set_mtime(&t.path("src"), time);
         let text = run(metadata);
+        assert!(text.contains("updated metadata on 1 entry"), "{text}");
         assert!(
-            text.contains("metadata change unconfirmed on 1 entry"),
+            !text.contains("unconfirmed") && !text.contains("kept"),
             "{text}"
         );
-        assert!(!text.contains("ownership unconfirmed"), "{text}");
         assert_eq!(permission_bits(&t.path("dst")), 0o600);
         assert_eq!(fs::metadata(t.path("dst")).unwrap().mtime(), time);
         let rerun = run(metadata);
-        assert!(!rerun.contains("unconfirmed"), "{rerun}");
+        assert!(
+            !rerun.contains("unconfirmed") && !rerun.contains("updated metadata"),
+            "{rerun}"
+        );
     }
 }
 
 #[test]
-fn a_group_change_can_succeed_without_field_confirmation() {
+fn a_group_change_is_a_confirmed_directory_update() {
     let Some(group) = another_group() else { return };
     let t = Tmp::new();
     fs::create_dir(t.path("src")).unwrap();
@@ -2827,21 +2837,108 @@ fn a_group_change_can_succeed_without_field_confirmation() {
             && !text.contains("unconfirmed"),
         "{text}"
     );
-    for first in [true, false] {
-        let out = syq_cp_in(
-            &t.0,
-            &["src", "--as", "dst", "--copy-metadata=ownership", "-v"],
-            None,
-        );
+    let ssh = fake_ssh(&t);
+    for remote in [None, Some(ssh.as_path())] {
+        std::os::unix::fs::chown(t.path("dst"), None, Some(unsafe { libc::getegid() })).unwrap();
+        for first in [true, false] {
+            let text = metadata_copy(
+                &t,
+                remote,
+                &t.path("src"),
+                &t.path("dst"),
+                &["--copy-metadata=ownership"],
+            );
+            assert_eq!(
+                text.contains("updated metadata on 1 entry"),
+                first,
+                "{text}"
+            );
+            assert!(
+                !text.contains("kept") && !text.contains("unconfirmed"),
+                "{text}"
+            );
+            assert_eq!(fs::metadata(t.path("dst")).unwrap().gid(), group);
+        }
+    }
+}
+
+#[test]
+fn a_group_change_is_a_confirmed_file_update_on_quick_and_content_matches() {
+    let Some(group) = another_group() else { return };
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let (src, dst) = (t.path("src"), t.path("dst"));
+    for file in [&src, &dst] {
+        write(file, b"same");
+        set_mtime(file, 1_000_000_000);
+    }
+    std::os::unix::fs::chown(&src, None, Some(group)).unwrap();
+    let inode = fs::metadata(&dst).unwrap().ino();
+    for remote in [None, Some(ssh.as_path())] {
+        for compare in [None, Some("--compare=hash")] {
+            std::os::unix::fs::chown(&dst, None, Some(unsafe { libc::getegid() })).unwrap();
+            let mut args = vec!["--copy-metadata=ownership"];
+            args.extend(compare);
+            for first in [true, false] {
+                let text = metadata_copy(&t, remote, &src, &dst, &args);
+                assert_eq!(
+                    text.contains("updated metadata on 1 entry"),
+                    first,
+                    "{text}"
+                );
+                assert!(
+                    !text.contains("unconfirmed") && !text.contains("kept"),
+                    "{text}"
+                );
+                let after = fs::metadata(&dst).unwrap();
+                assert_eq!((after.gid(), after.ino()), (group, inode));
+            }
+        }
+    }
+    std::os::unix::fs::chown(&dst, None, Some(unsafe { libc::getegid() })).unwrap();
+    let out = syq(&["-tgi", &t.s("src"), &t.s("dst")]);
+    assert_output_ok(&out);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(".f.....g...") && text.contains("updated metadata on 1 entry"),
+        "{text}"
+    );
+    assert_eq!(fs::metadata(&dst).unwrap().gid(), group);
+}
+
+#[test]
+fn a_hardlink_representative_reports_its_group_update_once() {
+    let Some(group) = another_group() else { return };
+    for compare in [None, Some("--compare=hash")] {
+        let t = Tmp::new();
+        for name in ["src/a", "dst/a"] {
+            write(&t.path(name), b"same");
+            set_mtime(&t.path(name), 1_000_000_000);
+        }
+        fs::hard_link(t.path("src/a"), t.path("src/b")).unwrap();
+        std::os::unix::fs::chown(t.path("src/a"), None, Some(group)).unwrap();
+        std::os::unix::fs::chown(t.path("dst/a"), None, Some(unsafe { libc::getegid() })).unwrap();
+        let inode = fs::metadata(t.path("dst/a")).unwrap().ino();
+        let mut args = vec![
+            "src/a",
+            "src/b",
+            "--into",
+            "dst",
+            "--copy-metadata=ownership,hardlinks",
+            "-v",
+        ];
+        args.extend(compare);
+        let out = syq_cp_in(&t.0, &args, None);
         assert_output_ok(&out);
         let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(
-            text.contains("group change unconfirmed on 1 entry"),
-            first,
+        assert!(
+            text.contains("updated metadata on 1 entry") && !text.contains("unconfirmed"),
             "{text}"
         );
-        assert!(!text.contains("owner kept"), "{text}");
-        assert_eq!(fs::metadata(t.path("dst")).unwrap().gid(), group);
+        for name in ["dst/a", "dst/b"] {
+            let stat = fs::metadata(t.path(name)).unwrap();
+            assert_eq!((stat.gid(), stat.ino()), (group, inode));
+        }
     }
 }
 
@@ -2858,12 +2955,19 @@ fn an_itemized_owner_difference_is_explained_when_the_owner_will_be_kept() {
     let t = Tmp::new();
     let target = t.s("copy");
     assert_output_ok(&syq(&["-t", source, &target]));
-    let out = syq(&["-toni", source, &target]);
-    assert_output_ok(&out);
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains(".f....o...."), "{text}");
-    assert!(
-        text.contains("owner kept on 1 entry") && !text.contains("changes: none"),
-        "{text}"
-    );
+    for flag in ["-toni", "-toi"] {
+        let out = syq(&[flag, source, &target]);
+        assert_output_ok(&out);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(".f....o...."), "{text}");
+        assert!(
+            text.contains("owner kept on 1 entry") && !text.contains("changes: none"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("updated metadata") && !text.contains("unconfirmed"),
+            "{text}"
+        );
+        assert_eq!(fs::metadata(&target).unwrap().uid(), uid);
+    }
 }

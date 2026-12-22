@@ -54,7 +54,7 @@ mod worker;
 use diagnostics::*;
 use dry_run::*;
 use itemize::Update;
-use metadata_report::MetadataReport;
+use metadata_report::{MetadataChanges, MetadataReport};
 use planner::*;
 use work_budget::{WorkBudget, WorkSize};
 use worker::*;
@@ -1247,12 +1247,12 @@ fn configure_preservation(
 
 /// Who lists a small-copy file the receiver kept, when keeping it failed:
 /// a restricted receiver lists the metadata change it attempted
-/// (`SmallCopyFileResult::repaired`), and the coordinator lists any other
+/// (`SmallCopyFileResult::repair`), and the coordinator lists any other
 /// failure.
 fn kept_small_file_listing(
     result: &crate::proto::SmallCopyFileResult,
 ) -> crate::results::ReceiverListing {
-    if result.repaired {
+    if result.repair.is_some() {
         crate::results::ReceiverListing::Listed
     } else {
         crate::results::ReceiverListing::Unlisted
@@ -2132,13 +2132,10 @@ fn attempt_small_copy(
                     os_kind_of(&error),
                     Some((rel_bytes, listing)),
                 );
-            } else if result.repaired {
-                MetadataReport::small_upload(
-                    opts,
-                    progress,
-                    result.disposition == SmallCopyDisposition::QuickChecked,
-                    || display_plan_target(dst, target, args),
-                );
+            } else if let Some(outcome) = result.repair.filter(|r| *r != MetadataOutcome::default())
+            {
+                MetadataReport::confirmed(outcome, false)
+                    .settled(opts, progress, || display_plan_target(dst, target, args));
             } else if opts.verbose > 0 {
                 let reason = if result.disposition == SmallCopyDisposition::QuickChecked {
                     opts.quick_match_reason()
@@ -3150,10 +3147,8 @@ fn capacity_os_kind(kind: Option<&str>) -> bool {
     matches!(kind, Some("no_space" | "quota_exceeded"))
 }
 
-fn first_capacity_error(errors: &[Option<WireError>]) -> Option<WireError> {
+fn first_capacity_error<'a>(mut errors: impl Iterator<Item = &'a WireError>) -> Option<WireError> {
     errors
-        .iter()
-        .flatten()
         .find(|error| capacity_os_kind(wire_os_kind(error)))
         .cloned()
 }
@@ -6547,8 +6542,8 @@ fn run_transfer(
     if opts.dry_run {
         dry_run_changes.regular_files =
             progress.files_done.load(Relaxed) - dry_run_changes.linked_files;
-        for report in dry_run_changes.metadata_directories.values() {
-            report.count(&progress);
+        for changes in dry_run_changes.metadata_directories.values() {
+            changes.preview(&opts).count(&progress);
         }
     }
     // A container is created separately from the entries it holds. With

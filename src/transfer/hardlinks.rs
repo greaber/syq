@@ -278,11 +278,12 @@ impl Planner<'_> {
                     .bytes_unchanged
                     .fetch_add(leaf.e.size, Relaxed);
                 self.progress.add_unchanged_file_bytes(leaf.e.size);
-                if let Some((_, report)) = self.opts.file_metadata_report(
+                if let Some(changes) = self.opts.file_metadata_changes(
                     &leaf.dst_rel,
                     &leaf.e,
                     destination.as_ref().unwrap(),
                 ) {
+                    let report = changes.preview(self.opts);
                     report.count(self.progress);
                     if self.opts.verbose > 0 && !self.opts.itemize && !self.opts.rsync_creation {
                         self.progress.println(&report.line(
@@ -671,7 +672,7 @@ impl Planner<'_> {
                 }
             };
             if capacity_error.is_none() {
-                capacity_error = first_capacity_error(&errors);
+                capacity_error = first_capacity_error(errors.iter().flatten());
             }
             for (&group, error) in groups.iter().zip(errors) {
                 match error {
@@ -1293,7 +1294,11 @@ impl Worker {
             | (self.opts.matching_flags_for(job.rel_bytes()) & flags::TIMES)
     }
 
-    pub(super) fn finish_matched_basis(&mut self, idx: usize, job: &WorkerJob) -> Result<()> {
+    pub(super) fn finish_matched_basis(
+        &mut self,
+        idx: usize,
+        job: &WorkerJob,
+    ) -> Result<MetadataOutcome> {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         let response = change_ok(
@@ -1307,7 +1312,11 @@ impl Worker {
             })?,
             "finish content-identical destination",
         )?;
-        self.accept_hardlink_reply(idx, job, response)
+        let Response::BasisKept(file) = response else {
+            bail!("unexpected basis reply: {response:?}");
+        };
+        self.record_hardlink_identity(idx, job, file.identity)?;
+        Ok(file.metadata)
     }
 
     pub(super) fn accept_hardlink_reply(

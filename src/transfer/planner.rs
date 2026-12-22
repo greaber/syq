@@ -3200,11 +3200,12 @@ impl Planner<'_> {
             // (mode/owner/group) the way rsync does — a skipped file
             // shouldn't keep stale permissions.
             if let Some(d) = &dst_entry {
-                if let Some((ff, report)) = opts.file_metadata_report(&dst_rel, &e, d) {
+                if let Some(changes) = opts.file_metadata_changes(&dst_rel, &e, d) {
                     self.progress.files_unchanged.fetch_add(1, Relaxed);
                     self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
                     self.progress.add_unchanged_file_bytes(e.size);
                     if opts.dry_run {
+                        let report = changes.preview(opts);
                         report.count(self.progress);
                         self.emit_trace(
                             "transfer_file",
@@ -3238,14 +3239,14 @@ impl Planner<'_> {
                                 condition => condition,
                             },
                             meta: opts.metadata_for(&dst_rel, &e),
-                            flags: ff | opts.ownership_flags(&dst_rel),
+                            flags: changes.flags | opts.ownership_flags(&dst_rel),
                         },
                         dst_rel: dst_rel.clone(),
                         kind: DeclaredKind::File,
                         // Replaced instead if the receiver will not change it
                         // in place.
                         replacement: Some(Box::new(Replacement {
-                            report,
+                            inode_changed: changes.other,
                             source: (src_path, source),
                             dst: dst_path,
                             rel,
@@ -4512,7 +4513,7 @@ impl Planner<'_> {
         listing: crate::results::ReceiverListing,
     ) -> Result<()> {
         let opts = self.opts;
-        let capacity_error = first_capacity_error(&errs);
+        let capacity_error = first_capacity_error(errs.iter().flatten());
         let mut failed = 0;
         for ((name, condition), err) in targets.iter().zip(errs) {
             let dst_rel = destination_entry(name, dst_root);
@@ -4587,13 +4588,13 @@ impl Planner<'_> {
         );
     }
 
-    fn directory_metadata_report(
+    fn directory_metadata_changes(
         &self,
         p: &PathBytes,
         dst_rel: &[u8],
         e: &Entry,
         d: &Entry,
-    ) -> Option<MetadataReport> {
+    ) -> Option<MetadataChanges> {
         let opts = self.opts;
         if opts.preserve_existing_directory_metadata
             || self.unselected_dirs.contains(p)
@@ -4610,14 +4611,18 @@ impl Planner<'_> {
             opts.matching_flags_for(dst_rel) & !flags::OWNERSHIP,
             opts.two_second_mtimes(),
         );
-        (changed != 0 || other).then(|| MetadataReport::new(changed, other, opts.dst_remote))
+        (changed != 0 || other).then_some(MetadataChanges {
+            flags: changed,
+            other,
+        })
     }
 
     /// Reuse the preview's map to identify directory metadata changes
     /// when finalization confirms them. A path can occur in several batches.
     fn itemize_existing_directories(&mut self, planned: &[PlannedDir], dst_root: &[u8]) {
+        // Quiet copies still need the confirmed count for structured results.
         if !self.opts.itemize
-            && (self.opts.quiet
+            && ((self.opts.quiet && self.progress.results_writer().is_none())
                 || (self.opts.matching_flags == 0
                     && self.opts.mapping_metadata.is_empty()
                     && !self.opts.inode_preservation.any()))
@@ -4649,10 +4654,10 @@ impl Planner<'_> {
                 } else {
                     d
                 };
-                if let Some(report) = self.directory_metadata_report(p, dst_rel, e, d) {
+                if let Some(changes) = self.directory_metadata_changes(p, dst_rel, e, d) {
                     self.dry_run_changes
                         .metadata_directories
-                        .insert(p.clone(), report);
+                        .insert(p.clone(), changes);
                     if !self.opts.itemize {
                         continue;
                     }
@@ -4698,12 +4703,12 @@ impl Planner<'_> {
                     }
                 }
                 Some(d) => {
-                    let Some(report) = self.directory_metadata_report(p, dst_rel, e, d) else {
+                    let Some(changes) = self.directory_metadata_changes(p, dst_rel, e, d) else {
                         continue;
                     };
                     self.dry_run_changes
                         .metadata_directories
-                        .insert(p.clone(), report);
+                        .insert(p.clone(), changes);
                     if let Some(dst_rel) = strip_dst_root(p, dst_root) {
                         self.emit_trace_with_src(
                             "create_directory",
@@ -4723,7 +4728,7 @@ impl Planner<'_> {
                             false,
                         ));
                     } else if opts.verbose > 0 {
-                        self.progress.println(&report.line(
+                        self.progress.println(&changes.preview(opts).line(
                             &opts.display_directory(p),
                             "directory",
                             opts,
@@ -4838,16 +4843,18 @@ impl Planner<'_> {
             .into_iter()
             .map(|fix| (fix.op, (fix.dst_rel, fix.kind, fix.replacement)))
             .unzip();
-        let errors = self.apply(ops)?;
-        let capacity_error = first_capacity_error(&errors);
+        let results = self.apply_results(ops)?;
+        let capacity_error = first_capacity_error(results.iter().filter_map(|r| r.as_ref().err()));
         // The files to replace are queued together, after the reply.
         let _burst = self.sched.file_burst();
-        for ((dst, kind, replacement), error) in entries.into_iter().zip(errors) {
-            match (error, replacement) {
-                (None, Some(replacement)) => {
-                    replacement.report.settled(self.opts, self.progress, || {
-                        self.opts.display_target(&replacement.dst)
-                    });
+        for ((dst, kind, replacement), result) in entries.into_iter().zip(results) {
+            match (result, replacement) {
+                (Ok(Applied::Metadata(outcome)), Some(replacement)) => {
+                    MetadataReport::confirmed(outcome, replacement.inode_changed).settled(
+                        self.opts,
+                        self.progress,
+                        || self.opts.display_target(&replacement.dst),
+                    );
                     let Replacement {
                         source: (src_path, source),
                         entry,
@@ -4866,10 +4873,11 @@ impl Planner<'_> {
                         ));
                     }
                 }
-                (None, None) => {}
+                (Ok(_), None) => {}
+                (Ok(Applied::Done), Some(_)) => bail!("receiver omitted file metadata outcome"),
                 // The receiver will not change this file's metadata in
                 // place: it is copied as a changed file and replaced.
-                (Some(error), Some(replacement))
+                (Err(error), Some(replacement))
                     if crate::fsops::vouch::is_replace_required_wire(&error) =>
                 {
                     let reason = crate::fsops::vouch::replace_reason_wire(&error);
@@ -4897,7 +4905,7 @@ impl Planner<'_> {
                         (reason, false, false),
                     );
                 }
-                (Some(error), _) => self.report_metadata_failure(Some(&dst), kind, &error),
+                (Err(error), _) => self.report_metadata_failure(Some(&dst), kind, &error),
             }
         }
         if let Some(error) = capacity_error {
@@ -4948,7 +4956,7 @@ impl Planner<'_> {
         let paths: Vec<PathBytes> = ops.iter().map(|op| apply_path(op).to_vec()).collect();
         let results = self.apply_results(ops)?;
         let errs: Vec<_> = results.iter().map(|r| r.as_ref().err().cloned()).collect();
-        let capacity_error = first_capacity_error(&errs);
+        let capacity_error = first_capacity_error(errs.iter().flatten());
         let kept = self.kept_by_policy(&paths, &conditions, &errs);
         // One op per item: the creation, which carries its metadata.
         for (i, queued) in op_names.iter().enumerate() {
@@ -7134,33 +7142,43 @@ impl Planner<'_> {
             if unmatched {
                 continue;
             }
-            let errors = match self.applied(response, directories.len()) {
-                Ok(errors) => errors,
+            let results = match self.applied_results(response, directories.len()) {
+                Ok(results) => results,
                 Err(error) => {
                     failure.get_or_insert(error);
                     unmatched = true;
                     continue;
                 }
             };
-            let capacity_error = first_capacity_error(&errors);
-            for ((path, ..), error) in directories.iter().zip(errors) {
-                if let Some(error) = error {
-                    if quiet {
+            let capacity_error =
+                first_capacity_error(results.iter().filter_map(|r| r.as_ref().err()));
+            for ((path, ..), result) in directories.iter().zip(results) {
+                let outcome = match result {
+                    Ok(Applied::Metadata(outcome)) => outcome,
+                    Ok(Applied::Done) => {
+                        failure.get_or_insert_with(|| {
+                            anyhow::anyhow!("receiver omitted directory metadata outcome")
+                        });
                         continue;
                     }
-                    let dst = (!self.implicit_dirs.contains(path))
-                        .then(|| strip_dst_root(path, &self.dst_root))
-                        .flatten();
-                    self.report_metadata_failure(dst, DeclaredKind::Dir, &error);
-                } else {
-                    self.directory_restorations.remove(path);
-                    if !aborted {
-                        if let Some(report) = self.dry_run_changes.metadata_directories.remove(path)
-                        {
-                            report.settled(self.opts, self.progress, || {
+                    Err(error) => {
+                        if !quiet {
+                            let dst = (!self.implicit_dirs.contains(path))
+                                .then(|| strip_dst_root(path, &self.dst_root))
+                                .flatten();
+                            self.report_metadata_failure(dst, DeclaredKind::Dir, &error);
+                        }
+                        continue;
+                    }
+                };
+                self.directory_restorations.remove(path);
+                if !aborted {
+                    if let Some(changes) = self.dry_run_changes.metadata_directories.remove(path) {
+                        changes
+                            .directory(outcome)
+                            .settled(self.opts, self.progress, || {
                                 self.opts.display_directory(path)
                             });
-                        }
                     }
                 }
             }
@@ -7576,7 +7594,7 @@ struct MetaFix {
 /// the receiver will not change its metadata in place: it is then copied and
 /// replaced (`fsops::vouch`).
 struct Replacement {
-    report: MetadataReport,
+    inode_changed: bool,
     source: (PathBytes, RegisteredPath),
     dst: PathBytes,
     rel: String,

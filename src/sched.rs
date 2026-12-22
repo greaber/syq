@@ -1,6 +1,6 @@
 //! Work queue with largest-first file scheduling and range work-stealing.
 
-use crate::proto::{Entry, Kind, Meta, PathBytes, RegisteredPath};
+use crate::proto::{Entry, Kind, Meta, MetadataOutcome, PathBytes, RegisteredPath};
 use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -722,7 +722,9 @@ pub enum Item {
     Range(RangeHandle),
     Finish {
         idx: usize,
-        matched: bool,
+        /// A matched file already has its metadata. Keep the outcome
+        /// across retries of its source check.
+        matched: Option<MetadataOutcome>,
     },
     /// A streamed patch the worker that compared its file left for any
     /// worker to stream.
@@ -960,7 +962,7 @@ struct Inner {
     users: usize,
     files: FileQueue,
     ranges: RangeQueue,
-    finishes: Vec<(usize, bool)>,
+    finishes: Vec<(usize, Option<MetadataOutcome>)>,
     /// Claimed publications remain live until completed or returned to the queue.
     finishing: usize,
     /// Streamed patches left for any worker, and those claimed and not yet
@@ -2535,7 +2537,7 @@ impl Sched {
             *n -= 1;
             if *n == 0 {
                 g.outstanding.remove(&range.idx);
-                g.finishes.push((range.idx, false));
+                g.finishes.push((range.idx, None));
             } else {
                 added = 0;
             }
@@ -2592,7 +2594,7 @@ impl Sched {
 
     /// Final publication is separate from range accounting so a lost
     /// Finalize response can be retried on a fresh connection.
-    pub fn requeue_finish(&self, idx: usize, matched: bool) {
+    pub fn requeue_finish(&self, idx: usize, matched: Option<MetadataOutcome>) {
         let mut g = self.inner.lock().unwrap();
         g.finishes.push((idx, matched));
         self.wake_takers(g, 1);

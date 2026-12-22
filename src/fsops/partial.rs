@@ -1247,7 +1247,7 @@ impl FsOps {
         meta: &Meta,
         flags: u8,
         condition: TargetCondition,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<KeptFile> {
         let (held, target) = self.take_held_basis(path, copy_id)?;
         require_open_target(&held.file, &held.label, condition)?;
         // A content-identical file is kept only when the receiver can vouch
@@ -1292,7 +1292,10 @@ impl FsOps {
                 condition,
             )?;
         }
-        published_identity(&held.file, flags)
+        Ok(KeptFile {
+            identity: published_identity(&held.file, flags)?,
+            metadata: MetadataOutcome::default(),
+        })
     }
 
     #[cfg(test)]
@@ -3386,7 +3389,7 @@ impl FsOps {
         flags: u8,
         condition: TargetCondition,
         expected: Option<&crate::hashing::ExpectedHashes>,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<KeptFile> {
         if let Some(expected) = expected {
             Self::verify_expected_file(
                 &self.held_basis.as_ref().context("no retained basis")?.file,
@@ -4186,7 +4189,7 @@ impl FsOps {
                     *condition,
                     expected_hash.as_ref(),
                 )
-                .map(publication_response),
+                .map(Response::BasisKept),
             Request::StageBasis {
                 path,
                 copy_id,
@@ -5447,6 +5450,7 @@ pub(crate) fn set_replacement_meta_file(
         (false, true),
         replaced,
     )
+    .map(drop)
 }
 
 pub(super) fn set_meta_file_known(
@@ -5464,6 +5468,7 @@ pub(super) fn set_meta_file_known(
         (false, true),
         None,
     )
+    .map(drop)
 }
 
 /// Set a written file's metadata from the metadata read when it was created.
@@ -5485,6 +5490,7 @@ pub(super) fn set_meta_written_file(
         (false, false),
         None,
     )
+    .map(drop)
 }
 
 /// Give an existing file `--in-place=update` wrote its final metadata,
@@ -5532,6 +5538,7 @@ pub(super) fn set_meta_file_for_publication(
         (true, true),
         replaced,
     )
+    .map(drop)
 }
 
 /// The same from the metadata read when it was created
@@ -5552,6 +5559,7 @@ pub(super) fn set_meta_written_file_for_publication(
         (true, false),
         replaced,
     )
+    .map(drop)
 }
 
 /// Apply `meta` under `flags` to the file `f` refers to, whose metadata
@@ -5570,7 +5578,7 @@ pub(super) fn set_meta_file_inner(
     current: &fs::Metadata,
     (before_publication, times_current): (bool, bool),
     replaced: Option<Replaced>,
-) -> Result<()> {
+) -> Result<MetadataOutcome> {
     use std::os::unix::io::AsRawFd;
     // macOS mode and ACL must change together. Keep private staging
     // permissions until publication instead of opening a mode-only window.
@@ -5595,7 +5603,7 @@ pub(super) fn set_meta_file_inner(
         bail!("metadata-only O_PATH repair does not support timestamp changes");
     }
     // Owner first: chown clears setuid/setgid, so final mode follows it.
-    let owner_changed =
+    let mut outcome =
         apply_owner_if_changed(flags, meta, current.uid(), current.gid(), |uid, gid| {
             if path_handle {
                 chown_path_handle(f, uid, gid)
@@ -5603,6 +5611,7 @@ pub(super) fn set_meta_file_inner(
                 std::os::unix::fs::fchown(f, uid, gid)
             }
         })?;
+    let owner_changed = outcome.changed != 0;
     if owner_changed {
         super::access_changed(f);
     }
@@ -5620,6 +5629,7 @@ pub(super) fn set_meta_file_inner(
             || current.mtime() != meta.mtime
             || current.mtime_nsec() as u32 != meta.mtime_nsec)
     {
+        outcome.changed |= flags::TIMES;
         let ts = [
             timespec(0, libc::UTIME_OMIT as u32),
             timespec(meta.mtime, meta.mtime_nsec),
@@ -5628,6 +5638,12 @@ pub(super) fn set_meta_file_inner(
         if r != 0 {
             return Err(io::Error::last_os_error().into());
         }
+    }
+    // Compare with the original permissions, before applying a Linux
+    // ACL temporarily narrows them. Restoring set-ID bits after a chown
+    // is not a separate mode change.
+    if flags & flags::MODE != 0 && current.mode() & 0o7777 != mode & 0o7777 {
+        outcome.changed |= flags::MODE;
     }
     // A Linux ACL before the mode (see `apply_acls`).
     let narrowed = crate::inode_metadata::apply_acls(
@@ -5660,7 +5676,8 @@ pub(super) fn set_meta_file_inner(
         )
     } else {
         crate::inode_metadata::apply_after_acls(f, meta.inode_metadata.as_deref(), mode)
-    }
+    }?;
+    Ok(outcome)
 }
 
 /// Change the owner and group of the file an `O_PATH` handle refers to.
@@ -5687,42 +5704,46 @@ fn chown_path_handle(f: &File, uid: Option<u32>, gid: Option<u32>) -> io::Result
 }
 
 /// Apply only ownership fields whose requested values differ from the
-/// metadata already observed. Returns whether a chown ran, since it may clear
-/// set-id mode bits that a following chmod must restore.
+/// metadata already observed. A successful chown may clear set-ID bits
+/// that a following chmod must restore. A denied best-effort group change
+/// leaves the group alone, independently of any skipped owner.
 pub(super) fn apply_owner_if_changed(
     flags: u8,
     meta: &Meta,
     current_uid: u32,
     current_gid: u32,
     chown: impl Fn(Option<u32>, Option<u32>) -> io::Result<()>,
-) -> Result<bool> {
-    let uid = if flags & flags::OWNER != 0
-        && (is_superuser() || flags & flags::REQUIRE_OWNER != 0)
-        && current_uid != meta.uid
-    {
-        Some(meta.uid)
-    } else {
-        None
-    };
-    let gid = if flags & flags::GROUP != 0 && current_gid != meta.gid {
-        Some(meta.gid)
-    } else {
-        None
-    };
+) -> Result<MetadataOutcome> {
+    let mut outcome = MetadataOutcome::default();
+    let owner = flags & flags::OWNER != 0 && current_uid != meta.uid;
+    let group = flags & flags::GROUP != 0 && current_gid != meta.gid;
+    let uid = (owner && (is_superuser() || flags & flags::REQUIRE_OWNER != 0)).then_some(meta.uid);
+    let gid = group.then_some(meta.gid);
+    if owner && uid.is_none() {
+        outcome.kept |= flags::OWNER;
+    }
     if uid.is_none() && gid.is_none() {
-        return Ok(false);
+        return Ok(outcome);
     }
     match chown(uid, gid) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            if uid.is_some() {
+                outcome.changed |= flags::OWNER;
+            }
+            if group {
+                outcome.changed |= flags::GROUP;
+            }
+        }
         Err(e)
             if e.kind() == io::ErrorKind::PermissionDenied
                 && uid.is_none()
                 && flags & flags::REQUIRE_GROUP == 0 =>
         {
-            Ok(false)
+            outcome.kept |= flags::GROUP;
         }
-        Err(e) => Err(e.into()),
+        Err(e) => return Err(e.into()),
     }
+    Ok(outcome)
 }
 
 // Read from the completed descriptor, never from its mutable published name.

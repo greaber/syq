@@ -564,7 +564,7 @@ impl FsOps {
             Some(failure) => Err(failure),
             None => match self.publish_patch_stream(&mut stream, commit) {
                 Ok(identity) => Ok(SmallPatched {
-                    kept: false,
+                    kept: None,
                     identity,
                     replaced: None,
                 }),

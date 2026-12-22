@@ -1673,7 +1673,7 @@ impl FsOps {
             "small copy staged",
         )?;
         // Each publication/metadata repair has its own outcome. Unchanged
-        // files keep their inode and reconcile only requested mode/ownership.
+        // files keep their inode and reconcile only the requested metadata.
         let results =
             request
                 .files
@@ -1696,7 +1696,7 @@ impl FsOps {
                         return SmallCopyFileResult {
                             disposition: SmallCopyDisposition::Excluded,
                             error: None,
-                            repaired: false,
+                            repair: None,
                         };
                     }
                     let condition = destination
@@ -1724,7 +1724,7 @@ impl FsOps {
                             );
                             SmallCopyFileResult {
                                 disposition: SmallCopyDisposition::Copied,
-                                repaired: false,
+                                repair: None,
                                 error: published
                                     .and_then(|published| stage.finish(&meta, 0, published))
                                     .err()
@@ -1746,11 +1746,11 @@ impl FsOps {
                             } else {
                                 SmallCopyDisposition::QuickChecked
                             };
-                            let error = if let Some((target, held)) = matched_content {
+                            let outcome = if let Some((target, held)) = matched_content {
                                 // A content match repairs timestamps through the
                                 // readable inode that was hashed; O_PATH metadata
                                 // handles intentionally cannot change timestamps.
-                                (|| -> Result<()> {
+                                (|| -> Result<MetadataOutcome> {
                                     let current = held.metadata()?;
                                     require_rooted_named_identity_known(
                                         &target.root,
@@ -1773,12 +1773,11 @@ impl FsOps {
                                         keeping,
                                     )?
                                     .required()
-                                    .map(drop)
+                                    .map(|file| file.metadata)
                                 })()
-                                .err()
-                                .map(|error| wire_error(&error))
+                                .map_err(|error| wire_error(&error))
                             } else if repair == 0 {
-                                None
+                                Ok(MetadataOutcome::default())
                             } else {
                                 match self.destination_relative(&file.path) {
                                     Ok(path) => self
@@ -1789,14 +1788,21 @@ impl FsOps {
                                             flags: checked,
                                         }])
                                         .pop()
-                                        .and_then(Result::err),
-                                    Err(error) => Some(wire_error(&error)),
+                                        .expect("one metadata result")
+                                        .map(|applied| match applied {
+                                            Applied::Metadata(outcome) => outcome,
+                                            Applied::Done => {
+                                                unreachable!("a file repair returns metadata")
+                                            }
+                                        }),
+                                    Err(error) => Err(wire_error(&error)),
                                 }
                             };
                             SmallCopyFileResult {
                                 disposition,
-                                error,
-                                repaired: repair != 0,
+                                repair: (repair != 0)
+                                    .then(|| outcome.as_ref().copied().unwrap_or_default()),
+                                error: outcome.err(),
                             }
                         }
                     }

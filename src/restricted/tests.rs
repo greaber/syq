@@ -10019,12 +10019,12 @@ fn grouped_comparison_keeps_and_patches_files_within_the_grant() {
         patched,
         vec![
             Ok(proto::SmallPatched {
-                kept: true,
+                kept: Some(Default::default()),
                 identity: None,
                 replaced: None
             }),
             Ok(proto::SmallPatched {
-                kept: false,
+                kept: None,
                 identity: None,
                 replaced: None
             }),
@@ -10104,7 +10104,7 @@ fn a_linked_file_whose_times_change_is_replaced_name_by_name() {
     let mut ops = authority.test_ops();
     let replaced = || {
         Ok(proto::SmallPatched {
-            kept: false,
+            kept: None,
             identity: None,
             replaced: Some(proto::ReplaceReason::OtherNames),
         })
@@ -10190,7 +10190,10 @@ fn a_stale_patch_holds_no_bytes_and_leaves_its_record_to_the_retry() {
     let mut reader = start_results(&authority, secret);
     let mut ops = authority.test_ops();
     let kept = Ok(proto::SmallPatched {
-        kept: true,
+        kept: Some(proto::MetadataOutcome {
+            changed: proto::flags::TIMES,
+            kept: 0,
+        }),
         identity: None,
         replaced: None,
     });
@@ -10443,7 +10446,7 @@ fn grouped_patches_charge_their_new_data_and_hold_their_published_size() {
     authority.settle(
         settlement,
         &proto::Response::PatchedBatch(vec![Ok(proto::SmallPatched {
-            kept: false,
+            kept: None,
             identity: None,
             replaced: None,
         })]),
@@ -10457,7 +10460,7 @@ fn grouped_patches_charge_their_new_data_and_hold_their_published_size() {
     authority.settle(
         settlement,
         &proto::Response::PatchedBatch(vec![Ok(proto::SmallPatched {
-            kept: true,
+            kept: Some(Default::default()),
             identity: None,
             replaced: None,
         })]),
@@ -10557,12 +10560,12 @@ fn grouped_patch_results_list_published_and_failed_files() {
         settlement,
         &proto::Response::PatchedBatch(vec![
             Ok(proto::SmallPatched {
-                kept: true,
+                kept: Some(Default::default()),
                 identity: None,
                 replaced: None,
             }),
             Ok(proto::SmallPatched {
-                kept: false,
+                kept: None,
                 identity: None,
                 replaced: None,
             }),
@@ -12122,9 +12125,15 @@ fn both_receivers_settle_each_file_of_an_in_place_batch_alike() {
         assert_eq!(
             patched[..3],
             [
-                settled(None, false),
-                settled(Some(proto::ReplaceReason::OtherNames), false),
-                settled(None, true),
+                settled(None, None),
+                settled(Some(proto::ReplaceReason::OtherNames), None),
+                settled(
+                    None,
+                    Some(proto::MetadataOutcome {
+                        changed: proto::flags::TIMES,
+                        kept: 0
+                    })
+                ),
             ],
             "{case}"
         );
@@ -12342,7 +12351,7 @@ fn both_receivers_hold_leases_on_the_files_they_compared() {
             assert!(patched[1].is_ok(), "{case}: {:?}", patched[1]);
             assert!(fs::read(target.join("trusted")).unwrap() == new, "{case}");
             assert!(
-                matches!(patched[2], Ok(proto::SmallPatched { kept: true, .. })),
+                matches!(patched[2], Ok(proto::SmallPatched { kept: Some(_), .. })),
                 "{case}: {:?}",
                 patched[2]
             );
@@ -14682,7 +14691,7 @@ fn a_small_copy_without_payloads_counts_its_metadata_changes() {
                 proto::Response::SmallFilesCopied(proto::SmallCopyResponse {
                     outcome: proto::SmallCopyOutcome::Published(results),
                     ..
-                }) if results[0].repaired
+                }) if results[0].repair.is_some()
             ),
             "{response:?}"
         );

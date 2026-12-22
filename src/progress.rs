@@ -27,8 +27,8 @@ pub struct Progress {
     pub(crate) metadata_updates: AtomicU64,
     pub(crate) owners_kept: AtomicU64,
     pub(crate) groups_kept: AtomicU64,
+    /// Preview only. A live receiver reports which fields it kept.
     pub(crate) ownership_unconfirmed: AtomicU64,
-    pub(crate) metadata_unconfirmed: AtomicU64,
     pub(crate) hash_matches: AtomicU64,
     pub(crate) linked_matches: AtomicU64,
     pub(crate) container_created: AtomicBool,
@@ -258,7 +258,6 @@ impl Progress {
             owners_kept: AtomicU64::new(0),
             groups_kept: AtomicU64::new(0),
             ownership_unconfirmed: AtomicU64::new(0),
-            metadata_unconfirmed: AtomicU64::new(0),
             hash_matches: AtomicU64::new(0),
             linked_matches: AtomicU64::new(0),
             container_created: AtomicBool::new(false),

@@ -575,8 +575,8 @@ impl SmallPatch {
 /// The outcome of one file of a patch batch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SmallPatched {
-    /// The existing file already held these contents and was kept.
-    pub kept: bool,
+    /// When the existing file was kept, its metadata outcome.
+    pub kept: Option<MetadataOutcome>,
     /// The kept or published inode, when the flags asked for it.
     pub identity: Option<(u64, u64)>,
     /// The receiver would not change the existing file in place, for this
@@ -1973,9 +1973,9 @@ pub enum SmallCopyDisposition {
 pub struct SmallCopyFileResult {
     pub disposition: SmallCopyDisposition,
     pub error: Option<WireError>,
-    /// A file kept unchanged had its metadata changed in place, or tried
-    /// to when `error` says so.
-    pub repaired: bool,
+    /// An attempted metadata repair on a kept file. On failure the
+    /// receiver lists the attempt and the outcome is empty.
+    pub repair: Option<MetadataOutcome>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2076,6 +2076,13 @@ pub struct MetadataOutcome {
     pub kept: u8,
 }
 
+/// A matched file after the receiver has checked and applied its metadata.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeptFile {
+    pub identity: Option<(u64, u64)>,
+    pub metadata: MetadataOutcome,
+}
+
 /// The successful outcome of one operation in an Apply batch.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
@@ -2138,6 +2145,7 @@ pub enum WireResponse<Data> {
         others: Option<Vec<Option<Entry>>>,
     },
     Applied(Vec<ApplyResult>),
+    BasisKept(KeptFile),
     PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
     HeldHashes {

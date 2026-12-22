@@ -20,7 +20,7 @@ pub(super) struct DryRunChanges {
     pub(super) directory_creates: Vec<(PathBytes, &'static str)>,
     pub(super) symlinks: u64,
     pub(super) specials: u64,
-    pub(super) metadata_directories: std::collections::HashMap<PathBytes, MetadataReport>,
+    pub(super) metadata_directories: std::collections::HashMap<PathBytes, MetadataChanges>,
     pub(super) type_replacements: u64,
     /// Hard-link followers a dry run would link: counted as copied files,
     /// as a real copy counts them, but summarized as metadata-only entries

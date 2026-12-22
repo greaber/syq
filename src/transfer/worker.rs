@@ -806,7 +806,7 @@ impl Worker {
                     return Ok(());
                 }
                 if self.sched.range_done(&h) {
-                    self.publish(idx, false)?;
+                    self.publish(idx, None)?;
                 }
             }
             Item::Patch(patch) => {
@@ -1588,7 +1588,7 @@ impl Worker {
                 });
             }
             self.opts.settled_source_job(j, j.dst_entry.as_deref());
-            self.report_completion(j, false);
+            self.report_completion(j, None);
         }
         result
     }
@@ -1923,7 +1923,7 @@ impl Worker {
             Linked,
             /// A verified content match whose metadata is already applied:
             /// only the source check remains.
-            Matched,
+            Matched(MetadataOutcome),
         }
 
         let job = self.job(idx);
@@ -1952,13 +1952,12 @@ impl Worker {
                 // A content-identical file the receiver will not keep is
                 // replaced below, as a changed file is.
                 if !job.replace {
-                    self.finish_matched_basis(idx, &job)?;
-                    return Ok(Plan::Matched);
+                    return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                 }
             }
 
-            if self.try_expected_match(idx, &job)? {
-                return Ok(Plan::Matched);
+            if let Some(outcome) = self.try_expected_match(idx, &job)? {
+                return Ok(Plan::Matched(outcome));
             }
 
             // A file a grouped comparison already found different, or could not
@@ -1976,8 +1975,7 @@ impl Worker {
             if checksum && self.opts.same_host && !reuse_blocks && size > 0 && !job.replace {
                 if let Some(existing) = final_file {
                     if existing.size() == size && self.matches_final_windows(&job)? {
-                        self.finish_matched_basis(idx, &job)?;
-                        return Ok(Plan::Matched);
+                        return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                     known_different = true;
                 }
@@ -1999,8 +1997,7 @@ impl Worker {
                 {
                     let diff = self.diff_final_and_hold(&job)?;
                     if diff.ranges.is_empty() && diff.held_len == Some(size) {
-                        self.finish_matched_basis(idx, &job)?;
-                        return Ok(Plan::Matched);
+                        return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                 }
                 match self.try_snapshot(&job)? {
@@ -2098,8 +2095,7 @@ impl Worker {
                 if inplace && final_is_file && (reuse_blocks || (checksum && !known_different)) {
                     let diff = self.diff_final_and_hold(&job)?;
                     if diff.ranges.is_empty() && diff.held_len == Some(size) {
-                        self.finish_matched_basis(idx, &job)?;
-                        return Ok(Plan::Matched);
+                        return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                     // `--in-place=update`: a differing file the receiver will
                     // not update in place is replaced, from the file it
@@ -2198,8 +2194,7 @@ impl Worker {
                 if final_entry.is_some_and(|entry| entry.size() == size)
                     && self.matches_final_windows(&job)?
                 {
-                    self.finish_matched_basis(idx, &job)?;
-                    return Ok(Plan::Matched);
+                    return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                 }
                 self.stage_comparison(idx, &job, true)?;
                 return Ok(Plan::Send(full()));
@@ -2215,8 +2210,7 @@ impl Worker {
                         let prefetched = hash.is_some();
                         let diff = self.diff_final_with_hash(&job, hash)?;
                         if diff.ranges.is_empty() && diff.held_len == Some(size) {
-                            self.finish_matched_basis(idx, &job)?;
-                            return Ok(Plan::Matched);
+                            return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                         }
                         // A data read here would queue behind the remaining
                         // source hashes while the destination is idle. Let
@@ -2237,8 +2231,7 @@ impl Worker {
             if final_is_file {
                 let diff = self.diff_final_and_hold(&job)?;
                 if diff.ranges.is_empty() && diff.held_len == Some(size) && !job.replace {
-                    self.finish_matched_basis(idx, &job)?;
-                    return Ok(Plan::Matched);
+                    return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                 }
                 if !self.whole_file_hashes(size) {
                     return Ok(Plan::Send(self.stage_large_file(idx, &job, true)?));
@@ -2300,18 +2293,18 @@ impl Worker {
                 self.sched.requeue_probed(idx);
                 return Ok(());
             }
-            Plan::Send(ranges) => (ranges, false),
-            Plan::Matched => (Vec::new(), true),
+            Plan::Send(ranges) => (ranges, None),
+            Plan::Matched(outcome) => (Vec::new(), Some(outcome)),
             Plan::Linked => {
                 self.sched.ranges_ready(idx, vec![]);
                 job.done().store(size, Relaxed);
                 self.progress.bytes_total.fetch_sub(size, Relaxed);
                 self.progress.bytes_unchanged.fetch_add(size, Relaxed);
-                return self.complete_file(job, false);
+                return self.complete_file(job, None);
             }
             Plan::Copied => {
                 self.sched.ranges_ready(idx, vec![]);
-                return self.publish(idx, false);
+                return self.publish(idx, None);
             }
         };
         let to_send: u64 = ranges.iter().map(|(o, e)| e - o).sum();
@@ -2335,7 +2328,7 @@ impl Worker {
                     return Ok(());
                 }
                 if self.sched.range_done(&h) {
-                    self.publish(idx, false)?;
+                    self.publish(idx, None)?;
                 }
             }
             None => self.publish(idx, matched)?,
@@ -4154,7 +4147,7 @@ impl Worker {
             "finalize-ready",
         )?;
         self.receiver_published(idx);
-        self.complete_file(job, false)
+        self.complete_file(job, None)
     }
 
     pub(super) fn contents_match(&mut self, job: &WorkerJob) -> Result<bool> {
@@ -4236,10 +4229,14 @@ impl Worker {
         Ok(true)
     }
 
-    pub(super) fn complete_file(&self, job: WorkerJob, matched: bool) -> Result<()> {
+    pub(super) fn complete_file(
+        &self,
+        job: WorkerJob,
+        matched: Option<MetadataOutcome>,
+    ) -> Result<()> {
         self.opts.settled_source_job(&job, job.dst_entry.as_deref());
         self.report_completion(&job, matched);
-        if matched {
+        if matched.is_some() {
             // Every byte of a matched file was counted as unchanged.
             self.progress.files_total.fetch_sub(1, Relaxed);
             self.progress.files_unchanged.fetch_add(1, Relaxed);
@@ -4271,9 +4268,9 @@ impl Worker {
 
     /// The receiver may have repaired metadata even though every byte
     /// matched. Only count updates the reply can confirm.
-    pub(super) fn report_completion(&self, job: &WorkerJob, matched: bool) {
+    pub(super) fn report_completion(&self, job: &WorkerJob, matched: Option<MetadataOutcome>) {
         let opts = &self.opts;
-        if matched {
+        if let Some(mut outcome) = matched {
             // A hard-link representative can reach the worker for metadata
             // repair alone. try_expected_match then trusts the quick check.
             // A protected destination or a declared digest requires checking
@@ -4289,9 +4286,17 @@ impl Worker {
             let Some(destination) = job.dst_entry.as_deref() else {
                 return;
             };
-            let Some((_, report)) =
-                opts.file_metadata_report(job.rel_bytes(), &job.entry, destination)
-            else {
+            // The receiver sets exact times on a content match. Preserve the
+            // copy's comparison precision when counting a metadata repair.
+            if outcome.changed & flags::TIMES != 0
+                && opts.metadata_fix_flags(job.rel_bytes(), &job.entry, destination) & flags::TIMES
+                    == 0
+            {
+                outcome.changed &= !flags::TIMES;
+            }
+            let inode_changed = outcome.changed == 0
+                && opts.inode_metadata_differs(job.rel_bytes(), &job.entry, destination);
+            if outcome == MetadataOutcome::default() && !inode_changed {
                 if opts.verbose > 0 && !opts.rsync_creation {
                     self.progress.println(&format!(
                         "skip {} ({})",
@@ -4305,11 +4310,13 @@ impl Worker {
                 }
                 return;
             };
-            report.settled(opts, &self.progress, || opts.display_target(&job.dst()));
+            MetadataReport::confirmed(outcome, inode_changed)
+                .settled(opts, &self.progress, || opts.display_target(&job.dst()));
         }
         if opts.itemize {
-            self.progress.println(&opts.itemized_job(job, matched));
-        } else if !matched && opts.verbose > 0 {
+            self.progress
+                .println(&opts.itemized_job(job, matched.is_some()));
+        } else if matched.is_none() && opts.verbose > 0 {
             if opts.rsync_creation {
                 self.progress.println(job.rel());
             } else {
@@ -4326,26 +4333,30 @@ impl Worker {
     // endpoints regardless of matching metadata or an expected digest. A
     // hardlink representative without an expected digest is otherwise kept
     // on matching size and time alone, which --hash-or-copy does not trust.
-    pub(super) fn try_expected_match(&mut self, idx: usize, job: &WorkerJob) -> Result<bool> {
+    pub(super) fn try_expected_match(
+        &mut self,
+        idx: usize,
+        job: &WorkerJob,
+    ) -> Result<Option<MetadataOutcome>> {
         // A file known to differ (`FileJobData::compared`) is not kept.
         if job.replace || job.compared {
-            return Ok(false);
+            return Ok(None);
         }
         let expected = self.opts.expected_hashes_for(job);
         if expected.is_none()
             && !(self.opts.hardlinks && job.entry.nlink > 1 && !self.opts.hash_or_copy)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(destination) = job.dst_entry.as_deref() else {
-            return Ok(false);
+            return Ok(None);
         };
         if self.opts.checksum
             || !self
                 .opts
                 .metadata_matches(job.rel_bytes(), &job.entry, destination)
         {
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(expected) = expected {
             match self.dst.call(Request::ValidateDigest {
@@ -4353,7 +4364,7 @@ impl Worker {
                 expected,
             })? {
                 Response::Ok => {}
-                Response::Err(_) | Response::EndpointError(_) => return Ok(false),
+                Response::Err(_) | Response::EndpointError(_) => return Ok(None),
                 other => bail!("unexpected response validating destination digest: {other:?}"),
             }
         }
@@ -4379,22 +4390,25 @@ impl Worker {
             })?,
             "update metadata after expected digest match",
         )?;
-        match response {
-            Response::Applied(results) if results.len() == 1 => {
-                if let Err(error) = &results[0] {
-                    // A refusal to change the file in place stays readable
-                    // for `replacing`.
-                    return Err(ChangeFailed::replying(
-                        "update metadata after expected digest match",
-                        error.clone(),
-                    ));
+        let outcome = match response {
+            Response::Applied(mut results) if results.len() == 1 => {
+                match results.pop().unwrap() {
+                    Ok(Applied::Metadata(outcome)) => outcome,
+                    Ok(Applied::Done) => bail!("receiver omitted file metadata outcome"),
+                    // A refusal stays readable for `replacing`.
+                    Err(error) => {
+                        return Err(ChangeFailed::replying(
+                            "update metadata after expected digest match",
+                            error,
+                        ))
+                    }
                 }
             }
             other => bail!("unexpected metadata response: {other:?}"),
-        }
+        };
         let (dev, ino, ..) = destination.identity();
         self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
-        Ok(true)
+        Ok(Some(outcome))
     }
 
     pub(super) fn validate_expected_destination(&mut self, job: &WorkerJob) -> Result<()> {
@@ -4475,12 +4489,13 @@ impl Worker {
                 .dst_entry
                 .as_deref()
                 .expect("preview comparison has a destination");
-            let Some((_, report)) =
+            let Some(changes) =
                 self.opts
-                    .file_metadata_report(job.rel_bytes(), &job.entry, destination)
+                    .file_metadata_changes(job.rel_bytes(), &job.entry, destination)
             else {
                 return Ok(());
             };
+            let report = changes.preview(&self.opts);
             report.count(&self.progress);
             (None, "metadata_differs", Some(report))
         } else {

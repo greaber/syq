@@ -1691,7 +1691,7 @@ impl RestrictedAuthority {
                     // to be kept.
                     let kept = matches!(
                         reply,
-                        Some(Ok(proto::SmallPatched { kept: true, .. }))
+                        Some(Ok(proto::SmallPatched { kept: Some(_), .. }))
                             | Some(Err(proto::SmallPatchError { matched: true, .. }))
                     );
                     // A file that no longer met its condition was neither
@@ -1783,7 +1783,7 @@ impl RestrictedAuthority {
                         proto::SmallCopyDisposition::Copied => Change::PublishFile { size },
                         proto::SmallCopyDisposition::QuickChecked
                         | proto::SmallCopyDisposition::ContentMatched
-                            if result.repaired =>
+                            if result.repair.is_some() =>
                         {
                             Change::SetMetadata {
                                 kind: proto::Kind::File,
