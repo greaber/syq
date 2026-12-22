@@ -1121,6 +1121,19 @@ impl Planner<'_> {
                     .map(|(i, _)| &line[..i])
             }
 
+            fn overlaps(selected: &HashSet<&'list [u8]>) -> HashSet<&'list [u8]> {
+                let mut related = HashSet::new();
+                for &rel in selected {
+                    for ancestor in Self::ancestors(rel) {
+                        if selected.contains(ancestor) {
+                            related.insert(ancestor);
+                            related.insert(rel);
+                        }
+                    }
+                }
+                related
+            }
+
             fn stat(
                 &self,
                 src: &mut dyn Conn,
@@ -1330,6 +1343,8 @@ impl Planner<'_> {
             recursed: HashSet::new(),
         };
         let mut completed_subtrees: HashSet<&'list [u8]> = HashSet::new();
+        let mut overlaps = HashSet::new();
+        let mut checked_list = false;
 
         let mut chunks = lines.chunks(crate::scan::BATCH).peekable();
         let mut prepared: VecDeque<PreparedChunk<'list>> = VecDeque::new();
@@ -1473,16 +1488,19 @@ impl Planner<'_> {
                     // Only queue roots known to be independent of the entire
                     // list. A completed ancestor can suppress a child, and a
                     // partial walk can leave that same child to scan later.
-                    let queue_scans = read_ahead && lines.len() <= crate::scan::BATCH;
-                    let mut overlaps = HashSet::new();
-                    if queue_scans && !disjoint {
-                        for &rel in &current.subtrees {
-                            for ancestor in FilesFromState::ancestors(rel) {
-                                if selected.contains(ancestor) {
-                                    overlaps.insert(ancestor);
-                                    overlaps.insert(rel);
-                                }
+                    let queue_scans = read_ahead && current.subtrees.len() > 1;
+                    if queue_scans && !checked_list {
+                        checked_list = true;
+                        if lines.len() <= crate::scan::BATCH {
+                            if !disjoint {
+                                overlaps = FilesFromState::overlaps(&selected);
                             }
+                        } else if lines.iter().any(|line| line.contains(&b'/')) {
+                            // Later chunks haven't been statted. Treat every
+                            // normalized name as a possible root. Borrow the
+                            // paths and keep only related names for later chunks.
+                            let listed = lines.iter().map(Vec::as_slice).collect();
+                            overlaps = FilesFromState::overlaps(&listed);
                         }
                     }
                     let mut queued_until = 0;
