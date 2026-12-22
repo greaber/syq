@@ -280,16 +280,20 @@ with one HEAD request for the bucket itself.
   change to succeed. Changing an existing object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
-- **Unchanged files:** After a copy, syq remembers the objects it copied or
-  checked, so the next copy between the same places on this machine finds
-  most unchanged files from the bucket listing alone. It checks an object
-  with its own request when the listing shows that it was replaced, when the
-  file changed, or when nothing is remembered, as on another machine. An
-  object someone else replaces after the copy has listed the bucket can go
-  unnoticed until the next copy. Copies with `--compare hash` or another
-  `--if-exists` policy don't use what syq remembers. The records take 64
-  bytes per object in `~/.cache/syq/s3-seen/`; you can delete them at any
-  time.
+- **Unchanged files:** Syq remembers the objects a copy uploaded, downloaded
+  or checked. When you repeat the copy on the same machine, it finds
+  unchanged files from the bucket listing, without a request for each. It
+  still checks a file that changed, an object the listing shows was replaced,
+  and any it doesn't remember. With `--copy-metadata`, the first repeat after
+  an upload checks every object once.
+
+  A repeated copy therefore doesn't notice an object that someone else
+  replaces after syq has listed it, or that the listing doesn't show as
+  replaced yet; the next copy does. Nor does it report an unchanged object
+  that you may no longer read. `--compare hash`, `--copy-if`, any
+  `--if-exists` other than `update`, `syq mv`, `--auth-from` and copies
+  between buckets don't use what syq remembers. To make one copy check every
+  object, delete `~/.cache/syq/s3-seen/`, which holds 64 bytes per object.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.
