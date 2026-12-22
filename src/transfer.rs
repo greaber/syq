@@ -4688,11 +4688,12 @@ fn run_transfer(
         // authoritative here, so its operator path is not resolved again.
         // Named symlinks are reported together, as a glob can name several.
         let mut links = Vec::new();
-        stat_registered_sources(
+        stat_native_selectors(
             &mut *src_ctl,
             srcs,
             source_roots.get().expect("source roots registered"),
             &args,
+            &opts,
             |source, entry| {
                 match entry? {
                     Some(entry) if refuses_named_symlink(source.selection, entry.kind) => {
@@ -7118,6 +7119,64 @@ fn inspect_placement_target(conn: &mut dyn Conn, path: &[u8]) -> Result<Option<E
             .pop()
             .flatten(),
     )
+}
+
+/// A held regular file cannot fail its selector type check. Its stat
+/// either verifies that same leaf or returns an endpoint error, and the
+/// helper reports the first such error in argument order. Other selectors
+/// can fail validation on the client before a later endpoint error, so
+/// keep their separate replies.
+fn stat_native_selectors<'a>(
+    conn: &mut dyn Conn,
+    sources: &'a [Location],
+    roots: &[RegisteredSourceRoot],
+    args: &Args,
+    opts: &Opts,
+    mut visit: impl FnMut(&'a Location, Result<Option<Entry>>) -> Result<()>,
+) -> Result<()> {
+    // Keep the control helper's thread budget available for transfer
+    // workers. Larger requests start a persistent metadata pool.
+    const FILES: usize = crate::fsops::SERIAL_STAT_LIMIT;
+    let batch = args.native.interface == Interface::NativeCp
+        && opts.src_remote
+        && !opts.dst_remote
+        && !opts.restricted_source
+        && !opts.inode_preservation.any()
+        && !args.follows_native_source_paths()
+        && sources.len() > crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH
+        && sources.len() == roots.len()
+        && sources.iter().zip(roots).all(|(source, root)| {
+            matches!(
+                source.selection,
+                SourceSelection::Named | SourceSelection::NamedNoFollow | SourceSelection::File
+            ) && root
+                .expected_leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
+                && source_request_bytes(&source.path, Some(&root.selection))
+                    <= SOURCE_BATCH_PATH_BYTES / FILES
+        });
+    if !batch {
+        return stat_registered_sources(conn, sources, roots, args, visit);
+    }
+    for (group, roots) in sources.chunks(FILES).zip(roots.chunks(FILES)) {
+        let entries = stat_many_registered(
+            conn,
+            group.iter().map(|source| source.path.clone()).collect(),
+            Some(roots.iter().map(|root| root.selection.clone()).collect()),
+            false,
+        )?;
+        anyhow::ensure!(
+            entries.len() == group.len(),
+            "stat reply count {} does not match request count {}",
+            entries.len(),
+            group.len()
+        );
+        for (source, entry) in group.iter().zip(entries) {
+            visit(source, Ok(entry))?;
+        }
+    }
+    Ok(())
 }
 
 /// Pipeline a bounded number of lookups, one request per argument. Each

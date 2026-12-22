@@ -84,6 +84,129 @@ fn source_fd_preflight_accounts_for_independent_ssh_broker_claims() {
 }
 
 #[cfg(debug_assertions)]
+fn named_file_pull(t: &Tmp) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(["cp", "--from", "fake"])
+        .args(["--no-tcp", "--no-progress"])
+        .arg("--rsh")
+        .arg(fake_rsh(t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_REGISTERED_STATS", t.path("stats"));
+    command
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_file_pulls_validate_only_regular_operands_in_batches() {
+    for directory in [false, true] {
+        let t = Tmp::new();
+        let names: Vec<_> = (0..if directory { 8 } else { 65 })
+            .map(|i| format!("name{i}"))
+            .collect();
+        for name in &names {
+            if directory && name == "name3" {
+                write(&t.path("src/name3/child"), b"child");
+            } else {
+                write(&t.path(&format!("src/{name}")), name.as_bytes());
+            }
+        }
+        let out = named_file_pull(&t)
+            .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+            .args(["--into", &t.s("dst")])
+            .arg("--dry-run")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let stats = fs::read_to_string(t.path("stats")).unwrap();
+        assert_eq!(
+            stats,
+            if directory {
+                "1\n".repeat(names.len())
+            } else {
+                "31\n31\n3\n".into()
+            }
+        );
+        assert!(!t.path("dst").exists());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_file_pulls_keep_the_first_selector_error_before_a_later_stat_failure() {
+    let t = Tmp::new();
+    let names = ["first", "second", "third", "fourth", "fifth"];
+    let mut command = named_file_pull(&t);
+    for name in names {
+        let path = t.path(&format!("src/{name}"));
+        write(&path, name.as_bytes());
+        command
+            .arg(if name == "first" {
+                "--src-dir"
+            } else {
+                "--src-non-dir"
+            })
+            .arg(path);
+    }
+    let ready = t.path("registered");
+    let release = t.path("continue");
+    let mut child = command
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
+    fs::remove_file(t.path("src/second")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(stderr_of(&out).contains("--src-dir selector"), "{out:?}");
+    assert!(!t.path("dst").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn named_file_pulls_validate_held_leaves_before_creating_the_destination() {
+    let t = Tmp::new();
+    let names = ["z", "y", "x", "w", "v", "u"].map(String::from);
+    for name in &names {
+        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    }
+    let ready = t.path("registered");
+    let release = t.path("continue");
+    let mut child = named_file_pull(&t)
+        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
+    fs::rename(t.path("src/y"), t.path("src/saved")).unwrap();
+    write(&t.path("src/y"), b"substitute");
+    fs::remove_file(t.path("src/v")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("registered source leaf changed identity"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(t.path("stats")).unwrap(), "6\n");
+    assert!(!t.path("dst").exists());
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn pull_scans_queue_only_independent_selected_roots() {
     for (listed, filtered) in [(false, false), (true, false), (false, true)] {
