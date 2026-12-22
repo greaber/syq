@@ -212,6 +212,26 @@ const UPLOAD: &[&str] = &[
 ];
 
 #[test]
+fn a_separately_authorized_upload_can_fit_the_whole_small_batch() {
+    let lab = Lab::start("ok");
+    let large = vec![b'x'; 1 << 20];
+    std::fs::write(lab.path("server-home/dataset/large"), &large).unwrap();
+    let tuning = ["--performance-tuning", "s3-objects=257,s3-requests=257"];
+    let output = lab.run(&[UPLOAD, &tuning].concat());
+    assert!(output.status.success(), "{}", output_text(&output));
+    for name in ["a", "sub/b", "large"] {
+        let local = lab.path(&format!("server-home/dataset/{name}"));
+        let stored = lab
+            .path("stored-by-fixture")
+            .join(local.file_name().unwrap());
+        assert_eq!(
+            std::fs::read(local).unwrap(),
+            std::fs::read(stored).unwrap()
+        );
+    }
+}
+
+#[test]
 fn a_separately_authorized_upload_keeps_its_small_file_limit_before_pruning() {
     let lab = Lab::start("ok");
     std::fs::File::create(lab.path("server-home/dataset/large"))
