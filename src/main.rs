@@ -381,8 +381,8 @@ fn run() {
         return;
     }
     if argv.get(1).and_then(|arg| arg.to_str()) == Some(ssh_connect::FLAG) {
-        if let Err(error) = ssh_connect::run(&argv[2..]) {
-            crate::output::exit_on_error(&error, 255, "syq");
+        if !ssh_connect::run(&argv[2..]) {
+            crate::output::exit(255);
         }
         return;
     }

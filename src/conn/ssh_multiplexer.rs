@@ -6,7 +6,7 @@ pub(crate) struct SshMultiplexer {
     /// signal ends the run; None in persistent mode, where the socket lives
     /// in the shared per-user runtime directory and deliberately outlives
     /// this process.
-    pub(super) _directory: Option<crate::private_broker::SignalCleanedDir>,
+    pub(super) directory: Option<crate::private_broker::SignalCleanedDir>,
     pub(super) path: PathBuf,
     pub(super) domain: Option<crate::persistence::Domain>,
     /// A managed persistence scope keeps its control master alive, so later
@@ -400,7 +400,7 @@ impl SshMultiplexer {
         let path = directory.path().join("socket");
         crate::persistence::validate_openssh_socket_path(&path)?;
         Ok(Self {
-            _directory: Some(directory),
+            directory: Some(directory),
             path,
             domain: None,
             persistent: false,
@@ -431,7 +431,7 @@ impl SshMultiplexer {
         let domain = scope.domain().clone();
         let global = domain.is_default();
         Ok(Self {
-            _directory: None,
+            directory: None,
             path,
             domain: Some(domain),
             persistent: true,
@@ -454,7 +454,7 @@ impl SshMultiplexer {
         workers: Option<std::sync::Arc<crate::destination::ssh::workers::Authorization>>,
     ) -> Self {
         Self {
-            _directory: None,
+            directory: None,
             path: control.into(),
             domain: None,
             persistent: true,

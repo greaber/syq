@@ -10,7 +10,7 @@ fn fake_ssh(t: &Tmp, port: u16, config: &str) -> PathBuf {
         &ssh,
         format!(
             r#"#!/usr/bin/env python3
-import os, socket, subprocess, sys
+import os, signal, socket, subprocess, sys
 arguments = sys.argv[1:]
 prefix = 'ProxyCommand='
 commands = [argument[len(prefix):] for argument in arguments if argument.startswith(prefix)]
@@ -36,12 +36,16 @@ if commands:
     assert arguments[:3] == ['-o', 'ProxyUseFdpass=yes', '-o'], arguments
     if 'FAKE_NO_FETCH' in os.environ:
         print('ssh gets no connection', file=log, flush=True)
+        if os.environ['FAKE_NO_FETCH'] == 'interrupted':
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGINT)
         sys.exit(255)
     ours, theirs = socket.socketpair()
     helper = subprocess.Popen([os.environ['SHELL'], '-c', 'exec ' + commands[0]], stdin=theirs, stdout=theirs)
     theirs.close()
     data, descriptors, _, _ = socket.recv_fds(ours, 1, 1)
-    assert descriptors, 'no connection'
+    if not descriptors:
+        sys.exit('proxy dialer did not pass back a connection')
     assert helper.wait() == 0
     connection = socket.socket(fileno=descriptors[0])
     nodelay = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
@@ -59,10 +63,24 @@ os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
 /// Copies a file with a user's shell that prints something as it starts, and
 /// returns the lines that the fake ssh logged.
 fn copy(t: &Tmp, ssh: &Path, set: &[(&str, &str)]) -> Vec<String> {
+    let output = run(t, ssh, set);
+    assert_output_ok(&output);
+    let stderr = stderr_of(&output);
+    assert!(!stderr.contains("proxy dialer"), "{stderr}");
+    assert_eq!(fs::read(t.path("copy")).unwrap(), b"payload");
+    logged(t)
+}
+
+fn logged(t: &Tmp) -> Vec<String> {
+    let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+    log.lines().map(str::to_owned).collect()
+}
+
+fn run(t: &Tmp, ssh: &Path, set: &[(&str, &str)]) -> Output {
     write(&t.path("source"), b"payload");
     let shell = t.path("bin/shell");
     executable(&shell, b"#!/bin/sh\necho welcome\nexec /bin/sh \"$@\"\n");
-    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+    Command::new(env!("CARGO_BIN_EXE_syq"))
         .args(["cp", "source", "--to", "server", "--as"])
         .arg(t.path("copy"))
         .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
@@ -77,11 +95,7 @@ fn copy(t: &Tmp, ssh: &Path, set: &[(&str, &str)]) -> Vec<String> {
         .envs(set.iter().copied())
         .current_dir(t.path(""))
         .capture_output()
-        .unwrap();
-    assert_output_ok(&output);
-    assert_eq!(fs::read(t.path("copy")).unwrap(), b"payload");
-    let log = fs::read_to_string(t.path("rsh.log")).unwrap();
-    log.lines().map(str::to_owned).collect()
+        .unwrap()
 }
 
 fn listen() -> (TcpListener, u16) {
@@ -120,11 +134,16 @@ fn a_host_whose_key_ssh_would_ask_about_is_left_to_ssh() {
     );
     let ssh = fake_ssh(&t, port, &config);
     let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
-    write(&known, format!("127.0.0.1 {key}\n").as_bytes());
+    // A server can show its own key even where a certificate is expected.
+    let unknown = format!("127.0.0.1 {key}\n@cert-authority [127.0.0.1]:{port} {key}\n");
+    write(&known, unknown.as_bytes());
     let log = copy(&t, &ssh, &[]);
     assert!(log.iter().all(|line| line == "ssh connects"), "{log:?}");
     fs::remove_file(t.path("rsh.log")).unwrap();
-    write(&known, format!("[127.0.0.1]:{port} {key}\n").as_bytes());
+    write(
+        &known,
+        format!("{unknown}[127.0.0.1]:{port} {key}\n").as_bytes(),
+    );
     let log = copy(&t, &ssh, &[]);
     assert_eq!(log[0], format!("syq connected to {port} nodelay True"));
 }
@@ -139,9 +158,9 @@ fn a_host_that_refuses_is_left_to_ssh() {
     assert!(log.iter().all(|line| line == "ssh connects"), "{log:?}");
 }
 
-/// A connection that ssh cannot fetch is closed, and ssh makes its own.
+/// The server sees no connection for an ssh that cannot use it.
 #[test]
-fn a_login_that_gets_no_connection_starts_again_without_one() {
+fn a_login_whose_ssh_does_not_ask_starts_again_without_a_connection() {
     let t = Tmp::new();
     let (server, port) = listen();
     let log = copy(&t, &fake_ssh(&t, port, ""), &[("FAKE_NO_FETCH", "1")]);
@@ -151,8 +170,19 @@ fn a_login_that_gets_no_connection_starts_again_without_one() {
         log[1..].iter().all(|line| line == "ssh connects"),
         "{log:?}"
     );
-    let (mut connection, _) = server.accept().unwrap();
-    assert_eq!(connection.read(&mut [0]).unwrap(), 0);
+    server.set_nonblocking(true).unwrap();
+    assert!(server.accept().is_err());
+}
+
+/// Whatever interrupted ssh is about to end syq as well.
+#[test]
+fn an_interrupted_login_does_not_start_again() {
+    let t = Tmp::new();
+    let (_server, port) = listen();
+    let ssh = fake_ssh(&t, port, "");
+    let output = run(&t, &ssh, &[("FAKE_NO_FETCH", "interrupted")]);
+    assert!(!output.status.success());
+    assert_eq!(logged(&t), ["ssh gets no connection"]);
 }
 
 #[cfg(target_os = "linux")]

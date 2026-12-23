@@ -38,8 +38,9 @@ impl RemoteSpec {
     }
 
     pub(super) fn remote_bootstrap(&self) -> Result<RemoteBootstrap> {
-        let mut cmd = self.login_command(remote_helper::probe_command());
-        cmd.stdin(Stdio::null())
+        let mut cmd = self.ssh_command(SshConnection::Independent, false);
+        cmd.arg(remote_helper::probe_command())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let out = run_captured(&mut cmd, None)
@@ -171,8 +172,9 @@ impl RemoteSpec {
 
     pub(super) fn try_remote_download(&self, target: Target) -> Result<RemoteDownloadOutcome> {
         let script = remote_helper::download_script(target);
-        let mut cmd = self.login_command(&format!("sh -c {}", shell_words::quote(&script)));
-        cmd.stdin(Stdio::piped())
+        let mut cmd = self.ssh_command(SshConnection::Independent, false);
+        cmd.arg(format!("sh -c {}", shell_words::quote(&script)))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd
@@ -334,8 +336,9 @@ impl RemoteSpec {
 
     pub(super) fn upload_helper(&self, target: Target, binary: &[u8]) -> Result<()> {
         let script = remote_helper::upload_script(target);
-        let mut cmd = self.login_command(&format!("sh -c {}", shell_words::quote(&script)));
-        cmd.stdin(Stdio::piped())
+        let mut cmd = self.ssh_command(SshConnection::Independent, false);
+        cmd.arg(format!("sh -c {}", shell_words::quote(&script)))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let out = run_captured(&mut cmd, Some(binary))

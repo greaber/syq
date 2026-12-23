@@ -6,14 +6,17 @@
 //! delayed acknowledgement instead, 40 ms each. No option of ssh changes
 //! that, but `ProxyUseFdpass` lets a `ProxyCommand` hand ssh a socket.
 //!
-//! So syq connects first, and then starts ssh with a command that runs this
-//! program again to fetch the socket. That one ends at once: no data goes
-//! through it. When syq cannot connect, it starts ssh as usual, which tries
-//! for itself and says what is wrong.
+//! That command is this program again. It asks the syq that started ssh for a
+//! connection, which syq then makes, hands it to ssh and ends: no data goes
+//! through it. If syq cannot connect, it ends that ssh, which has said nothing
+//! yet, and starts ssh as usual to try for itself and say what is wrong.
+//!
+//! A server counts a connection that does not log in against this machine, so
+//! syq makes none before there is an ssh waiting for it.
 
 use std::ffi::{OsStr, OsString};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd, AsRawFd as _, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,8 +26,7 @@ use std::time::{Duration, Instant};
 pub(crate) const FLAG: &str = "--ssh-connect";
 
 /// How long ssh may take to say how it would connect. It usually takes a few
-/// milliseconds. With a slow configuration, the first login starts this much
-/// later.
+/// milliseconds.
 const CONFIGURATION: Duration = if cfg!(debug_assertions) {
     Duration::from_secs(20)
 } else {
@@ -33,15 +35,11 @@ const CONFIGURATION: Duration = if cfg!(debug_assertions) {
 
 /// How long looking up the host's key and addresses may take. ssh need not
 /// look for the addresses again.
-const LOOKUP: Duration = Duration::from_secs(2);
+const LOOKUP: Duration = Duration::from_secs(1);
 
 /// How long a host has to accept the connection before ssh tries instead. A
 /// first packet that is lost is sent again after a second.
 const CONNECT: Duration = Duration::from_secs(2);
-
-/// How long a connection waits for the ssh it is for to fetch it, which takes
-/// milliseconds unless this machine is overloaded.
-const FETCH: Duration = Duration::from_secs(20);
 
 /// ssh starts a `ProxyCommand` with this shell instead of the user's. That
 /// one may print something as it starts, which would go to ssh in place of
@@ -49,8 +47,8 @@ const FETCH: Duration = Duration::from_secs(20);
 const SHELL: &str = "/bin/sh";
 
 /// How long a route is good for. The logins that start together share it; one
-/// that starts later in a long copy may find another network.
-const ROUTE: Duration = Duration::from_secs(5);
+/// that starts later may find another network.
+const ROUTE: Duration = Duration::from_secs(1);
 
 /// The connections for the logins that share a `SshMultiplexer`.
 #[derive(Debug, Default)]
@@ -60,96 +58,119 @@ pub(crate) struct Connections(Mutex<Known>);
 struct Known {
     /// ssh had to connect for one login, so it does for the ones after it.
     left_to_ssh: bool,
-    /// An ssh has fetched its connection, so later ones can too.
-    proven: bool,
     /// The recent routes, with the arguments of the login each is for. A
     /// `Match` in ssh's configuration can depend on the remote command.
     routes: Vec<(Vec<OsString>, Instant, Route)>,
-    /// Holds a socket for each connection until ssh has fetched it.
+    /// Holds the socket of each offer, unless the multiplexer has a private
+    /// directory for that.
     directory: Option<crate::private_broker::SignalCleanedDir>,
     offered: u64,
 }
 
 impl Connections {
-    /// Connect for `login`, a complete ssh command for `host`. The command
-    /// that uses the connection must start at once: a server counts a
-    /// connection that does not log in against this machine. None if
-    /// ssh would do more than connect to one of the host's addresses, if that
-    /// fails, if anything here is unclear, or once `cancelled`. Then `login`
-    /// does it all.
-    pub(crate) fn connect_for(
+    /// The command to start instead of `login`, a complete ssh command for
+    /// `host`, and the offer to `serve` it with. The offer's socket goes in
+    /// `directory`, if there is a private one. None if ssh would do more
+    /// than connect to one of the host's addresses, if anything here is
+    /// unclear, or once `cancelled`. Then `login` does it all.
+    pub(crate) fn offer(
         &self,
         login: &Command,
         host: &str,
+        directory: Option<&Path>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Option<(Command, Offer)> {
-        let connected = self.offer(login, host, cancelled);
-        if connected.is_none() {
-            self.known().left_to_ssh = true;
+        let offered = program().and_then(|program| {
+            let (route, socket) = self
+                .known()
+                .prepare(login, host, directory, &program, cancelled)?;
+            let command = with_connection_from(&socket, &program, login)?;
+            let listener =
+                crate::process::with_inheritance_guard(|| UnixListener::bind(&socket)).ok()?;
+            let offer = Offer {
+                listener,
+                socket,
+                route,
+            };
+            Some((command, offer))
+        });
+        if offered.is_none() {
+            self.leave_to_ssh();
         }
-        connected
+        offered
     }
 
-    /// Whether an ssh has fetched its connection before.
-    pub(crate) fn proven(&self) -> bool {
-        self.known().proven
-    }
-
-    /// After the login that `offer` was for: whether its ssh `failed` without
-    /// fetching the connection, so that the login can start again without
-    /// one. The connection is closed then.
-    pub(crate) fn unused(&self, offer: &Offer, failed: bool) -> bool {
-        let unused = failed && offer.take_back();
-        let mut known = self.known();
-        known.left_to_ssh |= unused;
-        known.proven |= !unused;
-        unused
+    /// ssh connects by itself from now on.
+    pub(crate) fn leave_to_ssh(&self) {
+        self.known().left_to_ssh = true;
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
+}
 
-    fn offer(
-        &self,
-        login: &Command,
-        host: &str,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Option<(Command, Offer)> {
-        let program = program().filter(|_| is_ssh(login.get_program()))?;
-        let (route, socket) = self.known().prepare(login, host, &program, cancelled)?;
-        let command = with_connection_from(&socket, &program, login)?;
-        let listener =
-            crate::process::with_inheritance_guard(|| UnixListener::bind(&socket)).ok()?;
-        if cancelled() {
-            return None;
-        }
-        let connection = route.connect()?;
-        let offered = socket.clone();
-        std::thread::Builder::new()
-            .spawn(move || {
-                if hand_over(&listener, &connection).is_ok() {
-                    let _ = std::fs::remove_file(offered);
-                }
-            })
-            .ok()?;
-        Some((command, Offer(socket)))
+/// A connection for one ssh, made when that asks for it. Only this user's
+/// processes can reach the socket.
+pub(crate) struct Offer {
+    listener: UnixListener,
+    socket: PathBuf,
+    route: Route,
+}
+
+impl Drop for Offer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
-/// Where an ssh fetches its connection. The socket is gone once it has.
-pub(crate) struct Offer(PathBuf);
-
 impl Offer {
-    /// Fetch the connection if nobody has, and close it.
-    fn take_back(&self) -> bool {
-        match UnixStream::connect(&self.0) {
-            Ok(offer) => crate::descriptor_broker::receive_message(&offer, 1)
-                .is_ok_and(|(_, connections)| !connections.is_empty()),
-            // The offer has expired.
-            Err(error) => error.kind() == std::io::ErrorKind::ConnectionRefused,
+    /// Wait until the ssh whose standard output is `output` asks for its
+    /// connection, connect, and hand it over. If this is false, that ssh has
+    /// ended or `end` has ended it, and there is no connection.
+    pub(crate) fn serve(
+        self,
+        output: &impl AsFd,
+        cancelled: &dyn Fn() -> bool,
+        end: impl FnOnce(),
+    ) -> bool {
+        // ssh sends no output before it has logged in, only its end.
+        let asking =
+            first_ready(self.listener.as_raw_fd(), output.as_fd().as_raw_fd()).and_then(|()| {
+                let (asking, _) =
+                    crate::process::with_inheritance_guard(|| self.listener.accept()).ok()?;
+                Some(asking)
+            });
+        let served = asking.as_ref().is_some_and(|asking| {
+            let connection = (!cancelled()).then(|| self.route.connect()).flatten();
+            connection.is_some_and(|connection| {
+                let descriptors = [connection.as_raw_fd()];
+                crate::descriptor_broker::send_message(asking.as_raw_fd(), &[0], &descriptors)
+                    .is_ok()
+            })
+        });
+        if !served {
+            // Before `asking` closes, on which ssh would complain.
+            end();
+        }
+        served
+    }
+}
+
+/// Wait for one of the descriptors to have something to read, or its end.
+/// None if that is not `first`.
+fn first_ready(first: RawFd, other: RawFd) -> Option<()> {
+    let mut descriptors = [first, other].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    while unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) } < 0 {
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return None;
         }
     }
+    (descriptors[0].revents != 0).then_some(())
 }
 
 impl Known {
@@ -158,21 +179,25 @@ impl Known {
         &mut self,
         login: &Command,
         host: &str,
+        directory: Option<&Path>,
         program: &str,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Option<(Route, PathBuf)> {
         if self.left_to_ssh {
             return None;
         }
-        if self.directory.is_none() {
+        if directory.is_none() && self.directory.is_none() {
             self.directory = crate::conn::private_ssh_directory().ok();
         }
-        let directory = self.directory.as_ref()?.path();
+        let directory = directory.or(self.directory.as_ref().map(|own| own.path()))?;
         self.routes.retain(|(_, found, _)| found.elapsed() < ROUTE);
         let arguments: Vec<OsString> = login.get_args().map(OsString::from).collect();
         let route = match self.routes.iter().find(|(of, _, _)| *of == arguments) {
             Some((_, _, route)) => route.clone(),
             None => {
+                if !is_openssh(login.get_program()) || !Path::new(SHELL).exists() {
+                    return None;
+                }
                 let connected = with_connection_from(&directory.join("0"), program, login)?;
                 let mut route = Route::direct(&configuration(login, &connected, host, cancelled)?)?;
                 route.look_up(cancelled)?;
@@ -198,52 +223,25 @@ fn with_connection_from(socket: &Path, program: &str, login: &Command) -> Option
     Some(command)
 }
 
-/// Give the first process that asks on `listener` the `connection`. Only this
-/// user's processes can reach it.
-fn hand_over(listener: &UnixListener, connection: &TcpStream) -> std::io::Result<()> {
-    let mut asked = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let deadline = Instant::now() + FETCH;
-    while asked.revents == 0 {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        if unsafe { libc::poll(&mut asked, 1, left.as_millis() as libc::c_int + 1) } < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-    let (asking, _) = crate::process::with_inheritance_guard(|| listener.accept())?;
-    crate::descriptor_broker::send_message(asking.as_raw_fd(), &[0], &[connection.as_raw_fd()])
-}
-
-/// `syq --ssh-connect SOCKET`: fetch the connection offered there, and send it
-/// to ssh over standard output.
-pub(crate) fn run(argv: &[OsString]) -> anyhow::Result<()> {
-    use anyhow::Context as _;
+/// `syq --ssh-connect SOCKET`: ask for the connection offered there, and send
+/// it to ssh over standard output. False if there is none: whoever offered it
+/// has ended ssh then, or is gone.
+pub(crate) fn run(argv: &[OsString]) -> bool {
     let [socket] = argv else {
-        anyhow::bail!("{FLAG} is for ssh commands that syq starts");
+        return false;
     };
-    let syq = UnixStream::connect(socket).context("fetch the connection for ssh")?;
-    let (payload, connections) = crate::descriptor_broker::receive_message(&syq, 1)
-        .context("fetch the connection for ssh")?;
-    let [connection] = connections.as_slice() else {
-        anyhow::bail!("there is no connection for ssh");
-    };
-    crate::descriptor_broker::send_message(1, &payload, &[connection.as_raw_fd()])
-        .context("hand the connection to ssh")
+    let connection = UnixStream::connect(socket)
+        .and_then(|syq| crate::descriptor_broker::receive_message(&syq, 1));
+    connection.is_ok_and(|(payload, connection)| {
+        connection.len() == 1
+            && crate::descriptor_broker::send_message(1, &payload, &[connection[0].as_raw_fd()])
+                .is_ok()
+    })
 }
 
 /// What ssh says it would do for `login`. None unless it says that it would
 /// do the same for `connected`, apart from where the connection comes from.
-/// That finds options that exclude each other, and a `Match exec` that
-/// depends on the shell.
+/// That finds options that exclude each other.
 fn configuration(
     login: &Command,
     connected: &Command,
@@ -252,10 +250,15 @@ fn configuration(
 ) -> Option<String> {
     let deadline = Instant::now() + CONFIGURATION;
     let ask = |command: &Command| {
+        let mut question = Command::new(command.get_program());
+        // ssh fails when it needs this shell for a `Match exec`. Such a
+        // command may depend on the user's shell, be slow, or try the server
+        // with a connection that does not log in, so ssh alone runs it.
+        question.args(command.get_args()).env("SHELL", "/dev/null");
         crate::ssh_config::SshConfig::for_command(
-            command,
+            &question,
             host,
-            // A `Match exec` command that takes too long ends as well.
+            // An interrupt must not look like an answer (`answer`).
             crate::ssh_config::Group::Own,
             deadline,
             cancelled,
@@ -269,12 +272,9 @@ fn configuration(
             .ok()?;
         Some((ask(login)?, connected.join().ok()??))
     })?;
-    let rest = |config: &str| -> Vec<String> {
-        config
-            .lines()
-            .filter(|line| !line.starts_with("proxy"))
-            .map(str::to_owned)
-            .collect()
+    let rest = |config: &'_ str| {
+        let lines = config.lines().filter(|line| !line.starts_with("proxy"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
     };
     let value = |name| crate::ssh_config::value(&connected, name);
     let used = value("proxycommand").is_some_and(|command| command.contains(FLAG))
@@ -295,9 +295,9 @@ fn program() -> Option<String> {
     program.into_string().ok().filter(|path| plain(path))
 }
 
-/// Whether `program` is ssh itself. A script or another program under its
+/// Whether `program` is OpenSSH itself. A script or another program under its
 /// name can take connections elsewhere, for instance through a proxy.
-fn is_ssh(program: &OsStr) -> bool {
+fn is_openssh(program: &OsStr) -> bool {
     #[cfg(debug_assertions)]
     if std::env::var_os("SYQ_TEST_SSH_SCRIPT").is_some() {
         return true;
@@ -311,16 +311,12 @@ fn is_ssh(program: &OsStr) -> bool {
                 .find(|path| path.is_file())
         })
     };
-    let Some(path) = path.and_then(|path: PathBuf| path.canonicalize().ok()) else {
-        return false;
-    };
-    let mut start = [0; 4];
-    path.file_name() == Some(OsStr::new("ssh"))
-        && std::fs::File::open(&path)
-            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut start))
-            .is_ok()
-        // Executables start with bytes that text does not have.
-        && start.iter().any(|byte| !matches!(byte, b' '..=b'~' | b'\t' | b'\n' | b'\r'))
+    // The name it gives itself in its version.
+    const NAME: &[u8] = b"OpenSSH_";
+    path.and_then(|path: PathBuf| std::fs::read(path).ok())
+        .is_some_and(|program| {
+            !program.starts_with(b"#!") && program.windows(NAME.len()).any(|text| text == NAME)
+        })
 }
 
 /// Neither a shell nor ssh's own `%` expansion changes such text.
@@ -372,7 +368,6 @@ impl Route {
         // does something else with a `ProxyCommand` than without one.
         let direct = none("proxycommand")
             && none("proxyjump")
-            && none("canonicalizepermittedcnames")
             && value("bindaddress").is_none()
             && value("bindinterface").is_none()
             && value("connectionattempts")? == "1"
@@ -441,7 +436,11 @@ impl Route {
                         deadline,
                         cancelled,
                     )
-                    .is_some()
+                    .is_some_and(|found| {
+                        // Comments, and markers such as `@cert-authority`:
+                        // ssh may still ask about a host's own key then.
+                        found.lines().any(|line| !line.starts_with(['#', '@']))
+                    })
             };
             if !self.key_files.iter().any(found) {
                 return None;
@@ -478,13 +477,15 @@ impl Route {
     }
 }
 
-/// What `command` prints, if it succeeds.
+/// What `command` prints, if it succeeds. It runs in a group of its own: an
+/// interrupt that ended it, and not yet syq, would look like a failed lookup,
+/// after which syq starts ssh.
 fn answer(
     command: &mut Command,
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<String> {
-    let output = crate::process::capture_output_bounded_in_this_group(
+    let output = crate::process::capture_output_bounded(
         "a lookup before an SSH login",
         command.stdin(std::process::Stdio::null()),
         deadline,
@@ -569,7 +570,6 @@ hostname box.example
 port 2200
 addressfamily any
 canonicalizehostname false
-canonicalizepermittedcnames none
 checkhostip no
 controlmaster false
 controlpath none
@@ -652,7 +652,6 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
             "bindinterface wg0",
             "canonicalizehostname yes",
             "canonicalizehostname always",
-            "canonicalizepermittedcnames *.a.example:*.b.example",
             "checkhostip yes",
             "controlpath /home/alice/.ssh/shared",
             "gssapitrustdns yes",
@@ -675,20 +674,20 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
     }
 
     #[test]
-    fn only_ssh_itself_is_given_a_connection() {
+    fn only_openssh_itself_is_given_a_connection() {
         let directory = crate::test_support::tempdir().unwrap();
         let path = directory.path().join("ssh");
-        std::fs::write(&path, b"\x7fELF\x02\x01").unwrap();
-        assert!(is_ssh(path.as_os_str()));
-        // Under another name it may be anything.
-        let other = directory.path().join("firejail");
-        std::fs::rename(&path, &other).unwrap();
-        std::os::unix::fs::symlink(&other, &path).unwrap();
-        assert!(!is_ssh(path.as_os_str()));
+        let is = |contents: &[u8]| {
+            std::fs::write(&path, contents).unwrap();
+            is_openssh(path.as_os_str())
+        };
+        assert!(is(b"\x7fELF\x02\x01 OpenSSH_10.0p2\0"));
+        assert!(!is(b"\x7fELF\x02\x01 a launcher\0"));
+        assert!(!is(
+            b"#!/bin/sh\n# for OpenSSH_10.0\nexec proxychains ssh \"$@\"\n"
+        ));
         std::fs::remove_file(&path).unwrap();
-        assert!(!is_ssh(path.as_os_str()));
-        std::fs::write(&path, b"#!/bin/sh\nexec proxychains ssh \"$@\"\n").unwrap();
-        assert!(!is_ssh(path.as_os_str()));
+        assert!(!is_openssh(path.as_os_str()));
     }
 
     #[test]

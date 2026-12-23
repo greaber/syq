@@ -2756,21 +2756,6 @@ impl RemoteSpec {
         }
     }
 
-    /// A login of its own, to start at once.
-    fn login_command(&self, remote_command: &str) -> Command {
-        let mut login = self.ssh_command(SshConnection::Independent, false);
-        login.arg(remote_command);
-        // Nothing starts this one again if its ssh cannot use the connection.
-        let proven = |mux: &SshMultiplexer| mux.connections.proven();
-        if self.ssh_multiplexer.as_deref().is_some_and(proven) {
-            if let Some((connected, _)) = self.connect_for(SshConnection::Independent, &login, None)
-            {
-                return connected;
-            }
-        }
-        login
-    }
-
     fn ssh_command(&self, connection: SshConnection, verbose: bool) -> Command {
         let mut cmd = Command::new(&self.rsh[0]);
         if matches!(
@@ -2861,10 +2846,10 @@ impl RemoteSpec {
         cmd
     }
 
-    /// Connect for `login`, a complete command for a login (`ssh_connect`).
-    /// The command returned is to start at once instead. None if ssh is to
-    /// connect, or needs no connection.
-    fn connect_for(
+    /// Offer to connect for `login`, a complete command for a login
+    /// (`ssh_connect`), and return the command to start instead. None if ssh
+    /// is to connect, or needs no connection.
+    fn offer_connection(
         &self,
         connection: SshConnection,
         login: &Command,
@@ -2880,11 +2865,12 @@ impl RemoteSpec {
                 SshConnection::Control => !mux.persistent,
                 SshConnection::Worker | SshConnection::OptionalChannel => false,
             };
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         applies
             .then(|| {
-                mux.connections.connect_for(login, &self.host, &|| {
-                    setups.is_some_and(|setups| setups.cancelled())
-                })
+                let directory = mux.directory.as_ref().map(|directory| directory.path());
+                mux.connections
+                    .offer(login, &self.host, directory, &cancelled)
             })
             .flatten()
     }
@@ -3282,37 +3268,6 @@ impl RemoteSpec {
         classify_ssh_failure: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<RemoteConn> {
-        let connect = |role, offered: &mut Option<crate::ssh_connect::Offer>| {
-            self.connect_offering(
-                compress,
-                ssh_connection,
-                role,
-                classify_ssh_failure,
-                setups,
-                offered,
-            )
-        };
-        let mut offered = None;
-        let result = connect(role.clone(), &mut offered);
-        let unused = offered
-            .zip(self.ssh_multiplexer.as_ref())
-            .is_some_and(|(offer, mux)| mux.connections.unused(&offer, result.is_err()));
-        if unused {
-            return connect(role, &mut None);
-        }
-        result
-    }
-
-    /// `offered` gets the connection made for the login, if any.
-    fn connect_offering(
-        &self,
-        compress: bool,
-        ssh_connection: SshConnection,
-        role: ConnectionRole,
-        classify_ssh_failure: bool,
-        setups: Option<&std::sync::Arc<WorkerSetups>>,
-        offered: &mut Option<crate::ssh_connect::Offer>,
-    ) -> Result<RemoteConn> {
         if setups.is_some_and(|setups| setups.cancelled()) {
             return Err(SetupCancelled.into());
         }
@@ -3454,14 +3409,11 @@ impl RemoteSpec {
             .receiver_host
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
-        let worker_setup = setups.map(|setups| setups.begin()).transpose()?;
+        let mut offer = None;
         if !self.local_process && login.is_none() {
-            // Nothing keeps ssh from starting now.
-            if let Some((connected, offer)) = self.connect_for(ssh_connection, &cmd, setups) {
-                cmd = connected;
-                *offered = Some(offer);
-            } else if setups.is_some_and(|setups| setups.cancelled()) {
-                return Err(SetupCancelled.into());
+            if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
+                cmd = command;
+                offer = Some(offered);
             }
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
@@ -3479,6 +3431,7 @@ impl RemoteSpec {
                 Stdio::inherit()
             },
         );
+        let mut worker_setup = setups.map(|setups| setups.begin()).transpose()?;
         let mut child = cmd
             .spawn_guarded()
             .map_err(crate::resources::allocation_error)
@@ -3525,6 +3478,34 @@ impl RemoteSpec {
             setup.started(child.id(), independent_approved);
         }
         let output = child.stdout.take().unwrap();
+        if let Some(offer) = offer {
+            let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+            let mut interrupted = false;
+            let served = offer.serve(&output, &cancelled, || {
+                // The copy may signal the child until the child is reaped.
+                drop(worker_setup.take());
+                let _ = child.kill();
+                interrupted = child.wait().is_ok_and(|status| {
+                    use std::os::unix::process::ExitStatusExt as _;
+                    status
+                        .signal()
+                        .is_some_and(|signal| signal != libc::SIGKILL)
+                });
+            });
+            // The signal that ended ssh may be ending syq as well.
+            if !served && !interrupted {
+                if let Some(mux) = &self.ssh_multiplexer {
+                    mux.connections.leave_to_ssh();
+                }
+                return self.connect_once(
+                    compress,
+                    ssh_connection,
+                    role,
+                    classify_ssh_failure,
+                    setups,
+                );
+            }
+        }
         let input = child.stdin.take().unwrap();
         let transport = Transport {
             child: Some(child),
