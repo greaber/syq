@@ -539,6 +539,46 @@ fn small_batch_reads_sparse_sources_without_seeking_extents() {
 }
 
 #[test]
+fn a_small_batch_read_stops_after_the_file_that_reaches_its_limit() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let reads: Vec<_> = (0..3)
+        .map(|i| {
+            let path = directory.path().join(format!("file{i}"));
+            fs::write(&path, [i; 4]).unwrap();
+            SmallRead {
+                path: path.as_os_str().as_bytes().to_vec(),
+                source: None,
+                attempt: 0,
+                len: 4,
+            }
+        })
+        .collect();
+    let mut ops = FsOps::new();
+    // Each limit holds for one request.
+    let hour = std::time::Duration::from_secs(3600);
+    for (limit, expected) in [
+        (None, 3),
+        (Some(std::time::Duration::ZERO), 1),
+        (None, 3),
+        (Some(hour), 3),
+    ] {
+        if limit.is_some() {
+            ops.small_read_limit = limit;
+        }
+        let response = ops.handle(&Request::ReadSmallBatch(reads.clone()));
+        let Response::SmallBlocks(blocks) = response else {
+            panic!("unexpected response {response:?}")
+        };
+        assert_eq!(blocks.len(), expected, "{limit:?}");
+        for (i, block) in blocks.into_iter().enumerate() {
+            let block = block.unwrap();
+            assert_eq!(block.data, [i as u8; 4]);
+            assert!(block.source.is_some());
+        }
+    }
+}
+
+#[test]
 fn range_reads_reuse_a_returned_buffer_after_short_reads_and_errors() {
     let directory = crate::test_support::tempdir().unwrap();
     let path = directory.path().join("source");

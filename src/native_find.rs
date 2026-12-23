@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::fsops::{PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, PathBytes, SourceRootBase};
 use crate::rooted::{RelativePath, Root};
-use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading, Wide};
+use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading, Selected, Selects, Wide};
 
 /// A field `--include` adds to `--json` output.
 #[derive(
@@ -450,7 +450,7 @@ const RETAINED_DIRECTORIES: usize = 16;
 struct Walk<'a, W> {
     out: &'a mut W,
     matches: Matches,
-    policy: crate::expression::Policy,
+    policy: Arc<crate::expression::Policy>,
     ignore: Option<Arc<ignore::gitignore::Gitignore>>,
     depth: Option<u32>,
     read_link_targets: bool,
@@ -487,6 +487,8 @@ struct Pending {
     entry: Entry,
     /// The directory it is, if the walk enters that.
     directory: Option<Arc<Directory>>,
+    /// What the filter says of it, if that was asked ahead of the walk.
+    selected: Selected,
     depth: u32,
 }
 
@@ -521,7 +523,7 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
                 .include
                 .as_ref()
                 .is_some_and(|fields| fields.contains(&Field::LinkTarget)),
-        policy,
+        policy: Arc::new(policy),
         ignore: crate::scan::build_ignore(&options.ignore)?.map(Arc::new),
         depth: options.depth,
         skipped: 0,
@@ -600,6 +602,64 @@ fn select(selector: &SourceSelector, path: &[u8], follow: bool) -> Result<Select
     })
 }
 
+/// Whether `--where` selects an entry, for a filter that reads extended
+/// attributes through what `open` gives. The inner error says why they could
+/// not be read.
+fn match_xattrs(
+    policy: &crate::expression::Policy,
+    path: &[u8],
+    entry: &Entry,
+    open: impl Fn() -> Result<std::fs::File>,
+) -> Result<Result<bool>> {
+    use crate::expression::{Facts, ListingFields, Need, Xattrs};
+    use std::os::unix::fs::MetadataExt;
+    let file = crate::expression::file_from_entry(entry);
+    let mut xattrs = Xattrs::default();
+    let mut handle = None;
+    loop {
+        let error =
+            match policy.listing_match(Facts::Complete(&file), path, ListingFields::Local(&xattrs))
+            {
+                Ok(selected) => return Ok(Ok(selected)),
+                Err(error) => error,
+            };
+        let (name, presence) = match error.downcast::<Need>()? {
+            Need::Xattr(name) => (name, false),
+            Need::HasXattr(name) => (name, true),
+            need => bail!("internal error: {need} for a filesystem entry"),
+        };
+        let read = (|| {
+            // macOS cannot open a socket, so its attributes read as
+            // absent there.
+            let socket = cfg!(target_os = "macos") && entry.kind == Kind::Socket;
+            if handle.is_none() && !socket {
+                let opened = open()?;
+                let stat = opened.metadata()?;
+                anyhow::ensure!(
+                    (stat.dev(), stat.ino()) == (entry.dev, entry.ino),
+                    "changed while listing"
+                );
+                handle = Some(opened);
+            }
+            let Some(file) = &handle else {
+                xattrs.values.insert(name, None);
+                return Ok(());
+            };
+            if presence {
+                let present = crate::inode_metadata::has_xattr(file, &name)?;
+                xattrs.present.insert(name, present);
+            } else {
+                let value = crate::inode_metadata::read_xattr(file, &name)?;
+                xattrs.values.insert(name, value);
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = read {
+            return Ok(Err(error));
+        }
+    }
+}
+
 impl<W: Sink> Walk<'_, W> {
     fn root(&mut self, selection: Selection) -> Result<()> {
         let (metadata, mut entry) = crate::scan::read_selected_root(
@@ -620,6 +680,7 @@ impl<W: Sink> Walk<'_, W> {
                 &selection.relative,
                 &selection.display,
                 &entry,
+                None,
                 1,
             );
         }
@@ -633,6 +694,7 @@ impl<W: Sink> Walk<'_, W> {
             report_ignored: false,
             link_targets: self.read_link_targets,
             depth: self.depth,
+            selects: self.selects_ahead(&selection.display),
             order: Order::Nested,
             hold: None,
         };
@@ -649,6 +711,7 @@ impl<W: Sink> Walk<'_, W> {
             let Pending {
                 entry,
                 directory,
+                selected,
                 depth,
             } = match work {
                 Work::Entry(item) => item,
@@ -712,6 +775,7 @@ impl<W: Sink> Walk<'_, W> {
                 &join(&selection.relative, &entry.path),
                 &join(&selection.display, &entry.path),
                 &entry,
+                selected,
                 depth,
             )?;
             if self.matches.full() {
@@ -747,9 +811,10 @@ impl<W: Sink> Walk<'_, W> {
         pending.reserve(entries.iter().map(Vec::len).sum());
         for found in entries.into_iter().flatten() {
             match found {
-                Ok((entry, below)) => pending.push(Work::Entry(Pending {
+                Ok((entry, below, selected)) => pending.push(Work::Entry(Pending {
                     entry,
                     directory: below,
+                    selected,
                     depth: directory.level() + 1,
                 })),
                 Err((path, error)) => self.report_unreadable(format!(
@@ -835,9 +900,9 @@ impl<W: Sink> Walk<'_, W> {
         // chunk's results beside its pending entries rather than a second copy.
         for chunk in entries.chunks(crate::scan::FIRST_BATCH) {
             let directory = (&*children.directory, &*children.path);
-            let inspected = reading.entries(&file, directory, chunk, true);
+            let inspected = reading.entries(&file, directory, chunk, true, true);
             for (name, inspected) in chunk.iter().zip(inspected) {
-                let (entry, below) = match inspected {
+                let (entry, below, selected) = match inspected {
                     Ok(inspected) => inspected,
                     Err((path, error)) => {
                         // The walk may reach its last match before this name.
@@ -854,6 +919,7 @@ impl<W: Sink> Walk<'_, W> {
                 pending.push(Work::Entry(Pending {
                     entry,
                     directory: below,
+                    selected,
                     depth: children.directory.level() + 1,
                 }));
             }
@@ -862,11 +928,13 @@ impl<W: Sink> Walk<'_, W> {
             children.entries.nth(count - 1);
             let limit = self.retain_limit.get_or_insert_with(|| {
                 // Leave headroom for root-relative opens, readdir and attribute
-                // reads, accounting for descriptors inherited by the process.
+                // reads, several of which can go on at a time, accounting for
+                // descriptors inherited by the process.
+                let headroom = if reading.selects.is_some() { 16 } else { 8 };
                 crate::resources::Descriptors::current().map_or(0, |fds| {
                     fds.limit
                         .saturating_sub(fds.open)
-                        .saturating_sub(8)
+                        .saturating_sub(headroom)
                         .min(RETAINED_DIRECTORIES as u64) as usize
                 })
             });
@@ -897,69 +965,24 @@ impl<W: Sink> Walk<'_, W> {
         Ok(())
     }
 
-    /// Whether `--where` selects an entry whose filter reads extended
-    /// attributes, or `None` when they could not be read; that is reported
-    /// and the entry is skipped.
-    fn match_xattrs(
-        &mut self,
-        root: &Root,
-        relative: &[u8],
-        path: &[u8],
-        file: &crate::expression::File,
-        entry: &Entry,
-    ) -> Result<Option<bool>> {
-        use crate::expression::{Facts, ListingFields, Need, Xattrs};
-        use std::os::unix::fs::MetadataExt;
-        let mut xattrs = Xattrs::default();
-        let mut handle = None;
-        loop {
-            let error = match self.policy.listing_match(
-                Facts::Complete(file),
-                path,
-                ListingFields::Local(&xattrs),
-            ) {
-                Ok(selected) => return Ok(Some(selected)),
-                Err(error) => error,
-            };
-            let (name, presence) = match error.downcast::<Need>()? {
-                Need::Xattr(name) => (name, false),
-                Need::HasXattr(name) => (name, true),
-                need => bail!("internal error: {need} for a filesystem entry"),
-            };
-            let read = (|| {
-                // macOS cannot open a socket, so its attributes read as
-                // absent there.
-                let socket = cfg!(target_os = "macos") && entry.kind == Kind::Socket;
-                if handle.is_none() && !socket {
-                    let opened = root.open_metadata(&RelativePath::new(relative)?)?;
-                    let stat = opened.metadata()?;
-                    anyhow::ensure!(
-                        (stat.dev(), stat.ino()) == (entry.dev, entry.ino),
-                        "changed while listing"
-                    );
-                    handle = Some(opened);
-                }
-                let Some(file) = &handle else {
-                    xattrs.values.insert(name, None);
-                    return Ok(());
-                };
-                if presence {
-                    let present = crate::inode_metadata::has_xattr(file, &name)?;
-                    xattrs.present.insert(name, present);
-                } else {
-                    let value = crate::inode_metadata::read_xattr(file, &name)?;
-                    xattrs.values.insert(name, value);
-                }
-                Ok::<_, anyhow::Error>(())
-            })();
-            if let Err(error) = read {
-                self.report_unreadable(format!(
-                    "cannot read extended attributes of {}: {error:#}",
-                    display(path)
-                ))?;
-                return Ok(None);
-            }
+    /// What a walk beneath a root shown as `display` asks of each entry before
+    /// it comes to that, if the filter reads extended attributes.
+    fn selects_ahead(&self, display: &[u8]) -> Option<Arc<Selects>> {
+        if !self.policy.requirements().needs_xattrs {
+            return None;
         }
+        let (policy, display) = (self.policy.clone(), display.to_vec());
+        Some(Arc::new(move |root, directory, name, entry| {
+            // The walk opens it again if that fails, which may be for want of
+            // descriptors, and says why in words that name its path.
+            let unopened = std::cell::Cell::new(false);
+            let open = || {
+                let opened = root.open_metadata_in_directory(directory, name);
+                opened.inspect_err(|_| unopened.set(true))
+            };
+            let selected = match_xattrs(&policy, &join(&display, &entry.path), entry, open);
+            selected.ok().filter(|_| !unopened.get())
+        }))
     }
 
     fn emit(
@@ -968,17 +991,30 @@ impl<W: Sink> Walk<'_, W> {
         relative: &[u8],
         path: &[u8],
         entry: &Entry,
+        selected: Selected,
         depth: u32,
     ) -> Result<()> {
         if self.policy.selection.is_some() {
-            let file = crate::expression::file_from_entry(entry);
-            let selected = if self.policy.requirements().needs_xattrs {
-                self.match_xattrs(root, relative, path, &file, entry)?
-            } else {
-                Some(self.policy.selects_listing(&file, path)?)
+            let selected = match selected {
+                Some(selected) => selected,
+                None if self.policy.requirements().needs_xattrs => {
+                    let open = || root.open_metadata(&RelativePath::new(relative)?);
+                    match_xattrs(&self.policy, path, entry, open)?
+                }
+                None => {
+                    let file = crate::expression::file_from_entry(entry);
+                    Ok(self.policy.selects_listing(&file, path)?)
+                }
             };
-            if selected != Some(true) {
-                return Ok(());
+            match selected {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(error) => {
+                    return self.report_unreadable(format!(
+                        "cannot read extended attributes of {}: {error:#}",
+                        display(path)
+                    ));
+                }
             }
         }
         self.unflushed = true;

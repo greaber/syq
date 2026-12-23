@@ -1,4 +1,6 @@
 //! Download one HTTP resource into a staged local file.
+mod parts;
+
 use crate::process::signals;
 use crate::{
     cli::Args,
@@ -6,13 +8,13 @@ use crate::{
     output::display_name,
     progress::human,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use http::{header, HeaderName, HeaderValue, Response, StatusCode};
 use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
     Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 #[derive(Clone, Debug)]
@@ -61,14 +63,14 @@ fn redirect(from: &Url, location: &str) -> Result<Url> {
     Ok(next)
 }
 
-/// Follow redirects from `url`. `condition` identifies the representation a
-/// HEAD inspected at one URL, so it goes only to a request for that URL.
+/// Follow redirects from `url`, leaving it where they led. Also returns how
+/// long the last server took to answer.
 fn request(
     agent: &ureq::Agent,
     url: &mut Url,
     head: bool,
-    condition: Option<(&Url, &(HeaderName, HeaderValue))>,
-) -> Result<Response<ureq::Body>> {
+    headers: &[(HeaderName, HeaderValue)],
+) -> Result<(Response<ureq::Body>, Duration)> {
     let mut redirects = 0;
     loop {
         // Fragments identify positions within the same HTTP resource.
@@ -78,15 +80,16 @@ fn request(
         } else {
             agent.get(url.as_str())
         };
-        if let Some((_, (name, value))) = condition.filter(|(target, _)| *target == url) {
-            req = req.header(name.clone(), value.clone());
+        for (name, value) in headers {
+            req = req.header(name, value);
         }
+        let asked = Instant::now();
         let response = req
             .header(header::ACCEPT_ENCODING, "identity")
             .call()
             .context("HTTP source request failed")?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            return Ok(response);
+            return Ok((response, asked.elapsed()));
         }
         ensure!(redirects < 10, "HTTP source exceeded 10 redirects");
         redirects += 1;
@@ -101,30 +104,15 @@ fn request(
     }
 }
 
-/// The condition that asks GET for the representation HEAD inspected: a
-/// strong ETag, or else a valid Last-Modified time.
-fn validator(headers: &http::HeaderMap) -> Option<(HeaderName, HeaderValue)> {
-    if let Some(tag) = headers
-        .get(header::ETAG)
-        .filter(|tag| tag.as_bytes().starts_with(b"\""))
-    {
-        return Some((header::IF_MATCH, tag.clone()));
-    }
-    last_modified(headers)?;
-    Some((
-        header::IF_UNMODIFIED_SINCE,
-        headers[header::LAST_MODIFIED].clone(),
-    ))
+fn last_modified(headers: &http::HeaderMap) -> Option<i64> {
+    http_date(headers.get(header::LAST_MODIFIED)?)
 }
 
-fn last_modified(headers: &http::HeaderMap) -> Option<i64> {
+fn http_date(value: &HeaderValue) -> Option<i64> {
     use aws_smithy_types::{date_time::Format, DateTime};
-    DateTime::from_str(
-        headers.get(header::LAST_MODIFIED)?.to_str().ok()?,
-        Format::HttpDate,
-    )
-    .ok()
-    .map(|t| t.secs())
+    DateTime::from_str(value.to_str().ok()?, Format::HttpDate)
+        .ok()
+        .map(|t| t.secs())
 }
 
 fn content_length(headers: &http::HeaderMap) -> Result<Option<u64>> {
@@ -145,63 +133,163 @@ fn complete(status: StatusCode) -> Result<()> {
     Ok(())
 }
 
+/// Whether the body says itself where it ends.
+fn framed(headers: &http::HeaderMap) -> bool {
+    let codings = headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .next_back();
+    codings.is_some_and(|codings| {
+        codings
+            .as_bytes()
+            .to_ascii_lowercase()
+            .ends_with(b"chunked")
+    })
+}
+
+/// The length that HEAD gives for the file at `url`. A response that only
+/// ends with its connection does not show whether it is complete.
+fn length_from_head(agent: &ureq::Agent, url: &Url, get: &http::HeaderMap) -> Result<Option<u64>> {
+    let mut inspected = url.clone();
+    let (head, _) = request(agent, &mut inspected, true, &[])
+        .context("check the length of an HTTP source that did not announce it")?;
+    let status = head.status();
+    // The server may not answer HEAD here. One that has a problem may have
+    // had that before the end of the file.
+    let problem = status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED;
+    ensure!(
+        !problem && status != StatusCode::TOO_MANY_REQUESTS,
+        "HTTP source did not announce its length, and returned {status} when asked for it"
+    );
+    if status != StatusCode::OK || inspected != *url {
+        return Ok(None);
+    }
+    let head = head.headers();
+    let same = [header::ETAG, header::LAST_MODIFIED]
+        .iter()
+        .all(|name| (get.get(name).zip(head.get(name))).is_none_or(|(a, b)| a == b));
+    ensure!(
+        same,
+        "HTTP source changed during the download; retry the copy"
+    );
+    content_length(head)
+}
+
+/// Do something that waits for the network, unless a signal ends the download
+/// first. The thread then ends with the process.
+fn cancellable<T: Send + 'static>(
+    cancelled: &AtomicBool,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let (sender, result) = sync_channel(1);
+    std::thread::Builder::new()
+        .name("http-request".into())
+        .spawn(move || sender.send(work()))?;
+    loop {
+        check_cancelled(cancelled)?;
+        match result.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("an HTTP request thread ended"),
+        }
+    }
+}
+
+/// Write the whole file from one response, which `length` and what HEAD says
+/// have to agree with.
+fn copy_whole(
+    agent: &ureq::Agent,
+    url: &Url,
+    response: Response<ureq::Body>,
+    length: Option<u64>,
+    stage: &mut std::fs::File,
+    cancelled: &AtomicBool,
+) -> Result<u64> {
+    let (parts, body) = response.into_parts();
+    let headers = parts.headers;
+    let bytes = copy_body(body, stage, cancelled)?;
+    let length = match length {
+        None if !framed(&headers) => {
+            let (agent, url) = (agent.clone(), url.clone());
+            cancellable(cancelled, move || length_from_head(&agent, &url, &headers))?
+        }
+        length => length,
+    };
+    ensure!(
+        length.is_none_or(|size| bytes == size),
+        "HTTP download length differs from Content-Length"
+    );
+    Ok(bytes)
+}
+
+/// Begin the download at `url` anew with a single response, after parts of it
+/// could not be had. Fails unless that is of the version and `size` that the
+/// `first` response had.
+fn begin_anew(
+    agent: &ureq::Agent,
+    url: &Url,
+    (first, size): (&http::HeaderMap, u64),
+    stage: &mut std::fs::File,
+    cancelled: &AtomicBool,
+) -> Result<u64> {
+    use std::io::Seek;
+    let (response, url) = {
+        let (agent, mut url) = (agent.clone(), url.clone());
+        cancellable(cancelled, move || {
+            let (response, _) = request(&agent, &mut url, false, &[])?;
+            Ok((response, url))
+        })?
+    };
+    complete(response.status())?;
+    let headers = response.headers();
+    let same = [header::ETAG, header::LAST_MODIFIED]
+        .iter()
+        .all(|name| headers.get(name) == first.get(name));
+    let length = content_length(headers)?;
+    ensure!(
+        same && length.is_none_or(|length| length == size),
+        "HTTP source changed during the download; retry the copy"
+    );
+    stage.set_len(0)?;
+    stage.rewind()?;
+    // Without a length of its own, being as long as before does not show that
+    // it is complete.
+    let bytes = copy_whole(agent, &url, response, length, stage, cancelled)?;
+    ensure!(
+        bytes == size,
+        "HTTP source changed during the download; retry the copy"
+    );
+    Ok(bytes)
+}
+
 pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
     let agent = crate::tls::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_per_read(Some(Duration::from_secs(60)))
+        .max_idle_connections(parts::MOST)
+        .max_idle_connections_per_host(parts::MOST)
         .build()
         .new_agent();
-    let mut inspected_url = plan.url.clone();
-    let head = request(&agent, &mut inspected_url, true, None)?;
+    let mut url = plan.url.clone();
     // GET-only signed URLs can reject HEAD with 403, even when GET is
-    // permitted. The GET response is authoritative if HEAD was unavailable.
-    let inspected = (head.status() == StatusCode::OK).then_some(head);
-    let mut inspected_length = None;
-    let response = match inspected {
-        Some(head) if args.dry_run => head,
-        inspected => {
-            let condition = inspected.as_ref().and_then(|r| validator(r.headers()));
-            // GET starts at the URL the user named. When its redirects reach
-            // another resource than HEAD's did, what HEAD reported describes
-            // that other resource and does not apply.
-            let mut url = plan.url.clone();
-            let get = request(
-                &agent,
-                &mut url,
-                false,
-                condition.as_ref().map(|c| (&inspected_url, c)),
-            )?;
-            if get.status() == StatusCode::PRECONDITION_FAILED {
-                bail!("HTTP source changed between HEAD and GET; retry the copy");
-            }
-            complete(get.status())?;
-            if let Some(head) = inspected.filter(|_| url == inspected_url) {
-                inspected_length = content_length(head.headers())?;
-                if let Some((name, value)) = &condition {
-                    let header = if name == header::IF_MATCH {
-                        header::ETAG
-                    } else {
-                        header::LAST_MODIFIED
-                    };
-                    ensure!(
-                        get.headers().get(header).is_none_or(|v| v == value),
-                        "HTTP source changed between HEAD and GET; retry the copy"
-                    );
-                }
-            }
+    // permitted, so a preview then asks for the file without reading it.
+    let head = (args.dry_run)
+        .then(|| request(&agent, &mut url, true, &[]))
+        .transpose()?
+        .filter(|(head, _)| head.status() == StatusCode::OK);
+    let (response, setup) = match head {
+        Some(head) => head,
+        None => {
+            url = plan.url.clone();
+            let get = request(&agent, &mut url, false, &[])?;
+            complete(get.0.status())?;
             get
         }
     };
     let length = content_length(response.headers())?;
-    if let (Some(head), Some(get)) = (inspected_length, length) {
-        ensure!(
-            head == get,
-            "HTTP source Content-Length changed between HEAD and GET"
-        );
-    }
-    let length = length.or(inspected_length);
     if args.verbose != 0 && !args.quiet {
         if let Some(tag) = response.headers().get(header::ETAG) {
             crate::output::diagnostic!("HTTP ETag {tag:?}");
@@ -224,7 +312,8 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
     // the error path, which removes it.
     let cancelled = Arc::new(AtomicBool::new(false));
     let _signals = cancel_on_signals(&cancelled)?;
-    let body = response.into_body();
+    let source =
+        length.and_then(|size| parts::Source::new(&agent, &url, response.headers(), size, setup));
     let copied = crate::descriptor_copy::write_local_stream(
         args,
         &plan.destination,
@@ -232,12 +321,21 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         metadata,
         || check_cancelled(&cancelled),
         |stage| {
-            let bytes = copy_body(body, stage, &cancelled)?;
-            ensure!(
-                length.is_none_or(|size| bytes == size),
-                "HTTP download length differs from Content-Length"
-            );
-            Ok(bytes)
+            let Some(source) = source else {
+                return copy_whole(&agent, &url, response, length, stage, &cancelled);
+            };
+            let size = source.size();
+            crate::fsops::preallocate_download(stage, size)?;
+            let (first, body) = response.into_parts();
+            let check = || check_cancelled(&cancelled);
+            let Some(error) = parts::download(source, body, stage, check)? else {
+                return Ok(size);
+            };
+            let whole = begin_anew(&agent, &plan.url, (&first.headers, size), stage, &cancelled);
+            check_cancelled(&cancelled)?;
+            whole.with_context(|| {
+                format!("HTTP download did not complete ({error:#}), nor did another attempt")
+            })
         },
     )
     .with_context(|| format!("HTTP download to {}", plan.destination_name()))?;

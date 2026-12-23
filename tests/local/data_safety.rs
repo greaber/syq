@@ -224,7 +224,7 @@ type MountedCase<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
 /// namespace of its own that ends with it. None where this account may not
 /// mount in one, except on GitHub, whose workflows allow it.
 #[cfg(target_os = "linux")]
-fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
+pub(super) fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
     with_mounts(t, mounts, &[&[env!("CARGO_BIN_EXE_syq")], args].concat())
 }
 
@@ -1299,8 +1299,7 @@ fn temporary_directory_permissions_restore_after_copy_failure() {
 /// Every mode restores the exact mode afterwards, and no dry run changes
 /// anything. `syq cp` widens nothing by default, `syq rsync` what rsync does.
 /// A failure names the mode that would have avoided it.
-#[test]
-fn directory_widening_modes_choose_which_directories_change() {
+fn widening_mode_chooses_which_directories_change(widen: &str) {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
@@ -1323,90 +1322,107 @@ fn directory_widening_modes_choose_which_directories_change() {
     ];
     for &(case, restricted, mode, needed) in cases {
         let rsync = case.starts_with("rsync");
-        for widen in ["default", "none", "rsync", "all"] {
-            for dry_run in [false, true] {
-                let t = Tmp::new();
-                write(&t.path("src/file"), b"new contents");
-                fs::create_dir_all(t.path("ro")).unwrap();
-                fs::create_dir_all(t.path("anc/dst")).unwrap();
-                let restricted = t.path(restricted);
-                fs::set_permissions(&restricted, fs::Permissions::from_mode(mode)).unwrap();
-                let before = fs::metadata(&restricted).unwrap();
-                let (src, src_file) = (t.s("src"), t.s("src/file"));
-                let src_contents = format!("{src}/");
-                let (ro, ro_slash) = (t.s("ro"), format!("{}/", t.s("ro")));
-                let (ro_name, anc_dst, anc_new) =
-                    (t.s("ro/name"), t.s("anc/dst"), t.s("anc/new/dst"));
-                let (mut args, written) = match case {
-                    "contents" => (vec!["cp", "--srcs-in", &src, "--into", &ro], "ro/file"),
-                    "tree-as" => (vec!["cp", &src, "--as", &ro], "ro/file"),
-                    "named" => (vec!["cp", &src, "--into", &ro], "ro/src/file"),
-                    "file-into" => (vec!["cp", &src_file, "--into", &ro], "ro/file"),
-                    "file-as" => (vec!["cp", &src_file, "--as", &ro_name], "ro/name"),
-                    "ancestor" => (vec!["cp", &src_file, "--into", &anc_dst], "anc/dst/file"),
-                    "missing-parent" => (
-                        vec!["cp", &src_file, "--into", &anc_new],
-                        "anc/new/dst/file",
-                    ),
-                    "rsync-contents" => (vec!["rsync", "-r", &src_contents, &ro_slash], "ro/file"),
-                    _ => (vec!["rsync", "-r", &src, &ro_slash], "ro/src/file"),
-                };
-                let option = match (widen, rsync) {
-                    ("default", _) => None,
-                    (_, false) => Some(format!("--widen-dirs={widen}")),
-                    (_, true) => Some(format!("--syq-widen-dirs={widen}")),
-                };
-                args.extend(option.as_deref());
-                if dry_run {
-                    args.push("--dry-run");
-                }
-                let out = native_syq(&args);
-                let after = fs::metadata(&restricted).unwrap();
-                fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
-                let label = format!("{case} {mode:o}, {widen}, dry={dry_run}: {out:?}");
-                let effective = match widen {
-                    "default" if rsync => "rsync",
-                    "default" => "none",
-                    other => other,
-                };
-                let widens = match needed {
-                    "rsync" => effective != "none",
-                    _ => effective == "all",
-                };
-                assert_eq!(after.mode() & 0o7777, mode, "{label}");
-                // The destination itself cannot be searched: refused before
-                // anything is planned, as rsync does, unless `all` widens it.
-                let refused = restricted == t.path("ro") && mode & 0o100 == 0 && effective != "all";
-                if refused {
-                    assert_eq!(out.status.code(), Some(1), "{label}");
-                    // The refused destination is one only `all` widens.
-                    let hint = format!("widen-dirs={needed} may help");
-                    assert!(stderr_of(&out).contains(&hint), "{label}");
-                }
-                if dry_run {
-                    assert_eq!(
-                        (after.ctime(), after.ctime_nsec()),
-                        (before.ctime(), before.ctime_nsec()),
-                        "{label}"
-                    );
-                    assert!(!t.path(written).exists(), "{label}");
-                    continue;
-                }
-                assert_eq!(out.status.success(), widens, "{label}");
-                assert_eq!(t.path(written).exists(), widens, "{label}");
-                if !widens {
-                    assert_eq!(
-                        (after.ctime(), after.ctime_nsec()),
-                        (before.ctime(), before.ctime_nsec()),
-                        "{label}"
-                    );
-                    // The hint names the narrowest mode that avoids the failure.
-                    let hint = format!("widen-dirs={needed} may help");
-                    assert!(stderr_of(&out).contains(&hint), "{label}");
-                }
+        for dry_run in [false, true] {
+            let t = Tmp::new();
+            write(&t.path("src/file"), b"new contents");
+            fs::create_dir_all(t.path("ro")).unwrap();
+            fs::create_dir_all(t.path("anc/dst")).unwrap();
+            let restricted = t.path(restricted);
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(mode)).unwrap();
+            let before = fs::metadata(&restricted).unwrap();
+            let (src, src_file) = (t.s("src"), t.s("src/file"));
+            let src_contents = format!("{src}/");
+            let (ro, ro_slash) = (t.s("ro"), format!("{}/", t.s("ro")));
+            let (ro_name, anc_dst, anc_new) = (t.s("ro/name"), t.s("anc/dst"), t.s("anc/new/dst"));
+            let (mut args, written) = match case {
+                "contents" => (vec!["cp", "--srcs-in", &src, "--into", &ro], "ro/file"),
+                "tree-as" => (vec!["cp", &src, "--as", &ro], "ro/file"),
+                "named" => (vec!["cp", &src, "--into", &ro], "ro/src/file"),
+                "file-into" => (vec!["cp", &src_file, "--into", &ro], "ro/file"),
+                "file-as" => (vec!["cp", &src_file, "--as", &ro_name], "ro/name"),
+                "ancestor" => (vec!["cp", &src_file, "--into", &anc_dst], "anc/dst/file"),
+                "missing-parent" => (
+                    vec!["cp", &src_file, "--into", &anc_new],
+                    "anc/new/dst/file",
+                ),
+                "rsync-contents" => (vec!["rsync", "-r", &src_contents, &ro_slash], "ro/file"),
+                _ => (vec!["rsync", "-r", &src, &ro_slash], "ro/src/file"),
+            };
+            let option = match (widen, rsync) {
+                ("default", _) => None,
+                (_, false) => Some(format!("--widen-dirs={widen}")),
+                (_, true) => Some(format!("--syq-widen-dirs={widen}")),
+            };
+            args.extend(option.as_deref());
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let out = native_syq(&args);
+            let after = fs::metadata(&restricted).unwrap();
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+            let label = format!("{case} {mode:o}, {widen}, dry={dry_run}: {out:?}");
+            let effective = match widen {
+                "default" if rsync => "rsync",
+                "default" => "none",
+                other => other,
+            };
+            let widens = match needed {
+                "rsync" => effective != "none",
+                _ => effective == "all",
+            };
+            assert_eq!(after.mode() & 0o7777, mode, "{label}");
+            // The destination itself cannot be searched: refused before
+            // anything is planned, as rsync does, unless `all` widens it.
+            let refused = restricted == t.path("ro") && mode & 0o100 == 0 && effective != "all";
+            if refused {
+                assert_eq!(out.status.code(), Some(1), "{label}");
+                // The refused destination is one only `all` widens.
+                let hint = format!("widen-dirs={needed} may help");
+                assert!(stderr_of(&out).contains(&hint), "{label}");
+            }
+            if dry_run {
+                assert_eq!(
+                    (after.ctime(), after.ctime_nsec()),
+                    (before.ctime(), before.ctime_nsec()),
+                    "{label}"
+                );
+                assert!(!t.path(written).exists(), "{label}");
+                continue;
+            }
+            assert_eq!(out.status.success(), widens, "{label}");
+            assert_eq!(t.path(written).exists(), widens, "{label}");
+            if !widens {
+                assert_eq!(
+                    (after.ctime(), after.ctime_nsec()),
+                    (before.ctime(), before.ctime_nsec()),
+                    "{label}"
+                );
+                // The hint names the narrowest mode that avoids the failure.
+                let hint = format!("widen-dirs={needed} may help");
+                assert!(stderr_of(&out).contains(&hint), "{label}");
             }
         }
     }
+}
+
+#[test]
+fn directory_widening_modes_choose_which_directories_change_by_default() {
+    widening_mode_chooses_which_directories_change("default");
+}
+
+#[test]
+fn directory_widening_modes_choose_which_directories_change_without_widening() {
+    widening_mode_chooses_which_directories_change("none");
+}
+
+#[test]
+fn directory_widening_modes_choose_which_directories_change_widening_as_rsync() {
+    widening_mode_chooses_which_directories_change("rsync");
+}
+
+#[test]
+fn directory_widening_modes_choose_which_directories_change_widening_all() {
+    widening_mode_chooses_which_directories_change("all");
 }
 
 /// Whatever owner access the directory a file goes into lacks, `all` widens
@@ -1983,8 +1999,7 @@ fn dry_run_compares_requested_modes_with_original_directory_permissions() {
 /// Dry runs never change permissions, native or rsync, in any widening
 /// mode: every mode and change time stays as it was, whatever the preview
 /// could or could not inspect.
-#[test]
-fn dry_runs_never_change_directory_permissions() {
+fn dry_runs_keep_directory_permissions(widen: &str) {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
@@ -1999,63 +2014,78 @@ fn dry_runs_never_change_directory_permissions() {
                 "rsync-prune",
                 "files-from",
             ] {
-                for widen in ["default", "none", "rsync", "all"] {
-                    let t = Tmp::new();
-                    write(&t.path("src/sub/file"), b"new");
-                    write(&t.path("dst/sub/file"), b"old");
-                    write(&t.path("dst/sub/extra"), b"extra");
-                    write(&t.path("manifest"), b"sub/file\n");
-                    let path = t.path(restricted);
-                    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-                    let before = fs::metadata(&path).unwrap();
-                    let src = t.s("src");
-                    let src_contents = format!("{}/", t.s("src"));
-                    let dst = t.s("dst");
-                    let manifest = t.s("manifest");
-                    let source_file = t.s("src/sub/file");
-                    let destination_file = t.s("dst/sub/file");
-                    let native_option = format!("--widen-dirs={widen}");
-                    let rsync_option = format!("--syq-widen-dirs={widen}");
-                    let mut args = vec!["cp", "--dry-run"];
-                    match selection {
-                        "single" => args.extend([&source_file, "--as", &destination_file]),
-                        "tree" => args.extend([&src, "--as", &dst]),
-                        "contents" => args.extend(["--srcs-in", &src, "--into", &dst]),
-                        "prune" => args.extend(["--srcs-in", &src, "--into", &dst, "--prune"]),
-                        "rsync" => args = vec!["rsync", "-rn", &src_contents, &dst],
-                        "rsync-prune" => {
-                            args = vec!["rsync", "-rn", "--delete", &src_contents, &dst]
-                        }
-                        _ => args = vec!["rsync", "-rn", "--files-from", &manifest, &src, &dst],
-                    }
-                    if widen != "default" {
-                        args.push(if args[0] == "rsync" {
-                            &rsync_option
-                        } else {
-                            &native_option
-                        });
-                    }
-                    let output = native_syq(&args);
-                    let after = fs::metadata(&path).unwrap();
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-                    let case =
-                        format!("{restricted} {mode:o}, {selection}, widen={widen}: {output:?}");
-                    assert_eq!(after.mode(), before.mode(), "{case}");
-                    assert_eq!(
-                        (after.ctime(), after.ctime_nsec()),
-                        (before.ctime(), before.ctime_nsec()),
-                        "{case}"
-                    );
-                    assert_eq!(read(&t.path("dst/sub/file")), b"old", "{case}");
-                    assert_eq!(
-                        listing(&t.path("dst")),
-                        ["sub", "sub/extra", "sub/file"],
-                        "{case}"
-                    );
+                let t = Tmp::new();
+                write(&t.path("src/sub/file"), b"new");
+                write(&t.path("dst/sub/file"), b"old");
+                write(&t.path("dst/sub/extra"), b"extra");
+                write(&t.path("manifest"), b"sub/file\n");
+                let path = t.path(restricted);
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                let before = fs::metadata(&path).unwrap();
+                let src = t.s("src");
+                let src_contents = format!("{}/", t.s("src"));
+                let dst = t.s("dst");
+                let manifest = t.s("manifest");
+                let source_file = t.s("src/sub/file");
+                let destination_file = t.s("dst/sub/file");
+                let native_option = format!("--widen-dirs={widen}");
+                let rsync_option = format!("--syq-widen-dirs={widen}");
+                let mut args = vec!["cp", "--dry-run"];
+                match selection {
+                    "single" => args.extend([&source_file, "--as", &destination_file]),
+                    "tree" => args.extend([&src, "--as", &dst]),
+                    "contents" => args.extend(["--srcs-in", &src, "--into", &dst]),
+                    "prune" => args.extend(["--srcs-in", &src, "--into", &dst, "--prune"]),
+                    "rsync" => args = vec!["rsync", "-rn", &src_contents, &dst],
+                    "rsync-prune" => args = vec!["rsync", "-rn", "--delete", &src_contents, &dst],
+                    _ => args = vec!["rsync", "-rn", "--files-from", &manifest, &src, &dst],
                 }
+                if widen != "default" {
+                    args.push(if args[0] == "rsync" {
+                        &rsync_option
+                    } else {
+                        &native_option
+                    });
+                }
+                let output = native_syq(&args);
+                let after = fs::metadata(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                let case = format!("{restricted} {mode:o}, {selection}, widen={widen}: {output:?}");
+                assert_eq!(after.mode(), before.mode(), "{case}");
+                assert_eq!(
+                    (after.ctime(), after.ctime_nsec()),
+                    (before.ctime(), before.ctime_nsec()),
+                    "{case}"
+                );
+                assert_eq!(read(&t.path("dst/sub/file")), b"old", "{case}");
+                assert_eq!(
+                    listing(&t.path("dst")),
+                    ["sub", "sub/extra", "sub/file"],
+                    "{case}"
+                );
             }
         }
     }
+}
+
+#[test]
+fn dry_runs_never_change_directory_permissions_by_default() {
+    dry_runs_keep_directory_permissions("default");
+}
+
+#[test]
+fn dry_runs_never_change_directory_permissions_without_widening() {
+    dry_runs_keep_directory_permissions("none");
+}
+
+#[test]
+fn dry_runs_never_change_directory_permissions_widening_as_rsync() {
+    dry_runs_keep_directory_permissions("rsync");
+}
+
+#[test]
+fn dry_runs_never_change_directory_permissions_widening_all() {
+    dry_runs_keep_directory_permissions("all");
 }
 
 // Observed with upstream rsync 3.2.7 and 3.5.1 as a non-root owner.

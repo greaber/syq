@@ -291,6 +291,9 @@ impl Conn for LocalConn {
         );
         streaming_result(state.error)
     }
+    fn limit_small_read(&mut self, limit: Option<std::time::Duration>) {
+        self.ops.small_read_limit = limit;
+    }
     fn set_scan_batches(&mut self, batches: crate::scan::Batching) {
         self.batches = batches;
     }
