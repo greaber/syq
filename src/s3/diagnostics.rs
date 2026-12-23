@@ -255,7 +255,7 @@ pub(super) fn request_opening(
     before: usize,
     after: usize,
     (checks, uploads): (usize, usize),
-    cost: Option<f64>,
+    costs: Option<(f64, f64)>,
 ) {
     if let Some(trace) = trace() {
         record(json!({
@@ -265,7 +265,8 @@ pub(super) fn request_opening(
             "after": after,
             "checks": checks,
             "uploads": uploads,
-            "cost_s": cost,
+            "check_s": costs.map(|(check, _)| check),
+            "upload_s": costs.map(|(_, upload)| upload),
         }));
     }
 }

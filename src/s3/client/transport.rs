@@ -50,8 +50,8 @@ use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
 
 mod ahead;
-pub(in crate::s3) use ahead::Ahead;
 use ahead::Turn;
+pub(in crate::s3) use ahead::{Ahead, Cost};
 
 /// Requests take the connections that are opened `ahead` of them.
 pub(in crate::s3) fn http_client(ahead: Arc<Ahead>, short_of_memory: bool) -> SharedHttpClient {

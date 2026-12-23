@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 
 /// The bytes of each file, and what a connection to the usual service costs.
 const SIZE: u64 = 4096;
-const COST: f64 = 0.00002;
+const COST: f64 = LITTLE;
 
 /// A service `round` seconds away, which takes `answer` seconds to store a file. If that
 /// `varies`, some files take a tenth of that and some four times as long. Each connection
@@ -135,6 +135,11 @@ async fn upload(budget: &Arc<Budget>, files: usize, service: Service) -> f64 {
     }
     began.elapsed().as_secs_f64()
 }
+/// What a connection takes of the path, and what it costs in all if that is known.
+fn told(path: f64, all: impl Into<Option<f64>>) -> Option<Cost> {
+    let (spaced, all) = (true, all.into());
+    Some(Cost { path, spaced, all })
+}
 /// The same with the number of requests that fit if a connection costs what it seems to.
 async fn open(files: usize, service: Service, seems: impl Into<Option<f64>>) -> f64 {
     let (budget, seems) = (new_budget(None, None), seems.into());
@@ -142,8 +147,8 @@ async fn open(files: usize, service: Service, seems: impl Into<Option<f64>>) -> 
     // What makes connections come late is not the path.
     let known = Instant::now() + Duration::from_secs_f64(192.0 * service.cost);
     let cost = move || match service.late {
-        true => Some((COST, seems.filter(|_| Instant::now() >= known))),
-        false => Some((service.slower * seems?, seems)),
+        true => told(COST, seems.filter(|_| Instant::now() >= known)),
+        false => told(service.slower * seems?, seems),
     };
     budget.open(Opening::new(files, SIZE, round), 4096, cost);
     upload(&budget, files, service).await
@@ -174,15 +179,15 @@ async fn as_many_tiny_uploads_as_fit_are_in_flight() {
     // long for the same if the path is slower that way.
     let path = |cost, queue| (cost, 1.25 * cost, 1.0, queue);
     let upward = |cost, queue| (cost, 2.5 * cost, 2.0, queue);
-    let (free, fast) = (path(COST, 9.0), path(0.00003, 0.03));
-    let (slower, slowest) = (path(0.0003, 0.1), upward(0.001, 0.2));
+    let (free, fast) = (path(COST, 9.0), path(0.00006, 0.05));
+    let (slower, slowest) = (path(0.00036, 0.1), upward(0.001, 0.2));
     let mut slow = Vec::new();
     for (files, round, answer, (varies, needs), path, most) in [
         (300, 0.03, 0.01, STEADY, free, 1.1),
-        (2000, 0.03, 0.01, STEADY, free, 1.1),
+        (2000, 0.03, 0.01, STEADY, free, 1.2),
         (2000, 0.03, 0.2, STEADY, free, 1.1),
         (2000, 0.03, 0.9, STEADY, free, 1.1),
-        (2000, 0.03, 0.01, CHECKED, free, 1.2),
+        (2000, 0.03, 0.01, CHECKED, free, 1.3),
         (2000, 0.03, 0.2, CHECKED, free, 1.1),
         (2000, 0.03, 0.9, CHECKED, free, 1.1),
         (2000, 0.1, 0.01, STEADY, free, 1.3),
@@ -190,10 +195,10 @@ async fn as_many_tiny_uploads_as_fit_are_in_flight() {
         // The service might refuse more than 2,048 at once.
         (8000, 0.03, 0.2, STEADY, free, 1.5),
         (8000, 0.03, 0.9, STEADY, free, 1.5),
-        (8000, 0.1, 0.01, STEADY, free, 1.2),
+        (8000, 0.1, 0.01, STEADY, free, 1.3),
         (8000, 0.22, 0.01, STEADY, free, 1.3),
         (20_000, 0.03, 0.01, STEADY, free, 1.2),
-        (2000, 0.03, 0.01, STEADY, fast, 1.1),
+        (2000, 0.03, 0.01, STEADY, fast, 1.2),
         (8000, 0.1, 0.01, STEADY, fast, 1.1),
         (8000, 0.1, 0.2, STEADY, fast, 1.1),
         (2000, 0.03, 0.01, STEADY, slower, 1.1),
@@ -202,7 +207,7 @@ async fn as_many_tiny_uploads_as_fit_are_in_flight() {
         (2000, 0.1, 0.01, STEADY, slowest, 1.1),
         (2000, 0.03, 0.3, VARIES, free, 1.1),
         (8000, 0.03, 0.3, VARIES, free, 1.2),
-        (8000, 0.03, 0.3, VARIES, fast, 1.1),
+        (8000, 0.03, 0.3, VARIES, fast, 1.3),
         (4000, 0.03, 0.3, VARIES, slower, 1.2),
         (1000, 0.03, 0.3, VARIES, slowest, 1.3),
         (2000, 0.03, 0.01, ONLY_CHECKED, free, 1.2),
@@ -213,7 +218,9 @@ async fn as_many_tiny_uploads_as_fit_are_in_flight() {
         (2000, 0.03, 0.01, STEADY, path(0.0004, 0.03), 1.1),
         (2000, 0.03, 0.01, STEADY, upward(0.0004, 0.05), 1.1),
         (4000, 0.03, 0.01, STEADY, path(0.0002, 0.05), 1.1),
-        (4000, 0.03, 0.01, STEADY, path(0.0002, 0.03), 1.1),
+        // The path is not surely slow, so it does not count here that files send more than
+        // connections. Some get lost.
+        (4000, 0.03, 0.01, STEADY, path(0.0002, 0.03), 1.8),
         (8000, 0.03, 0.01, STEADY, path(0.0001, 0.05), 1.1),
     ] {
         let (cost, request, slower, queue) = path;
@@ -259,7 +266,7 @@ async fn expensive_connections_do_not_hold_the_uploads_back() {
             late: true,
             ..FREE
         };
-        slow.extend(lags(10_000, service, cost, 1.5).await);
+        slow.extend(lags(10_000, service, cost, 1.6).await);
     }
     assert!(slow.is_empty(), "{slow:#?}");
 }
@@ -323,7 +330,7 @@ fn took(group: &mut Group, at: Instant, seconds: &[f64]) {
     let all = seconds.iter().cycle().take(group.size);
     group.sent = all.map(|seconds| (at, Some(*seconds))).collect();
 }
-/// Each request takes 100 us, so 1,100 fit into a round trip.
+/// Each request takes 100 us, so 1,100 fit into a round trip. A new connection takes as long.
 fn batch() -> Opening {
     let size = (CERTIFICATES - HEADERS) as u64;
     Opening::new(10_000, size, Duration::from_millis(110))
@@ -336,7 +343,7 @@ async fn the_number_of_tiny_uploads_grows_only_while_it_may() {
         let known = Arc::new(AtomicUsize::new(0));
         let cost = known.clone();
         budget.open(batch(), 2000, move || {
-            (cost.load(Relaxed) > 0).then_some((0.0001, Some(0.0001)))
+            told(0.0001, 0.0001).filter(|_| cost.load(Relaxed) > 0)
         });
         (budget, known)
     };
@@ -352,7 +359,7 @@ async fn the_number_of_tiny_uploads_grows_only_while_it_may() {
     tokio::time::sleep(LOOK).await;
     assert_eq!(budget.limit(), FAR_SMALL_REQUESTS);
     tokio::time::sleep(STEP).await;
-    assert_eq!(budget.limit(), FAR_SMALL_REQUESTS + 100);
+    assert_eq!(budget.limit(), FAR_SMALL_REQUESTS + 50);
     later().await;
     assert_eq!(budget.limit(), 1100);
     for (fixed, ceiling, limit) in [(None, Some(1000), 1000), (Some(7), None, 7)] {
@@ -389,7 +396,7 @@ async fn the_number_of_tiny_uploads_grows_only_while_it_may() {
     assert_eq!(last(&budget), 0);
     some.push(budget.acquire().await);
     tokio::time::sleep(STEP).await;
-    assert_eq!(budget.limit(), FAR_SMALL_REQUESTS + 100);
+    assert_eq!(budget.limit(), FAR_SMALL_REQUESTS + 50);
     // The usual measurements go on if it never is.
     let (budget, _known) = start(None, None);
     tokio::time::sleep(PATIENCE - LOOK).await;
@@ -414,9 +421,9 @@ async fn the_number_of_tiny_uploads_grows_only_while_it_may() {
     busy(&budget);
     known.store(1, Relaxed);
     tokio::time::sleep(LOOK).await;
-    budget.open(batch(), 2000, || Some((0.0001, Some(0.0001))));
+    budget.open(batch(), 2000, || told(0.0001, 0.0001));
     tokio::time::sleep(STEP + LOOK).await;
-    assert_eq!(budget.limit(), FAR_SMALL_REQUESTS + 100);
+    assert_eq!(budget.limit(), FAR_SMALL_REQUESTS + 50);
     budget.configure(32, 256, false);
     later().await;
     assert_eq!(budget.limit(), 32);
@@ -428,7 +435,7 @@ async fn the_number_of_tiny_uploads_grows_only_while_it_may() {
 async fn a_refusal_ends_it_for_all_that_are_in_flight() {
     for status in [429, 503] {
         let budget = new_budget(None, None);
-        budget.open(batch(), 2000, || Some((0.0001, Some(0.0001))));
+        budget.open(batch(), 2000, || told(0.0001, 0.0001));
         tokio::time::sleep(LOOK).await;
         let mut sent = Vec::new();
         while let Some(permit) = budget.acquire().now_or_never() {
@@ -439,11 +446,11 @@ async fn a_refusal_ends_it_for_all_that_are_in_flight() {
         while let Some(permit) = budget.acquire().now_or_never() {
             sent.push(permit);
         }
-        assert_eq!(sent.len(), FAR_SMALL_REQUESTS + 100);
+        assert_eq!(sent.len(), FAR_SMALL_REQUESTS + 50);
         sent[..128].iter().for_each(|permit| answer(permit, status));
         assert!(!opens(&budget));
         tokio::time::sleep(2 * STEP).await;
-        assert_eq!(budget.limit(), FAR_SMALL_REQUESTS + 100 - 128);
+        assert_eq!(budget.limit(), FAR_SMALL_REQUESTS + 50 - 128);
         assert!(budget.acquire().now_or_never().is_none());
     }
 }
@@ -457,7 +464,7 @@ fn the_number_follows_from_what_is_left_and_the_first_answers() {
         let began = opening.began;
         let at = |seconds| began + Duration::from_secs_f64(seconds);
         let sent = Vec::from_iter((0..=LEAST).map(|_| opening.sent(began, false)));
-        let first = opening.next(began, (LEAST, began, 4096), Some((cost, Some(cost))));
+        let first = opening.next(began, (LEAST, began, 4096), told(cost, cost));
         for (sent, took) in sent.iter().rev().zip(took) {
             opening.answered(at(*took), *sent, true);
         }
@@ -477,7 +484,7 @@ fn the_number_follows_from_what_is_left_and_the_first_answers() {
         // How long uploads have taken by then does not matter.
         took(&mut opening.uploads.first, began, &[0.1]);
         took(&mut opening.uploads.last, began, &[0.1]);
-        let start = opening.next(began, (LEAST, began, most), Some((path, cost)));
+        let start = opening.next(began, (LEAST, began, most), told(path, cost));
         assert!(opening.uploads.last.sent.is_empty());
         start
     };
@@ -485,9 +492,9 @@ fn the_number_follows_from_what_is_left_and_the_first_answers() {
     assert_eq!(known.map(|cost| start(0.0004, cost, 4096)), [100, 33, 80]);
     assert_eq!(start(0.0002, Some(0.0001), 4096), 256);
     assert_eq!(start(0.0002, None, 150), 150);
-    // A service may refuse more.
-    assert_eq!(limit(10_000, 0.00002, 0.0, &[], 256), (256, 1999));
-    assert_eq!(limit(10_000, 0.00001, 0.0, &[], 256), (256, 2048));
+    // Connections may seem to cost next to nothing. A service may refuse more than 2,048.
+    assert_eq!(limit(10_000, 0.0, 0.07, &[], 256), (256, 1750));
+    assert_eq!(limit(10_000, 0.0, 0.09, &[], 256), (256, 2048));
     // Fewer files are all done sooner than another connection is open, now or after
     // some steps.
     assert_eq!(limit(500, 0.0001, 0.0, &[], 256), (256, 256));
@@ -509,7 +516,7 @@ fn the_number_follows_from_what_is_left_and_the_first_answers() {
 #[test]
 fn the_number_follows_from_what_the_requests_are() {
     let limit = |size, path, (checks, uploads), usual: Option<(f64, f64)>| {
-        let mut opening = Opening::new(100_000, size, Duration::from_millis(40));
+        let mut opening = Opening::new(100_000, size, Duration::from_millis(400));
         let began = opening.began;
         (0..checks).for_each(|_| _ = opening.sent(began, true));
         (0..uploads).for_each(|_| _ = opening.sent(began, false));
@@ -517,35 +524,40 @@ fn the_number_follows_from_what_the_requests_are() {
             took(&mut opening.checks.first, began, &[check]);
             took(&mut opening.uploads.first, began, &[upload]);
         }
-        opening.next(began, (LEAST, began, 4096), Some((path, Some(0.0001))));
+        opening.next(began, (LEAST, began, 4096), told(path, 0.001));
         let step = |limit, _| opening.next(began, (limit, began, 4096), None);
         (0..1000).fold(LEAST, step)
     };
     // None has been sent, or only uploads, or only checks, or half of each.
     let unknown = None;
-    let sent = |checks, uploads| limit(7500, 0.0001, (checks, uploads), unknown);
+    let sent = |checks, uploads| limit(7500, 0.001, (checks, uploads), unknown);
     assert_eq!((sent(0, 0), sent(0, 99), sent(99, 0)), (200, 200, 400));
     assert_eq!(sent(99, 99), 266);
-    // Uploads take 160 ms, and checks no less than a round trip.
-    let known = Some((0.01, 0.16));
-    let sent = |checks, uploads| limit(7500, 0.0001, (checks, uploads), known);
+    // Uploads take 1.6 seconds, and checks no less than a round trip.
+    let known = Some((0.1, 1.6));
+    let sent = |checks, uploads| limit(7500, 0.001, (checks, uploads), known);
     assert_eq!((sent(0, 99), sent(99, 0), sent(99, 99)), (800, 400, 666));
-    // An upload costs no less than a connection, however small it is.
-    let sizes = [0, 3000, 7500].map(|size| limit(size, 0.0001, (0, 0), unknown));
-    assert_eq!(sizes, [400, 400, 200]);
-    // It costs more if the connections come further apart than they cost, but no more than
-    // twice as much. They have to be far enough apart to tell.
-    let slower = |path, cost| {
-        let mut opening = Opening::new(100_000, 7500, Duration::from_millis(400));
+    // An upload costs no less than a connection, however small it is. How large it is does
+    // not matter if something else than the path may have held the connections up.
+    let fits = |size, path, cost, spaced| {
+        // 400 connections take a round trip.
+        let mut opening = Opening::new(100_000, size, Duration::from_secs_f64(400.0 * cost));
         let began = opening.began;
-        opening.next(began, (LEAST, began, 4096), Some((path, Some(cost))));
+        let told = told(path, cost).map(|told| Cost { spaced, ..told });
+        opening.next(began, (LEAST, began, 4096), told);
         let step = |limit, _| opening.next(began, (limit, began, 4096), None);
         (0..1000).fold(LEAST, step)
     };
-    let paths = [0.00035, 0.0005, 0.00075, 0.001, 0.01].map(|path| slower(path, 0.0005));
-    assert_eq!(paths, [400, 400, 266, 200, 200]);
-    let paths = [0.00029, 0.00031].map(|path| slower(path, 0.00015));
-    assert_eq!(paths, [1333, 666]);
+    let sizes = |path, cost, spaced| [0, 3000, 7500].map(|size| fits(size, path, cost, spaced));
+    assert_eq!(sizes(0.0001, 0.00031, false), [400, 400, 200]);
+    assert_eq!(sizes(0.00059, 0.00029, true), [400, 400, 400]);
+    // A path that is slower for uploads, or a machine that is slow to open connections.
+    assert_eq!(sizes(0.00061, 0.00029, true), [400, 200, 100]);
+    assert_eq!(sizes(0.00061, 0.00029, false), [400, 400, 400]);
+    // It costs more if the connections come further apart than they cost, but no more than
+    // twice as much.
+    let paths = [0.0007, 0.001, 0.0015, 0.002, 0.01].map(|path| fits(7500, path, 0.001, true));
+    assert_eq!(paths, [200, 200, 133, 100, 100]);
     // Most files are only checked, or all are uploaded after that. It is the last request
     // of each that counts.
     let left = |uploads| {
@@ -556,10 +568,10 @@ fn the_number_follows_from_what_the_requests_are() {
         for sent in sent {
             opening.answered(began, sent, true);
         }
-        opening.next(began, (LEAST, began, 4096), Some((0.0001, Some(0.0001))));
+        opening.next(began, (LEAST, began, 4096), told(0.0001, 0.0001));
         opening.next(began, (100, began, 4096), None)
     };
-    assert_eq!((left(9), left(400)), (100, 196));
+    assert_eq!((left(9), left(400)), (100, 150));
 }
 
 /// Later requests that take as long as the first ones show that there is room for more,
@@ -570,7 +582,7 @@ fn the_number_grows_while_answers_take_no_longer() {
     let limit = |steps: &[&[f64]], files, cost, before| {
         let mut opening = Opening::new(files, 1000, Duration::from_millis(40));
         let began = opening.began;
-        opening.next(began, (LEAST, began, 4096), Some((cost, Some(cost))));
+        opening.next(began, (LEAST, began, 4096), told(cost, cost));
         took(&mut opening.uploads.first, began, &[0.04]);
         let mut limit = before;
         for (i, seconds) in steps.iter().enumerate() {
@@ -578,7 +590,8 @@ fn the_number_grows_while_answers_take_no_longer() {
             took(&mut opening.uploads.last, now, seconds);
             // It gets there step by step.
             let next = opening.next(now, (limit, began, 4096), None);
-            let step = (STEP.as_secs_f64() / opening.cost.unwrap()) as usize;
+            let (check, upload) = opening.costs.unwrap();
+            let step = (STEP.as_secs_f64() / (check + upload)) as usize;
             assert!(next <= limit + step, "{limit} {next}");
             let step = |limit, _| opening.next(now, (limit, began, 4096), None);
             limit = (0..9).fold(next, step);
@@ -607,7 +620,7 @@ fn the_number_goes_on_if_none_is_refused() {
     let mut opening = Opening::new(10_000, 1000, Duration::from_millis(40));
     let began = opening.began;
     (0..LEAST).for_each(|_| _ = opening.sent(began, false));
-    opening.next(began, (LEAST, began, 9999), Some((0.00001, Some(0.00001))));
+    opening.next(began, (LEAST, began, 9999), told(LITTLE, LITTLE));
     // Twice, as the first look may only notice that it may go on.
     let limit = |opening: &mut Opening, before, millis| {
         let now = began + Duration::from_millis(millis);
@@ -616,12 +629,12 @@ fn the_number_goes_on_if_none_is_refused() {
     };
     // It is not known yet how long an answer usually takes, and then not over.
     assert_eq!(limit(&mut opening, 2048, 100), 2048);
-    took(&mut opening.uploads.first, began, &[0.06]);
-    assert_eq!(limit(&mut opening, 2048, 60), 2048);
+    took(&mut opening.uploads.first, began, &[0.24]);
+    assert_eq!(limit(&mut opening, 2048, 240), 2048);
     // Then as many go on as fit, no faster than they can be sent.
-    assert_eq!(limit(&mut opening, 2048, 61), 3048);
-    assert_eq!(limit(&mut opening, 5500, 61), 5999);
-    assert_eq!(limit(&mut opening, 5999, 61), 5999);
+    assert_eq!(limit(&mut opening, 2048, 241), 2173);
+    assert_eq!(limit(&mut opening, 5900, 241), 5999);
+    assert_eq!(limit(&mut opening, 5999, 241), 5999);
 }
 
 /// If a path or the service gets slower during a copy, more requests may help or not. The
@@ -633,7 +646,7 @@ fn answers_that_take_much_longer_end_it() {
     let over = |looks: &[&[f64]], most: usize| {
         let mut opening = Opening::new(10_000, 1000, Duration::from_millis(40));
         let began = opening.began;
-        opening.next(began, (LEAST, began, most), Some((0.0002, Some(0.0002))));
+        opening.next(began, (LEAST, began, most), told(0.0002, 0.0002));
         took(&mut opening.uploads.first, began, &[0.04]);
         for times in looks {
             let seconds = Vec::from_iter(times.iter().map(|times| 0.04 * times));
@@ -659,7 +672,7 @@ fn answers_that_take_much_longer_end_it() {
     // Not while most of the first ones wait, which may take as long.
     let mut opening = Opening::new(10_000, 1000, Duration::from_millis(40));
     let (began, now) = (opening.began, opening.began + Duration::from_secs(1));
-    opening.next(began, (LEAST, began, 300), Some((0.0002, Some(0.0002))));
+    opening.next(began, (LEAST, began, 300), told(0.0002, 0.0002));
     let at = now - Duration::from_millis(50);
     (0..LEAST).for_each(|_| _ = opening.sent(at, false));
     took(&mut opening.uploads.last, began, &[0.2]);

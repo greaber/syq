@@ -370,7 +370,7 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
                 "{all} {each:?} {varies}"
             );
             // That tells what a handshake takes of the path.
-            let (path, takes) = (ahead.cost().unwrap().0, HANDSHAKE * each);
+            let (path, takes) = (ahead.cost().unwrap().path, HANDSHAKE * each);
             let about = (path / takes.as_secs_f64() - 1.0).abs() < 0.1;
             assert!(about || varies > 0, "{all} {each:?} {path}");
             // Each of the others goes on when a request takes it.
@@ -396,9 +396,9 @@ async fn connections_opened_ahead_tell_what_one_costs() {
     ahead.opened(few, millis(30), millis(6));
     assert_eq!(ahead.tells(), Some(millis(30)));
     let cost = || {
-        let (path, cost) = ahead.cost()?;
+        let Cost { path, all, .. } = ahead.cost()?;
         let millis = |seconds: f64| (seconds * 1e9).round() / 1e6;
-        Some((millis(path), cost.map(millis)))
+        Some((millis(path), all.map(millis)))
     };
     assert_eq!(cost(), Some((6.0, Some(6.0))));
     // It is not known yet whether the others go on to TLS at once.
@@ -462,4 +462,26 @@ async fn a_path_is_not_judged_before_all_connections_have_been_started() {
     (48..64).for_each(|place| turn(place).starts());
     assert!(turn(48).comes().now_or_never().is_some());
     assert_eq!(fast(), Some(true));
+}
+
+/// A slow machine may start connections as far apart as a slow path would let them come.
+#[tokio::test(start_paused = true)]
+async fn a_path_only_holds_up_what_was_started_sooner() {
+    let millis = |millis| Duration::from_millis(millis);
+    // They are started 10 ms apart, and the path lets one pass each `path` ms.
+    for (path, spaced) in [(1, false), (10, false), (14, false), (16, true), (90, true)] {
+        let together = Together::new(64, millis(30));
+        for place in 0..64 {
+            let turn = Turn(together.clone(), place);
+            tokio::spawn(async move {
+                let place = place as u64;
+                tokio::time::sleep(millis(10 * place)).await;
+                turn.starts();
+                tokio::time::sleep(millis(30 + path.max(10) * place - 10 * place)).await;
+                turn.comes().await;
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert_eq!(together.seen.lock().unwrap().spaced, spaced, "{path}");
+    }
 }

@@ -10,9 +10,10 @@
 //! What a request costs shows before the first one is sent, from the connections
 //! that were opened together while the copy listed what is there ([`Ahead`]):
 //! whatever holds them up delays each a little more than the one before. A check costs
-//! about as much as a connection, and an upload more if it sends more. If the connections
-//! come further apart than their certificates explain, the path is slower the way that
-//! uploads go. Then those cost up to twice as much.
+//! about as much as a connection. An upload does too, unless it surely is the path that
+//! holds them up. Then it costs more if it sends more. And if the connections come further
+//! apart than their certificates explain, the path is slower the way that uploads go,
+//! which can make those twice as expensive.
 //!
 //! - A few requests start at once. How many more the path has room for shows before TLS,
 //!   which some services are slow with: at most one for each connection that was opened
@@ -37,6 +38,7 @@
 //!
 //! [`Ahead`]: crate::s3::client::Ahead
 use super::{Budget, Permit, FAR_SMALL_REQUESTS};
+use crate::s3::client::Cost;
 use std::{
     future::Future,
     sync::{Arc, Weak},
@@ -58,16 +60,17 @@ const STEP: Duration = Duration::from_millis(10);
 const LOOK: Duration = Duration::from_millis(2);
 /// How long to look at them.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// The least that a connection costs, in seconds. A few microseconds are too few to
-/// tell.
-const LITTLE: f64 = 0.00001;
+/// The least that a request costs, in seconds. On a fast path, connections seem to cost from
+/// a quarter to three times as much, on the same machine and to the same service.
+const LITTLE: f64 = 0.00004;
 /// The bytes that a request sends besides the file, and about those that come with a new
 /// connection, which are mostly certificates.
 const HEADERS: f64 = 1500.0;
 const CERTIFICATES: f64 = 4500.0;
-/// If a handshake seems to take less of the path than this, in seconds, connections come too
-/// soon after each other to tell.
-const SURE: f64 = 0.0003;
+/// It surely is the path that holds the connections up if a handshake seems to take more of
+/// it than the first of these, in seconds, or if a connection costs more than the second. A
+/// machine with two cores was seen to need 0.2 ms for one.
+const SURE: (f64, f64) = (0.0006, 0.0003);
 /// A service or this machine is slow with TLS if it takes so many times what the path does.
 const SLOW: f64 = 3.0;
 /// If fewer of the requests upload something, most files are only checked.
@@ -90,10 +93,8 @@ pub(super) struct Opening {
     round: f64,
     /// What an upload takes of the path compared to certificates.
     share: f64,
-    /// What a connection costs once that is known, and how many times as much an upload does
-    /// for its size, as the path is slower that way.
-    cost: Option<f64>,
-    slower: f64,
+    /// What a check and an upload cost, once that is known.
+    costs: Option<(f64, f64)>,
     checks: Kind,
     uploads: Kind,
     /// The most requests in flight for which answers have shown that there is room.
@@ -194,8 +195,7 @@ impl Opening {
             files,
             round: round.as_secs_f64(),
             share: (size as f64 + HEADERS) / CERTIFICATES,
-            cost: None,
-            slower: 1.0,
+            costs: None,
             checks: Kind::default(),
             uploads: Kind::default(),
             shown: 0.0,
@@ -209,12 +209,12 @@ impl Opening {
         }
     }
     /// The limit from `now` on, after it was `before` since it `changed`. It is `most` at
-    /// most. `cost` tells what a connection takes of the path, and then what it costs in all.
+    /// most. `cost` is that of a connection.
     fn next(
         &mut self,
         now: Instant,
         (before, changed, most): (usize, Instant, usize),
-        cost: Option<(f64, Option<f64>)>,
+        cost: Option<Cost>,
     ) -> usize {
         // What a usual request is like, going by how many of them upload something.
         let (checks, uploads) = (self.checks.sent, self.uploads.sent);
@@ -225,20 +225,24 @@ impl Opening {
         let usual = |check: f64, upload: f64| check + part * (upload - check);
         let wait = |kind: &Kind| kind.first.half(now).0.max(self.round);
         let wait = usual(wait(&self.checks), wait(&self.uploads));
-        let share = |slower: f64| usual(1.0, (slower * self.share).max(1.0));
-        let Some(each) = self.cost else {
-            let Some((path, cost)) = cost else {
+        let Some((check, upload)) = self.costs else {
+            let Some(Cost { path, spaced, all }) = cost else {
                 return before;
             };
-            self.cost = cost.map(|cost| cost.max(LITTLE));
-            let cost = self.cost.unwrap_or(path);
-            if path > SURE {
-                self.slower = (path / cost).clamp(1.0, 2.0);
-            }
+            let costs = |each: f64| {
+                let each = each.max(LITTLE);
+                // What a file sends only matters if it is the path that holds them up.
+                let share = match spaced && path > SURE.0 || each > SURE.1 {
+                    true => (path / each).clamp(1.0, 2.0) * self.share,
+                    false => 1.0,
+                };
+                (each, share.max(1.0) * each)
+            };
+            self.costs = all.map(costs);
             // If some connections get lost, this is known late, and answers may take longer
             // already.
-            let request = share(self.slower) * cost.min(SLOW * path);
-            let start = (self.round / request) as usize;
+            let (check, upload) = costs(all.unwrap_or(path).min(SLOW * path));
+            let start = (self.round / usual(check, upload)) as usize;
             self.look_anew();
             return start.clamp(before, FAR_SMALL_REQUESTS).min(most);
         };
@@ -252,8 +256,9 @@ impl Opening {
         if left * wait <= 2.0 * self.round * limit {
             return before;
         }
-        let request = share(self.slower) * each;
-        let (fit, step) = (wait / request, STEP.as_secs_f64() / request);
+        let request = usual(check, upload);
+        // One more request needs another connection, which costs about as much as a check.
+        let (fit, step) = (wait / request, STEP.as_secs_f64() / (check + request));
         let goal = fit.min(MOST).max(self.shown);
         let after = most.min(goal.min(limit + step.max(1.0)) as usize);
         if after > before {
@@ -323,7 +328,7 @@ impl Budget {
         self: &Arc<Self>,
         opening: Opening,
         ceiling: usize,
-        cost: impl Fn() -> Option<(f64, Option<f64>)> + Send + 'static,
+        cost: impl Fn() -> Option<Cost> + Send + 'static,
     ) {
         let began = opening.began;
         self.start(LEAST, ceiling, |control| control.opening = Some(opening));
@@ -337,13 +342,13 @@ impl Budget {
         });
     }
     /// The next step of the batch that `began` then. Returns when another may follow.
-    fn open_more(&self, began: Instant, cost: Option<(f64, Option<f64>)>) -> Option<Duration> {
+    fn open_more(&self, began: Instant, cost: Option<Cost>) -> Option<Duration> {
         let mut state = self.state.lock().unwrap();
         let (now, before, changed) = (Instant::now(), state.limit, state.changed);
         let used = 2 * state.active >= before;
         let control = state.control.as_mut()?;
         let opening = control.opening.as_mut().filter(|o| o.began == began)?;
-        let unknown = opening.cost.is_none();
+        let unknown = opening.costs.is_none();
         if opening.over > 1 || unknown && now >= began + PATIENCE {
             control.opening = None;
             // They start anew. What they saw until now is not complete.
@@ -359,7 +364,7 @@ impl Budget {
         let after = opening.next(now, (before, changed, control.max), cost);
         if after != before {
             let sent = (opening.checks.sent, opening.uploads.sent);
-            crate::s3::diagnostics::request_opening(before, after, sent, opening.cost);
+            crate::s3::diagnostics::request_opening(before, after, sent, opening.costs);
             // If the service refuses some that were sent before, those are too many now too.
             (state.limit, state.changed) = (after, now);
             self.publish(&mut state, before, now);

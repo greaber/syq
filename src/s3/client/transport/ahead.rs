@@ -75,6 +75,18 @@ struct State {
     together: Option<Arc<Together>>,
 }
 
+/// What it takes to open one of many connections, in seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Cost {
+    /// What its handshake takes of the path at most, going by when they were there, and
+    /// whether it surely takes as much. This machine may have started them as far apart.
+    pub path: f64,
+    pub spaced: bool,
+    /// What it costs in all, going by when those were ready that went on to TLS at once. It
+    /// is known once most of these were.
+    pub all: Option<f64>,
+}
+
 /// Connections that are opened together.
 struct Together {
     seen: Mutex<Seen>,
@@ -83,13 +95,16 @@ struct Together {
     round: Duration,
 }
 struct Seen {
-    /// The places of those that have been started, in that order, and when each was there.
-    started: Vec<usize>,
+    /// The places of those that have been started, in that order, with the time. And when
+    /// each was there.
+    started: Vec<(usize, Instant)>,
     there: Vec<Option<Instant>>,
     /// Whether the path is so fast that all may go on, once that is known, and how much
     /// later each was there than the one before.
     fast: Option<bool>,
     each: Duration,
+    /// Whether they were not started as far apart, so that it was the path.
+    spaced: bool,
     /// The places of those that have gone on to TLS, in that order, and when each was
     /// ready to be used.
     went_on: Vec<usize>,
@@ -104,6 +119,7 @@ impl Together {
             there: vec![None; connections],
             fast: None,
             each: Duration::ZERO,
+            spaced: false,
             went_on: Vec::with_capacity(connections),
             ready: vec![None; connections],
         };
@@ -120,7 +136,7 @@ impl Together {
         let times: Vec<_> = seen
             .started
             .iter()
-            .map(|place| seen.there[*place])
+            .map(|(place, _)| seen.there[*place])
             .collect();
         let Some(each) = spread(&times) else {
             return;
@@ -130,6 +146,8 @@ impl Together {
             self.go.iter().for_each(Notify::notify_one);
         }
         (seen.fast, seen.each) = (Some(fast), each);
+        let started: Vec<_> = seen.started.iter().map(|(_, at)| Some(*at)).collect();
+        seen.spaced = spread(&started).is_some_and(|pace| each >= pace * 3 / 2);
         diagnostics::connections_ahead(times.len(), each, self.round, fast);
     }
 }
@@ -144,7 +162,8 @@ impl fmt::Debug for Turn {
 impl Turn {
     /// The connection is opened now. Tasks may run in another order than they were made.
     pub fn starts(&self) {
-        self.0.seen.lock().unwrap().started.push(self.1);
+        let started = &mut self.0.seen.lock().unwrap().started;
+        started.push((self.1, Instant::now()));
     }
     /// The connection is there. Returns when it may go on to TLS.
     pub async fn comes(self) {
@@ -209,7 +228,7 @@ impl Ahead {
     fn ready(&self, ready: Vec<Option<Instant>>, round: Duration, each: Duration, fast: bool) {
         let together = Together::new(ready.len(), round);
         let seen = &mut *together.seen.lock().unwrap();
-        (seen.each, seen.fast) = (each, Some(fast));
+        (seen.each, seen.fast, seen.spaced) = (each, Some(fast), true);
         (seen.went_on, seen.ready) = ((0..ready.len()).collect(), ready);
         let mut state = self.state.lock().unwrap();
         state.to = Some(http::Uri::from_static("https://storage.example/"));
@@ -226,10 +245,8 @@ impl Ahead {
             .filter(|together| together.go.len() >= FEW && state.to.as_ref().is_some_and(tls))?;
         Some(together.round)
     }
-    /// How many seconds of the path each of those takes, going by when they were there. And
-    /// how many each costs in all, going by when those were ready that went on to TLS at
-    /// once. Both are known once most of them were.
-    pub fn cost(&self) -> Option<(f64, Option<f64>)> {
+    /// What each of those takes, once most of them were there.
+    pub fn cost(&self) -> Option<Cost> {
         let together = self.state.lock().unwrap().together.clone()?;
         let seen = together.seen.lock().unwrap();
         let fast = seen.fast?;
@@ -237,9 +254,12 @@ impl Ahead {
         let at_once = if fast { seen.ready.len() } else { FEW };
         let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
         let ready = ready.chain(std::iter::repeat(None)).take(at_once);
-        let cost = spread(&ready.collect::<Vec<_>>());
-        let path = (HANDSHAKE * seen.each).as_secs_f64();
-        Some((path, cost.map(|cost| cost.as_secs_f64())))
+        let all = spread(&ready.collect::<Vec<_>>());
+        Some(Cost {
+            path: (HANDSHAKE * seen.each).as_secs_f64(),
+            spaced: seen.spaced,
+            all: all.map(|all| all.as_secs_f64()),
+        })
     }
     /// A request goes to `to`.
     pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) {
