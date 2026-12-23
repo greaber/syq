@@ -17285,3 +17285,123 @@ fn a_write_sent_again_takes_nothing_back() {
     }
     assert!(requests > 200, "{requests}");
 }
+
+/// A new file has no old bytes to keep apart, so its holes and data are written
+/// one by one. That ends once a block of the existing file goes into it.
+#[test]
+fn a_new_file_is_written_in_steps_until_old_bytes_go_in() {
+    use crate::sparse::BEFORE_REQUEST;
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let path = target.join("file");
+    fs::write(&path, vec![9; 2 * UNIT]).unwrap();
+    let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
+    set_hash_block(&mut authority, UNIT as u64);
+    authority.rules.copy.options.sparse = true;
+    let mut ops = authority.test_ops();
+    let mut run = |mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        assert!(
+            !matches!(
+                response,
+                proto::Response::Err(_) | proto::Response::EndpointError(_)
+            ),
+            "{response:?}"
+        );
+    };
+    run(Request::ConfigurePreservation {
+        selection: Default::default(),
+        sparse: true,
+        destination: true,
+        narrow_new_directories: false,
+        own_links: false,
+        skips_unmet_conditions: false,
+        unchecked_keep: false,
+    });
+    run(Request::Prepare {
+        path: path_bytes(&path),
+        size: 2 * UNIT as u64,
+        inplace: false,
+        copy_id: [1; 16],
+        mode: 0o600,
+        flags: 0,
+        acl: false,
+        scanned: proto::ScannedDestination::Unknown,
+        attempt: 0,
+        create_if_missing: true,
+        group: None,
+        update: None,
+    });
+    let stage = fs::read_dir(&target)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|found| *found != path)
+        .unwrap();
+    let only_new = || {
+        let length = crate::write_gate::length_of(&fs::File::open(&stage).unwrap(), None);
+        let length = length.unwrap();
+        let only_new = length.shared().only_new;
+        only_new
+    };
+    let mut new = vec![1; 2 * UNIT];
+    new[4096..8192].fill(0);
+    let write = Request::WriteRange {
+        path: path_bytes(&path),
+        inplace: false,
+        copy_id: [1; 16],
+        attempt: 0,
+        off: 0,
+        hash: crate::fsops::content_digest(&new),
+        data: new.clone().into(),
+    };
+    // What the file holds before each request, by the byte: the data before a
+    // hole is there while the data after it is not.
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (states, read) = (seen.clone(), stage.clone());
+    BEFORE_REQUEST.set(Some(Box::new(move || {
+        states.borrow_mut().push(fs::read(&read).unwrap());
+    })));
+    assert!(only_new());
+    run(write.clone());
+    assert!(seen
+        .borrow()
+        .iter()
+        .any(|held| held[0] == 1 && held[8192] == 0));
+    // Written again, it stays as it is.
+    seen.borrow_mut().clear();
+    run(write.clone());
+    assert!(seen.borrow().iter().all(|held| *held == new));
+    assert!(only_new());
+
+    run(Request::HashWindow {
+        final_basis: true,
+        path: path_bytes(&path),
+        copy_id: [1; 16],
+        off: 0,
+        len: UNIT as u32,
+        block: UNIT as u64,
+        attempt: 0,
+    });
+    run(Request::ReuseComparedRange {
+        path: path_bytes(&path),
+        copy_id: [1; 16],
+        attempt: 0,
+        off: 0,
+        len: UNIT as u32,
+    });
+    assert!(!only_new());
+    assert!(fs::read(&stage).unwrap()[..UNIT] == vec![9; UNIT]);
+    seen.borrow_mut().clear();
+    run(write);
+    BEFORE_REQUEST.set(None);
+    assert!(seen.borrow().iter().all(|held| {
+        let unit = &held[..UNIT];
+        !unit.contains(&9) || unit.iter().all(|byte| *byte == 9)
+    }));
+    assert!(fs::read(&stage).unwrap() == new);
+}

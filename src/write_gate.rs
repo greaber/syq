@@ -109,6 +109,8 @@ pub(crate) struct Declared {
     pub(crate) size: u64,
     /// The end, inside a unit, that the sender last wrote, once it has.
     pub(crate) written_end: Option<u64>,
+    /// The receiver created the file, and only the sender's bytes went into it.
+    pub(crate) only_new: bool,
 }
 
 impl Declared {
@@ -180,9 +182,15 @@ pub(crate) struct FileWrites {
 }
 
 impl FileWrites {
-    /// Hold a file with this `length`, declared `size` bytes long.
-    pub(crate) fn declare(&self, length: Arc<Length>, size: u64) {
-        length.alone().declare(size);
+    /// Hold a file with this `length`, declared `size` bytes long. `created`
+    /// says that the receiver has just created it, empty.
+    pub(crate) fn declare(&self, length: Arc<Length>, size: u64, created: bool) {
+        {
+            let mut declared = length.alone();
+            declared.declare(size);
+            // Another file can have the length too, where inode numbers collide.
+            declared.only_new = created && Arc::strong_count(&length) == 1;
+        }
         self.keep(length);
     }
 

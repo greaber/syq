@@ -351,7 +351,7 @@ fn hold_if(
         if again {
             in_use.keep(length);
         } else {
-            in_use.declare(length, declared);
+            in_use.declare(length, declared, created && opened.is_some());
         }
     }
     let mut released = Vec::new();
