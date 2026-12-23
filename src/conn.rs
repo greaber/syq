@@ -74,10 +74,6 @@ pub trait Conn: Send {
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
         None
     }
-    /// Whether data travels over a socket of its own instead of through SSH.
-    fn is_direct(&self) -> bool {
-        false
-    }
     fn observe(
         &mut self,
         _observations: &crate::transfer_observations::Observations,
@@ -1595,9 +1591,6 @@ impl Conn for RemoteConn {
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
         let stream = self.data_socket.as_ref()?.tcp()?;
         Some(std::sync::Arc::downgrade(stream))
-    }
-    fn is_direct(&self) -> bool {
-        self.data_socket.is_some()
     }
     fn observe(
         &mut self,
