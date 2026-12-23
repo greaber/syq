@@ -27,7 +27,7 @@ use crate::tune::{self, Gate};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -3648,6 +3648,7 @@ fn run_transfer(
             interface_option(&args, "--tcp-congestion", "--syq-tcp-congestion")
         );
     }
+    let mut snapshot_directories = SourceDirectories::default();
     // Every destination worker runs in a receiver process. On Darwin this
     // also keeps foreign descriptor claims out of the spawning coordinator;
     // the receiver itself has no child-process launch paths on that platform.
@@ -3657,7 +3658,10 @@ fn run_transfer(
         receiver.snapshots.follow = args.follows_native_destination_paths();
         // The receiver opens these again; a missing one is reported here,
         // before the receiver starts.
-        receiver.snapshots.open_directories()?;
+        for directory in receiver.snapshots.open_directories()? {
+            let metadata = directory.metadata()?;
+            snapshot_directories.insert((metadata.dev(), metadata.ino()));
+        }
         receiver.read_ahead = args
             .transfer
             .tuning_options
@@ -5332,6 +5336,10 @@ fn run_transfer(
     {
         opts.destination_link_counts_trusted.store(false, Relaxed);
     }
+    // Not known when it was not looked up, as under --existing.
+    let mut inode_numbers_trusted = initial_destination_filesystem
+        .as_ref()
+        .is_some_and(|info| info.inode_numbers_trusted);
     let network_destination = initial_destination_filesystem
         .as_ref()
         .is_some_and(|info| info.network);
@@ -5698,6 +5706,7 @@ fn run_transfer(
                 private_root = None;
                 dst_initially_missing = false;
                 fresh_destination = false;
+                inode_numbers_trusted = false;
                 container_access = selected_container_access(
                     widen_container,
                     &request_prefix,
@@ -6411,6 +6420,7 @@ fn run_transfer(
         // --existing, --inplace, --copy-if) need no per-entry lookup: each
         // makes the default decision for an absent destination.
         destination_children_known_missing: fresh_destination,
+        inode_numbers_trusted,
         destination_root_known_missing: dst_initially_missing,
         // A single local descriptor scan maps unique relative names under a
         // fixed prefix, and local `--files-from` maps unique relative names
@@ -6500,6 +6510,7 @@ fn run_transfer(
         keep_dirs: args.files_from.is_some() || args.mapping.input.is_some(),
         delete_roots: Vec::new(),
         source_directories,
+        snapshot_directories,
         deletes: Deletes::default(),
         dry_run_changes: {
             let mut changes = DryRunChanges::default();

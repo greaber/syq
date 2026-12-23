@@ -2400,6 +2400,9 @@ pub struct DestinationFilesystemInfo {
     /// The directory's filesystem reports link counts and inode numbers the
     /// receiver trusts (`fsops::Profile::link_counts_trusted`).
     pub link_counts_trusted: bool,
+    /// Each file and directory there also keeps its inode number while it is
+    /// not in use, as on FAT it does not.
+    pub inode_numbers_trusted: bool,
 }
 
 /// Reply to `PrepareDestination`.
