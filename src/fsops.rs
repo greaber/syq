@@ -181,6 +181,12 @@ impl Drop for StageScope {
     }
 }
 
+/// The most files, and bytes of their sources, that are hashed before the
+/// sender asks for it (`FsOps::hash_differing`). With more, the workers would
+/// still have to wait for the others.
+const HASHED_AHEAD_FILES: usize = 64;
+const HASHED_AHEAD_BYTES: u64 = 4 << 20;
+
 /// What `FsOps::look_in_operator_directory` finds.
 pub(crate) enum FoundThere {
     NoDirectory,
@@ -1421,17 +1427,100 @@ impl FsOps {
         match self.plan_batch(&directories, &others, names.strict_metadata) {
             Ok(Response::BatchPlan {
                 directories,
-                others,
+                others: found_others,
             }) => {
-                let found = directories.iter().chain(others.iter().flatten());
+                let found = directories.iter().chain(found_others.iter().flatten());
                 let bytes: usize = found.flatten().map(Entry::size_hint).sum();
-                (bytes <= METADATA_REPLY_BYTES).then_some(FoundEntries {
+                if bytes > METADATA_REPLY_BYTES {
+                    return None;
+                }
+                // Such times tell the sender less, which knows how to compare
+                // them. Here they would make most files look different.
+                let rounded = filesystem
+                    .and_then(|filesystem| filesystem.filesystem.as_ref())
+                    .is_some_and(|filesystem| kind_has_two_second_mtimes(&filesystem.kind));
+                let hashes = found_others
+                    .as_ref()
+                    .filter(|_| !rounded)
+                    .map_or_else(Vec::new, |found| self.hash_differing(names, &others, found));
+                Some(FoundEntries {
                     directories,
-                    others,
+                    others: found_others,
+                    hashes,
                 })
             }
             _ => None,
         }
+    }
+
+    /// Hash those small files among `paths`, `names`' others, that the copy is
+    /// going to replace, as the sender would ask next.
+    fn hash_differing(
+        &mut self,
+        names: &PlannedNames,
+        paths: &[PathBytes],
+        found: &[Option<Entry>],
+    ) -> Vec<(u32, ExistingHashes)> {
+        // Tests hold the request of its own, and count what it hashes.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_SMALL_HASHED_READY_FILE").is_some() {
+            return Vec::new();
+        }
+        let Some(hashing) = names.hashing else {
+            return Vec::new();
+        };
+        let files = paths.iter().zip(&names.files).zip(found).enumerate();
+        let reads: Vec<_> = files
+            .filter_map(|(index, ((path, source), found))| {
+                let (Some((size, mtime, nsec)), Some(found)) = (*source, found) else {
+                    return None;
+                };
+                let same = found.size == size
+                    && found.mtime == mtime
+                    && destination_fraction_matches(nsec, found.mtime_nsec);
+                let kept =
+                    same || hashing.keeps_newer && (found.mtime, found.mtime_nsec) > (mtime, nsec);
+                // It holds none of the source's only block (`compares_first`).
+                let whole = found.size != size && size <= hashing.block;
+                // Comparing a larger one may take a lease, which belongs to
+                // the connection and the batch of a request.
+                let large = size.max(found.size) >= leases::LEASE_MIN_BYTES;
+                if found.kind != Kind::File || kept || whole || large {
+                    return None;
+                }
+                let condition = TargetCondition::Matches {
+                    dev: found.dev,
+                    ino: found.ino,
+                };
+                let read = ExistingRead {
+                    path: path.clone(),
+                    len: size,
+                    condition,
+                };
+                Some((index as u32, read))
+            })
+            .collect();
+        let bytes: u64 = reads.iter().map(|(_, read)| read.len).sum();
+        if reads.len() > HASHED_AHEAD_FILES || bytes > HASHED_AHEAD_BYTES {
+            return Vec::new();
+        }
+        let began = std::time::Instant::now();
+        let mut buffer = Vec::new();
+        let mut hashes = Vec::new();
+        for (done, (index, read)) in reads.iter().enumerate() {
+            // Several workers read slow storage faster than this. Give up
+            // soon if it will take too long at this pace.
+            let spent = began.elapsed();
+            let slow =
+                spent.saturating_mul(reads.len() as u32) > hashing.most.saturating_mul(done as u32);
+            if spent > hashing.most || spent > hashing.most / 4 && slow {
+                break;
+            }
+            if let Ok(hashed) = self.hash_existing(hashing.block, read, &mut buffer, false) {
+                hashes.push((*index, hashed));
+            }
+        }
+        hashes
     }
 
     /// `PlanBatch`.
