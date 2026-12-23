@@ -2498,20 +2498,30 @@ impl FsOps {
         RegisteredPath::new(root, handle.selection.clone()).ok()
     }
 
-    /// Require an exact regular file at registration and recheck its
-    /// identity at scan time, as for an individual scan.
-    pub(crate) fn scan_registered_file(&self, source: &RegisteredPath) -> Result<Entry> {
-        let scan = self
-            .source_scan_root(Some(source))?
-            .context("file scan requires a registered source")?;
-        let expected = scan
-            .expected_leaf
-            .as_ref()
-            .filter(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
-            .context("file scan requires an exact regular file selection")?;
-        let (_, entry) =
-            crate::scan::read_selected_root(&scan.root, &scan.relative, Some(expected))?;
-        Ok(entry)
+    /// Look several roots up together, to scan them in order.
+    pub(crate) fn named_roots(
+        &self,
+        roots: Vec<crate::proto::ScanRoot>,
+        left_out: crate::scan::LeftOut<'_>,
+        batches: crate::scan::Batching,
+    ) -> Result<crate::scan::NamedRoots> {
+        let resolve = |(path, source): crate::proto::ScanRoot| {
+            let scan = match &source {
+                Some(_) => self.source_scan_root(source.as_ref())?,
+                None => {
+                    let found = self.destination_scan_root(&path)?;
+                    found.map(|(root, relative)| SourceScanRoot {
+                        root,
+                        relative,
+                        expected_leaf: None,
+                    })
+                }
+            };
+            let scan = scan.context("neither a registered source nor in the destination")?;
+            Ok(((path, source), scan))
+        };
+        let roots = roots.into_iter().map(resolve).collect::<Result<_>>()?;
+        crate::scan::NamedRoots::look_up(roots, left_out, batches)
     }
 
     /// A destination mutation needs an authority before it may touch the
@@ -2840,8 +2850,8 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
-            Request::ScanFiles(_) | Request::ScanRegistered { .. } => {
-                bail!("file scans require a source session")
+            Request::Scans { .. } | Request::ScanRegistered { .. } => {
+                bail!("a scan is mapped as a single one of a known source")
             }
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {

@@ -1209,8 +1209,8 @@ pub(crate) fn expand_sparse(len: u32, extents: Vec<SparseExtent>) -> Vec<u8> {
 
 pub type Request = WireRequest<Payload>;
 
-/// Maximum number of exact regular files in one scan request.
-pub(crate) const MAX_FILE_SCANS: usize = 64;
+/// The path of a directory to scan, or of a source with what registered it.
+pub(crate) type ScanRoot = (PathBytes, Option<RegisteredPath>);
 
 // The writer and borrowed receiver view share one enum and field order.
 
@@ -1836,9 +1836,14 @@ pub enum WireRequest<Data> {
     /// Control setup for an automatic transfer. As `ConfigureHashing`,
     /// but a successful peer may include its estimated worker budget.
     ConfigureTransferHashing(crate::hashing::HashPolicy),
-    /// Scan exact registered regular files in order. Each has the usual
-    /// ScanBatch and ScanDone replies. The first error ends the request.
-    ScanFiles(Vec<RegisteredPath>),
+    /// `Scan` several roots, no more than a copy has sources, with the same
+    /// patterns, one after the other and without following them. Each has the
+    /// replies of a scan of its own. The first error ends the request.
+    Scans {
+        roots: Vec<ScanRoot>,
+        ignore: Vec<String>,
+        report_ignored: bool,
+    },
     /// `Scan`, unfiltered, of the one source that an earlier request
     /// registers, whose reference the sender does not have yet. `root` and
     /// `follow_root` are as in `Scan`.
@@ -2163,7 +2168,7 @@ impl Request {
         matches!(
             self,
             Request::ConfigureTransferHashing(_)
-                | Request::ScanFiles(_)
+                | Request::Scans { .. }
                 | Request::ScanRegistered { .. }
                 | Request::ReadTree(_)
                 | Request::TcpListen { .. }

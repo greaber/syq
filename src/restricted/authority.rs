@@ -3509,7 +3509,8 @@ impl RestrictedAuthority {
                 }
                 state.tcp_listener_started = true;
             }
-            Request::ScanFiles(_) | Request::ScanRegistered { .. } => {
+            Request::Scans { .. } => bail!("several scans are authorized one by one"),
+            Request::ScanRegistered { .. } => {
                 bail!("source references are not valid on a restricted destination");
             }
             Request::Scan {

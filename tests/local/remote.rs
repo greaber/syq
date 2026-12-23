@@ -364,6 +364,29 @@ fn an_rsync_pull_scans_its_only_source_as_it_registers_it() {
     }
 }
 
+/// The request that goes along with the registration has no patterns, so a pull
+/// that leaves something out asks once the source is registered.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_that_leaves_something_out_scans_its_only_source_afterwards() {
+    for option in ["--exclude=*.tmp", "--syq-ignore=*.tmp", "--max-size=4"] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        write(&t.path("tree/other.tmp"), b"other");
+        let out = confinement_remote_command(&t, false)
+            .args(["-rt", option])
+            .arg(format!("fake:{}", t.s("tree")))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(!t.path("windows").exists(), "{option}");
+        assert_eq!(read(&t.path("dst/tree/file")), b"file", "{option}");
+        assert!(!t.path("dst/tree/other.tmp").exists(), "{option}");
+    }
+}
+
 /// The data port is requested right behind the registration of the source,
 /// which counts the files that the server has open. A setting that the server
 /// refuses there still stops the copy.
@@ -549,17 +572,15 @@ fn pull_scans_queue_only_independent_selected_roots() {
             }
         }
         assert!(!t.path("dst/outside").exists());
-        if filtered {
-            assert!(!t.path("windows").exists());
-        } else {
-            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n4\n2\n");
-        }
+        // Nothing is asked about the one that is left out.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, if filtered { "9\n" } else { "10\n" });
     }
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots() {
+fn pull_scans_go_together_with_filters_and_for_independent_list_roots() {
     for filter in ["--min-size=100", "--max-size=1", "--files-from"] {
         let t = Tmp::new();
         for path in ["one/file", "two/file", "parent/child/file"] {
@@ -584,12 +605,9 @@ fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots(
             .run()
             .unwrap();
         assert_output_ok(&out);
-        if filter == "--files-from" {
-            // Only one and two are independent of every other listed root.
-            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
-        } else {
-            assert!(!t.path("windows").exists(), "{filter}");
-        }
+        // In the list, only these two are independent of every other root.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, "2\n", "{filter}");
     }
     let t = Tmp::new();
     for path in ["one/file", "two/file"] {
@@ -618,7 +636,8 @@ fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots(
         .run()
         .unwrap();
     assert_output_ok(&out);
-    assert!(!t.path("windows").exists());
+    let windows = fs::read_to_string(t.path("windows")).unwrap();
+    assert_eq!(windows, "2\n");
 }
 
 #[cfg(debug_assertions)]
@@ -700,10 +719,7 @@ fn overlapping_pull_list_stops_and_restarts_windows_at_every_related_root() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(
-            fs::read_to_string(t.path("windows")).unwrap(),
-            "3\n2\n4\n2\n"
-        );
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "3\n2\n6\n");
         for path in list.lines() {
             assert_eq!(read(&t.path(&format!("dst/{path}/file"))), path.as_bytes());
         }
@@ -842,7 +858,7 @@ fn check_partial_pull_list(list: &[u8]) {
 
 #[cfg(debug_assertions)]
 #[test]
-fn named_file_pulls_scan_in_bounded_groups_across_parents() {
+fn named_file_pulls_scan_together_across_parents() {
     for native in [true, false] {
         let t = Tmp::new();
         let paths: Vec<_> = (0..131)
@@ -869,10 +885,7 @@ fn named_file_pulls_scan_in_bounded_groups_across_parents() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(
-            fs::read_to_string(t.path("windows")).unwrap(),
-            "64\n64\n3\n"
-        );
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "131\n");
         for i in 0..paths.len() {
             assert_eq!(
                 read(&t.path(&format!("dst/file{i}"))),
@@ -884,7 +897,7 @@ fn named_file_pulls_scan_in_bounded_groups_across_parents() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
+fn pull_scans_of_files_directories_and_symlinks_go_together() {
     for native in [true, false] {
         let t = Tmp::new();
         let mut paths = Vec::new();
@@ -925,8 +938,7 @@ fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        // The 65th file has an ordinary scan before the tree.
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "64\n3\n2\n");
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "72\n");
         assert_eq!(read(&t.path("dst/tree/child")), b"nested");
         assert_eq!(
             fs::read_link(t.path("dst/link")).unwrap(),
@@ -943,7 +955,7 @@ fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn mixed_pull_scans_stop_before_the_next_run_on_replacement() {
+fn mixed_pull_scans_stop_at_a_replaced_file() {
     let t = Tmp::new();
     let names = ["left/a", "right/b", "tree", "left/c", "right/d", "left/e"];
     for path in [
@@ -980,7 +992,7 @@ fn mixed_pull_scans_stop_before_the_next_run_on_replacement() {
         stderr_of(&out).contains("registered source leaf changed identity"),
         "{out:?}"
     );
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
     assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
 }
 
@@ -1016,7 +1028,7 @@ fn mixed_pull_scans_batch_long_sibling_runs_on_both_sides_of_a_directory() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "64\n4\n7\n");
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "75\n");
         assert_eq!(read(&t.path("dst/tree/child")), b"nested");
         for i in 0..74 {
             assert_eq!(
@@ -1046,7 +1058,7 @@ fn mixed_pull_scans_keep_sibling_windows_around_isolated_files() {
         .run()
         .unwrap();
     assert_output_ok(&out);
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n2\n");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
     assert_eq!(read(&t.path("dst/c")), b"file");
     assert_eq!(read(&t.path("dst/third/child")), b"nested");
 }
@@ -7826,6 +7838,108 @@ fn named_uploads_look_a_later_batch_up_after_the_first() {
     assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "4\n");
 }
 
+/// What is to be deleted is looked for in many named directories at once, each
+/// with the patterns that apply to it, and also in one that is in another.
+#[cfg(debug_assertions)]
+#[test]
+fn named_directories_are_searched_together_for_what_to_delete() {
+    for remote in [false, true] {
+        let t = Tmp::new();
+        let mut names: Vec<_> = (0..200).map(|i| format!("d{i:03}")).collect();
+        let full = |name: &str| name.ends_with("77");
+        for name in &names {
+            write(&t.path(&format!("src/{name}/file")), b"");
+            write(&t.path(&format!("dst/{name}/extra")), b"");
+            if full(name) {
+                write(&t.path(&format!("dst/{name}/file")), b"old");
+                write(&t.path(&format!("dst/{name}/sub/extra")), b"");
+                write(&t.path(&format!("dst/{name}/keep.log")), b"");
+            }
+        }
+        // This source fills the destination, with a directory of its own.
+        names.push("contents/".into());
+        write(&t.path("src/contents/inner/file"), b"");
+        write(&t.path("dst/inner/extra"), b"");
+        write(&t.path("dst/other"), b"");
+        let mut command = if remote {
+            let mut command = confinement_remote_command(&t, false);
+            command.args(["-rt", "--delete", "--exclude=*.log"]);
+            command.args(names.iter().map(|name| t.path(&format!("src/{name}"))));
+            command.arg(format!("fake:{}/", t.s("dst")));
+            command
+        } else {
+            let mut command = compat_command();
+            command.args(["-rt", "--delete", "--exclude=*.log"]);
+            command.args(names.iter().map(|name| t.s(&format!("src/{name}"))));
+            command.arg(t.s("dst"));
+            command
+        };
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // A local copy starts the scans of all of its sources as well.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert!(windows.ends_with("201\n"), "{windows}");
+        let left = |path: &str| {
+            let entries = fs::read_dir(t.path(path)).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for name in &names[..200] {
+            let kept: &[_] = if full(name) {
+                &["file", "keep.log"]
+            } else {
+                &["file"]
+            };
+            assert_eq!(left(&format!("dst/{name}")), kept);
+            assert_eq!(read(&t.path(&format!("dst/{name}/file"))), b"");
+        }
+        assert_eq!(left("dst/inner"), ["file"]);
+        assert!(!t.path("dst/other").exists());
+    }
+}
+
+/// If one of them cannot be read, nothing is deleted in any, and the copy ends
+/// as it would otherwise.
+#[cfg(debug_assertions)]
+#[test]
+fn nothing_is_deleted_in_named_directories_if_one_cannot_be_read() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can read all of them
+    }
+    let t = Tmp::new();
+    let names: Vec<_> = (0..20).map(|i| format!("d{i:02}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), b"");
+        write(&t.path(&format!("dst/{name}/extra/file")), b"");
+    }
+    let closed = t.path("dst/d07/extra");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = confinement_remote_command(&t, false)
+        .args(["-rtp", "--delete"])
+        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .run()
+        .unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let errors = stderr_of(&out);
+    assert_eq!(errors.matches("Permission denied").count(), 1, "{errors}");
+    for name in &names {
+        assert!(t.path(&format!("dst/{name}/file")).exists());
+        assert!(t.path(&format!("dst/{name}/extra/file")).exists());
+        // The last step of the copy still reached them.
+        let [from, to] = ["src", "dst"].map(|side| t.path(&format!("{side}/{name}")));
+        let [from, to] = [from, to].map(|path| fs::metadata(path).unwrap().mtime());
+        assert_eq!(from, to);
+    }
+}
+
 /// Names that can be one directory, for a receiver that ignores case or how a
 /// letter is composed, do not go together. Each still gets what its source has.
 #[cfg(debug_assertions)]
@@ -8077,8 +8191,8 @@ fn named_directories_share_requests_in_every_form() {
         if matches!(args[0], "--into-new" | "--if-exists=error") {
             continue;
         }
-        // Deletion looks at each of them.
-        let deletes = args.contains(&"--delete");
+        // Deletion looks at all of them once more, and through them.
+        let deletes = usize::from(args.contains(&"--delete"));
         let lookups = || {
             let lookups = fs::read_to_string(t.path("lookups")).unwrap();
             fs::remove_file(t.path("lookups")).unwrap();
@@ -8087,7 +8201,7 @@ fn named_directories_share_requests_in_every_form() {
         lookups();
         assert_output_ok(&copy());
         // The destination, then that again with everything in one round trip.
-        assert!(deletes || lookups() == 3, "{args:?}");
+        assert_eq!(lookups(), 3 + deletes, "{args:?}");
         // However little changed, it does not part them either.
         write(&t.path(&format!("src/{}/new/file", names[0])), b"new");
         std::os::unix::fs::symlink("one", t.path(&format!("src/{}/other", names[20]))).unwrap();
@@ -8096,7 +8210,7 @@ fn named_directories_share_requests_in_every_form() {
         fs::set_permissions(narrow, fs::Permissions::from_mode(0o700)).unwrap();
         assert_output_ok(&copy());
         // Then the files again, after a directory was created.
-        assert!(deletes || lookups() == 4, "{args:?}");
+        assert_eq!(lookups(), 4 + deletes, "{args:?}");
         assert_eq!(fs::read_to_string(&requests).unwrap(), "140\n1\n");
         let copied = |name: &String, path: &str| dst.join(name).join(path);
         assert_eq!(read(&copied(&names[0], "new/file")), b"new");
