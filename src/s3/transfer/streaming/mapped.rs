@@ -758,7 +758,7 @@ impl Mapping {
             let count = held.len();
             for (index, job) in held.into_iter().enumerate() {
                 planner
-                    .send(job, None, Some(count - index - 1), None)
+                    .send(job, None, None, Some(count - index - 1), None)
                     .await?;
             }
         }
@@ -849,7 +849,7 @@ impl Mapping {
         let remaining = self
             .total
             .map(|total| usize::try_from(total.saturating_sub(self.read)).unwrap_or(usize::MAX));
-        planner.send(job, None, remaining, None).await
+        planner.send(job, None, None, remaining, None).await
     }
 }
 

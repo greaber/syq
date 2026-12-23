@@ -59,8 +59,9 @@ core suite, the benchmark suite below, and the alternate SSH profile as
 parallel jobs on GitHub's Linux runners. The core suite includes the storage
 and metadata checks. The alternate profile skips the cases listed in
 `max-sessions-1.skip`: cases unaffected by the destination limit, and workflows
-that require concurrent sessions on one connection. New cases run in both profiles. Pull requests and post-merge
-runs do not run these suites.
+that require concurrent sessions on one connection. New cases run in both profiles. After merges that
+change the code or these tests, `after-merge.yml` runs the core suite in both
+profiles on `master`. Pull requests do not run these suites.
 
 The suite also runs a pinned local S3 server fixture on the runner: PGSTY Silo,
 a maintained fork of the MinIO server. Storage checks approve
@@ -201,7 +202,7 @@ The experimental streaming path also runs over TCP and SSH, with push, pull,
 source/destination coordination and a local relay. Each streaming copy has a
 25-second deadline and is compared byte for byte, including a signed receiver.
 
-This suite is outside `cargo test` and post-merge CI. Use the
+This suite is outside `cargo test`. Use the
 [verification guidance](../../AGENTS.md#verification) to decide when a change
 needs the full suite or focused tests, and run it before cutting a release.
 For release preparation, use

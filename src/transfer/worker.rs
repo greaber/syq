@@ -683,6 +683,8 @@ impl Worker {
                     self.snapshot_batch(idx)?;
                 } else if self.previews_in_group(idx) {
                     self.preview_batch(idx)?;
+                } else if self.digest_candidate(idx) {
+                    self.keep_by_digest(idx)?;
                 } else if self.look_ahead_hash(idx) {
                     self.compare_whole_files(idx)?;
                 } else if self.compare_candidate(idx) {
@@ -729,11 +731,14 @@ impl Worker {
                     let (fast, mut slow): (Vec<usize>, Vec<usize>) =
                         batch.into_iter().partition(|&i| self.fast_eligible(i));
                     // A fresh file can lead a batch of existing neighbours.
-                    // Give comparable files back while the leader still holds
-                    // its probe so they can be compared together. The same
-                    // goes for files to look up in a snapshot.
+                    // Give those that are compared, checked or looked up in a
+                    // snapshot in groups back while the leader still holds
+                    // its probe, so that they can go together.
                     slow.retain(|&i| {
-                        if self.compare_candidate(i) || self.snapshot_candidate(i) {
+                        if self.compare_candidate(i)
+                            || self.digest_candidate(i)
+                            || self.snapshot_candidate(i)
+                        {
                             self.sched.return_unstarted(Item::File(i));
                             false
                         } else {
@@ -773,8 +778,8 @@ impl Worker {
                     self.sched.range_done(&h);
                     return Ok(());
                 }
-                if self.sched.range_done(&h) {
-                    self.publish(idx, None)?;
+                if let Some(guard) = self.sched.range_done_for_publish(&h) {
+                    self.publish_with(idx, None, guard)?;
                 }
             }
             Item::Patch(patch) => {
@@ -889,7 +894,7 @@ impl Worker {
             // A source-change retry may have a completed partial to reuse,
             // even when the new source is small enough for a batch.
             && j.attempt == 0
-            && !self.opts.has_expected_for(j)
+            && self.batches_expected(j, jobs.destination(idx))
             && !self.opts.tuning.force_ranges()
             && j.entry.size <= fast_file_size_limit(&self.opts, self.bwlimit.as_deref())
             && !j.compare_per_file
@@ -956,6 +961,7 @@ impl Worker {
             return false;
         }
         let inspects_destination = self.inspects_destination(job, Some(existing))
+            || self.opts.protects_existing_contents()
             || (!job.compared
                 && (self.compares_first(job, existing)
                     || (self.opts.reuses_blocks()
@@ -977,9 +983,7 @@ impl Worker {
     }
 
     fn inspects_destination(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
-        job.compare_per_file
-            || self.opts.protects_existing_contents()
-            || existing.is_some_and(|existing| self.keeps_unread(job, existing))
+        job.compare_per_file || existing.is_some_and(|existing| self.keeps_unread(job, existing))
     }
 
     /// Whether `job` is a hardlink representative that the planner found the
@@ -1006,8 +1010,8 @@ impl Worker {
     /// Whether to compare a file with its destination before copying it:
     /// with block reuse, when the destination can hold any of its blocks
     /// (its size matches, or the file spans more than one comparison block);
-    /// with --compare hash, when the destination could be identical (its size
-    /// matches).
+    /// with --compare hash or --if-exists=error-if-different, when the
+    /// destination could be identical (its size matches).
     fn compares_first(&self, job: &FileJobData, existing: &Destination) -> bool {
         let same_size = existing.size() == job.entry.size;
         existing.kind() == Kind::File
@@ -1015,7 +1019,7 @@ impl Worker {
             // whatever it holds.
             && (self.opts.reuses_blocks() || !self.replaces_representative(job))
             && ((self.opts.reuses_blocks() && (same_size || job.entry.size > self.patch_block()))
-                || (self.opts.checksum && same_size))
+                || ((self.opts.checksum || self.opts.protects_existing_contents()) && same_size))
     }
 
     /// Whether --compare hash compares a file on the per-file path: on the same
@@ -1023,8 +1027,15 @@ impl Worker {
     /// time, stops at the first difference and copies a differing file in
     /// the kernel. A grouped comparison would first hash the whole
     /// destination and read the whole source into memory, to save round
-    /// trips that cost nothing on the same host.
+    /// trips that cost nothing on the same host. Under
+    /// --if-exists=error-if-different that path compares every file on the
+    /// same host, hashing both at once, and every file from an approved
+    /// source, whose limit on bytes read charges a grouped comparison but
+    /// not hashes.
     fn probes_per_file(&self) -> bool {
+        if self.opts.protects_existing_contents() {
+            return self.opts.same_host || self.opts.restricted_source;
+        }
         self.opts.same_host && !self.opts.reuses_blocks()
     }
 
@@ -1047,7 +1058,7 @@ impl Worker {
         self.past_snapshots(&jobs, idx) && !j.compared
             && !self.opts.dry_run
             && j.attempt == 0
-            && !self.opts.has_expected_for(j)
+            && self.batches_expected(j, jobs.destination(idx))
             && !self.opts.tuning.force_ranges()
             && j.entry.size
                 <= if j.inplace {
@@ -1063,6 +1074,11 @@ impl Worker {
                 TargetCondition::Any | TargetCondition::Matches { .. }
             )
             && !self.inspects_destination(j, jobs.destination(idx))
+            // The per-file path compares a protected file again before it
+            // replaces one the receiver will not keep, or links other names
+            // to it.
+            && !(self.opts.protects_existing_contents()
+                && (j.replace || (self.opts.hardlinks && j.entry.nlink > 1)))
             && jobs.destination(idx).map_or_else(|| {
                 self.streams_new_file(j)
                     && !self.split_new_upload(idx)
@@ -1073,6 +1089,15 @@ impl Worker {
                 // the per-file path copies it in the kernel.
                 (j.inplace || self.compares_first(j, existing)) && !self.probes_per_file()
             })
+    }
+
+    /// Whether a file's expected hash, if it has one, lets it go in a batch:
+    /// the receiver checks it there, and it does not first decide whether the
+    /// existing file is kept.
+    fn batches_expected(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
+        !self.opts.has_expected_for(job)
+            || (self.verifies_in_batch(job)
+                && !existing.is_some_and(|existing| self.digest_decides(job, existing)))
     }
 
     pub(super) fn fail_small_batch(
@@ -1401,6 +1426,7 @@ impl Worker {
                         condition: job.target_condition,
                         replaces: job.dst_entry.is_some(),
                         scanned: job.scanned,
+                        expected_hash: self.opts.expected_hashes_for(job),
                     });
                     sent.push(idx);
                 }
@@ -1686,19 +1712,22 @@ impl Worker {
             self.progress.files_done.fetch_add(1, Relaxed);
             self.note_replaced(j);
             if let Some(results) = self.progress.results_writer() {
-                results.emit_operation(&crate::results::OperationRecord {
-                    action: "transfer_file",
-                    dst: j.rel_bytes(),
-                    src: j.src_rel(),
-                    kind: "file",
-                    disposition: "succeeded",
-                    bytes: Some(j.entry.size),
-                    attempts: Some(u64::from(j.attempt) + 1),
-                    retryable: None,
-                    class: None,
-                    os_kind: None,
-                    message: None,
-                });
+                results.emit_operation_expected(
+                    &crate::results::OperationRecord {
+                        action: "transfer_file",
+                        dst: j.rel_bytes(),
+                        src: j.src_rel(),
+                        kind: "file",
+                        disposition: "succeeded",
+                        bytes: Some(j.entry.size),
+                        attempts: Some(u64::from(j.attempt) + 1),
+                        retryable: None,
+                        class: None,
+                        os_kind: None,
+                        message: None,
+                    },
+                    self.opts.expected_for(j.rel_bytes()),
+                );
             }
             self.opts.settled_source_job(j, j.dst_entry.as_deref());
             self.report_completion(j, None);
@@ -2398,8 +2427,9 @@ impl Worker {
                 return self.complete_link(job);
             }
             Plan::Copied => {
+                let guard = self.sched.begin_publication(idx);
                 self.sched.ranges_ready(idx, vec![]);
-                return self.publish(idx, None);
+                return self.publish_with(idx, None, guard);
             }
         };
         let to_send: u64 = ranges.iter().map(|(o, e)| e - o).sum();
@@ -2412,6 +2442,7 @@ impl Worker {
                 .fetch_add(size - to_send, Relaxed);
         }
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
+        let empty_guard = ranges.is_empty().then(|| self.sched.begin_publication(idx));
         match self.sched.start_ranges(idx, ranges, upload_piece) {
             Some(h) => {
                 let start = h.lock().unwrap().pos;
@@ -2426,11 +2457,15 @@ impl Worker {
                     self.sched.range_done(&h);
                     return Ok(());
                 }
-                if self.sched.range_done(&h) {
-                    self.publish(idx, None)?;
+                if let Some(guard) = self.sched.range_done_for_publish(&h) {
+                    self.publish_with(idx, None, guard)?;
                 }
             }
-            None => self.publish(idx, matched)?,
+            None => self.publish_with(
+                idx,
+                matched,
+                empty_guard.unwrap_or_else(|| self.sched.begin_publication(idx)),
+            )?,
         }
         Ok(())
     }
@@ -2551,7 +2586,7 @@ impl Worker {
 
     /// Whether `error` asks for the file at `idx` to be replaced rather than
     /// written in place, which it then will be once queued again.
-    fn replacing(&self, idx: usize, error: &anyhow::Error) -> bool {
+    pub(super) fn replacing(&self, idx: usize, error: &anyhow::Error) -> bool {
         let Some(reason) = crate::fsops::vouch::replace_reason(error) else {
             return false;
         };
@@ -4520,21 +4555,7 @@ impl Worker {
         // require the same destination inode observed by the planner.
         let response = change_ok(
             self.dst.call(Request::Apply {
-                ops: vec![Op::SetFileMetaIfSame {
-                    path: job.dst(),
-                    condition: match job.target_condition {
-                        TargetCondition::Any => target_identity(destination),
-                        condition => condition,
-                    },
-                    meta: self.opts.metadata_for(job.rel_bytes(), &job.entry),
-                    // A hard-link representative is to get new names: the
-                    // receiver checks its owner (`fsops::vouch`).
-                    flags: self
-                        .opts
-                        .metadata_fix_flags(job.rel_bytes(), &job.entry, destination)
-                        | self.opts.ownership_flags(job.rel_bytes())
-                        | (self.publication_flags(job) & flags::REPORT_IDENTITY),
-                }],
+                ops: vec![self.keep_by_digest_op(job, destination)],
             })?,
             "update metadata after expected digest match",
         )?;
@@ -4557,6 +4578,27 @@ impl Worker {
         let (dev, ino, ..) = destination.identity();
         self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
         Ok(Some(outcome))
+    }
+
+    /// The change that keeps `destination`, found to have its expected hash:
+    /// its metadata is set only while its name leads to the file the scan
+    /// found.
+    pub(super) fn keep_by_digest_op(&self, job: &WorkerJob, destination: &Destination) -> Op {
+        Op::SetFileMetaIfSame {
+            path: job.dst(),
+            condition: match job.target_condition {
+                TargetCondition::Any => target_identity(destination),
+                condition => condition,
+            },
+            meta: self.opts.metadata_for(job.rel_bytes(), &job.entry),
+            // A hard-link representative is to get new names: the
+            // receiver checks its owner (`fsops::vouch`).
+            flags: self
+                .opts
+                .metadata_fix_flags(job.rel_bytes(), &job.entry, destination)
+                | self.opts.ownership_flags(job.rel_bytes())
+                | (self.publication_flags(job) & flags::REPORT_IDENTITY),
+        }
     }
 
     pub(super) fn validate_expected_destination(&mut self, job: &WorkerJob) -> Result<()> {

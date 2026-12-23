@@ -166,18 +166,18 @@ impl DownloadSink<'_> {
 /// hash even when a response fragment crosses their boundary. The whole-file
 /// integrity check still sees the original stream.
 struct RangeHasher {
-    algorithm: HashAlgorithm,
+    check: PartCheck,
     part_size: u64,
-    current: crate::hashing::Hasher,
+    current: PartSum,
     first: Option<String>,
 }
 
 impl RangeHasher {
-    fn new((algorithm, part_size): (HashAlgorithm, u64)) -> Self {
+    fn new((check, part_size): (PartCheck, u64)) -> Self {
         Self {
-            algorithm,
+            check,
             part_size,
-            current: algorithm.hasher(),
+            current: check.sum(),
             first: None,
         }
     }
@@ -186,15 +186,15 @@ impl RangeHasher {
         if self.first.is_none() && done + bytes.len() as u64 > self.part_size {
             let (end, rest) = bytes.split_at((self.part_size - done) as usize);
             self.current.update(end);
-            let first = std::mem::replace(&mut self.current, self.algorithm.hasher());
-            self.first = Some(Digest::from_hash(self.algorithm, &first.finalize()).value);
+            let first = std::mem::replace(&mut self.current, self.check.sum());
+            self.first = Some(first.finish());
             bytes = rest;
         }
         self.current.update(bytes);
     }
 
     fn finish(self) -> (String, Option<String>) {
-        let last = Digest::from_hash(self.algorithm, &self.current.finalize()).value;
+        let last = self.current.finish();
         match self.first {
             Some(first) => (first, Some(last)),
             None => (last, None),
@@ -311,7 +311,9 @@ impl Engine {
                 // already available to estimate buffer demand without waiting
                 // for more pages. The upload still checks each object as usual.
                 let upload = match listed(i) {
-                    Some(Listed::Present(n)) => n != size && !self.args.ignore_existing,
+                    Some(Listed::Present(n) | Listed::Copied(n)) => {
+                        n != size && !self.args.ignore_existing
+                    }
                     Some(Listed::Absent) => !self.args.existing,
                     Some(Listed::Unknown) => true,
                     // Pending checks do not need buffer space yet. Leave
@@ -734,7 +736,7 @@ impl Engine {
             length,
             initial,
             initial_slot,
-            algorithm.map(|algorithm| (algorithm, length)),
+            algorithm.map(|algorithm| (algorithm.into(), length)),
             tree,
             None,
             None,
@@ -751,7 +753,7 @@ impl Engine {
         length: u64,
         mut initial: Option<ByteStream>,
         initial_slot: Option<crate::s3::tuning::Permit>,
-        hashing: Option<(HashAlgorithm, u64)>,
+        hashing: Option<(PartCheck, u64)>,
         mut tree: Option<&mut subtrees::Part>,
         mut sample: Option<(&RangeRamp, u64)>,
         siblings: Option<&Siblings>,
