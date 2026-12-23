@@ -392,11 +392,14 @@ pub enum NativeRemoveErrorClass {
 }
 
 impl Entry {
+    /// What an entry takes besides its path and what not all have.
+    pub(crate) const FIXED_SIZE: usize = 192;
+
     pub(crate) fn size_hint(&self) -> usize {
         self.path.len()
             + self.link.as_ref().map_or(0, Vec::len)
             + self.inode_metadata.as_ref().map_or(0, |m| m.size_hint())
-            + 192
+            + Self::FIXED_SIZE
     }
     pub fn meta(&self) -> Meta {
         Meta {
@@ -1839,8 +1842,15 @@ pub enum WireRequest<Data> {
     /// `SnapshotNotices`.
     SnapshotNotices,
     /// Read a registered tree in path order, for `syq diff` and `syq
-    /// manifest`. Replies `TreeRows`, then `ScanDone`.
+    /// manifest`. Replies `TreeRows`, then `ScanDone`. If digests are given on
+    /// request, an empty `TreeRows` ends the rows, `TreeDigests` come in between
+    /// and after, and `TreeWants` follow. An empty one ends those, even if
+    /// `ScanDone` came before.
     ReadTree(crate::diff::Tree),
+    /// Whether the digest of the file is needed, for each of the next rows that a
+    /// `ReadTree` has sent. Has no reply of its own, but if the row came without
+    /// that digest, a `TreeDigests` will have it.
+    TreeWants(Vec<bool>),
     /// As `ReadDifferingBatch`, with the same source checks and byte charges,
     /// but stream a patch if its differing data would take the reply
     /// above `COMPACT_PATCH_BYTES` across all the files in the group.
@@ -2187,6 +2197,7 @@ impl Request {
                 | Request::Scans { .. }
                 | Request::ScanRegistered { .. }
                 | Request::ReadTree(_)
+                | Request::TreeWants(_)
                 | Request::TcpListen { .. }
                 | Request::UdpListen { .. }
                 | Request::CreateSendBudget { .. }
@@ -2384,6 +2395,8 @@ pub enum WireResponse<Data> {
     NativeFindDone,
     /// Selected entries of a `ReadTree`, in path order.
     TreeRows(Vec<crate::diff::Row>),
+    /// Digests of the files that `TreeWants` asked for, in the same order.
+    TreeDigests(Vec<ContentDigest>),
     /// One bit per offered file; true requests its payload (including empty files).
     SmallFilesPrepared {
         needed: Vec<bool>,
@@ -2863,6 +2876,7 @@ impl SizeHint for Request {
                     + options.root.as_ref().map_or(0, Vec::len)
                     + 128
             }
+            Request::TreeWants(wanted) => wanted.len() + 16,
             Request::ReadTree(tree) => {
                 tree.path.len()
                     + tree.source.relative().len()
@@ -3026,6 +3040,7 @@ impl SizeHint for Response {
             Response::NativeMapData(data) | Response::NativeFindData(data) => data.len() + 16,
             Response::NativeFindUnreadable(message) => message.len() + 16,
             Response::TreeRows(rows) => rows.iter().map(crate::diff::row_size).sum::<usize>() + 16,
+            Response::TreeDigests(digests) => digests.len() * (size_of::<ContentDigest>() + 1) + 16,
             Response::NativeRemoveBatch(v) => {
                 v.iter().map(NativeRemoveOutcome::size_hint).sum::<usize>() + 16
             }

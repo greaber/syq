@@ -168,6 +168,25 @@ impl RequestReader {
     }
 }
 
+/// What the client says next about the rows of the tree it is being sent.
+fn tree_wants(
+    requests: &mut std::sync::mpsc::Receiver<io::Result<crate::wire_budget::Budgeted<Request>>>,
+    wait: Duration,
+) -> Result<crate::diff::Wanted> {
+    use crate::diff::Wanted;
+    use std::sync::mpsc::RecvTimeoutError;
+    let request = match requests.recv_timeout(wait) {
+        Ok(request) => request?,
+        Err(RecvTimeoutError::Timeout) => return Ok(Wanted::Nothing),
+        Err(RecvTimeoutError::Disconnected) => bail!("comparison ended"),
+    };
+    match request.value {
+        Request::TreeWants(wanted) if wanted.is_empty() => Ok(Wanted::End),
+        Request::TreeWants(wanted) => Ok(Wanted::Rows(wanted)),
+        _ => bail!("only requests for digests are valid while a tree is read"),
+    }
+}
+
 impl Drop for RequestReader {
     fn drop(&mut self) {
         self.closed
@@ -1411,7 +1430,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         .as_ref()
         .filter(|_| matches!(role, ConnectionRole::Control))
         .cloned();
-    let reader = RequestReader::spawn(
+    let mut reader = RequestReader::spawn(
         r,
         data_socket,
         named_socket,
@@ -1896,21 +1915,37 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 }
             }
             Request::ReadTree(tree) => {
+                // Its requests for digests need room to arrive.
+                if let Some(hold) = &mut request_hold {
+                    hold.release_expansion();
+                }
                 let abandoned = || lost.load(std::sync::atomic::Ordering::Acquire);
-                let result = crate::diff::read(&ops, &tree, &abandoned, &mut |rows| {
-                    write_metadata_batches(
-                        &mut w,
-                        rows,
-                        METADATA_BATCH_BYTES,
-                        crate::diff::row_size,
-                        Response::TreeRows,
-                        Response::TreeRows,
-                    )?;
+                let requests = reader.rx.as_mut().expect("request receiver present");
+                let mut wants = |wait| tree_wants(requests, wait);
+                let result = crate::diff::read(&ops, &tree, &abandoned, &mut wants, &mut |reply| {
+                    match reply {
+                        crate::diff::Reply::Rows(rows) => write_metadata_batches(
+                            &mut w,
+                            rows,
+                            METADATA_BATCH_BYTES,
+                            crate::diff::row_size,
+                            Response::TreeRows,
+                            Response::TreeRows,
+                        )?,
+                        crate::diff::Reply::Digests(digests) => {
+                            w.write_owned(Response::TreeDigests(digests))?
+                        }
+                        crate::diff::Reply::End => w.write_msg(&Response::ScanDone)?,
+                    }
                     Ok(())
                 });
-                match result {
-                    Ok(()) => w.write_msg(&Response::ScanDone)?,
-                    Err(error) => w.write_msg(&Response::Err(format!("{error:#}")))?,
+                if let Err(error) = result {
+                    w.write_msg(&Response::Err(format!("{error:#}")))?;
+                    // Requests for digests may still be on their way. To answer
+                    // them could block both ends.
+                    if tree.on_request.is_some() {
+                        break;
+                    }
                 }
             }
             Request::NativeRemoveListing(entries) => {
