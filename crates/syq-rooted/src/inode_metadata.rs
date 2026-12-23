@@ -306,9 +306,7 @@ thread_local! {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::{ffi::CString, io, os::unix::fs::MetadataExt, os::unix::fs::OpenOptionsExt};
+    use std::{ffi::CString, io, os::unix::fs::MetadataExt};
     const ACCESS: &[u8] = b"system.posix_acl_access";
     const DEFAULT: &[u8] = b"system.posix_acl_default";
     const ATTRIBUTE_LIMIT: usize = 65536;
@@ -330,69 +328,33 @@ mod platform {
     }
     // Most listings and ACL values are tiny. Avoid allocating and zeroing the
     // Linux maximum for every lookup; retry large values at the fixed limit.
-    fn read_bytes(
-        mut read: impl FnMut(*mut libc::c_void, usize) -> io::Result<usize>,
-    ) -> io::Result<Vec<u8>> {
+    fn read_bytes(mut read: impl FnMut(*mut libc::c_void, usize) -> isize) -> io::Result<Vec<u8>> {
         let mut small = [0u8; 256];
-        match read(small.as_mut_ptr().cast(), small.len()) {
-            Ok(count) => return Ok(small[..count].to_vec()),
-            Err(error) if error.raw_os_error() == Some(libc::ERANGE) => {}
-            Err(error) => return Err(error),
+        let count = read(small.as_mut_ptr().cast(), small.len());
+        if count >= 0 {
+            return Ok(small[..count as usize].to_vec());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ERANGE) {
+            return Err(error);
         }
         let mut bytes = Vec::<u8>::with_capacity(ATTRIBUTE_LIMIT);
-        let count = read(bytes.as_mut_ptr().cast(), ATTRIBUTE_LIMIT)?;
+        let count = read(bytes.as_mut_ptr().cast(), ATTRIBUTE_LIMIT);
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
         // SAFETY: listxattr/getxattr initialize exactly the returned byte count
         // on success, bounded by the supplied buffer length.
-        unsafe { bytes.set_len(count) };
+        unsafe { bytes.set_len(count as usize) };
         // Captured values live in the scan plan; retain only their actual size.
         bytes.shrink_to_fit();
         Ok(bytes)
     }
-    /// What a call that returns a count or -1 has just returned.
-    fn counted(result: isize) -> io::Result<usize> {
-        usize::try_from(result).map_err(|_| io::Error::last_os_error())
-    }
-    /// `listxattr` for an open file. Most files have no attributes, so this is
-    /// often the only call about them. Since Linux 6.13 it can start at this
-    /// thread's descriptor directory, which stays open for it: that spares half
-    /// of the walk through procfs.
-    fn list(file: &File, buffer: *mut libc::c_void, len: usize) -> io::Result<usize> {
-        // The same number on x86-64 and AArch64.
-        const LISTXATTRAT: libc::c_long = 465;
-        static MISSING: AtomicBool = AtomicBool::new(false);
-        thread_local! {
-            static DESCRIPTORS: Option<File> = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-                .open(crate::sys::PROC_FD_DIRECTORY)
-                .ok();
-        }
-        if !MISSING.load(Relaxed) {
-            let number = CString::new(file.as_raw_fd().to_string()).expect("digits");
-            let listed = DESCRIPTORS.with(|directory| {
-                let directory = directory.as_ref()?.as_raw_fd();
-                Some(counted(unsafe {
-                    libc::syscall(LISTXATTRAT, directory, number.as_ptr(), 0, buffer, len)
-                } as isize))
-            });
-            match listed {
-                Some(Ok(count)) => return Ok(count),
-                Some(Err(error)) if error.raw_os_error() == Some(libc::ERANGE) => {
-                    return Err(error);
-                }
-                Some(Err(error)) if error.raw_os_error() == Some(libc::ENOSYS) => {
-                    MISSING.store(true, Relaxed);
-                }
-                // Any other error may come from a container that does not know
-                // the call.
-                _ => {}
-            }
-        }
-        let path = handle(file);
-        counted(unsafe { libc::listxattr(path.as_ptr(), buffer.cast(), len) })
-    }
     fn names(file: &File) -> Result<Vec<Vec<u8>>> {
-        let bytes = match read_bytes(|buffer, len| list(file, buffer, len)) {
+        let path = handle(file);
+        let bytes = match read_bytes(|buffer, len| unsafe {
+            libc::listxattr(path.as_ptr(), buffer.cast(), len)
+        }) {
             Ok(bytes) => bytes,
             Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => return Ok(Vec::new()),
             Err(error) => return Err(error).context("list extended attributes"),
@@ -412,8 +374,8 @@ mod platform {
         }
         let path = handle(file);
         let name = CString::new(name)?;
-        match read_bytes(|buffer, len| {
-            counted(unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buffer, len) })
+        match read_bytes(|buffer, len| unsafe {
+            libc::getxattr(path.as_ptr(), name.as_ptr(), buffer, len)
         }) {
             Ok(value) => Ok(Some(value)),
             Err(error) if missing(&error) => Ok(None),
@@ -810,58 +772,6 @@ mod platform {
     mod tests {
         use super::*;
 
-        /// A listing that starts at the descriptor directory is that of the open
-        /// file, also of a symlink, which is not followed.
-        #[test]
-        fn an_open_file_lists_the_attributes_that_its_path_does() {
-            let directory = crate::test_support::tempdir().unwrap();
-            let path = |name: &str| directory.path().join(name);
-            for name in ["none", "one", "many"] {
-                std::fs::write(path(name), name).unwrap();
-            }
-            std::fs::create_dir(path("directory")).unwrap();
-            std::os::unix::fs::symlink("one", path("link")).unwrap();
-            std::os::unix::fs::symlink("nowhere", path("dangling")).unwrap();
-            let open = |name: &str, flags| {
-                let mut options = std::fs::OpenOptions::new();
-                options.read(true).custom_flags(flags | libc::O_NOFOLLOW);
-                options.open(path(name)).unwrap()
-            };
-            // More names than fit the first buffer.
-            let long = (0..12).map(|number| format!("user.a-rather-long-name-{number:02}"));
-            let sets = [
-                ("none", vec![]),
-                ("one", vec!["user.one".to_string()]),
-                ("many", long.collect()),
-                ("directory", vec!["user.one".to_string()]),
-                ("link", vec![]),
-                ("dangling", vec![]),
-            ];
-            for (name, attributes) in &sets {
-                for attribute in attributes {
-                    write(&open(name, 0), attribute.as_bytes(), Some(b"1")).unwrap();
-                }
-            }
-            for (name, attributes) in &sets {
-                for flags in [libc::O_PATH, 0] {
-                    if flags == 0 && ["link", "dangling"].contains(name) {
-                        continue; // cannot be opened to be read
-                    }
-                    let file = open(name, flags);
-                    let held = handle(&file);
-                    let by_path = read_bytes(|buffer, len| {
-                        counted(unsafe { libc::listxattr(held.as_ptr(), buffer.cast(), len) })
-                    });
-                    let listed = read_bytes(|buffer, len| list(&file, buffer, len)).unwrap();
-                    assert_eq!(listed, by_path.unwrap(), "{name} {flags}");
-                    let mut listed = names(&file).unwrap();
-                    listed.retain(|listed| listed.starts_with(b"user."));
-                    let expected: Vec<_> = attributes.iter().map(String::as_bytes).collect();
-                    assert_eq!(listed, expected, "{name} {flags}");
-                }
-            }
-        }
-
         #[test]
         fn xattr_changes_lists_removals_then_differences_among_those_considered() {
             let dir = crate::test_support::tempdir().unwrap();
@@ -941,8 +851,8 @@ mod platform {
 }
 
 /// What `selection` selects of `file`, whose type and permissions are `mode`.
-/// The caller looks at the file afterwards: only if its change time is still
-/// the one from before does all of this belong together.
+/// The caller has to look at the file afterwards: only if its change time is
+/// still the one from before does all of this belong together.
 pub fn capture(
     file: &File,
     mode: u32,

@@ -509,6 +509,13 @@ impl Readers {
 /// The inode metadata a copy preserves of one entry, or `None` for none.
 type CapturedMetadata = Option<Box<crate::inode_metadata::InodeMetadata>>;
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread after a file's inode metadata has been read.
+    pub(super) static AFTER_READING: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The inode metadata `preservation` selects of `file`, opened at `path`,
 /// which must still be the object `entry` describes.
 fn inode_metadata_of(
@@ -518,6 +525,10 @@ fn inode_metadata_of(
     preservation: crate::inode_metadata::Selection,
 ) -> Result<CapturedMetadata> {
     let captured = crate::inode_metadata::capture(file, entry.mode, preservation, entry.atime);
+    #[cfg(test)]
+    if let Some(change) = AFTER_READING.take() {
+        change();
+    }
     // The file was open all along, so one look afterwards shows both that it is
     // the one described and that nothing has changed since then.
     let now = file.metadata()?;

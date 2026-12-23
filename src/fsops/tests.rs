@@ -3345,47 +3345,54 @@ fn the_mode_is_set_where_setting_an_acl_leaves_it_alone() {
 #[test]
 fn attributes_of_a_file_that_changed_since_the_scan_are_refused() {
     let temporary = crate::test_support::tempdir().unwrap();
-    let at = |name: &str| temporary.path().join(name);
-    let selection = crate::inode_metadata::Selection {
+    let path = |name: &str| temporary.path().join(name);
+    let (file, other, link) = (path("file"), path("other"), path("link"));
+    let (mut source, selections, _control) = registered_source_worker(&[temporary.path()]);
+    source.inode_preservation = crate::inode_metadata::Selection {
         xattrs: true,
         ..Default::default()
     };
-    let (mut source, selections, _control) = registered_source_worker(&[temporary.path()]);
-    source.inode_preservation = selection;
-    let capture = |entry: &Entry| {
-        let mut entries = [entry.clone()];
-        source.capture_scan_metadata(b"", Some(&selections[0]), false, &mut entries)
-    };
-    let scan = || {
-        fs::write(at("file"), b"contents").unwrap();
-        fs::write(at("other"), b"contents").unwrap();
-        lstat_entry(b"file".to_vec(), &at("file")).unwrap()
-    };
-    capture(&scan()).unwrap();
-    let changes: [(&str, &dyn Fn()); 3] = [
-        ("replaced", &|| fs::rename(at("other"), at("file")).unwrap()),
-        ("exchanged for a link", &|| {
-            fs::remove_file(at("file")).unwrap();
-            symlink("other", at("file")).unwrap();
-        }),
-        ("changed", &|| {
-            // Until the clock that change times come from has moved on.
-            let before = fs::metadata(at("file")).unwrap();
-            let time = |metadata: &fs::Metadata| (metadata.ctime(), metadata.ctime_nsec());
-            while time(&fs::metadata(at("file")).unwrap()) == time(&before) {
-                fs::set_permissions(at("file"), fs::Permissions::from_mode(0o600)).unwrap();
+    let capture =
+        |entry: Entry| source.capture_scan_metadata(b"", Some(&selections[0]), false, &mut [entry]);
+    // Change times come from a clock that ticks: go on until one has changed.
+    let changed_mode = {
+        let file = file.clone();
+        move || {
+            let time = || fs::metadata(&file).map(|now| (now.ctime(), now.ctime_nsec()));
+            let before = time().unwrap();
+            while time().unwrap() == before {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
             }
-        }),
+        }
+    };
+    let rename = |from: &Path| {
+        let (from, to) = (from.to_path_buf(), file.clone());
+        move || fs::rename(from, to).unwrap()
+    };
+    let changes: [(&str, bool, Box<dyn FnOnce()>); 4] = [
+        ("replaced", false, Box::new(rename(&other))),
+        ("replaced by a link", false, Box::new(rename(&link))),
+        ("changed", false, Box::new(changed_mode.clone())),
+        ("changed after the reading", true, Box::new(changed_mode)),
     ];
-    for (change, make) in changes {
-        let entry = scan();
-        make();
-        let error = format!("{:#}", capture(&entry).unwrap_err());
+    for (what, late, change) in changes {
+        let _ = fs::remove_file(&file);
+        fs::write(&file, b"contents").unwrap();
+        fs::write(&other, b"contents").unwrap();
+        let _ = fs::remove_file(&link);
+        symlink("other", &link).unwrap();
+        let entry = lstat_entry(b"file".to_vec(), &file).unwrap();
+        capture(entry.clone()).unwrap();
+        if late {
+            entry::AFTER_READING.set(Some(change));
+        } else {
+            change();
+        }
+        let error = format!("{:#}", capture(entry).unwrap_err());
         assert!(
             error.contains("changed before or while reading inode metadata"),
-            "{change}: {error}"
+            "{what}: {error}"
         );
-        fs::remove_file(at("file")).unwrap();
     }
 }
 
