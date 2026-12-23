@@ -360,6 +360,255 @@ fn hash_policy_expected_mismatch_preserves_destination() {
     }
 }
 
+/// Over a network, small files with expected hashes go in groups. They end
+/// as they do one by one, which `copy-path=ranges` selects: published or kept
+/// only with the expected contents, reported with the same records, and with
+/// the destination untouched otherwise. An unchanged file is kept without
+/// reading its source.
+#[test]
+fn grouped_expected_hashes_end_as_they_do_file_by_file() {
+    let good = prng(70_000, 41);
+    let mut other = good.clone();
+    other[65_000] ^= 1;
+    let hash = |contents: &[u8]| {
+        let value = blake3::hash(contents).to_hex().to_string();
+        serde_json::json!({"algorithm": "blake3", "value": value})
+    };
+    // Name, source, destination, same time, and expected contents.
+    type Case<'a> = (&'a str, &'a [u8], Option<&'a [u8]>, bool, &'a [u8]);
+    let files: [Case; 10] = [
+        ("new", &good, None, false, &good),
+        ("new-wrong", &good, None, false, &other),
+        ("empty", b"", None, false, b""),
+        ("changed", &good, Some(&other), false, &good),
+        ("changed-wrong", &good, Some(&other), false, &other),
+        ("same", &good, Some(&good), false, &good),
+        ("same-wrong", &good, Some(&good), false, &other),
+        ("unchanged", &good, Some(&good), true, &good),
+        ("corrupted", &good, Some(&other), true, &good),
+        ("unchanged-wrong", &good, Some(&good), true, &other),
+    ];
+    for push in [true, false] {
+        let mut ends = Vec::new();
+        for path in ["ranges", "auto"] {
+            let t = Tmp::new();
+            let mut mapping = String::new();
+            for (name, source, destination, same_time, expected) in &files {
+                write(&t.path(&format!("src/{name}")), source);
+                set_mtime(&t.path(&format!("src/{name}")), 1_700_000_000);
+                if let Some(contents) = destination {
+                    let time = if *same_time {
+                        1_700_000_000
+                    } else {
+                        1_600_000_000
+                    };
+                    write(&t.path(&format!("dst/{name}")), contents);
+                    set_mtime(&t.path(&format!("dst/{name}")), time);
+                }
+                let mut entry: serde_json::Value =
+                    serde_json::from_str(&entry_line(name, name, Some("file"))).unwrap();
+                entry["expected_hash"] = hash(expected);
+                mapping.push_str(&format!("{entry}\n"));
+            }
+            fs::create_dir_all(t.path("dst")).unwrap();
+            // Only its attributes are needed.
+            fs::set_permissions(t.path("src/unchanged"), fs::Permissions::from_mode(0o000))
+                .unwrap();
+            write(&t.path("mapping"), mapping.as_bytes());
+            let rsh = fake_rsh(&t);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+            command.args(["cp", "--no-progress", "--mapping", &t.s("mapping")]);
+            command.arg(format!("--performance-tuning=workers=1,copy-path={path}"));
+            command
+                .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
+                .arg(&rsh);
+            if !push {
+                command.args(["--from", "fake"]);
+            }
+            command.args(["-C", &t.s("src")]);
+            if push {
+                command.args(["--to", "fake"]);
+            }
+            let output = command
+                .args(["--into", &t.s("dst"), "--results", &t.s("results")])
+                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                .env("XDG_CACHE_HOME", t.path("cache"))
+                .env("SYQ_DEBUG", "1")
+                .run()
+                .unwrap();
+            let case = format!("push={push} copy-path={path}");
+            assert_eq!(output.status.code(), Some(23), "{case}: {output:?}");
+            for (name, source, destination, _, expected) in &files {
+                let now = fs::read(t.path(&format!("dst/{name}"))).ok();
+                let wanted = if source == expected {
+                    Some(*source)
+                } else {
+                    *destination
+                };
+                assert!(now.as_deref() == wanted, "{case}: {name}");
+            }
+            // The per-file path keeps what it received of a file that failed.
+            if path == "auto" {
+                assert!(partial_files(&t.path("dst")).is_empty(), "{case}");
+                assert!(
+                    tuning_observed(&output)["small_batches"].as_u64() > Some(0),
+                    "{case}"
+                );
+            }
+            let results = fs::read_to_string(t.path("results")).unwrap();
+            assert_automation_stream(&automation_validator(), &results, &case);
+            let mut records: Vec<_> = results
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["type"] == "operation_result")
+                .map(|record| {
+                    let field = |name: &str| record[name].to_string();
+                    ["dst", "disposition", "bytes", "class", "expected_hash"].map(field)
+                })
+                .collect();
+            records.sort();
+            let end: serde_json::Value =
+                serde_json::from_str(results.lines().last().unwrap()).unwrap();
+            let count = |name: &str| end[name].as_u64().unwrap();
+            let counts = ["files_transferred", "files_unchanged", "errors"].map(count);
+            assert_eq!(counts, [4, 2, 4], "{case}: {end}");
+            ends.push((records, counts));
+        }
+        assert_eq!(ends[0], ends[1], "push={push}");
+    }
+}
+
+/// Over a network, existing files with expected hashes are all compared in
+/// groups: changed ones that together differ by more than one reply of the
+/// source carries, and unchanged ones that `error-if-different` protects.
+#[test]
+fn existing_files_with_expected_hashes_are_all_patched_or_kept_in_groups() {
+    // Enough that one worker's group holds more than a reply carries.
+    let (count, size) = (1000, 16_000);
+    for push in [true, false] {
+        for changed in [true, false] {
+            let case = format!("push={push} changed={changed}");
+            let t = Tmp::new();
+            let mut mapping = String::new();
+            for n in 0..count {
+                let (name, contents) = (format!("f{n:03}"), prng(size, n));
+                write(&t.path(&format!("src/{name}")), &contents);
+                let old = if changed {
+                    prng(size, n + count)
+                } else {
+                    contents.clone()
+                };
+                write(&t.path(&format!("dst/{name}")), &old);
+                set_mtime(&t.path(&format!("src/{name}")), 1_700_000_000);
+                let time = if changed {
+                    1_600_000_000
+                } else {
+                    1_700_000_000
+                };
+                set_mtime(&t.path(&format!("dst/{name}")), time);
+                let mut entry: serde_json::Value =
+                    serde_json::from_str(&entry_line(&name, &name, Some("file"))).unwrap();
+                let value = blake3::hash(&contents).to_hex().to_string();
+                entry["expected_hash"] = serde_json::json!({"algorithm": "blake3", "value": value});
+                mapping.push_str(&format!("{entry}\n"));
+            }
+            write(&t.path("mapping"), mapping.as_bytes());
+            let rsh = fake_rsh(&t);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+            command.args(["cp", "--no-progress", "--mapping", &t.s("mapping")]);
+            command
+                .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
+                .arg(&rsh);
+            if !changed {
+                command.arg("--if-exists=error-if-different");
+            }
+            if !push {
+                command.args(["--from", "fake"]);
+            }
+            command.args(["-C", &t.s("src")]);
+            if push {
+                command.args(["--to", "fake"]);
+            }
+            let output = command
+                .args(["--into", &t.s("dst")])
+                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                .env("XDG_CACHE_HOME", t.path("cache"))
+                .env("SYQ_DEBUG", "1")
+                .run()
+                .unwrap();
+            assert_output_ok(&output);
+            for n in 0..count {
+                assert!(
+                    read(&t.path(&format!("dst/f{n:03}"))) == prng(size, n),
+                    "{case}"
+                );
+            }
+            let observed = tuning_observed(&output);
+            let grouped = if changed {
+                "patched_files"
+            } else {
+                "kept_files"
+            };
+            assert_eq!(observed[grouped], count, "{case}: {observed}");
+        }
+    }
+}
+
+/// A source edited while the receiver keeps a file that has its expected hash
+/// is noticed: the edited contents lack that hash, so the file fails.
+#[cfg(debug_assertions)]
+#[test]
+fn grouped_expected_hashes_notice_a_source_edited_while_its_match_is_kept() {
+    for push in [true, false] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"contents");
+        write(&t.path("dst/file"), b"contents");
+        set_mtime(&t.path("src/file"), 1_700_000_000);
+        set_mtime(&t.path("dst/file"), 1_600_000_000);
+        let mut entry: serde_json::Value =
+            serde_json::from_str(&entry_line("file", "file", Some("file"))).unwrap();
+        let value = blake3::hash(b"contents").to_hex().to_string();
+        entry["expected_hash"] = serde_json::json!({"algorithm": "blake3", "value": value});
+        write(&t.path("mapping"), format!("{entry}\n").as_bytes());
+        let rsh = fake_rsh(&t);
+        let (ready, continuation) = (t.path("compared"), t.path("continue"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args(["cp", "--no-progress", "--mapping", &t.s("mapping")]);
+        command
+            .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
+            .arg(&rsh);
+        if !push {
+            command.args(["--from", "fake"]);
+        }
+        command.args(["-C", &t.s("src")]);
+        if push {
+            command.args(["--to", "fake"]);
+        }
+        let mut child = command
+            .args(["--into", &t.s("dst")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_SMALL_COMPARED_READY_FILE", &ready)
+            .env("SYQ_TEST_SMALL_COMPARED_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "small-file comparison");
+        write(&t.path("src/file"), b"edited since");
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(23), "push={push}: {output:?}");
+        assert_eq!(read(&t.path("dst/file")), b"contents", "push={push}");
+    }
+}
+
 #[test]
 fn hash_policy_expected_empty_file_is_checked_before_publication() {
     let t = Tmp::new();

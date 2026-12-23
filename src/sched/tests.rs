@@ -3099,6 +3099,7 @@ fn shared_patch(sched: &Sched, idx: usize, compared_in: u64) -> SharedPatch {
             condition: crate::proto::TargetCondition::Any,
             update_in_place: false,
             keep_only: false,
+            expected_hash: None,
             replace: false,
         },
         sent: 20 << 20,

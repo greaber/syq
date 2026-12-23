@@ -552,7 +552,7 @@ impl Worker {
         let mut kept = Vec::new();
         for (&i, outcome) in batch.iter().zip(outcomes) {
             match outcome {
-                Some(Compared::Kept(file)) if self.opts.protects_existing_contents() => {
+                Some(Compared::Kept(file)) if self.rechecks_kept(i) => {
                     kept.push((i, file));
                 }
                 // The receiver did not keep a file the copy may not replace.
@@ -600,7 +600,18 @@ impl Worker {
         completed.and(self.recheck_kept(kept))
     }
 
-    /// Complete protected files the receiver kept, once their sources are
+    /// Whether a kept file's source is checked once more before the file is
+    /// complete. The per-file path does so for every file. The groups do for
+    /// a protected file and for one with an expected hash.
+    fn rechecks_kept(&self, idx: usize) -> bool {
+        self.opts.protects_existing_contents()
+            || (!self.opts.mapping_expected_hashes.is_empty()
+                && self
+                    .opts
+                    .has_expected_for(&self.sched.jobs.lock().unwrap()[idx]))
+    }
+
+    /// Complete files the receiver kept, once their sources are
     /// known not to have changed meanwhile. One that did is copied again, as
     /// on the per-file path. A check that fails, or cannot be made on these
     /// connections, is left to that path, which makes it for each file.
@@ -757,7 +768,12 @@ impl Worker {
         };
         let mut outcomes: Vec<Option<Compared>> = (0..jobs.len()).map(|_| None).collect();
         let mut unissued = std::collections::VecDeque::new();
-        let (_, group_bytes) = self.compare_group_limits();
+        let (_, mut group_bytes) = self.compare_group_limits();
+        // A file with an expected hash is not streamed, so what differs of
+        // its group must fit the source's reply.
+        if self.compact_reads() && jobs.iter().any(|job| self.opts.has_expected_for(job)) {
+            group_bytes = group_bytes.min(COMPACT_PATCH_BYTES);
+        }
         // A group also ends before its files' failures, each naming its
         // destination, could overfill a reply.
         let (mut start, mut bytes) = (0, 0u64);
@@ -1072,9 +1088,7 @@ impl Worker {
     ) -> Result<()> {
         for i in files {
             // Its source is still to be checked (`recheck_kept`).
-            if matches!(outcomes[i], Some(Compared::Kept(_)))
-                && self.opts.protects_existing_contents()
-            {
+            if matches!(outcomes[i], Some(Compared::Kept(_))) && self.rechecks_kept(batch[i]) {
                 continue;
             }
             if let Some(
@@ -1825,6 +1839,13 @@ impl Worker {
                     {
                         continue;
                     }
+                    // A streamed patch's file is not checked against an
+                    // expected hash.
+                    let has_expected = self.opts.has_expected_for(job);
+                    if streamed && has_expected {
+                        outcomes[i] = Some(Compared::ComparePerFile);
+                        continue;
+                    }
                     if streamed
                         && job.inplace
                         && (self.opts.restricted_receiver || !self.compact_windows)
@@ -1865,7 +1886,7 @@ impl Worker {
                     {
                         continue;
                     }
-                    let stream_inline = extra_streams > 0 && !data.is_empty();
+                    let stream_inline = extra_streams > 0 && !data.is_empty() && !has_expected;
                     let data = if stream_inline {
                         extra_streams -= 1;
                         // Keep the original payload hash for the second read.
@@ -1929,6 +1950,7 @@ impl Worker {
             // update in place (`Planner::enqueue_with`).
             update_in_place: job.inplace,
             keep_only: job.dst_entry.is_some() && self.opts.protects_existing_contents(),
+            expected_hash: self.opts.expected_hashes_for(job),
             replace: self.replaces_representative(job),
         }
     }
