@@ -1997,9 +1997,11 @@ impl Worker {
                 }
             }
 
-            if opts.snapshots.enabled()
-                && !(job.attempt == 0
-                    && self.sched.jobs.lock().unwrap().has_looked_up_snapshot(idx))
+            // A source that changed gets another look in the snapshots.
+            let look_up = opts.snapshots.enabled()
+                && (job.attempt > 0
+                    || !self.sched.jobs.lock().unwrap().has_looked_up_snapshot(idx));
+            if look_up
                 && !job.compare_per_file
                 && !self.sched.is_aborted()
                 && opts.expected_hashes_for(&job).is_none()
