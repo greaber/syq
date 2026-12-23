@@ -557,6 +557,8 @@ fn completion_transport() -> (RemoteConn, std::os::unix::net::UnixStream) {
     };
     let mut connection = RemoteConn::from_pooled(
         session,
+        |output| Box::new(output),
+        0,
         false,
         "completion test".into(),
         &Default::default(),
