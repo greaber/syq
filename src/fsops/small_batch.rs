@@ -4395,18 +4395,30 @@ mod tests {
 
     /// Two operations of a restricted copy never write the same stage, though both
     /// find it empty. One could fill it with a block of the file it replaces,
-    /// beside the new bytes of the other, and the sender can ask for its hash.
+    /// beside the new bytes of the other, and the sender can ask for its hash. On a
+    /// network filesystem, also one mounted below the root, that would cost a
+    /// request for each, and they can.
     #[test]
     fn operations_of_a_restricted_copy_share_no_stage() {
-        for small_first in [false, true] {
+        let mounted = cfg!(all(debug_assertions, target_os = "linux"));
+        for (small_first, network) in [(false, false), (true, false), (false, true), (true, true)] {
+            if network && !mounted {
+                continue;
+            }
             let temporary = crate::test_support::tempdir().unwrap();
-            let directory = temporary.path();
-            let (mut first, mut second) = (receiver(directory), receiver(directory));
+            let directory = &temporary.path().canonicalize().unwrap().join("mount");
+            fs::create_dir(directory).unwrap();
+            if network {
+                std::env::set_var("SYQ_TEST_NETWORK_DIRECTORY", directory);
+            }
+            let [mut first, mut second] = [(); 2].map(|()| receiver(temporary.path()));
+            // The tests' own directory can be on one.
+            let network = first.destination_on_network_file_system(&[b"mount/file"]);
             first.require_whole_unit_writes();
             second.require_whole_unit_writes();
-            let small = put("file", b"new");
+            let small = put("mount/file", b"new");
             let prepare = Request::Prepare {
-                path: b"logical/file".to_vec(),
+                path: b"logical/mount/file".to_vec(),
                 size: 0,
                 inplace: false,
                 copy_id: small.copy_id,
@@ -4423,7 +4435,7 @@ mod tests {
             let mut held = Vec::new();
             for small_now in [small_first, !small_first] {
                 if small_now {
-                    let target = first.destination_mutation_target(b"file").unwrap();
+                    let target = first.destination_mutation_target(b"mount/file").unwrap();
                     held.push(first.create_small_stage(&small, target).unwrap());
                 } else {
                     let prepared = second.handle(&prepare);
@@ -4434,7 +4446,8 @@ mod tests {
                 found.push(entry.metadata().unwrap().ino());
             }
             // Both are still open, so no inode number was used again.
-            assert_ne!(found[0], found[1], "{small_first}");
+            assert_eq!(found[0] == found[1], network, "{small_first}");
+            std::env::remove_var("SYQ_TEST_NETWORK_DIRECTORY");
         }
     }
 

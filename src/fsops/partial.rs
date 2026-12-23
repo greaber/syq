@@ -808,7 +808,8 @@ impl FsOps {
         // Two operations of a restricted copy could both find it empty, and one
         // fill it with bytes of the file it replaces, beside those of the other.
         // So each creates its own, except where that costs a request.
-        let may_share = !self.whole_unit_writes || root.on_network_file_system();
+        let may_share = !self.whole_unit_writes
+            || self.destination_on_network_file_system(&[&relative.to_bytes()]);
         if policy.new_contents_only
             && may_share
             && try_open()
