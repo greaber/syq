@@ -2051,7 +2051,7 @@ impl Engine {
         let comparable = existing
             .as_ref()
             .filter(|o| o.kind() == source.kind() && o.size == size);
-        let stored_hash = comparable.and_then(|o| self.comparison_hash(o));
+        let stored_hash = comparable.and_then(|o| self.stored_comparison_hash(o));
         let comparison_algorithm = (source.kind() != ObjectKind::Dir
             && comparable.is_some()
             && (self.args.checksum || protected_existing || stored_hash.is_some()))
@@ -2096,9 +2096,12 @@ impl Engine {
         // most often finds that there is nothing to send. A file that differs
         // is read again as it is sent. Where the object has a stored hash, the
         // one to compare is also the one to store.
-        let blake3 = ComparisonAlgorithm::Hash(HashAlgorithm::Blake3);
+        let of_service = stored_hash.is_some()
+            && comparable
+                .and_then(|object| object.metadata.as_ref()?.hash.as_ref())
+                .is_none();
         let compared = match comparison_algorithm {
-            Some(algorithm) if unread && algorithm != blake3 => {
+            Some(algorithm) if unread && of_service => {
                 let turn = self.turn_to_read_first().await?;
                 let source = source.clone();
                 let read = tokio::task::spawn_blocking(move || {
@@ -2227,6 +2230,7 @@ impl Engine {
         } else {
             upload_identity(algorithm, size, part_size, &checksums, &metadata)
         };
+        let mut asked = None;
         let mut same_contents = existing
             .as_ref()
             .is_some_and(|object| self.upload_contents_match(&source, size, object));
@@ -2263,6 +2267,7 @@ impl Engine {
                             && seen.is_some_and(|seen| seen.has_contents_of(&source.key, object))
                     };
                     same_contents = object.as_ref().is_some_and(still);
+                    asked = object;
                 }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
@@ -2283,7 +2288,8 @@ impl Engine {
         );
         if same_contents {
             if source.kind() == ObjectKind::File {
-                self.found_same(existing.as_ref().unwrap(), &source.meta);
+                let object = asked.as_ref().or(existing.as_ref()).unwrap();
+                self.found_same(object, &source.meta);
             }
             return self
                 .prepare_accepted_upload(
@@ -3136,12 +3142,13 @@ impl Engine {
             }
             Ok(())
         };
+        let recall = || self.recall_downloads(&base, locations);
         // One name may be a directory's. Several are listed, or not, in turn.
         if locations.len() == 1 {
-            self.recall_downloads(&base, locations);
+            recall();
         }
         let list = async |prefix: &str, path: &str, first: Option<_>| {
-            self.recall_downloads(&base, locations);
+            recall();
             let here = recall::holds_files(destination, path);
             if let Some(seen) = self.seen.get().filter(|_| here) {
                 self.compare(seen);
@@ -3223,6 +3230,13 @@ impl Engine {
                     copy_source = source;
                 } else {
                     exact = source.map(|(object, _)| object);
+                    // Its file need not be read again if that was compared.
+                    if exact
+                        .as_ref()
+                        .is_some_and(|object| object.size > super::seen::COMPARED)
+                    {
+                        recall();
+                    }
                 }
             }
             Ok::<_, anyhow::Error>((selector, exact, copy_source, early))
@@ -4045,7 +4059,7 @@ impl Engine {
                 unchanged = true;
             }
             let requested = self.args.checksum || self.args.protects_existing_contents();
-            if !unchanged && (requested || self.comparison_hash(&object).is_some()) {
+            if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
                 match self.verify_download(root, &path, &object, same_time).await {
                     Ok(DownloadCheck::Matched(hashed, matched_by)) => {
                         basis = matched_by;
@@ -5026,7 +5040,7 @@ impl Engine {
     ) -> Result<DownloadCheck> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
-        let stored = self.comparison_hash(object);
+        let stored = self.stored_comparison_hash(object);
         let requested = self.args.hashing.algorithm;
         let algorithm = stored.map_or(ComparisonAlgorithm::Hash(requested), |(algorithm, _)| {
             algorithm
@@ -5198,15 +5212,6 @@ impl Engine {
             && !self.args.protects_existing_contents()
     }
 
-    /// [`Self::stored_comparison_hash`], or the MD5 that an ETag can be. Where it
-    /// is something else, no file matches it, and is copied as without it.
-    fn comparison_hash<'a>(&self, object: &'a Object) -> Option<(ComparisonAlgorithm, &'a str)> {
-        let md5 = object.checksums.md5.as_deref();
-        let md5 = md5.filter(|_| self.uses_provider_checksums());
-        self.stored_comparison_hash(object)
-            .or(md5.map(|md5| (ComparisonAlgorithm::Hash(HashAlgorithm::Md5), md5)))
-    }
-
     fn stored_comparison_hash<'a>(
         &self,
         object: &'a Object,
@@ -5233,6 +5238,12 @@ impl Engine {
                     .sha256
                     .as_deref()
                     .map(|sha256| (ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256))
+            })
+            .or_else(|| {
+                // Where the ETag is something else, no file matches it, and is
+                // copied as without it.
+                let md5 = checksums.md5.as_deref()?;
+                Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), md5))
             })
     }
     async fn remote_hash_as(
@@ -6302,21 +6313,17 @@ mod tests {
         };
         let crc = with_md5(&crc_only);
         assert_eq!(
-            default.comparison_hash(&with_md5(&make_object(None, None, None))),
+            default.stored_comparison_hash(&with_md5(&make_object(None, None, None))),
             Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), "m"))
         );
         assert_eq!(
-            default.comparison_hash(&crc),
+            default.stored_comparison_hash(&crc),
             Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
         );
         for engine in strict {
             assert_eq!(engine.stored_comparison_hash(&sha_and_crc), None);
             assert_eq!(engine.stored_comparison_hash(&crc_only), None);
-            assert_eq!(engine.comparison_hash(&crc), None);
-            assert_eq!(
-                engine.comparison_hash(&with_md5(&both)),
-                engine.stored_comparison_hash(&both)
-            );
+            assert_eq!(engine.stored_comparison_hash(&crc), None);
         }
     }
 }

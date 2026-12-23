@@ -103,7 +103,8 @@ impl Engine {
     /// whether that listed the destination.
     pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
         let few = plan.len() < FEW;
-        if !self.remembers() || (few && plan.iter().all(|source| source.meta.len <= COMPARED)) {
+        if !self.remembers() || (few && plan.iter().all(|source| source.object_size() <= COMPARED))
+        {
             return Ok(false);
         }
         let prefix = &self.destination_prefixes()?[0];

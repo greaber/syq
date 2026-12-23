@@ -114,6 +114,30 @@ pub(super) fn serve_upload(
         _ => {}
     }
     match method {
+        "HEAD" if fault.starts_with("recovery-upload-differs") => {
+            // Its contents are others, by the ETag or by a hash syq stored.
+            let modified = "Mon, 05 Oct 2026 12:00:00 GMT".to_owned();
+            let mut fields = vec![
+                ("ETag".into(), format!("\"{}\"", "0".repeat(32))),
+                ("Last-Modified".into(), modified),
+            ];
+            if fault == "recovery-upload-differs-stored" {
+                for (name, value) in [
+                    ("format", "2"),
+                    ("kind", "file"),
+                    ("mode", "420"),
+                    ("uid", "0"),
+                    ("gid", "0"),
+                    ("mtime", "1"),
+                    ("mtime-nsec", "0"),
+                    ("hash-algorithm", "sha256"),
+                    ("hash", &"0".repeat(64)),
+                ] {
+                    fields.push((format!("x-amz-meta-syq-{name}"), value.to_owned()));
+                }
+            }
+            reply(socket, 200, &fields, &vec![0; SIZE], true)
+        }
         "HEAD" => reply(socket, 404, &[], b"", true),
         "GET" => {
             assert!(target.contains("list-type="), "{target}");
@@ -134,6 +158,12 @@ pub(super) fn serve_upload(
                 assert_eq!(
                     headers["x-amz-meta-syq-blake3"],
                     blake3::hash(&vec![b'x'; SIZE]).to_hex().to_string()
+                );
+            }
+            if fault.starts_with("recovery-upload-differs") {
+                assert_eq!(
+                    headers.contains_key("x-amz-meta-syq-blake3"),
+                    fault == "recovery-upload-differs-stored"
                 );
             }
             reply(socket, 200, &[],
@@ -699,6 +729,21 @@ fn multipart_upload_stores_whole_file_hash_on_request() {
     );
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(server.gate.0.load(Ordering::Relaxed));
+}
+
+/// To find out that a file differs, syq reads it before it sends any. It stores
+/// a hash with the new object only if that was there to compare with.
+#[test]
+fn a_large_file_that_differs_is_sent_after_one_comparison() {
+    for fault in ["recovery-upload-differs", "recovery-upload-differs-stored"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        std::fs::write(temp.path().join("source"), vec![b'x'; SIZE]).unwrap();
+        let args = ["source", "--to", "s3://bucket", "--as", "object"];
+        let output = server.cp(temp.path(), &args);
+        assert!(output.status.success(), "{fault}: {}", output_text(&output));
+        assert!(server.gate.0.load(Ordering::Relaxed), "{fault}");
+    }
 }
 
 /// Eight parts of one upload that the service cannot store fail together. They
