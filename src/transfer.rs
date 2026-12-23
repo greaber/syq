@@ -668,18 +668,6 @@ fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
     })
 }
 
-/// Budget a second group of stages for the first few snapshot workers.
-/// The local receiver inherits our descriptor limit. Only overlap if its
-/// staging quarter can cover the entire registry. Allow for the full worker
-/// pool even before it grows and leave half the spare room for interrupted work.
-fn snapshot_overlap_workers(workers: usize, nofile: u64) -> usize {
-    if nofile / 4 < crate::fsops::MAX_HELD_STAGES as u64 {
-        return 0;
-    }
-    let groups = crate::fsops::MAX_HELD_STAGES / publication::SNAPSHOT_GROUP;
-    workers.min(groups.saturating_sub(workers) / 2)
-}
-
 pub struct Opts {
     /// Worker paths are relative to the selected source base. Keep that
     /// context for verbose output without changing the registered paths.
@@ -717,7 +705,6 @@ pub struct Opts {
     pub widen_dirs: WidenDirs,
     pub hardlinks: bool,
     snapshots: crate::fsops::snapshots::Options,
-    snapshot_overlap_workers: usize,
     pub sparse: bool,
     pub inode_preservation: crate::inode_metadata::Selection,
     hardlink_completions: Mutex<std::collections::HashMap<usize, Option<(u64, u64)>>>,
@@ -826,6 +813,16 @@ impl Opts {
     /// scans between their roots.
     fn can_queue_scans(&self) -> bool {
         self.src_remote && !self.dst_remote && !self.restricted_source
+    }
+
+    /// Whether no pattern, filter or condition leaves out a part of a source.
+    fn takes_whole_sources(&self) -> bool {
+        self.ignore.is_empty()
+            && self.rsync_filter.is_none()
+            && self.expressions.selection.is_none()
+            && self.expressions.update.is_none()
+            && self.min_size.is_none()
+            && self.max_size.is_none()
     }
 
     /// One file left after scanning an existing tree. Below two minimum
@@ -1178,6 +1175,18 @@ fn print_benchmark_observations(opts: &Opts) {
     }
 }
 
+/// How far a command shares its SSH connection. The default is within the
+/// command.
+#[derive(Default)]
+struct Sharing {
+    /// An `--rsh` command's own ssh options.
+    ssh: Option<crate::persistence::SshOptions>,
+    /// With persistence on, the connection stays open.
+    persist: bool,
+    /// Otherwise, the login may go on to the next command.
+    keep: bool,
+}
+
 pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
     if let Some(spec) = crate::destination::account_copy::operation(loc, args)? {
         return Ok(Endpoint::Remote(spec));
@@ -1198,7 +1207,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 .clone()
                 .or_else(|| args.receiver.restricted_grant.clone())
                 .or_else(|| args.receiver.source_directive.clone());
-            let rsh = parse_rsh(&args.rsh)?;
+            let mut rsh = parse_rsh(&args.rsh)?;
             if loc.port.is_some() && args.rsh.is_some() && !rsh[0].ends_with("ssh") {
                 bail!(
                     "an explicit endpoint SSH port requires the default ssh or an --rsh command whose executable is ssh"
@@ -1210,26 +1219,41 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
             // it by the invoking machine and never persists a login on the
             // server. An enrolled receiver's connections log in with the
             // copy's entry key, and share a connection as a copy without
-            // persistence does: one of the copy's own, which ends with it.
+            // persistence does: one of the copy's own, which ends with it. The
+            // same goes for whether the login may go on to the next command,
+            // except that a coordinator on a server never leaves one there.
             let named = crate::destination::is_named(&restricted_grant);
-            let sharing: Option<(Option<crate::persistence::SshOptions>, bool)> = match &args.rsh {
+            let sharing = match &args.rsh {
                 _ if restricted_grant.is_some() && !named => {
-                    crate::conn::shareable_ssh_options(&rsh).map(|_| (None, false))
+                    crate::conn::shareable_ssh_options(&rsh).map(|_| Sharing::default())
                 }
-                None => Some((None, true)),
+                None => Some(Sharing {
+                    ssh: None,
+                    persist: true,
+                    keep: !args.route.delegated,
+                }),
                 Some(_) if args.route.delegated || restricted_grant.is_some() => None,
                 Some(_) => crate::conn::shareable_ssh_options(&rsh).map(|sharing| {
-                    if sharing.options.is_empty() {
-                        return (None, sharing.persist);
-                    }
-                    let directory = std::env::current_dir().ok();
-                    match crate::conn::persistent_ssh_options(sharing.options, directory.as_deref())
-                    {
-                        Some(options) => (Some(options), sharing.persist),
-                        // A relative path or command directory that cannot be
-                        // recorded cannot be keyed safely; share only within
-                        // this run.
-                        None => (None, false),
+                    let ssh = if sharing.options.is_empty() {
+                        None
+                    } else {
+                        let directory = std::env::current_dir().ok();
+                        let options = crate::conn::persistent_ssh_options(
+                            sharing.options,
+                            directory.as_deref(),
+                        );
+                        if options.is_none() {
+                            // A relative path or command directory that cannot
+                            // be recorded cannot be keyed safely; share only
+                            // within this run.
+                            return Sharing::default();
+                        }
+                        options
+                    };
+                    Sharing {
+                        ssh,
+                        persist: sharing.persist,
+                        keep: sharing.keep,
                     }
                 }),
             };
@@ -1238,7 +1262,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 // A receiving machine's route keeps a private connection for
                 // this run.
                 Some(_) if named => Some(Arc::new(SshMultiplexer::new()?)),
-                Some((ssh, persist)) => {
+                Some(Sharing { ssh, persist, keep }) => {
                     // Connection sharing and persistence only save logins. When
                     // their local state cannot be used, connect without them. An
                     // explicit --pscope is a command-line argument, so a bad one
@@ -1272,7 +1296,23 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                             None
                         }
                     };
-                    match persistent {
+                    let handing_on = || {
+                        // Debug output would go on after the command, and an
+                        // operation that handles signals itself might not end
+                        // its login when it is interrupted.
+                        let ends = crate::output::debug()
+                            || crate::process::signals::operation_cancels_on_signals();
+                        let multiplexer = (keep && !ends)
+                            .then(|| SshMultiplexer::handing_on().ok())
+                            .flatten()?;
+                        // Such a login does not run in this directory.
+                        if let Ok(directory) = std::env::current_dir() {
+                            let options = crate::conn::absolute_ssh_files(&rsh[1..], &directory);
+                            rsh.splice(1.., options);
+                        }
+                        Some(multiplexer)
+                    };
+                    match persistent.or_else(handing_on) {
                         Some(multiplexer) => Some(multiplexer),
                         None => SshMultiplexer::new()
                             .inspect_err(|error| {
@@ -3733,7 +3773,6 @@ fn run_transfer(
             .cloned(),
         source_host: plan_host(&srcs[0], &args),
         local_copy_fd_budget: true,
-        snapshot_overlap_workers: 0,
         local_range_workers: Default::default(),
         hash_policy: args.hashing,
         mapping_metadata: mapping_entries
@@ -3897,12 +3936,6 @@ fn run_transfer(
     } else {
         args.transfer.connections
     };
-    if opts.snapshots.enabled() && opts.src_remote && !opts.dst_remote {
-        if let Ok(limits) = crate::fsops::nofile_limits() {
-            opts.snapshot_overlap_workers =
-                snapshot_overlap_workers(maximum_workers, limits.rlim_cur);
-        }
-    }
     let local_descriptors = autotune
         .then(crate::resources::Descriptors::current)
         .flatten();
@@ -4663,18 +4696,77 @@ fn run_transfer(
                 .ok();
         }
     };
+    let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
+    let mut requested_tcp_listeners = Vec::new();
+    // A bandwidth limit needs a reply from the source before its listener.
+    // Otherwise that is requested along with registering the sources, and so
+    // is the scan of a single one that nothing else can come before.
+    let source_goes_ahead = opts.src_remote
+        && !opts.restricted_source
+        && early_sources.is_none()
+        && args.transfer.bwlimit_bytes == 0;
+    let scan_at_once = source_goes_ahead
+        && srcs.len() == 1
+        && opts.can_queue_scans()
+        // The request that goes along has no patterns.
+        && opts.takes_whole_sources()
+        && !helpers_hold_the_only_tcp_port(tcp_ports)
+        && !opts.snapshots.enabled()
+        && args.files_from.is_none()
+        && args.mapping.input.is_none()
+        // The source is looked at again before its new directory is created.
+        && !(args.native.placement == Placement::Into
+            && args.native.target_existence == Existence::New);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
-        None => (
-            register_source_roots(
+        None => {
+            #[cfg(debug_assertions)]
+            let requested = |what: &str| {
+                crate::fsops::record_test_event("SYQ_TEST_SOURCE_REQUESTS", format_args!("{what}"))
+            };
+            let registration = request_source_roots(
                 &mut *src_ctl,
                 srcs,
                 &args,
                 source_shared_workers,
                 source_independent_handoff_workers,
-            )?,
-            None,
-        ),
+            )?;
+            #[cfg(debug_assertions)]
+            requested("register")?;
+            // After the registration, which counts what the source has open.
+            if let (true, Some(ports), Endpoint::Remote(spec)) =
+                (source_goes_ahead, tcp_ports, &src_ep)
+            {
+                #[cfg(debug_assertions)]
+                requested("listen")?;
+                match spec.request_tcp_listener(
+                    &mut *src_ctl,
+                    args.no_tcp_encryption,
+                    ports,
+                    args.tcp_congestion.as_deref(),
+                    None,
+                ) {
+                    Ok(requested) => requested_tcp_listeners.push((true, spec.clone(), requested)),
+                    Err(error) => {
+                        handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?
+                    }
+                }
+            }
+            if scan_at_once {
+                #[cfg(debug_assertions)]
+                requested("scan")?;
+                src_ctl.scan_registered(
+                    &srcs[0].path,
+                    srcs[0].follows_root(args.follows_native_source_paths()),
+                    srcs[0].selection == crate::cli::SourceSelection::File,
+                )?;
+            }
+            let roots = take_source_roots(&mut *src_ctl, registration, srcs, &args)?;
+            if scan_at_once {
+                src_ctl.registered_scan_is_of(&roots[0].selection);
+            }
+            (roots, None)
+        }
     };
     let source_filesystem = registered_sources
         .first()
@@ -4791,15 +4883,16 @@ fn run_transfer(
         gate.set_history(history.clone());
     }
     let setup = progress.clock.setup.begin();
-    let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
     // The listener requests share a round trip with the destination root
     // stat; their replies are read once the stat returns.
-    let mut requested_tcp_listeners = Vec::new();
     if let Some(ports) = tcp_ports {
         for (source, ep, ctl) in [
             (true, &src_ep, &mut src_ctl),
             (false, &dst_ep, &mut dst_ctl),
         ] {
+            if source && source_goes_ahead {
+                continue;
+            }
             if let Endpoint::Remote(spec) = ep {
                 match spec.request_tcp_listener(
                     &mut **ctl,
@@ -8041,6 +8134,7 @@ pub(crate) fn source_context(source: &Location, args: &Args) -> String {
     }
 }
 
+/// Register the sources of a copy.
 pub(crate) fn register_source_roots(
     conn: &mut dyn Conn,
     sources: &[Location],
@@ -8048,14 +8142,41 @@ pub(crate) fn register_source_roots(
     shared_workers: usize,
     independent_handoff_workers: usize,
 ) -> Result<Vec<RegisteredSourceRoot>> {
+    let registration = request_source_roots(
+        conn,
+        sources,
+        args,
+        shared_workers,
+        independent_handoff_workers,
+    )?;
+    take_source_roots(conn, registration, sources, args)
+}
+
+/// `register_source_roots`, up to its reply, for `take_source_roots`.
+fn request_source_roots(
+    conn: &mut dyn Conn,
+    sources: &[Location],
+    args: &Args,
+    shared_workers: usize,
+    independent_handoff_workers: usize,
+) -> Result<crate::conn::PendingReply> {
     let (base, selections, symlink_policy) = source_registration(sources, args);
-    match conn.call(Request::RegisterSourceRoots {
+    conn.send_pending(Request::RegisterSourceRoots {
         base,
         selections,
         symlink_policy,
         shared_workers,
         independent_handoff_workers,
-    })? {
+    })
+}
+
+fn take_source_roots(
+    conn: &mut dyn Conn,
+    registration: crate::conn::PendingReply,
+    sources: &[Location],
+    args: &Args,
+) -> Result<Vec<RegisteredSourceRoot>> {
+    match conn.take_reply(registration)? {
         Response::SourceRootsRegistered(roots) if roots.len() == sources.len() => Ok(roots),
         Response::SourceRootsRegistered(roots) => bail!(
             "source endpoint registered {} roots for {} selections",

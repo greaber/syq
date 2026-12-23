@@ -7883,6 +7883,26 @@ fn lookups_keep_their_order_and_go_to_the_pool_once_they_take_a_while() {
             assert!(alone < 4, "{alone}");
         }
     }
+    // What is kept for the next item stays on its thread, and is never from
+    // one that comes later.
+    for slow in [false, true] {
+        let found = look_up_each_with(
+            0..100,
+            || (std::thread::current().id(), Vec::new()),
+            |(thread, before), item: usize| {
+                if slow {
+                    std::thread::sleep(POOL_START / 4);
+                }
+                assert_eq!(*thread, std::thread::current().id());
+                assert!(before.last().is_none_or(|last| last + 1 == item));
+                before.push(item);
+                (item, before.len())
+            },
+        );
+        assert!(found.iter().map(|(item, _)| *item).eq(0..100));
+        let starts = found.iter().filter(|(_, count)| *count == 1).count();
+        assert!(starts >= if slow { 2 } else { 1 }, "{starts}");
+    }
     // One, or none, stays here.
     assert_eq!(look_up_each([7], |item| item), [7]);
     assert!(look_up_each([0; 0], |item| item).is_empty());
@@ -11616,6 +11636,7 @@ fn a_failed_small_file_says_no_more_than_its_batch_allowed_for() {
         unchanged_flags: 0,
         condition: TargetCondition::Any,
         update_in_place,
+        replace: false,
     };
     // Each result as its reply carries it.
     let check = |path: &[u8], encoded: usize, error: &WireError, copies: usize| {
@@ -12066,6 +12087,28 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         true,
     );
     assert!(selected.unwrap().is_none() && ops.destination_root.is_none());
+}
+
+#[test]
+fn a_session_names_its_source_only_if_it_registered_one() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let paths = ["one", "two"].map(|name| tree.path().join(name));
+    for path in &paths {
+        fs::write(path, b"file").unwrap();
+    }
+    for count in [1, 2] {
+        let mut ops = FsOps::new();
+        assert!(ops.only_source().is_none());
+        let registered = ops.handle(&crate::test_support::register_source_roots(
+            &paths[..count],
+            0,
+        ));
+        let Response::SourceRootsRegistered(roots) = registered else {
+            panic!("{registered:?}");
+        };
+        let only = (count == 1).then(|| roots[0].selection.clone());
+        assert_eq!(ops.only_source(), only);
+    }
 }
 
 #[test]

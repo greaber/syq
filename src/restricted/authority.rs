@@ -3510,6 +3510,9 @@ impl RestrictedAuthority {
                 state.tcp_listener_started = true;
             }
             Request::Scans { .. } => bail!("several scans are authorized one by one"),
+            Request::ScanRegistered { .. } => {
+                bail!("source references are not valid on a restricted destination");
+            }
             Request::Scan {
                 root,
                 source,
@@ -4043,8 +4046,8 @@ impl RestrictedAuthority {
             }
             Request::PatchData { .. } | Request::PatchEnd { .. } => {}
             Request::TrySnapshot { .. }
-            | Request::TrySnapshotAhead { .. }
-            | Request::PublishSnapshot { .. }
+            | Request::TrySnapshots { .. }
+            | Request::PublishSnapshots(_)
             | Request::SnapshotNotices
             | Request::CopyLocal { .. }
             | Request::ReadRange { .. }

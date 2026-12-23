@@ -147,7 +147,6 @@ pub(crate) fn leases_trusted_on(file: &File) -> bool {
 }
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use stages::new_scope as new_stage_scope;
-pub(crate) use stages::MAX_HELD as MAX_HELD_STAGES;
 
 /// Let go of what the copy `scope` holds in this process when its control
 /// ends: the files it is writing, and the files it created that hard links
@@ -2490,6 +2489,15 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
+    /// The source this session registered, if it is a single one.
+    pub(crate) fn only_source(&self) -> Option<RegisteredPath> {
+        let mut roots = self.source_roots.iter();
+        let (Some((&root, handle)), None) = (roots.next(), roots.next()) else {
+            return None;
+        };
+        RegisteredPath::new(root, handle.selection.clone()).ok()
+    }
+
     /// Look several roots up together, to scan them in order.
     pub(crate) fn named_roots(
         &self,
@@ -2536,8 +2544,8 @@ impl FsOps {
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
                 | Request::TrySnapshot { .. }
-                | Request::TrySnapshotAhead { .. }
-                | Request::PublishSnapshot { .. }
+                | Request::TrySnapshots { .. }
+                | Request::PublishSnapshots(_)
                 | Request::WriteRange { .. }
                 | Request::WriteSparseRange { .. }
                 | Request::Finalize { .. }
@@ -2842,7 +2850,9 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
-            Request::Scans { .. } => bail!("several scans are mapped one by one"),
+            Request::Scans { .. } | Request::ScanRegistered { .. } => {
+                bail!("a scan is mapped as a single one of a known source")
+            }
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
                 for path in paths {
@@ -2887,8 +2897,6 @@ impl FsOps {
             | Request::HashAndHold { path, .. }
             | Request::FinishBasis { path, .. }
             | Request::TrySnapshot { path, .. }
-            | Request::TrySnapshotAhead { path, .. }
-            | Request::PublishSnapshot { path, .. }
             | Request::SeedBasis { path, .. }
             | Request::StageBasis { path, .. }
             | Request::ReuseComparedRange { path, .. }
@@ -2922,6 +2930,16 @@ impl FsOps {
             Request::HashExistingBatch { files, .. } => {
                 for file in files {
                     map(&mut file.path)?;
+                }
+            }
+            Request::TrySnapshots { files, .. } => {
+                for file in files {
+                    map(&mut file.path)?;
+                }
+            }
+            Request::PublishSnapshots(links) => {
+                for link in links {
+                    map(&mut link.path)?;
                 }
             }
             Request::PutSmallBatch(puts) => {
@@ -4044,6 +4062,15 @@ fn metadata_pool() -> Option<&'static rayon::ThreadPool> {
         .as_ref()
 }
 
+/// Wait until the threads of the metadata pool, if that was started, are ready.
+/// Each opens a file for a moment before (glibc reads the number of processors
+/// when a thread first allocates memory), which can take the last descriptors.
+pub(crate) fn wait_for_metadata_pool() {
+    if let Some(Some(pool)) = METADATA_POOL.get() {
+        pool.broadcast(|_| ());
+    }
+}
+
 /// Whether this process has started the `syq-metadata` pool.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn metadata_pool_started_for_test() -> bool {
@@ -4149,7 +4176,18 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
     items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     f: impl Fn(T) -> R + Sync,
 ) -> Vec<R> {
+    look_up_each_with(items, || (), |(), item| f(item))
+}
+
+/// The same for an `f` that keeps something, which `init` gives, from one item
+/// for the next. Items that a thread takes one after another share it.
+pub(crate) fn look_up_each_with<T: Send, R: Send, S>(
+    items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, T) -> R + Sync,
+) -> Vec<R> {
     let mut items = items.into_iter();
+    let mut kept = init();
     let mut results = Vec::with_capacity(items.len());
     let before = Duration::from_nanos(LOOKED_UP_ALONE.load(Relaxed));
     let started = Instant::now();
@@ -4162,17 +4200,19 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
             LOOKED_UP_ALONE.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
             return results;
         };
-        results.push(f(item));
+        results.push(f(&mut kept, item));
     };
     let Some(pool) = pool else {
-        results.extend(items.map(f));
+        results.extend(items.map(|item| f(&mut kept, item)));
         return results;
     };
+    drop(kept);
     use rayon::prelude::*;
     let rest: Vec<T> = items.collect();
     let share = lookup_share(spent, results.len(), rest.len());
     let rest = rest.into_par_iter().with_min_len(share);
-    pool.install(|| results.par_extend(rest.map(&f)));
+    let rest = rest.map_init(&init, &f);
+    pool.install(|| results.par_extend(rest));
     results
 }
 
@@ -4189,7 +4229,8 @@ fn lookup_share(spent: Duration, done: usize, left: usize) -> usize {
 const LOOKUP_SHARE: Duration = Duration::from_micros(200);
 
 /// The same on threads that end before this returns, for what runs before a
-/// process changes its environment (`Parallelism::Scoped`).
+/// process changes its environment (`Parallelism::Scoped`) or needs its threads
+/// for something else.
 pub(crate) fn look_up_scoped<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let started = Instant::now();
     let (mut results, rest) = map_until(

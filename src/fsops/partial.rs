@@ -2528,7 +2528,7 @@ impl FsOps {
                 Ok(result)
             })
             .collect();
-        self.recheck_small_sources(reads, &mut differing)?;
+        self.recheck_small_sources(reads, &mut differing, errstr)?;
         Ok(Response::DifferingBlocks(differing))
     }
 
@@ -2700,16 +2700,18 @@ impl FsOps {
                 break;
             }
         }
-        self.recheck_small_sources(&reads[..blocks.len()], &mut blocks)?;
+        self.recheck_small_sources(&reads[..blocks.len()], &mut blocks, wire_error)?;
         Ok(blocks)
     }
 
     /// Attach to each source read without error its metadata, rechecked
-    /// after every file of the batch was read.
+    /// after every file of the batch was read. A source that cannot be
+    /// checked fails alone.
     fn recheck_small_sources<R: SmallSourceRead, T: SmallSourceResult, E: std::fmt::Debug>(
         &mut self,
         reads: &[R],
         blocks: &mut [std::result::Result<T, E>],
+        failure: impl Fn(&anyhow::Error) -> E,
     ) -> Result<()> {
         #[cfg(debug_assertions)]
         test_race_barrier(
@@ -2738,9 +2740,23 @@ impl FsOps {
                     .map(|&i| reads[i].source().cloned().unwrap())
                     .collect()
             });
-            let entries = self.stat_sources_request(&paths, sources.as_deref(), false, true)?;
+            let entries = self.stat_sources_request(&paths, sources.as_deref(), false, true);
+            let entries: Vec<Result<_>> = match entries {
+                Ok(entries) => entries.into_iter().map(Ok).collect(),
+                Err(error) if paths.len() == 1 => vec![Err(error)],
+                Err(_) => (0..paths.len())
+                    .map(|i| {
+                        let source = sources.as_ref().map(|sources| &sources[i..=i]);
+                        self.stat_sources_request(&paths[i..=i], source, false, true)
+                            .map(|mut entries| entries.pop().flatten())
+                    })
+                    .collect(),
+            };
             for (i, entry) in indices.into_iter().zip(entries) {
-                blocks[i].as_mut().unwrap().set_source(entry);
+                match entry {
+                    Ok(entry) => blocks[i].as_mut().unwrap().set_source(entry),
+                    Err(error) => blocks[i] = Err(failure(&error)),
+                }
             }
         }
         Ok(())
@@ -3935,7 +3951,7 @@ impl FsOps {
         if !self.snapshot_links.is_empty()
             && !matches!(
                 req,
-                Request::TrySnapshotAhead { first: false, .. } | Request::PublishSnapshot { .. }
+                Request::TrySnapshots { first: false, .. } | Request::PublishSnapshots(_)
             )
         {
             self.snapshot_links.clear();
@@ -4325,17 +4341,17 @@ impl FsOps {
                 len,
                 refused,
             }),
-            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan, false, None),
-            Request::TrySnapshotAhead {
-                path,
-                plan,
-                reserved,
-                ..
-            } => self.try_snapshot(path, plan, true, *reserved),
-            Request::PublishSnapshot {
-                path,
-                remove_partials,
-            } => self.publish_snapshot(path, *remove_partials),
+            Request::TrySnapshot { path, plan } => {
+                self.try_snapshot(path, plan, None).map(Response::Snapshot)
+            }
+            Request::TrySnapshots { files, .. } => {
+                Ok(Response::Snapshots(per_file(files, |file| {
+                    self.try_snapshot(&file.path, &file.plan, Some(file))
+                })))
+            }
+            Request::PublishSnapshots(links) => Ok(Response::Snapshots(per_file(links, |link| {
+                self.publish_snapshot(&link.path, link.remove_partials)
+            }))),
             Request::SnapshotNotices => Ok(Response::SnapshotNotices(snapshots::notices())),
             Request::FinishBasis {
                 expected_hash,
@@ -4677,6 +4693,7 @@ impl FsOps {
             | Request::Hello { .. }
             | Request::Scan { .. }
             | Request::Scans { .. }
+            | Request::ScanRegistered { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::ReadTree(_)
@@ -5975,6 +5992,18 @@ impl SmallSourceRead for DifferingRead {
     fn len(&self) -> u32 {
         self.len
     }
+}
+
+/// `run` for each item. A failure is that item's alone.
+fn per_file<I, T>(
+    items: &[I],
+    run: impl FnMut(&I) -> Result<T>,
+) -> Vec<std::result::Result<T, WireError>> {
+    items
+        .iter()
+        .map(run)
+        .map(|result| result.map_err(|error| wire_error(&error)))
+        .collect()
 }
 
 /// A small source read's result, which carries the source metadata

@@ -2088,16 +2088,18 @@ fn protected_destinations_are_refused_from_their_names_before_enrolling() {
             PathBuf::from("/srv/config/syq"),
             PathBuf::from("/run/user/1000/syq-persist-1000"),
             PathBuf::from("/var/tmp/syq-1000"),
+            PathBuf::from("/var/tmp/syq-persist-1000"),
             PathBuf::from("/run/user/1000/syq-1000"),
         ]
     );
-    // Persistent connection sockets use /tmp on macOS; those of running
+    // SSH connection sockets use /tmp on macOS; the other ones of running
     // copies use the temporary directory.
     assert_eq!(
         server_receiving_state(home, "501", "Darwin", ("", "", "/var/folders/x"))[2..],
         [
             PathBuf::from("/tmp/syq-persist-501"),
-            PathBuf::from("/var/folders/x/syq-501")
+            PathBuf::from("/var/folders/x/syq-501"),
+            PathBuf::from("/tmp/syq-persist-501")
         ]
     );
     assert_eq!(
@@ -2105,7 +2107,8 @@ fn protected_destinations_are_refused_from_their_names_before_enrolling() {
         [
             home.join(".config/syq"),
             PathBuf::from("/var/tmp/syq-persist-7"),
-            PathBuf::from("/var/tmp/syq-7")
+            PathBuf::from("/var/tmp/syq-7"),
+            PathBuf::from("/var/tmp/syq-persist-7")
         ]
     );
 }
@@ -3508,7 +3511,11 @@ fn a_link_where_runtime_state_could_be_protects_nothing() {
         reject_control_plane_path(runtime.as_os_str().as_bytes(), &protected).unwrap_err();
         return;
     }
-    for link in [format!("tmp/syq-{uid}"), format!("run/syq-persist-{uid}")] {
+    for link in [
+        format!("tmp/syq-{uid}"),
+        format!("tmp/syq-persist-{uid}"),
+        format!("run/syq-persist-{uid}"),
+    ] {
         let temporary = crate::test_support::tempdir().unwrap();
         let fixture = temporary.path();
         for directory in ["run", "tmp", "inbox"] {
@@ -9972,6 +9979,7 @@ fn small_patch(
         unchanged_flags: 0,
         condition: proto::TargetCondition::Any,
         update_in_place: false,
+        replace: false,
     }
 }
 

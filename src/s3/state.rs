@@ -10,14 +10,16 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 
 // Keep the lock even after a checkpoint fails: another process must not reuse
 // an older checkpoint while this transfer is still writing the same partial.
 pub(super) struct State {
-    persistent: Option<PersistentState>,
+    persistent: OnceLock<PersistentState>,
+    // The directory and the identity of a record that is put off.
+    later: Mutex<Option<(std::path::PathBuf, Vec<u8>)>>,
     writable: AtomicBool,
     // A record this process could not read is left alone, even on success.
     readable: AtomicBool,
@@ -35,6 +37,51 @@ impl State {
                 Ok(Self::new(None))
             }
         }
+    }
+    /// Go on with the record that an earlier run left of `identity`. If there
+    /// is none, put it off: the first `save` creates it. To create a lock and
+    /// a record and to remove it again changes a directory four times. For an
+    /// object that is done in a few seconds that is a waste, and on a disk that
+    /// is busy with the copy each of them has to wait.
+    pub fn open_or_put_off(identity: &[u8]) -> Result<Self> {
+        match crate::user_dirs::cache_dir() {
+            Some(base) => Self::open_at_or_put_off(base.join("syq/s3"), identity),
+            None => Self::open(identity),
+        }
+    }
+    fn open_at_or_put_off(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
+        let record = path.join(format!("{}.json", record_name(identity)));
+        match std::fs::symlink_metadata(record) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let state = Self::new(None);
+                *state.later.lock().unwrap() = Some((path, identity.to_vec()));
+                Ok(state)
+            }
+            _ => Self::open_at(path, identity),
+        }
+    }
+    /// Whether the record is put off, and nothing is saved so far.
+    pub fn is_put_off(&self) -> bool {
+        self.later.lock().unwrap().is_some()
+    }
+    /// Take the lock of a record that was put off. While another copy of the
+    /// same object has it, or if one has left a record since, it stays put off.
+    fn begin(&self) {
+        let mut later = self.later.lock().unwrap();
+        let Some((path, identity)) = &*later else {
+            return;
+        };
+        let opened = PersistentState::open(path.clone(), identity);
+        match opened.and_then(|state| Ok((state.is_there()?, state))) {
+            Ok((true, _)) => return,
+            Err(error) if blocked(&error) => return,
+            Ok((false, state)) => {
+                self.writable.store(true, Relaxed);
+                let _ = self.persistent.set(state);
+            }
+            Err(error) => warn(&format!("{error:#}")),
+        }
+        *later = None;
     }
     /// What the record of `identity` says, if it can be read, without taking
     /// its lock or creating anything. This is a hint for planning: `load`
@@ -62,7 +109,8 @@ impl State {
         Self {
             writable: AtomicBool::new(persistent.is_some()),
             readable: AtomicBool::new(true),
-            persistent,
+            persistent: persistent.map_or_else(OnceLock::new, OnceLock::from),
+            later: Mutex::new(None),
             recorded: AtomicBool::new(false),
         }
     }
@@ -84,7 +132,7 @@ impl State {
     pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
         let Some(state) = self
             .persistent
-            .as_ref()
+            .get()
             .filter(|_| self.writable.load(Relaxed))
         else {
             return Ok(None);
@@ -98,9 +146,10 @@ impl State {
         Ok(value)
     }
     pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
+        self.begin();
         if let Some(state) = self
             .persistent
-            .as_ref()
+            .get()
             .filter(|_| self.writable.load(Relaxed))
         {
             if self.optional(state.save(value))?.is_some() {
@@ -113,7 +162,7 @@ impl State {
     /// earlier version wrote it, or its end is broken, it is saved again. So it
     /// is if it has become long: parts that were sent again are in it twice.
     pub fn go_on_with<T: Serialize>(&self, value: &T) -> Result<()> {
-        let ready = self.persistent.as_ref().is_none_or(|state| {
+        let ready = self.persistent.get().is_none_or(|state| {
             let end = state.end.lock().unwrap();
             end.as_ref().is_some_and(|end| end.length < MAX_RECORD / 2)
         });
@@ -128,7 +177,7 @@ impl State {
     pub fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<()> {
         if let Some(state) = self
             .persistent
-            .as_ref()
+            .get()
             .filter(|_| self.writable.load(Relaxed))
         {
             self.optional(state.add(number, part))?;
@@ -139,7 +188,7 @@ impl State {
         self.recorded.store(false, Relaxed);
         if let Some(state) = self
             .persistent
-            .as_ref()
+            .get()
             .filter(|_| self.readable.load(Relaxed))
         {
             // Try cleanup even after a checkpoint failure, but do not turn a
@@ -351,6 +400,9 @@ impl PersistentState {
     fn path(&self) -> Result<RelativePath> {
         RelativePath::new(format!("{}.json", self.name).as_bytes())
     }
+    fn is_there(&self) -> Result<bool> {
+        Ok(self.root.metadata_optional(&self.path()?)?.is_some())
+    }
     pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
         let Some((file, text)) = read_record(&self.root, &self.path()?, true)? else {
             return Ok(None);
@@ -443,6 +495,52 @@ mod tests {
         assert!(!state.has_record());
         state.clear().unwrap();
         assert_eq!(std::fs::read(blocked).unwrap(), b"not a directory");
+    }
+
+    #[test]
+    fn a_record_put_off_creates_nothing_until_it_is_saved() {
+        use serde_json::{json, Value};
+        let temp = crate::test_support::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let open = || State::open_at_or_put_off(cache.clone(), b"download");
+        let first = open().unwrap();
+        assert!(first.is_put_off());
+        assert_eq!(first.load::<Value>().unwrap(), None);
+        first.add(0, &"zero").unwrap();
+        first.clear().unwrap();
+        assert!(first.is_put_off() && !first.has_record());
+        assert!(!cache.exists());
+
+        // Of two copies of the same object, the one that saves first has a
+        // record. The other goes on without one.
+        let second = open().unwrap();
+        first.save(&json!({"parts": {"0": "zero"}})).unwrap();
+        assert!(!first.is_put_off() && first.has_record());
+        let save_second = || {
+            second.save(&json!({"parts": {"1": "one"}})).unwrap();
+            second.add(1, &"one").unwrap();
+            second.has_record()
+        };
+        assert!(!save_second());
+        second.clear().unwrap();
+        // One that starts now finds that record in use.
+        assert!(blocked(&open().err().unwrap()));
+        first.add(2, &"two").unwrap();
+        drop(first);
+        // The other does not replace what is left.
+        let record = json!({"parts": {"0": "zero", "2": "two"}});
+        let rerun = reopen(&cache, b"download").unwrap();
+        assert_eq!(rerun.load().unwrap(), Some(record));
+        assert!(!save_second());
+        rerun.clear().unwrap();
+        drop(rerun);
+        assert!(open().unwrap().is_put_off());
+        // Once there is nothing left, it can have one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !save_second() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(second.has_record() && !second.is_put_off());
     }
 
     #[test]
@@ -594,7 +692,7 @@ mod tests {
         checkpoint.unwrap();
         assert!(retained);
         cleanup.unwrap();
-        let path = directory.join(format!("{}.json", state.persistent.as_ref().unwrap().name));
+        let path = directory.join(format!("{}.json", state.persistent.get().unwrap().name));
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap(),
             original
@@ -611,7 +709,7 @@ mod tests {
         let original = serde_json::json!({"upload_id": "prepared"});
         let state = State::open_at(directory.clone(), b"upload").unwrap();
         state.save(&original).unwrap();
-        let name = state.persistent.as_ref().unwrap().name.clone();
+        let name = state.persistent.get().unwrap().name.clone();
         drop(state);
         for extension in ["json", "lock"] {
             std::fs::set_permissions(
@@ -643,7 +741,7 @@ mod tests {
         let state = State::open_at(directory.clone(), b"download").unwrap();
         let previous = serde_json::json!({"parts": {"0": "old-hash"}});
         state.save(&previous).unwrap();
-        let persistent = state.persistent.as_ref().unwrap();
+        let persistent = state.persistent.get().unwrap();
         let path = directory.join(format!("{}.json", persistent.name));
         // Deterministic filesystem write failure, including when run as root.
         let temporary = directory.join(format!("{}.tmp", persistent.name));
@@ -676,7 +774,7 @@ mod tests {
         let temp = crate::test_support::tempdir().unwrap();
         let directory = temp.path().join("cache");
         let state = State::open_at(directory.clone(), b"upload").unwrap();
-        let name = state.persistent.as_ref().unwrap().name.clone();
+        let name = state.persistent.get().unwrap().name.clone();
         let temporary = directory.join(format!("{name}.tmp"));
         std::fs::create_dir(&temporary).unwrap();
         state
@@ -693,7 +791,7 @@ mod tests {
         let temp = crate::test_support::tempdir().unwrap();
         let directory = temp.path().join("cache");
         let state = State::open_at(directory.clone(), b"download").unwrap();
-        let name = &state.persistent.as_ref().unwrap().name;
+        let name = &state.persistent.get().unwrap().name;
         let path = directory.join(format!("{name}.json"));
         std::fs::write(&path, b"{").unwrap();
         let error = state.load::<serde_json::Value>().unwrap_err();
@@ -711,7 +809,7 @@ mod tests {
         let temp = crate::test_support::tempdir().unwrap();
         let directory = temp.path().join("cache");
         let state = State::open_at(directory.clone(), b"download").unwrap();
-        let name = state.persistent.as_ref().unwrap().name.clone();
+        let name = state.persistent.get().unwrap().name.clone();
         drop(state);
         let path = directory.join(format!("{name}.json"));
         let other = temp.path().join("other.json");
@@ -738,17 +836,18 @@ mod tests {
         let lock = directory.join(format!("{name}.lock"));
         std::fs::hard_link(&lock, temp.path().join("lock-alias")).unwrap();
         let state = reopen(&directory, b"download").unwrap();
-        assert!(state.persistent.is_none());
+        assert!(state.persistent.get().is_none());
         std::fs::remove_file(temp.path().join("lock-alias")).unwrap();
 
         // The same check covers a cache directory owned by another user.
         let alias = temp.path().join("alias");
         std::os::unix::fs::symlink(&directory, &alias).unwrap();
         let state = State::open_at(alias, b"download").unwrap();
-        assert!(state.persistent.is_none());
+        assert!(state.persistent.get().is_none());
         assert!(reopen(&directory, b"download")
             .unwrap()
             .persistent
+            .get()
             .is_some());
     }
 }
