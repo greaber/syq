@@ -35,6 +35,23 @@ pub(super) struct Desired {
     pub tags: Option<Vec<Tag>>,
 }
 
+/// The `x-amz-copy-source` header for an object. Backblaze B2 looks for the
+/// bucket under the name as it is written there, so characters that need no
+/// encoding, such as the hyphen, must stay as they are.
+pub(super) fn copy_source(bucket: &str, key: &str, version: Option<&str>) -> String {
+    const UNSAFE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    let encode = |text| percent_encoding::utf8_percent_encode(text, UNSAFE);
+    let mut source = format!("{}/{}", encode(bucket), encode(key));
+    if let Some(version) = version {
+        source.push_str(&format!("?versionId={}", encode(version)));
+    }
+    source
+}
+
 /// Tags as the `x-amz-tagging` header value.
 pub(super) fn encode_tags<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> String {
     let mut encoded = url::form_urlencoded::Serializer::new(String::new());
@@ -481,6 +498,18 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_copy_source_encodes_only_what_it_must() {
+        assert_eq!(
+            super::copy_source("my-bucket.name", "a-b_c.d~e/f g+h%/é", None),
+            "my-bucket.name/a-b_c.d~e%2Ff%20g%2Bh%25%2F%C3%A9"
+        );
+        assert_eq!(
+            super::copy_source("my-bucket", "key", Some("4_z+1.v-2")),
+            "my-bucket/key?versionId=4_z%2B1.v-2"
+        );
+    }
+
     #[test]
     fn parts_cover_the_object_once_in_order() {
         assert_eq!(

@@ -346,6 +346,8 @@ along with `mtime`, `permissions` or `ownership` if you need them:
 
 A selected attribute absent on the source is cleared at the destination, and
 selecting `user-metadata` or `tags` also removes destination-only keys.
+Backblaze B2 doesn't store tags, so syq doesn't copy an object that has tags
+there while `tags` is selected.
 
 Updating anything but tags rewrites the object within S3: it gets a new
 Last-Modified time, and a new version in a versioned bucket. It keeps its

@@ -1828,13 +1828,10 @@ pub(super) fn metadata_update_request(
         head.missing_meta().unwrap_or(0) == 0,
         "cannot update S3 metadata: the service omitted existing metadata (x-amz-missing-meta); replacing it would lose those entries"
     );
-    let encode = |text: &str| {
-        percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
-    };
     let mut request = super::authorization::Unsigned::new("PUT", key)
         .header(
             "x-amz-copy-source",
-            &format!("{}/{}", encode(bucket), encode(key)),
+            &super::metadata_copy::copy_source(bucket, key, None),
         )
         .header(
             "x-amz-copy-source-if-match",

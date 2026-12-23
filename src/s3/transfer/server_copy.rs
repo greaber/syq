@@ -122,27 +122,6 @@ pub(super) fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> 
     }
 }
 
-fn encoded_source(bucket: &str, object: &Object) -> String {
-    fn encode(value: &str) -> String {
-        let mut out = String::new();
-        for byte in value.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-                out.push(byte as char);
-            } else {
-                use std::fmt::Write;
-                write!(out, "%{byte:02X}").unwrap();
-            }
-        }
-        out
-    }
-    let mut source = format!("{}/{}", encode(bucket), encode(&object.key));
-    if let Some(version) = &object.version {
-        source.push_str("?versionId=");
-        source.push_str(&encode(version));
-    }
-    source
-}
-
 // Prefix ranges include their trailing slash; exact marker objects are exact
 // keys too. Ordered lookups avoid comparing every source with every target.
 pub(super) fn check_overlap(sources: &[(String, bool)], targets: &[(String, bool)]) -> Result<()> {
@@ -724,6 +703,10 @@ impl Engine {
                         self.selected_tags(&self.options.bucket, &key, old_head, true),
                     )?;
                     tags_differ = source_tags != destination_tags;
+                    anyhow::ensure!(
+                        !tags_differ || !self.options.is_backblaze(),
+                        "Backblaze B2 does not store object tags; copy without --copy-metadata=tags"
+                    );
                     selected_tags = Some(source_tags);
                 }
                 if same_metadata(&desired_head, old_head) && !tags_differ {
@@ -891,7 +874,11 @@ impl Engine {
         let mut request = Unsigned::new("PUT", key)
             .header(
                 "x-amz-copy-source",
-                &encoded_source(self.options.route.source_bucket().unwrap(), source),
+                &super::super::metadata_copy::copy_source(
+                    self.options.route.source_bucket().unwrap(),
+                    &source.key,
+                    source.version.as_deref(),
+                ),
             )
             .header("x-amz-copy-source-if-match", &source.etag)
             .header(
