@@ -150,10 +150,10 @@ narrower prefixes, copies and removals fall back to a sequential listing.
 tells you to rerun with `--performance-tuning s3-requests=1`.
 
 Each answer to a listing says whether more keys follow. If a service leaves
-that out, syq can't tell whether it has seen every key. It then fails and
-deletes nothing. An upload can do without the listing of its destination: it
-asks about each file instead, and with `--prune` it reports an error and
-doesn't prune.
+that out, syq can't tell whether it has seen every key. Unless it can find out
+in another way, it then fails and deletes nothing. An upload can do without
+the listing of its destination: it asks about each file instead, and with
+`--prune` it reports an error and doesn't prune.
 
 ## Upload and download
 

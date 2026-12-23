@@ -430,7 +430,7 @@ def undecided(s3):
         'move': (
             ['mv', '--from', *bucket, '--srcs-in', 'src', '--into', 'local'],
             ({}, wanted, {}), lambda: here() == wanted and not there('src/'),
-            lambda: there('src/') == wanted or here() == wanted),
+            lambda: there('src/') == wanted),
         'removal': (
             ['rm', '--on', *bucket, '--src-dir', 'src'],
             ({}, wanted, {}), lambda: not there('src/'), lambda: there('src/') == wanted),

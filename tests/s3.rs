@@ -1481,7 +1481,7 @@ fn serve(
             } else if fault == "remove-unexpected-key-marker" {
                 "<ListVersionsResult><IsTruncated>false</IsTruncated><NextKeyMarker>tree/key</NextKeyMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-unexpected-version-marker" {
-                "<ListVersionsResult><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
+                "<ListVersionsResult><IsTruncated>false</IsTruncated><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-undecided" {
                 "<ListVersionsResult><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-no-cursor" {
