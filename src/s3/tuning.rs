@@ -129,6 +129,9 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 const FAR_SMALL_REQUESTS: usize = 256;
+/// With fewer retries, the limit does not go back soon after an outage. It may
+/// have been a quota that was used up, and then many requests are refused again.
+const ENOUGH_RETRIES: u32 = 4;
 /// The requests in flight when lookups or downloads of small objects start,
 /// and whether they grow from there gradually.
 pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
@@ -146,6 +149,13 @@ pub(super) const OBJECT_PARTS: usize = 64;
 /// request, and the smallest part S3 accepts.
 pub(super) const UPLOAD_PART: u64 = 16 << 20;
 pub(super) const MIN_UPLOAD_PART: u64 = 5 << 20;
+/// The usual part of a copy between two services, for objects over
+/// `UPLOAD_PART`. All parts in flight share the memory for them: smaller ones
+/// make up for slow connections with more of them.
+pub(super) const RELAY_PART: u64 = 8 << 20;
+/// The least memory for more objects at once in a copy between two services.
+/// Their contents pass through memory, up to 1 GiB at a time.
+const RELAY_MEMORY: u64 = 4 << 30;
 /// The usual download part, and the smallest. Smaller ones shorten only
 /// downloads faster than about 15 Gbit/s.
 pub(super) const DOWNLOAD_PART: u64 = 8 << 20;
@@ -227,6 +237,9 @@ pub(super) struct Tuning {
     pub reads: crate::s3::read_recovery::Recovery,
     retained_upload_files: std::sync::OnceLock<UploadFiles>,
     pub upload_buffer_bytes: u64,
+    /// Whether there is memory for more objects at once in a copy between two
+    /// services.
+    pub relay_room: bool,
     pub upload_buffers: Arc<tokio::sync::Semaphore>,
     /// What `share` and `divide` chose for the current batch.
     object_parts: AtomicUsize,
@@ -249,14 +262,16 @@ impl Tuning {
             .transfer
             .tuning_options
             .is_some_and(|t| t.s3_requests.is_some() || t.s3_object_workers.is_some());
-        let upload_buffer_bytes = if options.route == Route::Upload && !fixed {
-            // Leave room for connections, the plan and the rest of the
-            // process. Round down to a power of two, with space for at
-            // least one file. For example, 384 MiB gives 128 MiB.
-            let room = (available() / 2).clamp(HELD_UPLOAD_LIMIT, UPLOAD_BUFFER_BYTES);
-            1u64 << room.ilog2()
-        } else {
-            UPLOAD_BUFFER_BYTES
+        let (upload_buffer_bytes, relay_room) = match options.route {
+            Route::Upload if !fixed => {
+                // Leave room for connections, the plan and the rest of the
+                // process. Round down to a power of two, with space for at
+                // least one file. For example, 384 MiB gives 128 MiB.
+                let room = (available() / 2).clamp(HELD_UPLOAD_LIMIT, UPLOAD_BUFFER_BYTES);
+                (1u64 << room.ilog2(), false)
+            }
+            Route::Relay { .. } => (UPLOAD_BUFFER_BYTES, available() >= RELAY_MEMORY),
+            _ => (UPLOAD_BUFFER_BYTES, false),
         };
         let requests = Budget::new(
             args.transfer.tuning_options.and_then(|t| t.s3_requests),
@@ -272,6 +287,7 @@ impl Tuning {
             upload: options.route == Route::Upload,
             retained_upload_files: Default::default(),
             upload_buffer_bytes,
+            relay_room,
             upload_buffers: Arc::new(tokio::sync::Semaphore::new(upload_buffer_bytes as usize)),
             // Provider-specific transfer starts do not change the data route,
             // integrity policy, or explicit overrides. Server copies use the
@@ -1290,6 +1306,10 @@ impl Budget {
     pub fn share(&self, ceiling: Arc<tokio::sync::Semaphore>) {
         let _ = self.shared.set(ceiling);
     }
+    /// Whether other budgets' requests count towards the same ceiling.
+    pub fn shares_ceiling(&self) -> bool {
+        self.shared.get().is_some()
+    }
     /// A place within the shared ceiling, if there is one, and whether it had
     /// to be waited for. It is taken after this budget's own slot, so that a
     /// request waiting for its own budget never holds one another budget needs.
@@ -1454,9 +1474,10 @@ impl Budget {
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
         let in_flight = state.active;
+        let soon = self.retries >= ENOUGH_RETRIES;
         state
             .pressure
-            .get_or_insert_with(|| Pressure::new(before, in_flight, now));
+            .get_or_insert_with(|| Pressure::new(before, in_flight, soon, now));
         place.retries = place.retries.saturating_sub(1);
         place.until = now + wait;
         place.status = Status::Refused {

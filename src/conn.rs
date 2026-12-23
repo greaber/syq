@@ -33,6 +33,7 @@ pub(crate) use kept_login::end as end_open_login;
 mod ssh_multiplexer;
 mod tcp_socket;
 mod udp;
+mod udp_or_tcp;
 pub(crate) use replies::Replies;
 pub(crate) use reverse_tcp::ReverseTcp;
 
@@ -42,7 +43,7 @@ pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use tcp_socket::*;
-pub(crate) use udp::UdpRoute;
+pub(crate) use udp::{Replaceable, UdpRoute};
 
 /// The pacing that `Conn::pace_outgoing` gave a control connection: setting
 /// it lets the paced writer send unpaced (`PacedWriter::unpaced`).
@@ -226,6 +227,12 @@ pub trait Conn: Send {
     fn shares_ssh_login(&self) -> bool {
         false
     }
+    /// For one that a worker may have to replace by one of another kind.
+    fn replaceable(&self) -> Option<&Replaceable> {
+        None
+    }
+    /// Close without reading what is still on its way.
+    fn end_early(&mut self) {}
     /// Whether sending several requests before receiving their responses can
     /// overlap useful work. LocalConn executes requests synchronously, so
     /// queueing several block responses there only retains their buffers.
@@ -349,11 +356,12 @@ pub trait Conn: Send {
         Ok(false)
     }
     /// Read a registered tree in path order (`diff::read`). A remote
-    /// endpoint does all of it, hashing included, before it answers.
+    /// endpoint does all of it, hashing included.
     fn read_tree(
         &mut self,
         _tree: crate::diff::Tree,
-        _sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+        _wants: &mut crate::diff::Wants,
+        _sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
     ) -> Result<()> {
         bail!("this connection cannot compare trees")
     }
@@ -969,8 +977,8 @@ pub struct RemoteConn {
     dead: bool,
     peer: Option<PeerInfo>,
     data_socket: Option<DataSocket>,
-    /// The path to give up on when a connection over UDP fails.
-    udp: Option<std::sync::Arc<UdpRoute>>,
+    /// For one over UDP, or in place of one.
+    udp: Option<Replaceable>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
     /// The child is an ssh whose connection no other command can share
@@ -980,6 +988,36 @@ pub struct RemoteConn {
     /// and a reader that ends when the remote closes the pipe.
     detached: bool,
     write_stream: Option<crate::streaming::WriteReplies>,
+}
+
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Send what `wants` says until its end, or until the replies are `received`, and
+/// then the end in any case, up to which the helper reads. If this fails, it
+/// closes the connection's requests, so that the helper ends as well.
+fn send_wants(
+    mut writer: FrameWriter<Box<dyn Write + Send>>,
+    wants: &mut crate::diff::Wants,
+    received: &AtomicBool,
+) -> Result<FrameWriter<Box<dyn Write + Send>>> {
+    use crate::diff::Wanted;
+    while !received.load(Ordering::Relaxed) {
+        match wants(std::time::Duration::from_millis(100))? {
+            Wanted::Nothing => {}
+            Wanted::Rows(wanted) => {
+                writer.write_request(Request::TreeWants(wanted))?;
+            }
+            Wanted::End => break,
+        }
+    }
+    writer.write_request(Request::TreeWants(Vec::new()))?;
+    Ok(writer)
 }
 
 fn streaming_result(error: Option<crate::streaming::Failure>) -> Result<()> {
@@ -1266,18 +1304,61 @@ impl RemoteConn {
         })
     }
 
+    /// Give the connection up after a failure, without waiting for an answer. Its
+    /// peer may neither read nor answer any more.
+    fn abandon(&mut self) {
+        self.dead = true;
+        // The watchers may signal the child too.
+        self.approved_login.take();
+        self.worker_setup.take();
+        self.rx.take();
+        if let Some(socket) = &self.data_socket {
+            socket.shutdown();
+        }
+        if let Some(socket) = &self.named_socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
+    }
+
+    /// Pass on the replies to a `ReadTree`.
+    fn receive_tree(
+        &mut self,
+        matcher: Option<&ignore::gitignore::Gitignore>,
+        sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
+    ) -> Result<()> {
+        use crate::diff::Reply;
+        let mut saw_root = false;
+        loop {
+            match self.recv()? {
+                Response::TreeRows(rows) => {
+                    let entries = rows.iter().map(|(entry, _)| entry);
+                    validate_remote_entries(entries, &mut saw_root, matcher)
+                        .with_context(|| format!("{}: unsafe remote scan", self.label))?;
+                    sink(Reply::Rows(rows))?;
+                }
+                Response::TreeDigests(digests) => sink(Reply::Digests(digests))?,
+                // A selection can leave out a named file, the only entry.
+                Response::ScanDone => return sink(Reply::End),
+                Response::Err(error) => bail!("{}: scan: {error}", self.label),
+                other => bail!("{}: unexpected response during scan: {other:?}", self.label),
+            }
+        }
+    }
+
     /// Note that `error` ended this connection.
     fn lost(&mut self, error: &anyhow::Error) {
         self.dead = true;
         // Stopping the copy cuts its connections short as well.
         let stop = self.transport_stop.as_ref();
         let stopped = stop.is_some_and(|stop| stop.upgrade().is_none_or(|s| s.is_aborted()));
+        let Some(DataSocket::Udp(stream)) = &self.data_socket else {
+            return;
+        };
         if let Some(udp) = self.udp.as_ref().filter(|_| !stopped) {
-            let unanswered = self.data_socket.as_ref().is_some_and(|socket| {
-                matches!(socket, DataSocket::Udp(stream)
-                    if stream.report().counters.packets_received == 0)
-            });
-            if unanswered {
+            if stream.report().counters.packets_received == 0 {
                 // This error would blame a server that speaks another protocol.
                 udp.connection_failed(&anyhow!("a new connection got no answer"));
             } else {
@@ -1832,6 +1913,15 @@ impl Conn for RemoteConn {
     fn shares_ssh_login(&self) -> bool {
         self.multiplexed_ssh
     }
+    fn replaceable(&self) -> Option<&Replaceable> {
+        self.udp.as_ref()
+    }
+    fn end_early(&mut self) {
+        self.dead = true;
+        if let Some(socket) = &self.data_socket {
+            socket.abort();
+        }
+    }
     fn begin_streaming_writes(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.write_stream.is_none(),
@@ -2105,25 +2195,48 @@ impl Conn for RemoteConn {
     fn read_tree(
         &mut self,
         tree: crate::diff::Tree,
-        sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+        wants: &mut crate::diff::Wants,
+        sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
     ) -> Result<()> {
         let matcher = crate::scan::build_ignore(&tree.ignore)?;
-        let mut saw_root = false;
+        let on_request = tree.on_request.is_some();
         self.send(Request::ReadTree(tree))?;
-        loop {
-            match self.recv()? {
-                Response::TreeRows(rows) => {
-                    let entries = rows.iter().map(|(entry, _)| entry);
-                    validate_remote_entries(entries, &mut saw_root, matcher.as_ref())
-                        .with_context(|| format!("{}: unsafe remote scan", self.label))?;
-                    sink(rows)?;
-                }
-                // A selection can leave out a named file, the only entry.
-                Response::ScanDone => return Ok(()),
-                Response::Err(error) => bail!("{}: scan: {error}", self.label),
-                other => bail!("{}: unexpected response during scan: {other:?}", self.label),
-            }
+        if !on_request {
+            return self.receive_tree(matcher.as_ref(), sink);
         }
+        // Send from another thread while this one receives, so that neither
+        // end ever waits for the other to read.
+        let unused: Box<dyn Write + Send> = Box::new(std::io::sink());
+        let writer = std::mem::replace(&mut self.w, FrameWriter::new(unused, false));
+        let received = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let sending = std::thread::Builder::new()
+                .name("syq-compare-want".into())
+                .spawn_scoped(scope, || send_wants(writer, wants, &received));
+            let sending = match sending {
+                Ok(sending) => sending,
+                Err(error) => {
+                    self.abandon();
+                    return Err(error).context("start comparison thread");
+                }
+            };
+            let result = {
+                // Set even if this panics.
+                let _received = SetOnDrop(&received);
+                self.receive_tree(matcher.as_ref(), sink)
+            };
+            if result.is_err() {
+                // Requests may fill the pipe that they wait in.
+                self.abandon();
+            }
+            match sending.join() {
+                Ok(Ok(writer)) if result.is_ok() => self.w = writer,
+                // Receiving tells whether anything is missing. A helper that has
+                // sent all needs no more answers.
+                _ => self.abandon(),
+            }
+            result
+        })
     }
 
     fn native_remove(
@@ -4070,6 +4183,8 @@ impl RemoteSpec {
         };
         let usual_wait = self.route_probe_wait(Some(round_trip));
         let wait = blocked.wait(Some(round_trip), usual_wait);
+        // A shorter wait has no time for that.
+        let again = wait == usual_wait;
         let spec = self.clone();
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
@@ -4094,7 +4209,7 @@ impl RemoteSpec {
                     "route probe",
                 )?;
                 let result =
-                    candidates.and_then(|candidates| probe_candidates(candidates, port, wait, udp));
+                    candidates.and_then(|found| probe_candidates(found, port, wait, again, udp));
                 diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
                 result
@@ -4130,7 +4245,7 @@ impl RemoteSpec {
         port: u16,
         wait: std::time::Duration,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?, port, wait, None)
+        probe_candidates(self.route_candidates(advertised)?, port, wait, true, None)
     }
 
     /// The addresses to probe, best first.
@@ -4332,6 +4447,9 @@ impl RemoteSpec {
         if let Some(reverse) = &info.reverse {
             return self.connect_reverse_tcp(reverse, info.pacing.as_ref(), compress, role);
         }
+        if let Some(conn) = self.try_tcp_instead_of_udp(info, compress, &role)? {
+            return Ok(conn);
+        }
         if let Some(conn) = self.try_udp(info, false, compress, &role)? {
             return Ok(conn);
         }
@@ -4349,8 +4467,21 @@ impl RemoteSpec {
             if let Some(conn) = self.try_udp(info, true, compress, &role)? {
                 return Ok(conn);
             }
-            udp.explain(&self.label(), &stream, &role);
+            udp.explain(&stream, &role);
         }
+        self.open_tcp(info, stream, None, compress, role)
+    }
+
+    /// Open a data connection over `stream`, in place of one over `udp` if that
+    /// is given.
+    fn open_tcp(
+        &self,
+        info: &TcpInfo,
+        stream: TcpStream,
+        udp: Option<std::sync::Arc<UdpRoute>>,
+        compress: bool,
+        role: ConnectionRole,
+    ) -> Result<RemoteConn> {
         let addr_s = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -4371,6 +4502,7 @@ impl RemoteSpec {
         let transport = Transport {
             records: Some(ciphers),
             data_socket: Some(stream.try_clone()?.into()),
+            udp,
             token: info.token.clone(),
             ..Transport::new(
                 stream.try_clone()?,
@@ -4398,7 +4530,7 @@ struct Transport<R, W> {
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     worker_setup: Option<SetupWatch>,
     data_socket: Option<DataSocket>,
-    /// The path to give up on when a connection over UDP fails.
+    /// For one over UDP, or in place of one.
     udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
@@ -4508,6 +4640,8 @@ impl RemoteSpec {
                 return Err(error);
             }
         };
+        let udp = (transport.udp.zip(transport.data_socket.as_ref()))
+            .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
         let conn = RemoteConn {
             batch_receipts,
             transport_stop: transport.pacing.as_ref().map(|p| p.scheduler.clone()),
@@ -4526,7 +4660,7 @@ impl RemoteSpec {
             write_stream: None,
             peer: None,
             data_socket: transport.data_socket,
-            udp: transport.udp,
+            udp,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
             own_ssh: transport.own_ssh,
@@ -4607,12 +4741,14 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
 
-/// Whether each of these addresses answers on `port` within `wait`, and which
-/// ones answer over UDP as well if there is a listener.
+/// Whether each of these addresses answers on `port` within `wait`, if it is
+/// asked `again` when no answer comes (`probe_address`), and which ones answer
+/// over UDP as well if there is a listener.
 fn probe_candidates(
     mut candidates: Vec<TcpCandidate>,
     port: u16,
     wait: std::time::Duration,
+    again: bool,
     udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
@@ -4620,7 +4756,7 @@ fn probe_candidates(
         let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
         Some((listener, probes))
     });
-    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait)?;
+    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again)?;
     let udp = udp.and_then(|(listener, probes)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
@@ -4657,7 +4793,7 @@ fn await_late_answer(
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
-                let answers = probe_candidates(vec![candidate], port, usual, None);
+                let answers = probe_candidates(vec![candidate], port, usual, true, None);
                 if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
                     blocked.answered();
                 }
@@ -4744,6 +4880,86 @@ enum ProbeAnswer {
     NoAnswer,
 }
 
+/// Whether `address` accepts a connection within `wait`. The system sends a lost
+/// packet again only after a second, which is longer than probes wait. So they
+/// ask `again` themselves once an answer is overdue, and then once more.
+fn probe_address(address: SocketAddr, wait: std::time::Duration, again: bool) -> ProbeAnswer {
+    probe_with(wait, again, || begin_to_connect(address))
+}
+
+/// A connection to `address` that may still be opening.
+fn begin_to_connect(address: SocketAddr) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = Domain::for_address(address);
+    let socket = crate::process::with_inheritance_guard(|| {
+        Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+    })?;
+    socket.set_nonblocking(true)?;
+    match socket.connect(&address.into()) {
+        Err(error) if error.raw_os_error() != Some(libc::EINPROGRESS) => Err(error),
+        _ => Ok(socket),
+    }
+}
+
+/// [`probe_address`], with the connections that `ask` begins to open.
+fn probe_with(
+    wait: std::time::Duration,
+    again: bool,
+    mut ask: impl FnMut() -> std::io::Result<socket2::Socket>,
+) -> ProbeAnswer {
+    let begun = std::time::Instant::now();
+    let mut asked = Vec::new();
+    let parts: &[f64] = if again { &[0.4, 0.7, 1.0] } else { &[1.0] };
+    for part in parts {
+        let until = wait.mul_f64(*part);
+        if !asked.is_empty() && begun.elapsed() >= until {
+            // A busy machine can hold this up. It is too late for more.
+            continue;
+        }
+        match ask() {
+            Ok(socket) => asked.push(socket),
+            Err(_) if asked.is_empty() => return ProbeAnswer::Failed,
+            Err(_) => {}
+        }
+        loop {
+            let left = until.saturating_sub(begun.elapsed());
+            let mut waiting: Vec<_> = asked
+                .iter()
+                .map(|socket| libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                })
+                .collect();
+            let milliseconds = left.as_micros().div_ceil(1000) as i32;
+            let polled =
+                unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, milliseconds) };
+            let error = std::io::Error::last_os_error();
+            if polled < 0 && error.kind() != std::io::ErrorKind::Interrupted {
+                return ProbeAnswer::Failed;
+            }
+            // One that is refused says nothing about those that still wait.
+            let mut accepted = false;
+            let mut states = waiting.iter();
+            asked.retain(|socket| {
+                let events = states.next().map_or(0, |state| state.revents);
+                accepted |= events == libc::POLLOUT && matches!(socket.take_error(), Ok(None));
+                events == 0
+            });
+            if accepted {
+                return ProbeAnswer::Accepted;
+            }
+            if asked.is_empty() {
+                return ProbeAnswer::Failed;
+            }
+            if left.is_zero() {
+                break;
+            }
+        }
+    }
+    ProbeAnswer::NoAnswer
+}
+
 fn look_up(name: &str, port: u16) -> Vec<SocketAddr> {
     (name, port)
         .to_socket_addrs()
@@ -4770,7 +4986,7 @@ fn probe_reachable_with(
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
     let resolved = resolve_candidates(candidates, port, wait, resolve)?;
-    Ok(probe_resolved(candidates, &resolved, wait)?.0)
+    Ok(probe_resolved(candidates, &resolved, wait, true)?.0)
 }
 
 /// The socket addresses of each candidate, looking names up with `resolve`.
@@ -4833,6 +5049,7 @@ fn probe_resolved(
     candidates: &mut [TcpCandidate],
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
+    again: bool,
 ) -> Result<(bool, Vec<SocketAddr>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
@@ -4863,16 +5080,10 @@ fn probe_resolved(
         let accepted = accepted.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let answer = match TcpStream::connect_timeout(&addr, wait) {
-                    Ok(_) => {
-                        accepted.lock().unwrap().push(addr);
-                        ProbeAnswer::Accepted
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                        ProbeAnswer::NoAnswer
-                    }
-                    Err(_) => ProbeAnswer::Failed,
-                };
+                let answer = probe_address(addr, wait, again);
+                if answer == ProbeAnswer::Accepted {
+                    accepted.lock().unwrap().push(addr);
+                }
                 let _ = tx.send((t, answer));
             })
             .map_err(crate::resources::allocation_error)

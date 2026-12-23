@@ -168,6 +168,36 @@ fn objects_in_progress_have_enough_parts_together() {
     files[7] = 20 * MIB;
     assert_eq!(plan(&fewer, &files), (32, 37, 32));
 
+    // Between two services, each part passes through memory.
+    let relay = relay_engine(u64::MAX, &[]);
+    assert_eq!(plan(&relay, &[17 * MIB; 1000]), (85, 64, 85));
+    assert_eq!(relay.part_size(17 * MIB), 8 * MIB);
+    let mut files = [5 * MIB; 400];
+    files[7] = 20 * MIB;
+    assert_eq!(plan(&relay, &files), (74, 37, 254));
+    assert_eq!(relay.part_size(20 * MIB), 5 * MIB);
+    assert_eq!(relay.part_size(16 * MIB), 16 * MIB);
+    // Where few may be in flight, smaller parts would only take more of them. It
+    // takes twice as many parts to keep both services busy.
+    for (parts, limits) in [
+        (128, &["--resource-limits=s3-requests=64"][..]),
+        (8, &["--performance-tuning=s3-requests=4"]),
+        (64, &["--resource-limits=s3-parts-per-object=64"]),
+        (64, &["--performance-tuning=s3-parts-per-object=64"]),
+        (
+            128,
+            &[
+                "--resource-limits=s3-requests=4",
+                "--performance-tuning=s3-parts-per-object=128",
+            ],
+        ),
+    ] {
+        let few = relay_engine(u64::MAX, limits);
+        plan(&few, &[17 * MIB; 1000]);
+        let planned = (few.relay_workers(), few.part_size(17 * MIB));
+        assert_eq!(planned, (parts, 16 * MIB), "{limits:?}");
+    }
+
     // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(plan(&download, &[17 * MIB; 1000]), (85, 64, 85));
@@ -176,9 +206,11 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&download, &files).1, 32 + 1 + 25);
 
     // Nearby, objects hardly wait for an answer.
-    for engine in [upload, download] {
+    for (engine, part) in [(upload, 16), (download, 64), (relay, 16)] {
         engine.tuning.observe_control(Duration::from_millis(1));
         assert_eq!(plan(&engine, &[100 * MIB; 1000]), (32, 64, 32));
+        plan(&engine, &[100 * MIB]);
+        assert_eq!(engine.part_size(100 * MIB), part * MIB);
     }
 }
 
@@ -203,8 +235,8 @@ async fn whole_files_are_read_in_turn() {
     assert!(engine.turn_to_read_first().await.is_err());
 }
 
-/// Where memory or open files are scarce, and between two services, objects of
-/// few parts are in progress in the same number as those of many.
+/// Where memory or open files are scarce, objects of few parts are in progress
+/// in the same number as those of many.
 #[test]
 fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
@@ -220,11 +252,9 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
     assert_eq!(objects(&upload), MULTIPART_OBJECTS);
 
-    let mut relay = planning_engine(&[]);
-    relay.options.route = Route::Relay {
-        source_bucket: "source".into(),
-    };
-    assert_eq!(objects(&relay), MULTIPART_OBJECTS);
+    for (memory, expected) in [(4 << 30, 85), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
+        assert_eq!(objects(&relay_engine(memory, &[])), expected);
+    }
 
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(objects(&download), 85);
@@ -583,6 +613,17 @@ fn route_engine(route: &str, extra: &[&str]) -> (Engine, Option<tempfile::TempDi
     }
 }
 
+/// An engine for a copy between two services, with this much memory.
+fn relay_engine(memory: u64, extra: &[&str]) -> Engine {
+    let mut engine = planning_engine(extra);
+    engine.options.route = Route::Relay {
+        source_bucket: "source".into(),
+    };
+    engine.tuning =
+        tuning::Tuning::with_memory(&engine.options, &engine.args, Arc::default(), || memory);
+    engine
+}
+
 #[test]
 fn transfers_start_by_route_endpoint_and_explicit_limits() {
     const MIB: u64 = 1 << 20;
@@ -815,20 +856,29 @@ fn distant_downloads_pair_only_automatic_ranges_with_room_for_parallel_requests(
 #[test]
 fn recovery_hashes_follow_part_boundaries_independent_of_response_fragments() {
     let bytes: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
-    for algorithm in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
+    let keyed = PartCheck::new(Some(Key::of(7)), HashAlgorithm::Blake3);
+    for (check, algorithm) in [
+        (HashAlgorithm::Blake3.into(), Some(HashAlgorithm::Blake3)),
+        (HashAlgorithm::Sha256.into(), Some(HashAlgorithm::Sha256)),
+        (keyed, None),
+    ] {
         for size in [1, 2047, 2048, 2049, 3007, 4096] {
             let data = &bytes[..size];
             for chunk in [257, 1024, 4096] {
-                let mut hash = RangeHasher::new((algorithm, 2048));
+                let mut hash = RangeHasher::new((check, 2048));
                 for (i, fragment) in data.chunks(chunk).enumerate() {
                     hash.update((i * chunk) as u64, fragment);
                 }
                 let (first, second) = hash.finish();
-                let mut expected = data
-                    .chunks(2048)
-                    .map(|part| Digest::hash_bytes(algorithm, part).value);
-                assert_eq!(first, expected.next().unwrap());
-                assert_eq!(second, expected.next());
+                assert_eq!(second.is_some(), size > 2048);
+                for (sum, part) in std::iter::once(first).chain(second).zip(data.chunks(2048)) {
+                    let mut expected = check.again(&sum);
+                    expected.update(part);
+                    assert_eq!(sum, expected.finish());
+                    if let Some(algorithm) = algorithm {
+                        assert_eq!(sum, Digest::hash_bytes(algorithm, part).value);
+                    }
+                }
             }
         }
     }

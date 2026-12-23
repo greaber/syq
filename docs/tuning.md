@@ -24,7 +24,7 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 |---|---|---|
 | `workers` | Automatic | 1 through 65536 filesystem workers, fewer when there is less work |
 | `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB. Larger blocks can use more memory per worker |
-| `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges and 2 MiB for streaming | 512 bytes through 64 MiB |
+| `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges, 2 MiB for streaming, and 512 KiB for streaming over UDP | 512 bytes through 64 MiB |
 | `pipeline-depth` | Normally 4. Automatic for uploads, large comparisons and copies with limited memory | 1 through 64 outstanding range requests per endpoint per worker |
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |
@@ -47,9 +47,8 @@ for local copies and filesystem descriptor copies. It caps the setting at
 one eighth of the per-second rate, with a minimum of 512 bytes.
 
 Syq adds workers while that makes a copy clearly faster. When it copies
-new small files from slow storage, such as a network mount, to a disk of
-the same machine, it can go from a few workers to 256 within a second or
-two.
+small files from slow storage, such as a network mount, to a disk of
+the same machine, it can reach 256 workers within a second or two.
 
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow
@@ -65,7 +64,7 @@ Use these keys for `syq cp` or `syq mv` with S3 endpoints.
 | `s3-requests` | Automatic | 1–65536 simultaneous data requests across objects per service |
 | `s3-objects` | Automatic | 1–65536 objects in progress, including preparation and finalization |
 | `s3-parts-per-object` | Automatic | 1–1024 simultaneous parts or ranges per object |
-| `s3-part-size` | Up to 16 MiB for uploads and up to 8 MiB for most downloads, less when that divides a small copy more evenly; 16 MiB for copies between services, 256 MiB for copies inside one service. Some providers and fast links use other sizes | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
+| `s3-part-size` | Up to 16 MiB for uploads, and up to 8 MiB for most downloads and copies between services, less when that divides a small copy more evenly; 256 MiB for copies inside one service. Some providers and fast links use other sizes | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
 
 This example allows four uploads at a time, with up to eight parts per
 object and sixteen simultaneous requests across all four uploads.

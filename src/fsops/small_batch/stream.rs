@@ -107,7 +107,7 @@ impl Drop for PatchStream {
 }
 
 /// Remove a stage that will not be published, if its name still holds it.
-fn discard_stage(stage: &SmallStage) {
+pub(super) fn discard_stage(stage: &SmallStage) {
     let _ = discard_safe_rooted_partial_if_same(
         &stage.target.root,
         &stage.partial,
@@ -134,6 +134,12 @@ impl PatchStream {
 fn check_stream_layout(patch: &SmallPatch, data_len: u64) -> Result<()> {
     if !patch.data.is_empty() {
         bail!("a streamed patch carries its data in pieces");
+    }
+    if patch.expected_hash.is_some() {
+        bail!("a file with an expected hash is not streamed");
+    }
+    if patch.keep_only {
+        bail!("a patch that may only keep its file carries no new data");
     }
     if patch.update_in_place && patch.len > MAX_DIFFERING_FILE_BYTES {
         bail!("an in-place update exceeds the single-patch limit");
@@ -216,6 +222,7 @@ impl FsOps {
             condition: patch.condition,
             replaces: true,
             scanned: ScannedDestination::Unknown,
+            expected_hash: None,
         };
         let mut stream = Box::new(PatchStream {
             patch: patch.clone(),

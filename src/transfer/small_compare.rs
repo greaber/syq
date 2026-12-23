@@ -71,6 +71,14 @@
 //! decides whether the file is unchanged, and one that differs is copied
 //! whole on the per-file path; without either, the file is not compared,
 //! and its whole contents are sent in its group and written over it.
+//!
+//! Under `--if-exists=error-if-different` a group asks the source only
+//! whether each file matches. One that differs is reported, and one that
+//! matches is patched with `SmallPatch::keep_only`: the receiver keeps it or
+//! writes nothing. A file it does not keep, as one that changed after it was
+//! compared, is compared again on the per-file path. The sources of the files
+//! kept are checked once more before those files count as complete, as the
+//! per-file path does.
 
 use super::*;
 use crate::proto::{COMPACT_PATCH_BYTES, PATCH_PIECE_BYTES};
@@ -186,6 +194,11 @@ const PATCH_MAX_FILE: u64 = crate::proto::MAX_PATCH_FILE_BYTES;
 // `COMPARE_GROUP_BYTES`, and a larger file, of at most `PATCH_MAX_FILE`,
 // makes a group of its own.
 const _: () = assert!(COMPARE_GROUP_BYTES <= crate::proto::MAX_READ_BYTES);
+/// Files up to this size are compared in groups under
+/// `--if-exists=error-if-different`. The per-file path hashes both files at
+/// once, where a group's source waits for the destination's hashes: on a
+/// fast link, larger files take longer in groups.
+const PROTECTED_MAX_FILE: u64 = 512 << 10;
 /// Comparison block of the grouped path unless one is configured. A small
 /// edit then costs this much, not a whole default comparison block.
 const PATCH_BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
@@ -230,6 +243,9 @@ pub(super) enum Compared {
     /// A new file has no comparison basis to refresh. A failed
     /// publication must be reported, even if a later stream disconnects.
     PublishFailed(WireError),
+    /// The destination holds other contents, which the copy may not replace
+    /// (`--if-exists=error-if-different`): a file error.
+    Conflicts,
     /// Completed or failed when the receiver's final reply arrived.
     Completed,
     /// Its patch was left for any worker to stream, and the worker that
@@ -389,15 +405,16 @@ impl Worker {
     }
 
     /// Whether the grouped comparison hashes `job`'s destination: always for
-    /// a file it replaces, and for one `--in-place=update` writes in place
-    /// when the per-file path would compare it, with block reuse or with
-    /// `--compare hash` at the same size. Another such file is sent whole, in its
-    /// group, and written over.
+    /// a file it replaces or may not replace, and for one
+    /// `--in-place=update` writes in place when the per-file path would
+    /// compare it, with block reuse or with `--compare hash` at the same
+    /// size. Another such file is sent whole, in its group, and written over.
     fn hashes_destination(&self, job: &WorkerJob) -> bool {
         let Some(existing) = job.dst_entry.as_deref() else {
             return false;
         };
         !job.inplace
+            || self.opts.protects_existing_contents()
             || self.opts.reuses_blocks()
             || (self.opts.checksum && existing.size() == job.entry.size)
     }
@@ -413,13 +430,15 @@ impl Worker {
             && !(self.opts.restricted_receiver && self.opts.inplace)
     }
 
-    /// With whole-file copies a changed file must be sent in full. An
-    /// approved source can compare and send it in one charged request
-    /// when the whole file is one block. Larger files use hashes first.
+    /// A file the copy may not replace needs no contents. With whole-file
+    /// copies a changed file must be sent in full. An approved source can
+    /// compare and send it in one charged request when the whole file is one
+    /// block. Larger files use hashes first.
     fn compare_only(&self, job: &WorkerJob) -> bool {
-        !self.opts.reuses_blocks()
-            && self.hashes_destination(job)
-            && !(self.opts.restricted_source && job.entry.size <= self.patch_block())
+        self.opts.protects_existing_contents()
+            || (!self.opts.reuses_blocks()
+                && self.hashes_destination(job)
+                && !(self.opts.restricted_source && job.entry.size <= self.patch_block()))
     }
 
     /// An approved source charges the entire grouped comparison, even
@@ -441,7 +460,7 @@ impl Worker {
         // An edit can fit in a compact reply even when the file does
         // not. Without a comparison we already know its full size.
         if self.compact_windows && !self.opts.reuses_blocks() && !self.opts.checksum {
-            COMPACT_PATCH_BYTES
+            COMPACT_PATCH_BYTES.min(self.compare_group_limits().0)
         } else {
             self.compare_group_limits().0.min(IN_PLACE_MAX_FILE)
         }
@@ -455,7 +474,12 @@ impl Worker {
         } else {
             COMPARE_GROUP_BYTES
         };
-        (PATCH_MAX_FILE, group)
+        let file = if self.opts.protects_existing_contents() {
+            PROTECTED_MAX_FILE
+        } else {
+            PATCH_MAX_FILE
+        };
+        (file, group)
     }
 
     /// Claim files near `idx` whose destinations can be compared, and
@@ -495,7 +519,8 @@ impl Worker {
             group_bytes * 2 * COMPARE_WINDOW as u64
         };
         let mut batch = vec![idx];
-        // A few large files may carry most of a new download's data.
+        // A few large files may carry most of a new download's data, or
+        // most of what a check of protected files reads.
         // Leave a share for other connections.
         batch.extend(self.sched.take_comparison_peers(
             (idx, first.entry.size),
@@ -503,7 +528,7 @@ impl Worker {
             max_n,
             max_file,
             batch_bytes,
-            fresh_download && !hash_only,
+            fresh_download && !hash_only || self.opts.protects_existing_contents(),
         ));
         let (batch, others): (Vec<usize>, Vec<usize>) = batch.into_iter().partition(|&i| {
             i == idx
@@ -524,8 +549,19 @@ impl Worker {
     /// fail it, or queue it again.
     fn settle_outcomes(&mut self, batch: &[usize], outcomes: Vec<Option<Compared>>) -> Result<()> {
         let mut finished = Vec::new();
+        let mut kept = Vec::new();
         for (&i, outcome) in batch.iter().zip(outcomes) {
             match outcome {
+                Some(Compared::Kept(file)) if self.rechecks_kept(i) => {
+                    kept.push((i, file));
+                }
+                // The receiver did not keep a file the copy may not replace.
+                Some(Compared::Differs | Compared::StaleCondition)
+                    if self.opts.protects_existing_contents() =>
+                {
+                    self.sched.jobs.lock().unwrap()[i].compare_per_file = true;
+                    self.sched.requeue(i);
+                }
                 Some(Compared::Differs) => {
                     self.sched.jobs.lock().unwrap()[i].compared = true;
                     self.sched.requeue(i);
@@ -558,9 +594,135 @@ impl Worker {
                 None => self.sched.requeue(i),
             }
         }
-        finished
+        let completed = finished
             .into_iter()
-            .try_for_each(|(i, outcome)| self.complete_compared(i, outcome))
+            .try_for_each(|(i, outcome)| self.complete_compared(i, outcome));
+        completed.and(self.recheck_kept(kept))
+    }
+
+    /// Whether a kept file's source is checked once more before the file is
+    /// complete. The per-file path does so for every file. The groups do for
+    /// a protected file and for one with an expected hash.
+    fn rechecks_kept(&self, idx: usize) -> bool {
+        self.opts.protects_existing_contents()
+            || (!self.opts.mapping_expected_hashes.is_empty()
+                && self
+                    .opts
+                    .has_expected_for(&self.sched.jobs.lock().unwrap()[idx]))
+    }
+
+    /// Complete files the receiver kept, once their sources are
+    /// known not to have changed meanwhile. One that did is copied again, as
+    /// on the per-file path. A check that fails, or cannot be made on these
+    /// connections, is left to that path, which makes it for each file.
+    pub(super) fn recheck_kept(&mut self, kept: Vec<(usize, KeptFile)>) -> Result<()> {
+        type Kept = Vec<(usize, WorkerJob, KeptFile)>;
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let mut kept = kept.into_iter().map(|(i, file)| (i, self.job(i), file));
+        let mut groups = std::collections::VecDeque::<Kept>::new();
+        loop {
+            let group: Kept = kept.by_ref().take(COMPARE_GROUP_FILES).collect();
+            if group.is_empty() {
+                break;
+            }
+            groups.push_back(group);
+        }
+        // Once either connection has failed, the source can still owe
+        // replies to earlier requests.
+        let mut result = if self.transport_dead() {
+            Err(anyhow::anyhow!(
+                "connection lost before the sources were checked again"
+            ))
+        } else {
+            Ok(())
+        };
+        let queue = self.src.reply_queue().unwrap_or(COMPARE_WINDOW);
+        let window = queue.clamp(1, COMPARE_WINDOW);
+        let mut pending = std::collections::VecDeque::new();
+        while result.is_ok() {
+            while pending.len() < window {
+                let Some(group) = groups.pop_front() else {
+                    break;
+                };
+                let request = Request::StatMany {
+                    paths: group.iter().map(|(_, job, _)| job.src()).collect(),
+                    sources: Some(group.iter().map(|(_, job, _)| job.source()).collect()),
+                    follow: false,
+                };
+                match self.src.send_pending(request) {
+                    Ok(reply) => pending.push_back((reply, group)),
+                    Err(error) => {
+                        groups.push_front(group);
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+            let Some((reply, group)) = pending.pop_front() else {
+                break;
+            };
+            let checked = self.src.take_reply(reply).and_then(|response| {
+                match ok(response, "check kept files' sources")? {
+                    Response::Stats(entries) if entries.len() == group.len() => Ok(entries),
+                    other => bail!("unexpected response {other:?}"),
+                }
+            });
+            match checked {
+                Ok(entries) => result = self.settle_kept(group, entries),
+                Err(error) => {
+                    self.requeue_kept(group);
+                    if self.transport_dead() || crate::conn::is_deferred_request_error(&error) {
+                        result = Err(error);
+                    }
+                }
+            }
+        }
+        for group in pending.into_iter().map(|(_, group)| group).chain(groups) {
+            self.requeue_kept(group);
+        }
+        result
+    }
+
+    /// Complete each kept file whose source is as it was compared, `entries`
+    /// holding what the sources are now.
+    fn settle_kept(
+        &mut self,
+        group: Vec<(usize, WorkerJob, KeptFile)>,
+        entries: Vec<Option<Entry>>,
+    ) -> Result<()> {
+        for ((i, job, file), now) in group.into_iter().zip(entries) {
+            if !source_changed(&job.entry, now.as_ref()) {
+                self.complete_compared(i, Compared::Kept(file))?;
+                continue;
+            }
+            self.count_kept(&job);
+            if let Err(error) = self.source_unchanged(i, &job, DestinationAtRecheck::Matched, now) {
+                self.record_file_failure(i, &error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Leave the source checks of kept files to the per-file path.
+    fn requeue_kept(&self, group: Vec<(usize, WorkerJob, KeptFile)>) {
+        for (i, job, file) in group {
+            self.count_kept(&job);
+            self.sched.requeue_finish(i, Some(file.metadata));
+        }
+    }
+
+    /// Count a kept file's bytes as unchanged.
+    fn count_kept(&self, job: &WorkerJob) {
+        job.done().store(job.entry.size, Relaxed);
+        self.progress
+            .bytes_unchanged
+            .fetch_add(job.entry.size, Relaxed);
+        self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
     }
 
     /// Stream a patch the worker that compared its file left for others,
@@ -606,7 +768,12 @@ impl Worker {
         };
         let mut outcomes: Vec<Option<Compared>> = (0..jobs.len()).map(|_| None).collect();
         let mut unissued = std::collections::VecDeque::new();
-        let (_, group_bytes) = self.compare_group_limits();
+        let (_, mut group_bytes) = self.compare_group_limits();
+        // A file with an expected hash is not streamed, so what differs of
+        // its group must fit the source's reply.
+        if self.compact_reads() && jobs.iter().any(|job| self.opts.has_expected_for(job)) {
+            group_bytes = group_bytes.min(COMPACT_PATCH_BYTES);
+        }
         // A group also ends before its files' failures, each naming its
         // destination, could overfill a reply.
         let (mut start, mut bytes) = (0, 0u64);
@@ -615,8 +782,10 @@ impl Worker {
         for (i, job) in jobs.iter().enumerate() {
             // The new-file probe carries no hashes or file data. Still
             // split by the file count and the encoded reply budget.
+            // The source's reply also carries each compared file's attributes.
             let compared = if job.dst_entry.is_some() {
-                job.entry.size
+                let attributes = job.entry.inode_metadata.as_ref();
+                job.entry.size + attributes.map_or(0, |m| m.size_hint()) as u64
             } else {
                 0
             };
@@ -726,7 +895,7 @@ impl Worker {
                     self.src.send(request)?;
                     source.push_back((group, Stage::Read, std::time::Instant::now()));
                 }
-                while in_flight < window && self.gate.allowed(self.id) && !self.sched.is_aborted() {
+                while in_flight < window && !self.retires() && !self.sched.is_aborted() {
                     let Some(files) = unissued.pop_front() else {
                         break;
                     };
@@ -753,6 +922,7 @@ impl Worker {
                         block: self.patch_block(),
                         files: existing,
                         batch: compare_batch,
+                        check_only: self.opts.protects_existing_contents(),
                     })?;
                     destination.push_back((groups.len(), Stage::Hash, std::time::Instant::now()));
                     groups.push(Group {
@@ -811,6 +981,10 @@ impl Worker {
                 )?;
                 if let Stage::Patch = stage {
                     writes.acknowledged(groups[group].inline_bytes);
+                }
+                // A group with nothing to patch, as one whose files all
+                // differ but may not be replaced, ends with an earlier reply.
+                if next.is_none() {
                     let files = groups[group].files.iter().copied();
                     self.complete_settled(batch, files, &mut outcomes)?;
                 }
@@ -913,12 +1087,17 @@ impl Worker {
         outcomes: &mut [Option<Compared>],
     ) -> Result<()> {
         for i in files {
+            // Its source is still to be checked (`recheck_kept`).
+            if matches!(outcomes[i], Some(Compared::Kept(_))) && self.rechecks_kept(batch[i]) {
+                continue;
+            }
             if let Some(
                 Compared::Kept(_)
                 | Compared::Published { .. }
                 | Compared::UpdateFailed(_)
                 | Compared::PublishFailed(_)
-                | Compared::KeepFailed(_),
+                | Compared::KeepFailed(_)
+                | Compared::Conflicts,
             ) = outcomes[i]
             {
                 let outcome = outcomes[i].replace(Compared::Completed);
@@ -1098,6 +1277,7 @@ impl Worker {
                         break;
                     }
                     if self.sched.is_aborted()
+                        || self.should_reconnect()
                         || !self.take_back_patch(batch, compared_in, streams, states, outcomes)
                     {
                         take_back = None;
@@ -1503,7 +1683,8 @@ impl Worker {
                     Err(_) => Vec::new(),
                 };
                 for &i in &group.files {
-                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() {
+                    let protected = self.opts.protects_existing_contents();
+                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() || protected {
                         Compared::ComparePerFile
                     } else {
                         Compared::Differs
@@ -1543,6 +1724,13 @@ impl Worker {
                                 compared_in: compare_batch,
                             });
                         }
+                        continue;
+                    }
+                    // A protected file that is no longer the one planned
+                    // for is compared again on its own.
+                    if self.opts.protects_existing_contents()
+                        && basis.is_none_or(|basis| basis.len != job.entry.size)
+                    {
                         continue;
                     }
                     // A comparison that sends no payload only decides
@@ -1639,6 +1827,10 @@ impl Worker {
                         outcomes[i] = Some(Compared::SourceChanged(source));
                         continue;
                     }
+                    if self.opts.protects_existing_contents() && matching.contains(&false) {
+                        outcomes[i] = Some(Compared::Conflicts);
+                        continue;
+                    }
                     // The source sends none of a file of which more differs
                     // than one reply carries. A compact in-place update
                     // sends its pieces on this connection after the group.
@@ -1646,6 +1838,13 @@ impl Worker {
                     if matching.len() as u64 != job.entry.size.div_ceil(block)
                         || (compare_only && matching.iter().any(|same| !same))
                     {
+                        continue;
+                    }
+                    // A streamed patch's file is not checked against an
+                    // expected hash.
+                    let has_expected = self.opts.has_expected_for(job);
+                    if streamed && has_expected {
+                        outcomes[i] = Some(Compared::ComparePerFile);
                         continue;
                     }
                     if streamed
@@ -1688,7 +1887,7 @@ impl Worker {
                     {
                         continue;
                     }
-                    let stream_inline = extra_streams > 0 && !data.is_empty();
+                    let stream_inline = extra_streams > 0 && !data.is_empty() && !has_expected;
                     let data = if stream_inline {
                         extra_streams -= 1;
                         // Keep the original payload hash for the second read.
@@ -1751,6 +1950,8 @@ impl Worker {
             // An existing file the planner found it could
             // update in place (`Planner::enqueue_with`).
             update_in_place: job.inplace,
+            keep_only: job.dst_entry.is_some() && self.opts.protects_existing_contents(),
+            expected_hash: self.opts.expected_hashes_for(job),
             replace: self.replaces_representative(job),
         }
     }
@@ -1863,6 +2064,11 @@ impl Worker {
                 self.record_file_failure(idx, &ChangeFailed::replying("update in place", error));
                 Ok(())
             }
+            Compared::Conflicts => {
+                let message = self.opts.file_difference_message(&job.dst());
+                self.record_file_failure(idx, &CopyProblem::Conflict(message).into());
+                Ok(())
+            }
             Compared::SourceChanged(_)
             | Compared::ComparePerFile
             | Compared::Differs
@@ -1879,11 +2085,7 @@ impl Worker {
         if let Err(error) = self.record_hardlink_identity(idx, &job, file.identity) {
             return self.file_error(idx, error);
         }
-        job.done().store(job.entry.size, Relaxed);
-        self.progress
-            .bytes_unchanged
-            .fetch_add(job.entry.size, Relaxed);
-        self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
+        self.count_kept(&job);
         self.complete_file(job, Some(file.metadata))
     }
 }

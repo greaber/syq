@@ -578,8 +578,10 @@ fn serve(
     {
         let path = first.split_whitespace().nth(1).unwrap();
         match (method, path.split('?').next().unwrap()) {
-            ("HEAD", "/source/data" | "/destination/child") =>
-                reply(&mut socket, 404, &[], b"", true),
+            ("HEAD", "/source/data") => reply(&mut socket, 404, &[], b"", true),
+            // Shows that no object needs to be asked about.
+            ("GET", "/destination/") if path.contains("list-type=2") => reply(&mut socket, 200, &[],
+                b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", false),
             ("GET", "/source/") if path.contains("list-type=2") => reply(&mut socket, 200, &[],
                 b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/</Key><Size>0</Size></Contents><Contents><Key>data/child</Key><Size>4</Size></Contents></ListBucketResult>", false),
             ("HEAD", "/source/data/") => {
@@ -1481,7 +1483,9 @@ fn serve(
             } else if fault == "remove-unexpected-key-marker" {
                 "<ListVersionsResult><IsTruncated>false</IsTruncated><NextKeyMarker>tree/key</NextKeyMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-unexpected-version-marker" {
-                "<ListVersionsResult><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
+                "<ListVersionsResult><IsTruncated>false</IsTruncated><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
+            } else if fault == "remove-undecided" {
+                "<ListVersionsResult><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-no-cursor" {
                 "<ListVersionsResult><IsTruncated>true</IsTruncated><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if first.contains("version-id-marker=v1") {
@@ -3397,7 +3401,12 @@ fn s3_local_replacement_bytes_do_not_hide_resumed_ranges() {
 #[test]
 fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
     for existing in [false, true] {
-        for fault in ["prefix-recovery-all", "prefix-recovery-first"] {
+        for (fault, recorded_by_0_12) in [
+            ("prefix-recovery-all", false),
+            ("prefix-recovery-all", true),
+            ("prefix-recovery-first", false),
+            ("prefix-recovery-first", true),
+        ] {
             let server = Server::start(fault);
             let temp = crate::test_support::tempdir().unwrap();
             std::fs::create_dir(temp.path().join("download")).unwrap();
@@ -3437,6 +3446,19 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
             assert_eq!(saved["parts"].as_object().unwrap().len(), 2);
             if fault == "prefix-recovery-first" {
                 saved["parts"].as_object_mut().unwrap().remove("1").unwrap();
+                std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+            }
+            if recorded_by_0_12 {
+                let key = saved.as_object_mut().unwrap().remove("part_key");
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(key.is_some(), std::is_x86_feature_detected!("pclmulqdq"));
+                drop(key);
+                let part_size = saved["part_size"].as_u64().unwrap() as usize;
+                for (index, sum) in saved["parts"].as_object_mut().unwrap() {
+                    let start = index.parse::<usize>().unwrap() * part_size;
+                    let part = vec![b'x'; part_size.min(SIZE - start)];
+                    *sum = blake3::hash(&part).to_hex().as_str().into();
+                }
                 std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
             }
             server.requests.store(0, Ordering::Relaxed);
@@ -5816,6 +5838,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
         ("remove-no-cursor", 1, 1),
         ("remove-unexpected-key-marker", 1, 1),
         ("remove-unexpected-version-marker", 1, 1),
+        ("remove-undecided", 1, 1),
         ("remove-denied", 23, 3),
         ("remove-ok", 0, 4),
         ("remove-null", 0, 4),
@@ -5850,6 +5873,13 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{fault}");
+        if fault == "remove-undecided" {
+            let text = output_text(&output);
+            assert!(
+                text.contains("nothing was deleted: incomplete S3 version listing"),
+                "{text}"
+            );
+        }
         if fault == "remove-outside" {
             assert!(output_text(&output).contains("Removed 0 entries, 0 paths missing, 1 error\n"));
         }

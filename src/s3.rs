@@ -1,6 +1,7 @@
 //! Native local/S3 and server-side S3 copies. Delegated request signing leaves
 //! long-lived credentials with the authorizer; file data goes directly to storage.
 mod admission;
+mod arriving;
 pub(crate) mod authorization;
 mod aws;
 mod cancel;
@@ -21,6 +22,7 @@ pub(crate) mod map;
 mod metadata_copy;
 pub(crate) mod metadata_fields;
 pub(crate) mod outage;
+mod part_sum;
 pub(crate) mod prefix;
 mod remove;
 pub(crate) use remove::RemoveFlags;
@@ -750,6 +752,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .is_some_and(|e| e.is::<prune::Limit>());
     let fatal = result.is_err();
     if let Err(error) = result {
+        let error = match args.delete {
+            true => listing::before_deleting(error),
+            false => error,
+        };
         report::explain_error(&args, &error);
         if limited {
             progress.eprintln(&format!("syq: {error:#}"));

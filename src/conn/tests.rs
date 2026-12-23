@@ -1207,6 +1207,10 @@ fn kernel_tcp_stats_are_available_for_a_live_socket() {
             || server_stats.bytes_sent.is_some_and(|value| value > 0),
         "{server_stats:?}"
     );
+    // The byte went both ways. Linux counts the start and the end of each
+    // direction as another.
+    let delivered = client_stats.bytes_delivered.unwrap();
+    assert!((1..=6).contains(&delivered), "{delivered}");
     #[cfg(target_os = "linux")]
     {
         assert!(client_stats.congestion_control.is_some());
@@ -4799,10 +4803,9 @@ fn route_probes_wait_a_few_ssh_round_trips_within_fixed_bounds() {
 
 /// A listener whose accept queue is full makes Linux drop new connection
 /// attempts without answering, as a firewall that silently drops packets
-/// does. Probes give up on it after their bound, not the old fixed second.
+/// does. Returns it with its address and the connection that fills the queue.
 #[cfg(target_os = "linux")]
-#[test]
-fn route_probes_give_up_on_a_silent_address_after_their_bound() {
+fn silent_listener() -> (socket2::Socket, SocketAddr, TcpStream) {
     use socket2::{Domain, Socket, Type};
     let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     listener
@@ -4810,17 +4813,69 @@ fn route_probes_give_up_on_a_silent_address_after_their_bound() {
         .unwrap();
     listener.listen(0).unwrap();
     let address = listener.local_addr().unwrap().as_socket().unwrap();
-    let _queued = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(10)).unwrap();
+    let queued = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(10)).unwrap();
     // Let the listener queue the completed connection.
     std::thread::sleep(std::time::Duration::from_millis(100));
-    let mut candidates = vec![TcpCandidate {
+    (listener, address, queued)
+}
+
+#[cfg(target_os = "linux")]
+fn local_candidate() -> TcpCandidate {
+    TcpCandidate {
         address: "127.0.0.1".into(),
         speed_mbps: 0,
         source: DataAddressSource::RemoteInterface,
         reachable: None,
         selected: false,
         same_as_ssh_target: false,
-    }];
+    }
+}
+
+#[test]
+fn route_probes_tell_who_accepts_from_who_refuses() {
+    let wait = std::time::Duration::from_secs(20);
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let Ok(listener) = std::net::TcpListener::bind(address) else {
+            continue; // Without IPv6.
+        };
+        let address = listener.local_addr().unwrap();
+        for again in [false, true] {
+            assert_eq!(probe_address(address, wait, again), ProbeAnswer::Accepted);
+        }
+        drop(listener);
+        for again in [false, true] {
+            assert_eq!(probe_address(address, wait, again), ProbeAnswer::Failed);
+        }
+    }
+}
+
+/// As if the first request had been lost.
+#[cfg(target_os = "linux")]
+#[test]
+fn route_probes_ask_again_when_a_packet_was_lost() {
+    let (_silent, silent, _queued) = silent_listener();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = listener.local_addr().unwrap();
+    for (again, wait, expected) in [
+        (true, 3000, (ProbeAnswer::Accepted, 2)),
+        (false, 300, (ProbeAnswer::NoAnswer, 1)),
+    ] {
+        let mut asked = 0;
+        let answer = probe_with(std::time::Duration::from_millis(wait), again, || {
+            asked += 1;
+            begin_to_connect(if asked == 1 { silent } else { open })
+        });
+        assert_eq!((answer, asked), expected);
+    }
+}
+
+/// Probes give up on an address that never answers after their bound, not the
+/// old fixed second.
+#[cfg(target_os = "linux")]
+#[test]
+fn route_probes_give_up_on_a_silent_address_after_their_bound() {
+    let (listener, address, _queued) = silent_listener();
+    let mut candidates = vec![local_candidate()];
     let wait = std::time::Duration::from_millis(200);
     let started = std::time::Instant::now();
     let unanswered = probe_reachable(&mut candidates, address.port(), wait).unwrap();
@@ -5209,4 +5264,95 @@ fn small_batches_start_without_waiting_for_a_configuration_reply() {
     replies.write_msg(&Response::Stats(vec![])).unwrap();
     let _scope = conn.track_small_batches(progress).unwrap().unwrap();
     assert!(conn.reply_arrived(&pending));
+}
+
+/// A peer that fails may have stopped to read before. Requests for digests can
+/// then be stuck on their way, which must not keep the failure from being told.
+#[test]
+fn a_failed_tree_read_does_not_wait_for_its_requests() {
+    use crate::diff::{OnRequest, Tree, Wanted, LOCAL_WINDOW};
+    let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let watchdog = peer.try_clone().unwrap();
+    let (rx, reader) = spawn_reader(Box::new(socket.try_clone().unwrap()), 4);
+    let mut peer = FrameWriter::new(peer, false);
+    peer.write_msg(&hello_ok()).unwrap();
+    assert!(matches!(
+        rx.recv().unwrap().unwrap().value,
+        Response::HelloOk { .. }
+    ));
+    let mut conn = RemoteConn {
+        batch_receipts: Default::default(),
+        deferred: Default::default(),
+        transport_stop: None,
+        observation: Default::default(),
+        child: None,
+        approved_login: None,
+        worker_setup: None,
+        w: FrameWriter::new(Box::new(socket.try_clone().unwrap()), false),
+        rx: Some(rx),
+        replies: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
+        reader: Some(reader),
+        label: "peer".into(),
+        dead: false,
+        rpc_observation: None,
+        write_stream: None,
+        peer: None,
+        data_socket: None,
+        udp: None,
+        named_socket: Some(socket),
+        multiplexed_ssh: false,
+        own_ssh: false,
+        detached: false,
+    };
+    let root = crate::test_support::tempdir().unwrap();
+    let (_ops, sources, _session) = crate::fsops::registered_source_worker(&[root.path()]);
+    let tree = Tree {
+        source: sources[0].clone(),
+        path: b"tree".to_vec(),
+        directory: true,
+        ignore: Vec::new(),
+        where_expression: None,
+        expression_now: 0,
+        digest: Some(crate::hashing::HashAlgorithm::Blake3),
+        on_request: Some(OnRequest {
+            window: LOCAL_WINDOW,
+            unasked: 0,
+        }),
+    };
+    // Should this hang after all, end it rather than the test run.
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let hung = std::thread::spawn(move || {
+        let wait = std::time::Duration::from_secs(20);
+        let hung = finished.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        let _ = watchdog.shutdown(std::net::Shutdown::Both);
+        hung
+    });
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asking = asked.clone();
+    let failing = std::thread::spawn(move || {
+        // Once no more requests fit in the socket.
+        let mut before = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let now = asked.load(Ordering::Relaxed);
+            if now > 0 && now == before {
+                break;
+            }
+            before = now;
+        }
+        peer.write_msg(&Response::Err("disk on fire".into()))
+            .unwrap();
+        peer
+    });
+    let mut wants = move |_| {
+        asking.fetch_add(1, Ordering::Relaxed);
+        Ok(Wanted::Rows(vec![true; 1000]))
+    };
+    let error = conn.read_tree(tree, &mut wants, &mut |_| Ok(()));
+    let error = format!("{:#}", error.unwrap_err());
+    done.send(()).unwrap();
+    assert!(!hung.join().unwrap(), "waited for the requests");
+    assert_eq!(error, "peer: scan: disk on fire");
+    assert!(conn.is_dead());
+    drop(failing.join().unwrap());
 }

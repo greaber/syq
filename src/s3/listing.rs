@@ -162,16 +162,35 @@ pub(super) fn first_page_request(
     }
 }
 
-/// Only an optional delimiter probe can ignore this response and keep
-/// listing from a page it already holds.
+/// A response that does not say whether the listing goes on, or contradicts
+/// itself about that. More keys may follow, so no listing may end with it: a
+/// copy or a move would leave the rest out, and then delete it.
+///
+/// An optional delimiter probe can ignore this response and keep listing from
+/// a page it already holds. A lookup that takes no key to be absent can use
+/// what the page shows ([`Page::shown`]).
 #[derive(Debug)]
-struct InvalidPagination(&'static str);
+pub(super) struct InvalidPagination(&'static str, Option<Page>);
+impl InvalidPagination {
+    pub(super) fn new(problem: &'static str) -> Self {
+        Self(problem, None)
+    }
+}
 impl std::fmt::Display for InvalidPagination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
     }
 }
 impl std::error::Error for InvalidPagination {}
+
+/// What a command that deletes says about `error`. It lists everything before
+/// it deletes anything, so a listing that was incomplete has stopped it in time.
+pub(super) fn before_deleting(error: anyhow::Error) -> anyhow::Error {
+    match error.is::<InvalidPagination>() {
+        true => error.context("nothing was deleted"),
+        false => error,
+    }
+}
 
 impl Store for S3 {
     fn ordered(&self) -> bool {
@@ -269,14 +288,14 @@ impl S3 {
         let next = if response.is_truncated() == Some(true) {
             Some(
                 continuation
-                    .ok_or(InvalidPagination(
+                    .ok_or(InvalidPagination::new(
                         "truncated S3 listing omitted continuation token",
                     ))?
                     .to_owned(),
             )
         } else {
             if continuation.is_some() {
-                return Err(InvalidPagination(
+                return Err(InvalidPagination::new(
                     "incomplete S3 listing: continuation token without IsTruncated=true",
                 )
                 .into());
@@ -287,11 +306,20 @@ impl S3 {
         // on absence. Even an empty token field precludes that proof.
         let complete =
             response.is_truncated() == Some(false) && response.next_continuation_token().is_none();
-        Ok(Page {
+        let page = Page {
             entries,
             prefixes,
             next,
             complete,
-        })
+        };
+        // Here, where every page comes from, so that no listing can forget it.
+        if page.next.is_none() && response.is_truncated().is_none() {
+            return Err(InvalidPagination(
+                "incomplete S3 listing: the service did not say whether more objects follow. Try again, and tell the storage provider if it keeps happening",
+                Some(page),
+            )
+            .into());
+        }
+        Ok(page)
     }
 }
