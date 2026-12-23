@@ -13,7 +13,7 @@ pub(crate) const BLOCK: u64 = 1 << 20;
 // Above this size, prefer parallel ranges on NFS when memory permits.
 pub(crate) const NFS_PARALLEL_THRESHOLD: u64 = 144 << 20;
 const LOOKAHEAD: u64 = 4 * BLOCK;
-const ADVICE_BYTES: u64 = 128 << 10;
+pub(crate) const ADVICE_BYTES: u64 = 128 << 10;
 // Recheck long cached reads occasionally in case the next region needs I/O.
 const PROBE_INTERVAL: u64 = 64 * BLOCK;
 
