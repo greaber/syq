@@ -4618,7 +4618,7 @@ impl RemoteSpec {
         if crate::output::debug() {
             crate::output::diagnostic!("syq: {}: data connection via tcp {addr_s}", self.label());
         }
-        stream.set_nodelay(true)?;
+        set_up_data_connection(&stream)?;
         let conn_id = next_tcp_connection_id(&TCP_CONN_ID)?;
         (&stream).write_all(&conn_id.to_be_bytes())?;
         let ciphers = match &info.key {

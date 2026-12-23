@@ -4029,6 +4029,67 @@ exec cat > "$LOGINS.in"
     }
 }
 
+/// A connection can die without notice, and whoever only waits for an answer
+/// would never find out.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn both_ends_of_a_data_connection_ask_for_signs_of_life() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"contents");
+    let (held, go_on, printed) = (t.path("held"), t.path("go-on"), t.path("printed"));
+    let mut child = confinement_remote_command(&t, true)
+        .args(["-a", "--no-progress"])
+        .args([t.s("src/"), format!("127.0.0.1:{}/", t.s("dst"))])
+        .env("SYQ_DEBUG", "1")
+        .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+        .env("SYQ_TEST_HOLD_REQUEST", "put-small-batch")
+        .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+        .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+        .stderr(File::create(&printed).unwrap())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "the request");
+    let printed = fs::read_to_string(&printed).unwrap();
+    let (_, address) = printed.split_once("data connection via tcp ").unwrap();
+    let port = address.lines().next().unwrap().rsplit_once(':').unwrap().1;
+    let port: u16 = port.parse().unwrap();
+
+    // The next timer of each end, and in how many hundredths of a second.
+    let timers = || {
+        let connections = ["/proc/net/tcp", "/proc/net/tcp6"].map(|file| fs::read_to_string(file));
+        let connections = connections.map(|text| text.unwrap_or_default()).concat();
+        let timer = |line: &str| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let is_ours = |address: &str| {
+                let port_of = address.rsplit_once(':').map(|(_, port)| port);
+                port_of.is_some_and(|hex| u16::from_str_radix(hex, 16) == Ok(port))
+            };
+            let established = fields.get(3) == Some(&"01");
+            if !established || !(is_ours(fields[1]) || is_ours(fields[2])) {
+                return None;
+            }
+            let (kind, left) = fields[5].split_once(':')?;
+            Some((kind.to_owned(), u64::from_str_radix(left, 16).unwrap()))
+        };
+        connections.lines().filter_map(timer).collect::<Vec<_>>()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let timers = timers();
+        let asks = |(kind, left): &(String, u64)| kind == "02" && *left <= 30 * 100;
+        if timers.len() == 2 && timers.iter().all(asks) {
+            break;
+        }
+        // Something may still be on its way.
+        assert!(std::time::Instant::now() < deadline, "{timers:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    release_confinement_barrier(&go_on);
+    let out = wait_for_child_output(child, std::time::Duration::from_secs(30));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&t.path("dst/file")), b"contents");
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn shared_ssh_upload_respects_worker_limits_and_companions() {

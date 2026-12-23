@@ -408,6 +408,11 @@ at least 1 MiB. Smaller files may start over. If the source is missing at
 the final check, syq reports a failure and can leave even a complete file
 under a temporary name.
 
+If connections die without notice, for example because your laptop joined
+another network, syq can take a quarter of an hour to find out. If you don't
+want to wait, interrupt the copy and rerun the command. With
+`ServerAliveInterval` in your SSH configuration, SSH connections notice sooner.
+
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and
 `error-if-different` refuses files that differ, because it can't tell a partly

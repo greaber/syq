@@ -2575,7 +2575,7 @@ fn serve_tcp(
     // shutdown. Darwin propagates that status flag to accepted sockets, while
     // Linux does not. Framed connections use blocking I/O on every platform.
     stream.set_nonblocking(false)?;
-    stream.set_nodelay(true)?;
+    crate::conn::set_up_data_connection(&stream)?;
     // Scanners and stray connections must not hold a thread forever.
     let handshake_timeout = handshake_deadline
         .checked_duration_since(std::time::Instant::now())

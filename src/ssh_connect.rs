@@ -74,6 +74,8 @@ pub(crate) struct Connections(Mutex<Known>);
 struct Known {
     /// ssh had to connect for one login, so it does for the ones after it.
     left_to_ssh: bool,
+    /// ssh would notice only after hours that its connection has died.
+    notices_late: bool,
     recent: Vec<Direct>,
     /// Holds the socket of each offer, unless the multiplexer has a private
     /// directory for that.
@@ -133,7 +135,9 @@ impl Connections {
                 .known()
                 .prepare(login, directory, &program, cancelled)?;
             let Some((route, socket)) = prepared else {
-                return Some((with_options(login, options), None));
+                let mut options = options.to_vec();
+                options.extend(self.signs_of_life());
+                return Some((with_options(login, &options), None));
             };
             let command = with_connection_from(&socket, &program, options, login)?;
             let listener =
@@ -178,6 +182,23 @@ impl Connections {
     /// ssh connects by itself from now on.
     pub(crate) fn leave_to_ssh(&self) {
         self.known().left_to_ssh = true;
+    }
+
+    /// Options for an ssh that connects by itself, to ask the server for signs
+    /// of life as the system does for the connections that syq makes
+    /// (`conn::ask_for_signs_of_life`). None if the user has chosen something
+    /// else, or if that is not known.
+    fn signs_of_life(&self) -> Vec<String> {
+        if !self.known().notices_late {
+            return Vec::new();
+        }
+        [
+            format!("ServerAliveInterval={}", crate::conn::ASKS_EVERY.as_secs()),
+            format!("ServerAliveCountMax={}", crate::conn::ASKS),
+        ]
+        .into_iter()
+        .flat_map(|option| ["-o".to_owned(), option])
+        .collect()
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
@@ -361,7 +382,10 @@ impl Connections {
             }
             self.leave_to_ssh();
         }
-        start(login)
+        match self.signs_of_life() {
+            options if options.is_empty() => start(login),
+            options => start(&mut with_options(login, &options)),
+        }
     }
 }
 
@@ -423,6 +447,7 @@ impl Known {
                 }
                 let connected = with_connection_from(&directory.join("0"), program, &[], login)?;
                 let config = configuration(login, &connected, cancelled)?;
+                self.notices_late = notices_late(&config);
                 self.recent.push(Direct {
                     arguments,
                     found: Instant::now(),
@@ -434,6 +459,14 @@ impl Known {
         };
         self.recent.get_mut(index)
     }
+}
+
+/// Whether ssh leaves it to the system to find out that its connection has died.
+/// Unless told otherwise, it does, and that takes two hours.
+fn notices_late(config: &str) -> bool {
+    let value = |name| crate::ssh_config::value(config, name);
+    value("serveraliveinterval") == Some("0")
+        && matches!(value("tcpkeepalive"), Some("yes" | "true"))
 }
 
 /// `login` with `options` before its own. ssh keeps the first value that it is
@@ -735,7 +768,7 @@ impl Route {
             // As in ssh, the connection is good without these.
             let _ = connection.set_nodelay(true);
             if self.keepalive {
-                let _ = socket2::SockRef::from(&connection).set_keepalive(true);
+                crate::conn::ask_for_signs_of_life(&connection);
             }
             Some(connection)
         })
@@ -1064,7 +1097,14 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
             listener.local_addr().unwrap()
         );
         assert!(connection.nodelay().unwrap());
-        assert!(socket2::SockRef::from(&connection).keepalive().unwrap());
+        let socket = socket2::SockRef::from(&connection);
+        assert!(socket.keepalive().unwrap());
+        let asks_after = socket.tcp_keepalive_time().unwrap();
+        assert_eq!(asks_after, crate::conn::ASKS_EVERY);
+        // The user can turn it off for ssh.
+        route.keepalive = false;
+        let connection = route.connect(&mut || false).unwrap();
+        assert!(!socket2::SockRef::from(&connection).keepalive().unwrap());
         drop(listener);
         assert!(route.connect(&mut || false).is_none());
     }

@@ -2887,6 +2887,46 @@ fn ssh_connects_only_until_it_knows_the_hosts_key() {
     assert!(!left_to_ssh());
 }
 
+/// ssh would find out only after hours that a connection it made has died. What
+/// the user has chosen stays.
+#[cfg(debug_assertions)]
+#[test]
+fn an_ssh_that_connects_itself_asks_for_signs_of_life() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let options = |config: &str| {
+        let ssh = ssh_with_configuration(temporary.path(), &server, config);
+        let connections = crate::ssh_connect::Connections::default();
+        let mut login = Command::new(&ssh);
+        login.args(["--", "example", "syq --server"]);
+        let offered = connections.offer(&login, &[], None, &|| false);
+        assert!(!matches!(offered, Some((_, Some(_)))), "{config}");
+        let started = connections.start(offered, &mut login, &|| false, |command| {
+            let arguments = command.get_args().map(|a| a.to_str().unwrap().to_owned());
+            Err::<std::process::Child, Vec<_>>(arguments.collect())
+        });
+        let mut options = started.unwrap_err();
+        let login = options.split_off(options.len() - 3);
+        assert_eq!(login, ["--", "example", "syq --server"]);
+        options
+    };
+    let asks = [
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=30",
+    ];
+    // Through another host, and as long as the host's key is not known.
+    for connects_itself in ["proxyjump bastion", "stricthostkeychecking ask"] {
+        let ssh = format!("echo 'serveraliveinterval 0'\necho '{connects_itself}'");
+        assert_eq!(options(&ssh), asks, "{connects_itself}");
+        for chosen in ["serveraliveinterval 5", "tcpkeepalive no"] {
+            let ssh = format!("echo '{chosen}'\n{ssh}");
+            assert!(options(&ssh).is_empty(), "{connects_itself}, {chosen}");
+        }
+    }
+}
+
 /// Each has settings of its own, such as the socket of its agent.
 #[cfg(debug_assertions)]
 #[test]
@@ -3711,6 +3751,19 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
         detached: false,
     };
     receive_hello(conn, false).unwrap()
+}
+
+#[test]
+fn data_connections_ask_for_signs_of_life() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    set_up_data_connection(&stream).unwrap();
+    assert!(stream.nodelay().unwrap());
+    let socket = socket2::SockRef::from(&stream);
+    assert!(socket.keepalive().unwrap());
+    assert_eq!(socket.tcp_keepalive_time().unwrap(), ASKS_EVERY);
+    assert_eq!(socket.tcp_keepalive_interval().unwrap(), ASKS_EVERY);
+    assert_eq!(socket.tcp_keepalive_retries().unwrap(), ASKS);
 }
 
 #[test]
