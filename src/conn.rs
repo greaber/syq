@@ -2122,8 +2122,11 @@ impl Drop for RemoteConn {
         // A scan that nobody reads can be waiting for a slow filesystem. Until
         // it ends, ssh would keep this command's standard error open too.
         let abandoned = !self.deferred.scans.is_empty();
-        if let Some(child) = self.child.as_ref().filter(|_| abandoned) {
-            end_login(child.id() as libc::pid_t, false);
+        if let Some(child) = self.child.as_mut().filter(|_| abandoned) {
+            // Once it has been reaped, its PID can be another process's.
+            if matches!(child.try_wait(), Ok(None)) {
+                end_login(child.id() as libc::pid_t, false);
+            }
         }
         if self.detached || abandoned {
             // Its watcher may signal the child until the child is reaped.

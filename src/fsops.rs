@@ -736,8 +736,6 @@ pub struct FsOps {
     destination_path_access: TemporaryDirectorySearchAccess,
     descriptor_session: DescriptorSessionSlot,
     source_roots: SourceRoots,
-    /// The reference to the source this session registered, if it is one.
-    only_source: Option<RegisteredPath>,
     /// Even a few sources may be looked up on the metadata pool, and opened
     /// there. A helper leaves its threads to transfer workers, each of which
     /// can be a process of its own.
@@ -1139,7 +1137,6 @@ impl FsOps {
             destination_path_access: Default::default(),
             descriptor_session,
             source_roots: SourceRoots::default(),
-            only_source: None,
             shares_lookups: false,
             destination_root: None,
             create_missing_parents: true,
@@ -2132,9 +2129,6 @@ impl FsOps {
             )
             .collect::<Result<_>>()?;
         self.initialize_sources(&registered)?;
-        if let [source] = registered.as_slice() {
-            self.only_source = Some(source.selection.clone());
-        }
         #[cfg(debug_assertions)]
         test_race_barrier(
             "SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE",
@@ -2370,8 +2364,13 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
+    /// The source this session registered, if it is a single one.
     pub(crate) fn only_source(&self) -> Option<RegisteredPath> {
-        self.only_source.clone()
+        let mut roots = self.source_roots.iter();
+        let (Some((&root, handle)), None) = (roots.next(), roots.next()) else {
+            return None;
+        };
+        RegisteredPath::new(root, handle.selection.clone()).ok()
     }
 
     /// Require an exact regular file at registration and recheck its

@@ -380,6 +380,10 @@ fn approved_sources_never_admit_mutation_or_pathname_authority() {
             detailed: false,
             follow_final_symlinks: true,
         },
+        // The server makes this an ordinary scan first, which is authorized.
+        Request::ScanRegistered {
+            root: path.as_os_str().as_bytes().to_vec(),
+        },
         Request::CreateSendBudget { rate: 1 },
         Request::TcpListen {
             key: None,
