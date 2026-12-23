@@ -16,6 +16,7 @@ pub(super) const PARTS_IN_PROGRESS: usize = 256;
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 
 const LOCAL_PART: u64 = 64 << 20;
+const TIGRIS_PART: u64 = 16 << 20;
 const LOCAL_WORKERS: usize = 4;
 // Stay within the same bound as the parallel writer (8 MiB in active
 // batches, or 16 MiB in direct buffers, plus the queue and SDK buffers).
@@ -557,7 +558,7 @@ impl Engine {
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
-                Route::Download if self.tuning.tigris() => 16 * 1024 * 1024,
+                Route::Download if self.tuning.tigris() => TIGRIS_PART,
                 Route::Download if size > tuning::DOWNLOAD_PART => self.tuning.download_part(),
                 Route::Download => tuning::DOWNLOAD_PART,
             }
@@ -604,15 +605,11 @@ impl Engine {
     /// endpoint, which gets larger parts, can seem farther away in another run.
     pub(super) fn reusable_part(&self, size: u64, planned: u64, saved: u64) -> bool {
         let least = least_part(size).max(tuning::MIN_DOWNLOAD_PART);
-        let automatic =
-            |part| tuning::automatic_download_part(part) || [LOCAL_PART, least].contains(&part);
+        let balanced = self.balanced_part(size).unwrap_or(least);
+        let others = [LOCAL_PART, TIGRIS_PART, least, balanced];
+        let chosen = |part| tuning::automatic_download_part(part) || others.contains(&part);
         saved == planned
-            || (self.options.automatic_part_size && [planned, saved].map(automatic) == [true; 2])
-            || self.balanced_part(size).is_some_and(|balanced| {
-                (saved == balanced || planned == balanced)
-                    && (tuning::automatic_download_part(saved)
-                        || [16 << 20, LOCAL_PART, balanced].contains(&saved))
-            })
+            || (self.options.automatic_part_size && [planned, saved].map(chosen) == [true; 2])
     }
 
     // On a distant path, halve the round trips for large downloads, leaving

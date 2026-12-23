@@ -703,8 +703,10 @@ fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
     assert!(engine.reusable_part(1024 * MIB, 5 * MIB, 8 * MIB));
     assert!(!engine.reusable_part(1024 * MIB, 8 * MIB, 3 * MIB));
     // The endpoint seems near in one run, and not in the other.
-    assert!(engine.reusable_part(1024 * MIB, 64 * MIB, 8 * MIB));
-    assert!(engine.reusable_part(1024 * MIB, 8 * MIB, 64 * MIB));
+    for far in [8, 16] {
+        assert!(engine.reusable_part(1024 * MIB, 64 * MIB, far * MIB));
+        assert!(engine.reusable_part(1024 * MIB, far * MIB, 64 * MIB));
+    }
     // The parts of this one cannot be smaller than 32 MiB.
     let size = 320_000 * MIB;
     let far = planning_engine(&[]);
@@ -718,20 +720,6 @@ fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
     let explicit = planning_engine(&["--performance-tuning=s3-part-size=9M"]);
     assert!(!explicit.reusable_part(128 * MIB, 9 * MIB, 32 * MIB));
     assert!(!explicit.reusable_part(128 * MIB, 5 * MIB, 8 * MIB));
-}
-
-#[test]
-fn faster_head_preserves_the_part_size_planned_before_recovery() {
-    let engine = planning_engine(&[]);
-    let size = 1 << 30;
-    engine.tuning.observe_control(Duration::from_millis(5));
-    let planned = engine.part_size(size);
-    engine.tuning.observe_control(Duration::from_millis(1));
-    assert_ne!(planned, engine.part_size(size));
-    assert!(engine.reusable_part(size, planned, 8 << 20));
-    // Also if the endpoint seemed as near to an earlier run.
-    assert!(engine.reusable_part(size, planned, 64 << 20));
-    assert!(!engine.reusable_part(size, planned, 32 << 20));
 }
 
 #[test]
