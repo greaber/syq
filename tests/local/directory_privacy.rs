@@ -239,6 +239,41 @@ fn a_new_directory_has_its_final_group_before_anything_is_published() {
     }
 }
 
+/// Each source that fills the new directory itself gives it its metadata. The
+/// last one's hold while it is filled, although they can be those it had when
+/// it was created.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_directory_has_the_group_of_the_last_source_that_fills_it() {
+    let Some(group) = other_group() else {
+        eprintln!("skipped: this process has no supplementary group for a source");
+        return;
+    };
+    for remote in [false, true] {
+        let t = Tmp::new();
+        for name in ["one", "two"] {
+            write(&t.path(&format!("{name}/{name}")), name.as_bytes());
+        }
+        std::os::unix::fs::chown(t.path("one"), None, Some(group)).unwrap();
+        fs::set_permissions(t.path("one"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(t.path("two"), fs::Permissions::from_mode(0o770)).unwrap();
+        let own = fs::metadata(t.path("two")).unwrap().gid();
+        let mut command = if remote {
+            let rsh = fake_rsh(&t);
+            t.expose_remote_syq();
+            let destination = format!("fake:{}/", t.s("dst"));
+            remote_syq_command(&t, &rsh, &["-a", "one/", "two/", &destination])
+        } else {
+            syq_command(&["rsync", "-a", "one/", "two/", "dst/"])
+        };
+        command.current_dir(&t.0);
+        let (during, output) = observe_before_finalization(&t, command, || state(&t.path("dst")));
+        assert_output_ok(&output);
+        assert_eq!(during, (own, 0o770, 2), "remote={remote}");
+        assert_eq!(state(&t.path("dst")), during);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_existing_directory_has_its_final_group_before_anything_is_published() {
