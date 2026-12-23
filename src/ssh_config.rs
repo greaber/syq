@@ -57,6 +57,7 @@ impl SshConfig {
 
     /// Include the remote command when checking a worker route. OpenSSH's
     /// Match sessiontype can choose a different proxy for command sessions.
+    /// The lookup gets the environment variables set for `login`.
     pub(crate) fn for_command(
         login: &Command,
         host: &str,
@@ -70,6 +71,12 @@ impl SshConfig {
             .args(login.get_args())
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
+        for (name, value) in login.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         // A timeout or cancellation names the lookup itself, and keeps its
         // kind for callers that tell a timeout apart.
         let capture = match group {
