@@ -22,6 +22,7 @@ use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -174,26 +175,47 @@ impl Opts {
 }
 
 /// Remove `files` from the directories they were read from, and say what
-/// became of each, in order. If two of them are one entry, by paths spelled
-/// differently, either can be the one that is no longer there.
+/// became of each, in order.
 fn remove_all(roots: &[PinnedRoot], files: &[Settled]) -> Vec<Result<(), Refusal>> {
-    let mut results =
-        crate::fsops::look_up_each_with(files, DirectoryBatch::default, |turns, file| {
-            remove_from(roots, turns, file)
+    remove_each(files, |turns, file| remove_from(roots, turns, file))
+}
+
+/// `remove` each of `files`, several at a time where that takes a while.
+///
+/// Two of them can be one entry, by paths spelled differently or through two
+/// mounts. If both were checked before one is removed, the other could remove a
+/// file that was created in its place meanwhile. So of those with one inode
+/// number, each waits until the one before it is done.
+fn remove_each(
+    files: &[Settled],
+    remove: impl Fn(&mut DirectoryBatch, &Settled) -> Result<(), Refusal> + Sync,
+) -> Vec<Result<(), Refusal>> {
+    let mut results: Vec<_> = files.iter().map(|_| Ok(())).collect();
+    let mut left: Vec<_> = files.iter().zip(&mut results).collect();
+    while !left.is_empty() {
+        let mut inodes = HashSet::new();
+        let (now, later) = left
+            .into_iter()
+            .partition::<Vec<_>, _>(|(file, _)| inodes.insert(file.ino));
+        let turns = DirectoryBatch::default;
+        let done = crate::fsops::look_up_each_with(now, turns, |turns, (file, result)| {
+            *result = remove(turns, file);
+            (file, result)
         });
-    // Each thread opens a directory, so together they can need more descriptors
-    // than there are.
-    let short = |result: &Result<(), Refusal>| match result {
-        Err(Refusal::Io(error)) => crate::resources::is_shortage(error),
-        _ => false,
-    };
-    if results.iter().any(short) {
-        crate::fsops::wait_for_metadata_pool();
-        for (file, result) in files.iter().zip(&mut results) {
-            if short(result) {
-                *result = remove_from(roots, &mut DirectoryBatch::default(), file);
-            }
+        // Each thread opens a directory, so together they can need more
+        // descriptors than there are.
+        let short = done.into_iter().filter(|(_, result)| match result {
+            Err(Refusal::Io(error)) => crate::resources::is_shortage(error),
+            _ => false,
+        });
+        let short: Vec<_> = short.collect();
+        if !short.is_empty() {
+            crate::fsops::wait_for_metadata_pool();
         }
+        for (file, result) in short {
+            *result = remove(&mut DirectoryBatch::default(), file);
+        }
+        left = later;
     }
     results
 }
@@ -435,6 +457,59 @@ mod tests {
                 remove_from(roots, &mut DirectoryBatch::default(), file)
             })
         });
+    }
+
+    /// A source given twice, by paths spelled differently, is removed once. A file
+    /// that is created in the place of one that was just removed stays.
+    #[test]
+    fn a_file_that_takes_the_place_of_a_removed_one_stays() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = crate::test_support::tempdir().unwrap();
+        let base = temp.path();
+        let id = |number: u64| serde_json::from_value::<RegisteredRootId>(number.into()).unwrap();
+        let roots = [1, 2].map(|number| PinnedRoot {
+            id: id(number),
+            root: Arc::new(Root::open(base).unwrap()),
+        });
+        let mut files = Vec::new();
+        for (number, spelling) in [(1, "/there"), (2, "here")] {
+            for index in 0..100 {
+                let name = format!("f{index:03}");
+                let path = base.join(&name);
+                if number == 1 {
+                    std::fs::write(&path, b"copied").unwrap();
+                }
+                let seen = std::fs::metadata(&path).unwrap();
+                files.push(Settled {
+                    path: format!("{spelling}/{name}").into_bytes(),
+                    source: RegisteredPath::new(id(number), name.into_bytes()).unwrap(),
+                    dev: seen.dev(),
+                    ino: seen.ino(),
+                    size: seen.len(),
+                    mtime: (seen.mtime(), seen.mtime_nsec() as u32),
+                    same_file: false,
+                });
+            }
+        }
+        let busy = Mutex::new(HashSet::new());
+        let results = remove_each(&files, |turns, file| {
+            assert!(busy.lock().unwrap().insert(file.ino), "both at once");
+            // Long enough for other threads to join.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let result = remove_from(&roots, turns, file);
+            if result.is_ok() {
+                let name = String::from_utf8(file.source.relative().to_vec()).unwrap();
+                let created = std::fs::File::create_new(base.join(name)).unwrap();
+                created.set_len(1).unwrap();
+            }
+            assert!(busy.lock().unwrap().remove(&file.ino));
+            result
+        });
+        assert!(results[..100].iter().all(Result::is_ok));
+        for result in &results[100..] {
+            assert!(matches!(result, Err(Refusal::Changed)), "{result:?}");
+        }
+        assert_eq!(std::fs::read_dir(base).unwrap().count(), 100);
     }
 
     fn check_removals(remove_all: impl Fn(&[PinnedRoot], &[Settled]) -> Vec<Result<(), Refusal>>) {
