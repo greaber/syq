@@ -11797,7 +11797,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
 
     // An existing directory is ready to be written into.
     for (name, empty) in [("empty", true), ("full", false)] {
-        let (prepared, ops) = prepare(&path(name), &path(name));
+        let (prepared, mut ops) = prepare(&path(name), &path(name));
         let entry = prepared.entry.unwrap();
         assert_eq!((entry.dev, entry.ino), identity(&path(name)));
         let selected = prepared.selected.unwrap();
@@ -11806,6 +11806,18 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         assert_eq!(selected.filesystem.unwrap().unwrap().empty, Some(empty));
         assert!(selected.ticket.is_some());
         assert!(ops.destination_root.is_some());
+        // A session has one destination.
+        let again = ops.handle(&Request::PrepareDestination {
+            root: bytes(&path(name)),
+            directory: bytes(&path(name)),
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: true,
+        });
+        assert!(
+            matches!(&again, Response::EndpointError(error)
+                if error.message.contains("already has a destination")),
+            "{again:?}"
+        );
     }
 
     // A missing one is selected for creation, and nothing is registered.
