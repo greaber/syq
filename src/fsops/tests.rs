@@ -11832,7 +11832,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
     for name in ["link", "full/file"] {
         let (prepared, ops) = prepare(&path(name), &path(name));
         assert!(prepared.entry.is_some() && prepared.selected.is_none());
-        assert!(ops.destination_root.is_none());
+        assert!(ops.destination_root.is_none() && ops.operator_selection.is_none());
     }
 
     // An exact placement writes into the parent, unless a directory already
@@ -11855,6 +11855,22 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
     }
 
     // A step that fails leaves the sender to ask for it by itself.
-    let (prepared, _) = prepare(&path("link/new"), &path("link/new"));
+    let (prepared, ops) = prepare(&path("link/new"), &path("link/new"));
     assert!(prepared.entry.is_none() && prepared.selected.is_none());
+    assert!(ops.operator_selection.is_none());
+
+    // So does a directory that is no longer the one that was looked up.
+    let mut ops = FsOps::new();
+    let full = fs::symlink_metadata(path("full")).unwrap();
+    let mut entry = prepare(&path("full"), &path("full")).0.entry.unwrap();
+    entry.ino = full.ino() + 1;
+    let directory = bytes(&path("full"));
+    let selected = ops.select_destination(
+        Some(&entry),
+        true,
+        &directory,
+        OperatorSymlinkPolicy::Refuse,
+        true,
+    );
+    assert!(selected.unwrap().is_none() && ops.destination_root.is_none());
 }

@@ -1311,6 +1311,9 @@ impl FsOps {
                 require_search,
             )
             .unwrap_or(None);
+        if selected.is_none() {
+            self.operator_selection = None;
+        }
         Ok(PreparedDestination { entry, selected })
     }
 
