@@ -85,26 +85,29 @@ async fn chunks_read_the_range_and_reuse_released_buffers() {
     assert_eq!(pool.idle().len(), 1);
 }
 
-/// The hash is that of the body's own range, and there is none before the
-/// body has handed over its last bytes.
+/// The sum is that of the body's own range, and there is none before the body
+/// has handed over its last bytes.
 #[tokio::test]
-async fn a_body_sent_to_its_end_leaves_its_hash() {
+async fn a_body_sent_to_its_end_leaves_its_sum() {
     let temp = crate::test_support::tempdir().unwrap();
     let data = patterned(4 * CHUNK + 300);
     let opened = opened(temp.path(), &data);
     let (offset, length) = (100, 2 * CHUNK + 7);
-    let expected = blake3::hash(&data[offset..][..length]).to_hex().to_string();
-    let hash = SentHash::default();
-    let mut body = body(&opened, offset as u64, length as u64, Some(hash.clone()));
+    let check = PartCheck::Key(crate::s3::part_sum::Key::random().unwrap());
+    let mut expected = check.sum(3);
+    expected.update(&data[offset..][..length]);
+    let expected = expected.finish();
+    let sum = SentSum::new(check, 3);
+    let mut body = body(&opened, offset as u64, length as u64, Some(sum.clone()));
     for sent in [CHUNK, CHUNK, 7] {
-        assert_eq!(hash.get(), None);
+        assert_eq!(sum.get(), None);
         assert_eq!(frame(&mut body).await.unwrap().unwrap().len(), sent);
     }
-    assert_eq!(hash.get(), Some(expected.clone()));
+    assert_eq!(sum.get(), Some(expected.clone()));
     // A rerun gets the same from the file, unless it is stopped.
     let read = |go_on: fn() -> anyhow::Result<()>| {
-        let hash = opened.blake3(offset as u64, length as u64, go_on);
-        hash.map_err(|e| e.to_string())
+        let sum = opened.part_sum(check.sum(3), offset as u64, length as u64, go_on);
+        sum.map_err(|e| e.to_string())
     };
     assert_eq!(read(|| Ok(())), Ok(expected));
     assert_eq!(read(|| anyhow::bail!("stopped")), Err("stopped".into()));

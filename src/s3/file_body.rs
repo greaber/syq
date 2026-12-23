@@ -18,6 +18,7 @@
 //! A file small enough to keep in memory is read once, into [`Held`]
 //! contents taken from the same pool, which both hash it and send it.
 use super::local::Source;
+use super::part_sum::{PartCheck, PartSum};
 use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
 use std::{
@@ -181,34 +182,43 @@ impl Opened {
         self.source.check(&self.file)?;
         Ok(hash.finish())
     }
-    /// The hash that a body of `length` bytes from `offset` would leave in its
-    /// [`SentHash`].
-    pub fn blake3(
+    /// The sum that a body of `length` bytes from `offset` would leave in its
+    /// [`SentSum`].
+    pub fn part_sum(
         &self,
+        mut sum: PartSum,
         offset: u64,
         length: u64,
         go_on: impl Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<String> {
-        let mut hash = blake3::Hasher::new();
-        self.scan(offset, length, go_on, |bytes| {
-            hash.update(bytes);
-        })?;
+        self.scan(offset, length, go_on, |bytes| sum.update(bytes))?;
         self.source.check(&self.file)?;
-        Ok(hash.finalize().to_hex().to_string())
+        Ok(sum.finish())
     }
 }
 
-/// The BLAKE3 hash of what a body has sent, once it handed over its last
+/// The sum of the part that a body has sent, once it handed over its last
 /// bytes. Each request needs its own: the read of an earlier one may go on
 /// after it has failed.
-#[derive(Clone, Default)]
-pub(super) struct SentHash(Arc<Mutex<Option<blake3::Hash>>>);
-impl SentHash {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<blake3::Hash>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+#[derive(Clone)]
+pub(super) struct SentSum {
+    check: PartCheck,
+    part: u64,
+    sum: Arc<Mutex<Option<String>>>,
+}
+impl SentSum {
+    pub fn new(check: PartCheck, part: u64) -> Self {
+        Self {
+            check,
+            part,
+            sum: Arc::default(),
+        }
+    }
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.sum.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn get(&self) -> Option<String> {
-        self.slot().map(|hash| hash.to_hex().to_string())
+        self.slot().clone()
     }
 }
 
@@ -222,7 +232,7 @@ pub(super) fn body(
     opened: &Arc<Opened>,
     offset: u64,
     length: u64,
-    hash: Option<SentHash>,
+    hash: Option<SentSum>,
 ) -> SdkBody {
     let opened = opened.clone();
     SdkBody::retryable(move || {
@@ -370,10 +380,10 @@ impl http_body::Body for HeldBody {
     }
 }
 
-/// Hashes a body's chunks in order, on the threads that read them.
+/// Sums up a body's chunks in order, on the threads that read them.
 struct Hashing {
-    state: Box<blake3::Hasher>,
-    result: SentHash,
+    state: PartSum,
+    result: SentSum,
 }
 type Read = tokio::task::JoinHandle<std::io::Result<(Buffer, Option<Hashing>)>>;
 
@@ -398,10 +408,10 @@ impl Chunks {
             hashing: None,
         }
     }
-    /// Leave the hash of all chunks in `result`.
-    fn hashed(mut self, result: Option<SentHash>) -> Self {
+    /// Leave the sum of all chunks in `result`.
+    fn hashed(mut self, result: Option<SentSum>) -> Self {
         self.hashing = result.map(|result| Hashing {
-            state: Box::default(),
+            state: result.check.sum(result.part),
             result,
         });
         self
@@ -479,8 +489,10 @@ impl http_body::Body for Chunks {
         let (buffer, hashing) = result?.map_err(ReadFailure)?;
         self.hashing = hashing;
         self.offset += buffer.len as u64;
-        if let Some(hashing) = self.hashing.as_ref().filter(|_| self.is_end_stream()) {
-            *hashing.result.slot() = Some(hashing.state.finalize());
+        if self.is_end_stream() {
+            if let Some(Hashing { state, result }) = self.hashing.take() {
+                *result.slot() = Some(state.finish());
+            }
         }
         Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_owner(buffer)))))
     }

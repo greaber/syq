@@ -21,6 +21,7 @@ pub(crate) mod map;
 mod metadata_copy;
 pub(crate) mod metadata_fields;
 pub(crate) mod outage;
+mod part_sum;
 pub(crate) mod prefix;
 mod remove;
 pub(crate) use remove::RemoveFlags;

@@ -151,18 +151,21 @@ impl DownloadSink<'_> {
 /// hash even when a response fragment crosses their boundary. The whole-file
 /// integrity check still sees the original stream.
 struct RangeHasher {
-    algorithm: HashAlgorithm,
+    check: PartCheck,
     part_size: u64,
-    current: crate::hashing::Hasher,
+    part: u64,
+    current: PartSum,
     first: Option<String>,
 }
 
 impl RangeHasher {
-    fn new((algorithm, part_size): (HashAlgorithm, u64)) -> Self {
+    fn new((check, part_size): (PartCheck, u64), offset: u64) -> Self {
+        let part = offset.checked_div(part_size).unwrap_or(0);
         Self {
-            algorithm,
+            check,
             part_size,
-            current: algorithm.hasher(),
+            part,
+            current: check.sum(part),
             first: None,
         }
     }
@@ -171,15 +174,15 @@ impl RangeHasher {
         if self.first.is_none() && done + bytes.len() as u64 > self.part_size {
             let (end, rest) = bytes.split_at((self.part_size - done) as usize);
             self.current.update(end);
-            let first = std::mem::replace(&mut self.current, self.algorithm.hasher());
-            self.first = Some(Digest::from_hash(self.algorithm, &first.finalize()).value);
+            let first = std::mem::replace(&mut self.current, self.check.sum(self.part + 1));
+            self.first = Some(first.finish());
             bytes = rest;
         }
         self.current.update(bytes);
     }
 
     fn finish(self) -> (String, Option<String>) {
-        let last = Digest::from_hash(self.algorithm, &self.current.finalize()).value;
+        let last = self.current.finish();
         match self.first {
             Some(first) => (first, Some(last)),
             None => (last, None),
@@ -673,7 +676,7 @@ impl Engine {
             length,
             initial,
             initial_slot,
-            algorithm.map(|algorithm| (algorithm, length)),
+            algorithm.map(|algorithm| (algorithm.into(), length)),
             tree,
             None,
             None,
@@ -690,7 +693,7 @@ impl Engine {
         length: u64,
         mut initial: Option<ByteStream>,
         initial_slot: Option<crate::s3::tuning::Permit>,
-        hashing: Option<(HashAlgorithm, u64)>,
+        hashing: Option<(PartCheck, u64)>,
         mut tree: Option<&mut subtrees::Part>,
         mut sample: Option<(&RangeRamp, u64)>,
         siblings: Option<&Siblings>,
@@ -703,7 +706,7 @@ impl Engine {
         // Hold the process-local recovery slot until the retried range finishes.
         let mut recovery = None;
         let mut done = 0;
-        let mut hash = hashing.map(RangeHasher::new);
+        let mut hash = hashing.map(|hashing| RangeHasher::new(hashing, offset));
         let mut batch = Vec::new();
         let mut batch_size = 0;
         let batch_limit = match &output {
@@ -986,7 +989,7 @@ impl Engine {
                         // Only our own slow-read decision trusts the prefix.
                         // Errors from the response/transport restart the range.
                         done = 0;
-                        hash = hashing.map(RangeHasher::new);
+                        hash = hashing.map(|hashing| RangeHasher::new(hashing, offset));
                         if let Some(tree) = &mut tree {
                             **tree = subtrees::Part::new(offset, length);
                         }

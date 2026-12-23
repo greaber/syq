@@ -413,7 +413,7 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
             object.size,
             Some(initial),
             None,
-            Some((algorithm, part as u64)),
+            Some((algorithm.into(), part as u64)),
             Some(&mut tree),
             None,
             None,

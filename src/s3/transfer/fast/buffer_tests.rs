@@ -816,7 +816,7 @@ fn recovery_hashes_follow_part_boundaries_independent_of_response_fragments() {
         for size in [1, 2047, 2048, 2049, 3007, 4096] {
             let data = &bytes[..size];
             for chunk in [257, 1024, 4096] {
-                let mut hash = RangeHasher::new((algorithm, 2048));
+                let mut hash = RangeHasher::new((algorithm.into(), 2048), 0);
                 for (i, fragment) in data.chunks(chunk).enumerate() {
                     hash.update((i * chunk) as u64, fragment);
                 }
