@@ -487,7 +487,9 @@ impl Worker {
     }
 
     fn work_on(&mut self, item: Item) -> Result<()> {
-        self.replaceable().for_each(|conn| conn.works(true));
+        // Publishing alone carries next to nothing.
+        let works = !matches!(item, Item::Finish { .. });
+        self.replaceable().for_each(|conn| conn.works(works));
         self.process_item(item)?;
         self.settle_between_items(false)?;
         self.replaceable().for_each(|conn| conn.works(false));
@@ -4032,19 +4034,12 @@ impl Worker {
         }
         let mut sent = 0;
         let mut read_failed = false;
-        let mut leaves_source = false;
+        let mut expected = start;
         let result = (|| -> Result<()> {
-            let mut expected = start;
             let mut announced_end = end;
             loop {
                 if self.hands_back_ranges() || self.sched.is_failed(idx) || self.sched.is_aborted()
                 {
-                    let unread = {
-                        let range = h.lock().unwrap();
-                        range.pos < range.end
-                    };
-                    let source = self.src.replaceable();
-                    leaves_source = unread && source.is_some_and(|source| source.is_outdated());
                     self.sched.release_rest(h);
                 }
                 {
@@ -4173,12 +4168,18 @@ impl Worker {
             // cancels the collector; the caller aborts rather than reconnects.
             return result;
         }
-        if leaves_source && result.is_ok() {
+        // Even if the source knows by now that it should send less.
+        let more_may_come = result.is_ok() && expected < end;
+        let leaves_source = more_may_come && self.should_reconnect() && {
+            let source = self.src.replaceable();
+            source.is_some_and(|source| source.is_outdated())
+        };
+        if leaves_source {
             let fence = self.dst.fence_streaming_writes();
             let written = self.dst.finish_streaming_writes(sent, fence);
             if written.is_ok() {
-                // The source has sent more, which another worker reads again
-                // over a faster connection. Do not wait for it over this one.
+                // The source has sent more, which another worker reads over a
+                // faster connection. Do not wait for it over this one.
                 self.src.end_early();
                 return Ok(());
             }

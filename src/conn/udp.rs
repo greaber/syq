@@ -258,11 +258,13 @@ impl UdpRoute {
             if decided_by_test().is_some() {
                 let (copy, seem_held_back) = (Arc::downgrade(self), held_back.clone());
                 std::thread::spawn(move || {
-                    let busy = |copy: Arc<Self>| copy.comparison.is_busy();
-                    while !Weak::upgrade(&copy).is_none_or(busy) {
+                    while let Some(copy) = Weak::upgrade(&copy) {
+                        if copy.comparison.is_busy() {
+                            seem_held_back();
+                        }
+                        drop(copy);
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    seem_held_back();
                 });
             }
             match udp::Client::new(*route, &self.listener.secret, tcp_works, held_back) {

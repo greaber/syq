@@ -33,6 +33,8 @@ const FASTER: f64 = 1.2;
 const WORK: u64 = 4096;
 /// After this many times in a row in which TCP carried nothing, it is of no use.
 const NOTHING: u32 = 10;
+/// If so many TCP connections cannot be opened, it is not for chance.
+const FAILURES: u32 = 3;
 /// How often to look at the connections.
 const LOOK: Duration = Duration::from_millis(20);
 /// A worker without work in this many looks in a row is idle.
@@ -134,9 +136,14 @@ enum Stage {
     UdpFailed,
 }
 
+#[derive(Default)]
 struct Trial {
     /// This many more workers are to change to TCP, as soon as they can.
     changing: usize,
+    /// All are to.
+    all: bool,
+    /// How many connections could not be opened.
+    failed: u32,
     /// Those that were told to. They go on with TCP when they have to replace
     /// their connection for another reason, as when they copy between two
     /// servers and the other one wants to try TCP as well.
@@ -258,9 +265,9 @@ impl Comparison {
                 // One that was idle would take over the work of those that
                 // change.
                 let idle = connection.idle.load(Ordering::Relaxed) >= IDLE;
-                let changes = idle || trial.changing > 0;
+                let changes = trial.all || idle || trial.changing > 0;
                 if changes {
-                    trial.changing -= usize::from(!idle);
+                    trial.changing -= usize::from(!trial.all && !idle);
                     trial.workers.push(worker);
                 }
                 changes
@@ -274,13 +281,18 @@ impl Comparison {
 
     /// Whether `worker` is to try TCP with its next connection.
     pub(super) fn tries_tcp(&self, worker: u64) -> bool {
-        matches!(&self.0.lock().unwrap().stage, Stage::Trying(trial) if trial.workers.contains(&worker))
+        let tries = |trial: &mut Trial| trial.all || trial.workers.contains(&worker);
+        self.trial(tries).unwrap_or(false)
     }
 
-    /// A connection that was to try TCP could not be opened. Others might not
-    /// be either, so use UDP. Returns whether that ends the trial.
+    /// A connection that was to try TCP could not be opened. Returns whether this
+    /// was one too many, so that the copy uses UDP.
     pub(super) fn tcp_failed(&self) -> bool {
-        self.settle(Kind::Udp)
+        let failed = self.trial(|trial| {
+            trial.failed += 1;
+            trial.failed
+        });
+        failed.is_some_and(|failed| failed >= FAILURES) && self.settle(Kind::Udp)
     }
 
     /// How much this one has carried if it tries TCP, and so may have to be
@@ -327,13 +339,14 @@ impl Comparison {
     ) -> Option<Outcome> {
         // What was carried before does not count.
         self.look(times, Duration::ZERO, &mut Default::default());
+        // The disk or the network may stall, so take the best second of those
+        // until it may try TCP. If only one worker has work, none will be left to
+        // compare with.
         let mut before = times.before.saturating_sub(clock.now());
         while before >= times.measuring {
             before -= times.measuring;
         }
         self.watch(clock, times, before);
-        // The disk or the network may stall, so take the best second. If only
-        // one worker has work, none will be left to compare with.
         let (mut over_udp, mut workers, mut seconds) = (0.0f64, 0.0f64, 0);
         while clock.now() < times.before || seconds == 0 || seconds == 1 && workers < 1.5 {
             let [udp, _] = self.watch(clock, times, times.measuring);
@@ -352,18 +365,24 @@ impl Comparison {
             }
             state.stage = Stage::Trying(Trial {
                 changing: first,
-                workers: Vec::new(),
+                ..Trial::default()
             });
         }
         let end = clock.now() + times.all;
-        // Whether all are to use TCP, and in how many looks in a row it was
-        // slower or carried nothing.
-        let (mut all, mut slower, mut nothing) = (false, 0, 0);
+        // Whether all are to use TCP and do, and in how many looks in a row it
+        // was slower or carried nothing.
+        let (mut all, mut do_all, mut slower, mut nothing) = (false, false, 0, 0);
         let mut tell = Some(tell);
         let outcome = loop {
             let early = self.wait_for_tcp(clock, times, first, end)?;
-            let early = early.and(self.watch(clock, times, times.speeding_up)[Kind::Tcp as usize]);
+            let speeding_up = if do_all {
+                Duration::ZERO
+            } else {
+                times.speeding_up
+            };
+            let early = early.and(self.watch(clock, times, speeding_up)[Kind::Tcp as usize]);
             let [udp, mut tcp] = self.watch(clock, times, times.measuring);
+            do_all = all && udp.any.is_zero();
             // Those that ran out of work before may have shown enough.
             let lasted = tcp.any >= times.measuring / 4;
             if !lasted {
@@ -376,8 +395,13 @@ impl Comparison {
                 over_udp,
                 over_tcp: tcp.speed(),
             };
+            let is_faster = tcp.speed() > FASTER * over_udp || decided.is_some();
             if tcp.unknown || clock.now() >= end {
-                break outcome(Kind::Udp);
+                break outcome(if all && is_faster {
+                    Kind::Tcp
+                } else {
+                    Kind::Udp
+                });
             }
             if tcp.bytes < WORK {
                 // Everything may stall for a while.
@@ -400,9 +424,9 @@ impl Comparison {
                     continue;
                 }
                 all = true;
-                self.trial(|trial| trial.changing = usize::MAX)?;
+                self.trial(|trial| trial.all = true)?;
             }
-            if tcp.speed() > FASTER * over_udp || decided.is_some() {
+            if is_faster {
                 slower = 0;
                 if let Some(tell) = tell.take() {
                     tell(&outcome(Kind::Tcp));
@@ -411,7 +435,7 @@ impl Comparison {
                 if tcp.a_second(tcp.lasting) > FASTER * over_udp || decided.is_some() {
                     break outcome(Kind::Tcp);
                 }
-            } else if lasted && udp.any.is_zero() {
+            } else if lasted && do_all {
                 slower += 1;
                 if slower == ENOUGH {
                     break outcome(Kind::Udp);
@@ -434,8 +458,9 @@ impl Comparison {
         let (mut asked, mut there) = (clock.now(), clock.now());
         while clock.now() < end && !self.any(|one| one.kind == Kind::Tcp && one.is_working()) {
             let now = clock.now();
+            let leaves = self.any(|one| one.is_outdated());
             self.trial(|trial| {
-                if trial.changing > 0 {
+                if trial.changing > 0 || leaves {
                     asked = now;
                 } else if now >= asked + times.speeding_up {
                     // Those that were to try it may have been parked, or have
@@ -577,6 +602,8 @@ mod tests {
         finishes: Duration,
         tried_tcp: bool,
         parked: bool,
+        /// It replaces its connection once it has finished what is under way.
+        leaves: bool,
     }
 
     /// What the tuner does to a worker.
@@ -603,12 +630,16 @@ mod tests {
         block: Duration,
         /// Each worker takes longer for a block than the one before.
         uneven: bool,
+        /// How much a worker has under way that it finishes before it changes.
+        under_way: f64,
         /// From when to when nothing gets through.
         stall: std::ops::Range<Duration>,
         udp_fails: Option<Duration>,
-        /// How many connections can try TCP, how many were to, how long they
-        /// take to open, and from when on they carry nothing.
+        /// How many connections can try TCP, apart from one that fails, how many
+        /// were to, how long they take to open, and from when on they carry
+        /// nothing.
         tcp_opens: usize,
+        tcp_fails: Option<usize>,
         tcp_tried: usize,
         tcp_takes: Duration,
         tcp_dies: Option<Duration>,
@@ -631,9 +662,11 @@ mod tests {
                 waiting: parts.to_vec(),
                 block: Duration::from_secs(1),
                 uneven: false,
+                under_way: 0.0,
                 stall: Duration::ZERO..Duration::ZERO,
                 udp_fails: None,
                 tcp_opens: usize::MAX,
+                tcp_fails: None,
                 tcp_tried: 0,
                 tcp_takes: Duration::ZERO,
                 tcp_dies: None,
@@ -651,7 +684,8 @@ mod tests {
         fn open(&mut self, number: usize, tried_tcp: bool) -> Worker {
             let mut turn = self.comparison.tries_tcp(number as u64);
             self.tcp_tried += usize::from(turn);
-            if turn && self.tcp_tried > self.tcp_opens {
+            let fails = self.tcp_tried > self.tcp_opens || self.tcp_fails == Some(self.tcp_tried);
+            if turn && fails {
                 self.comparison.tcp_failed();
                 turn = false;
             }
@@ -665,6 +699,7 @@ mod tests {
                 finishes: self.now,
                 tried_tcp: tried_tcp || turn,
                 parked: false,
+                leaves: false,
             }
         }
 
@@ -680,7 +715,7 @@ mod tests {
                 return;
             };
             let begins = worker.part.is_none();
-            if self.now < worker.finishes {
+            if self.now < worker.finishes || worker.leaves && !begins {
                 return;
             }
             if worker.parked {
@@ -688,13 +723,22 @@ mod tests {
                 connection.works(false);
                 return;
             }
-            if begins && self.waiting.is_empty() {
+            if begins && self.waiting.is_empty() && !worker.leaves {
+                return;
+            }
+            if worker.leaves {
+                self.workers[number] = self.open(number, self.workers[number].tried_tcp);
                 return;
             }
             if self.comparison.should_replace(connection, number as u64) {
-                // It hands back the rest of its part.
-                self.waiting.extend(worker.part.take());
-                self.workers[number] = self.open(number, self.workers[number].tried_tcp);
+                // It hands back the rest of its part, except for what is under
+                // way.
+                let rest = worker.part.take().unwrap_or(0.0);
+                let under_way = rest.min(self.under_way);
+                (worker.part, worker.leaves) = ((under_way > 0.0).then_some(under_way), true);
+                self.waiting
+                    .extend((rest > under_way).then_some(rest - under_way));
+                worker.finishes = Duration::ZERO;
                 return;
             }
             let factor = if self.uneven { number as u32 + 1 } else { 1 };
@@ -888,7 +932,7 @@ mod tests {
                 let tried = copy.workers.iter().filter(|w| w.tried_tcp).count();
                 if (workers, parts) == (16, 100) {
                     assert_eq!(tried, trying, "{name}");
-                    let most = if trying == FIRST { 6 } else { 12 };
+                    let most = if trying == FIRST { 6 } else { 14 };
                     assert!(end < Duration::from_secs(most), "{name}: {end:?}");
                 }
                 let copying = copy.copying().map(|worker| worker.kind).collect::<Vec<_>>();
@@ -1141,6 +1185,37 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_uses_tcp_although_one_connection_fails() {
+        let limits = Limits::new(10.0, NONE, 50.0, NONE);
+        for fails in 2..=16 {
+            let comparison = Comparison::default();
+            let mut copy = Copy::new(&comparison, limits, 16, &[ENDLESS; 100]);
+            copy.tcp_fails = Some(fails);
+            copy.wait(Duration::from_secs(1));
+            let outcome = compare(&comparison, &mut copy).unwrap();
+            assert_eq!(outcome.faster, Kind::Tcp, "{fails}: {outcome:?}");
+            copy.wait(Duration::from_secs(5));
+            assert!(copy.workers.iter().all(|worker| worker.kind == Kind::Tcp));
+        }
+    }
+
+    #[test]
+    fn nobody_else_is_asked_while_workers_finish_what_is_under_way() {
+        // At the speed of UDP that takes them up to ten seconds.
+        let limits = Limits::new(NONE, NONE, 0.2, 12.0);
+        for under_way in [0.0, 1.0, 3.0, 8.0] {
+            let comparison = Comparison::default();
+            let mut copy = Copy::new(&comparison, limits, 16, &[ENDLESS; 100]);
+            copy.under_way = 1e6 * under_way;
+            copy.wait(Duration::from_secs(1));
+            let outcome = compare(&comparison, &mut copy).unwrap();
+            assert_eq!(outcome.faster, Kind::Udp, "{under_way} MB: {outcome:?}");
+            let tried = copy.workers.iter().filter(|w| w.tried_tcp).count();
+            assert_eq!(tried, FIRST, "{under_way} MB");
+        }
+    }
+
+    #[test]
     fn others_try_tcp_when_those_that_were_to_are_parked() {
         let limits = Limits::new(10.0, NONE, 50.0, NONE);
         for parks in [Tuning::ParksOneThatWould, Tuning::ParksOneThatTries] {
@@ -1188,7 +1263,11 @@ mod tests {
             assert!(copy.now() < Duration::from_secs(10), "{:?}", copy.now());
             copy.wait(Duration::from_secs(5));
             assert!(copy.workers.iter().all(|worker| worker.kind == Kind::Udp));
-            assert!(copy.tcp_tried <= opens + 2, "{}", copy.tcp_tried);
+            assert!(
+                copy.tcp_tried <= opens + FAILURES as usize,
+                "{}",
+                copy.tcp_tried
+            );
             assert!(compare(&comparison, &mut copy).is_none());
         }
     }
@@ -1217,7 +1296,7 @@ mod tests {
         for server in &servers {
             server.0.lock().unwrap().stage = Stage::Trying(Trial {
                 changing: 1,
-                workers: Vec::new(),
+                ..Trial::default()
             });
         }
         let open = |server: &Comparison| {
