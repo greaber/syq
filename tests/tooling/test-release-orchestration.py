@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 
 SCOPE_KEYS = ["native", "python_sdk", "tooling", "shellcheck", "mapping_docs",
@@ -111,6 +112,31 @@ class WorkflowTextTests(unittest.TestCase):
         matrix = workflow.split("      real_ssh_matrix: >-\n", 1)[1].split("      image_", 1)[0]
         self.assertEqual(json.loads(matrix), [entry for entry in ci_scope.REAL_SSH.values()
                                               if entry["suite"] == "core"])
+
+    def test_workflows_run_the_tests_that_plain_local_runs_leave_out(self):
+        profiles = tomllib.loads((ROOT / ".config/nextest.toml").read_text())["profile"]
+        self.assertEqual(profiles["default"]["default-filter"], "not binary(s3)")
+        self.assertEqual(profiles["full"]["default-filter"], "all()")
+        using = [path for path in sorted((ROOT / ".github/workflows").glob("*.yml"))
+                 if "nextest run" in path.read_text() or "cargo-nextest" in path.read_text()]
+        focused = ROOT / ".github/workflows/focused-check.yml"
+        self.assertIn(focused, using)
+        for path in using:
+            if path != focused:
+                settings = path.read_text().split("\nenv:\n", 1)[1].split("\n\n", 1)[0]
+                self.assertIn("\n  NEXTEST_PROFILE: full", settings, path.name)
+        # A focused check can run a revision from before these profiles.
+        step = focused.read_text().split("leave out\n        run: |\n", 1)[1].split("\n      - ", 1)[0]
+        for config, profile in ((ROOT / ".config/nextest.toml").read_text(), "NEXTEST_PROFILE=full\n"), \
+                               ("[profile.default]\nfail-fast = false\n", ""):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as checkout:
+                (Path(checkout) / ".config").mkdir()
+                (Path(checkout) / ".config/nextest.toml").write_text(config)
+                chosen = Path(checkout) / "environment"
+                chosen.touch()
+                subprocess.run(["bash", "-e", "-c", textwrap.dedent(step)], cwd=checkout, check=True,
+                               env=dict(os.environ, GITHUB_ENV=str(chosen)))
+                self.assertEqual(chosen.read_text(), profile)
 
     def test_real_ssh_dependency_key_follows_only_the_dependency_stage(self):
         workflow = (ROOT / ".github/workflows/real-ssh-and-s3.yml").read_text()
@@ -444,6 +470,11 @@ class PathScopeTests(Scratch):
         self.assertScope(self.scope("tests/local/transfer.rs"), integration_targets="local")
         self.assertScope(self.scope("tests/support/temp.rs"), integration_targets="all")
         self.assertScope(self.scope("tests/tls.rs"), integration_targets="tls")
+        # The S3 tests, which plain local runs leave out, also follow S3 code.
+        for path in ("tests/s3/mv.rs", "tests/object-storage/mv-fixture.py", "src/s3.rs",
+                     "src/s3/transfer.rs"):
+            self.assertScope(self.scope(path), native="true", integration_targets="s3")
+        self.assertScope(self.scope("src/scan.rs"), native="true", integration_targets="")
 
     def test_tooling_changes_select_their_own_suites(self):
         # Tooling changes select their own suites, without product builds. Any
