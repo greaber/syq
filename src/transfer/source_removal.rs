@@ -185,19 +185,36 @@ impl Opts {
         if files.is_empty() {
             return Ok(());
         }
+        let targets = files.iter().map(|file| file.2.clone()).collect();
+        let there = super::stat_many(destination, targets, false)?;
+        #[cfg(debug_assertions)]
+        crate::fsops::test_race_barrier(
+            "SYQ_TEST_SECOND_LOOK_READY_FILE",
+            "SYQ_TEST_SECOND_LOOK_CONTINUE_FILE",
+            "second look at the sources",
+        )?;
+        // The sources come last. One that is still as it was copied then was so all
+        // the time, also when its destination was looked at.
         let paths = files.iter().map(|file| file.0.clone()).collect();
         let sources = files.iter().map(|file| file.1.clone()).collect();
-        let targets = files.iter().map(|file| file.2.clone()).collect();
-        let now = super::stat_many_registered(source, paths, Some(sources), false)?;
-        let there = super::stat_many(destination, targets, false)?;
+        let now = super::stat_many_registered(source, paths, Some(sources), false);
+        // A named one that is gone by now fails the lookup of all. Then all stay.
+        let now = now.unwrap_or_else(|_| vec![None; files.len()]);
         for ((path, _, _, copied), (now, there)) in files.iter().zip(now.iter().zip(&there)) {
-            if is_another(self.same_host, *copied, now.as_ref(), there.as_ref()) {
-                tell_moved(progress, path, *copied);
-            } else if !self.quiet {
+            let (Some(now), Some(there)) = (now, there) else {
+                continue;
+            };
+            let itself = same_file(self.same_host, now, there);
+            if itself && !self.quiet {
                 progress.eprintln(&format!(
                     "syq: keeping {}: it looks like its own destination",
                     crate::output::display_name(path)
                 ));
+            }
+            // One that has changed since stays as well. It can have changed after
+            // its destination was looked at.
+            if !itself && now.identity() == *copied {
+                tell_moved(progress, path, *copied);
             }
         }
         Ok(())
@@ -398,21 +415,6 @@ fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl Scan
     (destination_ino, destination.size()) == (ino, source.size()) && times_match
 }
 
-/// Whether a file that was `copied` with this device, inode and change time is
-/// certainly not what is `there`, at its destination, if it is `now` like this. One
-/// that changes all the time can do so between those two looks.
-fn is_another(
-    same_host: bool,
-    copied: (u64, u64, i64, u32),
-    now: Option<&Entry>,
-    there: Option<&Entry>,
-) -> bool {
-    let (Some(now), Some(there)) = (now, there) else {
-        return false;
-    };
-    now.identity() == copied && !same_file(same_host, now, there)
-}
-
 #[derive(Debug)]
 enum Refusal {
     Changed,
@@ -603,25 +605,6 @@ mod tests {
                     assert_eq!(same_file(same_host, scanned, &kept_destination), same);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn a_doubtful_file_is_another_one_only_if_both_looks_say_so() {
-        let copied = file(1, 42, 10, (100, 0), (90, 1));
-        let another = file(7, 42, 10, (300, 0), (90, 1));
-        let changed = file(1, 42, 10, (200, 0), (90, 1));
-        let changed_again = file(7, 42, 10, (400, 0), (90, 1));
-        for (now, there, certain) in [
-            (Some(&copied), Some(&another), true),
-            (Some(&copied), Some(&copied), false),
-            (Some(&changed), Some(&changed), false),
-            (Some(&changed), Some(&changed_again), false),
-            (Some(&copied), None, false),
-            (None, Some(&another), false),
-        ] {
-            let judged = is_another(false, copied.identity(), now, there);
-            assert_eq!(judged, certain, "{now:?} {there:?}");
         }
     }
 
