@@ -94,13 +94,15 @@ impl Writer {
     #[cfg(target_os = "linux")]
     pub fn with_early_writes(mut self, part_size: u64, progress: Arc<Progress>) -> Self {
         static TENTH: OnceLock<u64> = OnceLock::new();
+        let tenth = *TENTH.get_or_init(|| cache_room() / 5);
         let medium = self.direct.is_none() && self.size >= SMALL;
-        if medium && crate::fsops::on_local_disk(&self.file) {
+        let waits = medium && progress.bytes_left() > tenth;
+        if waits && crate::fsops::on_local_disk(&self.file) {
             self.early = Some(Early {
                 progress,
                 writeback: self.writeback.get_or_insert_default().clone(),
                 unwritten: &UNWRITTEN,
-                tenth: *TENTH.get_or_init(|| cache_room() / 5),
+                tenth,
                 file: self.file.clone(),
                 size: self.size,
                 part_size,
@@ -500,7 +502,13 @@ impl DiskLoad {
     #[cfg(target_os = "linux")]
     fn write_out(&self, file: &File, piece: std::ops::Range<u64>) -> std::io::Result<()> {
         let bytes = piece.end - piece.start;
-        let (ended, took) = write_piece(file, piece)?;
+        let (began, two_before) = on_disk(1);
+        let took = disk_time(|| crate::fsops::write_out(file, piece.start, bytes));
+        let (ended, two_after) = on_disk(-1);
+        // Of the time in which the disk had two pieces, half counts for each.
+        let two = (two_after - two_before).as_secs_f64();
+        let two = two / (ended - began).as_secs_f64().max(1e-9);
+        let took = took?.mul_f64(1.0 - two / 2.0);
         // No disk is that fast. Linux had written it before.
         if took.as_secs_f64() > bytes as f64 / 40e9 {
             self.count(ended, bytes, Done::Piece(took));
@@ -568,6 +576,12 @@ struct Pieces {
 }
 #[cfg(target_os = "linux")]
 static ON_DISK: std::sync::Mutex<Pieces> = std::sync::Mutex::new(Pieces::NONE);
+/// Count a piece that the disk gets or has written.
+#[cfg(target_os = "linux")]
+fn on_disk(by: i32) -> (Instant, Duration) {
+    let mut pieces = ON_DISK.lock().unwrap_or_else(|e| e.into_inner());
+    pieces.change(Instant::now(), by)
+}
 #[cfg(target_os = "linux")]
 impl Pieces {
     const NONE: Self = Self {
@@ -582,22 +596,6 @@ impl Pieces {
         self.number += by;
         (now, self.two)
     }
-}
-/// Write a piece of the page cache to the disk. Returns when that ended, and how
-/// long it would have taken if the disk had done nothing else.
-#[cfg(target_os = "linux")]
-fn write_piece(file: &File, piece: std::ops::Range<u64>) -> std::io::Result<(Instant, Duration)> {
-    let change = |by| {
-        let mut pieces = ON_DISK.lock().unwrap_or_else(|e| e.into_inner());
-        pieces.change(Instant::now(), by)
-    };
-    let (began, two_before) = change(1);
-    let took = disk_time(|| crate::fsops::write_out(file, piece.start, piece.end - piece.start));
-    let (ended, two_after) = change(-1);
-    // Of the time in which the disk had two pieces, half counts for each.
-    let two = (two_after - two_before).as_secs_f64();
-    let two = two / (ended - began).as_secs_f64().max(1e-9);
-    Ok((ended, took?.mul_f64(1.0 - two / 2.0)))
 }
 impl Window {
     const NEW: Self = Self {
@@ -677,7 +675,10 @@ impl Load {
             Self::Blocks(load) => load.write_out(file, piece),
             Self::Early(unwritten) => {
                 let bytes = piece.end - piece.start;
-                write_piece(file, piece)?;
+                on_disk(1);
+                let written = crate::fsops::write_out(file, piece.start, bytes);
+                on_disk(-1);
+                written?;
                 unwritten.fetch_sub(bytes, Relaxed);
                 Ok(())
             }
@@ -1601,6 +1602,28 @@ mod tests {
         let error = writer.finish().await.unwrap_err();
         let cause = error.downcast_ref::<std::io::Error>().unwrap();
         assert_eq!(cause.raw_os_error(), Some(libc::EIO));
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_piece_that_has_its_turn_does_not_wait_behind_others() {
+        // Nothing would ever be written if it did.
+        static UNWRITTEN: AtomicU64 = AtomicU64::new(6 * PIECE);
+        let load = Load::Early(&UNWRITTEN);
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
+        let writeback = Writeback::default();
+        let mut turns = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
+        for piece in 0..5 {
+            writeback.start(&file, load, piece * PIECE..(piece + 1) * PIECE, None);
+        }
+        let turn = Turn {
+            _permit: turns.split(1).unwrap(),
+        };
+        writeback.start(&file, load, 5 * PIECE..6 * PIECE, Some(turn));
+        while UNWRITTEN.load(Relaxed) == 6 * PIECE {
+            tokio::task::yield_now().await;
+        }
+        writeback.stop(&file).await.unwrap();
     }
     /// Not even for its turn, since pieces of other files can take long.
     #[cfg(target_os = "linux")]
