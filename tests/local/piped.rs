@@ -186,7 +186,12 @@ fn a_short_stream_needs_no_login_of_its_own() {
         assert_eq!(read(&t.path("target")), data);
         assert_eq!(log, ["login", "session"], "{size}");
     }
-    let source = t.s("target");
+    // Also if one worker is all there may be.
+    let one = ["--resource-limits", "workers=1"];
+    let log = upload(&t, &one, "target", drop);
+    assert!(log == ["login", "session"] || log == ["login"], "{log:?}");
+    let source = t.s("source");
+    write(&t.path("source"), &prng(4 << 20, 3));
     let download = ["--from", "server", &source, "--as-fd", "1"];
     let (data, log) = copy(&t, &download, drop);
     assert_eq!(data, prng(4 << 20, 3));

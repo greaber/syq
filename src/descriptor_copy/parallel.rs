@@ -177,10 +177,13 @@ fn prepare(
         workers
     };
     let is_short = size.or(length).is_some_and(|length| length <= ONE_LOGIN);
-    let sharing = if first < workers {
-        1
-    } else if args.transfer.connections_default && single && is_short {
+    let sharing = if !single || !args.transfer.connections_default {
+        0
+    } else if is_short {
         2
+    } else if first == 1 {
+        // It has nobody to share the bandwidth with.
+        1
     } else {
         0
     };
@@ -287,8 +290,9 @@ impl Workers {
             Login::Made(conn) => Joining::Joined(conn),
             Login::Unneeded => Joining::Unneeded,
             Login::Failed => tokio::select! {
-                () = self.is_long() => Joining::Connects,
+                biased;
                 () = self.has_ended() => Joining::Unneeded,
+                () = self.is_long() => Joining::Connects,
             },
         })
     }
