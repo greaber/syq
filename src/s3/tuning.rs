@@ -919,7 +919,7 @@ impl State {
                 self.changed(limit, now);
             }
             Change::Over => {
-                self.changed(pressure.goal().min(self.most()), now);
+                self.changed(pressure.goal(), now);
                 self.pressure = None;
             }
         }
@@ -1363,8 +1363,10 @@ impl Budget {
         if max == std::mem::replace(&mut control.max, max) {
             return;
         }
-        // What the service accepts is looked for below this, too.
-        if before > max && state.pressure.is_none() {
+        if let Some(pressure) = &mut state.pressure {
+            let change = pressure.lower(max, now);
+            state.apply(change, now);
+        } else if before > max {
             state.changed(max, now);
         }
         self.publish(&mut state, before, now);

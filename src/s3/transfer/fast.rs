@@ -485,7 +485,7 @@ impl Engine {
 
     /// Count an object of this size among those of `mix`.
     pub(super) fn count(&self, mix: &mut Mix, size: u64) {
-        let part = self.part_size(size);
+        let part = self.part_size_from(size, (tuning::UPLOAD_PART, tuning::DOWNLOAD_PART));
         if size > part && !self.options.route.is_server_copy() {
             let (divided, bytes) = mix.divided;
             mix.divided = (divided + 1, bytes.saturating_add(size));
@@ -566,6 +566,7 @@ impl Engine {
         };
         let objects = objects.min(self.object_limit().unwrap_or(usize::MAX));
         self.tuning.requests.fit(capacity, objects);
+        self.tuning.usual_parts();
         self.divide(mix, objects);
     }
 
@@ -634,6 +635,13 @@ impl Engine {
     }
 
     pub(super) fn part_size(&self, size: u64) -> u64 {
+        let chosen = (self.tuning.upload_part(), self.tuning.download_part());
+        self.part_size_from(size, chosen)
+    }
+
+    /// The part size for an object of this size, where the parts of larger uploads
+    /// and downloads are `chosen` so unless something else speaks against it.
+    fn part_size_from(&self, size: u64, (upload, download): (u64, u64)) -> u64 {
         let seed = if !self.options.automatic_part_size {
             self.options.part_size
         } else {
@@ -643,19 +651,16 @@ impl Engine {
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
                 // Nearby, no connection's rate is limited: more would only cost
                 // more to open.
-                Route::Upload if size > tuning::UPLOAD_PART && !self.nearby() => {
-                    self.tuning.upload_part()
-                }
+                Route::Upload if size > tuning::UPLOAD_PART && !self.nearby() => upload,
                 Route::Relay { .. } if size > tuning::UPLOAD_PART && !self.nearby() => {
-                    let part = self.tuning.upload_part();
                     // Smaller ones only take longer if memory has room for all
                     // that may be in flight anyway.
                     let fits = cross_copy::BUFFER_BYTES / tuning::UPLOAD_PART;
                     let most = self.part_workers().min(self.tuning.request_capacity());
                     if most as u64 > fits {
-                        part.min(tuning::RELAY_PART)
+                        upload.min(tuning::RELAY_PART)
                     } else {
-                        part
+                        upload
                     }
                 }
                 Route::Upload | Route::Relay { .. } => tuning::UPLOAD_PART,
@@ -663,7 +668,7 @@ impl Engine {
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
                 Route::Download if self.tuning.tigris() => TIGRIS_PART,
-                Route::Download if size > tuning::DOWNLOAD_PART => self.tuning.download_part(),
+                Route::Download if size > tuning::DOWNLOAD_PART => download,
                 Route::Download => tuning::DOWNLOAD_PART,
             }
         };
