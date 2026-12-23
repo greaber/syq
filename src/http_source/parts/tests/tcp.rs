@@ -410,6 +410,23 @@ fn a_first_connection_that_becomes_slow_gets_help() {
     }
 }
 
+/// One connection is allowed a large part of the link, but not all of it.
+#[test]
+fn a_connection_that_is_limited_to_half_the_link_is_not_enough() {
+    for rate in [20.0, 50.0, 100.0] {
+        let link = Link {
+            round_trip: 0.03,
+            rate: rate * 125e3,
+            each: rate * 0.45 * 125e3,
+            burst: 0.0,
+            loss: 0.0,
+        };
+        let (seconds, _) = several(&link, 24 * MIB);
+        let share = seconds / single(&link, 24 * MIB);
+        assert!(share < 0.6, "{link:?}: {share:.2}, {seconds:.2} s");
+    }
+}
+
 #[test]
 fn a_limit_for_each_connection_is_soon_overcome() {
     Comparison::of(&[300.0, 900.0], 10.0, false).assert(0.2, 1.05, 0.1);

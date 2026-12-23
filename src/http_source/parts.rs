@@ -78,8 +78,10 @@ const LONGEST: Duration = Duration::from_secs(60);
 /// to see its speed before others join it. For later ones that would only make
 /// a part that has just begun look slow.
 const FLUSH: Duration = Duration::from_millis(20);
-/// Bytes a second that show little about the link any more.
-const FAST: f64 = 200e6;
+/// On a link with so many bytes a second or more, several connections do no
+/// harm even if one would do. Where it is slower, what they fetch twice takes
+/// long.
+const SLOW: f64 = 8e6;
 /// The least time that shows what several connections reach together.
 const TRIED: Duration = Duration::from_millis(100);
 /// What can have arrived without being seen, since TLS holds back a record
@@ -88,8 +90,6 @@ const TRIED: Duration = Duration::from_millis(100);
 const RECORD: u64 = 16 << 10;
 /// How long to wait at most for one of them before others join.
 const LOOK: Duration = Duration::from_millis(100);
-/// The connections to go on with where it cannot be told whether more pay.
-const FEW: usize = 3;
 /// How often to look for a signal.
 const POLL: Duration = Duration::from_millis(100);
 /// What comes sooner than that does not show how fast a connection is. The
@@ -362,10 +362,7 @@ struct Experience {
 /// get up to speed, when that was and what was there then.
 #[derive(Debug)]
 struct Trial {
-    /// With what can have arrived without being seen, and without what came
-    /// together with the headers.
     alone: f64,
-    seen: f64,
     joined: Instant,
     together: Option<(Instant, u64)>,
 }
@@ -389,9 +386,10 @@ struct Plan {
     ranged: bool,
     /// Until it is seen whether the connections to begin with pay.
     trial: Option<Trial>,
-    /// The speed of all that was seen then.
+    /// The speed of all together that was seen then.
     reached: f64,
-    /// That is seen once.
+    /// Others have joined the first connection, so that it is too late to see
+    /// how fast it is alone.
     tried: bool,
     /// Whether the server has sent something of another version.
     mixed: bool,
@@ -517,18 +515,14 @@ impl Plan {
         if std::mem::replace(&mut self.tried, true) {
             return;
         }
-        let Some(part) = self.parts.get(&self.first) else {
+        let first = self.parts.get(&self.first);
+        let Some(part) = first.filter(|part| part.read >= RECORD) else {
+            // Nothing to compare with.
             return;
         };
-        if part.read < RECORD {
-            // Nothing to compare with. More can be tried again if these pay.
-            self.limit = self.limit.min(FEW);
-            return;
-        }
         let seconds = (now - part.began).as_secs_f64().max(1e-3);
         self.trial = Some(Trial {
             alone: (part.read + RECORD) as f64 / seconds,
-            seen: (part.read - RECORD) as f64 / seconds,
             joined: now,
             together: None,
         });
@@ -545,9 +539,9 @@ impl Plan {
     }
 
     /// See whether the connections to begin with have made the download
-    /// faster, once one of them has done its first part. If the link or
-    /// something else holds it back, as many as carry its speed are enough,
-    /// and the others have not taken much yet.
+    /// faster, once one of them has done its first part. On a slow link that
+    /// one connection seems to fill, the others end before they take much. If
+    /// that one turns out to be slower, `Tuner` starts them again.
     fn try_out(&mut self, now: Instant) {
         let Some((trial, (since, done))) = self.trial.as_ref().and_then(|t| Some((t, t.together?)))
         else {
@@ -559,21 +553,12 @@ impl Plan {
         }
         let together = (self.done - done) as f64 / passed.as_secs_f64();
         self.reached = together;
-        let ratio = together / trial.alone;
         // In so short a time the first one alone looks up to three times
         // slower than it is. Where each connection is limited and the link has
         // room for all of them, this was 5 to 14 with 16 connections.
-        let most = self.limit as f64 * 0.8;
-        if together >= FAST {
-            // A processor can hold back each connection.
-        } else if together < trial.seen * 0.8 {
-            // Many servers send the first second's worth at once and only
-            // limit what comes after that. It says nothing about the link.
-        } else if ratio < most.min(2.5) {
+        let pays = trial.alone * (self.limit as f64 * 0.8).min(2.5);
+        if together < pays.min(SLOW) {
             self.limit = 1;
-        } else if ratio < most.min(4.5) && self.setup >= LOOK {
-            // Three may be right. If not, more can be tried again.
-            self.limit = self.limit.min(FEW);
         }
         self.trial = None;
     }

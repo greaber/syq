@@ -126,7 +126,8 @@ impl Tuner {
             return;
         }
         if let Some((fewer, slower)) = self.before {
-            let added = self.limit as f64 / fewer as f64 - 1.0;
+            // Where two would do, eight do not add much more.
+            let added = (self.limit as f64 / fewer as f64 - 1.0).min(1.0);
             if speed < slower * (1.0 + PAYING * added) {
                 // New connections start slowly. They get a second chance.
                 if !std::mem::replace(&mut self.doubted, true) {

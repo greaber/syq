@@ -363,16 +363,16 @@ fn others_join_when_there_is_something_to_compare_with() {
     plan.running = 1;
     assert!(plan.go_on(&(0..1), now));
     assert!(!plan.wanted(now) && plan.wanted(now + LOOK));
-    // They can still come before anything else has, and then a few are enough.
+    // They can still come before anything else has.
     plan.joined(now);
-    assert_eq!((plan.limit, plan.trial.is_none()), (FEW, true));
+    assert!(plan.tried && plan.trial.is_none());
     let (mut plan, now) = self::plan(8 * MIB, 8);
     plan.running = 1;
     assert!(plan.go_on(&(0..1), now));
     plan.arrived(FIRST, 0..RECORD, true, now);
     assert!(plan.wanted(now));
     plan.joined(now + LOOK);
-    assert_eq!((plan.limit, plan.trial.is_some()), (8, true));
+    assert!(plan.trial.is_some());
 }
 
 /// Bytes arrive in pieces that do not end where parts do.
@@ -548,23 +548,20 @@ fn connections_to_begin_with_have_to_pay() {
     assert_eq!(try_out(16, 2 * MIB), 1);
     assert_eq!(try_out(16, 4 * MIB), 1);
     assert_eq!(try_out(3, 4 * MIB), 1);
-    // Slower than at first, which a full link would not be.
-    assert_eq!(try_out(16, MIB), 16);
     // Each carries as much as the first.
     assert_eq!(try_out(16, 32 * MIB), 16);
     assert_eq!(try_out(3, 6 * MIB), 3);
     assert_eq!(try_out(2, 4 * MIB), 2);
-    // It is not the link that holds this back.
+    // On a faster link they do no harm.
     let (mut plan, start) = plan(1 << 30, 8);
     assert!(plan.go_on(&(0..1), start));
-    plan.arrived(FIRST, 0..256 * MIB, true, start + Duration::from_secs(1));
-    plan.joined(start + Duration::from_secs(1));
-    plan.follow_trial(start + Duration::from_secs(1));
-    plan.done = 256 * MIB;
-    plan.try_out(start + Duration::from_secs(2));
-    assert_eq!(plan.limit, 8);
-    // Not all of them were at work all the time.
-    assert_eq!(try_out(16, 10 * MIB), 16);
+    let at = start + Duration::from_secs(1);
+    plan.arrived(FIRST, 0..10 * MIB, true, at);
+    plan.joined(at);
+    plan.follow_trial(at);
+    plan.done = 10 * MIB;
+    plan.try_out(at + Duration::from_secs(1));
+    assert!(plan.trial.is_none() && plan.limit == 8);
 }
 
 #[test]
@@ -847,6 +844,21 @@ fn few_connections_are_kept_while_they_are_fast() {
     // It takes two whole measurements to notice. The others add nothing either.
     assert_eq!(limits[561], 8);
     assert_eq!(limits[899], 1);
+}
+
+/// Two would be enough for that, but it is not known.
+#[test]
+fn many_connections_need_not_be_faster_than_two_would_be() {
+    let start = Instant::now();
+    let mut tuner = Tuner::new(1 << 40, Duration::from_millis(20), start);
+    tuner.lower(1, 12e6, start);
+    let (mut done, mut limit) = (0.0, 1);
+    for step in 0..900 {
+        done += if limit == 1 { 6e4 } else { 12e4 };
+        let now = start + Duration::from_millis(10 * step);
+        limit = tuner.observe(done as u64, MOST, now);
+        assert!(limit >= 8 || step < 100, "{limit} after step {step}");
+    }
 }
 
 #[test]
