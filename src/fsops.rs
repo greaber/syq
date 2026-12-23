@@ -3882,9 +3882,7 @@ pub(crate) fn look_up_from<T: Sync, R: Send>(
 }
 
 /// `f`, which looks an item up, for each of `items`, in order. When that takes
-/// a while, the metadata pool does the rest. A thread takes on at least as many
-/// as take `LOOKUP_SHARE`, so that few wake for little, unless that is most of
-/// the rest: those before can have been cached.
+/// a while, the metadata pool does the rest.
 pub(crate) fn look_up_each<T: Send, R: Send>(
     items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     f: impl Fn(T) -> R + Sync,
@@ -3907,14 +3905,22 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
         results.extend(items.map(f));
         return results;
     };
-    let each = started.elapsed().as_nanos() / results.len() as u128;
-    let share = (LOOKUP_SHARE.as_nanos() / each.max(1)) as usize;
     use rayon::prelude::*;
     let rest: Vec<T> = items.collect();
-    let share = share.min(rest.len() / 8).max(1);
+    let share = lookup_share(started.elapsed(), results.len(), rest.len());
     let rest = rest.into_par_iter().with_min_len(share);
     pool.install(|| results.par_extend(rest.map(&f)));
     results
+}
+
+/// How many of `left` lookups a thread takes on at least, when the `done`
+/// before them took `spent`: what `LOOKUP_SHARE` is enough for, so that few
+/// wake for little. If the pool starts late, those before were fast and the
+/// last one slow, so the rest is still spread.
+fn lookup_share(spent: Duration, done: usize, left: usize) -> usize {
+    let each = spent.as_nanos() / done as u128;
+    let enough = LOOKUP_SHARE.as_nanos() / each.max(1);
+    (enough as usize).min(left / 8).max(1)
 }
 
 const LOOKUP_SHARE: Duration = Duration::from_micros(200);
