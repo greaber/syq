@@ -1325,6 +1325,90 @@ fn snapshot_pull_reports_links_copies_and_metadata_repairs_separately() {
     assert_eq!(result["bytes_unchanged"], 8);
 }
 
+/// A file that cannot be linked, because it changed or its metadata did,
+/// starts from its older version, and only the blocks that differ are sent.
+#[test]
+fn a_pull_sends_only_what_changed_since_the_snapshot() {
+    const MIB: usize = 1 << 20;
+    let data = prng(6 * MIB + 77, 41);
+    let changed = |at: usize| {
+        let mut older = data.clone();
+        older[at] ^= 1;
+        older
+    };
+    let other = prng(data.len(), 43);
+    // What each snapshot and the destination hold, and how much is sent.
+    type Case<'a> = (&'a str, [Option<&'a [u8]>; 2], Option<&'a [u8]>, usize);
+    let longer = [data.as_slice(), &other[..MIB]].concat();
+    let (early, late) = (changed(9), changed(3 * MIB + 5));
+    let cases: [Case; 9] = [
+        ("no snapshot has it", [None, None], None, data.len()),
+        ("one byte differs", [Some(&late), None], None, MIB),
+        ("only the second has it", [None, Some(&late)], None, MIB),
+        ("the first is empty", [Some(b""), Some(&late)], None, MIB),
+        (
+            "it grew",
+            [Some(&data[..4 * MIB]), None],
+            None,
+            2 * MIB + 77,
+        ),
+        ("it shrank", [Some(&longer), None], None, 0),
+        ("only its mode differs", [Some(&data), None], None, 0),
+        ("all of it differs", [Some(&other), None], None, data.len()),
+        // An existing file is compared itself.
+        ("it exists", [Some(&other), None], Some(&early), MIB),
+    ];
+    for limited in [false, true] {
+        for (case, snapshots, existing, sent) in cases {
+            let tree = Tmp::new();
+            fixture(&tree, "src/item", &data);
+            for (snapshot, older) in ["new", "old"].into_iter().zip(snapshots) {
+                fs::create_dir_all(tree.path(snapshot)).unwrap();
+                if let Some(older) = older {
+                    let name = format!("{snapshot}/item");
+                    fixture(&tree, &name, older);
+                    fs::set_permissions(tree.path(&name), fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+            }
+            if let Some(existing) = existing {
+                fixture(&tree, "dst/item", existing);
+            }
+            let mut pull = ssh_pull_command(&tree, "--link-dest=new");
+            pull.args([
+                "--link-dest=old",
+                "--performance-tuning=comparison-block-size=1M",
+                "--results-fd=1",
+            ]);
+            pull.args(["--copy-metadata=permissions,mtime", "--compare=hash"]);
+            if limited {
+                pull.args(["--resource-limits", "bandwidth=1G"]);
+            }
+            pull.arg("--srcs-in").arg(tree.path("src"));
+            let output = pull.args(["--into", "dst"]).run().unwrap();
+            assert_output_ok(&output);
+            let context = format!("{case}, limited {limited}");
+            assert!(read(&tree.path("dst/item")) == data, "{context}");
+            let mode = tree.path("dst/item").metadata().unwrap().mode();
+            assert_eq!(
+                mode & 0o777,
+                tree.path("src/item").metadata().unwrap().mode() & 0o777
+            );
+            for (snapshot, older) in ["new", "old"].into_iter().zip(snapshots) {
+                if let Some(older) = older {
+                    assert!(read(&tree.path(&format!("{snapshot}/item"))) == older);
+                }
+            }
+            let names = fs::read_dir(tree.path("dst")).unwrap().count();
+            assert_eq!(names, 1, "{context}");
+            let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
+            let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+            assert_eq!(result["bytes_transferred"], sent, "{context}: {result}");
+            assert_eq!(result["bytes_unchanged"], data.len() - sent, "{context}");
+        }
+    }
+}
+
 #[test]
 fn snapshot_pull_coordinates_aliases_between_workers() {
     let tree = Tmp::new();

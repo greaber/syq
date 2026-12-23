@@ -1526,6 +1526,10 @@ impl FsOps {
             input = None;
             final_donor = false;
         }
+        // With `--link-dest`, a snapshot can hold an older version.
+        if input.is_none() && basis_size.unwrap_or(0) == 0 && len > 0 {
+            input = snapshots::older_file(&target).filter(|donor| access.admits(donor));
+        }
         // A donor's bytes go only into a sidecar created for them: an empty
         // one found at the name may have been opened while its mode was
         // wider, as when an earlier attempt created it in the final mode.
@@ -1840,6 +1844,9 @@ impl FsOps {
             }
             if donor.is_none() && allow_final {
                 donor = target.root.open_regular_read(&target.relative).ok();
+            }
+            if donor.is_none() {
+                donor = snapshots::older_file(target);
             }
             let Some(file) = donor else {
                 return Ok(None);

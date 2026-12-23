@@ -2420,11 +2420,18 @@ impl Worker {
 
             // One receiver turn now both observes resumable state and prepares
             // it. When a final-file basis exists, leave an absent sidecar
-            // absent until the content comparison shows a difference.
+            // absent until the content comparison shows a difference, and for an
+            // older version in a snapshot, until it is seeded from that.
+            let from_snapshot = {
+                let jobs = self.sched.jobs.lock().unwrap();
+                self.starts_from_snapshot(&jobs, idx, &jobs[idx])
+            };
             let prepared = self.prepare_file(
                 idx,
                 &job,
-                inplace || !final_is_file || (!reuse_blocks && (!checksum || job.replace)),
+                inplace
+                    || !(final_is_file || from_snapshot)
+                    || (!reuse_blocks && (!checksum || job.replace)),
             )?;
             let inplace_ranges = inplace_diff.map(|diff| diff.ranges);
 
@@ -2442,6 +2449,7 @@ impl Worker {
             // Resume an owned output or a previous invocation's partial,
             // independently of the policy for reusing the final destination.
             if prepared.partial_size.is_some()
+                || from_snapshot
                 || (prepared.has_candidates && !reuse_blocks && (!checksum || !final_is_file))
             {
                 if size == 0 {
@@ -4986,7 +4994,10 @@ impl Worker {
 
 /// What a failed request about snapshot files is reported as.
 const SNAPSHOT_REQUEST: &str = "snapshot basis";
-const UNUSED: SnapshotReply = SnapshotReply::Unused { partials: false };
+const UNUSED: SnapshotReply = SnapshotReply::Unused {
+    partials: false,
+    older: false,
+};
 
 /// Where snapshot directories hold `job`'s file: its path in the copy's
 /// destination, or, for a file copied to an exact name, that name.

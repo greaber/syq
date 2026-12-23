@@ -2030,9 +2030,10 @@ pub(crate) struct SnapshotPlan {
 /// What `TrySnapshots` or `PublishSnapshots` found.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SnapshotReply {
-    /// Nothing to use: the file is copied as usual. With `partials`, earlier
-    /// copies may have left partials of it to resume from or remove.
-    Unused { partials: bool },
+    /// Nothing to link: the file is copied. With `partials`, earlier copies may
+    /// have left partials of it to resume from or remove. With `older`, a
+    /// snapshot has a file of this name whose blocks the copy can reuse.
+    Unused { partials: bool, older: bool },
     /// A same-name file passed every check but its contents: ask again with
     /// the source's hash.
     NeedsHash,

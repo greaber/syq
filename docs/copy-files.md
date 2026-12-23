@@ -267,6 +267,11 @@ modification time and requested metadata match instead of copying it. Add
 hard-linked snapshots as read-only: editing a shared file through either name
 changes both.
 
+From another machine, syq sends only the blocks of a changed file that differ
+from the earlier version, as when it
+[replaces a file](#choose-a-transfer-strategy). It sends files under 1 MiB
+whole.
+
 Relative `--link-dest` directories start at your current working directory.
 Supply up to 20, in the order syq should try them; a missing one stops the
 copy. A matching file whose permissions or other metadata must differ is
