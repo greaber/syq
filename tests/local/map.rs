@@ -280,6 +280,39 @@ fn native_map_wide_directory_keeps_depth_first_order() {
     assert_eq!(dsts, expected);
 }
 
+/// Directories that are read ahead, some too wide to be inspected at once,
+/// print in the order of the walk, one after the contents of another.
+#[test]
+fn native_map_reads_ahead_in_depth_first_order() {
+    let t = Tmp::new();
+    let mut expected = Vec::new();
+    for (parent, count) in [("many", 300), ("wide", 6000)] {
+        expected.push(parent.to_string());
+        for index in 0..count {
+            let name = format!("{parent}/{index:04}");
+            expected.push(name.clone());
+            if index % 9 != 0 {
+                write(&t.path(&format!("src/{name}")), b"");
+                continue;
+            }
+            for below in ["in/a", "z"] {
+                write(&t.path(&format!("src/{name}/{below}")), b"");
+            }
+            // By whole paths, this would sort before what the directory holds.
+            write(&t.path(&format!("src/{name}-")), b"");
+            expected.extend(["/in", "/in/a", "/z", "-"].map(|below| name.clone() + below));
+        }
+    }
+    let dsts = |args: &[&str]| -> Vec<String> {
+        let lines = map_lines(&syq_map_in(&t.path(""), args));
+        lines.iter().map(|line| map_path(line, "dst")).collect()
+    };
+    assert_eq!(dsts(&["--srcs-in", "src"]), expected);
+    let named = expected.iter().map(|path| format!("src/{path}"));
+    let named: Vec<_> = std::iter::once("src".to_string()).chain(named).collect();
+    assert_eq!(dsts(&["src"]), named);
+}
+
 /// An unreadable directory fails the map after the entries before it, with
 /// the error that names the failure. The directory stays searchable so every
 /// platform fails at the same step: macOS needs search permission to open it.
