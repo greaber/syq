@@ -141,6 +141,13 @@ fn a_copy_goes_on_over_tcp_when_udp_fails() {
     for (name, value, tuning, limits, size) in [
         (
             "SYQ_TEST_UDP_CONNECT_FAILS",
+            "unanswered",
+            "request-size=1M",
+            None,
+            8 << 20,
+        ),
+        (
+            "SYQ_TEST_UDP_CONNECT_FAILS",
             "1",
             "request-size=1M",
             None,
@@ -180,6 +187,9 @@ fn a_copy_goes_on_over_tcp_when_udp_fails() {
         assert!(read(&t.path("dst/file")) == data);
         let log = stderr_of(&out);
         assert_eq!(log.matches("over TCP from now on").count(), 1, "{log}");
+        let silent = log.contains("(a new connection got no answer)");
+        assert_eq!(silent, value == "unanswered", "{log}");
+        assert!(!log.contains("incompatible"), "{log}");
         assert_eq!(
             t.path("dropped").exists(),
             name == "SYQ_TEST_DROP_AFTER_REQUEST"

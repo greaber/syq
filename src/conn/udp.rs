@@ -191,6 +191,12 @@ impl UdpRoute {
             return None;
         }
         if client.is_none() {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("SYQ_TEST_UDP_CONNECT_FAILS").is_some_and(|how| how == "unanswered")
+            {
+                // Nobody listens at port 9.
+                route.address.set_port(9);
+            }
             // When UDP goes quiet, TCP shows whether the network is down, which
             // the copy waits out, or lets no more UDP through.
             let addresses = self.addresses.clone();
@@ -392,7 +398,7 @@ impl RemoteSpec {
         role: ConnectionRole,
     ) -> Result<RemoteConn> {
         #[cfg(debug_assertions)]
-        if std::env::var_os("SYQ_TEST_UDP_CONNECT_FAILS").is_some() {
+        if std::env::var_os("SYQ_TEST_UDP_CONNECT_FAILS").is_some_and(|how| how != "unanswered") {
             bail!("injected UDP connection failure");
         }
         let stream = client.connect().context("open a UDP socket")?;

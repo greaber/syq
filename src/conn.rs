@@ -1240,7 +1240,16 @@ impl RemoteConn {
         let stop = self.transport_stop.as_ref();
         let stopped = stop.is_some_and(|stop| stop.upgrade().is_none_or(|s| s.is_aborted()));
         if let Some(udp) = self.udp.as_ref().filter(|_| !stopped) {
-            udp.connection_failed(error);
+            let unanswered = self.data_socket.as_ref().is_some_and(|socket| {
+                matches!(socket, DataSocket::Udp(stream)
+                    if stream.report().counters.packets_received == 0)
+            });
+            if unanswered {
+                // This error would blame a server that speaks another protocol.
+                udp.connection_failed(&anyhow!("a new connection got no answer"));
+            } else {
+                udp.connection_failed(error);
+            }
         }
     }
 
