@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use crate::fsops::{PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, PathBytes, SourceRootBase};
-use crate::rooted::{RelativePath, Root, RootMetadata};
-use crate::scan::ahead::{Contents, Reader, Reading, Wide};
+use crate::rooted::{RelativePath, Root};
+use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading, Wide};
 
 /// A field `--include` adds to `--json` output.
 #[derive(
@@ -466,36 +466,28 @@ struct Walk<'a, W> {
 
 enum Work {
     Entry(Pending),
-    /// A directory to read, its metadata and its depth.
-    Directory(PathBytes, Box<RootMetadata>, u32),
-    /// What is left of a wide directory, and its depth.
-    Wide(Wide, u32),
+    /// A directory to read.
+    Directory(Arc<Directory>),
+    /// What is left of a wide directory.
+    Wide(Box<Wide>),
     Children(Children),
     Unreadable(String),
 }
 
 /// Uninspected siblings left when a streaming limit may stop this directory.
 struct Children {
+    directory: Arc<Directory>,
     /// The directory, while it stays open (`RETAINED_DIRECTORIES`).
-    directory: Option<std::fs::File>,
-    metadata: Box<RootMetadata>,
+    file: Option<Arc<std::fs::File>>,
     path: PathBytes,
     entries: std::vec::IntoIter<crate::rooted::RootDirectoryEntry>,
-    depth: u32,
 }
 
 struct Pending {
     entry: Entry,
-    /// That of a directory to enter.
-    metadata: Option<Box<RootMetadata>>,
+    /// The directory it is, if the walk enters that.
+    directory: Option<Arc<Directory>>,
     depth: u32,
-}
-
-/// The walk's order: a directory's contents follow it, and siblings are in
-/// byte order. No name contains a NUL.
-fn place(path: &[u8]) -> Vec<u8> {
-    let separated = |byte: &u8| if *byte == b'/' { 0 } else { *byte };
-    path.iter().map(separated).collect()
 }
 
 /// List every root on this machine. Output stops at the first error, except
@@ -632,22 +624,27 @@ impl<W: Sink> Walk<'_, W> {
             );
         }
         let reading = Reading {
-            root: selection.root.clone(),
-            base: selection.relative.clone(),
+            bases: vec![(selection.root.clone(), selection.relative.clone())],
             ignore: self.ignore.clone(),
+            report_ignored: false,
             link_targets: self.read_link_targets,
             depth: self.depth,
-            place,
+            order: Order::Nested,
+            hold: None,
         };
         // A walk that may stop early reads only what it comes to.
         let limited = self.matches.streaming_limit().is_some();
         let mut reader = (!limited).then(|| Reader::new(reading.clone()));
-        let mut pending = vec![Work::Directory(Vec::new(), Box::new(metadata), 0)];
+        let start = match &mut reader {
+            Some(reader) => reader.start(b"", metadata),
+            None => reading.start(0, b"", metadata),
+        };
+        let mut pending = vec![Work::Directory(start)];
         self.retained = 0;
         while let Some(work) = pending.pop() {
             let Pending {
                 entry,
-                metadata,
+                directory,
                 depth,
             } = match work {
                 Work::Entry(item) => item,
@@ -655,33 +652,44 @@ impl<W: Sink> Walk<'_, W> {
                     self.report_unreadable(message)?;
                     continue;
                 }
-                Work::Directory(path, metadata, depth) => {
+                Work::Directory(directory) => {
                     if let Some(reader) = &mut reader {
-                        let contents = reader.take(&path, &metadata, depth);
-                        self.push_contents(&selection, &path, contents, depth, &mut pending)?;
+                        let contents = reader.take(&directory);
+                        self.push_contents(
+                            &selection,
+                            &reading,
+                            &directory,
+                            contents,
+                            &mut pending,
+                        )?;
                     } else {
-                        let directory = (path, metadata, depth);
                         self.push_children(&selection, &reading, directory, &mut pending)?;
                     }
                     continue;
                 }
-                Work::Wide(mut wide, depth) => {
+                Work::Wide(mut wide) => {
                     let reader = reader.as_mut().expect("a reader found it");
                     if let Some(contents) = reader.take_part(&mut wide) {
-                        let path = wide.path().to_vec();
-                        pending.push(Work::Wide(wide, depth));
-                        self.push_contents(&selection, &path, contents, depth, &mut pending)?;
+                        let directory = wide.directory().clone();
+                        pending.push(Work::Wide(wide));
+                        self.push_contents(
+                            &selection,
+                            &reading,
+                            &directory,
+                            contents,
+                            &mut pending,
+                        )?;
                     }
                     continue;
                 }
                 Work::Children(mut children) => {
-                    let directory = match children.directory.take() {
-                        Some(directory) => {
+                    let file = match children.file.take() {
+                        Some(file) => {
                             self.retained -= 1;
-                            directory
+                            file
                         }
-                        None => match reading.open(&children.path, &children.metadata) {
-                            Ok(directory) => directory,
+                        None => match reading.open(&children.directory) {
+                            Ok(file) => file,
                             Err(error) => {
                                 self.report_unreadable(format!(
                                     "cannot read directory {}: {error:#}",
@@ -691,7 +699,7 @@ impl<W: Sink> Walk<'_, W> {
                             }
                         },
                     };
-                    self.inspect_children(&selection, &reading, directory, children, &mut pending)?;
+                    self.inspect_children(&selection, &reading, file, children, &mut pending)?;
                     continue;
                 }
             };
@@ -706,41 +714,39 @@ impl<W: Sink> Walk<'_, W> {
                 break;
             }
             self.pace()?;
-            if let Some(metadata) = metadata {
-                pending.push(Work::Directory(entry.path, metadata, depth));
-            }
+            pending.extend(directory.map(Work::Directory));
         }
         Ok(())
     }
 
-    /// Queue what the directory `path` at `depth` holds, in byte order. A
-    /// directory or child that cannot be read is reported and skipped.
+    /// Queue what `directory` holds, in byte order. A directory or child that
+    /// cannot be read is reported and skipped.
     fn push_contents(
         &mut self,
         selection: &Selection,
-        path: &[u8],
+        reading: &Reading,
+        directory: &Directory,
         contents: Contents,
-        depth: u32,
         pending: &mut Vec<Work>,
     ) -> Result<()> {
         let entries = match contents {
             Contents::Listed { entries, .. } => entries,
             Contents::Wide(wide) => {
-                pending.push(Work::Wide(wide, depth));
+                pending.push(Work::Wide(wide));
                 return Ok(());
             }
             Contents::Failed(error) => {
-                return self.skip_directory(selection, path, depth, error);
+                return self.skip_directory(selection, reading, directory, error);
             }
         };
         let start = pending.len();
         pending.reserve(entries.iter().map(Vec::len).sum());
         for found in entries.into_iter().flatten() {
             match found {
-                Ok((entry, metadata)) => pending.push(Work::Entry(Pending {
+                Ok((entry, below)) => pending.push(Work::Entry(Pending {
                     entry,
-                    metadata,
-                    depth: depth + 1,
+                    directory: below,
+                    depth: directory.level() + 1,
                 })),
                 Err((path, error)) => self.report_unreadable(format!(
                     "cannot read {}: {error:#}",
@@ -752,20 +758,20 @@ impl<W: Sink> Walk<'_, W> {
         Ok(())
     }
 
-    /// Report the directory `path` at `depth`, which cannot be read. The walk
-    /// goes on unless that is where it starts.
+    /// Report a directory that cannot be read. The walk goes on unless that
+    /// is where it starts.
     fn skip_directory(
         &mut self,
         selection: &Selection,
-        path: &[u8],
-        depth: u32,
+        reading: &Reading,
+        directory: &Directory,
         error: anyhow::Error,
     ) -> Result<()> {
-        let shown = match join(&selection.display, path) {
+        let shown = match join(&selection.display, &reading.path(directory)) {
             path if path.is_empty() => ".".to_owned(),
             path => display(&path),
         };
-        if depth == 0 {
+        if directory.level() == 0 {
             return Err(error.context(format!("cannot read directory {shown}")));
         }
         self.report_unreadable(format!("cannot read directory {shown}: {error:#}"))
@@ -777,36 +783,38 @@ impl<W: Sink> Walk<'_, W> {
         &mut self,
         selection: &Selection,
         reading: &Reading,
-        (path, metadata, depth): (PathBytes, Box<RootMetadata>, u32),
+        directory: Arc<Directory>,
         pending: &mut Vec<Work>,
     ) -> Result<()> {
-        let listed = reading.open(&path, &metadata).and_then(|directory| {
-            let entries = reading.root.read_open_directory_entries(&directory)?;
-            Ok((directory, entries))
+        let listed = reading.open(&directory).and_then(|file| {
+            let entries = reading
+                .root(&directory)
+                .read_open_directory_entries(&file)?;
+            Ok((file, entries))
         });
-        let (directory, mut entries) = match listed {
+        let (file, mut entries) = match listed {
             Ok(listed) => listed,
-            Err(error) => return self.skip_directory(selection, &path, depth, error),
+            Err(error) => return self.skip_directory(selection, reading, &directory, error),
         };
+        let path = reading.path(&directory);
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         reading.drop_ignored(&path, &mut entries);
         let children = Children {
-            directory: None,
-            metadata,
+            directory,
+            file: None,
             path,
             entries: entries.into_iter(),
-            depth,
         };
-        self.inspect_children(selection, reading, directory, children, pending)
+        self.inspect_children(selection, reading, file, children, pending)
     }
 
-    /// Queue a batch of the children that `children` has left in `directory`,
-    /// and then the rest.
+    /// Queue a batch of what `children` has left in its directory, which is
+    /// open as `file`, and then the rest.
     fn inspect_children(
         &mut self,
         selection: &Selection,
         reading: &Reading,
-        directory: std::fs::File,
+        file: Arc<std::fs::File>,
         mut children: Children,
         pending: &mut Vec<Work>,
     ) -> Result<()> {
@@ -822,10 +830,10 @@ impl<W: Sink> Walk<'_, W> {
         // Inspect a bounded chunk at a time, so a wide directory holds one
         // chunk's results beside its pending entries rather than a second copy.
         for chunk in entries.chunks(crate::scan::FIRST_BATCH) {
-            let place = (&*children.path, children.depth);
-            let inspected = reading.entries(&directory, place, chunk, true);
+            let directory = (&*children.directory, &*children.path);
+            let inspected = reading.entries(&file, directory, chunk, true);
             for (name, inspected) in chunk.iter().zip(inspected) {
-                let (entry, metadata) = match inspected {
+                let (entry, below) = match inspected {
                     Ok(inspected) => inspected,
                     Err((path, error)) => {
                         // The walk may reach its last match before this name.
@@ -841,8 +849,8 @@ impl<W: Sink> Walk<'_, W> {
                 }
                 pending.push(Work::Entry(Pending {
                     entry,
-                    metadata,
-                    depth: children.depth + 1,
+                    directory: below,
+                    depth: children.directory.level() + 1,
                 }));
             }
         }
@@ -860,7 +868,7 @@ impl<W: Sink> Walk<'_, W> {
             });
             if self.retained < *limit {
                 self.retained += 1;
-                children.directory = Some(directory);
+                children.file = Some(file);
             }
             pending.push(Work::Children(children));
         }

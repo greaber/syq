@@ -3238,6 +3238,76 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
     receive_hello(conn, false).unwrap()
 }
 
+/// Scans of named sources of this machine come from what was looked up when
+/// they were queued, unless they are scanned in another way.
+#[test]
+fn queued_named_sources_are_scanned_as_they_were_found() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let paths = ["directory", "file", "other"].map(|name| temporary.path().join(name));
+    std::fs::create_dir(&paths[0]).unwrap();
+    for path in [&paths[0].join("in"), &paths[1], &paths[2]] {
+        std::fs::write(path, b"1").unwrap();
+    }
+    let mut conn = LocalConn::new(&ConnectionRole::Control, Default::default());
+    let paths = [&*paths[0], &*paths[1], &*paths[2]];
+    let request = crate::test_support::register_source_roots(&paths, 0);
+    let Response::SourceRootsRegistered(roots) = conn.call(request).unwrap() else {
+        panic!("the sources were not registered");
+    };
+    let sources: Vec<_> = roots.into_iter().map(|root| root.selection).collect();
+    let scan = |conn: &mut LocalConn, source: &RegisteredPath, ignore: &[String]| {
+        let mut found = Vec::new();
+        let mut sink = |batch: Vec<Entry>| {
+            found.extend(batch.into_iter().map(|entry| (entry.path, entry.size)));
+            Ok(())
+        };
+        let scanned = conn.scan(
+            b"",
+            Some(source),
+            false,
+            ignore,
+            false,
+            &mut sink,
+            &mut |_| Ok(()),
+            &mut |warning| panic!("{warning}"),
+        );
+        scanned.unwrap();
+        found
+    };
+    let queued = || sources.clone();
+    conn.queue_named_scans(queued(), &[]).unwrap();
+    std::fs::write(paths[1], b"changed").unwrap();
+    assert_eq!(scan(&mut conn, &sources[0], &[])[1], (b"in".to_vec(), 1));
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 1)]);
+    // It has been taken, so another scan finds what is there now.
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
+    // Other patterns, and a source that is not next, take a scan of their own.
+    // The queued ones stay.
+    conn.queue_named_scans(vec![sources[1].clone()], &[])
+        .unwrap();
+    std::fs::write(paths[1], b"again").unwrap();
+    assert_eq!(
+        scan(&mut conn, &sources[1], &["x".into()]),
+        [(Vec::new(), 5)]
+    );
+    assert_eq!(scan(&mut conn, &sources[2], &[]), [(Vec::new(), 1)]);
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
+    // A scan that failed leaves nothing to the next.
+    conn.queue_named_scans(queued(), &[]).unwrap();
+    let failed = conn.scan(
+        b"",
+        Some(&sources[0]),
+        false,
+        &[],
+        false,
+        &mut |_| anyhow::bail!("full"),
+        &mut |_| Ok(()),
+        &mut |warning| panic!("{warning}"),
+    );
+    assert!(failed.is_err() && conn.named.is_none());
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 5)]);
+}
+
 #[test]
 fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -3336,13 +3406,18 @@ fn fragmented_metadata_replies_preserve_counts_and_errors() {
 
 #[test]
 fn transfer_setup_returns_the_control_round_trip_once() {
-    for reply in [Response::Configured(Default::default()), Response::Ok] {
+    let policy = crate::hashing::HashPolicy::default();
+    for (configure, reply) in [
+        (
+            Request::ConfigureTransferHashing(policy),
+            Response::Configured(Default::default()),
+        ),
+        (Request::ConfigureTransferHashing(policy), Response::Ok),
+        // A copy with a fixed worker count sends this one.
+        (Request::ConfigureHashing(policy), Response::Ok),
+    ] {
         let mut conn = connection_replaying(&[reply, Response::Ok]);
-        conn.send_expecting_ok(
-            Request::ConfigureTransferHashing(crate::hashing::HashPolicy::default()),
-            "configure",
-        )
-        .unwrap();
+        conn.send_expecting_ok(configure, "configure").unwrap();
         assert!(matches!(
             conn.call(Request::Shutdown).unwrap(),
             Response::Ok
@@ -4066,6 +4141,109 @@ fn ending_worker_setups_ends_a_login_in_progress_and_later_retry_waits() {
     canceller.join().unwrap();
     assert!(started_file.exists(), "the login did not start again");
     assert!(result.is_err_and(|error| error.is::<SetupCancelled>()));
+}
+
+/// sshd penalizes an address whose connections close before they
+/// authenticate, so ending a copy must not kill a login that can still finish.
+#[test]
+fn a_login_under_way_when_the_copy_ends_still_authenticates() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| temporary.path().join(name);
+    // The login finishes only once the copy has ended.
+    crate::test_support::write_executable(
+        &path("ssh"),
+        "#!/bin/sh\ncd \"${0%/*}\"\ntrap 'touch killed; exit 143' TERM\ntouch started\n\
+         until [ -e ended ]; do sleep 0.02; done\ntouch authenticated\n",
+        0o700,
+    );
+    let mut spec = RemoteSpec::local_receiver(true);
+    spec.local_process = false;
+    spec.rsh = vec![path("ssh").to_string_lossy().into_owned()];
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The longest wait, so that a busy machine has time for the login.
+    setups.set_round_trip(std::time::Duration::from_secs(1));
+    setups.set_ended({
+        let ended = ended.clone();
+        move || ended.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let ending = {
+        let (setups, started, marker) = (setups.clone(), path("started"), path("ended"));
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !started.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Every worker that leaves says again that the copy has ended.
+            setups.cancel();
+            setups.cancel();
+            std::fs::write(marker, "").unwrap();
+        })
+    };
+    let result = spec.connect_retried(
+        false,
+        true,
+        ConnectionRole::SourceWorker {
+            roots: Vec::new(),
+            send_budget: None,
+        },
+        false,
+        false,
+        Some(&setups),
+    );
+    ending.join().unwrap();
+    assert!(result.is_err_and(|error| error.is::<SetupCancelled>()));
+    assert!(path("authenticated").exists());
+    assert!(!path("killed").exists());
+}
+
+#[test]
+fn a_copy_waits_for_logins_for_a_time_that_suits_its_link() {
+    let ms = std::time::Duration::from_millis;
+    for (round_trip, patience) in [
+        (ms(0), ms(5000)),
+        (ms(30), ms(5600)),
+        (ms(250), ms(10_000)),
+        (ms(60_000), ms(10_000)),
+    ] {
+        assert_eq!(login_patience(round_trip), patience, "{round_trip:?}");
+    }
+}
+
+/// A copy can end just as a login starts, and a worker can leave its login to
+/// a thread that nothing joins. Closing the setups accounts for both.
+#[test]
+fn closing_a_copys_setups_ends_a_login_left_behind() {
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn_guarded()
+        .unwrap();
+    let pid = child.id();
+    let login = setups.begin().unwrap();
+    let patience = login_patience(std::time::Duration::ZERO);
+    // Even one that takes longer to start than the wait for it is not
+    // forgotten, and gets as much time as any other from then on.
+    let starting = std::thread::spawn(move || {
+        std::thread::sleep(patience + std::time::Duration::from_millis(1500));
+        login.started(pid, false);
+        login
+    });
+    let started = std::time::Instant::now();
+    drop(CloseSetups(setups.clone()));
+    assert!(started.elapsed() >= patience * 2);
+    // Stop watching the process before reaping it.
+    drop(starting.join().unwrap());
+    let status = child.wait().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM)
+    );
+    // A copy that has returned starts no login.
+    assert!(setups
+        .begin()
+        .is_err_and(|error| error.is::<SetupCancelled>()));
 }
 
 #[test]

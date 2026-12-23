@@ -120,6 +120,14 @@ If 8 requests in a row still fail, syq stops; rerun the command once the
 service is back. In an upload or a download, one object that the service can't
 store or read doesn't stop the others by itself, however many parts it has.
 
+On a crowded network, a few requests can get stuck at a small part of the
+others' speed. If the copy would end up waiting for one, syq sends it again. A
+download goes on from about where it was. An upload starts its part over, or
+its file if that takes only one request, so a copy can send up to an eighth
+more data. The service counts it as another request, which some charge for,
+but it isn't one of the retries. This doesn't happen with `--s3-retries 0`, a
+bandwidth limit or a fixed [request count](tuning.md#s3-copies).
+
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more
 from time to time. A fixed [request count](tuning.md#s3-copies) doesn't adapt,
@@ -193,9 +201,10 @@ syq cp --from s3://backups/backup/project notes.txt --into pulled -nv
 ```
 
 To check the whole upload, [`syq diff`](commands/diff.md) with
-`--compare hash` can use a digest stored with an object. Use
-`--compare hash,rehash` to read the current object bytes, which can incur
-download charges.
+`--compare hash` can use a hash stored with an object, and downloads objects
+[without one](integrity-checking.md#comparison), such as most large files. Use
+`--compare hash,rehash` to read the current bytes of every object. Downloads
+can incur charges.
 
 ```sh
 syq diff project --to s3://backups --into backup --compare hash,rehash
@@ -333,10 +342,12 @@ costs and require restoring an archived object first.
 Syq compares objects without downloading them. With `--compare size`, regular
 objects of the same size count as unchanged. With a digest such as
 `--compare hash` (BLAKE3), matching objects need a stored hash of that
-algorithm at both ends. For `--compare sha256`, matching full-object SHA-256
-checksums from the provider also count. Otherwise syq copies the object again,
-or reports an error with `--if-exists=error-if-different`. Server-side copies
-do not support `--hash-or-copy`, payload checks, or expected hashes.
+algorithm at both ends; large files that syq uploaded
+[may have none](integrity-checking.md#comparison). For `--compare sha256`,
+matching full-object SHA-256 checksums from the provider also count. Otherwise
+syq copies the object again, or reports an error with
+`--if-exists=error-if-different`. Server-side copies do not support
+`--hash-or-copy`, payload checks, or expected hashes.
 
 ### Large prefixes
 

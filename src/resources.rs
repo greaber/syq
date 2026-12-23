@@ -34,9 +34,10 @@ impl Descriptors {
     }
 
     fn workers(self, roots: usize, receiver: bool) -> usize {
-        // Source registrations retain parent/object pairs in both registry and
-        // control. Only receivers stage files: source/coordinator processes
-        // should not reserve the receiver's separate quarter-limit allowance.
+        // Source registrations retain parent/object pairs in the registry, and
+        // another for all connections. Only receivers stage files:
+        // source/coordinator processes should not reserve the receiver's
+        // separate quarter-limit allowance.
         // Keep control/scanning headroom in either process.
         let available = self
             .limit
@@ -47,10 +48,9 @@ impl Descriptors {
         // Keep the entire file cache, up to eight transport descriptors (two
         // coordinator connections, or a helper's socket clones), and four for
         // the destination root, held comparison basis and transient opens.
-        // Source parent/object claims are charged separately. These are still
-        // estimates, not reservations or a promise against every EMFILE.
-        let per_worker = (crate::fsops::FD_CACHE_MAX as u64 + 8 + 4)
-            .saturating_add((roots as u64).saturating_mul(2));
+        // These are still estimates, not reservations or a promise against
+        // every EMFILE.
+        let per_worker = crate::fsops::FD_CACHE_MAX as u64 + 8 + 4;
         usize::try_from(available / per_worker)
             .unwrap_or(usize::MAX)
             .max(1)
@@ -180,7 +180,7 @@ mod tests {
                 open: 12
             }
             .receiver_workers(1),
-            11
+            12
         );
         assert!(
             Descriptors {

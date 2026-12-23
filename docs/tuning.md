@@ -79,9 +79,10 @@ each service. Use `--resource-limits s3-requests=N` for a single ceiling
 across both.
 
 Fixed counts can leave slots idle. Automatic counts can drop when memory
-or open files are scarce, or when a service throttles requests (HTTP 429
-or 503). On Linux, leave both `s3-objects` and `s3-requests` automatic
-if you want syq to reduce simultaneous uploads when memory is low.
+or open files are scarce, when a service throttles requests (HTTP 429 or
+503), or when requests [get stuck](object-storage.md#retries). On Linux,
+leave both `s3-objects` and `s3-requests` automatic if you want syq to
+reduce simultaneous uploads when memory is low.
 
 Larger parts take fewer requests. Smaller ones let one object use more
 requests at once and reduce how much data a failed request has to resend.
@@ -129,21 +130,35 @@ Filesystem listings have no tuning keys.
 
 Syq can use [tuning history](#inspect-tuning-history) from similar
 filesystem copies to choose a starting worker count. It usually keeps
-adjusting during the copy. When syq reserves two shares for a single SSH
-update, it leaves that copy out of future recommendations. It keeps both
-workers active on downloads and can adjust the count on uploads.
+adjusting during the copy. History can make a copy on the same machine
+start with more workers than usual. If that copy starts out far slower than
+the earlier one, with less than about a quarter of its files and of its
+bytes per second, syq drops the count and looks for a new one.
+
+When syq reserves two shares for a single SSH update, it leaves that copy
+out of future recommendations. It keeps both workers active on downloads
+and can adjust the count on uploads.
 
 `--resource-limits workers=N` caps the count, while
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
 history off, set `SYQ_TUNING_CACHE` to an empty value.
 
-When data travels over SSH, several workers can share a login during one
-copy. On a high-latency connection, automatic tuning can use one login
-for a small update in either direction and start fewer workers when only
-a few files need copying. The workers still compare and transfer files
-in parallel. If the server limits channels per login, OpenSSH may report
-refused sessions and open separate logins. This can make the copy slightly
-slower.
+With automatic tuning, a small copy between this machine and a server
+usually opens no further connections. One worker copies the files over the
+connection that planned the copy, and `--stats` reports no data connections.
+Small means up to 128 files, of which up to 16 replace existing ones, with a
+few hundred KiB of data at most and less when data would travel over TCP. On
+Linux, copies from or to a network filesystem keep their workers, since each
+file can take a while there.
+
+When a larger copy's data travels over SSH, several workers can share a login
+during the copy. Those of a small update usually do, in either direction, and fewer
+start when only a few files need copying. On a local network, automatic
+tuning usually also uses one login for an update below 24 MiB. The
+workers still compare and transfer files in parallel. If the server limits
+channels per login, OpenSSH may report refused sessions and open separate
+logins. This can make the copy slightly slower. Over a connection that
+persistence keeps open, each worker logs in separately.
 
 On high-latency connections, automatic tuning can also split the upload
 of a new file among up to three workers. One of them uses the channel

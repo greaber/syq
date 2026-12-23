@@ -13,9 +13,10 @@ using ufw, an administrator can allow a trusted client:
 sudo ufw allow from <trusted-client-address> to any port 47600:47699 proto tcp
 ```
 
-Allow the range in any cloud firewall too. When TCP is blocked, copies fall
-back to SSH and say so; `syq cp -vv` shows which one a copy used. On Linux,
-syq also uses IP over InfiniBand (IPoIB) addresses.
+Allow the range in any cloud firewall too. When TCP is blocked, copies that
+would use it fall back to SSH and say so. Very small ones usually need no TCP.
+`syq cp -vv` shows which one a copy used. On Linux, syq also uses IP over
+InfiniBand (IPoIB) addresses.
 
 ### Tailscale
 
@@ -55,6 +56,12 @@ If BBR is missing, see the
 - OpenSSH's [`MaxStartups`](https://man.openbsd.org/sshd_config#MaxStartups)
   limit drops some logins when many start at once, which slows the start of a
   copy with many workers while syq retries them.
+- OpenSSH 9.8 and later refuse new connections for a while from an address
+  whose logins often fail or close early
+  ([`PerSourcePenalties`](https://man.openbsd.org/sshd_config#PerSourcePenalties)).
+  When a copy ends, syq gives logins it no longer needs up to ten seconds to
+  finish so that they do not count. Pressing Ctrl-C while a copy is still
+  logging in can count.
 - An XFS filesystem with few allocation groups (`agcount` in the
   [`mkfs.xfs` manual](https://man7.org/linux/man-pages/man8/mkfs.xfs.8.html))
   can slow copies that write many files at once.

@@ -417,6 +417,9 @@ def _known():
          {"files": 4000, "crowd": [8, 0.35], "new": True}),
         ("crowded-short-new", "Slows down sharply when crowded, new destination",
          {"files": 2000, "request_ms": 15, "crowd": [16, 0.6], "new": True}),
+        # Too few files to find out that the first few workers were enough.
+        ("crowded-few-new", "Easily crowded, 500 files, new destination",
+         {"files": 500, "crowd": [4, 0.5], "new": True}),
         # Storage that changes during the copy.
         ("pause", "Short pause", far | {"change": pause}),
         ("long-pause", "Long pause", far | {"change": pause | {"for_s": 5}}),

@@ -1189,6 +1189,41 @@ pub(crate) fn registered_source_worker(
     (worker, selections, control)
 }
 
+/// The connections of a process share the sources that the first one opened,
+/// until the session closes. One that is to have others opens its own.
+#[test]
+fn connections_share_opened_sources_while_the_session_is_open() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let (directory, file) = (temporary.path().join("d"), temporary.path().join("f"));
+    fs::create_dir(&directory).unwrap();
+    fs::write(&file, b"data").unwrap();
+    let session = DescriptorSessionSlot::default();
+    let mut control = FsOps::with_descriptor_session(session.clone());
+    let request = crate::test_support::register_source_roots(&[&directory, &file], 0);
+    let Response::SourceRootsRegistered(roots) = control.handle(&request) else {
+        panic!("the sources were not registered");
+    };
+    let connect = |roots: &[RegisteredSourceRoot]| {
+        let mut worker = FsOps::with_descriptor_session(session.clone());
+        worker.initialize_sources(roots).map(|()| worker)
+    };
+    let worker = connect(&roots).unwrap();
+    assert!(Arc::ptr_eq(&worker.source_roots, &control.source_roots));
+    // A source is shared only as what it was registered as.
+    let mut different = roots.clone();
+    different[1].expected_leaf.as_mut().unwrap().ino ^= 1;
+    assert!(connect(&different).is_err());
+    assert!(connect(&roots).is_ok());
+    // Other sources are opened, and are the ones shared from then on.
+    let other = connect(&roots[1..]).unwrap();
+    assert!(!Arc::ptr_eq(&other.source_roots, &control.source_roots));
+    assert_eq!(other.source_roots.len(), 1);
+    session.close();
+    assert!(connect(&roots[1..]).is_err());
+    // Those that have them keep them.
+    assert!(worker.scan_registered_file(&roots[1].selection).is_ok());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_receiver_refuses_inplace_copy_without_touching_files() {
@@ -1932,6 +1967,12 @@ fn shared_ancestry_matches_masters_pairwise_check() {
     let _bind = BindMount::new(&root.join("src"), &bound);
     let mounted = _bind.is_some();
     suffixes.extend(["a/bound", "a/bound/x", "a/bound/x/new"]);
+    // One can also be named by its second place, whose parents are others.
+    sources.push((bound.clone(), true));
+    if mounted {
+        sources.push((bound.join("x"), true));
+        sources.push((bound.join("x/y"), true));
+    }
 
     let session = DescriptorSessionSlot::default();
     let tickets: Vec<_> = sources
@@ -6779,6 +6820,40 @@ fn destination_worker_claims_copy_sources_from_the_foreign_session() {
     );
 }
 
+/// What a receiver claimed for one copy worker serves the others, but no
+/// connection that may only have sources of the receiver's own session, and
+/// nobody once that session is closed.
+#[cfg(target_os = "linux")]
+#[test]
+fn foreign_sources_are_shared_among_copy_workers_only() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let source_session = DescriptorSessionSlot::default();
+    let mut source_control = FsOps::with_descriptor_session(source_session.clone());
+    let request = crate::test_support::register_source_roots(&[temporary.path()], 1);
+    let Response::SourceRootsRegistered(roots) = source_control.handle(&request) else {
+        panic!("the source was not registered");
+    };
+    let session = DescriptorSessionSlot::default();
+    let root = File::open(temporary.path()).unwrap();
+    session.register(root).unwrap();
+    let connect = || {
+        let mut worker = FsOps::with_descriptor_session(session.clone());
+        worker.destination_root = Some(Arc::new(Root::open(temporary.path()).unwrap()));
+        worker.initialize_copy_sources(&roots).map(|()| worker)
+    };
+    let [first, second] = [(); 2].map(|()| connect().unwrap().source_roots);
+    assert!(Arc::ptr_eq(&first, &second));
+    let mut reader = FsOps::with_descriptor_session(session.clone());
+    assert!(reader.initialize_sources(&roots).is_err());
+    session.close();
+    let kept = || session.sources.0.lock().unwrap().is_some();
+    assert!(!kept());
+    let late = connect().unwrap().source_roots;
+    assert!(!Arc::ptr_eq(&first, &late) && !kept());
+    source_session.close();
+    assert!(connect().is_err());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn copy_worker_claims_every_named_source_over_one_broker_connection() {
@@ -7466,10 +7541,135 @@ fn short_destination_batches_run_in_parallel_only_on_a_network_filesystem() {
         .unwrap()
         .assume_network_file_system_for_test();
     assert_eq!(minimum(&mut network, 3), 2);
-    // A long batch runs in parallel anyway.
+    // A long batch runs in parallel anyway, but only there from the start.
     assert_eq!(minimum(&mut ops, 40), PAR_MIN);
-    assert_eq!(minimum(&mut network, 40), PAR_MIN);
+    assert_eq!(minimum(&mut network, 40), 2);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_metadata_pool_starts_only_for_what_takes_a_while() {
+    let start = POOL_START;
+    let starts = |spent, done, left| starts_pool(Duration::ZERO, spent, done, left);
+    // The first ones show that the rest take as long as starting it.
+    assert!(starts(start / 100, 10, 1000));
+    assert!(!starts(start / 100, 10, 999));
+    assert!(!starts(start / 100, 7, 4096));
+    // One that takes a while is enough, but not a wait before it.
+    assert!(starts(start / 4, 1, 4));
+    assert!(!starts(start / 4, 1, 3));
+    assert!(!starts(start, 1, 1));
+    assert!(!starts(start, 0, 4096));
+    // Many short batches come to as much as a long one, but the pool does not
+    // help with one that takes no time.
+    assert!(starts_pool(start / 2, start / 100, 10, 500));
+    assert!(!starts_pool(start / 2, start / 100, 10, 499));
+    assert!(starts_pool(start, start / 100, 10, 250));
+    assert!(!starts_pool(start, start / 100, 10, 249));
+    // Where the first ones took no time and the rest do, it starts after as
+    // long as starting it takes.
+    for (cached, slow, each) in [(800, 200, 100), (160, 32, 500), (28, 4, 6000)] {
+        let each = Duration::from_micros(each);
+        let spent = |done: u32| {
+            Duration::from_micros(done.min(cached).into()) + each * done.saturating_sub(cached)
+        };
+        let all = cached + slow;
+        let alone =
+            (0..all).find(|&done| starts(spent(done), done as usize, (all - done) as usize));
+        let alone = alone.expect("the pool starts");
+        assert!(alone > cached && spent(alone) < start + each, "{alone}");
+    }
+    // The calling thread does the first ones, each once and in order, and
+    // leaves the rest.
+    let items: Vec<usize> = (0..100).collect();
+    for most in [0, 1, 40, 99, 100, 101] {
+        let mut calls = 0;
+        let count = |&item: &usize| {
+            calls += 1;
+            (item, calls)
+        };
+        let (done, rest) = map_until(|done, left| done == most && left > 0, &items, count);
+        let here = most.min(items.len());
+        assert!(done.into_iter().eq((0..here).map(|item| (item, item + 1))));
+        assert_eq!(rest, &items[here..]);
+    }
+}
+
+/// The calling thread and then the pool look a slow batch up, each item once
+/// and in order.
+#[test]
+fn a_slow_batch_goes_from_the_calling_thread_to_the_pool() {
+    const CHILD_ENV: &str = "SYQ_TEST_COLD_METADATA_POOL_CHILD";
+    const TEST_NAME: &str = "fsops::tests::a_slow_batch_goes_from_the_calling_thread_to_the_pool";
+    // Other tests of this process may start the pool.
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .status_guarded()
+            .unwrap();
+        assert!(status.success(), "cold metadata pool subprocess failed");
+        return;
+    }
+    let items: Vec<usize> = (0..100).collect();
+    let caller = std::thread::current().id();
+    // Without the pool, threads of its own take over from the caller.
+    let found = look_up_scoped(&items, |&item| {
+        std::thread::sleep(POOL_START / 6);
+        (item, std::thread::current().id())
+    });
+    assert!(found.iter().map(|(item, _)| item).eq(&items));
+    assert!((1..=2).contains(&found.iter().filter(|(_, thread)| *thread == caller).count()));
+    assert!(METADATA_POOL.get().is_none());
+    let found = look_up_from(PAR_MIN, &items, |&item| {
+        std::thread::sleep(POOL_START / 6);
+        (item, std::thread::current().id())
+    });
+    assert!(found.iter().map(|(item, _)| item).eq(&items));
+    let alone = found.iter().take_while(|(_, thread)| *thread == caller);
+    let alone = alone.count();
+    assert!((1..=2).contains(&alone), "{alone}");
+    assert!(found[alone..].iter().all(|(_, thread)| *thread != caller));
+    // Once it runs, even lookups that take no time go there.
+    let found = look_up_from(PAR_MIN, &items, |_| std::thread::current().id());
+    assert!(!found.contains(&caller));
+}
+
+#[test]
+fn threads_share_lookups_by_how_long_they_took() {
+    for (micros, done, left, share) in [
+        (24, 8, 992, 66),
+        (800, 8, 992, 2),
+        (4_000, 8, 992, 1),
+        // Slow only after many fast ones.
+        (2_100, 901, 99, 12),
+        (2_100, 95, 5, 1),
+        (0, 1, 1, 1),
+    ] {
+        let spent = Duration::from_micros(micros);
+        assert_eq!(lookup_share(spent, done, left), share, "{micros} {done}");
+    }
+}
+
+#[test]
+fn lookups_keep_their_order_and_go_to_the_pool_once_they_take_a_while() {
+    let caller = std::thread::current().id();
+    for slow in [false, true] {
+        let found = look_up_each(0..100, |item: usize| {
+            if slow {
+                std::thread::sleep(POOL_START / 4);
+            }
+            (item, std::thread::current().id())
+        });
+        assert!(found.iter().map(|(item, _)| *item).eq(0..100));
+        let alone = found.iter().filter(|(_, thread)| *thread == caller).count();
+        if slow {
+            assert!(alone < 4, "{alone}");
+        }
+    }
+    // One, or none, stays here.
+    assert_eq!(look_up_each([7], |item| item), [7]);
+    assert!(look_up_each([0; 0], |item| item).is_empty());
 }
 
 #[test]
@@ -7681,6 +7881,7 @@ fn inode_metadata_reads_share_the_pool_in_request_order() {
 
 #[test]
 fn read_sources_are_rechecked_on_the_reading_thread() {
+    metadata_pool().expect("the metadata pool starts");
     let temporary = crate::test_support::tempdir().unwrap();
     let count = 2 * PAR_MIN;
     for index in 0..count {
@@ -8353,7 +8554,7 @@ fn source_descriptor_budget_accounts_for_registry_control_and_workers() {
     assert_eq!(SOURCE_SHARED_WORKER_FD_RESERVE, 16 + 5 + 1);
     assert_eq!(
         source_descriptor_requirement(7, 4, 3, 2).unwrap(),
-        7 + SOURCE_FD_RESERVE + 2 * 4 * 5 + SOURCE_SHARED_WORKER_FD_RESERVE * 3 + 3 * 2
+        7 + SOURCE_FD_RESERVE + 2 * 4 * 2 + SOURCE_SHARED_WORKER_FD_RESERVE * 3 + 3 * 2
     );
     assert!(source_descriptor_requirement(0, usize::MAX, usize::MAX, usize::MAX).is_err());
 }
@@ -11462,4 +11663,38 @@ fn owner_and_group_results_distinguish_success_denial_and_required_fields() {
             kept: 0
         }
     );
+}
+
+#[test]
+fn no_destination_is_anchored_after_its_directory_could_not_be_created() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let destination = tree.path().join("destination");
+    let path = destination.as_os_str().as_bytes().to_vec();
+    let mut ops = FsOps::new();
+    let checked = ops.handle(&Request::CheckOperatorDirectory {
+        path: path.clone(),
+        allow_missing: true,
+        symlink_policy: OperatorSymlinkPolicy::Refuse,
+        require_search: false,
+    });
+    assert!(
+        matches!(checked, Response::DirectorySelection(None)),
+        "{checked:?}"
+    );
+    // Another process takes the name before the directory is created.
+    fs::write(&destination, b"file").unwrap();
+    let created = ops.handle(&Request::CreateOperatorDirectory {
+        mode: 0o777,
+        require_absent: false,
+    });
+    assert!(matches!(created, Response::EndpointError(_)), "{created:?}");
+    let anchored = ops.handle(&Request::AnchorDestination {
+        expected: None,
+        request_prefix: path,
+    });
+    assert!(
+        matches!(anchored, Response::EndpointError(_) | Response::Err(_)),
+        "{anchored:?}"
+    );
+    assert!(ops.destination_root.is_none());
 }

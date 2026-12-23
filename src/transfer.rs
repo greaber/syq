@@ -73,6 +73,12 @@ const STARTUP_BATCH_FILES: usize = 128;
 /// on a 50 ms SSHFS mount took 34 s from an automatic start at one worker and
 /// 12 s from sixteen.
 const NETWORK_STARTUP_BATCH_FILES: usize = 8;
+/// Workers for new small files on this machine once their first reads prove
+/// slow, where the file count alone started fewer. Fast storage finishes a
+/// tree that small first. More than this helps a distant mount further, but
+/// storage that slows down when crowded can then take several times as long,
+/// and the tuner has little left of such a copy to find out in.
+const SLOW_FIRST_COPY_WORKERS: usize = 16;
 // Let small scans finish before choosing their bounded worker count.
 const STREAMING_START_FILES: usize = 4 * STARTUP_BATCH_FILES;
 // Source requests carry both display paths and registered references. Leave
@@ -96,6 +102,10 @@ fn source_request_len(path: usize, source: usize) -> usize {
     path.saturating_add(source).saturating_add(64)
 }
 const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
+
+/// Named sources of this machine that are looked up, and begun to be scanned,
+/// together. The entry of each is held until its turn.
+const MAX_NAMED_SCANS: usize = 1024;
 
 // Group whole files up to this payload. A larger file travels alone.
 const FAST_GROUP_BYTES: u64 = 1 << 20;
@@ -222,10 +232,73 @@ fn planned_ssh_channels(workers: usize, bytes: u64, step: u64) -> usize {
     limit - independent.min(limit.saturating_sub(2) as u64) as usize
 }
 
+/// An automatic update on a local network shares one login below this size,
+/// if its plan is complete before its workers start. This is where the first
+/// separate login of any plan can come (`planned_ssh_channels`): with only
+/// some of the workers on the shared login, updates took up to 43% longer
+/// than with none.
+const NEARBY_UPDATE_BYTES: u64 = 24 << 20;
+
+/// An update this small shares one login on any link and with any options.
+const SMALL_UPDATE_BYTES: u64 = 512 << 10;
+
+/// The most that one worker copies over the control connection instead of
+/// opening a session of its own, which takes three round trips and starts
+/// processes on both machines.
+const CONTROL_COPY_FILES: usize = STARTUP_BATCH_FILES;
+
+/// The most of them that can replace files. New small files would have had
+/// one worker anyway, but these up to eight, which matters once each file
+/// waits for storage.
+const CONTROL_COPY_REPLACEMENTS: usize = 2 * tune::START_SSH;
+
+/// How much file data that worker may copy. A new TCP stream takes several
+/// round trips to carry more, and at some size other workers save as many.
+/// Measured at 60 ms, that was at about 512 KiB sent over the shared login,
+/// more than that received over it, and 32 KiB over TCP, where each worker
+/// has a stream of its own.
+fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
+    match (tcp, download) {
+        (true, _) => 32 << 10,
+        (false, true) => SMALL_UPDATE_BYTES,
+        (false, false) => SMALL_UPDATE_BYTES / 2,
+    }
+}
+
+/// Whether one worker on the control connection suits these jobs, each small
+/// enough for a batch (`batch_limit`).
+fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, bytes: u64) -> bool {
+    // Look at each only where there are few.
+    jobs.len() <= CONTROL_COPY_FILES
+        && jobs.planned_size().1 <= bytes
+        && (0..jobs.len()).all(|idx| jobs[idx].entry.size <= batch_limit)
+        && (0..jobs.len())
+            .filter(|&idx| jobs.destination(idx).is_some())
+            .count()
+            <= CONTROL_COPY_REPLACEMENTS
+}
+
+/// Whether a source's filesystem may be a network one, where each file takes a
+/// while and several workers save time: with 5 ms for each operation, one
+/// took 18 s to update 128 files and eight 7 s. FUSE and some NFS mounts
+/// cannot be identified at all.
+fn may_be_network(filesystem: Option<&FilesystemHint>) -> bool {
+    filesystem.is_none_or(|filesystem| filesystem.network)
+}
+
 // One already-open control channel and the two ordinary startup channels.
 // Keep the tuner from opening more logins for their short pipeline refills.
 const SHARED_UPLOAD_WORKERS: usize = 3;
 const CONTROL_WORKER: usize = 1; // Worker zero can already be connecting.
+
+/// A control connection a worker uses for file data after planning. The
+/// worker must put it back before finalization runs.
+struct LentControl {
+    worker: usize,
+    /// Whether it reaches the source instead of the destination.
+    source: bool,
+    conn: Mutex<Option<Box<dyn Conn>>>,
+}
 
 /// An automatic SSH plan can anticipate data in directories that the
 /// receiver is still creating. Workers can also take newly queued files
@@ -236,9 +309,9 @@ struct SshChannels {
     // streamed patch. Remember the choice after the ranges are claimed,
     // so a repeated preparation still stages the file privately.
     split_new_upload: AtomicBool,
-    /// Set only after planning. Only CONTROL_WORKER may take the connection,
-    /// and must put it back before its slot can be reused or finalization runs.
-    upload_control: std::sync::OnceLock<Mutex<Option<Box<dyn Conn>>>>,
+    /// Set only after planning: CONTROL_WORKER's for a single large upload,
+    /// or worker zero's for a small copy without other workers.
+    lent_control: std::sync::OnceLock<LentControl>,
     /// Prepare confirmed a whole upload. Only then is the third channel
     /// optional. A resumed copy keeps ordinary worker admission.
     whole_upload: AtomicBool,
@@ -265,34 +338,55 @@ struct SshChannels {
 }
 
 impl SshChannels {
+    /// Whether an update names little enough besides file contents to share
+    /// one login.
     fn can_share_update(
         &self,
-        workers: usize,
         files: usize,
-        bytes: u64,
         remote_roots: usize,
         metadata: crate::inode_metadata::Selection,
     ) -> bool {
-        // The first two workers already share. Opening more logins can
-        // take longer than a small update, but shared channels compete
-        // for one TCP receive window. Bound both data and path counts,
-        // even for multiple sources whose plans never start streaming.
-        // ACLs and xattrs can outweigh the file contents.
-        workers > 2
-            // Short plans can start one worker per file. For larger
-            // updates keep the learned count, even if it exceeds eight.
-            && (files >= workers || (2..tune::START_SSH).contains(&files))
-            && files < STREAMING_START_FILES
+        // Shared channels compete for one TCP receive window. Bound the
+        // path counts, even for multiple sources whose plans never start
+        // streaming. ACLs and xattrs can outweigh the file contents on a
+        // delayed link.
+        files < STREAMING_START_FILES
             // Each download worker receives every registered source root,
             // even for unchanged files. Keep that list to one startup batch.
             && remote_roots <= STARTUP_BATCH_FILES
-            && bytes <= 512 << 10
-            && !metadata.acls
-            && !metadata.xattrs
-            && self
-                .setup
-                .get()
-                .is_some_and(|&time| time >= std::time::Duration::from_millis(30))
+            && (self.nearby() || !(metadata.acls || metadata.xattrs))
+    }
+
+    /// How many of `workers` a small update starts. None of its files is
+    /// large enough to split, so no more than one for each. `share` says
+    /// whether they can use the copy's login, as eight at most do.
+    fn small_update_workers(
+        &self,
+        workers: usize,
+        files: usize,
+        share: bool,
+        automatic: bool,
+    ) -> usize {
+        if share && automatic {
+            workers.min(files).min(tune::START_SSH)
+        } else if !share && automatic && self.nearby() {
+            // Even the first worker logs in, as when a kept-open connection
+            // carries only the control session. The update would end with
+            // its other logins under way, and then wait for them.
+            1
+        } else {
+            workers.min(files)
+        }
+    }
+
+    /// On a link this short one connection moves an update about as soon as
+    /// several could. Packet loss costs one connection more the longer the
+    /// link is: with one in 200 lost, 28 MiB on one login took 15% longer at
+    /// 1 ms, 70% longer at 4 ms and four times as long at 20 ms.
+    fn nearby(&self) -> bool {
+        self.setup
+            .get()
+            .is_some_and(|&time| time < std::time::Duration::from_millis(2))
     }
 
     fn delayed(&self) -> bool {
@@ -315,8 +409,22 @@ impl SshChannels {
             && !capacity.compact(SHARED_UPLOAD_WORKERS, SHARED_UPLOAD_WORKERS - 1)
     }
 
-    fn worker_control(&self, id: usize) -> Option<&Mutex<Option<Box<dyn Conn>>>> {
-        self.upload_control.get().filter(|_| id == CONTROL_WORKER)
+    fn worker_control(&self, id: usize) -> Option<&LentControl> {
+        self.lent_control.get().filter(|lent| lent.worker == id)
+    }
+
+    /// Whether a single upload uses the control beside ordinary workers.
+    fn shares_upload_control(&self) -> bool {
+        self.worker_control(CONTROL_WORKER).is_some()
+    }
+
+    fn lend_control(&self, worker: usize, source: bool, control: Box<dyn Conn>) {
+        let lent = LentControl {
+            worker,
+            source,
+            conn: Mutex::new(Some(control)),
+        };
+        assert!(self.lent_control.set(lent).is_ok(), "one plan lends it");
     }
 
     fn plan_upload(&self, workers: usize, capacity: crate::resources::Capacity) {
@@ -774,7 +882,7 @@ impl Opts {
         if workers > 1
             && !self.src_remote
             && size <= MAX_PATCH_FILE_BYTES
-            && (self.ssh_channels.upload_control.get().is_some() || self.ssh_channels.delayed())
+            && (self.ssh_channels.shares_upload_control() || self.ssh_channels.delayed())
         {
             self.ssh_channels.split_new_upload.store(true, Relaxed);
         }
@@ -2355,12 +2463,7 @@ fn attempt_small_copy(
     }
     print_benchmark_observations(opts);
     if args.stats && !args.quiet {
-        print_statistics(
-            opts,
-            progress,
-            "none (small files sent on the control connection)",
-            "\n  tcp statistics: unavailable (data used the control connection)",
-        );
+        print_statistics(opts, progress, COPIED_ON_CONTROL, NO_DATA_CONNECTION);
     }
     if let Some(results) = progress.results_writer() {
         results.emit_result(&terminal);
@@ -2405,6 +2508,11 @@ fn print_timings(args: &Args, progress: &Progress) {
         );
     }
 }
+
+/// How statistics describe a copy without data workers.
+const COPIED_ON_CONTROL: &str = "none (small files sent on the control connection)";
+const NO_DATA_CONNECTION: &str =
+    "\n  tcp statistics: unavailable (data used the control connection)";
 
 /// The `--stats` block after the summary line: the counters that line
 /// renders, plus how the data travelled. `connections` and `tcp_stats` come
@@ -3873,6 +3981,7 @@ fn run_transfer(
     let opts = Arc::new(opts);
     let sched = Arc::new(Sched::new(block, opts.tuning.split_min_size(block)));
     sched.watch_worker_setups();
+    let _close_setups = crate::conn::CloseSetups(sched.worker_setups().clone());
 
     // Workers connect on their own threads once the control connections are
     // up: everything waits on those, so they must never compete with worker
@@ -3954,7 +4063,7 @@ fn run_transfer(
             let extra_upload_channel =
                 id == SHARED_UPLOAD_WORKERS - 1 && opts.ssh_channels.whole_upload.load(Relaxed);
             let shared_upload = extra_upload_channel
-                || (id <= CONTROL_WORKER && opts.ssh_channels.upload_control.get().is_some());
+                || (id <= CONTROL_WORKER && opts.ssh_channels.shares_upload_control());
             let startup = shared_upload || reuse_startup_ssh(id, autotune);
             let admission = gate.clone();
             let failed_schedule = sched.clone();
@@ -3970,6 +4079,11 @@ fn run_transfer(
             let work = move || -> Result<()> {
                 if connect_after_file_plan.load(Relaxed) && !sched.wait_for_anticipated_file_work()
                 {
+                    gate.mark_absent(id);
+                    return Ok(());
+                }
+                // A small copy uses one worker, on the control connection.
+                if id > 0 && opts.ssh_channels.worker_control(0).is_some() {
                     gate.mark_absent(id);
                     return Ok(());
                 }
@@ -4028,8 +4142,13 @@ fn run_transfer(
                     // On reconnect the copy may already need separate logins.
                     let reuse_control = allow_planned_sharing
                         && (startup || opts.ssh_channels.share_at_start(id, &progress));
-                    let conns = connector.source(reuse_control).and_then(|src| {
-                        if control.is_some() {
+                    let src = if control.is_some_and(|lent| lent.source) {
+                        Ok(None)
+                    } else {
+                        connector.source(reuse_control).map(Some)
+                    };
+                    let conns = src.and_then(|src| {
+                        if control.is_some_and(|lent| !lent.source) {
                             return Ok((src, None));
                         }
                         if extra_upload_channel && setup.is_some() {
@@ -4078,7 +4197,7 @@ fn run_transfer(
                         }
                         _ => conns,
                     };
-                    let (mut src, dst) = match conns {
+                    let (src, dst) = match conns {
                         Ok((_, None)) if control.is_none() => {
                             // The server refused the extra channel. Do not retry
                             // a login or fail a copy that has two senders.
@@ -4143,19 +4262,28 @@ fn run_transfer(
                             continue;
                         }
                     };
-                    connector.configure_source(&mut *src)?;
+                    // The control has already been configured, and has been
+                    // used to scan the source or inspect the destination.
+                    let take_control = || {
+                        control
+                            .expect("control worker")
+                            .conn
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .context("control connection already in use")
+                    };
+                    let src = if let Some(mut src) = src {
+                        connector.configure_source(&mut *src)?;
+                        src
+                    } else {
+                        take_control()?
+                    };
                     let dst = if let Some(mut dst) = dst {
                         connector.configure_destination(&mut *dst)?;
                         dst
                     } else {
-                        // This control has already been configured, anchored
-                        // and used to inspect the destination.
-                        control
-                            .expect("control worker")
-                            .lock()
-                            .unwrap()
-                            .take()
-                            .context("destination control already in use")?
+                        take_control()?
                     };
                     let fast_batch_files = opts.tuning.batch_files.unwrap_or(FAST_BATCH_FILES);
                     let transport_paced = (opts.src_remote || opts.dst_remote)
@@ -4213,6 +4341,7 @@ fn run_transfer(
                         own_login,
                         leaving_shared_login: false,
                         allowance_share: None,
+                        lent: control.map(|lent| lent.source),
                     };
                     #[cfg(debug_assertions)]
                     crate::fsops::record_test_event(
@@ -4237,11 +4366,20 @@ fn run_transfer(
                         if let Err(error) = result {
                             sched.abort();
                             gate.mark_failed(id);
-                            return Err(error.context("SSH upload on destination control"));
+                            return Err(error.context(if id == CONTROL_WORKER {
+                                "SSH upload on destination control"
+                            } else {
+                                "copy on the control connection"
+                            }));
                         }
-                        *control.lock().unwrap() = Some(worker.dst);
+                        let (lent, mut own) = if control.source {
+                            (worker.src, worker.dst)
+                        } else {
+                            (worker.dst, worker.src)
+                        };
+                        *control.conn.lock().unwrap() = Some(lent);
                         gate.mark_absent(id);
-                        worker.src.detach();
+                        own.detach();
                         return Ok(());
                     }
                     let invalid_range = result
@@ -4349,6 +4487,8 @@ fn run_transfer(
     };
     let tuner: Mutex<Option<std::thread::JoinHandle<tune::Policy>>> = Mutex::new(None);
     let reserved_ssh_update = std::cell::Cell::new(false);
+    // What an earlier copy taught, for the tuner that `spawn_workers` starts.
+    let remembered = std::cell::OnceCell::new();
     let spawn_workers = |initial: usize,
                          refine_start: Option<usize>,
                          profile: tune::TransportProfile| {
@@ -4382,6 +4522,10 @@ fn run_transfer(
                 tune::Policy::new(n0, tune::MIN, maximum_workers)
             }
             .with_transport(profile);
+            let policy = match remembered.get() {
+                Some(hint) => policy.remembering(hint, profile.default_start()),
+                None => policy,
+            };
             *tuner.lock().unwrap() = std::thread::Builder::new()
                 .spawn(move || tune::run(policy, gate, sched, progress, |id| spawn_worker(id)))
                 .inspect_err(|error| {
@@ -4616,19 +4760,26 @@ fn run_transfer(
     // Source registration and destination inspection have now consumed both
     // setup replies, including a replacement control after a declined offer.
     let endpoints = src_ctl.capacity().combine(dst_ctl.capacity());
-    if opts.src_remote != opts.dst_remote {
-        let control = if opts.src_remote {
-            &mut src_ctl
-        } else {
-            &mut dst_ctl
-        };
-        if let Some(time) = control.take_timed_round_trip() {
-            #[cfg(debug_assertions)]
-            let time = std::env::var("SYQ_TEST_SSH_SETUP_MS")
-                .ok()
-                .and_then(|ms| ms.parse().ok())
-                .map(std::time::Duration::from_millis)
-                .unwrap_or(time);
+    let mut round_trip = None;
+    for (remote, control) in [
+        (opts.src_remote, &mut src_ctl),
+        (opts.dst_remote, &mut dst_ctl),
+    ] {
+        // A local receiver's reply says nothing about the link.
+        if remote {
+            round_trip = round_trip.max(control.take_timed_round_trip());
+        }
+    }
+    #[cfg(debug_assertions)]
+    let round_trip = round_trip.map(|time| {
+        std::env::var("SYQ_TEST_SSH_SETUP_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map_or(time, std::time::Duration::from_millis)
+    });
+    if let Some(time) = round_trip {
+        sched.worker_setups().set_round_trip(time);
+        if autotune && opts.src_remote != opts.dst_remote {
             opts.ssh_channels
                 .setup
                 .set(time)
@@ -4831,6 +4982,9 @@ fn run_transfer(
         && dst_entry_is_dir
         && !args.existing;
     let mut prepared_anchor = None;
+    // The destination directory itself, where the receiver holds the one it
+    // has just created open: every request reaches that very directory.
+    let mut new_root = None;
     let mut prepared_filesystem = None;
     let mut directory_selection = if prepare_existing {
         let (selection, filesystem, anchor) = prepare_existing_destination(
@@ -5033,6 +5187,10 @@ fn run_transfer(
     let network_destination = initial_destination_filesystem
         .as_ref()
         .is_some_and(|info| info.network);
+    // Unknown when it was not looked up, as under --existing.
+    let maybe_network_destination = initial_destination_filesystem
+        .as_ref()
+        .is_none_or(|info| info.network);
     let fresh_capacity = initial_destination_filesystem.and_then(|info| {
         (fresh_destination && args.dry_run).then_some(FreshCapacityPlan {
             device: info.device,
@@ -5361,12 +5519,13 @@ fn run_transfer(
             } else {
                 TargetCondition::Any
             };
-            let (selection, created) = create_operator_directory(
+            let (selection, created, anchor, entry) = create_anchored_directory(
                 &mut *dst_ctl,
                 condition,
                 private_root
                     .filter(|_| dst_is_dir)
                     .map_or_else(|| root_source_mode.unwrap_or(NEW_DIRECTORY_MODE), |_| 0o700),
+                request_prefix.clone(),
             )
             .map_err(|error| {
                 new_root_refused(
@@ -5394,6 +5553,8 @@ fn run_transfer(
                 );
             }
             directory_selection = Some(selection);
+            prepared_anchor = Some(anchor);
+            new_root = Some(entry).filter(|_| dst_is_dir);
         }
         if let Some(selection) = directory_selection.take() {
             let anchor = match prepared_anchor.take() {
@@ -5453,23 +5614,39 @@ fn run_transfer(
     // worker startup used for initially missing destination trees. Restricted
     // receivers already settled their probes before destination creation.
     // Detached copies keep their readiness notification ahead of the scan.
-    let defer_transport_setup = defer_destination_mutations
-        && !remote_root_initially_missing
-        && std::env::var_os("SYQ_INTERNAL_DETACH_READY").is_none()
-        && !pending_tcp_setups.is_empty();
+    let routes_pending =
+        std::env::var_os("SYQ_INTERNAL_DETACH_READY").is_none() && !pending_tcp_setups.is_empty();
+    let defer_transport_setup =
+        defer_destination_mutations && !remote_root_initially_missing && routes_pending;
     drop(planning);
     let history_context = std::cell::RefCell::new(None);
     let learned_start = std::cell::Cell::new(false);
-    let mut finish_transport_setup = |args: &mut Args| -> Result<_> {
+    let pending_tcp_setups = std::cell::RefCell::new(pending_tcp_setups);
+    let sampled = std::cell::OnceCell::new();
+    let local_estimate = || {
+        *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
+    };
+    // Preflight and hard links keep indices across the whole plan. A receiver
+    // that reports failures can also retain file claims.
+    let automatic = automatic_scan && !progress.receiver_lists_failures() && !network_destination;
+    let limits_jobs = automatic
+        && local_planning_filesystems(source_filesystem.as_ref(), destination_filesystem.as_ref());
+    if limits_jobs && !opts.same_host {
+        // The scan reads its limit as it starts, whatever the route.
+        let (estimate, local_room) = local_estimate();
+        sched.limit_jobs(estimate.job_limit(false, local_room));
+    }
+    let connections = std::cell::Cell::new(args.transfer.connections);
+    let finish_transport_setup = || -> Result<_> {
         let _setup = progress.clock.setup.begin();
-        for (spec, pending) in std::mem::take(&mut pending_tcp_setups) {
+        for (spec, pending) in pending_tcp_setups.take() {
             let result = spec.finish_tcp_setup(pending);
             if let Some(span) = spec.diagnostics().tcp_probe_time {
                 progress.clock.setup.record(span);
             }
             if let Err(error) = result {
                 handle_tcp_setup_error(
-                    args,
+                    &args,
                     &spec,
                     tcp_ports.expect("pending TCP setup has a port range"),
                     error,
@@ -5566,8 +5743,7 @@ fn run_transfer(
                     }
                 }
             }
-            let (estimate, local_room) =
-                local_capacity.unwrap_or_else(crate::resources::Capacity::local);
+            let (estimate, local_room) = local_estimate();
             let resources = endpoints.combine(estimate);
             // Keep the delayed SSH scheduler fixtures independent of the
             // test runner's transient memory and task headroom.
@@ -5580,27 +5756,15 @@ fn run_transfer(
             let mut workers = resources.workers();
             if !opts.block_explicit && opts.tuning == Default::default() {
                 let _ = opts.capacity.set(resources);
-                // Preflight and hard links keep indices across the whole plan.
-                // A receiver that reports failures can also retain file claims.
-                let automatic =
-                    automatic_scan && !progress.receiver_lists_failures() && !network_destination;
-                if automatic
-                    && local_planning_filesystems(
-                        source_filesystem.as_ref(),
-                        destination_filesystem.as_ref(),
-                    )
-                {
-                    let n = if !opts.same_host {
-                        estimate.job_limit(false, local_room)
-                    } else {
+                if limits_jobs && opts.same_host {
+                    sched.limit_jobs(
                         resources.job_limit(
                             destination_filesystem
                                 .as_ref()
                                 .is_some_and(|fs| fs.kind == "tmpfs"),
                             local_room,
-                        )
-                    };
-                    sched.limit_jobs(n);
+                        ),
+                    );
                 }
                 if automatic
                     && opts.same_host
@@ -5649,7 +5813,7 @@ fn run_transfer(
                 });
             }
             if all_remote_endpoints_use_tcp && (src_ep.is_remote() || dst_ep.is_remote()) {
-                args.transfer.connections = tune::START_TCP.min(maximum_workers);
+                connections.set(tune::START_TCP.min(maximum_workers));
             }
         }
         let transport_activity = transport_budget.is_some();
@@ -5698,11 +5862,12 @@ fn run_transfer(
                 .flatten();
             if let Some(hint) = &hint {
                 learned_start.set(true);
-                args.transfer.connections = hint.workers.min(maximum_workers);
+                remembered.get_or_init(|| hint.clone());
+                connections.set(hint.workers.min(maximum_workers));
             }
-            gate.set_active(args.transfer.connections);
-            args.transfer.connections = gate.active();
-            history.event("starting_count", serde_json::json!({"workers":args.transfer.connections,
+            gate.set_active(connections.get());
+            connections.set(gate.active());
+            history.event("starting_count", serde_json::json!({"workers":connections.get(),
                 "reason":if hint.is_some() {"history"} else if autotune {"default"} else {"explicit"},
                 "hint":hint, "network_destination":network_destination}));
             selected_history = hint;
@@ -5717,14 +5882,14 @@ fn run_transfer(
                 }
             }
         }
-        gate.set_active(args.transfer.connections);
-        args.transfer.connections = gate.active();
-        print_transport_diagnostics(args, &src_ep, &dst_ep);
+        gate.set_active(connections.get());
+        connections.set(gate.active());
+        print_transport_diagnostics(&args, connections.get(), &src_ep, &dst_ep);
         if args.verbose >= 2 {
             if let Some(hint) = &selected_history {
                 crate::output::diagnostic!(
                     "syq: auto-tuning: starting with {} connections from transfer {} ({} match)",
-                    args.transfer.connections,
+                    connections.get(),
                     hint.run,
                     hint.matched
                 );
@@ -5738,65 +5903,129 @@ fn run_transfer(
                 .map(|hint| hint.workers),
         ))
     };
-    let mut transport_setup = if defer_transport_setup {
-        None
-    } else {
-        Some(finish_transport_setup(&mut args)?)
-    };
-    let mut planning = Some(progress.clock.planning.begin());
-    let workers_started = std::cell::Cell::new(false);
-    if transport_setup.as_ref().is_some_and(|(tcp, _)| *tcp)
-        && remote_root_initially_missing
+    // A small copy needs no connection besides its control connection.
+    let may_copy_on_control = autotune
+        && opts.src_remote != opts.dst_remote
+        && !opts.restricted_source
+        && !opts.restricted_receiver
         && !opts.dry_run
         && !opts.inplace
-        && (!destination_anchor_required || destination_anchor.get().is_some())
-    {
-        // The planner signals as soon as a source batch contains regular files,
-        // before remote sidecar resolution and directory creation. Empty trees
-        // therefore open no data connections, while fresh file trees cover TCP
-        // authentication with work the control connection must do anyway.
-        connect_after_file_plan.store(true, Relaxed);
-        spawn_workers(
-            args.transfer.connections,
-            transport_setup.as_ref().and_then(|(_, refine)| *refine),
-            transport_profile(true),
-        );
-        workers_started.set(true);
-    } else if (fresh_destination
-        || (src_ep.first_worker_needs_no_login() && dst_ep.first_worker_needs_no_login()))
-        && (src_ep.is_remote() || dst_ep.is_remote())
-        && transport_setup.is_some()
+        && !opts.sparse
+        && !opts.hardlinks
+        && !opts.snapshots.enabled()
+        && !opts.protects_existing_contents()
+        && opts.source_removals.is_none()
+        && !opts.tuning.force_ranges()
+        && args.transfer.tuning_options.is_none()
+        && bwlimit.is_none()
+        // The control restores the directories on the way at the end.
+        && !destination_path_prepared
+        && !maybe_network_destination
+        && !source_roots
+            .get()
+            .expect("source roots registered")
+            .iter()
+            .any(|root| may_be_network(root.filesystem.as_ref()));
+    #[cfg(debug_assertions)]
+    let may_copy_on_control =
+        may_copy_on_control && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
+    // Nor does it need to know the route for data. An address that does not
+    // answer, as behind a firewall that admits only SSH, would hold it up for
+    // much longer than the whole copy takes. Planning goes on without the
+    // route, unless that is known by now, for as long as the plan would go
+    // over the control connection on any route.
+    // -vv waits, since it reports the route.
+    let small_before_route = may_copy_on_control
+        && routes_pending
         && !defer_destination_mutations
-        && !opts.same_host
-        && !opts.dry_run
-        && !opts.inplace
-        && (!destination_anchor_required || destination_anchor.get().is_some())
-    {
-        // One worker connects while planning finishes; the usual startup
-        // decision still chooses how many more to start. Every selected
-        // regular file is work for a fresh destination, so the worker
-        // connects once planning sees one, while the control connection
-        // creates directories. An existing destination may already hold the
-        // file, so there the worker connects only once planning queues a file
-        // to send, and starts early only when it needs no new login. A copy
-        // with nothing to send then opens no data connection.
-        connect_after_file_plan.store(true, Relaxed);
-        gate.set_active(1);
-        for id in gate.begin_warming(1) {
-            spawn_worker(id);
-        }
+        && args.verbose < 2
+        && pending_tcp_setups
+            .borrow()
+            .iter()
+            .any(|(_, pending)| !pending.is_settled());
+    #[cfg(debug_assertions)]
+    let small_before_route =
+        small_before_route && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
+    // Whether data goes over TCP, and a remembered count to refine.
+    let transport_setup = std::cell::Cell::new(None::<(bool, Option<usize>)>);
+    if !defer_transport_setup && !small_before_route {
+        transport_setup.set(Some(finish_transport_setup()?));
     }
+    let uses_tcp = || transport_setup.get().is_some_and(|(tcp, _)| tcp);
+    let refined_start = || transport_setup.get().and_then(|(_, refine)| refine);
+    let planning = std::cell::RefCell::new(Some(progress.clock.planning.begin()));
+    // Settle the route while planning waits.
+    let settle_route = || -> Result<()> {
+        drop(planning.take());
+        transport_setup.set(Some(finish_transport_setup()?));
+        *planning.borrow_mut() = Some(progress.clock.planning.begin());
+        Ok(())
+    };
+    // While planning can still turn out that small, workers wait for it a
+    // little: connecting takes longer than the rest of most small plans.
+    if may_copy_on_control {
+        sched.hold_early_connections(
+            // Even on a local network, planning takes some milliseconds and
+            // starting a session's processes takes more.
+            2 * round_trip.unwrap_or_default() + std::time::Duration::from_millis(10),
+            CONTROL_COPY_FILES,
+            control_copy_bytes(opts.src_remote, uses_tcp()),
+        );
+    }
+    let workers_started = std::cell::Cell::new(false);
+    // Start the workers that connect while planning goes on, once the route
+    // is known.
+    let start_early_workers = || {
+        if uses_tcp()
+            && remote_root_initially_missing
+            && !opts.dry_run
+            && !opts.inplace
+            && (!destination_anchor_required || destination_anchor.get().is_some())
+        {
+            // The planner signals as soon as a source batch contains regular files,
+            // before remote sidecar resolution and directory creation. Empty trees
+            // therefore open no data connections, while fresh file trees cover TCP
+            // authentication with work the control connection must do anyway.
+            connect_after_file_plan.store(true, Relaxed);
+            spawn_workers(connections.get(), refined_start(), transport_profile(true));
+            workers_started.set(true);
+        } else if (fresh_destination
+            || (src_ep.first_worker_needs_no_login() && dst_ep.first_worker_needs_no_login()))
+            && (src_ep.is_remote() || dst_ep.is_remote())
+            && transport_setup.get().is_some()
+            && !defer_destination_mutations
+            && !opts.same_host
+            && !opts.dry_run
+            && !opts.inplace
+            && (!destination_anchor_required || destination_anchor.get().is_some())
+        {
+            // One worker connects while planning finishes; the usual startup
+            // decision still chooses how many more to start. Every selected
+            // regular file is work for a fresh destination, so the worker
+            // connects once planning sees one, while the control connection
+            // creates directories. An existing destination may already hold the
+            // file, so there the worker connects only once planning queues a file
+            // to send, and starts early only when it needs no new login. A copy
+            // with nothing to send then opens no data connection.
+            connect_after_file_plan.store(true, Relaxed);
+            gate.set_active(1);
+            for id in gate.begin_warming(1) {
+                spawn_worker(id);
+            }
+        }
+    };
+    start_early_workers();
 
     let ticker = progress.spawn_ticker();
 
     // Small trees keep the scan-complete startup decision (including the
     // single-file receiver offload). Larger trees can overlap all three stages.
     let streaming_ready =
-        !defer_destination_mutations && !opts.dry_run && transport_setup.is_some();
-    let streaming_connections = args.transfer.connections;
-    let local_update = autotune
+        || !defer_destination_mutations && !opts.dry_run && transport_setup.get().is_some();
+    // Automatic local copies whose small files can get more workers when
+    // the first reads turn out slow.
+    let local_batches = autotune
         && opts.same_host
-        && !fresh_destination
         && !network_destination
         && opts.trusts_size_and_time()
         && !opts.reuses_blocks()
@@ -5804,9 +6033,8 @@ fn run_transfer(
         && !opts.snapshots.enabled()
         && bwlimit.is_none()
         && args.transfer.tuning_options.is_none();
-    let streaming_refine = transport_setup.as_ref().and_then(|(_, refine)| *refine);
-    let streaming_profile =
-        transport_profile(transport_setup.as_ref().is_some_and(|(tcp, _)| *tcp));
+    // Why the route could not be settled during planning.
+    let route_error = std::cell::RefCell::new(None);
     let streaming_worker_hint = std::cell::Cell::new(0);
     let start_rule = |workers: usize| StartRule {
         workers,
@@ -5852,7 +6080,8 @@ fn run_transfer(
         && opts.src_remote != opts.dst_remote;
     let fresh_ssh = automatic_ssh && fresh_destination;
     let plan_channels = |initial, files, bytes, eligible: bool| {
-        if eligible && files > 1 {
+        // A single new file has a login plan of its own (`plan_upload`).
+        if eligible && (files > 1 || !fresh_destination) {
             opts.ssh_channels
                 .plan(initial, files, bytes, || endpoints.ssh_login_step());
             true
@@ -5866,6 +6095,33 @@ fn run_transfer(
     // created (`Planner::create_directories`).
     let streaming_during_creation = std::cell::Cell::new(false);
     let start_streaming = |anticipated: Option<directory_stream::Anticipated>| {
+        let route_needed = || {
+            let planned = progress
+                .bytes_total
+                .load(Relaxed)
+                .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
+            planned > control_copy_bytes(opts.src_remote, true) || sched.outgrew_control()
+        };
+        if small_before_route
+            && transport_setup.get().is_none()
+            && !sched.is_aborted()
+            && route_needed()
+        {
+            match settle_route() {
+                Ok(()) => {
+                    if uses_tcp() {
+                        sched.open_early_connections();
+                    }
+                    start_early_workers();
+                }
+                Err(error) => {
+                    *route_error.borrow_mut() = Some(error);
+                    sched.abort();
+                }
+            }
+        }
+        let streaming_connections = connections.get();
+        let streaming_profile = transport_profile(uses_tcp());
         if let Some(anticipated) = anticipated {
             streaming_during_creation.set(true);
             // An explicit count starts its workers once every file of a small
@@ -5878,7 +6134,7 @@ fn run_transfer(
                     .then(|| start_rule(streaming_connections).files_per_worker(true)),
             );
         }
-        if !streaming_ready
+        if !streaming_ready()
             || sched.is_aborted()
             || (destination_anchor_required && destination_anchor.get().is_none())
         {
@@ -5893,10 +6149,10 @@ fn run_transfer(
             .bytes_total
             .load(Relaxed)
             .saturating_add(anticipated.bytes);
-        if (local_update || (autotune && network_destination)) && streaming_all_batched.get() {
+        if (local_batches || (autotune && network_destination)) && streaming_all_batched.get() {
             let jobs = sched.jobs.lock().unwrap();
             let checked = streaming_checked_jobs.get();
-            if local_update && !streaming_replacement.get() {
+            if local_batches && !streaming_replacement.get() {
                 streaming_replacement.set(has_batch_replacement(&jobs, checked));
             }
             // Only the jobs queued since: every directory request can call this.
@@ -5950,10 +6206,12 @@ fn run_transfer(
                 if streaming_all_shareable.get() {
                     share_ssh_logins(true);
                 }
-                if local_update && all_batched {
+                if local_batches && all_batched {
                     sched.set_batch_start(streaming_connections);
                 }
-                spawn_workers(initial, streaming_refine, streaming_profile);
+                // They may connect at once, so the control stays here.
+                sched.open_early_connections();
+                spawn_workers(initial, refined_start(), streaming_profile);
                 workers_started.set(true);
             } else if autotune && initial > streaming_worker_hint.get() {
                 sched.request_worker_count(initial);
@@ -5986,9 +6244,10 @@ fn run_transfer(
         }
     };
 
+    let mut src_ctl = PlannerControl(&mut Some(src_ctl));
     let mut dst_ctl = Some(dst_ctl);
     let mut st = Planner {
-        dst: DestinationControl(&mut dst_ctl),
+        dst: PlannerControl(&mut dst_ctl),
         sched: &sched,
         progress: &progress,
         opts: &opts,
@@ -6018,7 +6277,7 @@ fn run_transfer(
         start_streaming: &start_streaming,
         // Only where files can go to workers during planning; buffered
         // copies decide before their replay.
-        stream_directories: network_destination && streaming_ready,
+        stream_directories: network_destination && streaming_ready(),
         directory_pacing: Default::default(),
         unselected_dirs: Default::default(),
         directory_expression_sources: Default::default(),
@@ -6033,6 +6292,8 @@ fn run_transfer(
         selected_root_metadata: false,
         exact_condition,
         mutation_root_condition,
+        root_is_held: new_root.is_some(),
+        new_root,
         buffer: if defer_destination_mutations {
             Some(Vec::new())
         } else {
@@ -6175,7 +6436,22 @@ fn run_transfer(
         .filter(|_| args.files_from.is_none() && args.mapping.input.is_none())
         .enumerate()
     {
-        if source_index >= queued_until && (file_scans || sibling_scans) {
+        if source_index >= queued_until && srcs.len() > 1 && !src.is_remote() {
+            queued_until = srcs.len().min(source_index + MAX_NAMED_SCANS);
+            // Nothing in a source that the rules leave out is to be read. A
+            // directory is registered without a leaf.
+            let sources = (source_index..queued_until)
+                .filter(|&i| {
+                    let (source, directory) = (&srcs[i], roots[i].expected_leaf.is_none());
+                    !st.filter_excludes(&source.path, source.copies_contents(), directory)
+                })
+                .map(|i| roots[i].selection.clone());
+            st.set_scan_batches(&mut *src_ctl);
+            if let Err(error) = src_ctl.queue_named_scans(sources.collect(), &opts.ignore) {
+                scan_err = Some(error);
+                break;
+            }
+        } else if source_index >= queued_until && (file_scans || sibling_scans) {
             // Take the longer window. A directory between short runs of
             // siblings still fits in the ordinary four-scan pipeline.
             let files = if file_scans {
@@ -6253,13 +6529,27 @@ fn run_transfer(
     }
     #[cfg(debug_assertions)]
     crate::fsops::record_test_event("SYQ_TEST_SETUP_EVENTS", format_args!("scan_complete"))?;
-    if transport_setup.is_none() {
-        drop(planning.take());
-        transport_setup = Some(finish_transport_setup(&mut args)?);
-        planning = Some(progress.clock.planning.begin());
+    if let Some(error) = route_error.take() {
+        scan_err.get_or_insert(error);
     }
-    let (all_remote_endpoints_use_tcp, refine_start) =
-        transport_setup.expect("transport setup completed before releasing planned work");
+    // A copy that failed sends nothing. One that goes over the control
+    // connection does so on any route, even if an answer has arrived.
+    let needs_no_route = || {
+        scan_err.is_some() || st.collision || {
+            let jobs = sched.jobs.lock().unwrap();
+            jobs.is_empty()
+                || (suits_control_copy(
+                    &jobs,
+                    streaming_batch_limit,
+                    control_copy_bytes(opts.src_remote, true),
+                ) && st.can_lend_small_copy_control())
+        }
+    };
+    if transport_setup.get().is_none() && !(small_before_route && needs_no_route()) {
+        settle_route()?;
+    }
+    let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
+    let slow_first_copy = connections.get().min(SLOW_FIRST_COPY_WORKERS);
     if scan_err.is_none() && !st.collision {
         match st.assess_fresh_capacity() {
             Ok(assessment) => fresh_capacity_assessment = assessment,
@@ -6286,9 +6576,12 @@ fn run_transfer(
                 st.buffered_file_population(fast_file_size_limit(&opts, bwlimit.as_deref()));
             (files > 1).then(|| {
                 if all_small && !opts.tuning.force_ranges() && bwlimit.is_none() {
-                    start_rule(args.transfer.connections).batched(files, bytes)
+                    if local_batches {
+                        sched.set_batch_start(slow_first_copy);
+                    }
+                    start_rule(connections.get()).batched(files, bytes)
                 } else {
-                    args.transfer.connections
+                    connections.get()
                 }
             })
         } else {
@@ -6415,10 +6708,20 @@ fn run_transfer(
                 progress.error("syq: destination root is missing and cannot be anchored");
                 sched.abort();
             } else {
-                let (multiplex_small_files, file_jobs, file_bytes) = {
+                let (multiplex_small_files, suits_control, file_jobs, file_bytes) = {
                     let jobs = sched.jobs.lock().unwrap();
-                    if local_update
-                        && (!streaming_all_batched.get()
+                    // Releasing an earlier batch must not make an unsuitable
+                    // tree share one login just because the tail is small.
+                    let share = streaming_all_shareable.get()
+                        && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
+                    if local_batches && share {
+                        // Only new files, none too large for a batch.
+                        sched.set_batch_start(slow_first_copy);
+                    } else if local_batches
+                        // Without streaming only new files get more workers.
+                        // Something can still have appeared to be replaced.
+                        && (!streaming_ready()
+                            || !streaming_all_batched.get()
                             || (!streaming_replacement.get()
                                 && !has_batch_replacement(&jobs, streaming_checked_jobs.get()))
                             || (streaming_checked_jobs.get()..jobs.len())
@@ -6426,14 +6729,30 @@ fn run_transfer(
                     {
                         sched.set_batch_start(0);
                     }
-                    // Releasing an earlier batch must not make an unsuitable
-                    // tree share one login just because the tail is small.
-                    let share = streaming_all_shareable.get()
-                        && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
                     let (files, bytes) = jobs.planned_size();
-                    (share, files, bytes)
+                    let suits_control = suits_control_copy(
+                        &jobs,
+                        streaming_batch_limit,
+                        control_copy_bytes(opts.src_remote, all_remote_endpoints_use_tcp),
+                    );
+                    (share, suits_control, files, bytes)
                 };
-                if workers_started.get() {
+                let lent = may_copy_on_control
+                    && suits_control
+                    && st.lend_small_copy_control(&mut src_ctl);
+                if lent {
+                    // Workers waiting to connect end, and a tuner that has
+                    // started for them adds no more.
+                    gate.limit_resources(1);
+                    if args.verbose >= 2 && !args.quiet {
+                        crate::output::diagnostic!(
+                            "syq: small copy: one worker sends the files on the control connection"
+                        );
+                    }
+                    for id in gate.begin_warming(1) {
+                        spawn_worker(id);
+                    }
+                } else if workers_started.get() {
                     let planned = plan_channels(
                         streaming_worker_hint.get(),
                         file_jobs,
@@ -6455,9 +6774,9 @@ fn run_transfer(
                             jobs.len() == 1
                         };
                     let mut initial = if multiplex_small_files {
-                        start_rule(args.transfer.connections).batched(file_jobs, file_bytes)
+                        start_rule(connections.get()).batched(file_jobs, file_bytes)
                     } else {
-                        args.transfer.connections
+                        connections.get()
                     };
                     if autotune
                         && fresh_destination
@@ -6489,10 +6808,10 @@ fn run_transfer(
                             {
                                 return None;
                             }
-                            let available = args.transfer.connections.min(gate.resource_limit());
+                            let available = connections.get().min(gate.resource_limit());
                             st.lend_upload_control(&jobs, file_bytes, available, capacity)
                         });
-                        let mut fallback = args.transfer.connections;
+                        let mut fallback = connections.get();
                         if let Some(idx) = shared {
                             let size = jobs[idx].entry.size;
                             // Prepare may find a partial beside a missing
@@ -6513,7 +6832,7 @@ fn run_transfer(
                         if initial < fallback {
                             sched.arm_direct_fallback(fallback);
                         }
-                        if args.verbose >= 2 && initial < args.transfer.connections {
+                        if args.verbose >= 2 && initial < connections.get() {
                             crate::output::diagnostic!(
                                 "syq: SSH startup limited to {initial} workers by available files and ranges"
                             );
@@ -6556,38 +6875,51 @@ fn run_transfer(
                             reserved_ssh_update.set(reserved);
                         }
                     }
-                    // We haven't measured removals, hard links or
-                    // caller-supplied hashes for small updates.
-                    let share_update = automatic_ssh_update
+                    // Whatever the options, a small update ends before
+                    // separate logins could help, often before they have
+                    // authenticated.
+                    let small_update = ssh_sharing_possible
+                        && !fresh_destination
+                        && (src_ep.is_remote() || dst_ep.is_remote())
+                        && !all_remote_endpoints_use_tcp
                         && !multiplex_small_files
+                        && initial > 1
+                        && file_bytes <= sched.min_split.min(SMALL_UPDATE_BYTES)
                         && opts.ssh_channels.can_share_update(
-                            initial,
                             file_jobs,
-                            file_bytes,
                             if opts.src_remote { srcs.len() } else { 0 },
                             opts.inode_preservation,
-                        )
-                        && !opts.delete
-                        && !opts.hardlinks
-                        && opts.source_removals.is_none()
-                        && opts.mapping_expected_hashes.is_empty()
-                        && (src_ep.private_ssh_login().is_some()
-                            || dst_ep.private_ssh_login().is_some());
-                    if share_update {
-                        // No file in this plan is large enough to split.
-                        // Avoid logging in workers that cannot get a job.
-                        initial = initial.min(file_jobs);
+                        );
+                    let share_update = small_update
+                        && src_ep.first_worker_needs_no_login()
+                        && dst_ep.first_worker_needs_no_login();
+                    if small_update {
+                        initial = opts.ssh_channels.small_update_workers(
+                            initial,
+                            file_jobs,
+                            share_update,
+                            autotune,
+                        );
                     }
+                    // So does a larger one on a local network. One that only
+                    // adds small files shares the login already.
+                    let nearby_update = automatic_ssh
+                        && !fresh_destination
+                        && !all_remote_endpoints_use_tcp
+                        && !multiplex_small_files
+                        && opts.ssh_channels.nearby()
+                        && file_bytes < NEARBY_UPDATE_BYTES;
                     let planned = plan_channels(
                         initial,
                         file_jobs,
                         file_bytes,
                         (fresh_ssh && !all_remote_endpoints_use_tcp)
-                            || (share_update && initial > 2),
+                            || share_update
+                            || nearby_update,
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {
-                        sched.arm_direct_fallback(args.transfer.connections);
+                        sched.arm_direct_fallback(connections.get());
                         initial = 1;
                     }
                     spawn_workers(
@@ -6603,7 +6935,7 @@ fn run_transfer(
         sched.scan_done();
     }
 
-    drop(planning);
+    drop(planning.take());
     // Join workers; the tuner may add more while we do, until it exits.
     let mut tuner = tuner.lock().unwrap().take();
     let mut tuned = None;
@@ -6651,7 +6983,7 @@ fn run_transfer(
         );
     }
 
-    st.recover_upload_control();
+    st.recover_control(&mut src_ctl);
     progress.finish_transfer();
     let finalization = progress.clock.finalization.begin();
     #[cfg(debug_assertions)]
@@ -6709,6 +7041,7 @@ fn run_transfer(
         dry_run_changes.new_root = Some(opts.display_directory(&dst_root));
     }
     drop(st);
+    args.transfer.connections = connections.get();
     if let Some(dst_ctl) = &mut dst_ctl {
         // Every change is settled: end the destination's results, which also
         // ends its grant.
@@ -6793,7 +7126,7 @@ fn run_transfer(
             autotune
                 && args.transfer.tuning_options.is_none()
                 && !reserved_ssh_update.get()
-                && opts.ssh_channels.upload_control.get().is_none(),
+                && opts.ssh_channels.lent_control.get().is_none(),
         );
     }
 
@@ -6875,7 +7208,10 @@ fn run_transfer(
     print_timings(&args, &progress);
     print_benchmark_observations(&opts);
     if args.stats && !args.quiet && !aborted {
+        let on_control = opts.ssh_channels.worker_control(0).is_some();
         let connections = match &tuned {
+            _ if on_control => COPIED_ON_CONTROL.to_owned(),
+            None if transport_setup.get().is_none() => "none (no files to send)".to_owned(),
             Some(p) => format!(
                 "auto: settled at {} (path {}, peak {})",
                 p.settled(),
@@ -6886,12 +7222,18 @@ fn run_transfer(
                     .join(" -> "),
                 p.peak
             ),
-            None => args.transfer.connections.to_string(),
+            None => connections.get().to_string(),
         };
         let has_ssh_data = [&src_ep, &dst_ep].into_iter().any(|endpoint| {
             matches!(endpoint, Endpoint::Remote(spec) if !spec.local_process && spec.data_transport() == DataTransport::Ssh)
         });
-        let tcp_stats = format_tcp_stats(&transport_stats.lock().unwrap(), has_ssh_data);
+        let tcp_stats = if on_control {
+            NO_DATA_CONNECTION.to_owned()
+        } else if transport_setup.get().is_none() {
+            "\n  tcp statistics: unavailable (no data was sent)".to_owned()
+        } else {
+            format_tcp_stats(&transport_stats.lock().unwrap(), has_ssh_data)
+        };
         print_statistics(&opts, &progress, &connections, &tcp_stats);
     }
     if opts.dry_run && !args.quiet && !aborted && !args.output.suppress_summary {
@@ -6917,7 +7259,9 @@ fn run_transfer(
         results.emit_result(&terminal);
     }
     if !helpers_hold_the_only_tcp_port(tcp_ports) {
-        src_ctl.detach();
+        if let Some(src_ctl) = &mut *src_ctl.0 {
+            src_ctl.detach();
+        }
         if let Some(mut dst_ctl) = dst_ctl {
             dst_ctl.detach();
         }
@@ -7276,7 +7620,8 @@ fn fits_file_batch(source: &Location, root: &RegisteredSourceRoot, limit: usize)
 /// either verifies that same leaf or returns an endpoint error, and the
 /// helper reports the first such error in argument order. Other selectors
 /// can fail validation on the client before a later endpoint error, so
-/// keep their separate replies.
+/// keep their separate replies. On this machine those take no round trips, so
+/// look them all up together, and again one by one if any fails.
 fn stat_native_selectors<'a>(
     conn: &mut dyn Conn,
     mut sources: &'a [Location],
@@ -7287,15 +7632,18 @@ fn stat_native_selectors<'a>(
 ) -> Result<()> {
     // Keep the control helper's thread budget available for transfer
     // workers. Larger requests start a persistent metadata pool.
-    const FILES: usize = crate::fsops::SERIAL_STAT_LIMIT;
+    let local = !opts.src_remote;
+    let most = if local {
+        MAX_NAMED_SCANS
+    } else {
+        crate::fsops::SERIAL_STAT_LIMIT
+    };
     const DEPTH: usize = crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH;
     let batch = args.native.interface == Interface::NativeCp
-        && opts.src_remote
-        && !opts.dst_remote
-        && !opts.restricted_source
+        && (local || !opts.dst_remote && !opts.restricted_source)
         && !opts.inode_preservation.any()
         && !args.follows_native_source_paths()
-        && sources.len() > DEPTH
+        && (local || sources.len() > DEPTH)
         && sources.len() == roots.len();
     if !batch {
         return stat_registered_sources(conn, sources, roots, args, visit);
@@ -7304,12 +7652,13 @@ fn stat_native_selectors<'a>(
         let files = sources
             .iter()
             .zip(roots)
-            .take(FILES)
+            .take(most)
             .take_while(|(source, root)| {
-                matches!(
+                let file = matches!(
                     source.selection,
                     SourceSelection::Named | SourceSelection::NamedNoFollow | SourceSelection::File
-                ) && fits_file_batch(source, root, FILES)
+                );
+                local || file && fits_file_batch(source, root, most)
             })
             .count();
         // Keep a full window of individual replies around other selectors.
@@ -7333,7 +7682,12 @@ fn stat_native_selectors<'a>(
                     .collect(),
             ),
             false,
-        )?;
+        );
+        if local && entries.is_err() {
+            stat_registered_sources(conn, group, registered, args, &mut visit)?;
+            continue;
+        }
+        let entries = entries?;
         anyhow::ensure!(
             entries.len() == group.len(),
             "stat reply count {} does not match request count {}",
@@ -7578,25 +7932,6 @@ fn selected_container_access(
     })
 }
 
-/// Create the checked operator directory, returning it and whether the
-/// receiver created it rather than finding a directory at its name.
-fn create_operator_directory(
-    conn: &mut dyn Conn,
-    condition: TargetCondition,
-    mode: u32,
-) -> Result<(DirectoryAnchor, bool)> {
-    match ok(
-        conn.call(Request::CreateOperatorDirectory {
-            mode,
-            require_absent: condition == TargetCondition::Absent,
-        })?,
-        "create destination directory",
-    )? {
-        Response::OperatorDirectoryCreated { anchor, created } => Ok((anchor, created)),
-        other => bail!("unexpected response {other:?}"),
-    }
-}
-
 fn destination_filesystem_info(
     conn: &mut dyn Conn,
     check_empty: bool,
@@ -7614,6 +7949,56 @@ fn destination_filesystem_info(
     }
 }
 
+/// Create the checked operator directory, `activate_control_destination` for
+/// it and look at it, all in one round trip. The receiver anchors the directory
+/// it created, which it still holds open. The flag says whether it did create
+/// it, rather than finding a directory at its name.
+fn create_anchored_directory(
+    conn: &mut dyn Conn,
+    condition: TargetCondition,
+    mode: u32,
+    request_prefix: PathBytes,
+) -> Result<(DirectoryAnchor, bool, DestinationAnchor, Entry)> {
+    conn.send(Request::CreateOperatorDirectory {
+        mode,
+        require_absent: condition == TargetCondition::Absent,
+    })?;
+    conn.send(Request::AnchorDestination {
+        expected: None,
+        request_prefix: request_prefix.clone(),
+    })?;
+    conn.send(Request::PruneLookup {
+        paths: vec![request_prefix.clone()],
+    })?;
+    // Drain all replies even when creation fails, as
+    // `prepare_existing_destination` does.
+    let created = conn.recv();
+    let registered = conn.recv();
+    let entry = conn.recv();
+    let (anchor, created) = match ok(created?, "create destination directory")? {
+        Response::OperatorDirectoryCreated { anchor, created } => (anchor, created),
+        other => bail!("unexpected response {other:?}"),
+    };
+    let ticket = match ok(registered?, "anchor destination root")? {
+        Response::DestinationRegistered(ticket) => ticket,
+        other => bail!("unexpected response {other:?}"),
+    };
+    let entry = match ok(entry?, "inspect destination root")? {
+        Response::Stats(mut entries) if entries.len() == 1 => entries.pop().flatten(),
+        other => bail!("unexpected destination inspection response {other:?}"),
+    }
+    .context("the new destination directory is missing")?;
+    let destination = DestinationAnchor {
+        destination: RegisteredDestinationRoot {
+            ticket,
+            request_prefix,
+        },
+        dev: anchor.dev,
+        ino: anchor.ino,
+    };
+    Ok((anchor, created, destination, entry))
+}
+
 fn activate_control_destination(
     conn: &mut dyn Conn,
     selection: DirectoryAnchor,
@@ -7621,8 +8006,7 @@ fn activate_control_destination(
 ) -> Result<DestinationAnchor> {
     match ok(
         conn.call(Request::AnchorDestination {
-            expected_dev: selection.dev,
-            expected_ino: selection.ino,
+            expected: Some((selection.dev, selection.ino)),
             request_prefix: request_prefix.clone(),
         })?,
         "anchor destination root",
@@ -7665,8 +8049,7 @@ fn prepare_existing_destination(
         target: None,
     })?;
     conn.send(Request::AnchorDestination {
-        expected_dev: expected.dev,
-        expected_ino: expected.ino,
+        expected: Some((expected.dev, expected.ino)),
         request_prefix: request_prefix.clone(),
     })?;
     // Drain all replies even when a receiver check fails: pooled control
@@ -7883,17 +8266,7 @@ fn scan_into_planner(
     let progress = pl.progress;
     let quiet = pl.opts.quiet;
     let warned = std::cell::Cell::new(false);
-    use crate::scan::Batching;
-    // Existing remote trees still need large batches and overlapping
-    // lookups even when we retire completed jobs between batches.
-    let batches = match pl.sched.scan_batches() {
-        Batching::Normal => Batching::Normal,
-        _ if pl.batch_lookups_configured() => Batching::Remote,
-        local => local,
-    };
-    if batches != Batching::Normal {
-        src.set_scan_batches(batches);
-    }
+    pl.set_scan_batches(src);
     let ahead = ahead && pl.looks_up_early();
     // The planner, callback, number of shown batches and any error from
     // draining earlier work. The warning callback itself cannot return it.

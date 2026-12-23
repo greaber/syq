@@ -3,14 +3,15 @@
 pub(crate) mod ahead;
 pub(crate) mod ordered;
 
+use self::ahead::{Contents, Directory, Found, Order, Reader, Reading, Wide};
 use crate::fsops::{
     join, require_source_leaf_identity, rooted_entry_in_directory, rooted_source_entry,
+    SourceScanRoot,
 };
 #[cfg(test)]
 use crate::process::CommandExt as _;
-use crate::proto::{Entry, PathBytes, ScanWarning, SourceLeafIdentity};
+use crate::proto::{Entry, PathBytes, RegisteredPath, ScanWarning, SourceLeafIdentity};
 use crate::rooted::{RelativePath, Root, RootDirectoryEntry, RootMetadata};
-use crate::sys::MODE_DIRECTORY;
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::VecDeque;
@@ -19,6 +20,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const BATCH: usize = 4096;
@@ -44,24 +46,6 @@ impl Batching {
             Self::Minimal => SMALL_BATCH,
         }
     }
-    fn take_entries(self, entries: &mut VecDeque<RootDirectoryEntry>) -> Vec<RootDirectoryEntry> {
-        let batch = entries.drain(..self.chunk().min(entries.len())).collect();
-        // Wait until at least half the allocation can go. This bounds
-        // total movement and avoids trimming a heap for small directories.
-        if self != Self::Normal
-            && entries.capacity() > 2 * BATCH
-            && entries.len() <= entries.capacity() / 2
-        {
-            entries.shrink_to_fit();
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            // SAFETY: glibc releases unused pages from its own heaps.
-            unsafe {
-                libc::malloc_trim(0);
-            }
-        }
-        batch
-    }
-
     fn batch(self) -> usize {
         match self {
             Self::Normal | Self::Remote => BATCH,
@@ -70,6 +54,16 @@ impl Batching {
         }
     }
 }
+
+/// Give unused pages of the heap back to the system.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc releases unused pages from its own heaps.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub(crate) const FIRST_BATCH: usize = 1000;
 const FIRST_BATCH_MAX_DELAY: Duration = Duration::from_millis(50);
 /// Complete batches a scan that shows them early (`Conn::scan_ahead`) holds
@@ -97,7 +91,6 @@ const fn queued_chunks(ahead: bool) -> usize {
 }
 const DESCRIPTOR_STAT_THREADS: usize = 8;
 const DESCRIPTOR_STAT_PAR_MIN: usize = 32;
-const DESCRIPTOR_DIRECTORY_FDS: usize = 8;
 
 /// Build a gitignore-style matcher from `lines` (the lines of a virtual .gitignore
 /// anchored at the scan root). Returns None when there is nothing to match.
@@ -136,25 +129,11 @@ enum ScanEvent {
     Entry(Entry),
     Ignored(PathBytes),
     Warning(ScanWarning),
+    /// The scan is complete, and left out so many entries.
+    End(u64),
 }
 
 type ScanChunk = Vec<ScanEvent>;
-
-fn send_scan_chunk(
-    tx: &SyncSender<ScanChunk>,
-    chunk: &mut ScanChunk,
-    entries_sent: &mut usize,
-    entries_in_chunk: &mut usize,
-) -> bool {
-    if chunk.is_empty() {
-        return true;
-    }
-    *entries_sent += *entries_in_chunk;
-    *entries_in_chunk = 0;
-    let capacity = chunk.capacity();
-    tx.send(std::mem::replace(chunk, Vec::with_capacity(capacity)))
-        .is_ok()
-}
 
 /// Whether `inspect_descriptor_entries` makes system calls for `entry`.
 fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool) -> bool {
@@ -238,13 +217,6 @@ fn sorted_directory_entries(mut entries: Vec<RootDirectoryEntry>) -> Vec<RootDir
     entries
 }
 
-struct DescriptorDirectory {
-    relative: PathBytes,
-    expected: RootMetadata,
-    opened: Option<File>,
-    entries: Option<VecDeque<RootDirectoryEntry>>,
-}
-
 /// Hold a destination scan, or with `source` a source scan, before it reads
 /// the directory `relative` names, when tests ask for that directory.
 #[cfg(debug_assertions)]
@@ -270,319 +242,254 @@ fn hold_descriptor_directory_for_test(_relative: &[u8], _source: bool) -> Result
     Ok(())
 }
 
-struct DirectoryStep {
-    ignored: u64,
-    events: ScanChunk,
-    children: Vec<DescriptorDirectory>,
-    remainder: Option<DescriptorDirectory>,
+/// How chunks get from a scan's producer to its consumer, which holds batches
+/// `ahead` or not.
+fn scan_channel(batches: Batching, ahead: bool) -> (SyncSender<ScanChunk>, Receiver<ScanChunk>) {
+    mpsc::sync_channel(if batches != Batching::Normal && !ahead {
+        1
+    } else {
+        queued_chunks(ahead)
+    })
 }
 
-struct DescriptorScan<'a> {
+/// How many directories a scan takes, or parts of large ones, before it goes
+/// on to the directories in them, and how many names make a part. The order
+/// of entries follows from this. It decides which name of a file with several
+/// comes first, and that is the one whose destination is checked and written.
+#[derive(Clone, Copy)]
+struct Rounds {
+    together: usize,
+    part: usize,
+}
+
+impl Rounds {
+    const NORMAL: Self = Self {
+        together: 8,
+        part: FIRST_BATCH,
+    };
+
+    fn of(batches: Batching) -> Self {
+        match batches {
+            Batching::Minimal => Self {
+                together: 1,
+                part: SMALL_BATCH,
+            },
+            _ => Self::NORMAL,
+        }
+    }
+}
+
+/// Where a scan starts: directories beneath a base, as they were seen.
+type Starts = Vec<(PathBytes, RootMetadata)>;
+
+/// Scans of source or destination trees, one after another. Threads read ahead
+/// across them.
+struct Scan {
+    reader: Reader,
     batches: Batching,
-    root: &'a Root,
-    scan_root: &'a [u8],
-    hold_destination_for_test: bool,
-    ignore: Option<&'a Gitignore>,
-    report_ignored: bool,
+    together: usize,
+    scans: Vec<Starts>,
 }
 
-impl DescriptorScan<'_> {
-    fn step(
-        &self,
-        mut directory: DescriptorDirectory,
-        retain: usize,
-        parallel_stats: bool,
-    ) -> Result<DirectoryStep> {
-        if directory.entries.is_none() {
-            hold_descriptor_directory_for_test(
-                &directory.relative,
-                !self.hold_destination_for_test,
-            )?;
-        }
-        let rooted_directory = RelativePath::new(&join(self.scan_root, &directory.relative))?;
-        let opened = match directory.opened.take() {
-            Some(opened) => opened,
-            None => self
-                .root
-                .open_directory_verified(&rooted_directory, directory.expected)?,
-        };
-        let mut entries = match directory.entries.take() {
-            Some(entries) => entries,
-            None => {
-                sorted_directory_entries(self.root.read_open_directory_entries(&opened)?).into()
-            }
-        };
-        let batch = self.batches.take_entries(&mut entries);
-        let mut events = Vec::with_capacity(batch.len());
-        let mut children = Vec::new();
-        let mut retained = 0;
-        let mut ignored = 0;
-        // Skip `fstatat` (and `readlinkat`) for entries already classified by
-        // `d_type` / `ATTR_CMN_OBJTYPE` that match an ignore rule, preserving
-        // exact sorted event order. `DT_UNKNOWN` (`file_type == None`) falls
-        // through to `fstatat` before matching.
-        enum BatchItem {
-            Ignored(PathBytes),
-            Inspect,
-        }
-        let mut order = Vec::new();
-        let mut to_inspect = Vec::new();
-        let inspected_slice: &[RootDirectoryEntry] = if let Some(matcher) = self.ignore {
-            order.reserve(batch.len());
-            to_inspect.reserve(batch.len());
-            for entry in batch {
-                if let Some(file_type) = entry.file_type {
-                    let relative = join(&directory.relative, &entry.name);
-                    if matcher
-                        .matched(
-                            Path::new(std::ffi::OsStr::from_bytes(&relative)),
-                            file_type == MODE_DIRECTORY,
-                        )
-                        .is_ignore()
-                    {
-                        order.push(BatchItem::Ignored(relative));
-                        continue;
-                    }
-                }
-                order.push(BatchItem::Inspect);
-                to_inspect.push(entry);
-            }
-            &to_inspect
-        } else {
-            &batch
-        };
-        let mut inspected = inspect_descriptor_entries(
-            self.root,
-            &opened,
-            &directory.relative,
-            inspected_slice,
-            parallel_stats,
-            true,
-        )
-        .into_iter();
-        let mut inspected_entries = inspected_slice.iter();
-        let total_items = if self.ignore.is_some() {
-            order.len()
-        } else {
-            inspected_slice.len()
-        };
-        let mut order = order.into_iter();
-        for _ in 0..total_items {
-            if let Some(BatchItem::Ignored(relative)) = order.next() {
-                ignored += 1;
-                if self.report_ignored {
-                    events.push(ScanEvent::Ignored(relative));
-                }
-                continue;
-            }
-            let dir_entry = inspected_entries.next().expect("matching entry");
-            let (relative, result) = inspected.next().expect("matching inspection");
-            let (entry, metadata) = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    events.push(ScanEvent::Warning(ScanWarning {
-                        message: format!(
-                            "scan: cannot stat {}: {error:#}",
-                            String::from_utf8_lossy(&relative)
-                        ),
-                        path: Some(relative),
-                        error: crate::fsops::wire_error(&error.context("cannot stat")),
-                    }));
-                    continue;
-                }
-            };
-            let is_directory = entry.kind == crate::proto::Kind::Dir;
-            if dir_entry.file_type != Some(metadata.file_type())
-                && self.ignore.is_some_and(|matcher| {
-                    matcher
-                        .matched(
-                            Path::new(std::ffi::OsStr::from_bytes(&relative)),
-                            is_directory,
-                        )
-                        .is_ignore()
-                })
-            {
-                ignored += 1;
-                if self.report_ignored {
-                    events.push(ScanEvent::Ignored(relative));
-                }
-                continue;
-            }
-            events.push(ScanEvent::Entry(entry));
-            if is_directory {
-                let child = if retained < retain {
-                    match self.root.open_child_directory_verified(
-                        &opened,
-                        &dir_entry.name,
-                        metadata,
-                    ) {
-                        Ok(child) => {
-                            retained += 1;
-                            Some(child)
-                        }
-                        Err(error) => {
-                            events.push(ScanEvent::Warning(ScanWarning {
-                                message: format!(
-                                    "scan: {}: {error:#}",
-                                    String::from_utf8_lossy(&relative)
-                                ),
-                                path: Some(relative),
-                                error: crate::fsops::wire_error(&error),
-                            }));
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-                children.push(DescriptorDirectory {
-                    relative,
-                    expected: metadata,
-                    opened: child,
-                    entries: None,
-                });
-            }
-        }
-        let remainder = if entries.is_empty() {
-            None
-        } else {
-            directory.opened = Some(opened);
-            directory.entries = Some(entries);
-            Some(directory)
-        };
-        Ok(DirectoryStep {
-            ignored,
-            events,
-            children,
-            remainder,
-        })
-    }
+/// What a scan has yet to do.
+enum Work {
+    /// A directory, and whether the reader knows that it is wanted.
+    Directory(Arc<Directory>, bool),
+    /// What is left of a large directory.
+    Rest(Box<Wide>),
 }
 
-fn produce_descriptor_scan(
-    scan: DescriptorScan<'_>,
-    mut directories: Vec<DescriptorDirectory>,
+/// A scan says which directories it takes later once the reader does not know
+/// that of the nearest `NEAR`, and then of `FAR`, so that threads have a while
+/// to read them.
+const NEAR: usize = 256;
+const FAR: usize = FIRST_BATCH;
+
+/// The events of a scan on their way to its consumer.
+struct Events {
     tx: SyncSender<ScanChunk>,
-) -> u64 {
-    const DIRECTORY_WORKERS: usize = 8;
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    let compact = scan.batches == Batching::Minimal;
-    let chunk_size = scan.batches.chunk();
-    let mut ignored_count = 0;
-    let mut chunk = Vec::with_capacity(chunk_size);
-    let mut entries_sent = 1;
-    let mut entries_in_chunk = 0;
-    let mut retained_directories = 0;
-    while !directories.is_empty() {
-        // Step a lone directory on this thread. The pool would give it a
-        // single worker anyway, and starting or waking the others only costs
-        // CPU: each idle worker spins, yielding, before it sleeps.
-        let pool = if !compact && directories.len() > 1 {
-            POOL.get_or_init(|| {
-                crate::resources::optional_pool("syq-scan-directory", DIRECTORY_WORKERS)
-            })
-            .as_ref()
-        } else {
-            None
-        };
-        // Keep the dispatcher inside the pool across a few empty rounds.
-        // Empty steps have no children, remainders, events or warnings, so
-        // skipping the producer round trip cannot change traversal order.
-        // Return every productive round before sending to the consumer: a
-        // backpressured scan must never occupy one of the shared pool threads.
-        use rayon::prelude::*;
-        let mut step_rounds = || {
-            let started = Instant::now();
-            for round in 0..8 {
-                let count = if compact {
-                    1
-                } else {
-                    DIRECTORY_WORKERS.min(directories.len())
-                };
-                let work: Vec<_> = (0..count).map(|_| directories.pop().unwrap()).collect();
-                retained_directories -= work.iter().filter(|d| d.opened.is_some()).count();
-                let available =
-                    DESCRIPTOR_DIRECTORY_FDS.saturating_sub(retained_directories + count);
-                let inspect = |(index, directory): (usize, DescriptorDirectory)| {
-                    let label = directory.relative.clone();
-                    let retain = available / count + usize::from(index < available % count);
-                    scan.step(directory, retain, !compact && count == 1)
-                        .map_err(|error| ScanWarning {
-                            message: format!(
-                                "scan: {}: {error:#}",
-                                String::from_utf8_lossy(&label)
-                            ),
-                            path: Some(label),
-                            error: crate::fsops::wire_error(&error),
-                        })
-                };
-                let steps: Vec<_> = if pool.is_some() {
-                    work.into_par_iter().enumerate().map(inspect).collect()
-                } else {
-                    work.into_iter().enumerate().map(inspect).collect()
-                };
-                ignored_count += steps
-                    .iter()
-                    .filter_map(|step| step.as_ref().ok())
-                    .map(|step| step.ignored)
-                    .sum::<u64>();
-                let productive = steps.iter().any(|step| match step {
-                    Ok(step) => {
-                        !step.events.is_empty()
-                            || !step.children.is_empty()
-                            || step.remainder.is_some()
-                    }
-                    Err(_) => true,
-                });
-                if productive
-                    || directories.is_empty()
-                    || round == 7
-                    || started.elapsed() >= FIRST_BATCH_MAX_DELAY
-                {
-                    return steps;
-                }
-            }
-            unreachable!("bounded empty-directory rounds always return")
-        };
-        let steps = match pool {
-            Some(pool) => pool.install(step_rounds),
-            None => step_rounds(),
-        };
-        let mut children = Vec::new();
-        let mut remainders = Vec::new();
-        for step in steps {
-            let events = match step {
-                Ok(step) => {
-                    children.extend(step.children);
-                    remainders.extend(step.remainder);
-                    step.events
-                }
-                Err(error) => vec![ScanEvent::Warning(error)],
-            };
-            for event in events {
-                entries_in_chunk += usize::from(matches!(event, ScanEvent::Entry(_)));
-                chunk.push(event);
-                if chunk.len() >= chunk_size
-                    && !send_scan_chunk(&tx, &mut chunk, &mut entries_sent, &mut entries_in_chunk)
-                {
-                    return ignored_count;
-                }
-            }
+    chunk: ScanChunk,
+    size: usize,
+}
+
+/// The consumer of a scan has gone.
+struct Gone;
+
+impl Events {
+    fn push(&mut self, event: ScanEvent) -> Result<(), Gone> {
+        self.chunk.push(event);
+        if self.chunk.len() < self.size {
+            return Ok(());
         }
-        retained_directories += children
-            .iter()
-            .chain(&remainders)
-            .filter(|d| d.opened.is_some())
-            .count();
-        // Finish already-open large directories before opening further ones.
-        // This bounds the number of directory name lists held across steps.
-        children.reverse();
-        directories.extend(children);
-        remainders.reverse();
-        directories.extend(remainders);
+        self.send()
     }
-    let _ = send_scan_chunk(&tx, &mut chunk, &mut entries_sent, &mut entries_in_chunk);
-    ignored_count
+
+    fn send(&mut self) -> Result<(), Gone> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let next = Vec::with_capacity(self.chunk.capacity());
+        let chunk = std::mem::replace(&mut self.chunk, next);
+        self.tx.send(chunk).map_err(|_| Gone)
+    }
+
+    /// Push what a directory holds in byte order, ignored paths included, and
+    /// give the directories in it to `below`.
+    fn push_listed(
+        &mut self,
+        entries: Vec<Vec<Found>>,
+        left_out: Vec<PathBytes>,
+        mut below: impl FnMut(Arc<Directory>),
+    ) -> Result<(), Gone> {
+        let mut left_out = left_out.into_iter().peekable();
+        for found in entries.into_iter().flatten() {
+            let path = match &found {
+                Ok((entry, _)) => &entry.path,
+                Err((path, _)) => path,
+            };
+            while let Some(ignored) = left_out.next_if(|ignored| ignored < path) {
+                self.push(ScanEvent::Ignored(ignored))?;
+            }
+            self.push(match found {
+                Ok((entry, directory)) => {
+                    directory.into_iter().for_each(&mut below);
+                    ScanEvent::Entry(entry)
+                }
+                Err((path, error)) => ScanEvent::Warning(ScanWarning {
+                    message: format!(
+                        "scan: cannot stat {}: {error:#}",
+                        String::from_utf8_lossy(&path)
+                    ),
+                    path: Some(path),
+                    error: crate::fsops::wire_error(&error.context("cannot stat")),
+                }),
+            })?;
+        }
+        left_out.try_for_each(|ignored| self.push(ScanEvent::Ignored(ignored)))
+    }
+}
+
+impl Scan {
+    /// Start the walks on a thread of their own.
+    fn start(self, tx: SyncSender<ScanChunk>) -> std::io::Result<JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("syq-descriptor-scan-producer".into())
+            .spawn(move || {
+                let size = self.batches.chunk();
+                let _ = self.walk(&mut Events {
+                    tx,
+                    chunk: Vec::with_capacity(size),
+                    size,
+                });
+            })
+    }
+
+    fn walk(mut self, events: &mut Events) -> Result<(), Gone> {
+        let mut start = |(path, seen): (PathBytes, _)| self.reader.start(&path, seen);
+        let scans: Vec<Vec<_>> = std::mem::take(&mut self.scans)
+            .into_iter()
+            .map(|starts| starts.into_iter().map(&mut start).collect())
+            .collect();
+        for starts in scans {
+            let ignored = self.walk_from(starts, events)?;
+            events.push(ScanEvent::End(ignored))?;
+            events.send()?;
+        }
+        Ok(())
+    }
+
+    /// Send what each directory holds, before what the directories in it do.
+    /// This returns how many entries it left out.
+    fn walk_from(&mut self, starts: Vec<Arc<Directory>>, events: &mut Events) -> Result<u64, Gone> {
+        let reader = &mut self.reader;
+        let mut ignored_count = 0;
+        let starts = starts.into_iter().rev();
+        let mut pending: Vec<_> = starts.map(|start| Work::Directory(start, true)).collect();
+        while !pending.is_empty() {
+            let mut next = pending.split_off(pending.len().saturating_sub(self.together));
+            next.reverse();
+            let (mut soon, mut later) = (Vec::new(), Vec::new());
+            for work in &mut next {
+                match work {
+                    Work::Directory(directory, _) => soon.push(directory.clone()),
+                    Work::Rest(wide) if self.batches == Batching::Normal => {
+                        reader.begin_part(wide);
+                    }
+                    Work::Rest(_) => {}
+                }
+            }
+            // Until the rest of a large directory is done, more of what is in
+            // it comes first. Threads go by name, so they would also read what
+            // an earlier part holds before what is in the last of these.
+            let rest_first = soon.len() < next.len();
+            let one_part = soon.windows(2).all(|pair| pair[0].precedes(&pair[1]));
+            let unknown = |work: &Work| matches!(work, Work::Directory(_, false));
+            if !rest_first && one_part && pending.iter().rev().take(NEAR).any(unknown) {
+                let mut last = &soon[soon.len() - 1];
+                for work in pending.iter_mut().rev().take(FAR) {
+                    let (directory, known) = match work {
+                        Work::Directory(next, known) if last.precedes(next) => (&*next, known),
+                        _ => break,
+                    };
+                    if !std::mem::replace(known, true) {
+                        later.push(directory.clone());
+                    }
+                    last = directory;
+                }
+            }
+            if self.batches != Batching::Normal {
+                // Hold no more than there is room for.
+                soon.append(&mut later);
+                std::mem::swap(&mut soon, &mut later);
+            }
+            reader.expect(soon, later, rest_first);
+            let (mut below, mut rest) = (Vec::new(), Vec::new());
+            for work in next {
+                let (directory, mut contents, mut wide) = match work {
+                    Work::Directory(directory, _) => {
+                        let contents = reader.take(&directory);
+                        (directory, Some(contents), None)
+                    }
+                    Work::Rest(mut wide) => {
+                        let contents = reader.take_part(&mut wide);
+                        (wide.directory().clone(), contents, Some(wide))
+                    }
+                };
+                if let Some(Contents::Wide(found)) = contents {
+                    contents = reader.take_part(wide.insert(found));
+                }
+                match contents {
+                    Some(Contents::Listed {
+                        entries,
+                        ignored,
+                        left_out,
+                    }) => {
+                        ignored_count += ignored;
+                        // Those in a part wait for their turn (`expect`).
+                        let known = wide.is_none() && !rest_first;
+                        events.push_listed(entries, left_out, |directory| {
+                            below.push(Work::Directory(directory, known));
+                        })?;
+                    }
+                    Some(Contents::Failed(error)) => {
+                        let path = reader.path(&directory);
+                        events.push(ScanEvent::Warning(ScanWarning {
+                            message: format!("scan: {}: {error:#}", String::from_utf8_lossy(&path)),
+                            path: Some(path),
+                            error: crate::fsops::wire_error(&error),
+                        }))?;
+                    }
+                    Some(Contents::Wide(_)) | None => {}
+                }
+                rest.extend(wide.filter(|wide| !wide.is_done()).map(Work::Rest));
+            }
+            // What is left of large directories comes first, so that few of
+            // their names wait at once.
+            pending.extend(below.into_iter().rev());
+            pending.extend(rest.into_iter().rev());
+        }
+        Ok(ignored_count)
+    }
 }
 
 /// What a scan produced, in order, that its consumer has not been given yet.
@@ -627,6 +534,7 @@ fn hold_chunk(
                 }
             }
             ScanEvent::Warning(message) => hold(Held::Warning(message)),
+            ScanEvent::End(_) => unreachable!("`Incoming` takes the end of a scan"),
         }
     }
     if batch.len() < limit {
@@ -642,29 +550,58 @@ fn hold_chunk(
     true
 }
 
-/// The next chunk if it has arrived, without waiting for it.
-fn arrived_chunk(rx: &Receiver<ScanChunk>) -> Result<ScanChunk, TryRecvError> {
-    // Tests hold every batch the limit allows, however fast the scan is.
-    #[cfg(debug_assertions)]
-    if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
-        return rx.recv().map_err(|_| TryRecvError::Disconnected);
-    }
-    rx.try_recv()
+/// The chunks of one scan. It is disconnected once that has ended.
+struct Incoming<'a> {
+    rx: &'a Receiver<ScanChunk>,
+    /// How many entries the scan left out, once it has ended.
+    ended: Option<u64>,
 }
 
-/// The next chunk for a first batch that already holds `FIRST_BATCH`
-/// entries, if it arrives within `remaining`.
-fn first_batch_chunk(
-    rx: &Receiver<ScanChunk>,
-    remaining: Duration,
-) -> Result<ScanChunk, RecvTimeoutError> {
-    // Tests fill the first batch however slow the scan is, so that batches
-    // split at the same entries on every machine.
-    #[cfg(debug_assertions)]
-    if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
-        return rx.recv().map_err(|_| RecvTimeoutError::Disconnected);
+impl Incoming<'_> {
+    fn note(&mut self, mut chunk: ScanChunk) -> ScanChunk {
+        if let Some(ScanEvent::End(ignored)) = chunk.last() {
+            self.ended = Some(*ignored);
+            chunk.pop();
+        }
+        chunk
     }
-    rx.recv_timeout(remaining)
+
+    fn next(&mut self) -> Option<ScanChunk> {
+        if self.ended.is_some() {
+            return None;
+        }
+        self.rx.recv().ok().map(|chunk| self.note(chunk))
+    }
+
+    /// The next chunk if it has arrived, without waiting for it.
+    fn arrived(&mut self) -> Result<ScanChunk, TryRecvError> {
+        // Tests hold every batch the limit allows, however fast the scan is.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
+            return self.next().ok_or(TryRecvError::Disconnected);
+        }
+        if self.ended.is_some() {
+            return Err(TryRecvError::Disconnected);
+        }
+        self.rx.try_recv().map(|chunk| self.note(chunk))
+    }
+
+    /// The next chunk for a first batch that already holds `FIRST_BATCH`
+    /// entries, if it arrives within `remaining`.
+    fn within(&mut self, remaining: Duration) -> Result<ScanChunk, RecvTimeoutError> {
+        // Tests fill the first batch however slow the scan is, so that batches
+        // split at the same entries on every machine.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
+            return self.next().ok_or(RecvTimeoutError::Disconnected);
+        }
+        if self.ended.is_some() {
+            return Err(RecvTimeoutError::Disconnected);
+        }
+        self.rx
+            .recv_timeout(remaining)
+            .map(|chunk| self.note(chunk))
+    }
 }
 
 /// Give the scan's events to `sink`, `ignored` and `warn` in order. With
@@ -673,7 +610,8 @@ fn first_batch_chunk(
 /// already arrived, so no batch waits for a later one to be scanned, and
 /// only while fewer than `HELD_NOTES` warnings and ignored paths are held
 /// with them. The last, partial batch is shown too; the caller gives it to
-/// `sink`.
+/// `sink`. This returns how many entries the scan left out, or `None` if it
+/// did not end.
 #[allow(clippy::too_many_arguments)]
 fn receive_scan(
     rx: &Receiver<ScanChunk>,
@@ -685,7 +623,8 @@ fn receive_scan(
     mut upcoming: Option<Upcoming<'_>>,
     ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
     warn: &mut dyn FnMut(ScanWarning),
-) -> Result<()> {
+) -> Result<Option<u64>> {
+    let mut incoming = Incoming { rx, ended: None };
     let mut first_batch = true;
     let mut held = VecDeque::new();
     let mut held_batches = 0;
@@ -694,7 +633,7 @@ fn receive_scan(
     loop {
         if let Some(upcoming) = &mut upcoming {
             while !first_batch && !finished && held_batches < AHEAD && held_notes < HELD_NOTES {
-                match arrived_chunk(rx) {
+                match incoming.arrived() {
                     Ok(chunk) => {
                         held_batches += usize::from(hold_chunk(
                             chunk,
@@ -737,7 +676,7 @@ fn receive_scan(
         }
         let chunk = if first_batch && batch.len() >= FIRST_BATCH {
             let remaining = FIRST_BATCH_MAX_DELAY.saturating_sub(scan_started.elapsed());
-            match first_batch_chunk(rx, remaining) {
+            match incoming.within(remaining) {
                 Ok(chunk) => Some(chunk),
                 Err(RecvTimeoutError::Timeout) => {
                     held.push_back(Held::Batch(std::mem::replace(
@@ -750,7 +689,7 @@ fn receive_scan(
                 Err(RecvTimeoutError::Disconnected) => None,
             }
         } else {
-            rx.recv().ok()
+            incoming.next()
         };
         // The first batch is never shown early: its sink runs before any
         // other batch is read.
@@ -773,7 +712,169 @@ fn receive_scan(
             upcoming,
         ));
     }
-    Ok(())
+    Ok(incoming.ended)
+}
+
+/// Scans that are under way, to be received one after another.
+pub(crate) struct Scans {
+    /// `None` once the producer is to stop.
+    rx: Option<Receiver<ScanChunk>>,
+    producer: Option<JoinHandle<()>>,
+    batches: Batching,
+}
+
+/// What a scan leaves out, and whether it is to give the paths.
+type LeftOut<'a> = (&'a [String], bool);
+
+impl Scans {
+    /// Start `scans`, each beneath its own one of `bases` or all beneath the
+    /// only one, of a source or not. The consumer may hold batches `ahead`.
+    fn start(
+        bases: Vec<(Arc<Root>, PathBytes)>,
+        scans: Vec<Starts>,
+        source: bool,
+        (ignore, report_ignored): LeftOut<'_>,
+        (batches, rounds): (Batching, Rounds),
+        ahead: bool,
+    ) -> Result<Self> {
+        let reading = Reading {
+            bases,
+            ignore: build_ignore(ignore)?.map(Arc::new),
+            report_ignored,
+            link_targets: true,
+            depth: None,
+            order: Order::Nested,
+            hold: Some(source),
+        };
+        let scan = Scan {
+            reader: Reader::for_scan(reading, batches, rounds.part),
+            batches,
+            together: rounds.together,
+            scans,
+        };
+        let (tx, rx) = scan_channel(batches, ahead);
+        Ok(Self {
+            producer: Some(scan.start(tx).context("start descriptor scan producer")?),
+            rx: Some(rx),
+            batches,
+        })
+    }
+
+    /// Give what the next scan finds in order, after the entry of its `root`.
+    /// This returns how many entries it left out.
+    fn receive(
+        &mut self,
+        root: Option<Entry>,
+        sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
+        upcoming: Option<Upcoming<'_>>,
+        ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
+        warn: &mut dyn FnMut(ScanWarning),
+    ) -> Result<u64> {
+        let mut batch = Vec::with_capacity(if self.batches == Batching::Minimal {
+            SMALL_BATCH + 1
+        } else {
+            FIRST_BATCH
+        });
+        batch.extend(root);
+        let mut ignored_batch = Vec::new();
+        let left_out = receive_scan(
+            self.rx.as_ref().expect("the producer has not been stopped"),
+            self.batches.batch(),
+            Instant::now(),
+            &mut batch,
+            &mut ignored_batch,
+            sink,
+            upcoming,
+            ignored,
+            warn,
+        )?;
+        let left_out = left_out.context("scan producer panicked")?;
+        if !batch.is_empty() {
+            sink(batch)?;
+        }
+        if !ignored_batch.is_empty() {
+            ignored(ignored_batch)?;
+        }
+        Ok(left_out)
+    }
+}
+
+impl Drop for Scans {
+    fn drop(&mut self) {
+        // It stops once nobody takes what it sends.
+        self.rx = None;
+        if let Some(producer) = self.producer.take() {
+            let _ = producer.join();
+        }
+    }
+}
+
+/// Named sources of a copy, looked up together. What the directories among
+/// them hold is scanned in one go, so that threads read ahead from one to the
+/// next.
+pub(crate) struct NamedSources {
+    /// Those not taken yet, in order, by what registered them.
+    sources: VecDeque<(RegisteredPath, Result<Entry>)>,
+    scans: Option<Scans>,
+    ignore: Vec<String>,
+}
+
+impl NamedSources {
+    pub fn look_up(
+        sources: Vec<(RegisteredPath, SourceScanRoot)>,
+        ignore: &[String],
+        batches: Batching,
+    ) -> Result<Self> {
+        let found = crate::fsops::look_up_each(&sources, |(_, scan)| {
+            read_selected_root(&scan.root, &scan.relative, scan.expected_leaf.as_ref())
+        });
+        let mut entries = VecDeque::with_capacity(sources.len());
+        let (mut bases, mut scans) = (Vec::new(), Vec::new());
+        for ((source, scan), found) in sources.into_iter().zip(found) {
+            entries.push_back((
+                source,
+                found.map(|(seen, entry)| {
+                    if entry.kind == crate::proto::Kind::Dir {
+                        bases.push((scan.root, scan.relative));
+                        scans.push(vec![(Vec::new(), seen)]);
+                    }
+                    entry
+                }),
+            ));
+        }
+        let scans = (!scans.is_empty()).then(|| {
+            let rounds = (batches, Rounds::of(batches));
+            Scans::start(bases, scans, true, (ignore, false), rounds, false)
+        });
+        Ok(Self {
+            sources: entries,
+            scans: scans.transpose()?,
+            ignore: ignore.to_vec(),
+        })
+    }
+
+    /// Whether the scan of `source` with these patterns is next.
+    pub fn is_next(&self, source: &RegisteredPath, ignore: &[String]) -> bool {
+        let next = self.sources.front();
+        self.ignore == ignore && next.is_some_and(|(next, _)| next == source)
+    }
+
+    /// Give what the next source holds.
+    pub fn scan_next(
+        &mut self,
+        sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
+        upcoming: Option<Upcoming<'_>>,
+        warn: &mut dyn FnMut(ScanWarning),
+    ) -> Result<u64> {
+        let (_, entry) = self.sources.pop_front().context("no source is left")?;
+        let entry = entry?;
+        match &mut self.scans {
+            Some(scans) if entry.kind == crate::proto::Kind::Dir => {
+                scans.receive(Some(entry), sink, upcoming, &mut |_| Ok(()), warn)
+            }
+            _ => sink(vec![entry]).map(|()| 0),
+        }
+    }
 }
 
 /// Read a selected scan root's metadata and entry, checked against its pinned
@@ -853,65 +954,35 @@ pub(crate) fn scan_descriptor_ahead(
         return Ok(0);
     }
 
-    let matcher = build_ignore(ignore)?;
-    let mut batch = Vec::with_capacity(if batches == Batching::Minimal {
-        SMALL_BATCH + 1
-    } else {
-        FIRST_BATCH
-    });
-    let scan_started = Instant::now();
-    batch.push(root_entry);
-    let mut ignored_batch = Vec::new();
-    let (tx, rx) = mpsc::sync_channel(if batches != Batching::Normal && upcoming.is_none() {
-        1
-    } else {
-        queued_chunks(upcoming.is_some())
-    });
-    let scan_root = scan_root.to_vec();
-    let producer = std::thread::Builder::new()
-        .name("syq-descriptor-scan-producer".into())
-        .spawn(move || {
-            produce_descriptor_scan(
-                DescriptorScan {
-                    root: &root,
-                    scan_root: &scan_root,
-                    hold_destination_for_test,
-                    ignore: matcher.as_ref(),
-                    report_ignored,
-                    batches,
-                },
-                vec![DescriptorDirectory {
-                    relative: Vec::new(),
-                    expected: metadata,
-                    opened: None,
-                    entries: None,
-                }],
-                tx,
-            )
+    let mut scans = Scans::start(
+        vec![(root, scan_root.to_vec())],
+        vec![vec![(Vec::new(), metadata)]],
+        !hold_destination_for_test,
+        (ignore, report_ignored),
+        (batches, Rounds::of(batches)),
+        upcoming.is_some(),
+    )?;
+    scans.receive(Some(root_entry), sink, upcoming, ignored, warn)
+}
+
+/// Look up `items`, together if there are at least `minimum`, in order. Each
+/// lookup holds a descriptor, so together they can need more than there are.
+/// Those that found none are repeated one by one.
+fn look_up_together<'a, T: Sync, R: Send + 'a>(
+    minimum: usize,
+    items: &'a [T],
+    look_up: impl Fn(&T) -> Result<R> + Sync + 'a,
+) -> impl Iterator<Item = Result<R>> + 'a {
+    let found = crate::fsops::look_up_from(minimum, items, &look_up);
+    found.into_iter().zip(items).map(move |(found, item)| {
+        found.or_else(|error| {
+            if crate::resources::exhausted(&error) {
+                look_up(item)
+            } else {
+                Err(error)
+            }
         })
-        .context("start descriptor scan producer")?;
-    let received = receive_scan(
-        &rx,
-        batches.batch(),
-        scan_started,
-        &mut batch,
-        &mut ignored_batch,
-        sink,
-        upcoming,
-        ignored,
-        warn,
-    );
-    drop(rx);
-    let produced = producer.join();
-    received?;
-    let ignored_count = produced.map_err(|_| anyhow::anyhow!("scan producer panicked"))?;
-    if !batch.is_empty() {
-        sink(batch)?;
-    }
-    if !ignored_batch.is_empty() {
-        ignored(ignored_batch)?;
-    }
-    Ok(ignored_count)
+    })
 }
 
 /// Walk disjoint selections together, returning paths relative to their common base.
@@ -920,64 +991,36 @@ pub(crate) fn scan_descriptor_selected(
     scan_root: &[u8],
     selections: &[PathBytes],
     sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
+    batches: Batching,
     upcoming: Option<Upcoming<'_>>,
     warn: &mut dyn FnMut(ScanWarning),
 ) -> Result<()> {
+    let minimum = if batches == Batching::Normal {
+        crate::fsops::parallel_minimum(root.on_network_file_system())
+    } else {
+        // Threads would take memory that is short.
+        usize::MAX
+    };
+    let found = look_up_together(minimum, selections, |relative| {
+        root.metadata(&RelativePath::new(&join(scan_root, relative))?)
+    });
     let mut directories = Vec::with_capacity(selections.len());
-    for relative in selections {
-        let metadata = root.metadata(&RelativePath::new(&join(scan_root, relative))?)?;
+    for (relative, metadata) in selections.iter().zip(found) {
+        let metadata = metadata?;
         if metadata.is_dir() {
-            directories.push(DescriptorDirectory {
-                relative: relative.clone(),
-                expected: metadata,
-                opened: None,
-                entries: None,
-            });
+            directories.push((relative.clone(), metadata));
         }
     }
-    directories.reverse();
-    let (tx, rx) = mpsc::sync_channel(queued_chunks(upcoming.is_some()));
-    let scan_root = scan_root.to_vec();
-    let scan_started = Instant::now();
-    let producer = std::thread::Builder::new()
-        .name("syq-descriptor-scan-producer".into())
-        .spawn(move || {
-            produce_descriptor_scan(
-                DescriptorScan {
-                    batches: Batching::Normal,
-                    root: &root,
-                    scan_root: &scan_root,
-                    hold_destination_for_test: false,
-                    ignore: None,
-                    report_ignored: false,
-                },
-                directories,
-                tx,
-            )
-        })
-        .context("start selected descriptor scan producer")?;
-    let mut batch = Vec::with_capacity(FIRST_BATCH);
-    let mut ignored_batch = Vec::new();
-    let received = receive_scan(
-        &rx,
-        BATCH,
-        scan_started,
-        &mut batch,
-        &mut ignored_batch,
-        sink,
-        upcoming,
-        &mut |_| Ok(()),
-        warn,
-    );
-    drop(rx);
-    let panicked = producer.join().is_err();
-    received?;
-    if panicked {
-        anyhow::bail!("selected descriptor scan producer panicked");
-    }
-    if !batch.is_empty() {
-        sink(batch)?;
-    }
+    // Listed directories come in one order however short memory is.
+    let mut scans = Scans::start(
+        vec![(root, scan_root.to_vec())],
+        vec![directories],
+        true,
+        (&[], false),
+        (batches, Rounds::NORMAL),
+        upcoming.is_some(),
+    )?;
+    scans.receive(None, sink, upcoming, &mut |_| Ok(()), warn)?;
     Ok(())
 }
 
@@ -987,38 +1030,6 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStringExt;
     use std::process::Command;
-
-    #[test]
-    fn compact_directory_scans_keep_every_name_in_order_across_shrinks() {
-        for batches in [Batching::Compact, Batching::Minimal, Batching::Remote] {
-            let count = 4 * BATCH + 1;
-            let name = |i: usize| format!("name-{i:08}").into_bytes();
-            let input = (0..count)
-                .rev()
-                .map(|i| RootDirectoryEntry::from_name(name(i), Some(crate::sys::MODE_REGULAR)))
-                .collect();
-            let mut entries = VecDeque::from(sorted_directory_entries(input));
-            let mut next = 0;
-            let mut shrinks = 0;
-            while !entries.is_empty() {
-                let before = entries.capacity();
-                let batch = batches.take_entries(&mut entries);
-                if entries.capacity() < before {
-                    assert!(entries.len() <= before / 2);
-                    shrinks += 1;
-                }
-                assert_eq!(batch.len(), batches.chunk().min(count - next));
-                for entry in batch {
-                    assert_eq!(entry.name, name(next));
-                    assert_eq!(entry.file_type, Some(crate::sys::MODE_REGULAR));
-                    next += 1;
-                }
-                assert_eq!(entries.len(), count - next);
-            }
-            assert_eq!(next, count);
-            assert!(shrinks > 0);
-        }
-    }
 
     #[test]
     fn duplicate_directory_names_leave_each_distinct_name_to_be_scanned() {
@@ -1239,6 +1250,86 @@ mod tests {
     }
 
     #[test]
+    fn lookups_that_find_no_descriptor_together_are_repeated() {
+        let io = |code| anyhow::Error::from(std::io::Error::from_raw_os_error(code));
+        let tries: Vec<_> = (0..100)
+            .map(|_| std::sync::atomic::AtomicUsize::new(0))
+            .collect();
+        let items: Vec<usize> = (0..tries.len()).collect();
+        for minimum in [1, usize::MAX] {
+            let found = look_up_together(minimum, &items, |&item| {
+                let tried = tries[item].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match item % 4 {
+                    1 if tried % 2 == 0 => Err(io(libc::EMFILE)),
+                    2 => Err(io(libc::EMFILE)),
+                    3 => Err(io(libc::ENOENT)),
+                    _ => Ok(item),
+                }
+            });
+            for (item, found) in found.enumerate() {
+                assert_eq!(found.ok(), (item % 4 < 2).then_some(item));
+            }
+        }
+        for (item, tries) in tries.into_iter().enumerate() {
+            assert_eq!(tries.into_inner(), 2 * [1, 2, 2, 1][item % 4]);
+        }
+    }
+
+    /// The lookups of listed directories hold a descriptor each. When there
+    /// are fewer than threads to look them up, the list is still scanned.
+    #[test]
+    fn listed_directories_are_scanned_with_few_descriptors() {
+        const CHILD_ENV: &str = "SYQ_TEST_LISTED_SCAN_LOW_FD_CHILD";
+        const TEST_NAME: &str = "scan::tests::listed_directories_are_scanned_with_few_descriptors";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .status_guarded()
+                .unwrap();
+            assert!(status.success(), "low descriptor subprocess failed");
+            return;
+        }
+        let temp = crate::test_support::tempdir().unwrap();
+        let listed: Vec<_> = (0..2000)
+            .map(|index| format!("in/{index:04}").into_bytes())
+            .collect();
+        for path in &listed {
+            let path = temp.path().join(std::str::from_utf8(path).unwrap());
+            fs::create_dir_all(path.join("below")).unwrap();
+        }
+        let root = Arc::new(Root::open(temp.path()).unwrap());
+        root.assume_network_file_system_for_test();
+        let mut limits = crate::fsops::nofile_limits().unwrap();
+        limits.rlim_cur = 128;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        // The pool of lookups starts before its threads find nothing to open.
+        crate::fsops::look_up_from(1, &[(); 64], |_| std::thread::yield_now());
+        let mut others = Vec::new();
+        while let Ok(other) = File::open("/dev/null") {
+            others.push(other);
+        }
+        others.truncate(others.len() - 6);
+        let mut found = Vec::new();
+        let scanned = scan_descriptor_selected(
+            root,
+            b"",
+            &listed,
+            &mut |batch| {
+                found.extend(batch.into_iter().map(|entry| entry.path));
+                Ok(())
+            },
+            Batching::Normal,
+            None,
+            &mut |warning| panic!("{warning}"),
+        );
+        drop(others);
+        scanned.unwrap();
+        let expected = listed.iter().map(|path| [path, &b"/below"[..]].concat());
+        assert_eq!(found, expected.collect::<Vec<_>>());
+    }
+
+    #[test]
     fn small_local_scan_bounds_batches_and_reports_the_same_files() {
         let temp = crate::test_support::tempdir().unwrap();
         let mut expected = vec![Vec::new()];
@@ -1343,10 +1434,6 @@ mod tests {
         // A symlink to a directory must also NOT match a directory-only pattern.
         std::os::unix::fs::symlink(temp.path().join("c_skip"), temp.path().join("linkdir"))
             .unwrap();
-        let root = Root::open(temp.path()).unwrap();
-        let opened = root
-            .open_directory(&RelativePath::new(b"").unwrap())
-            .unwrap();
         let matcher = build_ignore(&[
             "*.tmp".into(),
             "c_skip/".into(),
@@ -1354,15 +1441,19 @@ mod tests {
             "linkdir/".into(),
         ])
         .unwrap();
-        let scan = DescriptorScan {
-            batches: Batching::Normal,
-            root: &root,
-            scan_root: b"",
-            hold_destination_for_test: false,
-            ignore: matcher.as_ref(),
-            report_ignored: true,
-        };
-        let root_meta = root.metadata(&RelativePath::new(b"").unwrap()).unwrap();
+        let reader = Reader::for_scan(
+            Reading {
+                bases: vec![(Arc::new(Root::open(temp.path()).unwrap()), Vec::new())],
+                ignore: matcher.map(Arc::new),
+                report_ignored: true,
+                link_targets: true,
+                depth: None,
+                order: Order::Nested,
+                hold: None,
+            },
+            Batching::Minimal,
+            SMALL_BATCH,
+        );
         // Mix known type hints with `None` (`DT_UNKNOWN` fallback) and verify identical output.
         let hinted = vec![
             RootDirectoryEntry::from_name(b"a.keep".to_vec(), Some(crate::sys::MODE_REGULAR)),
@@ -1377,29 +1468,37 @@ mod tests {
             .iter()
             .map(|e| RootDirectoryEntry::from_name(e.name.clone(), None))
             .collect();
+        // One found to be ignored only after others that sort behind it.
+        let mut late = hinted.clone();
+        late[1].file_type = None;
         let run = |entries: Vec<RootDirectoryEntry>| {
-            let step = scan
-                .step(
-                    DescriptorDirectory {
-                        relative: Vec::new(),
-                        expected: root_meta,
-                        opened: Some(opened.try_clone().unwrap()),
-                        entries: Some(entries.into()),
-                    },
-                    0,
-                    false,
-                )
-                .unwrap();
-            let labels: Vec<_> = step
-                .events
+            let Contents::Listed {
+                entries,
+                ignored,
+                left_out,
+            } = reader.take_names(entries)
+            else {
+                panic!("the directory is small");
+            };
+            let mut events = Events {
+                tx: mpsc::sync_channel(1).0,
+                chunk: Vec::new(),
+                size: usize::MAX,
+            };
+            let mut children = Vec::new();
+            let pushed = events.push_listed(entries, left_out, |child| children.push(child));
+            assert!(pushed.is_ok() && children.is_empty());
+            let labels: Vec<_> = events
+                .chunk
                 .into_iter()
                 .map(|event| match event {
                     ScanEvent::Entry(e) => (true, e.path),
                     ScanEvent::Ignored(p) => (false, p),
                     ScanEvent::Warning(w) => panic!("unexpected warning: {w}"),
+                    ScanEvent::End(_) => panic!("the scan goes on"),
                 })
                 .collect();
-            (step.ignored, labels)
+            (ignored, labels)
         };
         let expected = (
             3u64,
@@ -1415,6 +1514,7 @@ mod tests {
         );
         assert_eq!(run(hinted), expected);
         assert_eq!(run(unknown), expected);
+        assert_eq!(run(late), expected);
     }
 
     #[test]
@@ -1475,6 +1575,198 @@ mod tests {
             scans.push((paths, ignored));
         }
         assert_eq!(scans[0], scans[1]);
+    }
+
+    /// What a scan gives: whether each path is kept or ignored, in order. It
+    /// takes `together` directories, or `part` names of a large one, before it
+    /// goes on to those in them, with what is left of large ones first.
+    fn events_in_order(root: &Path, together: usize, part: usize) -> Vec<(bool, String)> {
+        let list = |path: &str| {
+            let entries = fs::read_dir(root.join(path)).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let mut events = vec![(true, String::new())];
+        let mut pending = vec![(String::new(), list(""))];
+        while !pending.is_empty() {
+            let next = pending.split_off(pending.len().saturating_sub(together));
+            let (mut below, mut rest) = (Vec::new(), Vec::new());
+            for (path, mut names) in next.into_iter().rev() {
+                let left = names.split_off(part.min(names.len()));
+                for name in names {
+                    let name = [path.as_str(), &name].join("/");
+                    let name = name.trim_start_matches('/').to_owned();
+                    let kept = !name.ends_with(".tmp");
+                    if kept && root.join(&name).is_dir() {
+                        below.push((name.clone(), list(&name)));
+                    }
+                    events.push((kept, name));
+                }
+                if !left.is_empty() {
+                    rest.push((path, left));
+                }
+            }
+            pending.extend(below.into_iter().rev());
+            pending.extend(rest.into_iter().rev());
+        }
+        events
+    }
+
+    /// The order of entries stays the same however directories are read. It
+    /// decides which name of a file with several is checked and written.
+    #[test]
+    fn scans_give_entries_in_the_same_order_however_they_read_directories() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let create = |path: &str, files: usize, ignored: usize| {
+            fs::create_dir_all(temp.path().join(path)).unwrap();
+            for index in 0..files {
+                let name = if index < ignored { ".tmp" } else { "" };
+                let name = format!("{path}/{index:04}{name}");
+                fs::write(temp.path().join(name), b"").unwrap();
+            }
+        };
+        // The first is large only with what is ignored in it.
+        create("a", FIRST_BATCH + 1, FIRST_BATCH);
+        create("b", 3 * FIRST_BATCH + 5, FIRST_BATCH / 2);
+        create("c", 2 * FIRST_BATCH, 0);
+        for index in 0..30 {
+            create(&format!("b/{:04}-in/deep/er", 97 * index), index, index / 3);
+            create(&format!("d/e{index}/f"), SMALL_BATCH - 15 + index, 3);
+            create(&format!("e{index}"), index % 4, 1);
+        }
+        let root = Arc::new(Root::open(temp.path()).unwrap());
+        for (batches, together, part) in [
+            (Batching::Normal, 8, FIRST_BATCH),
+            (Batching::Remote, 8, FIRST_BATCH),
+            (Batching::Compact, 8, FIRST_BATCH),
+            (Batching::Minimal, 1, SMALL_BATCH),
+        ] {
+            let expected = events_in_order(temp.path(), together, part);
+            let events = std::cell::RefCell::new(Vec::new());
+            let push = |kept: bool, path: PathBytes| {
+                let path = String::from_utf8(path).unwrap();
+                events.borrow_mut().push((kept, path));
+            };
+            let ignored = scan_descriptor_ahead(
+                root.clone(),
+                b"",
+                None,
+                false,
+                false,
+                &["*.tmp".into()],
+                true,
+                &mut |batch| {
+                    batch.into_iter().for_each(|entry| push(true, entry.path));
+                    Ok(())
+                },
+                batches,
+                None,
+                &mut |paths| {
+                    paths.into_iter().for_each(|path| push(false, path));
+                    Ok(())
+                },
+                &mut |warning| panic!("{warning}"),
+            );
+            // Entries and ignored paths are handed on in batches of their own.
+            let found = events.into_inner();
+            for kept in [true, false] {
+                let of = |events: &[(bool, String)]| -> Vec<String> {
+                    let events = events.iter().filter(|event| event.0 == kept);
+                    events.map(|event| event.1.clone()).collect()
+                };
+                assert_eq!(of(&found), of(&expected));
+            }
+            let left_out = expected.iter().filter(|event| !event.0).count();
+            assert_eq!(ignored.unwrap(), left_out as u64);
+        }
+    }
+
+    /// Named sources give what a scan of each by itself does.
+    #[test]
+    fn named_sources_are_scanned_like_each_by_itself() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let create = |path: String| {
+            let path = temp.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"").unwrap();
+        };
+        for index in 0..FIRST_BATCH + 20 {
+            create(format!("large/{index:04}"));
+        }
+        for index in 0..30 {
+            create(format!("large/{:04}-in/file", 40 * index));
+            for name in ["first", "last"] {
+                create(format!("{name}/{index}/in/{name}"));
+                create(format!("{name}/{index}/left.tmp"));
+            }
+        }
+        create("file".into());
+        create("gone".into());
+        std::os::unix::fs::symlink("file", temp.path().join("link")).unwrap();
+        let names = ["first", "large", "file", "gone", "link", "last"];
+        let paths = names.map(|name| temp.path().join(name));
+        let paths: Vec<&Path> = paths.iter().map(|path| path.as_path()).collect();
+        let (ops, sources, _session) = crate::fsops::registered_source_worker(&paths);
+        fs::remove_file(temp.path().join("gone")).unwrap();
+        type Sink<'a> = &'a mut dyn FnMut(Vec<Entry>) -> Result<()>;
+        let root = |source| ops.source_scan_root(Some(source)).unwrap().unwrap();
+        let modes = [
+            Batching::Normal,
+            Batching::Remote,
+            Batching::Compact,
+            Batching::Minimal,
+        ];
+        for (batches, ignore) in modes.into_iter().flat_map(|batches| {
+            let patterns = [Vec::new(), vec!["*.tmp".to_owned()]];
+            patterns.map(|ignore| (batches, ignore))
+        }) {
+            let named = sources.iter().map(|source| (source.clone(), root(source)));
+            let mut named = NamedSources::look_up(named.collect(), &ignore, batches).unwrap();
+            for (name, source) in names.iter().zip(&sources) {
+                assert!(named.is_next(source, &ignore));
+                assert!(!named.is_next(source, &["other".to_owned()]));
+                let run = |scan: &mut dyn FnMut(Sink<'_>) -> Result<u64>| {
+                    let mut paths = Vec::new();
+                    let left_out = scan(&mut |batch| {
+                        paths.extend(batch.into_iter().map(|entry| (entry.path, entry.link)));
+                        Ok(())
+                    });
+                    (paths, left_out.map_err(|error| format!("{error:#}")))
+                };
+                let mut warn = |warning: ScanWarning| panic!("{warning}");
+                let found = run(&mut |sink| named.scan_next(sink, None, &mut warn));
+                let alone = run(&mut |sink| {
+                    let root = root(source);
+                    scan_descriptor_ahead(
+                        root.root,
+                        &root.relative,
+                        root.expected_leaf,
+                        false,
+                        false,
+                        &ignore,
+                        false,
+                        sink,
+                        batches,
+                        None,
+                        &mut |_| Ok(()),
+                        &mut warn,
+                    )
+                });
+                assert_eq!(found, alone, "{name}");
+                assert_eq!(found.1.is_err(), *name == "gone");
+                assert_eq!(
+                    found.1 == Ok(30),
+                    !ignore.is_empty() && name.ends_with("st")
+                );
+            }
+            assert!(!sources.iter().any(|source| named.is_next(source, &ignore)));
+        }
+        // Whoever gives up on them does not wait for all to be read.
+        let named = sources.iter().map(|source| (source.clone(), root(source)));
+        drop(NamedSources::look_up(named.collect(), &[], Batching::Normal).unwrap());
     }
 
     #[test]
