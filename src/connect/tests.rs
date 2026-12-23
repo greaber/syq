@@ -23,7 +23,7 @@ fn run(each: &[(Duration, bool)], limit: Option<Duration>) -> (Option<u16>, usiz
     let addresses: Vec<_> = (1..).zip(each).map(|(n, _)| address(n, n == 1)).collect();
     let (each, asked) = (each.to_vec(), Arc::new(AtomicUsize::new(0)));
     let (count, began) = (asked.clone(), Instant::now());
-    let won = race(&addresses, limit, move |address, _| {
+    let won = race(&addresses, limit, NEXT, move |address, _| {
         count.fetch_add(1, Ordering::SeqCst);
         let (wait, answers) = each[usize::from(address.port()) - 1];
         std::thread::sleep(wait);
@@ -86,7 +86,7 @@ fn the_last_of_many_addresses_is_still_tried_in_time() {
 fn an_attempt_gets_only_the_time_that_is_left() {
     let limit = NEXT * 4;
     let (first, second) = (address(1, true), address(2, false));
-    let raced = race(&[first, second], Some(limit), move |address, left| {
+    let raced = race(&[first, second], Some(limit), NEXT, move |address, left| {
         if address == first {
             std::thread::sleep(LONG);
         }
@@ -113,13 +113,42 @@ fn only_what_lost_is_avoided() {
     let [a, b] = [1, 2].map(|n| address(n, true));
     let [d, e] = [4, 5].map(|n| address(n, false));
     let mut seen = Seen::default();
-    seen.won(b, vec![]);
-    assert_eq!(seen.order(&[a, b, d, e]), [a, d, b, e]);
     seen.won(d, vec![a]);
+    // Nothing has answered over IPv6.
     assert_eq!(seen.order(&[a, b, e, d]), [e, d, b, a]);
-    // The other one stopped, and this one is back.
-    seen.won(a, vec![d]);
-    assert_eq!(seen.order(&[a, b, e, d]), [a, b, e, d]);
+    assert_eq!(seen.order(&[b, d]), [d, b]);
+    // One of them does, and the other one stopped.
+    seen.won(b, vec![d]);
+    assert_eq!(seen.order(&[a, b, e, d]), [b, e, a, d]);
+    seen.won(a, vec![]);
+    assert_eq!((seen.answered, seen.lost), (vec![b, a], vec![d]));
+}
+
+#[test]
+fn an_address_that_stops_answering_is_given_up() {
+    let (first, second) = (address(1, true), address(2, false));
+    let began = Instant::now();
+    let raced = race(&[first, second], None, NEXT / 2, move |address, _| {
+        if address == first {
+            std::thread::sleep(LONG);
+        }
+        Ok(())
+    });
+    assert_eq!(raced.unwrap().unwrap(), ((), second, vec![first]));
+    assert!(began.elapsed() < LONG / 4);
+}
+
+/// One address refuses, and the other one is silent.
+#[test]
+fn a_reason_is_told_rather_than_the_time() {
+    let (first, second) = (address(1, true), address(2, false));
+    let raced = race(&[first, second], Some(NEXT), NEXT, move |address, _| {
+        if address == second {
+            std::thread::sleep(LONG);
+        }
+        Err::<(), _>(refused())
+    });
+    assert!(matches!(raced, Err(Error::Io(_))));
 }
 
 /// Two hosts with the same addresses, of which each serves only one.
@@ -169,12 +198,18 @@ fn an_agent_downloads_from_the_address_that_answers() {
             stream.write_all(answer).unwrap();
         }
     });
-    let agent = agent_with(
-        Config::builder().proxy(None).build(),
-        Fixed(vec![gone, good]),
-    );
-    for _ in 0..3 {
-        let mut response = agent.get("http://several.test/").call().unwrap();
-        assert_eq!(response.body_mut().read_to_string().unwrap(), "hi");
+    let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+        .host("127.0.0.1")
+        .port(gone.port())
+        .no_proxy("several.test")
+        .build()
+        .unwrap();
+    for proxy in [None, Some(proxy)] {
+        let config = Config::builder().proxy(proxy).build();
+        let agent = agent_with(config, Fixed(vec![gone, good]));
+        for _ in 0..3 {
+            let mut response = agent.get("http://several.test/").call().unwrap();
+            assert_eq!(response.body_mut().read_to_string().unwrap(), "hi");
+        }
     }
 }

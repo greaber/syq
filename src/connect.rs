@@ -15,7 +15,7 @@ use std::{
 use ureq::{
     config::Config,
     unversioned::{
-        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+        resolver::{DefaultResolver, Resolver},
         transport::{time, ConnectionDetails, Connector, DefaultConnector, Transport},
     },
     Agent, Error,
@@ -25,6 +25,9 @@ use ureq::{
 /// 8305 recommends half of that, but here it includes the TLS handshake. For
 /// further ones it is twice as long.
 const NEXT: Duration = Duration::from_millis(500);
+/// The same for an address that has answered before. It may have stopped, but a
+/// server that is far away should not get twice as many connections.
+const KNOWN: Duration = Duration::from_secs(2);
 
 pub(crate) fn agent(config: Config) -> Agent {
     agent_with(config, DefaultResolver::default())
@@ -50,19 +53,23 @@ struct Seen {
     lost: Vec<SocketAddr>,
 }
 impl Seen {
-    /// The addresses in the order to try them. If one of a kind has lost,
-    /// others are more likely to.
+    /// The addresses in the order to try them. Those of a kind that has only
+    /// lost so far come after others.
     fn order(&self, addresses: &[SocketAddr]) -> Vec<SocketAddr> {
-        let lost: Vec<_> = (addresses.iter().filter(|a| self.lost.contains(a))).collect();
+        let has = |all: &[SocketAddr], v6| all.iter().any(|address| address.is_ipv6() == v6);
         let mut all = alternate(addresses);
         all.sort_by_key(|address| {
-            let kind = lost.iter().any(|lost| lost.is_ipv6() == address.is_ipv6());
-            (lost.contains(&address), kind)
+            let v6 = address.is_ipv6();
+            let kind = has(&self.lost, v6) && !has(&self.answered, v6);
+            (self.lost.contains(address), kind)
         });
         all
     }
     fn won(&mut self, address: SocketAddr, before: Vec<SocketAddr>) {
-        self.lost.retain(|lost| *lost != address);
+        self.answered
+            .retain(|other| *other != address && !before.contains(other));
+        self.lost
+            .retain(|other| *other != address && !before.contains(other));
         self.lost.extend(before);
         self.answered.push(address);
     }
@@ -78,29 +85,25 @@ impl Connector for Race {
     ) -> Result<Option<Self::Out>, Error> {
         // With a proxy, these need not be the addresses that are connected to.
         // ureq connects to the proxy itself through this connector again.
-        if details.addrs.len() < 2 || details.config.proxy().is_some() {
+        let proxy = details.config.proxy();
+        if details.addrs.len() < 2 || proxy.is_some_and(|proxy| !proxy.is_no_proxy(details.uri)) {
             return self.one.connect(details, chained);
         }
         let seen = || self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let host = details.uri.authority().map(ToString::to_string);
         let host = host.unwrap_or_default();
-        let (order, known) = {
+        let (order, patience) = {
             let mut seen = seen();
             let seen = seen.entry(host.clone()).or_default();
             let order = seen.order(&details.addrs);
             let known = seen.answered.contains(&order[0]);
-            (order, known)
+            (order, if known { KNOWN } else { NEXT })
         };
-        if known {
-            let mut addrs = details.addrs.clone();
-            addrs.copy_from_slice(&order);
-            return self.one.connect(&details_with(details, addrs), chained);
-        }
         let limit = match details.timeout.after {
             time::Duration::Exact(limit) => Some(limit),
             time::Duration::NotHappening => None,
         };
-        let raced = race(&order, limit, self.attempt(details))?;
+        let raced = race(&order, limit, patience, self.attempt(details))?;
         let (transport, address, before) = raced.ok_or(Error::Timeout(details.timeout.reason))?;
         seen().entry(host).or_default().won(address, before);
         Ok(transport)
@@ -144,25 +147,6 @@ impl Race {
     }
 }
 
-/// The same connection with the addresses in another order.
-fn details_with<'a>(
-    details: &ConnectionDetails<'a>,
-    addrs: ResolvedSocketAddrs,
-) -> ConnectionDetails<'a> {
-    ConnectionDetails {
-        uri: details.uri,
-        addrs,
-        config: details.config,
-        request_level: details.request_level,
-        resolver: details.resolver,
-        now: details.now,
-        timeout: details.timeout,
-        current_time: details.current_time.clone(),
-        run_connector: details.run_connector.clone(),
-        register_shutdown: details.register_shutdown.clone(),
-    }
-}
-
 /// The addresses in the order in which the system prefers them, but with those
 /// of IPv6 and IPv4 in turn. If one of a kind is silent, others often are too.
 fn alternate(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
@@ -179,20 +163,22 @@ fn alternate(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
     all
 }
 
-/// Connect to the first address that answers, or to none within `limit`. Each
-/// attempt is told the time that is left. Returns the connection, its address,
+/// Connect to the first address that answers, or to none within `limit`. The
+/// first one gets `patience` before the next one is tried. Each attempt is told
+/// the time that is left. Returns the connection, its address,
 /// and those tried before that. The attempts that are still under way end on
 /// their own.
 fn race<T: Send + 'static>(
     addresses: &[SocketAddr],
     limit: Option<Duration>,
+    patience: Duration,
     connect: impl Fn(SocketAddr, Option<Duration>) -> Result<T, Error> + Clone + Send + 'static,
 ) -> Result<Option<(T, SocketAddr, Vec<SocketAddr>)>, Error> {
     let end = limit.map(|limit| Instant::now() + limit);
     let left = || end.map(|end| end.saturating_duration_since(Instant::now()));
     let (sender, results) = mpsc::channel();
     let mut waiting = addresses.iter().copied();
-    let (mut running, mut wait) = (0, NEXT);
+    let (mut running, mut wait, mut failed) = (0, patience, None);
     loop {
         if let Some(address) = waiting.next() {
             let (sender, connect, left) = (sender.clone(), connect.clone(), left());
@@ -224,8 +210,12 @@ fn race<T: Send + 'static>(
                 if running == 0 && waiting.len() == 0 {
                     return Err(error);
                 }
+                // It says more than that others were silent.
+                failed = Some(error);
             }
-            Err(_) if left().is_some_and(|left| left.is_zero()) => return Ok(None),
+            Err(_) if left().is_some_and(|left| left.is_zero()) => {
+                return failed.map_or(Ok(None), Err);
+            }
             Err(_) => wait = NEXT * 2,
         }
     }
