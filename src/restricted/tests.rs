@@ -2514,6 +2514,67 @@ fn a_destination_in_the_home_resolves_from_where_the_home_is() {
     );
 }
 
+/// syq's questions about ssh's configuration end up in the trace as well, but
+/// they are not why the login failed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_management_login_gets_its_connection_from_syq_or_starts_again() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path();
+    crate::test_support::write_executable(
+        &root.join("ssh"),
+        r#"#!/bin/sh
+query= offered= trace= next=
+for argument do
+    [ -z "$next" ] || trace=$argument
+    next=
+    case "$argument" in
+        -G) query=yes ;;
+        -E) next=yes ;;
+        ProxyCommand=*--ssh-connect*) offered=yes ;;
+    esac
+done
+if [ "$query" ]; then
+    echo 'a question' >> "$trace"
+    [ -z "$offered" ] || printf 'proxycommand syq --ssh-connect\nproxyusefdpass yes\n'
+    echo 'hostname 127.0.0.1
+port 9
+addressfamily any
+canonicalizehostname false
+checkhostip no
+nohostauthenticationforlocalhost no
+permitlocalcommand no
+stricthostkeychecking accept-new
+tcpkeepalive true
+connectionattempts 1
+connecttimeout none'
+    exit
+fi
+echo "${offered:-no}" >> "$SYQ_TEST_LOGINS"
+[ "$offered" ] || echo 'ssh: the fixture is no server' >> "$trace"
+exit 255
+"#,
+        0o700,
+    );
+    std::env::set_var("SYQ_TEST_SSH_SCRIPT", "1");
+    std::env::set_var("SYQ_TEST_LOGINS", root.join("logins"));
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", root.display()));
+    let id = EnrollmentId::test_v4(1);
+    let request = RevokeRequest {
+        version: CONFIG_VERSION,
+        id,
+        target_login: "receiver".into(),
+        entry_public_key: String::new(),
+    };
+    let target = endpoint("receiver", "fixture", None).unwrap();
+    let error = revoke_over_route(&target, EnrollmentRoute::Configured, id, &request).unwrap_err();
+    assert!(is_enrollment_transport_failure(&error));
+    let error = format!("{error:#}");
+    assert!(error.contains("(ssh: the fixture is no server)"), "{error}");
+    let logins = fs::read_to_string(root.join("logins")).unwrap();
+    assert_eq!(logins, "yes\nno\n");
+}
+
 #[test]
 fn enrollment_ssh_failures_distinguish_transport_from_remote_rejection() {
     let target = SshEndpoint::from_parts("backup", "host-b", Some(2222)).unwrap();
