@@ -5360,6 +5360,14 @@ pub(super) fn preallocate_new_file_on(file: &File, dev: u64, size: u64) -> Resul
     preallocate_new_file(file, size, traits)
 }
 
+/// Reserve space for a new file whose parts arrive in any order.
+pub(crate) fn preallocate_download(file: &File, size: u64) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return preallocate_new_file_on(file, file.metadata()?.dev(), size);
+    #[cfg(not(target_os = "linux"))]
+    preallocate_new_file(file, size)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits) -> Result<()> {
     preallocate(f, size, traits, false)

@@ -654,6 +654,80 @@ fn unreadable_xattrs_are_reported_and_the_walk_goes_on() {
     );
 }
 
+/// Attributes are read ahead of the walk, by several threads or a batch at a
+/// time. The output, and what is reported in it, stays in the walk's order, and
+/// what comes after the last match of a limit is not reported.
+#[cfg(target_os = "linux")]
+#[test]
+fn attributes_read_ahead_keep_the_order_of_matches_and_reports() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    /// Reports go where the output does, without the reason.
+    struct Together(Vec<u8>);
+    impl Write for Together {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Sink for Together {
+        fn unreadable(&mut self, message: String) -> Result<()> {
+            let (what, _) = message.split_once(": ").unwrap();
+            writeln!(self.0, "{what}")?;
+            Ok(())
+        }
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut expected = Vec::new();
+    for index in 0..600 {
+        let name = format!("d{}/f{index:03}", index / 100);
+        let path = temp.path().join(&name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        if index % 7 == 0 {
+            if !set_test_xattr(&path) {
+                return;
+            }
+            expected.push(name.clone());
+        }
+        if index % 50 == 49 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if index % 7 == 0 {
+                expected.pop();
+            }
+            expected.push(format!("cannot read extended attributes of {name}"));
+        }
+    }
+    let mut opts = options(temp.path());
+    opts.where_expression = Some("has_xattr('user.syq-test')".into());
+    let run = |opts: &Options| {
+        let mut sink = Together(Vec::new());
+        let skipped = write_local(opts, &mut sink).unwrap();
+        let shown = String::from_utf8(sink.0).unwrap();
+        let shown: Vec<_> = shown.lines().map(str::to_owned).collect();
+        (shown, skipped)
+    };
+    let reported = |line: &&String| line.starts_with("cannot");
+    assert_eq!(run(&opts), (expected.clone(), 12));
+    let matches = expected.iter().filter(|line| !reported(line)).count();
+    // The last of 7 is in one batch with an entry that cannot be read.
+    for limit in [1, 7, 8, 40, matches] {
+        let last = expected
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !reported(line))
+            .nth(limit - 1);
+        let expected = &expected[..=last.unwrap().0];
+        opts.limit = Some(limit);
+        let skipped = expected.iter().filter(reported).count();
+        assert_eq!(run(&opts), (expected.to_vec(), skipped), "limit {limit}");
+    }
+}
+
 /// A socket's attributes read as absent on every platform, though macOS
 /// cannot open one to read them.
 #[test]
