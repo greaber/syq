@@ -299,6 +299,34 @@ fn assert_unchecked_upload(headers: &std::collections::HashMap<String, String>) 
 
 /// An AWS bucket with an Object Lock default retention period rejects
 /// uploads without Content-MD5 or a checksum.
+/// What a client sent up to the end of its headers, and nothing of the body
+/// after them. It is cut short if the connection ends or they are too long.
+/// Taking them byte by byte would need a system call for each, which was most
+/// of what these tests cost.
+fn read_head(socket: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut chunk = [0; 4096];
+    while head.len() <= 65536 {
+        let Ok(ready @ 1..) = socket.peek(&mut chunk) else {
+            break;
+        };
+        let before = head.len();
+        head.extend_from_slice(&chunk[..ready]);
+        // The end can have begun in what came before.
+        let from = before.saturating_sub(3);
+        let end = head[from..].windows(4).position(|four| four == b"\r\n\r\n");
+        if let Some(at) = end {
+            head.truncate(from + at + 4);
+        }
+        let taken = head.len() - before;
+        socket.read_exact(&mut chunk[..taken]).unwrap();
+        if end.is_some() {
+            break;
+        }
+    }
+    head
+}
+
 fn reply_checksum_required(socket: &mut TcpStream) {
     reply(
         socket,
@@ -326,16 +354,9 @@ fn serve(
     socket
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut raw = Vec::new();
-    let mut byte = [0];
-    while !raw.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).unwrap_or(0) == 0 {
-            return;
-        }
-        raw.push(byte[0]);
-        if raw.len() > 65536 {
-            return;
-        }
+    let raw = read_head(&mut socket);
+    if !raw.ends_with(b"\r\n\r\n") {
+        return;
     }
     requests.fetch_add(1, Ordering::Relaxed);
     let text = String::from_utf8(raw).unwrap();
