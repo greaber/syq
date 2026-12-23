@@ -16,14 +16,16 @@
 //!   takes two or three round trips instead of doubling up to it.
 //!
 //! Loss alone does not slow it down: some paths lose packets however slowly
-//! they are sent. It learns how much a path loses anyway, sends that much
-//! more to make up for it, and treats only loss beyond that as a sign of
-//! sending too fast. Now and then it stops making up for the loss to see that
-//! the loss stays: a rate limiter's drops would not.
+//! they are sent. It learns how much a path loses anyway and sends that much
+//! more to make up for it. When more is lost, it falls back to what arrives,
+//! and sends less still for a round trip. Only what is lost even then, with no
+//! queue on the way, is the path's own. A rate limiter's drops are not, nor
+//! are those that others cause: if copies that share a path made up for each
+//! other's drops, all of them would send ever more.
 //!
 //! Sharing a full queue with TCP needs more, because TCP takes whatever
-//! others leave. While others keep the queue from emptying, it sends at least
-//! what as many TCP connections as syq would otherwise open would get.
+//! others leave. While others keep the queue from emptying, it sends what as
+//! many TCP connections as syq would otherwise open would.
 
 use super::packet::Ack;
 use super::{Time, MILLISECOND, SECOND};
@@ -49,6 +51,8 @@ const DRAIN_GAIN: f64 = 0.5;
 /// How much faster than measured to send when looking for more. It shrinks
 /// while there is none and grows while there is.
 const UP_GAINS: std::ops::RangeInclusive<f64> = 1.1..=2.0;
+/// What to add to that in a round trip, however slow it is.
+const FAIR_STEP: f64 = 16.0 * PACKET as f64;
 /// Round trips at the measured rate between looking for more.
 const CRUISE_ROUNDS: u64 = 6;
 /// Round trips a rate measurement counts for.
@@ -59,15 +63,18 @@ const LOSS_MARGIN: f64 = 0.02;
 const MAX_LOSS_FLOOR: f64 = 0.5;
 /// Loss worth checking that sending less does not cure.
 const CHECKED_LOSS: f64 = 0.01;
-/// How many TCP connections to compete like: as many as a copy starts with.
+/// How many TCP connections to compete like: as many as a copy starts with,
+/// or fewer where each would find room for fewer packets than this.
 const RIVAL_CONNECTIONS: usize = 16;
-/// How hard to press for more of a contested path. Sixteen BBR connections
-/// each press with a gain of 1.25 for one round trip in eight, and one that
-/// already has most of the path gains less from the same pressure.
-const PRESS_GAIN: f64 = 1.6;
-/// The rounds of a cycle of competing: holding, then pressing, then checking
-/// the loss as `Phase::Check` does.
-const PRESS_ROUND: u64 = 6;
+const SMALL_WINDOW: f64 = 12.0;
+/// How much of its window an imitated connection adds in a round trip until
+/// it loses a packet.
+const GROWTH: f64 = 0.1;
+/// How much of the measured rate to send at while checking how much of the
+/// loss stays.
+const CHECK_GAIN: f64 = 0.75;
+/// The round of a cycle of competing that checks the loss as `Phase::Check`
+/// does.
 const CHECK_ROUND: u64 = 7;
 /// Refresh the shortest round trip when nothing near it was seen this long.
 const ROUND_TRIP_AGE: Time = 10 * SECOND;
@@ -114,7 +121,7 @@ enum Phase {
     Drain,
     /// Holding the measured rate until this round.
     Cruise { until: u64 },
-    /// Not making up for loss for a round, to see whether it stays.
+    /// Sending less for a round, to see whether the loss stays.
     Check { round: u64 },
     /// Keeping up with others that fill the queue, since `began`, in cycles of
     /// which this one started in round `cycle`.
@@ -167,6 +174,10 @@ pub(super) struct Controller {
     /// between checks while it holds up.
     check_in: u32,
     check_every: u32,
+    /// More was lost lately than the floor explains.
+    check_wanted: bool,
+    /// What the checks since the last conclusion found.
+    checked: Tally,
     /// Since when packets have been queueing.
     queued_since: Option<Time>,
     rivals: Rivals,
@@ -197,6 +208,8 @@ pub(super) struct Controller {
 
     // Looking for more.
     up_gain: f64,
+    /// How much faster it went, and from where.
+    up_tried: f64,
     up_from: f64,
     up_best: f64,
     up_tally: Tally,
@@ -226,6 +239,8 @@ struct Tally {
     kind: TallyKind,
     delivered: u64,
     lost: u64,
+    /// The shortest trip among them.
+    trip: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -283,6 +298,8 @@ impl Controller {
             repeats: REPEATS,
             check_in: 0,
             check_every: 1,
+            check_wanted: false,
+            checked: Tally::default(),
             queued_since: None,
             rivals: Rivals::default(),
             round: 0,
@@ -300,6 +317,7 @@ impl Controller {
             full_rate: 0.0,
             full_rounds: 0,
             up_gain: 1.25,
+            up_tried: 1.25,
             up_from: 0.0,
             up_best: 0.0,
             up_tally: Tally::default(),
@@ -343,20 +361,17 @@ impl Controller {
             Phase::Start => return self.start_rate(measured).max(MIN_RATE),
             Phase::Drain => DRAIN_GAIN * measured,
             Phase::Cruise { .. } | Phase::Look { .. } => measured,
-            Phase::Check { .. } => return measured.max(MIN_RATE),
+            Phase::Check { .. } => return (CHECK_GAIN * measured).max(MIN_RATE),
             Phase::Compete { cycle, .. } => {
-                // Enough to keep the window full. Other BBR senders take what
-                // they can get, so press for more now and then as they do.
+                if self.round - cycle == CHECK_ROUND {
+                    return (CHECK_GAIN * measured).max(MIN_RATE);
+                }
+                // Enough to keep the window full.
                 let window = self.rivals.window() * PACKET as f64;
                 let rate = 1.2 * window * SECOND as f64 / self.round_trip as f64;
-                let held = match self.round - cycle {
-                    PRESS_ROUND => PRESS_GAIN * measured / (1.0 - self.loss_floor),
-                    CHECK_ROUND => measured,
-                    _ => measured / (1.0 - self.loss_floor),
-                };
-                return rate.max(held).max(MIN_RATE);
+                return rate.max(MIN_RATE);
             }
-            Phase::Up { .. } => self.up_gain * measured,
+            Phase::Up { .. } => self.up_gain_now() * measured,
             Phase::Settle { .. } if self.trip.queue() > self.small_queue() => 0.75 * measured,
             Phase::Settle { .. } => measured,
         };
@@ -393,6 +408,15 @@ impl Controller {
         grown.max(self.grown.min(most))
     }
 
+    /// How much faster than measured to send when looking for more. Who has
+    /// little of a shared path grows faster than who has much, which is what
+    /// makes their shares even.
+    fn up_gain_now(&self) -> f64 {
+        let link = self.bursts.rate().unwrap_or(0.0);
+        let step = (link / 32.0).min(FAIR_STEP * SECOND as f64 / self.min_round_trip as f64);
+        self.up_gain + step / self.measured_rate().max(MIN_RATE)
+    }
+
     /// The most to have in flight.
     pub(super) fn cap(&self) -> u64 {
         self.wanted_in_flight().min(MOST_IN_FLIGHT)
@@ -406,10 +430,8 @@ impl Controller {
         let most = match self.phase {
             Phase::Start => 1.25 * self.rate() * self.min_round_trip as f64 / SECOND as f64,
             Phase::Look { .. } => return (pipe / 2.0) as u64 + 4 * PACKET,
-            Phase::Up { .. } => pipe * (2.0f64).max(self.up_gain * 1.5),
-            Phase::Compete { .. } => {
-                return ((self.rivals.window() * PACKET as f64) as u64).max(2 * self.pipe());
-            }
+            Phase::Up { .. } => pipe * (2.0f64).max(self.up_gain_now() * 1.5),
+            Phase::Compete { .. } => self.rivals.window() * PACKET as f64,
             _ => pipe * 2.0,
         };
         // Acknowledgements come in bunches, so allow for those on their way.
@@ -592,6 +614,9 @@ impl Controller {
         for tally in self.tallies_of(stamp) {
             tally.delivered += size;
         }
+        if stamp.at >= self.rivals.since {
+            self.rivals.arrived += 1.0;
+        }
         if self.newest.is_none_or(|newest| newest.at <= stamp.at) {
             self.newest = Some(*stamp);
         }
@@ -605,7 +630,7 @@ impl Controller {
         }
         self.count(true);
         if stamp.at >= self.rivals.since {
-            self.rivals.unfelt_losses += 1;
+            self.rivals.lost += 1.0;
         }
         for tally in self.tallies_of(stamp) {
             tally.lost += size;
@@ -648,7 +673,11 @@ impl Controller {
         let now = self.in_order(now);
         self.heard_at = now;
         self.arrived_at = self.arrived_at.max(ack.arrival);
-        self.trip.add(now, ack.arrival.wrapping_sub(at) as i64);
+        let trip = ack.arrival.wrapping_sub(at) as i64;
+        self.trip.add(now, trip);
+        if let Some(tally) = self.tallies.iter_mut().rev().find(|t| t.since <= at) {
+            tally.trip = Some(tally.trip.map_or(trip, |shortest| shortest.min(trip)));
+        }
         let round_trip = round_trip.max(1);
         if self.measured_round_trip {
             let off = self.round_trip.abs_diff(round_trip);
@@ -746,7 +775,6 @@ impl Controller {
             Phase::Cruise { .. } => TallyKind::Cruise,
             Phase::Check { .. } => TallyKind::Check,
             Phase::Compete { cycle, .. } => match self.round - cycle {
-                PRESS_ROUND => TallyKind::Other,
                 CHECK_ROUND => TallyKind::Check,
                 _ => TallyKind::Contested,
             },
@@ -809,8 +837,6 @@ impl Controller {
         let before = std::mem::replace(&mut self.round_delivered, self.delivered);
         let rate = (self.delivered - before) as f64 * SECOND as f64 / (now - began).max(1) as f64;
         self.round_rates = [rate, self.round_rates[0]];
-        // A whole round's worth arrived faster than that, so it does fit.
-        self.ceiling = self.ceiling.max(rate);
         self.rates.expire(self.round);
         if self.rates.max() <= self.ceiling {
             self.ceiling = f64::INFINITY;
@@ -840,11 +866,23 @@ impl Controller {
             .get(1)
             .is_some_and(|next| next.since <= settled)
         {
-            let tally = self.tallies.pop_front().expect("a tally");
+            let mut tally = self.tallies.pop_front().expect("a tally");
+            if tally.kind == TallyKind::Check {
+                // The loss is the path's own only if others left room.
+                let queue = tally.trip.map_or(0, |trip| self.trip.beyond_shortest(trip));
+                if queue > self.small_queue() {
+                    self.check_wanted = false;
+                    continue;
+                }
+                // Several checks may be needed for enough packets.
+                tally.delivered += self.checked.delivered;
+                tally.lost += self.checked.lost;
+                self.checked = tally;
+            }
             let Some(loss) = tally.loss() else {
                 // Too few packets to tell loss from chance count with the next.
                 let next = &mut self.tallies[0];
-                if next.kind == tally.kind {
+                if next.kind == tally.kind && tally.kind != TallyKind::Check {
                     next.since = tally.since;
                     next.delivered += tally.delivered;
                     next.lost += tally.lost;
@@ -864,29 +902,30 @@ impl Controller {
                 self.loss_doubt = 2.0 * loss.error;
                 loss.ratio
             } else if tally.kind == TallyKind::Check {
-                if loss.ratio < self.loss_floor / 2.0 {
+                // What is lost although there was room to spare is not our
+                // doing. Nothing else shows that: when others share the path,
+                // each would take the others' overflow for the path's own
+                // loss, and all would send ever more to make up for it.
+                self.check_wanted = false;
+                self.checked = Tally::default();
+                let off = (loss.ratio - self.loss_floor).abs();
+                if off > 2.0 * loss.error + LOSS_MARGIN / 2.0 {
                     self.check_every = 1;
                     loss.ratio
                 } else {
                     self.check_every = (self.check_every * 2).min(8);
-                    self.loss_floor
+                    self.loss_floor + (loss.ratio - self.loss_floor) / 4.0
                 }
             } else if tally.kind == TallyKind::Other {
                 continue;
             } else {
-                if tally.kind == TallyKind::Cruise
-                    && loss.exceeds(self.loss_floor + LOSS_MARGIN)
-                    && self.latest_rate > 0.0
-                {
-                    // Sending no faster than what used to arrive, yet more
-                    // is lost than before: the path carries less now.
-                    self.ceiling = self.measured_rate().min(self.latest_rate);
+                if loss.exceeds(self.loss_floor + LOSS_MARGIN) {
+                    // More is lost than the path always loses. Send what
+                    // arrived lately, and see whether the loss stays.
+                    self.slow_down();
+                    self.check_wanted = true;
                 }
-                if loss.ratio < self.loss_floor {
-                    (self.loss_floor + loss.ratio) / 2.0
-                } else {
-                    self.loss_floor + (loss.ratio - self.loss_floor) / 4.0
-                }
+                self.loss_floor.min((self.loss_floor + loss.ratio) / 2.0)
             };
             self.loss_floor = floor.min(MAX_LOSS_FLOOR);
         }
@@ -932,9 +971,13 @@ impl Controller {
                 if now >= self.near_shortest_at + ROUND_TRIP_AGE {
                     self.look(now);
                 } else if self.share(now).is_some_and(|share| share < 0.85) {
-                    self.rivals = Rivals::new(now, self.inflight.max(self.pipe()));
+                    let link = self.bursts.rate().unwrap_or(0.0);
+                    let room = link * self.round_trip as f64 / SECOND as f64;
+                    self.rivals = Rivals::new(now, self.inflight.max(self.pipe()), room as u64);
                     let cycle = self.round;
                     self.enter(now, Phase::Compete { began: now, cycle });
+                } else if self.check_wanted {
+                    self.check(now);
                 } else if self.round >= until && self.starved_until == 0 {
                     self.go_up(now);
                 }
@@ -950,10 +993,11 @@ impl Controller {
                 }
             }
             Phase::Compete { began, .. } => {
-                self.rivals.update(now, self.round_trip);
+                self.rivals.update(now, self.round_trip, self.loss_floor);
                 if now >= began.max(self.near_shortest_at) + ROUND_TRIP_AGE {
                     self.look(now);
                 } else if self.share(now).is_none_or(|share| share > 0.95) {
+                    self.slow_down();
                     self.enter(now, Phase::Drain);
                 }
             }
@@ -1003,8 +1047,7 @@ impl Controller {
     fn cruise(&mut self, now: Time) {
         if self.loss_floor > CHECKED_LOSS {
             if self.check_in == 0 {
-                self.check_in = self.check_every;
-                self.enter(now, Phase::Check { round: self.round });
+                self.check(now);
                 return;
             }
             self.check_in -= 1;
@@ -1017,8 +1060,23 @@ impl Controller {
         );
     }
 
+    /// Send no faster than data arrived lately.
+    fn slow_down(&mut self) {
+        let arrived = self.round_rates[0].max(self.round_rates[1]);
+        if arrived > 0.0 {
+            self.ceiling = self.measured_rate().min(arrived);
+        }
+    }
+
+    fn check(&mut self, now: Time) {
+        self.check_wanted = false;
+        self.check_in = self.check_every;
+        self.enter(now, Phase::Check { round: self.round });
+    }
+
     fn go_up(&mut self, now: Time) {
         self.up_from = self.measured_rate();
+        self.up_tried = self.up_gain_now();
         self.up_best = 0.0;
         self.enter(now, Phase::Up { began: now });
         self.up_tally = Tally::new(now, TallyKind::Other);
@@ -1036,7 +1094,7 @@ impl Controller {
         if !overfull {
             self.ceiling = self.ceiling.max(self.up_best);
         }
-        let more = 1.0 + (self.up_gain - 1.0) * 0.4;
+        let more = 1.0 + (self.up_tried - 1.0) * 0.4;
         if self.up_best > self.up_from * more
             && !overfull
             && self.trip.queue() <= self.small_queue()
@@ -1061,20 +1119,27 @@ struct Rivals {
     growing: bool,
     since: Time,
     updated: Time,
-    unfelt_losses: u32,
+    /// Packets sent since then that arrived and that were lost, as far as the
+    /// connections have not felt it.
+    arrived: f64,
+    lost: f64,
     /// Picks which connection a loss hits.
     random: u64,
 }
 
 impl Rivals {
-    fn new(now: Time, inflight: u64) -> Self {
-        let each = inflight as f64 / PACKET as f64 / RIVAL_CONNECTIONS as f64;
+    /// With `inflight` of the `room` that the path and its queue have.
+    fn new(now: Time, inflight: u64, room: u64) -> Self {
+        let count = room as f64 / PACKET as f64 / SMALL_WINDOW;
+        let count = count.clamp(1.0, RIVAL_CONNECTIONS as f64).floor();
+        let each = (inflight as f64 / PACKET as f64 / count).max(2.0);
         Self {
-            windows: vec![(each.max(2.0), each.max(2.0), 0); RIVAL_CONNECTIONS],
+            windows: vec![(each, each, 0); count as usize],
             growing: true,
             since: now,
             updated: now,
-            unfelt_losses: 0,
+            arrived: 0.0,
+            lost: 0.0,
             random: inflight | 1,
         }
     }
@@ -1083,11 +1148,15 @@ impl Rivals {
         self.windows.iter().map(|connection| connection.0).sum()
     }
 
-    fn update(&mut self, now: Time, round_trip: Time) {
+    /// Losses that the path always has, `floor` of all packets, are not felt.
+    fn update(&mut self, now: Time, round_trip: Time, floor: f64) {
         let elapsed = (now - self.updated).min(round_trip);
         self.updated = now;
-        let losses = std::mem::take(&mut self.unfelt_losses);
-        for _ in 0..losses.min(4 * RIVAL_CONNECTIONS as u32) {
+        let settled = std::mem::take(&mut self.arrived) + self.lost;
+        self.lost = (self.lost - floor * settled).max(-2.0);
+        let felt = self.lost.max(0.0).floor();
+        self.lost -= felt;
+        for _ in 0..(felt as usize).min(4 * RIVAL_CONNECTIONS) {
             // A loss hits a connection about as often as it sends.
             self.random ^= self.random << 13;
             self.random ^= self.random >> 7;
@@ -1106,8 +1175,9 @@ impl Rivals {
         }
         for (window, peak, reduced_at) in &mut self.windows {
             if self.growing {
-                // Gentler than a new connection, which would double.
-                *window *= 1.0 + 0.5 * elapsed as f64 / round_trip as f64;
+                // Far gentler than a new connection, which would double: the
+                // path is full, and its queue may be short.
+                *window *= 1.0 + GROWTH * elapsed as f64 / round_trip as f64;
                 *peak = *window;
                 *reduced_at = now;
                 continue;
@@ -1246,12 +1316,17 @@ impl ShortestTrip {
     /// How much longer than the shortest trip even the quickest of the last
     /// few took: the time spent in a queue.
     fn queue(&self) -> Time {
+        let quickest = self.recent.iter().min();
+        quickest.map_or(0, |trip| self.beyond_shortest(*trip))
+    }
+
+    /// How much longer than the shortest trip this one took.
+    fn beyond_shortest(&self, trip: i64) -> Time {
         let Some((_, shortest)) = self.current else {
             return 0;
         };
         let base = self.previous.map_or(shortest, |other| other.min(shortest));
-        let quickest = self.recent.iter().min().copied().unwrap_or(base);
-        (quickest - base).max(0) as Time
+        (trip - base).max(0) as Time
     }
 }
 

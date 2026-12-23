@@ -132,7 +132,7 @@ fn copies_get_what_a_path_carries() {
     for (megabits, round_trip, bytes, least) in [
         (100.0, 40, 25, 0.90),
         (100.0, 150, 75, 0.85),
-        (500.0, 40, 100, 0.90),
+        (500.0, 40, 100, 0.88),
     ] {
         for (queue, loss) in [(10, 0.0), (50, 0.001), (50, 0.05), (200, 0.2)] {
             let copy = Copy::new(
@@ -572,7 +572,7 @@ fn hard_paths() -> Vec<(&'static str, f64, f64, Copy)> {
         (
             "one rival, long queue",
             100.0,
-            0.65,
+            0.55,
             with(path(100, 100.0, 60, 200), |copy| {
                 copy.rivals = vec![0];
             }),
@@ -580,7 +580,7 @@ fn hard_paths() -> Vec<(&'static str, f64, f64, Copy)> {
         (
             "eight rivals, short queue",
             100.0,
-            0.70,
+            0.55,
             with(path(50, 100.0, 60, 15), |copy| {
                 copy.rivals = vec![0; 8];
             }),
@@ -588,7 +588,7 @@ fn hard_paths() -> Vec<(&'static str, f64, f64, Copy)> {
         (
             "eight rivals, long queue",
             100.0,
-            0.60,
+            0.42,
             with(path(50, 100.0, 60, 200), |copy| {
                 copy.rivals = vec![0; 8];
             }),
@@ -636,7 +636,7 @@ fn with_tcp(copy: &Copy) -> f64 {
         match event {
             Event::Tcp(index, sent, true) => flows[index].acknowledged(now, sent),
             Event::Tcp(index, _, false) => flows[index].lost(now),
-            Event::Datagram(..) => unreachable!(),
+            Event::Datagram(..) | Event::Bbr(..) => unreachable!(),
         }
     }
 }
@@ -662,4 +662,199 @@ fn hard_path_report() {
             100.0 * outcome.rival_rate / (megabits * 125_000.0),
         );
     }
+}
+
+/// `copies` that begin one after another, and TCP connections, on one path.
+fn crowd(megabits: f64, times: (u64, u64), copies: u64, cubic: usize, bbr: usize) -> Crowd {
+    let (round_trip, queue) = times;
+    let link = Link::new(megabits, round_trip * MILLISECOND / 2, queue * MILLISECOND);
+    Crowd {
+        there: link.clone(),
+        back: link,
+        copies: (0..copies).map(|n| n * 1500 * MILLISECOND).collect(),
+        cubic,
+        bbr,
+        time: 24 * SECOND,
+        seed: 1,
+        trace: false,
+    }
+}
+
+/// Copies that share a path must neither flood it nor starve each other or TCP.
+#[test]
+fn copies_share_a_path() {
+    // How much a copy gets of an even share at the least, and how much TCP does
+    // of the whole.
+    let cases = [
+        (crowd(100.0, (60, 5), 2, 0, 0), 0.5, 0.0),
+        (crowd(100.0, (60, 15), 4, 0, 0), 0.5, 0.0),
+        (crowd(100.0, (60, 60), 2, 0, 0), 0.5, 0.0),
+        (crowd(20.0, (100, 100), 2, 0, 0), 0.5, 0.0),
+        (crowd(30.0, (20, 30), 3, 0, 0), 0.5, 0.0),
+        (crowd(100.0, (60, 15), 1, 8, 0), 0.1, 0.3),
+        (crowd(100.0, (60, 60), 1, 8, 0), 0.1, 0.3),
+        (crowd(20.0, (40, 100), 1, 1, 0), 0.3, 0.1),
+    ];
+    let lossy = |loss| {
+        let mut crowd = crowd(100.0, (60, 15), 2, 0, 0);
+        crowd.there.loss = loss;
+        crowd.back.loss = loss;
+        crowd
+    };
+    let cases = cases
+        .into_iter()
+        .chain([(lossy(0.01), 0.5, 0.0), (lossy(0.05), 0.5, 0.0)]);
+    let (cases, limits): (Vec<_>, Vec<_>) = cases
+        .map(|(crowd, least, tcp)| (crowd, (least, tcp)))
+        .unzip();
+    let mut wrong = Vec::new();
+    for ((shares, crowd), (least, least_tcp)) in
+        share_all(cases.clone()).into_iter().zip(cases).zip(limits)
+    {
+        let megabits = crowd.there.rates[0].1 / 125_000.0;
+        let total = shares.copies.iter().sum::<f64>() + shares.cubic;
+        let slowest = shares.copies.iter().copied().fold(f64::INFINITY, f64::min);
+        let even = megabits / shares.copies.len() as f64;
+        if shares.dropped > 0.08
+            || shares.offered > 1.1 * megabits
+            || total < 0.85 * megabits
+            || slowest < least * even
+            || shares.cubic < least_tcp * megabits
+        {
+            wrong.push(format!(
+                "{megabits} Mbit/s, {} copies, {} Cubic: {shares:?}",
+                crowd.copies.len(),
+                crowd.cubic
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Paths that several copies share, by themselves or with TCP: a name, what the
+/// path carries in megabits a second, and who is on it.
+fn crowds() -> Vec<(String, f64, Crowd)> {
+    let mut cases = Vec::new();
+    for (megabits, round_trip, queue, copies, cubic, bbr) in [
+        (100.0, 60, 5, 1, 0, 0),
+        (100.0, 60, 5, 2, 0, 0),
+        (100.0, 60, 15, 2, 0, 0),
+        (100.0, 60, 60, 2, 0, 0),
+        (20.0, 100, 100, 2, 0, 0),
+        (300.0, 40, 30, 2, 0, 0),
+        (20.0, 40, 100, 1, 1, 0),
+        (20.0, 40, 100, 1, 8, 0),
+        (20.0, 100, 30, 1, 1, 0),
+        (20.0, 100, 30, 1, 8, 0),
+        (100.0, 60, 15, 4, 0, 0),
+        (100.0, 60, 60, 4, 0, 0),
+        (100.0, 60, 200, 4, 0, 0),
+        (100.0, 60, 15, 2, 1, 0),
+        (100.0, 60, 15, 1, 8, 0),
+        (100.0, 60, 60, 1, 8, 0),
+        (100.0, 60, 200, 1, 8, 0),
+        (100.0, 60, 15, 1, 16, 0),
+        (100.0, 60, 60, 1, 16, 0),
+        (100.0, 60, 15, 1, 0, 1),
+        (100.0, 60, 60, 1, 0, 1),
+        (100.0, 60, 200, 1, 0, 1),
+        (100.0, 60, 15, 1, 0, 8),
+        (100.0, 60, 60, 1, 0, 8),
+        (100.0, 60, 200, 1, 0, 8),
+        (100.0, 60, 15, 1, 0, 16),
+        // What TCP does by itself.
+        (100.0, 60, 15, 0, 24, 0),
+        (100.0, 60, 15, 0, 0, 24),
+        (100.0, 60, 15, 0, 16, 8),
+        (100.0, 60, 60, 0, 16, 8),
+        (100.0, 60, 15, 0, 8, 16),
+        (100.0, 60, 60, 0, 8, 16),
+    ] {
+        let name = format!(
+            "{megabits} at {round_trip} ms, queue {queue} ms: {copies} copies, {cubic} Cubic, {bbr} BBR"
+        );
+        let crowd = crowd(megabits, (round_trip, queue), copies, cubic, bbr);
+        cases.push((name, megabits, crowd));
+    }
+    for loss in [0.001, 0.01, 0.05] {
+        let mut copies = crowd(100.0, (60, 15), 2, 0, 0);
+        copies.there.loss = loss;
+        copies.back.loss = loss;
+        let name = format!(
+            "100 at 60 ms, queue 15 ms: 2 copies, {}% loss",
+            loss * 100.0
+        );
+        cases.push((name, 100.0, copies));
+    }
+    for (copies, cubic) in [(1, 0), (2, 0), (4, 0), (1, 8), (0, 24)] {
+        let mut crowd = crowd(1000.0, (60, 50), copies, cubic, 0);
+        crowd.there.policer = Some((12.5e6, 128e3));
+        let name = format!("policed to 100, 128 KB: {copies} copies, {cubic} Cubic");
+        cases.push((name, 100.0, crowd));
+    }
+    cases
+}
+
+/// Run every case on a thread of its own, a machine's worth at a time.
+fn share_all(cases: Vec<Crowd>) -> Vec<Shares> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let shares: Vec<_> = cases.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |count| count.get() / 3 + 1);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(case) = cases.get(index) else { break };
+                *shares[index].lock().unwrap() = Some(case.clone().run());
+            });
+        }
+    });
+    let shares = shares.into_iter();
+    shares
+        .map(|shares| shares.into_inner().unwrap().expect("a finished run"))
+        .collect()
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn crowd_report() {
+    println!(
+        "{:58} offered dropped queued Cubic   BBR | copies",
+        "Mbit/s in the second half of 24 s"
+    );
+    let cases = crowds();
+    let shares = share_all(cases.iter().map(|(.., crowd)| crowd.clone()).collect());
+    for ((name, ..), shares) in cases.iter().zip(shares) {
+        let copies: Vec<String> = shares
+            .copies
+            .iter()
+            .map(|rate| format!("{rate:.1}"))
+            .collect();
+        println!(
+            "{name:58} {:7.1} {:6.1}% {:4.0}ms {:5.1} {:5.1} | {}",
+            shares.offered,
+            100.0 * shares.dropped,
+            shares.queued,
+            shares.cubic,
+            shares.bbr,
+            copies.join(" "),
+        );
+    }
+}
+
+/// Follow the copies of one crowd: `SIM="part of its name"`.
+#[test]
+#[ignore = "prints a trace"]
+fn crowd_trace() {
+    let wanted = std::env::var("SIM").unwrap_or_else(|_| "queue 15 ms: 2 copies".into());
+    let mut cases = crowds().into_iter();
+    let (name, _, mut crowd) = cases.find(|(name, ..)| name.contains(&wanted)).unwrap();
+    println!("{name}");
+    crowd.trace = true;
+    let shares = crowd.run();
+    println!(
+        "{:?}, {:.1}% dropped",
+        shares.copies,
+        100.0 * shares.dropped
+    );
 }

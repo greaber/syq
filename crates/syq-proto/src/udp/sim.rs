@@ -231,7 +231,113 @@ impl Cubic {
     }
 }
 
+/// A TCP connection with BBR as it first came out, reduced to its model of the
+/// path.
+struct Bbr {
+    shortest: Time,
+    /// Rates measured in the last rounds, in packets a second.
+    rates: std::collections::VecDeque<(u64, f64)>,
+    delivered: u64,
+    delivered_at: Time,
+    inflight: u64,
+    next_send: Time,
+    round: u64,
+    /// The round ends when a packet sent after this much was delivered is.
+    round_ends: u64,
+    /// The rate the path seemed full at, and for how many rounds.
+    full: (f64, u32),
+    draining: bool,
+    phase_began: Time,
+    phase: usize,
+}
+
+impl Bbr {
+    fn new(round_trip: Time) -> Self {
+        Self {
+            shortest: round_trip,
+            rates: Default::default(),
+            delivered: 0,
+            delivered_at: 0,
+            inflight: 0,
+            next_send: 0,
+            round: 0,
+            round_ends: 0,
+            full: (0.0, 0),
+            draining: false,
+            phase_began: 0,
+            phase: 2,
+        }
+    }
+
+    fn rate(&self) -> f64 {
+        let first = 10.0 * SECOND as f64 / self.shortest as f64;
+        self.rates.iter().map(|rate| rate.1).fold(first, f64::max)
+    }
+
+    fn pipe(&self) -> f64 {
+        self.rate() * self.shortest as f64 / SECOND as f64
+    }
+
+    /// Whether it sends a packet now, and what it then notes with it.
+    fn sends(&mut self, now: Time) -> Option<(u64, Time)> {
+        let starting = self.full.1 < 3;
+        if self.draining && self.inflight as f64 <= self.pipe() {
+            self.draining = false;
+        }
+        if !starting && !self.draining && now >= self.phase_began + self.shortest {
+            self.phase = (self.phase + 1) % 8;
+            self.phase_began = now;
+        }
+        let most = if starting { 2.885 } else { 2.0 } * self.pipe() + 4.0;
+        if now < self.next_send || self.inflight as f64 >= most {
+            return None;
+        }
+        let gain = match self.phase {
+            _ if starting => 2.885,
+            _ if self.draining => 1.0 / 2.885,
+            0 => 1.25,
+            1 => 0.75,
+            _ => 1.0,
+        };
+        let pause = (SECOND as f64 / (gain * self.rate())) as Time;
+        self.next_send = self.next_send.max(now.saturating_sub(MILLISECOND)) + pause;
+        if self.inflight == 0 {
+            self.delivered_at = now;
+        }
+        self.inflight += 1;
+        Some((self.delivered, self.delivered_at))
+    }
+
+    fn acknowledged(&mut self, now: Time, noted: (u64, Time)) {
+        self.inflight -= 1;
+        self.delivered += 1;
+        self.delivered_at = now;
+        if noted.0 >= self.round_ends {
+            self.round += 1;
+            self.round_ends = self.delivered;
+            if self.rate() >= self.full.0 * 1.25 {
+                self.full = (self.rate(), 0);
+            } else if self.full.1 < 3 {
+                self.full.1 += 1;
+                self.draining = self.full.1 == 3;
+            }
+        }
+        let time = (now - noted.1).max(1) as f64;
+        let rate = (self.delivered - noted.0) as f64 * SECOND as f64 / time;
+        self.rates.push_back((self.round, rate));
+        while self
+            .rates
+            .front()
+            .is_some_and(|old| old.0 + 10 < self.round)
+        {
+            self.rates.pop_front();
+        }
+    }
+}
+
 enum Event {
+    /// A packet of a BBR connection is acknowledged or found lost.
+    Bbr(usize, (u64, Time), bool),
     /// A datagram reaches the server (1) or the client (0).
     Datagram(usize, Vec<u8>),
     /// A Cubic packet sent at this time is acknowledged or found lost.
@@ -521,6 +627,7 @@ impl Copy {
                 match event {
                     Event::Tcp(flow, sent, true) => cubic[flow].acknowledged(now, sent),
                     Event::Tcp(flow, _, false) => cubic[flow].lost(now),
+                    Event::Bbr(..) => unreachable!("only crowds have those"),
                     Event::Datagram(end, mut datagram) => {
                         let clock = now + if end == 1 { skew } else { 0 };
                         let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
@@ -569,6 +676,200 @@ impl Copy {
             rival_rate: rival_packets as f64 * 1500.0 / seconds,
             held,
             failed: failed.map(|(_, super::connection::Broken(reason))| reason),
+        }
+    }
+}
+
+/// Several copies at once over one path, each with a controller of its own,
+/// and TCP connections besides them. All have more to send than they can.
+#[derive(Clone)]
+struct Crowd {
+    there: Link,
+    back: Link,
+    /// When each copy begins.
+    copies: Vec<Time>,
+    cubic: usize,
+    bbr: usize,
+    time: Time,
+    seed: u64,
+    /// Print what the copies are doing every twentieth of a second.
+    trace: bool,
+}
+
+/// What came of the second half of the time, in megabits a second.
+#[derive(Debug)]
+struct Shares {
+    copies: Vec<f64>,
+    cubic: f64,
+    bbr: f64,
+    /// What everyone together sent.
+    offered: f64,
+    /// The part of that the queue had no room for.
+    dropped: f64,
+    /// The mean time in the queue, in milliseconds.
+    queued: f64,
+}
+
+impl Crowd {
+    fn run(self) -> Shares {
+        const CONNECTIONS: usize = 8;
+        let Self {
+            there,
+            back,
+            copies,
+            cubic,
+            bbr,
+            time,
+            seed,
+            trace,
+        } = self;
+        let mut rng = Rng::new(seed);
+        let round_trip = there.delay + back.delay;
+        let mut links = [back, there];
+        let mut engines: Vec<[Engine; 2]> = copies
+            .iter()
+            .map(|began| {
+                let mut client =
+                    Engine::new(Side::Client, &[9; 32], *began, Some(round_trip), 1472);
+                for id in 0..CONNECTIONS {
+                    client.open(*began, id as u32 + 1);
+                }
+                [
+                    client,
+                    Engine::new(Side::Server, &[9; 32], *began, None, 1472),
+                ]
+            })
+            .collect();
+        let mut cubic: Vec<Cubic> = (0..cubic).map(|_| Cubic::new(0)).collect();
+        let mut bbr: Vec<Bbr> = (0..bbr).map(|_| Bbr::new(round_trip)).collect();
+        let mut delivered = vec![0u64; copies.len()];
+        let mut events: BinaryHeap<Reverse<(Time, u64, usize, usize)>> = BinaryHeap::new();
+        // What events carry, by their number.
+        let mut carried: std::collections::HashMap<u64, Event> = Default::default();
+        let mut order = 0;
+        let mut now = 0;
+        let mut out = Vec::new();
+        let mut half = None;
+        let mut traced = 0;
+        while now < time {
+            if trace && now >= traced {
+                traced = now + SECOND / 20;
+                for ends in &engines {
+                    println!("{:6.2}s {}", now as f64 / 1e9, ends[0].path().describe());
+                }
+            }
+            if half.is_none() && now >= time / 2 {
+                let tcp = cubic.iter().map(|flow| flow.delivered).sum::<u64>();
+                let other = bbr.iter().map(|flow| flow.delivered).sum::<u64>();
+                let link = &links[1];
+                let so_far = (link.offered, link.overflowed, link.waited);
+                half = Some((delivered.clone(), tcp, other, so_far));
+            }
+            for (copy, ends) in engines.iter_mut().enumerate() {
+                if now < copies[copy] {
+                    continue;
+                }
+                for id in 0..CONNECTIONS {
+                    let connection = ends[0].connection(id);
+                    while connection.backlog() < PIECE {
+                        connection.write(vec![0; PIECE as usize]);
+                    }
+                }
+                for end in 0..2 {
+                    while ends[end].transmit(now, &mut out).is_some() {
+                        for datagram in out.chunks(ends[end].sent_segment()) {
+                            if let Some(at) = links[1 - end].send(now, datagram.len(), &mut rng) {
+                                order += 1;
+                                events.push(Reverse((at, order, copy, 1 - end)));
+                                carried.insert(order, Event::Datagram(1 - end, datagram.to_vec()));
+                            }
+                        }
+                    }
+                }
+            }
+            for (flow, rival) in cubic.iter_mut().enumerate() {
+                while (rival.inflight as f64) < rival.window {
+                    rival.inflight += 1;
+                    order += 1;
+                    let known = rival.round_trip.max(round_trip);
+                    let (at, arrived) = match links[1].send(now, 1472, &mut rng) {
+                        Some(at) => (at + round_trip / 2, true),
+                        None => (now + known, false),
+                    };
+                    events.push(Reverse((at, order, 0, 0)));
+                    carried.insert(order, Event::Tcp(flow, now, arrived));
+                }
+            }
+            for (flow, rival) in bbr.iter_mut().enumerate() {
+                while let Some(noted) = rival.sends(now) {
+                    order += 1;
+                    let (at, arrived) = match links[1].send(now, 1472, &mut rng) {
+                        Some(at) => (at + round_trip / 2, true),
+                        None => (now + round_trip, false),
+                    };
+                    events.push(Reverse((at, order, 0, 0)));
+                    carried.insert(order, Event::Bbr(flow, noted, arrived));
+                }
+            }
+            let begun = engines.iter().zip(&copies).map(|(ends, began)| {
+                let deadline = ends[0].deadline(now).min(ends[1].deadline(now));
+                if now < *began {
+                    *began
+                } else {
+                    deadline
+                }
+            });
+            let paced = bbr.iter().map(|flow| flow.next_send).filter(|at| *at > now);
+            let wake = begun.chain(paced).min().unwrap_or(time).max(now + 1);
+            match events.peek() {
+                Some(Reverse(next)) if next.0 <= wake => now = next.0,
+                _ => {
+                    now = wake;
+                    continue;
+                }
+            }
+            while events.peek().is_some_and(|next| next.0 .0 <= now) {
+                let Reverse((_, number, copy, end)) = events.pop().expect("an event");
+                match carried.remove(&number).expect("what it carries") {
+                    Event::Tcp(flow, sent, true) => cubic[flow].acknowledged(now, sent),
+                    Event::Tcp(flow, _, false) => cubic[flow].lost(now),
+                    Event::Bbr(flow, noted, true) => bbr[flow].acknowledged(now, noted),
+                    Event::Bbr(flow, _, false) => bbr[flow].inflight -= 1,
+                    Event::Datagram(_, mut datagram) => {
+                        let engine = &mut engines[copy][end];
+                        let slot = match engine.receive(now, now, &mut datagram) {
+                            Received::Ignored | Received::Probe(_) => continue,
+                            Received::Known(slot) | Received::Opened(slot) => slot,
+                        };
+                        let connection = engine.connection(slot);
+                        while let Some(segment) = connection.take() {
+                            if end == 1 {
+                                delivered[copy] += segment.bytes().len() as u64;
+                            }
+                        }
+                        let read = connection.taken();
+                        connection.read_to(now, read);
+                    }
+                }
+            }
+        }
+        let (before, tcp, other, (offered, overflowed, waited)) = half.expect("half of the time");
+        let megabits = |bytes: f64| bytes * 8.0 / 1e6 / ((time - time / 2) as f64 / SECOND as f64);
+        let link = &links[1];
+        let packets = (link.offered - offered) as f64;
+        let after = cubic.iter().map(|flow| flow.delivered).sum::<u64>();
+        let other_after = bbr.iter().map(|flow| flow.delivered).sum::<u64>();
+        Shares {
+            copies: delivered
+                .iter()
+                .zip(before)
+                .map(|(now, before)| megabits((now - before) as f64))
+                .collect(),
+            cubic: megabits((after - tcp) as f64 * 1448.0),
+            bbr: megabits((other_after - other) as f64 * 1448.0),
+            offered: megabits(packets * 1500.0),
+            dropped: (link.overflowed - overflowed) as f64 / packets,
+            queued: (link.waited - waited) / packets * 1000.0,
         }
     }
 }

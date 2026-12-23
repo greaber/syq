@@ -33,7 +33,7 @@ const ACK_EVERY: u32 = 32;
 pub(super) const ACK_DELAY: Time = 2 * MILLISECOND;
 /// Fewer packets than this arriving after the first of a burst say too little
 /// about how fast it arrived.
-const MIN_BURST: u16 = 8;
+const MIN_BURST: u64 = 8;
 /// How many separate ranges of packet numbers a receiver remembers. Older
 /// packets count as already seen.
 const REMEMBERED_RANGES: usize = 512;
@@ -127,6 +127,9 @@ pub(super) struct Connection {
     lost: RangeSet,
     /// The newest packet acknowledged, and when it was sent.
     newest_acked: Option<(u64, Time)>,
+    /// The burst it was sent in, when the first packet of that known to have
+    /// arrived did, and how many arrived after that one.
+    burst_arrived: (u64, Time, u64),
     /// How much later than its successors a packet may arrive before it
     /// counts as lost, in eighths of the shortest round trip.
     reorder_eighths: u64,
@@ -204,6 +207,7 @@ impl Connection {
             outstanding: RangeSet::default(),
             lost: RangeSet::default(),
             newest_acked: None,
+            burst_arrived: (u64::MAX, 0, 0),
             reorder_eighths: 1,
             asked_at: now,
             backoff: 0,
@@ -548,13 +552,21 @@ impl Connection {
                 self.newest_acked = Some((ack.newest, at));
                 let round_trip = now.saturating_sub(at + u64::from(ack.delay_us) * 1000);
                 path.heard(now, at, round_trip, ack);
-                if packet.burst <= ack.first && ack.later >= MIN_BURST && ack.spread_ns > 0 {
-                    path.burst_arrived(
-                        now,
-                        &packet.stamp,
-                        u64::from(ack.later) * u64::from(packet.size),
-                        ack.spread_ns.into(),
-                    );
+                // Over a slow link one burst takes several acknowledgements.
+                let (burst, since, later) = &mut self.burst_arrived;
+                if *burst == packet.burst {
+                    *later += u64::from(ack.later) + 1;
+                } else if packet.burst <= ack.first {
+                    *since = ack.arrival.saturating_sub(ack.spread_ns.into());
+                    *later = ack.later.into();
+                } else {
+                    (*since, *later) = (ack.arrival, 0);
+                }
+                *burst = packet.burst;
+                let spread = ack.arrival.saturating_sub(*since);
+                if *later >= MIN_BURST && spread > 0 {
+                    let bytes = *later * u64::from(packet.size);
+                    path.burst_arrived(now, &packet.stamp, bytes, spread);
                 }
             }
         }
@@ -839,6 +851,7 @@ impl Connection {
     ) {
         self.asked_window = path.window_demand().max(INITIAL_WINDOW);
         self.introduce = false;
+        self.begin_burst();
         let start = self.begin_packet(out);
         packet::push_ping(out, self.asked_window, segment as u16);
         keys.seal(out, start);
@@ -953,8 +966,9 @@ impl Connection {
         path: &mut Controller,
         keys: &Keys,
     ) {
+        self.begin_burst();
         self.plan(now, range, copy, path);
-        self.fill(self.next_number - 1..self.next_number, out, keys);
+        self.fill(self.planned(), out, keys);
     }
 
     /// Account for a data packet that `fill` is to make next. Returns its
