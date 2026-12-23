@@ -1050,7 +1050,8 @@ fn a_path_that_becomes_much_slower_is_not_flooded() {
 }
 
 /// A network that limits what a copy sends to a small part of what the link
-/// carries is told from ordinary ones, busy ones and lossy ones included.
+/// carries is told from most others. Where the queue is short and TCP shares the
+/// path, there can be false alarms, which only have a copy try TCP.
 #[test]
 fn a_copy_notices_that_it_is_held_back() {
     let limited = [

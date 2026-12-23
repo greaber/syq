@@ -3477,7 +3477,7 @@ impl Worker {
             return Ok(());
         }
 
-        let block = self.transfer_block().min(self.trial_limits().0);
+        let block = self.transfer_block();
         // Keep enough acknowledged requests in flight to cover the
         // round trip when a file outgrows the streamed patch pipeline.
         let (block, depth) = if compact
@@ -3828,6 +3828,7 @@ impl Worker {
                     } else {
                         block
                     };
+                    let request = request.min(self.trial_limits().0);
                     if adaptive
                         && ((slow && request < block) || flight.split_block.is_some())
                         && flight.split_block != Some(request)
@@ -4001,8 +4002,8 @@ impl Worker {
             .streaming_request_size(self.opts.block, self.bwlimit.as_deref());
         // The worker can only change to another connection between two blocks.
         // Over a slow one, a large block would take long.
-        let replaceable = self.src.replaceable().is_some();
-        let block = block.min(if replaceable { 512 << 10 } else { u64::MAX });
+        let smaller = self.src.replaceable().is_some() && !self.opts.tuning.sets_request_size();
+        let block = block.min(if smaller { 512 << 10 } else { u64::MAX });
         // Do not advance the scheduler's claimed position when opening the
         // stream. Other workers may still steal the unread suffix. At a split
         // we notify the source at the next consumer block boundary, then
