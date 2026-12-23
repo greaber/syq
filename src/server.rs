@@ -1787,18 +1787,16 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         crate::diff::Reply::Digests(digests) => {
                             w.write_owned(Response::TreeDigests(digests))?
                         }
+                        crate::diff::Reply::End => w.write_msg(&Response::ScanDone)?,
                     }
                     Ok(())
                 });
-                match result {
-                    Ok(()) => w.write_msg(&Response::ScanDone)?,
-                    Err(error) => {
-                        w.write_msg(&Response::Err(format!("{error:#}")))?;
-                        // Requests for digests may still be on their way. To
-                        // answer them could block both ends.
-                        if tree.on_request.is_some() {
-                            break;
-                        }
+                if let Err(error) = result {
+                    w.write_msg(&Response::Err(format!("{error:#}")))?;
+                    // Requests for digests may still be on their way. To answer
+                    // them could block both ends.
+                    if tree.on_request.is_some() {
+                        break;
                     }
                 }
             }

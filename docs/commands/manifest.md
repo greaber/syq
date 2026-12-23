@@ -113,8 +113,9 @@ may have changed the bytes while copying syq's metadata, use `--compare rehash`
 to read the current bytes. See [Use S3 storage](../object-storage.md) for
 named endpoints and their credentials.
 
-The contents of a file that is missing from the manifest, or that has another
-kind or size there, are not read.
+Syq reads the files that the manifest has with the same size. On a server, it
+may also read up to 64 MiB of others. A file that can't be read is an error only
+if its contents had to be compared.
 
 Verification reports `missing`, `extra`, `size-mismatch`, `hash-mismatch`,
 `kind-changed`, or `modified` for a changed symlink target. Use `--json` for

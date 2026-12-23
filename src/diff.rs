@@ -64,9 +64,9 @@ mod manifest;
 mod reading;
 use crate::hashing::HashAlgorithm;
 use anyhow::{ensure, Context};
+pub(crate) use endpoint::{read, row_size, OnRequest, Reply, Row, Tree, Wanted, Wants};
 #[cfg(test)]
-pub(crate) use endpoint::LOCAL_WINDOW;
-pub(crate) use endpoint::{read, row_size, Reply, Row, Tree, Wanted, Wants};
+pub(crate) use endpoint::{LOCAL_WINDOW, UNASKED};
 pub(crate) use merge::Mode;
 use reading::{Asker, Digests, Entries, Reading, Source};
 use std::io::{BufWriter, Write};
@@ -110,38 +110,47 @@ pub(crate) type Rows = tokio::sync::mpsc::Sender<Result<Option<Vec<Entry>>>>;
 enum Hashes {
     None,
     All,
-    /// Those that the merge finds to matter, with a window of this size.
-    OnRequest(usize),
+    /// Those that the merge finds to matter.
+    OnRequest(OnRequest),
 }
 
 impl Operand {
-    /// Start to read the tree. All files of a filesystem are hashed if `all`
-    /// are wanted, or else those that the reader asks for.
+    /// Whether comparing this tree takes no other machine.
+    fn is_local(&self) -> bool {
+        self.args.storage.options.is_none() && !self.args.native.locations[0].is_remote()
+    }
+
+    /// Start to read the tree. All files of a filesystem are hashed, or, if
+    /// `unasked` is given, those that the reader needs and so much ahead.
     fn read<'scope>(
         &'scope self,
         scope: &'scope std::thread::Scope<'scope, '_>,
         mode: Mode,
         algorithm: HashAlgorithm,
         rehash: bool,
-        all: bool,
+        unasked: Option<u64>,
         manifest_parent: Option<(u64, u64)>,
     ) -> Result<Reading<'scope>> {
         let (wanted, unwanted) = tokio::sync::oneshot::channel();
         let s3 = self.args.storage.options.is_some();
-        let hashes = match (mode == Mode::Content && !s3, all) {
-            (false, _) => Hashes::None,
-            (true, true) => Hashes::All,
-            (true, false) if self.args.native.locations[0].is_remote() => {
-                Hashes::OnRequest(endpoint::REMOTE_WINDOW)
-            }
-            (true, false) => Hashes::OnRequest(endpoint::LOCAL_WINDOW),
+        let window = if self.is_local() {
+            endpoint::LOCAL_WINDOW
+        } else {
+            endpoint::REMOTE_WINDOW
+        };
+        let hashes = match unasked {
+            _ if s3 || mode != Mode::Content => Hashes::None,
+            None => Hashes::All,
+            Some(unasked) => Hashes::OnRequest(OnRequest { window, unasked }),
         };
         // Digests come behind rows on one connection, so nothing may keep it
         // from being read. The scan itself then bounds the rows.
-        let (window, room) = match hashes {
-            // Each batch has a row, and then there is the end.
-            Hashes::OnRequest(window) => (Some(window), endpoint::window_rows(window) + 1),
-            Hashes::None | Hashes::All => (None, 4),
+        let on_request = matches!(hashes, Hashes::OnRequest(_));
+        // Each batch has a row, and then there is the end.
+        let room = if on_request {
+            endpoint::window_rows(window) + 1
+        } else {
+            4
         };
         let (send, receive) = tokio::sync::mpsc::channel(room);
         let (questions, asked) = crate::s3::compare::questions();
@@ -168,7 +177,7 @@ impl Operand {
             })?;
         let asker = if s3 {
             Asker::Objects(questions)
-        } else if let Some(window) = window {
+        } else if on_request {
             Asker::Files(reading::Requests::new(want, window))
         } else {
             Asker::Known
@@ -176,7 +185,7 @@ impl Operand {
         Ok(Reading {
             entries: Entries::new(Source::Scan(receive, Some(task))),
             asker,
-            digests: window.map(|_| Digests::new(digests, algorithm)),
+            digests: on_request.then(|| Digests::new(digests, algorithm)),
             wanted: Some(wanted),
         })
     }
@@ -215,12 +224,17 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
     std::thread::scope(|scope| {
         if let Operation::Write(path) = &operation {
             manifest::write(path, &left, algorithm, |parent| {
-                let tree = left.read(scope, mode, algorithm, rehash, true, parent)?;
+                let tree = left.read(scope, mode, algorithm, rehash, None, parent)?;
                 merge::with_digests(scope, tree)
             })?;
             return Ok(0);
         }
-        let a = left.read(scope, mode, algorithm, rehash, false, None)?;
+        // What is hashed unasked saves a round trip or the time to connect. There
+        // is neither to save within this process.
+        let other = operation.other_tree();
+        let local = left.is_local() && other.is_none_or(|other| other.is_local());
+        let unasked = Some(if local { 0 } else { endpoint::UNASKED });
+        let a = left.read(scope, mode, algorithm, rehash, unasked, None)?;
         let mut out = BufWriter::new(crate::output::command_stdout());
         let check = manifest.is_some();
         let emit = |change: merge::Change, path: &[u8]| -> Result<()> {
@@ -246,7 +260,7 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
             Ok(())
         };
         let count = if let Operation::Pair(other) = &operation {
-            let b = other.read(scope, mode, algorithm, rehash, false, None)?;
+            let b = other.read(scope, mode, algorithm, rehash, unasked, None)?;
             merge::compare(a, b, mode, emit)?
         } else {
             let recorded = manifest.context("missing manifest")?;

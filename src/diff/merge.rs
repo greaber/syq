@@ -129,7 +129,8 @@ impl Asked {
             Asker::Files(requests) => {
                 let wanted = asks.is_some_and(|asks| asks.digest);
                 requests.decide(wanted);
-                wanted.then_some(Pending::File)
+                let known = matches!(&entry.value, Value::File(file) if file.digest.is_some());
+                (wanted && !known).then_some(Pending::File)
             }
         };
         Ok(Self { entry, answer })
@@ -531,6 +532,9 @@ mod tests {
             let mut digests = vec![[1; 32]; FILES];
             digests[41_000] = [2; 32];
             to_right.send(Ok(digests)).unwrap();
+            // Both scans are complete.
+            to_left.send(Ok(Vec::new())).unwrap();
+            to_right.send(Ok(Vec::new())).unwrap();
             drop((to_left, to_right));
             let (count, changes) = compared.join().unwrap();
             assert_eq!(count, 1);

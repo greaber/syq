@@ -949,9 +949,9 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
-/// Send what `wants` says until its end, or until the replies are `received`.
-/// If this fails, it closes the connection's requests, so that the helper ends
-/// as well.
+/// Send what `wants` says until its end, or until the replies are `received`, and
+/// then the end in any case, up to which the helper reads. If this fails, it
+/// closes the connection's requests, so that the helper ends as well.
 fn send_wants(
     mut writer: FrameWriter<Box<dyn Write + Send>>,
     wants: &mut crate::diff::Wants,
@@ -959,17 +959,15 @@ fn send_wants(
 ) -> Result<FrameWriter<Box<dyn Write + Send>>> {
     use crate::diff::Wanted;
     while !received.load(Ordering::Relaxed) {
-        let wanted = match wants(std::time::Duration::from_millis(100))? {
-            Wanted::Nothing => continue,
-            Wanted::Rows(wanted) => wanted,
-            Wanted::End => Vec::new(),
-        };
-        let last = wanted.is_empty();
-        writer.write_request(Request::TreeWants(wanted))?;
-        if last {
-            break;
+        match wants(std::time::Duration::from_millis(100))? {
+            Wanted::Nothing => {}
+            Wanted::Rows(wanted) => {
+                writer.write_request(Request::TreeWants(wanted))?;
+            }
+            Wanted::End => break,
         }
     }
+    writer.write_request(Request::TreeWants(Vec::new()))?;
     Ok(writer)
 }
 
@@ -1292,7 +1290,7 @@ impl RemoteConn {
                 }
                 Response::TreeDigests(digests) => sink(Reply::Digests(digests))?,
                 // A selection can leave out a named file, the only entry.
-                Response::ScanDone => return Ok(()),
+                Response::ScanDone => return sink(Reply::End),
                 Response::Err(error) => bail!("{}: scan: {error}", self.label),
                 other => bail!("{}: unexpected response during scan: {other:?}", self.label),
             }
@@ -2103,17 +2101,11 @@ impl Conn for RemoteConn {
                 // Requests may fill the pipe that they wait in.
                 self.abandon();
             }
-            let sent = sending
-                .join()
-                .unwrap_or_else(|_| Err(anyhow!("requesting digests panicked")));
-            match sent {
-                Ok(writer) if result.is_ok() => self.w = writer,
-                Ok(_) => {}
-                Err(error) => {
-                    self.abandon();
-                    // If the connection broke, receiving told more about it.
-                    return result.and(Err(error));
-                }
+            match sending.join() {
+                Ok(Ok(writer)) if result.is_ok() => self.w = writer,
+                // Receiving tells whether anything is missing. A helper that has
+                // sent all needs no more answers.
+                _ => self.abandon(),
             }
             result
         })

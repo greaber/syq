@@ -4824,7 +4824,7 @@ fn small_batches_start_without_waiting_for_a_configuration_reply() {
 /// then be stuck on their way, which must not keep the failure from being told.
 #[test]
 fn a_failed_tree_read_does_not_wait_for_its_requests() {
-    use crate::diff::{Tree, Wanted, LOCAL_WINDOW};
+    use crate::diff::{OnRequest, Tree, Wanted, LOCAL_WINDOW};
     let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let watchdog = peer.try_clone().unwrap();
     let (rx, reader) = spawn_reader(Box::new(socket.try_clone().unwrap()), 4);
@@ -4866,7 +4866,10 @@ fn a_failed_tree_read_does_not_wait_for_its_requests() {
         where_expression: None,
         expression_now: 0,
         digest: Some(crate::hashing::HashAlgorithm::Blake3),
-        on_request: Some(LOCAL_WINDOW),
+        on_request: Some(OnRequest {
+            window: LOCAL_WINDOW,
+            unasked: 0,
+        }),
     };
     // Should this hang after all, end it rather than the test run.
     let (done, finished) = std::sync::mpsc::channel::<()>();

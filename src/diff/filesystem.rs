@@ -21,9 +21,9 @@ pub(super) struct Requests<'a> {
 /// to its window and to what it was asked for.
 #[derive(Default)]
 pub(super) struct Ahead {
-    /// The sizes of the rows without a decision, and of those whose digests were
-    /// asked for and have not come.
-    rows: VecDeque<usize>,
+    /// The room of the rows without a decision, and whether they have a digest.
+    rows: VecDeque<(usize, bool)>,
+    /// The room of those whose digests were asked for and have not come.
     asked: VecDeque<usize>,
     /// What all of them take.
     size: usize,
@@ -31,14 +31,15 @@ pub(super) struct Ahead {
 
 impl Ahead {
     pub(super) fn sent(&mut self, rows: &[Row], window: usize) -> Result<()> {
-        self.rows.extend(rows.iter().map(row_size));
-        self.size += rows.iter().map(row_size).sum::<usize>();
+        let taken = |(entry, digest): &Row| (endpoint::room(entry), digest.is_some());
+        self.rows.extend(rows.iter().map(taken));
+        self.size += rows.iter().map(|row| taken(row).0).sum::<usize>();
         ensure!(self.size <= window, "more entries than may be sent ahead");
         Ok(())
     }
     pub(super) fn decided(&mut self, wanted: &[bool]) {
-        for (size, wanted) in self.rows.drain(..wanted.len()).zip(wanted) {
-            if *wanted {
+        for ((size, hashed), wanted) in self.rows.drain(..wanted.len()).zip(wanted) {
+            if *wanted && !hashed {
                 self.asked.push_back(size);
             } else {
                 self.size -= size;
@@ -68,7 +69,7 @@ pub(super) fn scan(
         hashed,
     } = requests;
     let on_request = match hashes {
-        Hashes::OnRequest(window) => Some(window),
+        Hashes::OnRequest(on_request) => Some(on_request),
         Hashes::None | Hashes::All => None,
     };
     let args = &operand.args;
@@ -125,6 +126,12 @@ pub(super) fn scan(
                 let sent = hashed.send(Ok(digests));
                 return sent.map_err(|_| anyhow!("comparison ended"));
             }
+            Reply::End if on_request.is_some() => {
+                // No digests at all say that it is complete.
+                let _ = hashed.send(Ok(Vec::new()));
+                return Ok(());
+            }
+            Reply::End => return end(found),
             Reply::Rows(_) if ended => bail!("entries after the last one"),
             Reply::Rows(rows) if on_request.is_some() && rows.is_empty() => {
                 ended = true;
@@ -133,13 +140,17 @@ pub(super) fn scan(
             Reply::Rows(rows) => rows,
         };
         found |= !rows.is_empty();
-        if let Some(window) = on_request {
-            ahead.lock().unwrap().sent(&rows, window)?;
+        if let Some(on_request) = on_request {
+            ahead.lock().unwrap().sent(&rows, on_request.window)?;
         }
         let row = |(entry, digest): Row| -> Result<Entry> {
-            let hashed = hashes == Hashes::All && entry.kind == Kind::File;
+            let hashed = match hashes {
+                Hashes::None => digest.is_none(),
+                Hashes::All => digest.is_some() == (entry.kind == Kind::File),
+                Hashes::OnRequest(_) => digest.is_none() || entry.kind == Kind::File,
+            };
             ensure!(
-                digest.is_some() == hashed,
+                hashed,
                 "unexpected digest reply for {}",
                 display(&entry.path)
             );
@@ -172,11 +183,7 @@ pub(super) fn scan(
             })
         };
         send(Some(rows.into_iter().map(row).collect::<Result<_>>()?))
-    })?;
-    if on_request.is_some() {
-        return Ok(());
-    }
-    end(found)
+    })
 }
 
 #[cfg(test)]
@@ -185,29 +192,38 @@ mod tests {
 
     #[test]
     fn a_helper_keeps_to_its_window_and_to_what_it_was_asked() {
-        let row = |path: usize| -> Row {
+        let row = |hashed: bool| -> Row {
             let root = std::path::Path::new("/");
             let metadata = std::fs::metadata(root).unwrap();
-            let path = vec![b'a'; path];
-            (crate::fsops::entry_from_meta(path, root, &metadata), None)
+            let entry = crate::fsops::entry_from_meta(vec![b'a'; 776], root, &metadata);
+            (entry, hashed.then_some([1; 32]))
         };
-        let size = row_size(&row(807));
-        assert_eq!(size, 1000);
+        let rows = |count| (0..count).map(|_| row(false)).collect::<Vec<_>>();
+        assert_eq!(endpoint::room(&row(false).0), 1000);
         let mut ahead = Ahead::default();
-        ahead.sent(&[row(807), row(807)], 3500).unwrap();
-        ahead.sent(&[row(807)], 3500).unwrap();
+        ahead.sent(&rows(2), 3500).unwrap();
+        ahead.sent(&rows(1), 3500).unwrap();
         ahead.decided(&[true, false]);
         // The digest is still to come, so just the other one has made room.
-        ahead.sent(&[row(807)], 3500).unwrap();
+        ahead.sent(&rows(1), 3500).unwrap();
         // Few rows with long paths take as much room as many others.
-        assert!(ahead.sent(&[row(807)], 3500).is_err());
+        assert!(ahead.sent(&rows(1), 3500).is_err());
         let mut ahead = Ahead::default();
-        ahead.sent(&[row(807), row(807), row(807)], 3500).unwrap();
+        ahead.sent(&rows(3), 3500).unwrap();
         ahead.decided(&[true, false, true]);
         assert!(ahead.hashed(0).is_err());
         assert!(ahead.hashed(3).is_err());
         ahead.hashed(1).unwrap();
-        ahead.sent(&[row(807), row(807)], 3500).unwrap();
+        ahead.sent(&rows(2), 3500).unwrap();
+        ahead.hashed(1).unwrap();
+        assert!(ahead.hashed(1).is_err());
+        // A digest that came along does not come again.
+        let mut ahead = Ahead::default();
+        ahead
+            .sent(&[row(true), row(true), row(false)], 3500)
+            .unwrap();
+        ahead.decided(&[true, true, true]);
+        ahead.sent(&rows(2), 3500).unwrap();
         ahead.hashed(1).unwrap();
         assert!(ahead.hashed(1).is_err());
     }

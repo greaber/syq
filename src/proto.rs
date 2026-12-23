@@ -1805,11 +1805,13 @@ pub enum WireRequest<Data> {
     SnapshotNotices,
     /// Read a registered tree in path order, for `syq diff` and `syq
     /// manifest`. Replies `TreeRows`, then `ScanDone`. If digests are given on
-    /// request, `TreeWants` follow while it replies, and an empty `TreeRows`
-    /// ends the rows. `TreeDigests` come in between and after.
+    /// request, an empty `TreeRows` ends the rows, `TreeDigests` come in between
+    /// and after, and `TreeWants` follow. An empty one ends those, even if
+    /// `ScanDone` came before.
     ReadTree(crate::diff::Tree),
-    /// Whether to hash the file of each of the next rows that a `ReadTree` has
-    /// sent. An empty list ends them. Has no reply of its own.
+    /// Whether the digest of the file is needed, for each of the next rows that a
+    /// `ReadTree` has sent. Has no reply of its own, but if the row came without
+    /// that digest, a `TreeDigests` will have it.
     TreeWants(Vec<bool>),
     /// As `ReadDifferingBatch`, with the same source checks and byte charges,
     /// but stream a patch if its differing data would take the reply

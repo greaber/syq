@@ -599,10 +599,10 @@ fn rejects_comparison_modes_outside_their_command() {
     run(&t, &["manifest", "create", "digest", ".", "--json"], 2);
 }
 
-/// Files whose contents cannot change the result are not read: those on one
-/// side only, and those that differ in kind or size.
+/// Files whose contents cannot change the result need not be readable: those on
+/// one side only, and those that differ in kind or size.
 #[test]
-fn contents_that_cannot_matter_are_not_read() {
+fn files_that_cannot_matter_need_not_be_readable() {
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("skipping: root reads files without permission");
         return;

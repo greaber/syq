@@ -6,7 +6,7 @@ use crate::{
     proto::ContentDigest,
     s3::compare::Questions,
 };
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     sync::mpsc::{Receiver, RecvTimeoutError, Sender},
     task::Poll,
@@ -209,22 +209,28 @@ impl Digests {
                 return Ok(Digest::from_hash(self.algorithm, &hash).value);
             }
             self.batch = match self.receive.recv_timeout(ATTENTION) {
-                Ok(batch) => batch?.into_iter(),
+                Ok(batch) => {
+                    let batch = batch?;
+                    ensure!(!batch.is_empty(), "comparison scan ended early");
+                    batch.into_iter()
+                }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => bail!("comparison scan ended early"),
             };
         }
     }
 
-    /// Wait for the scan to end, which can still fail after the last digest.
+    /// Wait until the scan is complete. It can still fail after the last digest.
     pub(super) fn finish(mut self) -> Result<()> {
-        if self.batch.next().is_none() {
-            let Ok(rest) = self.receive.recv() else {
-                return Ok(());
-            };
-            rest?;
-        }
-        bail!("more digests than were asked for")
+        let rest = match self.batch.next() {
+            Some(_) => 1,
+            None => {
+                let rest = self.receive.recv();
+                rest.ok().context("comparison scan ended early")??.len()
+            }
+        };
+        ensure!(rest == 0, "more digests than were asked for");
+        Ok(())
     }
 }
 
@@ -246,7 +252,10 @@ mod tests {
             digests.finish().map_err(|error| error.to_string())
         };
         let one = || Ok(vec![[1; 32]]);
-        assert_eq!(digests(vec![one()]), Ok(()));
+        let end = || Ok(Vec::new());
+        assert_eq!(digests(vec![one(), end()]), Ok(()));
+        let cut = digests(vec![one()]);
+        assert_eq!(cut, Err("comparison scan ended early".into()));
         let lost = digests(vec![one(), Err(anyhow!("connection lost"))]);
         assert_eq!(lost, Err("connection lost".into()));
         let more = "more digests than were asked for".to_owned();

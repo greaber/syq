@@ -454,13 +454,19 @@ fn tree_reads_require_an_ordinary_control() {
         control.request(wants()),
         Response::TreeDigests(_)
     ));
-    let read = |control: &mut Channel, wanted: Vec<bool>| {
+    let on_request = |unasked| {
         let mut request = request(&roots[0].selection);
         let Request::ReadTree(tree) = &mut request else {
             unreachable!()
         };
-        tree.on_request = Some(crate::diff::LOCAL_WINDOW);
-        let Response::TreeRows(rows) = control.request(request) else {
+        tree.on_request = Some(crate::diff::OnRequest {
+            window: crate::diff::LOCAL_WINDOW,
+            unasked,
+        });
+        request
+    };
+    let read = |control: &mut Channel, wanted: Vec<bool>| {
+        let Response::TreeRows(rows) = control.request(on_request(0)) else {
             panic!("tree read failed");
         };
         assert!(rows.len() == 2 && rows.iter().all(|(_, digest)| digest.is_none()));
@@ -475,6 +481,23 @@ fn tree_reads_require_an_ordinary_control() {
         control.request(Request::TreeWants(vec![])),
         Response::ScanDone
     ));
+    // Digests that come along are complete before the client has said anything.
+    // It does so all the same, and can then go on with other requests.
+    let Response::TreeRows(rows) = control.request(on_request(crate::diff::UNASKED)) else {
+        panic!("tree read failed");
+    };
+    let digests: Vec<_> = rows.iter().map(|(_, digest)| *digest).collect();
+    assert_eq!(digests, [None, Some(hash)]);
+    let end = control.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(end, Response::TreeRows(rows) if rows.is_empty()));
+    let done = control.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(done, Response::ScanDone));
+    for wanted in [vec![false, true], vec![]] {
+        control
+            .writer
+            .write_msg(&Request::TreeWants(wanted))
+            .unwrap();
+    }
     // After a failure, requests that are still on their way find no one.
     assert!(
         matches!(read(&mut control, vec![true; 5]), Response::Err(error) if error.contains("too early"))
