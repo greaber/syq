@@ -585,11 +585,10 @@ async fn others_go_early_while_requests_refused_time_and_again_wait_in_line() {
     assert!(sent < 60, "{sent}");
 }
 
-/// If the service refuses some requests time and again and accepts all others, that
-/// says nothing about how many it takes.
-#[tokio::test(start_paused = true)]
-async fn requests_refused_time_and_again_do_not_lower_the_limit() {
-    let budget = new_budget(None, None);
+/// The lowest limit while the service refuses eight requests time and again and
+/// accepts 64 others, which take two seconds. It takes 20 seconds to tell.
+async fn lowest_limit_while_some_are_refused(retries: u32) -> usize {
+    let budget = Arc::new(Budget::new(None, None).retries(retries));
     budget.configure(64, 4096, false);
     let (_requests, sent) = refuse_always(&budget, 8).await;
     let mut others = tokio::task::JoinSet::new();
@@ -603,16 +602,62 @@ async fn requests_refused_time_and_again_do_not_lower_the_limit() {
             }
         });
     }
-    // It takes a few answers to tell, and as many for the limit to go back.
     tokio::time::sleep(Duration::from_secs(20)).await;
-    let before = sent.load(Relaxed);
-    for second in 20..100 {
+    let (before, mut lowest) = (sent.load(Relaxed), usize::MAX);
+    for _ in 20..100 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let limit = budget.limit();
-        assert!(limit >= 64, "{limit} after {second} s");
+        lowest = lowest.min(budget.limit());
     }
     let refused = sent.load(Relaxed) - before;
-    assert!(refused > 200, "{refused}");
+    assert!(refused > 200 || lowest < 64, "{refused}");
+    lowest
+}
+/// If the service refuses some requests time and again and accepts all others, that
+/// says nothing about how many it takes. With few retries, requests that are refused
+/// by chance may never be accepted, which looks the same.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_do_not_lower_the_limit() {
+    for (retries, lowers) in [(10, false), (4, false), (3, true)] {
+        let lowest = lowest_limit_while_some_are_refused(retries).await;
+        assert_eq!(lowest < 64, lowers, "{lowest} with {retries} retries");
+    }
+}
+
+/// Refused requests go first. If none of them is accepted, a new one has a turn
+/// after a while, which may show that the service accepts others. It may be out if
+/// it refused the last eight new ones.
+#[tokio::test(start_paused = true)]
+async fn a_new_request_has_a_turn_after_a_while_without_progress() {
+    for (refused, seconds) in [(7, 3), (8, 30)] {
+        let budget = new_budget(None, None);
+        budget.configure(64, 4096, false);
+        let has_turn = |after| {
+            let state = budget.state.lock().unwrap();
+            state.starved(Instant::now() + Duration::from_secs(after))
+        };
+        let first = budget.acquire().await;
+        let mut requests = Vec::new();
+        for _ in 0..refused {
+            requests.push(budget.acquire().await);
+        }
+        requests.iter().for_each(|request| answer(request, 503));
+        // The service still works on one. It is accepted then.
+        assert!(!has_turn(seconds));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        answer(&first, 200);
+        drop(first);
+        assert!(!has_turn(seconds - 1) && has_turn(seconds));
+        // Another one goes, and is refused.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(has_turn(seconds - 1));
+        requests.push(budget.acquire().await);
+        assert!(!has_turn(seconds));
+        answer(requests.last().unwrap(), 503);
+        assert!(!has_turn(2));
+        // Without refused ones, new ones have every turn.
+        requests.clear();
+        assert!(!has_turn(seconds));
+    }
 }
 
 /// A request that is accepted now may have been sent when the service took more.
@@ -633,20 +678,6 @@ async fn long_requests_do_not_show_that_others_are_refused_for_what_they_ask() {
     assert!(sent > 40, "{sent}");
     let kind = Default::default();
     assert!(!budget.state.lock().unwrap().apart.selective(kind));
-}
-
-/// With few retries, requests that are refused by chance may never be accepted.
-#[tokio::test(start_paused = true)]
-async fn with_few_retries_every_refusal_lowers_the_limit() {
-    for (retries, lowers) in [(3, true), (4, false)] {
-        let budget = Arc::new(Budget::new(None, None).retries(retries));
-        budget.configure(64, 4096, false);
-        let _others = accept_others(&budget);
-        let (_requests, _) = refuse_always(&budget, 20).await;
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        let state = budget.state.lock().unwrap();
-        assert_eq!(!state.apart.selective(Default::default()), lowers);
-    }
 }
 
 /// Nor does a request that is refused for what it asks change the measurements.
@@ -986,6 +1017,12 @@ enum Limit {
     /// One file in so many for good, and one in eight of those only after so
     /// many seconds from the fourth attempt on.
     PartNever(usize, u64),
+    /// One file in so many for good, and everything from a time in seconds until
+    /// another.
+    PartAndDown(usize, f64, f64),
+    /// One file in so many for good, and of the others more than so many per
+    /// second, after a burst.
+    PartAndRate(usize, f64, f64),
     /// Everything until a time in seconds.
     DownUntil(f64),
     /// Everything from a time in seconds until another, and so many at once.
@@ -1010,7 +1047,9 @@ impl Limiter {
             start,
             busy: 0,
             tokens: match limit {
-                Limit::Rate(_, burst) | Limit::PartRate(_, _, burst) => burst,
+                Limit::Rate(_, burst)
+                | Limit::PartRate(_, _, burst)
+                | Limit::PartAndRate(_, _, burst) => burst,
                 _ => 0.0,
             },
             last: start,
@@ -1025,7 +1064,10 @@ impl Limiter {
             Limit::None => true,
             Limit::AtOnce(most) => self.busy < most,
             Limit::PartRate(count, ..) if !file.is_multiple_of(count) => true,
-            Limit::Rate(rate, burst) | Limit::PartRate(_, rate, burst) => {
+            Limit::PartAndRate(count, ..) if file.is_multiple_of(count) => false,
+            Limit::Rate(rate, burst)
+            | Limit::PartRate(_, rate, burst)
+            | Limit::PartAndRate(_, rate, burst) => {
                 let passed = (now - self.last).as_secs_f64();
                 self.last = now;
                 self.tokens = (self.tokens + passed * rate).min(burst);
@@ -1069,6 +1111,10 @@ impl Limiter {
             Limit::PartNever(count, _) => !file.is_multiple_of(count),
             Limit::PartUntil(count, seconds) => {
                 !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
+            }
+            Limit::PartAndDown(count, from, to) => {
+                let time = (now - self.start).as_secs_f64();
+                !file.is_multiple_of(count) && !(from..to).contains(&time)
             }
             Limit::DownUntil(seconds) => (now - self.start).as_secs_f64() >= seconds,
             Limit::DownBetween(from, to, most) => {
@@ -1201,6 +1247,7 @@ async fn copy_retrying(
         most_attempts = most_attempts.max(retries + 1);
     }
     let seconds = start.elapsed().as_secs_f64();
+    tokio::task::yield_now().await;
     let lost = match stops.is_finished() {
         true => {
             let stopped = stops.await.unwrap();
@@ -1486,6 +1533,20 @@ async fn files_refused_for_good_do_not_hold_long_requests_up() {
         // The others take up to 100 s, and these about as long to give up. If they
         // lowered the limit, the copy would take at least 270 s, or up to an hour.
         assert!(copied.seconds < 240.0, "{copied:?}");
+    }
+}
+
+/// The limit also falls if the service is down for a moment or takes only so many
+/// requests per second. Then new files have a turn although these wait.
+#[tokio::test(start_paused = true)]
+async fn files_refused_for_good_leave_others_a_turn() {
+    let took = Duration::from_secs(2);
+    for service in [
+        Limit::PartAndDown(8, 25.0, 30.0),
+        Limit::PartAndRate(8, 100.0, 100.0),
+    ] {
+        let copied = copy(3200, 64, took, service).await;
+        assert_eq!((copied.failed, copied.lost), (400, 0));
     }
 }
 

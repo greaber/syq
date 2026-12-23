@@ -22,7 +22,9 @@
 //! - When the service refuses requests (HTTP 429 or 503), `pressure` finds how
 //!   many it accepts, and these measurements resume once that is as many as
 //!   they had chosen. If it refuses some requests for the files that they are for,
-//!   that says nothing about the limit (`apart`).
+//!   that says nothing about the limit (`apart`). Refused requests go first. If
+//!   the service accepts none of them, a new one goes from time to time, as it
+//!   may accept that one.
 //! - A long request that would hold the copy up goes again (`overdue`), with
 //!   one fewer in flight from then on.
 //! - The limit no longer grows once the last long requests will soon have a slot
@@ -149,6 +151,10 @@ pub(super) const FAR_AVERAGE: u64 = 4 << 20;
 /// have been a quota that was used up, and then many requests are refused again.
 /// Nor is a service taken to refuse some requests for the files that they are for.
 const ENOUGH_RETRIES: u32 = 4;
+/// If no request was accepted for this long, and none sent for the first time, one
+/// is sent whatever the limit. The second time holds while the service may be out.
+const TURN: Duration = Duration::from_secs(3);
+const TURN_IF_OUT: Duration = Duration::from_secs(30);
 /// The requests in flight when lookups or downloads of small objects start,
 /// and whether they grow from there gradually.
 pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
@@ -813,6 +819,8 @@ struct State {
     pressure: Option<Pressure>,
     /// Whether requests are sent again at least `ENOUGH_RETRIES` times.
     persistent: bool,
+    /// When a request was last accepted, or sent for the first time.
+    progress: Instant,
     /// When the task that runs `Budget::keep_time` looks again, if one does.
     alarm: Option<Instant>,
     /// Refused requests that will be sent again.
@@ -953,6 +961,7 @@ impl State {
         }
         if !refused {
             self.apart.accepts(now);
+            self.progress = now;
         }
         if let Some(flight) = place.apart {
             self.apart.answered(refused, flight, took, jitter, now);
@@ -1025,7 +1034,17 @@ impl State {
     /// Whether a new request may be sent now. Every other event has handed
     /// free slots to the refused requests, which go first.
     fn admits(&self, now: Instant) -> bool {
-        self.active + self.refused < self.most() && self.next(now) == Next::Anyone
+        let turn = self.next(now) == Next::Anyone || self.starved(now);
+        turn && self.active + self.refused < self.most()
+    }
+    /// Whether requests that were refused time and again have had every turn for a
+    /// while, and none was accepted. The service may refuse these for good and
+    /// accept others.
+    fn starved(&self, now: Instant) -> bool {
+        let out = self.apart.out();
+        let rest = if out { TURN_IF_OUT } else { TURN };
+        let alone = self.refused > 0 && self.apart.alone(self.active, now);
+        self.pressure.is_some() && alone && now >= self.progress + rest
     }
     /// Give free slots to refused requests that wait for one.
     fn hand_out(&mut self, now: Instant) {
@@ -1076,6 +1095,7 @@ impl State {
         self.active += 1;
         if place.refusals == 0 {
             place.first = self.apart.send_first();
+            self.progress = now;
         }
         place.apart = self.apart.sent(place.refusals, now);
         place.status = Status::Sent;
@@ -1380,6 +1400,7 @@ impl Budget {
                 control,
                 pressure: None,
                 persistent: super::DEFAULT_RETRIES >= ENOUGH_RETRIES,
+                progress: now,
                 alarm: None,
                 refused: 0,
                 room: limit,

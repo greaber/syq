@@ -173,13 +173,25 @@ async fn only_failures_that_are_no_refusals_stop_a_batch_at_once() {
         };
         let outage = Arc::new(Outage::new(10));
         let client = observed(service, Arc::default(), outage.clone());
-        for key in 0..LIMIT {
-            let head = client.head_object().bucket("bucket").key(key.to_string());
+        let fail = async || {
+            let head = client.head_object().bucket("bucket").key("key");
             let once = aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled());
             assert!(head.customize().config_override(once).send().await.is_err());
+        };
+        let stopped = async || {
+            let stops = tokio::time::timeout(Duration::from_secs(1), outage.stopped());
+            stops.await.is_ok()
+        };
+        for _ in 0..LIMIT {
+            fail().await;
         }
-        let stopped = tokio::time::timeout(Duration::from_secs(1), outage.stopped());
-        assert_eq!(stopped.await.is_ok(), stops, "{refusal}");
+        assert_eq!(stopped().await, stops, "{refusal}");
+        if !stops {
+            // Only for so long.
+            tokio::time::sleep(Duration::from_secs(65)).await;
+            fail().await;
+            assert!(stopped().await, "{refusal}");
+        }
     }
 }
 
