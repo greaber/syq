@@ -49,9 +49,9 @@ const KEEP_DAYS: u16 = 90;
 /// Fewer objects than this are not worth a listing, which costs about as
 /// much as this many HEAD requests.
 pub(super) const FEW: usize = 12;
-/// The largest file whose contents are compared with an ETag. Hashing it takes
-/// less time than a request about it takes this machine and the service.
-pub(super) const COMPARED: u64 = 256 << 10;
+/// The largest file whose contents are compared with an ETag. Hashing a larger
+/// one takes more CPU time than a request about it.
+pub(super) const COMPARED: u64 = 128 << 10;
 /// Listed objects to keep for that at the most, which take up to 35 MB.
 const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.

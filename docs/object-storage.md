@@ -299,15 +299,15 @@ with one HEAD request for the bucket itself.
   doesn't remember. With `--copy-metadata`, the first repeat after an upload
   checks every object once.
 
-  On another machine, syq remembers nothing yet. It then compares files of up
-  to 256 KiB with the MD5 checksums that most services show in a listing, if
-  the files are in memory, and checks the others with a request each. It
-  leaves a file or object with the same contents as it is, also when another
-  tool uploaded the object and no file time is stored with it. Some checksums
-  are not of the contents, as after a multipart upload or with some kinds of
-  encryption; syq checks those objects with requests. A file under 4 KiB that
-  has only one line, without a line break, also gets a request, since it could
-  be the target of a symlink.
+  Syq also compares files of up to 128 KiB that it doesn't remember, as on
+  another machine, with the MD5 checksums that most services show in a
+  listing. It does so if the files are in memory and yours, and checks the
+  others with a request each. A file or object with the same contents stays as
+  it is, also when another tool uploaded the object and no file time is stored
+  with it. Some checksums are not of the contents, as after a multipart upload
+  or with some kinds of encryption; syq checks those objects with requests. So
+  it does for files under 4 KiB that don't end with a line break, since they
+  could be the target of a symlink.
 
   A repeated copy therefore doesn't notice an object that someone else
   replaces after syq has listed it, or that the listing doesn't show as
@@ -317,9 +317,10 @@ with one HEAD request for the bucket itself.
   longer read, and replaces it if your file changed. `--compare hash`,
   `--integrity-checking`, `--copy-if`, `--only-existing`, any `--if-exists`
   other than `update`, `syq mv`, `--auth-from` and copies between buckets
-  don't use what syq remembers. To make one copy check every object, delete
-  `~/.cache/syq/s3-seen/`, which holds 96 bytes per object and the names of
-  some directories.
+  don't use what syq remembers. To check every object against its stored hash,
+  use `--compare hash`. What syq remembers is in `~/.cache/syq/s3-seen/`,
+  which holds 96 bytes per object and the names of some directories, and which
+  you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.

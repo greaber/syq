@@ -718,7 +718,7 @@ fn a_later_page_counts_also_if_there_is_nothing_to_compare() {
     }
     *store.state.then.lock().unwrap() = Some(|_, objects| {
         let object = objects.get_mut("backup/tree/00001").unwrap();
-        object.bytes = vec![b'x'; 300_000];
+        object.bytes = vec![b'x'; 200_000];
     });
     store.state.slow.store(5, Ordering::Relaxed);
     store.state.most.store(0, Ordering::Relaxed);
