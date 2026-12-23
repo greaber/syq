@@ -51,6 +51,21 @@ impl Parts {
 }
 
 impl Outage {
+    /// One that stops nothing before [`Self::start`], for a batch that plans
+    /// first with requests whose failure ends it or does not matter.
+    pub(crate) fn not_started() -> Self {
+        Self {
+            stopped: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+
+    /// Stop the batch from now on. What failed before does not count.
+    pub(crate) fn start(&self) {
+        *self.streak() = Streak::default();
+        self.stopped.store(false, Relaxed);
+    }
+
     /// The service answered, even with an error such as 404 or 403.
     pub(crate) fn responded(&self) {
         *self.streak() = Streak::default();
@@ -154,6 +169,23 @@ mod tests {
         assert!(!fail(&outage, Some(&object), LIMIT));
         object.answered();
         assert!(fail(&outage, Some(&object), 1));
+    }
+
+    #[tokio::test]
+    async fn failures_before_the_start_stop_nothing_then_or_later() {
+        let outage = Outage::not_started();
+        let stops = || tokio::time::timeout(std::time::Duration::from_millis(50), outage.stopped());
+        for _ in 0..2 * LIMIT {
+            outage.exhausted();
+        }
+        assert!(stops().await.is_err());
+        outage.start();
+        for _ in 0..LIMIT - 1 {
+            outage.exhausted();
+        }
+        assert!(stops().await.is_err());
+        outage.exhausted();
+        assert!(stops().await.is_ok());
     }
 
     #[tokio::test]

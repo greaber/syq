@@ -350,6 +350,10 @@ fn listings_and_comparisons_get_by_with_few_descriptors() {
     let find: &[&str] = &["find", "one"];
     // This opens each file besides.
     let filter: &[&str] = &["find", "one", "--where", "not has_xattr(\"user.none\")"];
+    // This inspects a batch at a time, which several threads can share.
+    let most = expected.len().to_string();
+    let limited = [filter, &["--limit", &most]].concat();
+    let limited = limited.as_slice();
     let diff: &[&str] = &["diff", "one", "two"];
     // The numbers of the files that are open can leave gaps.
     for (arguments, limit, others) in [
@@ -357,9 +361,14 @@ fn listings_and_comparisons_get_by_with_few_descriptors() {
         (find, 256, 0..0),
         (find, 256, 3..243),
         (find, 2048, 0..0),
+        (filter, 24, 0..0),
         (filter, 256, 0..0),
         (filter, 256, 3..243),
         (filter, 256, 14..254),
+        (filter, 2048, 0..0),
+        (limited, 24, 0..0),
+        (limited, 256, 3..243),
+        (limited, 2048, 0..0),
         (diff, 64, 0..0),
         (diff, 256, 0..0),
         (diff, 2048, 0..0),

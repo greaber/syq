@@ -243,6 +243,23 @@ fn a_command_with_other_settings_logs_in_itself() {
     assert_eq!(agent("agent1"), [KEPT]);
     assert_eq!(agent("agent2"), [KEPT]);
     assert_eq!(agent("agent1"), ["joins"]);
+    // A link that leads to another key, and a key that is replaced.
+    let key = server.t.path("key");
+    server.configure(&format!("identityfile {}", key.display()));
+    for name in ["key1", "key2"] {
+        write(&server.t.path(name), name.as_bytes());
+        let _ = fs::remove_file(&key);
+        std::os::unix::fs::symlink(name, &key).unwrap();
+        assert_eq!(server.copy(|_| ()), [KEPT]);
+        assert_eq!(server.copy(|_| ()), ["joins"]);
+    }
+    write(&server.t.path("key2"), b"another key");
+    set_mtime(&server.t.path("key2"), 1_600_000_000);
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    // ssh also uses this without being told.
+    write(&server.t.path("key-cert.pub"), b"a certificate");
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    assert_eq!(server.copy(|_| ()), ["joins"]);
     // One that ssh forwards but does not log in with.
     server.configure("identityagent none\nforwardagent yes");
     assert_eq!(agent("agent1"), [KEPT]);

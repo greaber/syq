@@ -5,8 +5,10 @@ Usage: mv-fixture.py SYQ CASE. Needs no credentials, packages or remote
 services. The bucket keeps whole objects in memory and answers the requests
 these commands make; scripts/test-s3.py covers a real S3 server.
 """
+import collections
 import hashlib
 import http.server
+import json
 import os
 from pathlib import Path
 import socketserver
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -28,9 +31,23 @@ OBJECTS = {}
 # Each object's x-amz-meta-* headers, as stored.
 META = {}
 UPLOADS = {}
-# A key whose first download adds another object: (key, data).
+# A key whose first download changes an object: (key, data), or None as data
+# to delete it.
 ON_GET = {}
+# The keys of every deletion.
+DELETED = []
+# How often each key's metadata was asked for.
+HEADS = collections.Counter()
+# Metadata requests being answered, and how many the service takes at once.
+# It answers none before it has refused as many, which is too many of the
+# first 32 to pass for chance.
+ACTIVE = {'now': 0, 'most': None, 'refused': 0}
+HAS_REFUSED = threading.Event()
 LOCK = threading.Lock()
+
+
+class Unreadable(bytes):
+    """An object that may be deleted, but not looked at."""
 
 
 def etag(data):
@@ -60,10 +77,27 @@ class Handler(fake_s3.Handler):
     def do_HEAD(self):
         key, _ = self.target()
         with LOCK:
+            HEADS[key] += 1
+            refused = ACTIVE['most'] is not None and ACTIVE['now'] >= ACTIVE['most']
+            ACTIVE['now'] += 1
+            ACTIVE['refused'] += refused
+            if refused and ACTIVE['refused'] == ACTIVE['most']:
+                HAS_REFUSED.set()
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
+        if ACTIVE['most'] is not None and not refused:
+            HAS_REFUSED.wait(10)
+            time.sleep(0.05)
+        with LOCK:
+            ACTIVE['now'] -= 1
+        if refused:
+            self.reply(503)
+            return
         if data is None:
             self.reply(404)
+            return
+        if isinstance(data, Unreadable):
+            self.reply(403)
             return
         self.reply(200, headers=headers, length=len(data))
 
@@ -73,11 +107,17 @@ class Handler(fake_s3.Handler):
             self.list(query)
             return
         with LOCK:
+            # Refuse only what comes before the first download, so that a
+            # move's removal is refused in its lookups before the copy.
+            ACTIVE['most'] = None
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
             if key in ON_GET:
-                added, contents = ON_GET.pop(key)
-                OBJECTS[added] = contents
+                changed, contents = ON_GET.pop(key)
+                if contents is None:
+                    del OBJECTS[changed]
+                else:
+                    OBJECTS[changed] = contents
         if data is None:
             self.reply(404, b'<Error><Code>NoSuchKey</Code></Error>')
             return
@@ -178,6 +218,7 @@ class Handler(fake_s3.Handler):
             names = [element.text or '' for element in ET.fromstring(data).iter()
                      if element.tag.endswith('Key')]
             with LOCK:
+                DELETED.extend(names)
                 for name in names:
                     OBJECTS.pop(name, None)
                     META.pop(name, None)
@@ -199,6 +240,9 @@ class Handler(fake_s3.Handler):
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    # Lookups side by side connect at once. One that finds the default queue
+    # of five full tries again after a second.
+    request_queue_size = 128
 
 
 def run(args, data=None, success=True, timeout=60):
@@ -262,6 +306,46 @@ def mv_case(s3):
     assert not Path(TEMP, 'grown', 'growing', 'added').exists()
     assert b'kept 1 entry added to the sources during the copy' in result.stderr, result.stderr
     assert b'growing/added' in result.stderr, result.stderr
+    # The removal looks a named key up again after the copy. What was created
+    # beneath it since was not selected, and stays. One that someone else has
+    # deleted is not deleted again.
+    HEADS.clear()
+    DELETED.clear()
+    names = [f'named/{i}' for i in range(40)]
+    OBJECTS.update({name: name.encode() for name in names})
+    ON_GET['named/0'] = ('named/0/beneath', b'beneath')
+    ON_GET['named/1'] = ('named/1', None)
+    run(['mv', '--from', 's3://bucket', *s3, '--src-non-dirs', *names, '--into', 'named'])
+    assert all(Path(TEMP, name).read_bytes() == name.encode() for name in names)
+    assert [key for key in OBJECTS if key.startswith('named/')] == ['named/0/beneath'], OBJECTS.keys()
+    assert sorted(DELETED) == sorted(set(names) - {'named/1'}), DELETED
+    assert HEADS == {name: 3 for name in names}, HEADS
+    # A source that cannot be looked up any more ends the removal before it
+    # deletes anything.
+    DELETED.clear()
+    names = [f'replaced/{i}' for i in range(40)]
+    OBJECTS.update({name: name.encode() for name in names})
+    ON_GET['replaced/1'] = ('replaced/1', Unreadable(b'newer'))
+    run(['mv', '--from', 's3://bucket', *s3, '--src-non-dirs', *names, '--into', 'replaced'], success=False)
+    assert not DELETED, DELETED
+    assert OBJECTS['replaced/1'] == b'newer'
+    assert all(name in OBJECTS for name in names), OBJECTS.keys()
+    # The removal's lookups before the copy slow down when the service refuses
+    # them. Only the copy, which reports for itself, reads objects.
+    names = [f'refused/{i}' for i in range(60)]
+    OBJECTS.update({name: name.encode() for name in names})
+    ACTIVE['most'] = 4
+    ENV['SYQ_S3_DIAGNOSTICS'] = '1'
+    patient = ['--s3-retries=10' if option == '--s3-retries=1' else option for option in s3]
+    result = run(['mv', '--from', 's3://bucket', *patient, '--src-non-dirs', *names,
+                  '--into', 'refused'])
+    del ENV['SYQ_S3_DIAGNOSTICS']
+    reports = [line for line in result.stderr.splitlines() if line.startswith(b'S3_DIAGNOSTICS')]
+    removal, = [line for line in reports if b'"GetObject"' not in line]
+    events = json.loads(removal.removeprefix(b'S3_DIAGNOSTICS '))['events']
+    limits = [event['limit'] for event in events if event.get('phase') == 'request_pressure']
+    assert limits and min(limits) < 32, removal[-2000:]
+    assert not any(key.startswith('refused/') for key in OBJECTS), OBJECTS.keys()
     # A named S3 source must say whether it is a prefix, and overlapping keys
     # in one bucket are refused, before anything is copied.
     OBJECTS['keep/x'] = b'x'

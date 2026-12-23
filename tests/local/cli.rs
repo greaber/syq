@@ -2369,12 +2369,18 @@ fn version_reports_the_build_identity() {
 }
 
 fn loopback_download(case: &str) {
+    run_loopback("version-download.py", &[case]);
+}
+
+fn run_loopback(script: &str, args: &[&str]) {
     let output = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/object-storage/version-download.py"
-        ))
-        .args([env!("CARGO_BIN_EXE_syq"), case])
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/object-storage")
+                .join(script),
+        )
+        .arg(env!("CARGO_BIN_EXE_syq"))
+        .args(args)
         .capture_output()
         .unwrap();
     assert!(
@@ -2387,6 +2393,11 @@ fn loopback_download(case: &str) {
 #[test]
 fn http_source_atomic_download_and_redirects() {
     loopback_download("http");
+}
+
+#[test]
+fn http_source_downloads_over_several_connections() {
+    run_loopback("ranged-download.py", &[]);
 }
 
 #[cfg(debug_assertions)]

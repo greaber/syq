@@ -2314,75 +2314,93 @@ fn directory_time(t: &Tmp, root: &str, index: i64) -> i64 {
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn final_directory_metadata_is_sent_ahead_of_the_replies() {
+fn final_directory_metadata_goes_ahead_of_the_replies(remote: bool) {
     // 17,000 directories and the destination itself take five requests of at
     // most 4,096 directories. The receiver, a process of its own even for a
     // local destination, is sent four before the first is answered and the
     // fifth when that reply arrives. Every directory gets its time.
-    for remote in [true, false] {
-        let t = Tmp::new();
-        timed_directories(&t, "src", 17_000, 1_500_000_000);
-        set_mtime(&t.path("src"), 1_400_000_000);
-        let out = copy_recording_final_metadata(&t, "-a", remote)
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
+    let t = Tmp::new();
+    timed_directories(&t, "src", 17_000, 1_500_000_000);
+    set_mtime(&t.path("src"), 1_400_000_000);
+    let out = copy_recording_final_metadata(&t, "-a", remote)
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(
+        final_metadata_requests(&t),
+        [(4096, 0), (4096, 1), (4096, 2), (4096, 3), (617, 3)],
+        "remote={remote}"
+    );
+    for index in 0..17_000 {
         assert_eq!(
-            final_metadata_requests(&t),
-            [(4096, 0), (4096, 1), (4096, 2), (4096, 3), (617, 3)],
-            "remote={remote}"
-        );
-        for index in 0..17_000 {
-            assert_eq!(
-                directory_time(&t, "dst", index),
-                1_500_000_000 + index,
-                "remote={remote}, d{index:05}"
-            );
-        }
-        assert_eq!(
-            fs::metadata(t.path("dst")).unwrap().mtime(),
-            1_400_000_000,
-            "remote={remote}"
+            directory_time(&t, "dst", index),
+            1_500_000_000 + index,
+            "remote={remote}, d{index:05}"
         );
     }
+    assert_eq!(
+        fs::metadata(t.path("dst")).unwrap().mtime(),
+        1_400_000_000,
+        "remote={remote}"
+    );
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn a_full_destination_ends_final_directory_metadata_after_the_requests_already_sent() {
+fn final_directory_metadata_is_sent_ahead_of_the_replies_to_a_server() {
+    final_directory_metadata_goes_ahead_of_the_replies(true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn final_directory_metadata_is_sent_ahead_of_the_replies_locally() {
+    final_directory_metadata_goes_ahead_of_the_replies(false);
+}
+
+#[cfg(debug_assertions)]
+fn a_full_destination_ends_final_directory_metadata(remote: bool) {
     // The first request reports that the destination is full. Three more
     // had been sent by then: those are answered, and their directories keep
     // the times they were given. The fifth request is not sent.
-    for remote in [true, false] {
-        let t = Tmp::new();
-        timed_directories(&t, "src", 17_000, 1_500_000_000);
-        timed_directories(&t, "dst", 17_000, 1_000_000_000);
-        let out = copy_recording_final_metadata(&t, "-a", remote)
-            .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "/d00000")
-            .run()
-            .unwrap();
-        assert!(!out.status.success(), "remote={remote}: {out:?}");
-        assert!(
-            stderr_of(&out).contains("No space left on device"),
-            "remote={remote}: {}",
-            stderr_of(&out)
-        );
-        assert_eq!(
-            final_metadata_requests(&t),
-            [(4096, 0), (4096, 1), (4096, 2), (4096, 3)],
-            "remote={remote}"
-        );
-        let changed = |index| directory_time(&t, "dst", index) == 1_500_000_000 + index;
-        // The first request: the directory that failed, and another.
-        assert!(!changed(0), "remote={remote}");
-        assert!(changed(4095), "remote={remote}");
-        // The requests sent before its reply arrived.
-        assert!(changed(4096), "remote={remote}");
-        assert!(changed(16_383), "remote={remote}");
-        // The request never sent.
-        assert!(!changed(16_384), "remote={remote}");
-    }
+    let t = Tmp::new();
+    timed_directories(&t, "src", 17_000, 1_500_000_000);
+    timed_directories(&t, "dst", 17_000, 1_000_000_000);
+    let out = copy_recording_final_metadata(&t, "-a", remote)
+        .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "/d00000")
+        .run()
+        .unwrap();
+    assert!(!out.status.success(), "remote={remote}: {out:?}");
+    assert!(
+        stderr_of(&out).contains("No space left on device"),
+        "remote={remote}: {}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        final_metadata_requests(&t),
+        [(4096, 0), (4096, 1), (4096, 2), (4096, 3)],
+        "remote={remote}"
+    );
+    let changed = |index| directory_time(&t, "dst", index) == 1_500_000_000 + index;
+    // The first request: the directory that failed, and another.
+    assert!(!changed(0), "remote={remote}");
+    assert!(changed(4095), "remote={remote}");
+    // The requests sent before its reply arrived.
+    assert!(changed(4096), "remote={remote}");
+    assert!(changed(16_383), "remote={remote}");
+    // The request never sent.
+    assert!(!changed(16_384), "remote={remote}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_full_destination_ends_final_directory_metadata_after_the_requests_already_sent_to_a_server() {
+    a_full_destination_ends_final_directory_metadata(true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_full_destination_ends_final_directory_metadata_after_the_requests_already_sent_locally() {
+    a_full_destination_ends_final_directory_metadata(false);
 }
 
 #[cfg(debug_assertions)]
