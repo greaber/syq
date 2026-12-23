@@ -3275,8 +3275,8 @@ impl RemoteSpec {
 
     /// Offer to connect for `login`, a complete command for a login to this
     /// host, and return the command to start instead, as
-    /// `ssh_connect::Connections::offer` does. None also if ssh needs no
-    /// connection.
+    /// `ssh_connect::Connections::offer` does, or `by_itself` if ssh connects.
+    /// None also if ssh needs no connection.
     fn offer_connection(
         &self,
         connection: SshConnection,
@@ -3292,7 +3292,7 @@ impl RemoteSpec {
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         match connection {
             SshConnection::Independent | SshConnection::OptionalUpload => {}
-            SshConnection::Separate => return None,
+            SshConnection::Separate => return self.connections.by_itself(login, &cancelled),
             SshConnection::Control => match mux {
                 Some(mux) if mux.persistent => {
                     let connections = &self.connections;
@@ -3321,7 +3321,7 @@ impl RemoteSpec {
             if let Some(kept) = kept {
                 kept.end_with_command();
             }
-            return None;
+            return self.connections.by_itself(login, &cancelled);
         };
         if !options.is_empty() {
             // The login must not keep the current directory in use.

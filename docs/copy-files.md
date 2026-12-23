@@ -411,7 +411,8 @@ under a temporary name.
 If connections die without notice, for example because your laptop joined
 another network, syq can take a quarter of an hour to find out. If you don't
 want to wait, interrupt the copy and rerun the command. With
-`ServerAliveInterval` in your SSH configuration, SSH connections notice sooner.
+`ServerAliveInterval 15` in your SSH configuration, syq finds out within about a
+minute when it has lost its SSH connection to the server.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and

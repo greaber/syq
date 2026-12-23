@@ -2887,44 +2887,40 @@ fn ssh_connects_only_until_it_knows_the_hosts_key() {
     assert!(!left_to_ssh());
 }
 
-/// ssh would find out only after hours that a connection it made has died. What
-/// the user has chosen stays.
+/// Copies show the other logins (`tests/local/ssh_connect.rs`).
 #[cfg(debug_assertions)]
 #[test]
-fn an_ssh_that_connects_itself_asks_for_signs_of_life() {
+fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
     let temporary = crate::test_support::tempdir().unwrap();
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let options = |config: &str| {
-        let ssh = ssh_with_configuration(temporary.path(), &server, config);
-        let connections = crate::ssh_connect::Connections::default();
-        let mut login = Command::new(&ssh);
-        login.args(["--", "example", "syq --server"]);
-        let offered = connections.offer(&login, &[], None, &|| false);
-        assert!(!matches!(offered, Some((_, Some(_)))), "{config}");
-        let started = connections.start(offered, &mut login, &|| false, |command| {
-            let arguments = command.get_args().map(|a| a.to_str().unwrap().to_owned());
-            Err::<std::process::Child, Vec<_>>(arguments.collect())
-        });
-        let mut options = started.unwrap_err();
-        let login = options.split_off(options.len() - 3);
-        assert_eq!(login, ["--", "example", "syq --server"]);
-        options
+    let options = |config: &str, option: Option<&str>| {
+        let mut spec = RemoteSpec::local_receiver(true);
+        spec.local_process = false;
+        spec.rsh = vec![ssh_with_configuration(temporary.path(), &server, config)];
+        spec.rsh.extend(option.map(str::to_owned));
+        let mut login = spec.ssh_command(SshConnection::Separate, false);
+        login.arg("syq --server");
+        let (command, _) = spec.offer_connection(SshConnection::Separate, &login, None)?;
+        let arguments = command.get_args().map(|a| a.to_str().unwrap().to_owned());
+        let added = command.get_args().len() - login.get_args().len();
+        assert!(command.get_args().skip(added).eq(login.get_args()));
+        Some(arguments.take(added).collect::<Vec<_>>())
     };
+    let unset = "echo 'serveraliveinterval 0'\necho 'serveralivecountmax 3'";
     let asks = [
         "-o",
         "ServerAliveInterval=30",
         "-o",
         "ServerAliveCountMax=30",
     ];
-    // Through another host, and as long as the host's key is not known.
-    for connects_itself in ["proxyjump bastion", "stricthostkeychecking ask"] {
-        let ssh = format!("echo 'serveraliveinterval 0'\necho '{connects_itself}'");
-        assert_eq!(options(&ssh), asks, "{connects_itself}");
-        for chosen in ["serveraliveinterval 5", "tcpkeepalive no"] {
-            let ssh = format!("echo '{chosen}'\n{ssh}");
-            assert!(options(&ssh).is_empty(), "{connects_itself}, {chosen}");
-        }
-    }
+    assert_eq!(options(unset, None).unwrap(), asks);
+    // This asks for what is usual anyway, and ssh does not tell.
+    assert_eq!(options(unset, Some("-oServerAliveInterval=0")), None);
+    // Some builds of ssh ask by themselves in batch mode.
+    let chosen = "echo 'serveraliveinterval 300'\necho 'serveralivecountmax 3'";
+    assert_eq!(options(chosen, None), None);
+    // One that does not say is left alone.
+    assert_eq!(options("exit 255", None), None);
 }
 
 /// Each has settings of its own, such as the socket of its agent.
