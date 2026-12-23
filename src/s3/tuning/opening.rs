@@ -10,24 +10,25 @@
 //! What a request costs shows before the first one is sent, from the connections
 //! that were opened together while the copy listed what is there ([`Ahead`]):
 //! whatever holds them up delays each a little more than the one before. A check costs
-//! about as much as a connection, and an upload more if it sends more.
+//! about as much as a connection, and an upload more if it sends more. If the connections
+//! come further apart than their certificates explain, the path is slower the way that
+//! uploads go. Then those cost up to twice as much.
 //!
-//! - A few requests start at once. There is one for each connection that was opened ahead
-//!   as soon as the path has turned out to have room for them, or fewer. That does not take
-//!   TLS, which some services are slow with.
+//! - A few requests start at once. How many more the path has room for shows before TLS,
+//!   which some services are slow with: at most one for each connection that was opened
+//!   ahead.
 //! - From there, the limit grows to as many as fit, and no faster than they can be sent.
 //!   It does not grow if all files will be done before a new connection is open.
 //! - How long the service takes shows from the first checks and the first uploads, which do
-//!   not wait in line. As long as less than half of them are answered, a usual one takes at
-//!   least that long. Some services answer a few of them much sooner than most. If later
-//!   ones take less time, the first ones waited for their connections. How many of each kind
-//!   have been sent tells what a usual request is.
+//!   not wait in line. A usual one takes as long as half of them do at most, or longer if
+//!   fewer are answered yet. Some services answer a few of them much sooner than most. How
+//!   many of each kind have been sent tells what a usual request is.
 //! - A service may refuse too many. So the limit stops at `MOST` for as long as an
-//!   answer usually takes. If none is refused, it goes on by a quarter, or to as many as
-//!   fit if all answers take about as long.
-//! - If they still do when as many are in flight, there is room for more, as the
-//!   connections may have seemed to cost more than they do. Then the limit goes on by a
-//!   quarter at a time. On a full path, or from a busy service, answers take longer.
+//!   answer usually takes, and goes on if none has been refused.
+//! - If as many as fit are in flight, and half of those that are sent then still take no
+//!   longer, there is room for more, as the connections may have seemed to cost more than
+//!   they do. Then the limit goes on by a quarter at a time. On a full path, or from a busy
+//!   service, answers take longer.
 //!
 //! The usual measurements go on from there if the connections do not tell, and once answers
 //! take much longer than all this explains. They need many answers for each step, and lost
@@ -60,19 +61,22 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// The least that a connection costs, in seconds. A few microseconds are too few to
 /// tell.
 const LITTLE: f64 = 0.00001;
-/// The bytes that a request sends besides the file, and about those of a new connection. One
-/// way, certificates make that up to twice as many. But if too few requests start, there
-/// soon are more, and too many overflow a queue that has little room.
+/// The bytes that a request sends besides the file, and about those that come with a new
+/// connection, which are mostly certificates.
 const HEADERS: f64 = 1500.0;
-const HANDSHAKE: f64 = 2500.0;
+const CERTIFICATES: f64 = 4500.0;
+/// If a handshake seems to take less of the path than this, in seconds, connections come too
+/// soon after each other to tell.
+const SURE: f64 = 0.0003;
+/// A service or this machine is slow with TLS if it takes so many times what the path does.
+const SLOW: f64 = 3.0;
 /// If fewer of the requests upload something, most files are only checked.
 const FEW: f64 = 0.2;
-/// How many answers show how long they take now, compared to usual ones. There is room for
-/// more if that is no more than this much longer on average. If some take much longer than
-/// most, they do not tell.
+/// How many requests show how long those take now that are sent, compared to the first ones.
+/// There is room for more if half of them take no more than this much longer.
 const ENOUGH: usize = 128;
 const VARIES: f64 = 0.1;
-/// The next step if there is room, or if none was refused.
+/// The next step if there is room.
 const MORE: f64 = 1.25;
 /// How much longer than explained half of them may take.
 const LONGER: f64 = 2.0;
@@ -84,46 +88,101 @@ pub(super) struct Opening {
     files: usize,
     /// A round trip, without the time that the service takes for an answer.
     round: f64,
-    /// What an upload costs compared to a connection, and what that costs once it is known.
+    /// What an upload takes of the path compared to certificates.
     share: f64,
+    /// What a connection costs once that is known, and how many times as much an upload does
+    /// for its size, as the path is slower that way.
     cost: Option<f64>,
+    slower: f64,
     checks: Kind,
     uploads: Kind,
-    /// How long requests took compared to a usual one of their kind. They were sent `since`
-    /// the start, or since the limit last grew once as many as fit were in flight.
-    since: Instant,
-    took: Vec<f64>,
     /// The most requests in flight for which answers have shown that there is room.
     shown: f64,
-    /// Answers take much longer than all this explains.
-    over: bool,
+    /// How many times in a row answers have taken much longer than all this explains.
+    over: usize,
 }
 /// The checks of a batch, or its uploads.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Kind {
     sent: usize,
     done: usize,
-    /// When the first `LEAST` were sent, how many of them have been answered, and how long a
-    /// usual one takes at most.
-    first: Vec<Instant>,
-    answered: usize,
-    usual: Option<f64>,
+    /// The first ones, and those that were sent since the last step or look.
+    first: Group,
+    last: Group,
 }
-impl Kind {
-    /// How long a usual one takes, or at least if that is not known yet.
-    fn wait(&self, now: Instant) -> f64 {
-        let half = self.first.get(LEAST / 2);
-        let half = half.map(|sent| (now - *sent).as_secs_f64());
-        self.usual.or(half).unwrap_or(0.0)
+impl Default for Kind {
+    fn default() -> Self {
+        Self {
+            sent: 0,
+            done: 0,
+            first: Group::new(LEAST, 0),
+            last: Group::new(ENOUGH, 0),
+        }
     }
 }
-/// When a request was sent, whether it checks a file, and whether it is one of the first
-/// that do or do not.
+/// So many requests that are sent one after another.
+#[derive(Debug)]
+struct Group {
+    size: usize,
+    number: usize,
+    /// When each was sent, and how long it took once it is done. One that failed leaves a
+    /// gap for the next one.
+    sent: Vec<(Instant, Option<f64>)>,
+    gaps: Vec<usize>,
+}
+impl Group {
+    fn new(size: usize, number: usize) -> Self {
+        Self {
+            size,
+            number,
+            sent: Vec::new(),
+            gaps: Vec::new(),
+        }
+    }
+    /// One is sent at `at`. Returns its place if there is one.
+    fn send(&mut self, at: Instant) -> Option<usize> {
+        let place = self.gaps.pop().unwrap_or(self.sent.len());
+        match self.sent.get_mut(place) {
+            Some(gap) => *gap = (at, None),
+            None if place < self.size => self.sent.push((at, None)),
+            None => return None,
+        }
+        Some(place)
+    }
+    /// The one at `place` `took` so long until `now`, or it failed.
+    fn answered(&mut self, place: usize, now: Instant, took: Option<f64>) {
+        match took {
+            Some(_) => self.sent[place].1 = took,
+            // It tells nothing about the others.
+            None => {
+                self.sent[place].0 = now;
+                self.gaps.push(place);
+            }
+        }
+    }
+    /// How long half of them take at most, and whether that is known. If not, they take
+    /// longer.
+    fn half(&self, now: Instant) -> (f64, bool) {
+        let took = |(sent, took): &(Instant, Option<f64>)| {
+            let waits = (now - *sent).as_secs_f64();
+            (took.unwrap_or(waits), took.is_some())
+        };
+        let mut took: Vec<_> = self.sent.iter().map(took).collect();
+        took.resize(self.size, (0.0, false));
+        took.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        took.truncate(self.size / 2 + 1);
+        (took[self.size / 2].0, took.iter().all(|(_, known)| *known))
+    }
+}
+/// When a request was sent, whether it checks a file, and its places in the groups that there
+/// were.
 #[derive(Clone, Copy)]
 pub(super) struct Sent {
     at: Instant,
     checks: bool,
-    first: bool,
+    first: Option<usize>,
+    last: Option<usize>,
+    number: usize,
 }
 impl Opening {
     /// Upload `files` of `size` bytes on average, as far as they are not there yet, to a
@@ -134,14 +193,13 @@ impl Opening {
             began: now,
             files,
             round: round.as_secs_f64(),
-            share: ((size as f64 + HEADERS) / HANDSHAKE).max(1.0),
+            share: (size as f64 + HEADERS) / CERTIFICATES,
             cost: None,
+            slower: 1.0,
             checks: Kind::default(),
             uploads: Kind::default(),
-            since: now,
-            took: Vec::new(),
             shown: 0.0,
-            over: false,
+            over: 0,
         }
     }
     fn kind(&mut self, checks: bool) -> &mut Kind {
@@ -165,95 +223,94 @@ impl Opening {
             all => uploads as f64 / all as f64,
         };
         let usual = |check: f64, upload: f64| check + part * (upload - check);
-        let wait = |kind: &Kind| kind.wait(now).max(self.round);
+        let wait = |kind: &Kind| kind.first.half(now).0.max(self.round);
         let wait = usual(wait(&self.checks), wait(&self.uploads));
-        let share = usual(1.0, self.share);
+        let share = |slower: f64| usual(1.0, (slower * self.share).max(1.0));
         let Some(each) = self.cost else {
             let Some((path, cost)) = cost else {
                 return before;
             };
             self.cost = cost.map(|cost| cost.max(LITTLE));
-            // It is no harm if a few too many use the connections that there are. Either
-            // measure may have been held up by something else. If connections get lost,
-            // this is known late, and answers may take longer already.
-            let each = self.cost.map_or(path, |cost| cost.min(path));
-            let start = (2.0 * self.round / (share * each)) as usize;
+            let cost = self.cost.unwrap_or(path);
+            if path > SURE {
+                self.slower = (path / cost).clamp(1.0, 2.0);
+            }
+            // If some connections get lost, this is known late, and answers may take longer
+            // already.
+            let request = share(self.slower) * cost.min(SLOW * path);
+            let start = (self.round / request) as usize;
+            self.look_anew();
             return start.clamp(before, FAR_SMALL_REQUESTS).min(most);
         };
         // A new connection takes two round trips to open.
-        let ends = if part < FEW {
-            &self.checks
-        } else {
-            &self.uploads
+        let ends = match part < FEW {
+            true => &self.checks,
+            false => &self.uploads,
         };
         let left = self.files.saturating_sub(ends.done) as f64;
         let limit = before as f64;
         if left * wait <= 2.0 * self.round * limit {
             return before;
         }
-        let request = share * each;
+        let request = share(self.slower) * each;
         let (fit, step) = (wait / request, STEP.as_secs_f64() / request);
         let goal = fit.min(MOST).max(self.shown);
         let after = most.min(goal.min(limit + step.max(1.0)) as usize);
         if after > before {
-            if after as f64 > fit - 1.0 {
-                // Only requests that are sent from now on can show that there is room for more.
-                (self.since, self.took) = (now, Vec::new());
-            }
+            self.look_anew();
             return after;
         }
         // A service that refuses some does so before it usually answers.
         if (now - changed).as_secs_f64() <= wait {
             return before;
         }
-        if limit < fit {
-            self.shown = fit.min(MORE * limit);
-        }
-        if self.took.len() >= ENOUGH {
-            let mut took = std::mem::take(&mut self.took);
-            let (all, half) = (took.len() as f64, took.len() / 2);
-            let mean = took.iter().sum::<f64>() / all;
-            let middle = *took.select_nth_unstable_by(half, f64::total_cmp).1;
-            // The first ones waited for something else if these take less.
-            let less = mean.min(1.0);
-            for kind in [&mut self.checks, &mut self.uploads] {
-                kind.usual = kind.usual.map(|usual| less * usual);
+        self.shown = self.shown.max(fit);
+        let (first, last) = (ends.first.half(now), ends.last.half(now));
+        if let ((usual, true), (took, true)) = (first, last) {
+            // As many as before the last step have shown to fit. That one may have held these
+            // up for a moment.
+            let room = fit.max(self.shown / MORE);
+            let over = took > LONGER * usual * (limit / room).max(1.0);
+            self.over = if over { self.over + 1 } else { 0 };
+            if took <= (1.0 + VARIES) * usual {
+                self.shown = self.shown.max(MORE * limit);
             }
-            if mean <= 1.0 + VARIES {
-                self.shown = (less * fit).max(MORE * limit);
-            }
-            self.over = middle > LONGER * (limit / (less * fit)).max(1.0);
+            self.look_anew();
         }
         before
+    }
+    /// Only requests that are sent from now on show what happens with as many in flight.
+    fn look_anew(&mut self) {
+        for kind in [&mut self.checks, &mut self.uploads] {
+            kind.last = Group::new(ENOUGH, kind.last.number + 1);
+        }
     }
     /// A request is sent at `at` that `checks` a file, or else uploads one.
     fn sent(&mut self, at: Instant, checks: bool) -> Sent {
         let kind = self.kind(checks);
         kind.sent += 1;
-        let first = kind.first.len() < LEAST;
-        if first {
-            kind.first.push(at);
+        Sent {
+            at,
+            checks,
+            first: kind.first.send(at),
+            last: kind.last.send(at),
+            number: kind.last.number,
         }
-        Sent { at, checks, first }
     }
     /// One that was `sent` before is `done` at `now`, or has failed.
     fn answered(&mut self, now: Instant, sent: Sent, done: bool) {
-        let (took, since) = ((now - sent.at).as_secs_f64(), self.since);
+        let took = done.then(|| (now - sent.at).as_secs_f64());
         let kind = self.kind(sent.checks);
         kind.done += usize::from(done);
-        if sent.first && done {
-            kind.answered += 1;
-            if kind.answered == LEAST / 2 {
-                kind.usual = Some(took);
-            }
-        } else if sent.first {
-            // It tells nothing about the others. The next one takes its place.
-            if let Some(place) = kind.first.iter().position(|at| *at == sent.at) {
-                kind.first.remove(place);
+        let current = sent.number == kind.last.number;
+        for (group, place) in [
+            (&mut kind.first, sent.first),
+            (&mut kind.last, sent.last.filter(|_| current)),
+        ] {
+            if let Some(place) = place {
+                group.answered(place, now, took);
             }
         }
-        let usual = kind.usual.filter(|_| done && sent.at >= since);
-        self.took.extend(usual.map(|usual| took / usual));
     }
 }
 
@@ -270,15 +327,12 @@ impl Budget {
     ) {
         let began = opening.began;
         self.start(LEAST, ceiling, |control| control.opening = Some(opening));
-        let budget = Arc::downgrade(self);
+        let (budget, mut next) = (Arc::downgrade(self), self.open_more(began, cost()));
         tokio::spawn(async move {
-            loop {
-                let budget = Weak::upgrade(&budget);
-                let next = budget.and_then(|budget| budget.open_more(began, cost()));
-                let Some(wait) = next else {
-                    return;
-                };
+            while let Some(wait) = next {
                 tokio::time::sleep(wait).await;
+                let budget = Weak::upgrade(&budget);
+                next = budget.and_then(|budget| budget.open_more(began, cost()));
             }
         });
     }
@@ -290,15 +344,16 @@ impl Budget {
         let control = state.control.as_mut()?;
         let opening = control.opening.as_mut().filter(|o| o.began == began)?;
         let unknown = opening.cost.is_none();
-        if opening.over || unknown && now >= began + PATIENCE {
+        if opening.over > 1 || unknown && now >= began + PATIENCE {
             control.opening = None;
             // They start anew. What they saw until now is not complete.
             control.window.start = None;
             return None;
         }
         let wait = if unknown { LOOK } else { STEP };
-        // No more are sent if there are free slots.
         if !unknown && !used {
+            // No more would be sent, and answers do not show how it is if they are.
+            opening.look_anew();
             return Some(wait);
         }
         let after = opening.next(now, (before, changed, control.max), cost);

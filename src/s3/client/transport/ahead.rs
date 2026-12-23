@@ -211,15 +211,20 @@ impl Ahead {
         let seen = &mut *together.seen.lock().unwrap();
         (seen.each, seen.fast) = (each, Some(fast));
         (seen.went_on, seen.ready) = ((0..ready.len()).collect(), ready);
-        self.state.lock().unwrap().together = Some(together.clone());
+        let mut state = self.state.lock().unwrap();
+        state.to = Some(http::Uri::from_static("https://storage.example/"));
+        state.together = Some(together.clone());
     }
     /// The round trip to the service, if enough connections have been opened together for
-    /// `cost`.
+    /// `cost`. Without certificates, they do not tell.
     pub fn tells(&self) -> Option<Duration> {
         let state = self.state.lock().unwrap();
-        let together = state.together.as_ref();
-        let enough = together.filter(|together| together.go.len() >= FEW)?;
-        Some(enough.round)
+        let tls = |to: &http::Uri| to.scheme() == Some(&http::uri::Scheme::HTTPS);
+        let together = state
+            .together
+            .as_ref()
+            .filter(|together| together.go.len() >= FEW && state.to.as_ref().is_some_and(tls))?;
+        Some(together.round)
     }
     /// How many seconds of the path each of those takes, going by when they were there. And
     /// how many each costs in all, going by when those were ready that went on to TLS at

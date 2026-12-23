@@ -1031,7 +1031,7 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
         let round = Duration::from_millis(ms);
         engine.tuning.observe_control(round);
         let ahead = engine.tuning.ahead();
-        ahead.opened(connections, round, Duration::from_micros(400));
+        ahead.opened(connections, round, Duration::from_micros(600));
         let files = std::iter::repeat_n(size, 10_000);
         engine.object_workers(files).unwrap();
         async move {
@@ -1040,10 +1040,9 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
             (first, engine.tuning.request_limit())
         }
     };
-    // 250 connections take a round trip, and a third as many requests. Twice as many may
-    // start at once.
+    // 166 connections take a round trip, and fewer requests.
     let (first, then) = limits(6000, 256, 100, &[]).await;
-    assert_eq!((first, then / 10), (32, 16));
+    assert_eq!((first, then), (100, 100));
     for (size, connections, ms) in [(6000, 31, 100), (15_000, 256, 100), (6000, 256, 10)] {
         let (first, then) = limits(size, connections, ms, &[]).await;
         let start = if ms < 20 { 64 } else { 4096 };

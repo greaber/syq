@@ -391,6 +391,9 @@ async fn connections_opened_ahead_tell_what_one_costs() {
     ahead.opened(few - 1, millis(30), millis(6));
     assert_eq!(ahead.tells(), None);
     ahead.opened(few, millis(30), millis(6));
+    ahead.state.lock().unwrap().to = Some(http::Uri::from_static("http://storage.example/"));
+    assert_eq!(ahead.tells(), None);
+    ahead.opened(few, millis(30), millis(6));
     assert_eq!(ahead.tells(), Some(millis(30)));
     let cost = || {
         let (path, cost) = ahead.cost()?;
