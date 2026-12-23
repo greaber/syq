@@ -291,9 +291,15 @@ async fn unused_connections_close_after_a_while() {
     ahead.expect(4);
     ahead.asked(&uri);
     ahead.connected(&uri, FAR);
-    tokio::time::sleep(KEPT - Duration::from_millis(1)).await;
-    assert_eq!((count(&open), unused(&ahead)), (4, 4));
+    // Two more are opened later, and kept for as long.
+    tokio::time::sleep(KEPT / 2).await;
+    ahead.expect(6);
+    ahead.asked(&uri);
+    tokio::time::sleep(KEPT / 2 - Duration::from_millis(1)).await;
+    assert_eq!((count(&open), unused(&ahead)), (6, 6));
     tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!((count(&open), unused(&ahead)), (2, 2));
+    tokio::time::sleep(KEPT / 2).await;
     assert_eq!((count(&open), unused(&ahead)), (0, 0));
     // No others take their place.
     ahead.asked(&uri);
