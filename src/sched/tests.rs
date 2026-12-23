@@ -2937,6 +2937,29 @@ fn shared_patch(sched: &Sched, idx: usize, compared_in: u64) -> SharedPatch {
 }
 
 #[test]
+fn download_tail_counts_both_shared_patches_and_unclaimed_files() {
+    let sched = Sched::new(1 << 20, 32 << 20);
+    for name in [b"a", b"b", b"c", b"d", b"e"] {
+        sched.push_file(test_job(name, 20 << 20));
+    }
+    sched.scan_done();
+    let Item::File(first) = sched.next() else {
+        panic!("missing first file")
+    };
+    let target = sched.begin_fast_batch(1, 2);
+    let other = sched.take_small_near(first, 64 << 20, target - 1, u64::MAX);
+    assert_eq!(other.len(), 1);
+    sched.mark_fast(1);
+    sched.share_patches(vec![shared_patch(&sched, other[0], 7)]);
+
+    // Three files and a shared patch still give four workers a file each.
+    assert!(!sched.download_tail(2));
+    assert!(matches!(sched.try_next(), Some(Item::File(_))));
+    assert!(sched.download_tail(2));
+    assert!(!sched.download_tail(1));
+}
+
+#[test]
 fn shared_patches_are_queued_work_until_settled() {
     let sched = Sched::new(64, 128);
     for name in [b"first".as_slice(), b"second", b"queued"] {

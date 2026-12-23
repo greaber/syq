@@ -77,7 +77,13 @@ syq cp data --to s3://backups --into archive \
 
 The request count includes checks for whether an object needs copying.
 Other metadata requests count only for individual objects in copies between
-buckets. Idle sockets don't count.
+buckets. Each request in flight has an HTTP/1.1 connection of its own, also
+with services that offer HTTP/2. Idle connections don't count.
+
+So uploading thousands of small files can open thousands of connections at
+once. That takes CPU time and memory, and if the server can't accept them that
+fast, some of them wait for a second. If such an upload is slow, try a lower
+limit, such as `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
