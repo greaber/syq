@@ -234,12 +234,6 @@ pub struct TypeFacts {
     pub network: bool,
     /// A read lease shows every write to a file (`leases_show_writers`).
     pub leases_show_writers: bool,
-    /// Whatever adds, removes, renames, exchanges or replaces an entry of a
-    /// directory sets the directory's change time, from this machine's clock.
-    /// So the names in a directory whose change time is past have led to the
-    /// same files since. Tested on ext4, XFS, btrfs, tmpfs and OpenZFS. An
-    /// exchange does not set the change times of the files on XFS.
-    pub directories_show_changes: bool,
     /// A file this process creates shows as owned by the account it runs
     /// as (`reports_owners_faithfully`).
     pub reports_owners_faithfully: bool,
@@ -283,7 +277,6 @@ pub const UNKNOWN_TYPE: TypeFacts = TypeFacts {
     kind: "other",
     network: false,
     leases_show_writers: false,
-    directories_show_changes: false,
     reports_owners_faithfully: false,
     owners: Owners::Kept,
     renames: Renames::NotAudited,
@@ -312,7 +305,6 @@ const REFUSES_RENAME_FLAGS: TypeFacts = TypeFacts {
 #[cfg(target_os = "linux")]
 const LOCAL_TYPE: TypeFacts = TypeFacts {
     leases_show_writers: true,
-    directories_show_changes: true,
     reports_owners_faithfully: true,
     links: Links::Trusted,
     ..REFUSES_RENAME_FLAGS
@@ -420,7 +412,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         magic: OVERLAYFS_SUPER_MAGIC,
         kind: "overlay",
         leases_show_writers: false,
-        directories_show_changes: false,
         ..LOCAL_TYPE
     },
     // ZFS locks only the ranges written, so its writes run concurrently.
@@ -435,7 +426,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         magic: F2FS_SUPER_MAGIC,
         kind: "f2fs",
         leases_show_writers: false,
-        directories_show_changes: false,
         quiet_close: true,
         ..LOCAL_TYPE
     },
@@ -1446,121 +1436,6 @@ mod tests {
             .map(|facts| facts.kind)
             .collect();
         assert_eq!(trusted, ["ext", "xfs", "btrfs", "tmpfs", "zfs"]);
-        let shown: Vec<_> = KNOWN_TYPES
-            .iter()
-            .chain([&UNKNOWN_TYPE])
-            .filter(|facts| facts.directories_show_changes)
-            .map(|facts| facts.kind)
-            .collect();
-        assert_eq!(shown, ["ext", "xfs", "btrfs", "tmpfs", "zfs"]);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn each_change_of_an_entry_sets_the_change_time_of_its_directory() {
-        use std::os::unix::fs::MetadataExt;
-        let tree = crate::test_support::tempdir().unwrap();
-        let facts = file_system_of(&File::open(tree.path()).unwrap())
-            .unwrap()
-            .facts();
-        if !facts.directories_show_changes {
-            eprintln!("not claimed for {}", facts.kind);
-            return;
-        }
-        let path = |name: &str| tree.path().join(name);
-        let now = || {
-            let mut time: libc::timespec = unsafe { std::mem::zeroed() };
-            let got = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut time) };
-            assert_eq!(got, 0);
-            (time.tv_sec, time.tv_nsec)
-        };
-        let changes = |what: &str, directories: &[&str], change: &dyn Fn() -> io::Result<()>| {
-            // A clock that has moved on shows a time that was not set.
-            let last = now();
-            while now() == last {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let before = now();
-            match change() {
-                Err(error) if what.starts_with("exchange") => {
-                    assert_eq!(error.raw_os_error(), Some(libc::EINVAL), "{what}");
-                    eprintln!("cannot exchange");
-                    return;
-                }
-                changed => changed.unwrap(),
-            }
-            for directory in directories {
-                let after = std::fs::metadata(path(directory)).unwrap();
-                let after = (after.ctime(), after.ctime_nsec());
-                let whole_seconds = after.1 == 0 && after.0 == before.0;
-                assert!(
-                    after >= before || whole_seconds,
-                    "{what}: {after:?} {before:?}"
-                );
-            }
-        };
-        let exchange = |from: &str, to: &str| {
-            let [from, to] = [from, to].map(|name| {
-                std::ffi::CString::new(path(name).into_os_string().into_encoded_bytes()).unwrap()
-            });
-            let result = unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    from.as_ptr(),
-                    libc::AT_FDCWD,
-                    to.as_ptr(),
-                    libc::RENAME_EXCHANGE,
-                )
-            };
-            (result == 0)
-                .then_some(())
-                .ok_or_else(io::Error::last_os_error)
-        };
-        for name in ["one", "two"] {
-            std::fs::create_dir(path(name)).unwrap();
-        }
-        for name in ["one/a", "one/b", "one/c"] {
-            changes("create", &["one"], &|| std::fs::write(path(name), name));
-        }
-        changes("make a directory", &["one"], &|| {
-            std::fs::create_dir(path("one/d"))
-        });
-        changes("make a symlink", &["one"], &|| {
-            std::os::unix::fs::symlink("a", path("one/s"))
-        });
-        changes("link", &["one"], &|| {
-            std::fs::hard_link(path("one/a"), path("one/linked"))
-        });
-        changes("link from elsewhere", &["two"], &|| {
-            std::fs::hard_link(path("one/a"), path("two/linked"))
-        });
-        changes("rename", &["one"], &|| {
-            std::fs::rename(path("one/a"), path("one/e"))
-        });
-        changes("replace", &["one"], &|| {
-            std::fs::rename(path("one/b"), path("one/e"))
-        });
-        changes("exchange", &["one"], &|| exchange("one/c", "one/e"));
-        changes("exchange with a directory", &["one"], &|| {
-            exchange("one/c", "one/d")
-        });
-        changes("exchange back", &["one"], &|| exchange("one/c", "one/d"));
-        changes("exchange between directories", &["one", "two"], &|| {
-            exchange("one/c", "two/linked")
-        });
-        changes("move", &["one", "two"], &|| {
-            std::fs::rename(path("one/c"), path("two/c"))
-        });
-        changes("replace in another directory", &["one", "two"], &|| {
-            std::fs::rename(path("one/e"), path("two/c"))
-        });
-        changes("unlink", &["one"], &|| {
-            std::fs::remove_file(path("one/linked"))
-        });
-        changes("remove a directory", &["one"], &|| {
-            std::fs::remove_dir(path("one/d"))
-        });
     }
 
     #[cfg(target_os = "linux")]

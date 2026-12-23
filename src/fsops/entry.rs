@@ -246,9 +246,9 @@ impl FsOps {
             || self.inode_preservation.crtimes;
         let (minimum, threads) = match readers {
             Readers::ThisThread => (usize::MAX, 1),
-            // On local storage more threads take little less time and more CPU
-            // time, several times as much where they open files and wait for
-            // the process's descriptor table. Below the minimum, waking the
+            // Threads that open files on local storage mostly wait for the
+            // process's descriptor table: more of them take little less time
+            // and several times the CPU time. Below the minimum, waking the
             // pool takes longer than the reads.
             Readers::Local => (256, LOCAL_READERS),
             // Each thread holds a directory and an entry open.
@@ -306,22 +306,6 @@ impl FsOps {
         } else {
             None
         };
-        #[cfg(target_os = "linux")]
-        if let Some((root, relative)) = rooted.as_ref().filter(|(_, path)| !path.is_empty()) {
-            let seen = crate::inode_metadata::Seen {
-                dev: entry.dev,
-                ino: entry.ino,
-                ctime: entry.ctime,
-                ctime_nsec: entry.ctime_nsec,
-                mode: entry.mode,
-            };
-            let (selection, atime) = (self.inode_preservation, entry.atime);
-            if let Some(metadata) =
-                root.inode_metadata_held(relative, held, &seen, selection, atime)
-            {
-                return Ok(Some(metadata));
-            }
-        }
         let file = if let Some((root, relative)) = rooted {
             root.open_metadata_held(&relative, held)?
         } else {
@@ -533,17 +517,15 @@ fn inode_metadata_of(
     entry: &Entry,
     preservation: crate::inode_metadata::Selection,
 ) -> Result<CapturedMetadata> {
-    let opened = file.metadata()?;
+    let captured = crate::inode_metadata::capture(file, entry.mode, preservation, entry.atime);
+    // The file was open all along, so one look afterwards shows both that it is
+    // the one described and that nothing has changed since then.
+    let now = file.metadata()?;
     anyhow::ensure!(
-        (
-            opened.dev(),
-            opened.ino(),
-            opened.ctime(),
-            opened.ctime_nsec() as u32
-        ) == (entry.dev, entry.ino, entry.ctime, entry.ctime_nsec),
-        "{} changed before reading inode metadata",
+        (now.dev(), now.ino(), now.ctime(), now.ctime_nsec() as u32)
+            == (entry.dev, entry.ino, entry.ctime, entry.ctime_nsec),
+        "{} changed before or while reading inode metadata",
         resolve(path).display()
     );
-    crate::inode_metadata::capture(file, &opened, preservation, entry.atime)
-        .with_context(|| format!("read inode metadata: {}", resolve(path).display()))
+    captured.with_context(|| format!("read inode metadata: {}", resolve(path).display()))
 }

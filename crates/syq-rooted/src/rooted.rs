@@ -1167,35 +1167,6 @@ impl Root {
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
-    /// What `inode_metadata::capture` gives for what `open_metadata_held` opens,
-    /// without opening it (`inode_metadata::capture_entry`). None if it has to be
-    /// opened.
-    #[cfg(target_os = "linux")]
-    pub fn inode_metadata_held(
-        &self,
-        path: &RelativePath,
-        held: &mut Option<HeldParent>,
-        seen: &crate::inode_metadata::Seen,
-        selection: crate::inode_metadata::Selection,
-        atime: crate::inode_metadata::Timestamp,
-    ) -> Option<Box<crate::inode_metadata::InodeMetadata>> {
-        if path.is_empty() || self.opened_at(path).ok()?.is_some() {
-            return None;
-        }
-        let (parent, leaf) = self.hold_parent(path, held).ok()?;
-        if !parent.settled() {
-            return None;
-        }
-        let (name, directory) = (component_cstring(leaf), &parent.directory);
-        let captured =
-            crate::inode_metadata::capture_entry(directory, &name, seen, selection, atime);
-        if captured.is_none() {
-            // The directory may have changed: look before the next entry.
-            parent.settled = None;
-        }
-        captured
-    }
-
     /// Look at `path` itself without opening it, with `held` as for
     /// `open_metadata_held`.
     pub fn metadata_held(
@@ -2046,8 +2017,6 @@ impl Root {
                 permitted: None,
                 metadata: None,
                 inherited: None,
-                #[cfg(target_os = "linux")]
-                settled: None,
             });
         }
         Ok((held.as_mut().expect("the parent was just held"), leaf))
@@ -3865,24 +3834,11 @@ pub struct HeldParent {
     permitted: Option<u32>,
     metadata: Option<std::fs::Metadata>,
     inherited: Option<crate::inode_metadata::Inherited>,
-    #[cfg(target_os = "linux")]
-    settled: Option<bool>,
 }
 
 impl HeldParent {
     pub fn directory(&self) -> &File {
         &self.directory
-    }
-
-    /// Whether the directory shows changes of its entries, and there were none
-    /// for a while when this was last looked at.
-    #[cfg(target_os = "linux")]
-    fn settled(&mut self) -> bool {
-        *self.settled.get_or_insert_with(|| {
-            crate::fs_caps::file_system_of(&self.directory)
-                .is_ok_and(|file_system| file_system.facts().directories_show_changes)
-                && crate::inode_metadata::settled(&self.directory)
-        })
     }
 
     /// The directory's metadata, as the first name in it found them.

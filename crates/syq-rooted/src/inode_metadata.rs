@@ -301,142 +301,17 @@ thread_local! {
     /// The access ACL reads this thread has made.
     pub static ACCESS_ACL_READS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
-    /// What `capture_entry` takes for the time on this thread, in seconds.
-    pub static SECOND: std::cell::Cell<Option<i64>> =
-        const { std::cell::Cell::new(None) };
-    /// The entries for which this thread's `capture_entry` gave something.
-    pub static CAPTURED_ENTRIES: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use std::ffi::{CStr, CString};
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::{io, os::unix::fs::MetadataExt};
+    use std::{ffi::CString, io, os::unix::fs::MetadataExt, os::unix::fs::OpenOptionsExt};
     const ACCESS: &[u8] = b"system.posix_acl_access";
     const DEFAULT: &[u8] = b"system.posix_acl_default";
     const ATTRIBUTE_LIMIT: usize = 65536;
-
-    /// What to read attributes of: an open file, or an entry of an open
-    /// directory, itself if it is a symlink.
-    #[derive(Clone, Copy)]
-    enum Subject<'a> {
-        Open(&'a File),
-        Entry(&'a File, &'a CStr),
-    }
-
-    impl Subject<'_> {
-        /// A path to it that is valid while its file or directory is open.
-        fn path(self) -> CString {
-            let (file, entry) = match self {
-                Subject::Open(file) => return handle(file),
-                Subject::Entry(directory, name) => (directory, name),
-            };
-            let mut path = crate::sys::proc_fd_path(file).into_bytes();
-            path.push(b'/');
-            path.extend_from_slice(entry.to_bytes());
-            CString::new(path).expect("neither has a NUL")
-        }
-
-        fn list(self, buffer: *mut libc::c_char, len: usize) -> io::Result<usize> {
-            if let Subject::Entry(directory, name) = self {
-                let listed = xattrat(|| unsafe {
-                    libc::syscall(
-                        LISTXATTRAT,
-                        directory.as_raw_fd(),
-                        name.as_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                        buffer,
-                        len,
-                    )
-                });
-                if let Some(listed) = listed {
-                    return listed;
-                }
-            }
-            let path = self.path();
-            counted(match self {
-                Subject::Open(_) => unsafe { libc::listxattr(path.as_ptr(), buffer, len) },
-                Subject::Entry(..) => unsafe { libc::llistxattr(path.as_ptr(), buffer, len) },
-            })
-        }
-
-        fn get(self, attribute: &CStr, buffer: *mut libc::c_void, len: usize) -> io::Result<usize> {
-            /// `struct xattr_args`
-            #[repr(C, align(8))]
-            struct Arguments {
-                value: u64,
-                size: u32,
-                flags: u32,
-            }
-            if let Subject::Entry(directory, name) = self {
-                let arguments = Arguments {
-                    value: buffer as u64,
-                    size: len as u32,
-                    flags: 0,
-                };
-                let read = xattrat(|| unsafe {
-                    libc::syscall(
-                        GETXATTRAT,
-                        directory.as_raw_fd(),
-                        name.as_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                        attribute.as_ptr(),
-                        &arguments,
-                        std::mem::size_of::<Arguments>(),
-                    )
-                });
-                if let Some(read) = read {
-                    return read;
-                }
-            }
-            let (path, attribute) = (self.path(), attribute.as_ptr());
-            counted(match self {
-                Subject::Open(_) => unsafe {
-                    libc::getxattr(path.as_ptr(), attribute, buffer, len)
-                },
-                Subject::Entry(..) => unsafe {
-                    libc::lgetxattr(path.as_ptr(), attribute, buffer, len)
-                },
-            })
-        }
-    }
-
-    /// What a call that returns a count or -1 has just returned.
-    fn counted(result: isize) -> io::Result<usize> {
-        usize::try_from(result).map_err(|_| io::Error::last_os_error())
-    }
-
-    // Linux 6.13 can name an entry of an open directory, which spares a walk
-    // through procfs. The numbers are the same on x86-64 and AArch64.
-    const GETXATTRAT: libc::c_long = 464;
-    const LISTXATTRAT: libc::c_long = 465;
-
-    /// The result of such a call, or None to go by a path instead: where the
-    /// kernel has no such call, and where the answer may only mean that a
-    /// container does not know it.
-    fn xattrat(call: impl FnOnce() -> libc::c_long) -> Option<io::Result<usize>> {
-        static MISSING: AtomicBool = AtomicBool::new(false);
-        if MISSING.load(Relaxed) {
-            return None;
-        }
-        #[cfg(test)]
-        if tests::NO_XATTRAT.get() {
-            return None;
-        }
-        let result = counted(call() as isize);
-        match result.as_ref().err().and_then(io::Error::raw_os_error) {
-            Some(libc::ENOSYS) => {
-                MISSING.store(true, Relaxed);
-                None
-            }
-            Some(libc::EPERM | libc::EOPNOTSUPP) => None,
-            _ => Some(result),
-        }
-    }
 
     // Resolving the procfs descriptor link selects the held inode, including
     // O_PATH|O_NOFOLLOW symlink inodes; it never follows their stored target.
@@ -473,11 +348,51 @@ mod platform {
         bytes.shrink_to_fit();
         Ok(bytes)
     }
-    fn names(file: &File) -> Result<Vec<Vec<u8>>> {
-        names_of(Subject::Open(file))
+    /// What a call that returns a count or -1 has just returned.
+    fn counted(result: isize) -> io::Result<usize> {
+        usize::try_from(result).map_err(|_| io::Error::last_os_error())
     }
-    fn names_of(subject: Subject) -> Result<Vec<Vec<u8>>> {
-        let bytes = match read_bytes(|buffer, len| subject.list(buffer.cast(), len)) {
+    /// `listxattr` for an open file. Most files have no attributes, so this is
+    /// often the only call about them. Since Linux 6.13 it can start at this
+    /// thread's descriptor directory, which stays open for it: that spares half
+    /// of the walk through procfs.
+    fn list(file: &File, buffer: *mut libc::c_void, len: usize) -> io::Result<usize> {
+        // The same number on x86-64 and AArch64.
+        const LISTXATTRAT: libc::c_long = 465;
+        static MISSING: AtomicBool = AtomicBool::new(false);
+        thread_local! {
+            static DESCRIPTORS: Option<File> = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                .open(crate::sys::PROC_FD_DIRECTORY)
+                .ok();
+        }
+        if !MISSING.load(Relaxed) {
+            let number = CString::new(file.as_raw_fd().to_string()).expect("digits");
+            let listed = DESCRIPTORS.with(|directory| {
+                let directory = directory.as_ref()?.as_raw_fd();
+                Some(counted(unsafe {
+                    libc::syscall(LISTXATTRAT, directory, number.as_ptr(), 0, buffer, len)
+                } as isize))
+            });
+            match listed {
+                Some(Ok(count)) => return Ok(count),
+                Some(Err(error)) if error.raw_os_error() == Some(libc::ERANGE) => {
+                    return Err(error);
+                }
+                Some(Err(error)) if error.raw_os_error() == Some(libc::ENOSYS) => {
+                    MISSING.store(true, Relaxed);
+                }
+                // Any other error may come from a container that does not know
+                // the call.
+                _ => {}
+            }
+        }
+        let path = handle(file);
+        counted(unsafe { libc::listxattr(path.as_ptr(), buffer.cast(), len) })
+    }
+    fn names(file: &File) -> Result<Vec<Vec<u8>>> {
+        let bytes = match read_bytes(|buffer, len| list(file, buffer, len)) {
             Ok(bytes) => bytes,
             Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => return Ok(Vec::new()),
             Err(error) => return Err(error).context("list extended attributes"),
@@ -491,15 +406,15 @@ mod platform {
         Ok(names)
     }
     pub(super) fn get(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
-        get_of(Subject::Open(file), name)
-    }
-    fn get_of(subject: Subject, name: &[u8]) -> Result<Option<Vec<u8>>> {
         #[cfg(any(test, feature = "test-hooks"))]
         if name == ACCESS {
             ACCESS_ACL_READS.set(ACCESS_ACL_READS.get() + 1);
         }
+        let path = handle(file);
         let name = CString::new(name)?;
-        match read_bytes(|buffer, len| subject.get(&name, buffer, len)) {
+        match read_bytes(|buffer, len| {
+            counted(unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buffer, len) })
+        }) {
             Ok(value) => Ok(Some(value)),
             Err(error) if missing(&error) => Ok(None),
             Err(error) => Err(error).with_context(|| format!("read attribute {:?}", name)),
@@ -554,67 +469,9 @@ mod platform {
         crate::access_changed(file);
         Ok(())
     }
-    /// The second it is, by the clock that change times are taken from.
-    fn current_second() -> io::Result<i64> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(second) = SECOND.get() {
-            return Ok(second);
-        }
-        let mut time = std::mem::MaybeUninit::<libc::timespec>::zeroed();
-        crate::sys::retry_zero(|| unsafe {
-            libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, time.as_mut_ptr())
-        })?;
-        // SAFETY: zeroed, and filled by the call.
-        Ok(unsafe { time.assume_init() }.tv_sec)
-    }
-
-    /// Whether the entries of `directory` have been the same since `second`, and
-    /// for a minute before: a file system can take a while to show a change after
-    /// it noted the time, for example when it waits for its log.
-    fn settled_since(directory: &File, second: i64) -> io::Result<bool> {
-        Ok(directory.metadata()?.ctime() < second - 60)
-    }
-
-    pub(super) fn settled(directory: &File) -> io::Result<bool> {
-        settled_since(directory, current_second()?)
-    }
-
-    pub(super) fn capture(
-        file: &File,
-        before: &std::fs::Metadata,
-        selection: Selection,
-    ) -> Result<InodeMetadata> {
-        let metadata = read(Subject::Open(file), before.mode(), selection)?;
-        let after = file.metadata()?;
-        anyhow::ensure!(
-            (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec()),
-            "inode metadata changed while reading it"
-        );
-        Ok(metadata)
-    }
-
-    /// `super::capture_entry`. Each call resolves the name anew. That it led to
-    /// the same file each time is shown by the directory, looked at last: its
-    /// entries have not changed since before the first. The file's own change
-    /// time could not show it: a file that is moved away and back within a tick
-    /// of the clock can keep the same one, and an exchange does not set it on XFS.
-    pub(super) fn capture_entry(
-        directory: &File,
-        name: &CStr,
-        seen: &super::Seen,
-        selection: Selection,
-    ) -> Result<Option<InodeMetadata>> {
-        let start = current_second()?;
-        let metadata = read(Subject::Entry(directory, name), seen.mode, selection)?;
-        let after = crate::rooted::metadata_at(directory.as_raw_fd(), name)?;
-        let same = settled_since(directory, start)? && super::Seen::from(&after) == *seen;
-        Ok(same.then_some(metadata))
-    }
-
-    /// The selected attributes of a file with this type and mode.
-    fn read(subject: Subject, mode: u32, selection: Selection) -> Result<InodeMetadata> {
+    pub(super) fn capture(file: &File, mode: u32, selection: Selection) -> Result<InodeMetadata> {
         let kind = mode & crate::sys::MODE_TYPE_MASK;
-        let attribute_names = names_of(subject)?;
+        let attribute_names = names(file)?;
         if selection.acls
             && attribute_names
                 .iter()
@@ -625,14 +482,14 @@ mod platform {
         let acls = if selection.acls && kind != crate::sys::MODE_SYMLINK {
             Some(PosixAcls {
                 access: if attribute_names.iter().any(|name| name == ACCESS) {
-                    get_of(subject, ACCESS)?
+                    get(file, ACCESS)?
                 } else {
                     None
                 },
                 default: if kind == crate::sys::MODE_DIRECTORY
                     && attribute_names.iter().any(|name| name == DEFAULT)
                 {
-                    get_of(subject, DEFAULT)?
+                    get(file, DEFAULT)?
                 } else {
                     None
                 },
@@ -652,7 +509,7 @@ mod platform {
                 if !selected(&name, privileged) {
                     continue;
                 }
-                let value = get_of(subject, &name)?
+                let value = get(file, &name)?
                     .context("source attribute disappeared while reading metadata")?;
                 size += name.len() + value.len() + 32;
                 anyhow::ensure!(
@@ -952,108 +809,57 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::os::unix::fs::OpenOptionsExt;
 
-        thread_local! {
-            /// This thread's kernel has no `listxattrat` or `getxattrat`.
-            pub(super) static NO_XATTRAT: std::cell::Cell<bool> =
-                const { std::cell::Cell::new(false) };
-        }
-
-        /// By its name in an open directory, a file shows the same as when it
-        /// is opened, with the newer calls and without them. What is no longer
-        /// the file that was seen before shows nothing, nor does anything in a
-        /// directory that may just have changed.
+        /// A listing that starts at the descriptor directory is that of the open
+        /// file, also of a symlink, which is not followed.
         #[test]
-        fn an_entry_shows_what_an_open_file_does() {
-            let tree = crate::test_support::tempdir().unwrap();
-            let path = |name: &str| tree.path().join(name);
-            for name in ["plain", "one", "many", "listed", "other"] {
+        fn an_open_file_lists_the_attributes_that_its_path_does() {
+            let directory = crate::test_support::tempdir().unwrap();
+            let path = |name: &str| directory.path().join(name);
+            for name in ["none", "one", "many"] {
                 std::fs::write(path(name), name).unwrap();
             }
             std::fs::create_dir(path("directory")).unwrap();
             std::os::unix::fs::symlink("one", path("link")).unwrap();
-            let open = |name: &str| {
-                let flags = libc::O_PATH | libc::O_NOFOLLOW;
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(flags)
-                    .open(path(name))
-                    .unwrap()
+            std::os::unix::fs::symlink("nowhere", path("dangling")).unwrap();
+            let open = |name: &str, flags| {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).custom_flags(flags | libc::O_NOFOLLOW);
+                options.open(path(name)).unwrap()
             };
-            // A value and a list of names that do not fit the first buffer.
-            write(&open("one"), b"user.one", Some("x".repeat(512).as_bytes())).unwrap();
-            for number in 0..12 {
-                let name = format!("user.a-rather-long-name-{number}");
-                write(&open("many"), name.as_bytes(), Some(b"1")).unwrap();
-            }
-            // user::rw-, user:1:r--, group::r--, mask::r--, other::---
-            let entries: [(u16, u16, u32); 5] = [
-                (1, 6, u32::MAX),
-                (2, 4, 1),
-                (4, 4, u32::MAX),
-                (16, 4, u32::MAX),
-                (32, 0, u32::MAX),
+            // More names than fit the first buffer.
+            let long = (0..12).map(|number| format!("user.a-rather-long-name-{number:02}"));
+            let sets = [
+                ("none", vec![]),
+                ("one", vec!["user.one".to_string()]),
+                ("many", long.collect()),
+                ("directory", vec!["user.one".to_string()]),
+                ("link", vec![]),
+                ("dangling", vec![]),
             ];
-            let mut acl = 2u32.to_le_bytes().to_vec();
-            for (tag, permissions, id) in entries {
-                acl.extend(tag.to_le_bytes());
-                acl.extend(permissions.to_le_bytes());
-                acl.extend(id.to_le_bytes());
-            }
-            for (name, attribute) in [("listed", ACCESS), ("directory", DEFAULT)] {
-                let set = write(&open(name), attribute, Some(&acl));
-                // Not every filesystem has ACLs.
-                let unsupported = |error: &anyhow::Error| {
-                    let error = error.downcast_ref::<io::Error>();
-                    error.and_then(io::Error::raw_os_error) == Some(libc::EOPNOTSUPP)
-                };
-                assert!(set.as_ref().err().is_none_or(unsupported), "{set:?}");
-            }
-            // As a parent is held.
-            let directory = open(".");
-            let selection = |acls, xattrs| Selection {
-                acls,
-                xattrs,
-                ..Default::default()
-            };
-            let names = [c"plain", c"one", c"many", c"listed", c"directory", c"link"];
-            let all = selection(true, true);
-            let look = |name: &CStr| {
-                Seen::from(&crate::rooted::metadata_at(directory.as_raw_fd(), name).unwrap())
-            };
-            let changed = directory.metadata().unwrap().ctime();
-            for (seconds, shows) in [(-10, false), (0, false), (60, false), (61, true)] {
-                SECOND.set(Some(changed + seconds));
-                let metadata = capture_entry(&directory, c"plain", &look(c"plain"), all).unwrap();
-                assert_eq!(metadata.is_some(), shows, "{seconds}");
-            }
-            for without in [false, true] {
-                NO_XATTRAT.set(without);
-                for name in names {
-                    let seen = look(name);
-                    for selection in [(true, false), (false, true), (true, true)]
-                        .map(|(acls, xattrs)| selection(acls, xattrs))
-                    {
-                        let file = open(name.to_str().unwrap());
-                        let opened = file.metadata().unwrap();
-                        let opened = capture(&file, &opened, selection).unwrap();
-                        let named = capture_entry(&directory, name, &seen, selection).unwrap();
-                        assert_eq!(named, Some(opened), "{name:?} {selection:?} {without}");
-                    }
-                    let before_a_change = Seen {
-                        ctime_nsec: seen.ctime_nsec ^ 1,
-                        ..seen
-                    };
-                    for seen in [before_a_change, look(c"other")] {
-                        let metadata = capture_entry(&directory, name, &seen, all).unwrap();
-                        assert_eq!(metadata, None, "{name:?} {without}");
-                    }
+            for (name, attributes) in &sets {
+                for attribute in attributes {
+                    write(&open(name, 0), attribute.as_bytes(), Some(b"1")).unwrap();
                 }
-                assert!(capture_entry(&directory, c"gone", &look(c"other"), all).is_err());
             }
-            NO_XATTRAT.set(false);
-            SECOND.set(None);
+            for (name, attributes) in &sets {
+                for flags in [libc::O_PATH, 0] {
+                    if flags == 0 && ["link", "dangling"].contains(name) {
+                        continue; // cannot be opened to be read
+                    }
+                    let file = open(name, flags);
+                    let held = handle(&file);
+                    let by_path = read_bytes(|buffer, len| {
+                        counted(unsafe { libc::listxattr(held.as_ptr(), buffer.cast(), len) })
+                    });
+                    let listed = read_bytes(|buffer, len| list(&file, buffer, len)).unwrap();
+                    assert_eq!(listed, by_path.unwrap(), "{name} {flags}");
+                    let mut listed = names(&file).unwrap();
+                    listed.retain(|listed| listed.starts_with(b"user."));
+                    let expected: Vec<_> = attributes.iter().map(String::as_bytes).collect();
+                    assert_eq!(listed, expected, "{name} {flags}");
+                }
+            }
         }
 
         #[test]
@@ -1134,66 +940,12 @@ mod platform {
     }
 }
 
-/// What a look at a file showed by which it is known again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Seen {
-    pub dev: u64,
-    pub ino: u64,
-    pub ctime: i64,
-    pub ctime_nsec: u32,
-    pub mode: u32,
-}
-
-impl From<&crate::RootMetadata> for Seen {
-    fn from(metadata: &crate::RootMetadata) -> Self {
-        Self {
-            dev: metadata.dev,
-            ino: metadata.ino,
-            ctime: metadata.ctime,
-            ctime_nsec: metadata.ctime_nsec,
-            mode: metadata.mode,
-        }
-    }
-}
-
-/// Whether the entries of `directory` have not changed for a while, so that
-/// `capture_entry` can work.
-#[cfg(target_os = "linux")]
-pub fn settled(directory: &File) -> bool {
-    platform::settled(directory).unwrap_or(false)
-}
-
-/// `capture` for the entry `name` of `directory`, without opening it, which
-/// would take several times as long as to find that it has no attributes, as
-/// most files. None if it has to be opened: it may not be the file that was
-/// `seen`, or something went wrong. The directory's change time must show any
-/// change of its entries (`TypeFacts::directories_show_changes`).
-#[cfg(target_os = "linux")]
-pub fn capture_entry(
-    directory: &File,
-    name: &std::ffi::CStr,
-    seen: &Seen,
-    selection: Selection,
-    atime: Timestamp,
-) -> Option<Box<InodeMetadata>> {
-    if selection.crtimes || !(selection.acls || selection.xattrs) {
-        return None;
-    }
-    let mut metadata = platform::capture_entry(directory, name, seen, selection).ok()??;
-    metadata.atime = selection.atimes.then_some(atime);
-    if metadata.size_hint() > MAX_INODE_METADATA {
-        return None;
-    }
-    #[cfg(any(test, feature = "test-hooks"))]
-    CAPTURED_ENTRIES.set(CAPTURED_ENTRIES.get() + 1);
-    Some(Box::new(metadata))
-}
-
-/// The metadata `selection` selects of `file`, which was just `opened` and
-/// looked at.
+/// What `selection` selects of `file`, whose type and permissions are `mode`.
+/// The caller looks at the file afterwards: only if its change time is still
+/// the one from before does all of this belong together.
 pub fn capture(
     file: &File,
-    opened: &std::fs::Metadata,
+    mode: u32,
     selection: Selection,
     atime: Timestamp,
 ) -> Result<Option<Box<InodeMetadata>>> {
@@ -1205,29 +957,23 @@ pub fn capture(
     if selection.acls || selection.xattrs {
         #[cfg(target_os = "linux")]
         {
-            metadata = platform::capture(file, opened, selection)?;
+            metadata = platform::capture(file, mode, selection)?;
         }
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::fs::MetadataExt;
-            let before = opened;
+            let _ = mode;
             if selection.acls {
                 metadata.macos_acl = Some(macos_acl::read(file)?);
             }
             if selection.xattrs {
                 metadata.xattrs = Some(macos_xattrs::capture(file)?);
             }
-            let after = file.metadata()?;
-            anyhow::ensure!(
-                (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec()),
-                "inode metadata changed while reading it"
-            );
         }
     }
     metadata.atime = selection.atimes.then_some(atime);
     if selection.crtimes {
         metadata.crtime = Some(Timestamp::from_system_time(
-            opened
+            file.metadata()?
                 .created()
                 .context("source filesystem does not report birth time")?,
         )?);
@@ -1757,6 +1503,7 @@ pub fn prepare_read(file: &File, requested: bool) {
 #[cfg(test)]
 mod timestamp_tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn birth_time_capture_uses_the_filesystems_creation_time() {
@@ -1765,7 +1512,7 @@ mod timestamp_tests {
         let observed = file.metadata().unwrap().created();
         let result = capture(
             &file,
-            &file.metadata().unwrap(),
+            file.metadata().unwrap().mode(),
             Selection {
                 crtimes: true,
                 ..Default::default()
