@@ -21,6 +21,7 @@
 use super::Opts;
 use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
+use crate::native_rm::Seen;
 use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
@@ -101,10 +102,23 @@ impl Opts {
         destination: Option<&impl ScannedFile>,
     ) {
         if self.moving {
-            moved_file(progress, &job.src(), job.entry.identity());
+            self.moved_file(progress, &job.src(), Seen::file(&job.entry));
         }
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
+        }
+    }
+
+    /// Tell `syq mv`, if this is its copy, that the file it was to copy from
+    /// `path` is at the destination.
+    pub(super) fn moved_file(
+        &self,
+        progress: &crate::progress::Progress,
+        path: &[u8],
+        source: Seen,
+    ) {
+        if let Some(results) = progress.results_writer() {
+            results.emit_source(|| source.keys(path, b"", self.numbers_files(source.dev)));
         }
     }
 
@@ -178,19 +192,6 @@ impl Opts {
                 }
             }
         }
-    }
-}
-
-/// Tell `syq mv`, if this is its copy, that the file it was to copy from `path`
-/// is at the destination. `source` is that file's device, inode and change time.
-pub(super) fn moved_file(
-    progress: &crate::progress::Progress,
-    path: &[u8],
-    (dev, ino, ..): (u64, u64, i64, u32),
-) {
-    if let Some(results) = progress.results_writer() {
-        let identity = (dev, ino, crate::sys::MODE_REGULAR);
-        results.emit_source(|| crate::native_rm::source_key(path, b"", identity));
     }
 }
 

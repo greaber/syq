@@ -99,9 +99,10 @@ same-kind filesystem replacement that reuses the same inode, one that takes a
 file's place in the instant before it is removed, or an S3 object overwritten at
 the same key is still removed. So is a file, a symlink, or what a directory
 holds, if something else takes its place just for the moment in which syq reads
-it. On filesystems such as SSHFS, which don't tell files apart by inode, the
-same goes for a file that another one of its size and time stands in for. Don't
-change files while a move runs.
+it. USB sticks and memory cards (FAT and exFAT) and filesystems such as SSHFS
+can give a file another inode number at any time. There, syq takes a file with
+the same name, size and modification time for the same file, and misses that
+another one like it has taken its place. Don't change files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.

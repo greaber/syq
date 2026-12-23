@@ -1,6 +1,7 @@
 use super::client::{Metadata, ObjectKind};
 use crate::{
     cli::{Args, Existence, Placement, SourceSelection},
+    native_rm::Seen,
     proto::OperatorSymlinkPolicy,
     rooted::{
         OperatorFinalComponent, OperatorResolver, PinnedPath, RelativePath, Root, RootMetadata,
@@ -266,7 +267,7 @@ pub(super) struct UploadPlan {
     /// What a move's copy tells of all that it found, also what it needs no
     /// object for (`ResultsWriter::emit_sources`). It then uploads nothing else
     /// in the place of any of them (`Source::check`).
-    pub found: Vec<crate::native_rm::EntryKey>,
+    pub found: Vec<crate::native_rm::EntryKeys>,
     pub prune: super::prune::Plan,
     pub ignored: u64,
     pub excluded: u64,
@@ -338,9 +339,11 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     }
     let mut out = Vec::new();
     let mut found = Vec::new();
-    let mut find = |label: &[u8], identity| {
+    let mut find = |label: &[u8], seen: Seen| {
         if crate::results::tells_sources(args) {
-            found.push(crate::native_rm::source_key(label, b"", identity));
+            // What is not looked up, whether inode numbers last here, only costs
+            // the other key.
+            found.push(seen.keys(label, b"", false));
         }
     };
     let mut claims = BTreeMap::new();
@@ -380,7 +383,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             format!("{}: {shown}", context())
         })?;
         if let Some(link) = pinned.followed_link() {
-            find(&path, (link.dev, link.ino, crate::sys::MODE_SYMLINK));
+            find(&path, link.into());
         }
         let source = match pinned {
             PinnedPath::Directory(d) => {
@@ -495,8 +498,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             }
             // As in `Planner::scan_source`.
             if !contents {
-                let meta = &source.meta;
-                find(&source.label, (meta.dev, meta.ino, meta.mode));
+                find(&source.label, (&source.meta).into());
             }
             if source.kind() == ObjectKind::File && !source.meta.is_file() {
                 bail!(
@@ -1119,8 +1121,14 @@ mod tests {
                 path.to_str().unwrap()
             };
             let meta = std::fs::symlink_metadata(label).unwrap();
-            let identity = (meta.dev(), meta.ino(), meta.mode());
-            crate::native_rm::source_key(label.as_bytes(), b"", identity)
+            let seen = Seen {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mode: meta.mode(),
+                size: meta.len(),
+                mtime: (meta.mtime(), meta.mtime_nsec() as u32),
+            };
+            seen.keys(label.as_bytes(), b"", false)
         };
         let within = ["sub", "sub/file", "link"].map(key);
         for (selector, with_root) in [("--src-dir", true), ("--srcs-in", false)] {

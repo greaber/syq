@@ -39,6 +39,15 @@ pub struct OperatorSymlinkHop {
     pub target: Vec<u8>,
 }
 
+/// A symlink that was followed, as it was then.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FollowedLink {
+    pub dev: u64,
+    pub ino: u64,
+    /// Its modification time, in seconds and nanoseconds.
+    pub mtime: (i64, u32),
+}
+
 /// An existing named entry selected relative to its retained parent. `object`
 /// pins a non-directory object where the platform can open it without
 /// following or connecting a FIFO, unless the caller chose `UnpinnedEntry`.
@@ -51,7 +60,7 @@ pub struct PinnedLeaf {
     pub(super) metadata: RootMetadata,
     pub(super) object: Option<File>,
     pub(super) resolved_relative: Option<Vec<u8>>,
-    pub(super) followed_link: Option<RootIdentity>,
+    pub(super) followed_link: Option<FollowedLink>,
 }
 
 impl PinnedLeaf {
@@ -135,7 +144,7 @@ pub struct PinnedDirectory {
     pub(super) entry: Option<PinnedLeaf>,
     pub(super) metadata: RootMetadata,
     pub(super) resolved_relative: Option<Vec<u8>>,
-    pub(super) followed_link: Option<RootIdentity>,
+    pub(super) followed_link: Option<FollowedLink>,
 }
 
 impl PinnedDirectory {
@@ -215,7 +224,7 @@ pub enum PinnedPath {
 
 impl PinnedPath {
     /// The symlink that the path itself named, if that was followed to get here.
-    pub fn followed_link(&self) -> Option<RootIdentity> {
+    pub fn followed_link(&self) -> Option<FollowedLink> {
         match self {
             Self::Leaf(leaf) => leaf.followed_link,
             Self::Directory(directory) => directory.followed_link,
@@ -532,8 +541,11 @@ impl OperatorResolver {
                 }
                 if final_name {
                     // Later ones are where this one led.
-                    let RootMetadata { dev, ino, .. } = metadata;
-                    followed_link.get_or_insert(RootIdentity { dev, ino });
+                    followed_link.get_or_insert(FollowedLink {
+                        dev: metadata.dev,
+                        ino: metadata.ino,
+                        mtime: (metadata.mtime, metadata.mtime_nsec),
+                    });
                 }
                 let object = open_operator_symlink_at(current.directory.as_raw_fd(), &name)?;
                 let target = if let Some(object) = object {

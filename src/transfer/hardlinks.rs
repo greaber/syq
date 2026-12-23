@@ -138,11 +138,11 @@ impl Linked {
         Entry::FIXED_SIZE + metadata.map_or(0, |metadata| metadata.size_hint())
     }
 
-    /// Its source's device, inode and change time.
-    fn source_identity(&self) -> (u64, u64, i64, u32) {
+    /// Its source, which its other names are also names of.
+    fn seen(&self) -> crate::native_rm::Seen {
         match self {
-            Self::Job(job) => job.entry.identity(),
-            Self::Kept(kept) => kept.leaf.e.identity(),
+            Self::Job(job) => crate::native_rm::Seen::file(&job.entry),
+            Self::Kept(kept) => crate::native_rm::Seen::file(&kept.leaf.e),
         }
     }
 
@@ -1207,8 +1207,8 @@ impl Planner<'_> {
         for (&(group, follower), error) in links.iter().zip(errors) {
             if error.is_none() {
                 // Its source was just the representative's (`same_source`).
-                let source = group.representative.source_identity();
-                super::source_removal::moved_file(self.progress, &follower.src, source);
+                let source = group.representative.seen();
+                self.opts.moved_file(self.progress, &follower.src, source);
             }
             if self.kept_by_policy(&follower.dst, follower.condition, error.as_ref()) {
                 self.progress.files_excluded.fetch_add(1, Relaxed);

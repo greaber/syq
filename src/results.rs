@@ -794,9 +794,9 @@ impl ResultsWriter {
     }
 
     /// For `syq mv`, whose copy this is: sources that it has copied, by their
-    /// keys (`native_rm::source_key` or `object_key`), or is certain to copy
+    /// keys (`native_rm::Seen::keys` or `object_key`), or is certain to copy
     /// unless it fails. The move removes no others. Nothing for any other copy.
-    pub(crate) fn emit_sources(&self, keys: impl Iterator<Item = crate::native_rm::EntryKey>) {
+    pub(crate) fn emit_sources(&self, keys: impl Iterator<Item = crate::native_rm::EntryKeys>) {
         if self.tells_sources {
             // Working them out takes a while, in which others can go on.
             self.tell_sources(&keys.collect::<Vec<_>>());
@@ -804,17 +804,20 @@ impl ResultsWriter {
     }
 
     /// `emit_sources` for one of them.
-    pub(crate) fn emit_source(&self, key: impl FnOnce() -> crate::native_rm::EntryKey) {
+    pub(crate) fn emit_source(&self, keys: impl FnOnce() -> crate::native_rm::EntryKeys) {
         if self.tells_sources {
-            self.tell_sources(&[key()]);
+            self.tell_sources(&[keys()]);
         }
     }
 
-    fn tell_sources(&self, keys: &[crate::native_rm::EntryKey]) {
+    fn tell_sources(&self, keys: &[crate::native_rm::EntryKeys]) {
         let mut sources = self.sources.lock().unwrap();
         let waiting = sources.get_or_insert_default();
-        for key in keys {
-            waiting.push(*key);
+        for key in keys
+            .iter()
+            .flat_map(|(key, other)| [*key].into_iter().chain(*other))
+        {
+            waiting.push(key);
             if waiting.len() == SOURCES_TOGETHER {
                 self.write_sources(waiting);
                 waiting.clear();
@@ -1291,8 +1294,16 @@ mod tests {
             writer.tells_sources = tells;
             // A scan tells of many at once, and a worker of one.
             if let Some(count) = count {
-                writer.emit_sources((0..count / 2).map(key));
-                (count / 2..count).for_each(|n| writer.emit_source(|| key(n)));
+                // Every other source has two keys.
+                let second = |n: usize| n % 3 == 1;
+                let keys = |n: usize| {
+                    let other = Some(n + 1).filter(|&n| second(n) && n < count);
+                    (key(n), other.map(key))
+                };
+                let middle = count / 2 / 3 * 3;
+                writer.emit_sources((0..middle).filter(|&n| !second(n)).map(keys));
+                let rest = (middle..count).filter(|&n| !second(n));
+                rest.for_each(|n| writer.emit_source(|| keys(n)));
             }
             writer.emit_result(&ResultRecord::new(Status::Success, 0, false));
             let written = sink.0.lock().unwrap();

@@ -1035,6 +1035,11 @@ pub fn kind_sets_symlink_times(kind: &str) -> bool {
 /// relied on, but for FAT and exFAT, which can give a file a new one when nobody
 /// has it open.
 pub fn kind_numbers_files(kind: &str) -> bool {
+    // Tests have another filesystem stand in for one that does not.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_RENUMBERED_FILES").is_some() {
+        return false;
+    }
     matches!(
         kind,
         "ext"
@@ -1050,6 +1055,21 @@ pub fn kind_numbers_files(kind: &str) -> bool {
             | "apfs"
             | "hfs"
     )
+}
+
+/// `kind_numbers_files` for the filesystem that `file` is on.
+pub fn numbers_files(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::fs_traits::opened_file_system(file)
+        .is_ok_and(|(_, traits)| kind_numbers_files(type_facts(traits.file_system_type).kind));
+    #[cfg(target_os = "macos")]
+    return file_system_of(file)
+        .is_ok_and(|system| kind_numbers_files(&String::from_utf8_lossy(system.kind())));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = file;
+        false
+    }
 }
 
 /// The filesystem kind a Linux receiver reports for FAT (vfat or msdos).

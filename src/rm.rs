@@ -320,8 +320,8 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<Listed>>> {
             &mut |_| Ok(()),
             &mut |outcomes| {
                 for outcome in outcomes {
-                    match (outcome.disposition, outcome.listed_key) {
-                        (NativeRemoveDisposition::WouldRemove, Some(key)) => listed.insert(key),
+                    match (outcome.disposition, outcome.listed_keys) {
+                        (NativeRemoveDisposition::WouldRemove, Some(keys)) => listed.list(keys),
                         (NativeRemoveDisposition::Failed, _) => {
                             unlisted += 1;
                             let message = outcome
