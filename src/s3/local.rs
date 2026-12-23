@@ -88,10 +88,10 @@ impl Source {
         }
         Ok(())
     }
-    /// Whether the file or symlink that was selected is what is there `now`, in a
-    /// place where files keep their inode numbers or not. A memory card can give a
-    /// file another number, and exFAT then its modification time for its change
-    /// time, of which it keeps none.
+    /// Whether what is there `now` is still the selected file or symlink. Where
+    /// files don't keep their inode numbers, as on a memory card, another number
+    /// says nothing. On exFAT, the change time says nothing then either: that keeps
+    /// none, and gives a file with another number its modification time instead.
     fn is_still(&self, now: RootMetadata, numbers_files: impl FnOnce() -> bool) -> bool {
         let before = self.meta;
         let changed_at = |file: RootMetadata| (file.ctime, file.ctime_nsec);
