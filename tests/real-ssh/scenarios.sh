@@ -445,6 +445,59 @@ syq rsync -a --no-progress --syq-no-tcp \
     destination:/tmp/syq-real-ssh/ordinary-push/ /tmp/syq-ordinary-pull/
 cmp /tmp/syq-ordinary-source/sub/file /tmp/syq-ordinary-pull/sub/file
 
+printf 'case: commands in a loop share one login\n'
+# On the server, the client's port tells logins apart.
+ssh destination 'rm -f /tmp/syq-real-ssh/logins.log; cat > /tmp/syq-real-ssh/login-helper; chmod 0700 /tmp/syq-real-ssh/login-helper' <<'EOF'
+#!/bin/sh
+printf '%s\n' "$SSH_CONNECTION" >> /tmp/syq-real-ssh/logins.log
+exec /usr/local/bin/syq "$@"
+EOF
+for copy in 1 2 3; do
+    printf 'copy %s\n' "$copy" >/tmp/syq-loop.txt
+    # syq leaves the lab's own ssh, a script, to itself.
+    syq cp --no-tcp --rsh /usr/bin/ssh --syq-path /tmp/syq-real-ssh/login-helper \
+        /tmp/syq-loop.txt --to destination --as "/tmp/syq-real-ssh/loop-$copy"
+    # shellcheck disable=SC2029
+    ssh destination "cmp - /tmp/syq-real-ssh/loop-$copy" </tmp/syq-loop.txt
+done
+logins=$(ssh destination 'sort -u /tmp/syq-real-ssh/logins.log | wc -l' | tr -d '[:space:]')
+# With one session for each login, a command that starts before the last one's
+# session has ended needs a login of its own.
+if [ "$logins" -ne 1 ] && [ "${SYQ_REAL_SSH_PROFILE:-default}" != max-sessions-1 ]; then
+    echo "three copies in a loop: expected 1 login, observed $logins" >&2
+    ssh destination 'cat /tmp/syq-real-ssh/logins.log' >&2
+    exit 1
+fi
+
+printf 'case: an interrupted command ends its login\n'
+ssh destination 'rm -f /tmp/syq-real-ssh/hanging; cat > /tmp/syq-real-ssh/hanging-helper; chmod 0700 /tmp/syq-real-ssh/hanging-helper' <<'EOF'
+#!/bin/sh
+: > /tmp/syq-real-ssh/hanging
+exec sleep 60
+EOF
+printf 'never copied\n' >/tmp/syq-interrupted.txt
+syq cp --no-tcp --rsh /usr/bin/ssh --syq-path /tmp/syq-real-ssh/hanging-helper \
+    /tmp/syq-interrupted.txt --to destination --as /tmp/syq-real-ssh/interrupted &
+interrupted_pid=$!
+remote_hangs() {
+    ssh destination 'test -e /tmp/syq-real-ssh/hanging'
+}
+wait_until 20 'the remote helper' remote_hangs
+# Other processes can end while grep looks at them, which makes it fail.
+login_in_background() {
+    logins=$(grep -alE '^ssh: .*/syq-ssh-[^/]*/socket \[mux\]' /proc/[0-9]*/cmdline 2>/dev/null || true)
+    echo "logins in the background: $logins"
+    [ -n "$logins" ]
+}
+login_in_background
+kill -TERM "$interrupted_pid"
+wait "$interrupted_pid" || true
+# By itself OpenSSH would wait for the server to end the session.
+login_ended() {
+    ! login_in_background
+}
+wait_until 5 'the end of the login' login_ended
+
 printf 'case: enrollment and restricted copies with OpenSSH 8.8\n'
 python3 /usr/local/libexec/syq-test-receiver-old-openssh.py
 
@@ -2224,6 +2277,13 @@ syq cp --prune --no-progress --performance-tuning workers=2 \
     --from source --srcs-in /tmp/syq-real-ssh/prune-source \
     --to destination --into-existing /tmp/syq-real-ssh/prune-destination
 ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e extra && test ! -e other && test "$(cat kept)" = kept'
+# Named directories are searched together, and nothing beside them.
+ssh source 'mkdir -p /tmp/syq-real-ssh/prune-named/one /tmp/syq-real-ssh/prune-named/two && printf kept | tee /tmp/syq-real-ssh/prune-named/one/kept > /tmp/syq-real-ssh/prune-named/two/kept'
+ssh destination 'cd /tmp/syq-real-ssh/prune-destination && mkdir one two three && touch one/extra two/extra three/extra'
+syq cp --prune --no-progress --performance-tuning workers=2 \
+    --from source /tmp/syq-real-ssh/prune-named/one /tmp/syq-real-ssh/prune-named/two \
+    --to destination --into-existing /tmp/syq-real-ssh/prune-destination
+ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e one/extra && test ! -e two/extra && test -e three/extra && test -e kept && test "$(cat one/kept two/kept)" = keptkept'
 
 # The cases from here on run in another lab.
 printf 'case: restricted receiver stages an --as-new file under --in-place=new\n'

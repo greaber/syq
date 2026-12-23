@@ -34,9 +34,10 @@ impl Level {
                 *skipped += ignored;
                 self.ready.reserve(entries.iter().map(Vec::len).sum());
                 for found in entries.into_iter().flatten() {
-                    self.ready.push_back(found.map_err(|(path, error)| {
+                    let (entry, directory, _) = found.map_err(|(path, error)| {
                         error.context(format!("inspect {}", String::from_utf8_lossy(&path)))
-                    })?);
+                    })?;
+                    self.ready.push_back((entry, directory));
                 }
             }
             Contents::Wide(wide) => self.rest = Some(wide),
@@ -70,11 +71,12 @@ pub(crate) fn walk(
         return Ok(0);
     }
     let mut reader = Reader::new(Reading {
-        bases: vec![(source.root, source.relative)],
+        bases: vec![(source.root, source.relative, Some(meta.dev))],
         ignore: build_ignore(patterns)?.map(Arc::new),
         report_ignored: false,
         link_targets: true,
         depth: None,
+        selects: None,
         order: Order::ByPath,
         hold: None,
     });

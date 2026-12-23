@@ -3,11 +3,13 @@
 //! by the same parser before anything runs.
 use super::{
     diagnostics, parse_native_copy_with_env, reject_detached_dash_native_values,
-    validate_native_copy_argument_order, Args, CoordinateAt, IfExists, NativeCopyCommand, PeerAuth,
+    validate_native_copy_argument_order, Args, CoordinateAt, IfExists, Location, NativeCopyCommand,
+    PeerAuth, SourceSelection,
 };
 use anyhow::{bail, Result};
 use clap::{parser::ValueSource, CommandFactory, ValueEnum};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 
 /// Copy options that `syq mv` refuses: each would leave out sources that the
 /// removal would delete, or would end the copy before its result is known.
@@ -50,7 +52,7 @@ const NAMED: &[&str] = &["src", "srcs", "sources"];
 pub(crate) fn command() -> clap::Command {
     let mut command = NativeCopyCommand::command()
         .name("syq mv")
-        .long_about("Move files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nWhen the sources and the destination are on the same local filesystem and no destination entry exists yet, syq renames each source, keeping everything about it. Otherwise syq copies as syq cp does, with the same options, and then removes the sources. It removes nothing unless the whole copy succeeded with nothing left out; after a failure, fix the problem and run the same command again. It removes only what the sources held when the move began: entries added while the copy runs stay where they are.\n\nPlacement works as in syq cp: --into DIR puts selected names inside DIR; --as PATH moves one named object to that exact path. Existing destination files are replaced when their contents differ, which syq checks by comparing contents; --if-exists=error or error-if-different refuses that. Name S3 sources with --src-dir, --src-non-dir, or --srcs-in.")
+        .long_about("Move files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nSyq renames each source that is on the same local filesystem as the destination, keeping everything about it and replacing an existing file. Otherwise, and to merge a directory into an existing one, syq copies as syq cp does, with the same options, and then removes the sources. It removes nothing unless the whole copy succeeded with nothing left out; after a failure, fix the problem and run the same command again. It removes only what the sources held when the move began: entries added while the copy runs stay where they are.\n\nPlacement works as in syq cp: --into DIR puts selected names inside DIR; --as PATH moves one named object to that exact path. Existing destination files are replaced; --if-exists=error or error-if-different refuses that. Name S3 sources with --src-dir, --src-non-dir, or --srcs-in.")
         .before_long_help("Examples:\n  syq mv report.txt --into archive\n  syq mv photos --to nas --into /backup\n  syq mv --from nas --src-dir old-logs --into logs\n  syq mv results --to s3://bucket --into runs")
         .override_usage("syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]");
     command = command.mut_arg("compare", |arg| {
@@ -97,6 +99,44 @@ pub(crate) struct Request {
 impl Request {
     pub(crate) fn from(&self) -> Option<&str> {
         self.matches.get_one::<String>("from").map(String::as_str)
+    }
+
+    /// Whether the options ask for metadata, which a copy sets and a rename
+    /// keeps as it is.
+    pub(crate) fn asks_for_metadata(&self) -> bool {
+        self.matches.value_source("copy_metadata") == Some(ValueSource::CommandLine)
+    }
+
+    /// The arguments for the same move of `sources` alone.
+    pub(crate) fn arguments_for(&self, sources: &[Location]) -> Vec<OsString> {
+        let options: Vec<(&str, &str)> = self
+            .command
+            .get_arguments()
+            .filter(|arg| super::source_selector(arg.get_id().as_str()).is_none())
+            .filter_map(|arg| Some((arg.get_id().as_str(), arg.get_long()?)))
+            .collect();
+        // The parser wants sources before the destination.
+        let mut arguments: Vec<OsString> = sources
+            .iter()
+            .map(|source| {
+                let mut argument = OsString::from(match source.selection {
+                    SourceSelection::Contents => "--srcs-in=",
+                    SourceSelection::Directory => "--src-dir=",
+                    SourceSelection::File => "--src-non-dir=",
+                    SourceSelection::Named
+                    | SourceSelection::NamedNoFollow
+                    | SourceSelection::Rsync => "--src=",
+                });
+                argument.push(OsStr::from_bytes(&source.path));
+                argument
+            })
+            .collect();
+        arguments.extend(super::forward_options(
+            &self.command,
+            &self.matches,
+            &options,
+        ));
+        arguments
     }
 }
 
@@ -293,6 +333,15 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
         &ids,
     ));
     if let Some(service) = removal_service(request) {
+        // The removal looks its sources up side by side, so it needs the
+        // copy's limit as well.
+        let transfer = &request.copy.transfer;
+        let fixed = transfer.tuning_options.and_then(|t| t.s3_requests);
+        let ceiling = transfer.resource_limits.as_ref();
+        let ceiling = ceiling.and_then(|limits| limits.s3_requests);
+        if let Some(requests) = fixed.or(ceiling) {
+            forwarded.push(OsString::from(format!("--move-requests={requests}")));
+        }
         let (piped, _) = removal_headers(&service);
         forwarded.extend(
             piped
@@ -386,6 +435,41 @@ mod tests {
             .collect()
     }
 
+    /// A move of some sources keeps every option, also those given several
+    /// times and values that look like options.
+    #[test]
+    fn a_move_of_some_sources_keeps_the_other_arguments() {
+        let whole = request(&[
+            "-C",
+            "base",
+            "--src=-odd",
+            "tree",
+            "--srcs-in",
+            "in",
+            "--src-non-dir",
+            "link",
+            "--into-existing=-dest",
+            "--copy-metadata=xattrs,acls",
+            "--copy-metadata=mtime",
+            "--if-exists=error",
+            "--widen-dirs=all",
+            "--resource-limits=bandwidth=5M",
+            "--no-progress",
+            "-vv",
+            "-n",
+        ])
+        .unwrap();
+        let (_, sources) = whole.copy.native.locations.split_last().unwrap();
+        let again = parse(&whole.arguments_for(sources)).unwrap();
+        // Each parse notes the time that expressions compare with.
+        let mut expected = whole.copy.clone();
+        expected.selection.expressions = again.copy.selection.expressions.clone();
+        assert_eq!(format!("{expected:?}"), format!("{:?}", again.copy));
+
+        let some = parse(&whole.arguments_for(&sources[..1])).unwrap();
+        assert_eq!(some.copy.native.locations.len(), 2);
+    }
+
     /// `--auth-from @NAME` names the SSH access to a server, except toward a
     /// bucket, where it authorizes only the bucket; the removal then reaches
     /// the server as the copy does, with this machine's own access.
@@ -442,6 +526,46 @@ mod tests {
         assert!(
             to_bucket_default.contains(&"--auth-from=ssh".to_owned()),
             "{to_bucket_default:?}"
+        );
+    }
+
+    /// The removal sends no more S3 requests at once than the copy may.
+    #[test]
+    fn the_removal_keeps_to_the_copys_request_limit() {
+        let from_bucket = [
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "logs",
+            "--into",
+            "moved",
+        ];
+        let limit = |options: &[&str]| {
+            let arguments = removal(&[&from_bucket, options].concat());
+            let mut limits = arguments.into_iter().filter(|a| a.contains("requests"));
+            let limit = limits.next();
+            assert_eq!(limits.next(), None);
+            limit
+        };
+        assert_eq!(limit(&[]), None);
+        for option in ["--performance-tuning", "--resource-limits"] {
+            assert_eq!(
+                limit(&[option, "s3-requests=3"]).as_deref(),
+                Some("--move-requests=3"),
+                "{option}"
+            );
+            let mut arguments = vec!["rm".into(), "--on=s3://bucket".into(), "key".into()];
+            arguments.extend(limit(&[option, "s3-requests=3"]).map(OsString::from));
+            let removal = Args::parse_args(&arguments).unwrap();
+            let limit = crate::deletion::Concurrency::s3(&removal);
+            assert_eq!((limit.maximum, limit.automatic), (3, true), "{option}");
+        }
+        let arguments = ["tree", "--to", "s3://bucket", "--into", "moved"];
+        let limits = ["--resource-limits", "s3-requests=3"];
+        let to_bucket = removal(&[&arguments[..], &limits].concat());
+        assert!(
+            !to_bucket.iter().any(|a| a.contains("requests")),
+            "{to_bucket:?}"
         );
     }
 

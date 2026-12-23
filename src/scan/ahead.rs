@@ -88,19 +88,31 @@ const SAMPLE: usize = 4;
 /// What a walk wants to know of each directory.
 #[derive(Clone)]
 pub(crate) struct Reading {
-    /// Where each start is found: beneath a directory in a root. There is one
-    /// for every start, or one for all.
-    pub bases: Vec<(Arc<Root>, PathBytes)>,
+    /// Where each start is found: beneath a directory in a root, which is on
+    /// this device if that is known. There is one for every start, or one for
+    /// all.
+    pub bases: Vec<(Arc<Root>, PathBytes, Option<u64>)>,
     pub ignore: Option<Arc<Gitignore>>,
     /// Give the paths of ignored entries, not only their number.
     pub report_ignored: bool,
     pub link_targets: bool,
     /// The deepest level to read; direct children of a start are level 1.
     pub depth: Option<u32>,
+    /// Asked about each entry that the patterns leave.
+    pub selects: Option<Arc<Selects>>,
     pub order: Order,
     /// Let tests hold the reading of a directory, of a source or not.
     pub hold: Option<bool>,
 }
+
+/// Whether a walk's filter selects an entry, found under a name in an open
+/// directory of a root, for a filter that has to read more of it. This opens one
+/// descriptor at most.
+pub(crate) type Selects = dyn Fn(&Root, &File, &[u8], &Entry) -> Selected + Send + Sync;
+
+/// What the filter says of an entry, or why it could not be read, for the walk to
+/// report in its place. `None` leaves asking to the walk.
+pub(crate) type Selected = Option<Result<bool>>;
 
 /// The order in which a walk mostly takes directories, and threads read them.
 #[derive(Clone, Copy)]
@@ -201,8 +213,10 @@ impl PartialEq for ByPlace {
 impl Eq for ByPlace {}
 
 /// An entry, or the path of one that could not be inspected, beneath the base
-/// of the reading. One that the walk enters comes with its directory.
-pub(crate) type Found = Result<(Entry, Option<Arc<Directory>>), (PathBytes, anyhow::Error)>;
+/// of the reading. One that the walk enters comes with its directory, and each
+/// with what `Reading::selects` said.
+pub(crate) type Found =
+    Result<(Entry, Option<Arc<Directory>>, Selected), (PathBytes, anyhow::Error)>;
 
 pub(crate) enum Contents {
     /// Entries by name, apart from ignored ones, in pieces as threads
@@ -293,7 +307,7 @@ impl Reading {
         self.order.path(&directory.place)
     }
 
-    fn base(&self, directory: &Directory) -> &(Arc<Root>, PathBytes) {
+    fn base(&self, directory: &Directory) -> &(Arc<Root>, PathBytes, Option<u64>) {
         let mut number = [0; START];
         number.copy_from_slice(&directory.place[..START]);
         let number = u32::from_be_bytes(number) as usize;
@@ -307,7 +321,7 @@ impl Reading {
     /// Open a directory, which must be the one that was seen.
     pub fn open(&self, directory: &Directory) -> Result<Arc<File>> {
         let path = self.path(directory);
-        let (root, base) = self.base(directory);
+        let (root, base, _) = self.base(directory);
         if let Some(parent) = directory.parent.upgrade() {
             let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(&path);
             let seen = directory.seen;
@@ -326,9 +340,13 @@ impl Reading {
     /// about once.
     fn starts_on_network(&self) -> bool {
         let mut devices = HashSet::new();
-        self.bases.iter().any(|(root, base)| {
-            if base.is_empty() {
-                return devices.insert(root.identity().dev) && root.on_network_file_system();
+        self.bases.iter().any(|(root, base, device)| {
+            if device.is_some_and(|device| devices.contains(&device)) {
+                return false;
+            }
+            if *device == Some(root.identity().dev) {
+                devices.insert(root.identity().dev);
+                return root.on_network_file_system();
             }
             let start = RelativePath::new(base).and_then(|path| root.open_directory(&path));
             start.is_ok_and(|start| {
@@ -338,22 +356,31 @@ impl Reading {
         })
     }
 
-    /// Inspect `names` in `directory`, which is open as `file` and has `path`.
+    /// Inspect `names` in `directory`, which is open as `file` and has `path`, and
+    /// ask `selects` if this `asks`.
     pub fn entries(
         &self,
         file: &Arc<File>,
         (directory, path): (&Directory, &[u8]),
         names: &[RootDirectoryEntry],
         parallel: bool,
+        asks: bool,
     ) -> Vec<Found> {
         let start = &directory.place[..START];
         let level = directory.level + 1;
         let enters = self.depth.is_none_or(|most| level < most);
         let root = self.root(directory);
-        inspect_descriptor_entries(root, file, path, names, parallel, self.link_targets)
+        let asked = |name: &RootDirectoryEntry, entry: &Entry| {
+            let selects = self.selects.as_ref()?;
+            let ignored = self.ignores_found(name, entry);
+            (!ignored).then(|| selects(root, file, &name.name, entry))?
+        };
+        let selects = (asks && self.selects.is_some()).then_some(&asked as _);
+        let links = self.link_targets;
+        inspect_descriptor_entries(root, file, path, names, parallel, links, selects)
             .into_iter()
             .map(|(path, found)| match found {
-                Ok((entry, seen)) => {
+                Ok((entry, seen, selected)) => {
                     let below = (enters && entry.kind == Kind::Dir).then(|| {
                         Arc::new(Directory {
                             place: self.order.place(start, &path),
@@ -362,7 +389,7 @@ impl Reading {
                             parent: Arc::downgrade(file),
                         })
                     });
-                    Ok((entry, below))
+                    Ok((entry, below, selected))
                 }
                 Err(error) => Err((path, error)),
             })
@@ -1310,6 +1337,9 @@ impl Ahead {
 
     /// How many of `names` take system calls to inspect.
     fn lookups(&self, open: &Open, names: Range<usize>) -> usize {
+        if self.reading.selects.is_some() {
+            return names.len();
+        }
         let calls =
             |name: &&RootDirectoryEntry| inspection_takes_calls(name, self.reading.link_targets);
         open.names[names].iter().filter(calls).count()
@@ -1340,16 +1370,19 @@ impl Ahead {
 
     fn inspect(&self, open: &Open, names: Range<usize>) -> Vec<Found> {
         let directory = (&*open.directory, &*open.path);
-        let entries = |names: Range<usize>, parallel: bool| {
+        let entries = |names: Range<usize>, parallel: bool, asks: bool| {
             let names = &open.names[names];
-            self.reading.entries(&open.file, directory, names, parallel)
+            let reading = &self.reading;
+            reading.entries(&open.file, directory, names, parallel, asks)
         };
         if self.alone.load(Relaxed) {
-            return entries(names, !self.walks_alone);
+            // The walk asks `Reading::selects` itself, since each thread of the
+            // pool would open an entry for that.
+            return entries(names, !self.walks_alone, false);
         }
         let lookups = self.lookups(open, names.clone()) as u64;
         let started = Instant::now();
-        let found = entries(names, false);
+        let found = entries(names, false, true);
         if let Some(each) = (started.elapsed().as_nanos() as u64).checked_div(lookups) {
             keep_pace(&self.pace, each);
         }
@@ -1370,7 +1403,7 @@ impl Ahead {
         for share in &mut entries {
             share.retain(|found| {
                 let name = names.next().expect("each name was inspected");
-                let Ok((entry, below)) = found else {
+                let Ok((entry, below, _)) = found else {
                     return true;
                 };
                 if self.reading.ignores_found(name, entry) {
@@ -1424,13 +1457,20 @@ mod tests {
         reader
     }
 
+    fn base(root: &Path, path: &[u8]) -> (Arc<Root>, PathBytes, Option<u64>) {
+        let root = Arc::new(Root::open(root).unwrap());
+        let start = root.metadata(&RelativePath::new(path).unwrap()).unwrap();
+        (root, path.to_vec(), Some(start.dev))
+    }
+
     fn reading(root: &Path) -> Reading {
         Reading {
-            bases: vec![(Arc::new(Root::open(root).unwrap()), Vec::new())],
+            bases: vec![base(root, b"")],
             ignore: None,
             report_ignored: false,
             link_targets: true,
             depth: None,
+            selects: None,
             order: Order::Nested,
             hold: None,
         }
@@ -1491,7 +1531,7 @@ mod tests {
     /// The directories in `entries`.
     fn below(entries: Vec<Found>) -> Vec<Arc<Directory>> {
         let found = entries.into_iter().map(Result::unwrap);
-        found.filter_map(|(_, directory)| directory).collect()
+        found.filter_map(|(_, directory, _)| directory).collect()
     }
 
     /// What the threads have read when all of them have found no more to do.
@@ -1535,7 +1575,7 @@ mod tests {
                         entries, ignored, ..
                     } => {
                         for found in entries.into_iter().flatten() {
-                            let (entry, below) = found.unwrap();
+                            let (entry, below, _) = found.unwrap();
                             let shown = String::from_utf8_lossy(&entry.path);
                             lines.push(format!("{shown} {:?}", entry.kind));
                             let level = directory.level() + 1;
@@ -1594,6 +1634,71 @@ mod tests {
         }
     }
 
+    /// The filter is asked about each entry that is not ignored, by several
+    /// threads at a time, and each answer comes with the entry it is about.
+    #[test]
+    fn threads_ask_the_filter_together_about_what_is_left() {
+        use std::sync::atomic::AtomicUsize;
+        let directory = crate::test_support::tempdir().unwrap();
+        for index in 0..60 {
+            let path = directory.path().join(format!("d{}", index % 6));
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(format!("f{index:02}")), b"").unwrap();
+            fs::write(path.join(format!("g{index:02}.tmp")), b"").unwrap();
+        }
+        let ignore = super::super::build_ignore(&["*.tmp".into()]).unwrap();
+        for threads in [0, 4] {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let (inside, together) = (AtomicUsize::new(0), Arc::new(AtomicBool::new(false)));
+            let (count, met) = (asked.clone(), together.clone());
+            let selects = move |root: &Root, file: &File, name: &[u8], entry: &Entry| {
+                count.fetch_add(1, Relaxed);
+                assert!(!name.ends_with(b".tmp"));
+                let seen = root.metadata_in_directory(file, name).unwrap();
+                assert_eq!(seen.ino, entry.ino);
+                // Wait a while for another thread to come here as well.
+                inside.fetch_add(1, Relaxed);
+                let started = Instant::now();
+                while threads > 0 && !met.load(Relaxed) {
+                    let several = inside.load(Relaxed) > 1;
+                    met.fetch_or(several, Relaxed);
+                    assert!(started.elapsed() < Duration::from_secs(60));
+                    std::thread::yield_now();
+                }
+                inside.fetch_sub(1, Relaxed);
+                match entry.ino % 3 {
+                    0 => None,
+                    left => Some(Ok(left == 1)),
+                }
+            };
+            let reading = Reading {
+                ignore: ignore.clone().map(Arc::new),
+                selects: Some(Arc::new(selects)),
+                ..reading(directory.path())
+            };
+            let mut reader = reader(reading, threads, Duration::ZERO);
+            // The walk would inspect a few by itself to learn how long it takes.
+            reader.ahead.pace.store(1 << 40, Relaxed);
+            let start = reader.start_at("");
+            let check = |found: Vec<Found>| {
+                for (entry, _, selected) in found.iter().map(|found| found.as_ref().unwrap()) {
+                    // The walk asks for itself if it reads alone.
+                    let expected = [None, Some(true), Some(false)][entry.ino as usize % 3];
+                    let expected = expected.filter(|_| threads > 0);
+                    assert_eq!(selected.as_ref().map(|s| *s.as_ref().unwrap()), expected);
+                }
+                below(found)
+            };
+            for directory in check(reader.entries(&start)) {
+                let found = reader.entries(&directory);
+                assert_eq!(found.len(), 10);
+                assert!(check(found).is_empty());
+            }
+            assert_eq!(asked.load(Relaxed), if threads > 0 { 66 } else { 0 });
+            assert_eq!(together.load(Relaxed), threads > 0);
+        }
+    }
+
     #[test]
     fn a_place_tells_the_path_and_keeps_starts_apart() {
         for (order, sorted) in [
@@ -1618,14 +1723,14 @@ mod tests {
         for path in ["x/one/in/file", "y/two/in/other"] {
             fs::create_dir_all(directory.path().join(path)).unwrap();
         }
-        let root = |path: &str| Arc::new(Root::open(&directory.path().join(path)).unwrap());
+        let base = |root: &str, path: &[u8]| base(&directory.path().join(root), path);
         let reading = Reading {
-            bases: vec![(root("x"), b"one".to_vec()), (root("y/two"), Vec::new())],
+            bases: vec![base("x", b"one"), base("y/two", b"")],
             ..reading(directory.path())
         };
         for threads in [0, 2] {
             let mut reader = reader(reading.clone(), threads, Duration::ZERO);
-            let starts = reading.bases.iter().map(|(root, base)| {
+            let starts = reading.bases.iter().map(|(root, base, _)| {
                 let base = RelativePath::new(base).unwrap();
                 reader.start(b"", root.metadata(&base).unwrap())
             });
@@ -1757,7 +1862,7 @@ mod tests {
                 for (name, found) in part.iter().zip(entries) {
                     let expected = [b"wide/", name.name.as_slice()].concat();
                     match found {
-                        Ok((entry, below)) => {
+                        Ok((entry, below, _)) => {
                             assert_eq!(entry.path, expected);
                             directories.extend(below);
                         }
@@ -2010,7 +2115,7 @@ mod tests {
             assert_eq!(entries.iter().map(Vec::capacity).sum::<usize>(), 2);
             assert!(entries.capacity() <= 2);
             let entries = all(entries).into_iter().map(Result::unwrap);
-            let kinds: Vec<_> = entries.map(|(entry, _)| entry.kind).collect();
+            let kinds: Vec<_> = entries.map(|(entry, ..)| entry.kind).collect();
             assert_eq!(kinds, [Kind::Dir, Kind::File]);
             assert_eq!(below.directories.len(), usize::from(depth.is_none()));
             assert_eq!(below.parent.is_some(), depth.is_none());
@@ -2134,20 +2239,23 @@ mod tests {
         let Ok(other) = tempfile::Builder::new().tempdir_in("/dev/shm") else {
             return;
         };
-        let device = |path: &Path| fs::metadata(path).unwrap().dev();
-        if device(here.path()) == device(other.path()) {
+        let (here, other) = (here.path(), other.path());
+        if base(here, b"").2 == base(other, b"").2 {
             return;
         }
-        let base = |path: &Path| (Arc::new(Root::open(path).unwrap()), Vec::new());
-        for network in [None, Some(here.path()), Some(other.path())] {
-            let bases = [here.path(), here.path(), other.path(), other.path()].map(base);
-            let on_it = |root: &Root| Some(root.identity().dev) == network.map(device);
-            for (root, _) in bases.iter().filter(|(root, _)| on_it(root)) {
+        fs::create_dir(other.join("in")).unwrap();
+        for network in [None, Some(here), Some(other)] {
+            let last = base(other, b"");
+            // This is on the device of its root, which is asked instead.
+            let beneath = (last.0.clone(), b"in".to_vec(), last.2);
+            let bases = [base(here, b""), base(here, b""), beneath, last];
+            let network = network.and_then(|root| base(root, b"").2);
+            for (root, ..) in bases.iter().filter(|(.., on)| *on == network) {
                 root.assume_network_file_system_for_test();
             }
             let reading = Reading {
                 bases: bases.into(),
-                ..reading(here.path())
+                ..reading(here)
             };
             assert_eq!(reading.starts_on_network(), network.is_some());
         }

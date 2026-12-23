@@ -618,6 +618,67 @@ fn remove_source_files_keeps_a_file_that_changed_after_it_was_copied() {
     assert_eq!(read(&t.path("dst/file")), b"first version");
 }
 
+/// Many files are removed several at a time, and still reported in the order of
+/// their paths, those that stay among them.
+#[cfg(debug_assertions)]
+#[test]
+fn remove_source_files_reports_many_files_in_order() {
+    let t = Tmp::new();
+    let mut names = Vec::new();
+    for index in 0..400 {
+        let name = format!("d{}/f{index:03}", index % 8);
+        write(&t.path(&format!("src/{name}")), b"data");
+        names.push(name);
+    }
+    names.sort();
+    let ready = t.path("ready");
+    let continuation = t.path("continue");
+    let child = compat_command()
+        .args([
+            "-avv",
+            "--no-progress",
+            "--remove-source-files",
+            &t.s("src/"),
+            &t.s("dst/"),
+        ])
+        .env("SYQ_TEST_FINALIZATION_READY_FILE", &ready)
+        .env("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(
+        "copy finalization",
+        std::time::Duration::from_secs(30),
+        || ready.exists(),
+    );
+    let stays = |name: &&String| name.ends_with('7');
+    for name in names.iter().filter(stays) {
+        write(&t.path(&format!("src/{name}")), b"edited since");
+    }
+    fs::write(&continuation, b"continue").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    let named = |text: &[u8], before: &str, after: &str| -> Vec<String> {
+        String::from_utf8_lossy(text)
+            .lines()
+            .filter_map(|line| line.strip_prefix(before)?.strip_suffix(after))
+            .map(|path| path.rsplit_once("src/").unwrap().1.to_owned())
+            .collect()
+    };
+    let changed = ": it changed after it was copied";
+    let kept = named(&out.stderr, "syq: not removing source ", changed);
+    assert_eq!(
+        kept.iter().collect::<Vec<_>>(),
+        names.iter().filter(stays).collect::<Vec<_>>()
+    );
+    let all = [out.stdout, out.stderr].concat();
+    let removed = named(&all, "removed source ", "");
+    let expected: Vec<_> = names.iter().filter(|name| !stays(name)).collect();
+    assert_eq!(removed.iter().collect::<Vec<_>>(), expected);
+    assert_eq!(files(&t.path("src")).len(), kept.len());
+}
+
 #[test]
 fn remove_source_files_refuses_remote_sources_and_hard_links() {
     let t = Tmp::new();

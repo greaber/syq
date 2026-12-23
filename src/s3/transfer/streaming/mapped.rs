@@ -15,7 +15,7 @@
 //! mapping can be older than the objects it names, so an object found with
 //! another size than its entry gave, or not found, is looked up and copied
 //! as it is now ([`Engine::copy_object`]). Every other entry is looked up
-//! when it is planned, [`LOOKUPS`] of them at a time.
+//! ahead of its turn in the plan, within the limit on the source's requests.
 //!
 //! The mapping is checked before anything is copied as far as that takes
 //! bounded memory. A named regular file is read through once first ([`Checks`]).
@@ -38,6 +38,7 @@
 use super::*;
 use crate::mapping::{DeclaredKind, ManifestEntry, Reader};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -63,8 +64,6 @@ fn window() -> usize {
 const HELD_BYTES: u64 = 64 << 20;
 /// Entries read ahead of the plan.
 const READ_AHEAD: usize = 256;
-/// Entries whose source objects are looked up at a time, ahead of the plan.
-const LOOKUPS: usize = 32;
 /// Objects refused, with none copied or found unchanged, at which the copy
 /// stops ([`Refusals`]).
 const REFUSALS: usize = 32;
@@ -562,12 +561,15 @@ impl Engine {
     }
 
     /// Learn what an entry's source is: from the entry itself when it gives
-    /// the object's size and no kind to check, and otherwise from a HEAD,
-    /// of the key or of the directory marker of that name.
-    async fn resolve(&self, base: &str, target: &str, read: Result<Read>) -> Result<Resolved> {
+    /// the object's size and no kind to check, and otherwise from a lookup.
+    fn resolve(
+        self: Arc<Self>,
+        (base, target): &(String, String),
+        read: Result<Read>,
+    ) -> Result<Either<Resolved, impl Future<Output = Result<Resolved>> + Send + 'static>> {
         let (line, entry) = match read? {
-            Read::Total(total) => return Ok(Resolved::Total(total)),
-            Read::End => return Ok(Resolved::End),
+            Read::Total(total) => return Ok(Either::Left(Resolved::Total(total))),
+            Read::End => return Ok(Either::Left(Resolved::End)),
             Read::Entry(line, entry) => (line, *entry),
         };
         self.check_cancelled()?;
@@ -578,7 +580,7 @@ impl Engine {
         let timed = entry.s3_last_modified.is_some()
             || !self.args.selection.expressions.uses_source_s3_time();
         if let (Some(size), None, true) = (entry.size, entry.kind, timed) {
-            return Ok(Resolved::Object(Box::new(Entry {
+            return Ok(Either::Left(Resolved::Object(Box::new(Entry {
                 key,
                 path,
                 size,
@@ -587,8 +589,21 @@ impl Engine {
                 service_time: entry.s3_last_modified.map(|seconds| (seconds, 0)),
                 metadata: entry.metadata,
                 source: None,
-            })));
+            }))));
         }
+        Ok(Either::Right(self.look_up(line, entry, key, path)))
+    }
+
+    /// Learn what an entry's source is from a HEAD, of the key or of the
+    /// directory marker of that name.
+    async fn look_up(
+        self: Arc<Self>,
+        line: u64,
+        entry: ManifestEntry,
+        key: String,
+        path: String,
+    ) -> Result<Resolved> {
+        self.check_cancelled()?;
         let declared = entry
             .kind
             .and_then(|kind| kind.label().parse::<ObjectKind>().ok());
@@ -678,7 +693,7 @@ impl Mapping {
         entries: mpsc::Receiver<Result<Read>>,
     ) -> Result<()> {
         let engine = self.engine.clone();
-        let (base, target) = (self.base.clone(), self.target.clone());
+        let roots = (self.base.clone(), self.target.clone());
         let reads = stream::unfold(entries, |mut entries| {
             let engine = &engine;
             async move {
@@ -688,9 +703,15 @@ impl Mapping {
                     .map(|read| (read, entries))
             }
         });
-        let resolved = reads
-            .map(|read| engine.resolve(&base, &target, read))
-            .buffered(LOOKUPS);
+        let resolved = crate::s3::admission::in_order(
+            reads.map(|read| match engine.clone().resolve(&roots, read) {
+                Ok(Either::Left(known)) => Either::Left(Ok(known)),
+                Ok(Either::Right(lookup)) => Either::Right(lookup),
+                Err(error) => Either::Left(Err(error)),
+            }),
+            engine.source_requests().clone(),
+            lookup_room(),
+        );
         let mut resolved = std::pin::pin!(resolved);
         let mut ended = false;
         while let Some(resolved) = resolved.next().await {

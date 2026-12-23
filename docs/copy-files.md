@@ -38,10 +38,16 @@ name (`report.csv`) and size when known. Remove `-nv` to download.
 Use `--into DIR` to keep the filename from the URL. The file gets the
 server's Last-Modified time, and a file the download replaces keeps its
 permissions, except set-ID bits. Syq follows up to ten redirects, but refuses
-one from HTTPS to HTTP. If the file changes on the server during the download,
-or arrives at a different length than announced, the copy fails. To copy a
-local path that starts with `http://` or `https://`, write it as `./http://…`
-or `./https://…`.
+one from HTTPS to HTTP.
+
+If the server supports it, syq downloads a large file over several
+connections. It opens more only while that makes the download faster, up to
+32, and asks again for what is missing when one breaks. The copy fails if the
+file changes on the server and syq can't get the rest of the version it began
+with, or if the file arrives at a different length than announced.
+
+To copy a local path that starts with `http://` or `https://`, write it as
+`./http://…` or `./https://…`.
 
 ## See where files go
 
@@ -114,8 +120,9 @@ as in `--to 'alice@[2001:db8::1]:2222'`. A colon in a file path is just
 part of the path. If syq rejects a login or host name, use an
 [SSH alias](commands/cp.md#ssh-names).
 
-Syq sends file data over encrypted TCP when it can. If a copy falls back
-to SSH, see [TCP access](server-tuning.md#make-tcp-reachable).
+Syq sends file data over encrypted TCP when it can, or over encrypted UDP to
+distant servers. If a copy falls back to SSH, see
+[TCP and UDP access](server-tuning.md#make-tcp-and-udp-reachable).
 
 Other routes use the same options:
 
