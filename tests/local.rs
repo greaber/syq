@@ -1399,6 +1399,8 @@ mod sparse;
 mod ssh_persistence;
 #[path = "local/tuning.rs"]
 mod tuning;
+#[path = "local/udp.rs"]
+mod udp;
 
 #[path = "local/mv.rs"]
 mod mv;
