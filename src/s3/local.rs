@@ -64,6 +64,13 @@ impl Source {
             ObjectKind::File
         }
     }
+    /// The size of the object this becomes.
+    pub fn object_size(&self) -> u64 {
+        match self.kind() {
+            ObjectKind::Dir => 0,
+            _ => self.meta.len,
+        }
+    }
     pub fn open(&self) -> Result<File> {
         let file = self
             .root

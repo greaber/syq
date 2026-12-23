@@ -148,7 +148,7 @@ pub(super) fn warn(reason: &str) {
     }
 }
 
-fn check_private(path: &std::path::Path) -> Result<std::fs::Metadata> {
+pub(super) fn check_private(path: &std::path::Path) -> Result<std::fs::Metadata> {
     let m = std::fs::symlink_metadata(path)?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
         bail!(

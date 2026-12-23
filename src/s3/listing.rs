@@ -205,7 +205,8 @@ impl S3 {
         self.request(prefix, false, None, None, 1).await
     }
 
-    async fn request(
+    /// A page of at most `max_keys` keys.
+    pub(super) async fn request(
         &self,
         prefix: &str,
         delimiter: bool,
