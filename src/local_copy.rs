@@ -48,10 +48,11 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     {
         return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
     }
-    // See whether the kernel refuses these two files, before anything is read
-    // for them. No filesystem shares a single byte, so that is invalid at
-    // best. Btrfs would first write out the start of a new file by itself. It
-    // can always share within one filesystem, which an empty range shows.
+    // See whether the kernel refuses these two files, for example because
+    // they are on different filesystems, before anything is read for them.
+    // No filesystem shares a single byte, so that is invalid at best. Btrfs
+    // would first write out the start of a new file by itself. An empty range
+    // does not get that far.
     let trial = u64::from(filesystem != BTRFS_SUPER_MAGIC);
     match share_range(source, destination, trial, trial) {
         Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => return Err(error),

@@ -487,7 +487,13 @@ pub(super) fn dedupe(target: &RootedTarget, file: &File) {
         let Some(donor) = open_donor(root, &lookup) else {
             continue;
         };
-        match crate::local_copy::dedupe(&donor, file, size) {
+        // NFS cannot share, and finding that out for each file is a request.
+        let shared = if target.root.on_nfs() {
+            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+        } else {
+            crate::local_copy::dedupe(&donor, file, size)
+        };
+        match shared {
             Ok(shared) if shared == size => break,
             Ok(_) => {}
             Err(error) => match error.raw_os_error() {
