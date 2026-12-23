@@ -1535,6 +1535,14 @@ impl FsOps {
             None => basis_size.unwrap_or(0),
         };
         let reusable = reusable_len(old_len, len);
+        // Another process can change the donor all the same.
+        let donor = input.as_ref().map(File::try_clone).transpose()?;
+        let donor_changed = || -> io::Result<bool> {
+            match &donor {
+                Some(donor) => Ok(donor.metadata()?.len() != old_len),
+                None => Ok(false),
+            }
+        };
         if stage_only {
             let mut compare_final = false;
             if let Some(input) = input.as_ref() {
@@ -1579,10 +1587,13 @@ impl FsOps {
                 "staged comparison basis",
             )?;
             // Never replace an existing partial with an older final-file donor.
+            if donor_changed()? {
+                shorten(&output, unit_start(reusable))?;
+            }
             shorten(&output, len)?;
             ensure_copy_length(&output, len)?;
             if let Some(declared) = &mut seeding {
-                **declared = len;
+                declared.declare(len);
             }
             drop(seeding);
             let in_use = stages::hold(
@@ -1668,7 +1679,8 @@ impl FsOps {
                 for off in (start..end).step_by(block as usize) {
                     let bytes = &mut buffer[..(len - off).min(block) as usize];
                     if reader.read_exact_at(bytes, off).is_err()
-                        || (ends_short(bytes.len() as u64, block) && old_len != len)
+                        || (ends_short(bytes.len() as u64, block)
+                            && (old_len != len || donor_changed()?))
                     {
                         // An absent trailing hash means the controller must transfer
                         // that block, even when subsequent selected ranges exist.
@@ -1697,10 +1709,13 @@ impl FsOps {
                 }
             }
         }
+        if donor_changed()? {
+            shorten(&output, unit_start(reusable))?;
+        }
         shorten(&output, len)?;
         ensure_copy_length(&output, len)?;
         if let Some(declared) = &mut seeding {
-            **declared = len;
+            declared.declare(len);
         }
         drop(seeding);
         #[cfg(target_os = "linux")]
@@ -3010,8 +3025,13 @@ impl FsOps {
         let mut hashes = self.hash_blocks_of(file, off, block, whole)?;
         let length = self.guarded_length(file, None)?;
         let _alone = length.as_ref().map(|length| length.alone());
-        if file.metadata()?.len() == off + len {
-            hashes.extend(self.hash_blocks_of(file, off + whole, block, len - whole)?);
+        // As in `read_end`, which cannot lend this executor's read buffer.
+        let ends = || Ok::<_, io::Error>(file.metadata()?.len() == off + len);
+        if ends()? {
+            let end = self.hash_blocks_of(file, off + whole, block, len - whole)?;
+            if ends()? {
+                hashes.extend(end);
+            }
         }
         Ok(hashes)
     }
@@ -3476,7 +3496,7 @@ impl FsOps {
             let whole = off.is_multiple_of(MIN_HASH_BLOCK_BYTES)
                 && len.is_multiple_of(MIN_HASH_BLOCK_BYTES);
             let length = file.length().filter(|_| whole_units_only);
-            let (within, end) = if whole {
+            let (within, mut end) = if whole {
                 (length.map(|length| length.shared()), None)
             } else {
                 (None, length.map(|length| length.alone()))
@@ -3484,9 +3504,9 @@ impl FsOps {
             if whole_units_only {
                 let stop = off.checked_add(len);
                 let fits = match (&within, &end) {
-                    (Some(declared), _) => stop.is_some_and(|stop| stop <= **declared),
+                    (Some(declared), _) => stop.is_some_and(|stop| stop <= declared.size),
                     (_, Some(declared)) => {
-                        off.is_multiple_of(MIN_HASH_BLOCK_BYTES) && stop == Some(**declared)
+                        off.is_multiple_of(MIN_HASH_BLOCK_BYTES) && stop == Some(declared.size)
                     }
                     _ => false,
                 };
@@ -3500,9 +3520,9 @@ impl FsOps {
             if let Some(end) = &end {
                 // What the file holds in that unit goes first.
                 let cut = if inplace {
-                    clear_end_in_place(&rooted, file.file(), **end)
+                    clear_end_in_place(&rooted, file.file(), end.size)
                 } else {
-                    shorten(file.file(), **end).map_err(Into::into)
+                    shorten(file.file(), end.size).map_err(Into::into)
                 };
                 if let Err(error) = cut {
                     return Ok(Err(error));
@@ -3527,6 +3547,9 @@ impl FsOps {
             let result = result.map(|_| ());
             if result.is_ok() {
                 writing.bytes(len);
+                if let Some(end) = end.as_mut().filter(|_| inplace) {
+                    end.written_end = Some(end.size);
+                }
             }
             // Keep a write error inside the successful access result: only
             // opening the name may trigger the filename-limit retry.
@@ -3675,6 +3698,8 @@ impl FsOps {
         // An in-place request whose name held another file wrote a stage
         // (`create_inplace_output`), which is published as any stage is.
         let in_place = inplace && held.relative == target.relative;
+        // What is known of its length outlives an attempt that fails.
+        let _length = self.guarded_length(&held.file, held.opened.as_ref())?;
         let kept = (
             held.file.try_clone()?,
             held.opened.clone(),
@@ -3730,13 +3755,15 @@ impl FsOps {
     /// Finish an existing in-place update after checking its writes. A
     /// sparse write can leave a trailing hole beyond EOF. Keep an old
     /// suffix until now, then trim it before checking hashes or applying
-    /// metadata. Both need the file at its final length.
+    /// metadata. Both need the file at its final length. `written_end` is as in
+    /// `write_gate::Declared`.
     pub(super) fn finish_update_length(
         &self,
         target: &RootedTarget,
         file: &File,
         current: fs::Metadata,
         size: u64,
+        written_end: Option<u64>,
     ) -> Result<fs::Metadata> {
         if current.len() == size {
             return Ok(current);
@@ -3749,7 +3776,10 @@ impl FsOps {
         // If the copy never wrote the new end, the cut would leave part of a
         // unit of old contents.
         anyhow::ensure!(
-            !self.whole_unit_writes || end_is_clear(file, current.len(), size)?,
+            !self.whole_unit_writes
+                || size.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+                || current.len() < size
+                || written_end == Some(size),
             "the new end of {} was not written",
             target.label.display()
         );
@@ -3794,11 +3824,18 @@ impl FsOps {
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
             if !created {
                 let length = self.guarded_length(&file, Some(&current))?;
-                let mut declared = length.as_ref().map(|length| length.alone());
-                if let Some(declared) = &mut declared {
-                    **declared = held.declared;
+                let declared = length.as_ref().map(|length| length.alone());
+                if let Some(declared) = &declared {
+                    anyhow::ensure!(
+                        declared.size == held.declared,
+                        "another copy writes {} now",
+                        target.label.display()
+                    );
+                    current = file.metadata()?;
                 }
-                current = self.finish_update_length(target, &file, current, held.declared)?;
+                let written_end = declared.as_ref().and_then(|declared| declared.written_end);
+                current =
+                    self.finish_update_length(target, &file, current, held.declared, written_end)?;
             }
             if let Some(expected) = expected {
                 Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;

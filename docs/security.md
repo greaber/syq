@@ -208,7 +208,9 @@ run. Don't run or load any of it unseen.
 
 Syq gives out hashes only of blocks of 64 KiB or more, and of what remains at the
 end of a file, so that a server cannot read a file piece by piece. A file under
-64 KiB has a single hash.
+64 KiB has a single hash. In a copy the server runs itself, a hash it asks for
+just as the same block is written, or after such a write failed, can in rare
+cases cover a mix of old and new contents.
 
 Uploading to a server you don't trust shows it the files you upload, and which
 of its files matched them, but nothing about your other files. Comparing with

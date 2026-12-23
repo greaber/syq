@@ -16651,6 +16651,28 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         assert!(held[2 * UNIT..] == secret[2 * UNIT..]);
     }
 
+    // Nor does it when what it held after the new end was zeros anyway.
+    {
+        let (authority, mut ops, path) = fresh(true);
+        let mut old = secret.clone();
+        old[cut..].fill(0);
+        fs::write(&path, &old).unwrap();
+        call(&authority, &mut ops, prepare(&path, cut)).unwrap();
+        let mut finalize = finalize_request(&path, proto::TargetCondition::Any);
+        if let Request::Finalize {
+            inplace, copy_id, ..
+        } = &mut finalize
+        {
+            *inplace = true;
+            *copy_id = id;
+        }
+        let error = call(&authority, &mut ops, finalize)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was not written"), "{error}");
+        assert!(fs::read(&path).unwrap() == old);
+    }
+
     // A file updated in place ends in bytes the sender wrote.
     for wrote_end in [false, true] {
         let (authority, mut ops, path) = fresh(true);
@@ -16862,4 +16884,81 @@ fn a_stage_does_without_a_donor_it_cannot_tell_apart() {
             other => panic!("unexpected response {other:?}"),
         }
     }
+}
+
+/// Two copies of one session update the same file in place. The one that
+/// declared its length first cannot finish it, or take the length back, while
+/// the other writes.
+#[test]
+fn an_older_in_place_update_leaves_a_newer_one_its_length() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let path = target.join("file");
+    fs::write(&path, vec![7; 3 * UNIT]).unwrap();
+    let mut authority = in_place_update_test_authority_for(&root, 100);
+    set_hash_block(&mut authority, UNIT as u64);
+    let mut ops = authority.test_ops();
+    let mut run = |mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        match response {
+            proto::Response::Err(error) => Err(error),
+            proto::Response::EndpointError(error) => Err(error.message),
+            response => Ok(response),
+        }
+    };
+    let prepare = |copy_id: [u8; 16], size: usize| Request::Prepare {
+        path: path_bytes(&path),
+        size: size as u64,
+        inplace: true,
+        copy_id,
+        mode: 0o600,
+        flags: 0,
+        acl: false,
+        scanned: proto::ScannedDestination::Unknown,
+        attempt: 0,
+        create_if_missing: true,
+        group: None,
+        update: Some(Box::new(proto::InPlaceUpdate {
+            meta: plain_meta(),
+            flags: 0,
+            only: None,
+        })),
+    };
+    let finalize = |id: [u8; 16]| {
+        let mut request = finalize_request(&path, proto::TargetCondition::Any);
+        if let Request::Finalize {
+            inplace, copy_id, ..
+        } = &mut request
+        {
+            *inplace = true;
+            *copy_id = id;
+        }
+        request
+    };
+    run(prepare([1; 16], UNIT)).unwrap();
+    run(prepare([2; 16], 2 * UNIT)).unwrap();
+    for _ in 0..2 {
+        let error = run(finalize([1; 16])).unwrap_err();
+        assert!(error.contains("another copy writes"), "{error}");
+    }
+    let data = vec![1; UNIT];
+    for off in [0, UNIT] {
+        run(Request::WriteRange {
+            path: path_bytes(&path),
+            inplace: true,
+            copy_id: [2; 16],
+            attempt: 0,
+            off: off as u64,
+            hash: crate::fsops::content_digest(&data),
+            data: data.clone().into(),
+        })
+        .unwrap();
+    }
+    run(finalize([2; 16])).unwrap();
+    assert!(fs::read(&path).unwrap() == vec![1; 2 * UNIT]);
 }

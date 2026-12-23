@@ -95,7 +95,7 @@ fn resize_stage(file: &File, len: u64, resize: impl FnOnce() -> io::Result<()>) 
     let length = crate::write_gate::length_of(file, None)?;
     let mut declared = length.alone();
     resize()?;
-    *declared = len;
+    declared.declare(len);
     Ok(())
 }
 
@@ -115,20 +115,6 @@ fn clear_end_in_place(target: &RootedTarget, file: &File, len: u64) -> Result<()
             .with_context(|| format!("write {} @{start}", target.label.display()))?;
     }
     Ok(())
-}
-
-/// Whether `clear_end_in_place` has run for an update of `file`, `old_len`
-/// bytes long, to `len`: nothing is left of the unit after that. A file that
-/// held zeros there shows no more of itself without them.
-fn end_is_clear(file: &File, old_len: u64, len: u64) -> io::Result<bool> {
-    let start = unit_start(len);
-    if start == len || old_len <= len {
-        return Ok(true);
-    }
-    let end = old_len.min(start + MIN_HASH_BLOCK_BYTES);
-    let mut rest = vec![0; (end - len) as usize];
-    file.read_exact_at(&mut rest, len)?;
-    Ok(rest.iter().all(|byte| *byte == 0))
 }
 
 /// Fail unless `target` names the file updated in place that has the metadata
@@ -1142,7 +1128,14 @@ impl FsOps {
             Some(_) => file.metadata()?.len(),
             None => known.len(),
         };
-        (len == end).then(read).transpose()
+        if len != end {
+            return Ok(None);
+        }
+        let found = read()?;
+        // Another process, such as the receiver of another copy, waits for no
+        // lock of this one.
+        let ended = !self.whole_unit_writes || file.metadata()?.len() == end;
+        Ok(ended.then_some(found))
     }
 
     /// Whether a Finalize was answered as one that already published its

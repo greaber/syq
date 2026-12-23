@@ -102,16 +102,33 @@ pub(crate) type InUse = std::sync::Arc<FileWrites>;
 /// and stays within the size. What changes the file's length, or writes or
 /// hashes its last bytes, short of a whole unit, holds it alone.
 #[derive(Debug, Default)]
-pub(crate) struct Length(RwLock<u64>);
+pub(crate) struct Length(RwLock<Declared>);
+
+#[derive(Debug, Default)]
+pub(crate) struct Declared {
+    pub(crate) size: u64,
+    /// The end, inside a unit, that the sender last wrote in place, once it has.
+    pub(crate) written_end: Option<u64>,
+}
+
+impl Declared {
+    /// Another write of the file begins, `size` bytes long.
+    pub(crate) fn declare(&mut self, size: u64) {
+        *self = Self {
+            size,
+            written_end: None,
+        };
+    }
+}
 
 impl Length {
-    pub(crate) fn shared(&self) -> std::sync::RwLockReadGuard<'_, u64> {
+    pub(crate) fn shared(&self) -> std::sync::RwLockReadGuard<'_, Declared> {
         self.0
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn alone(&self) -> std::sync::RwLockWriteGuard<'_, u64> {
+    pub(crate) fn alone(&self) -> std::sync::RwLockWriteGuard<'_, Declared> {
         self.0
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -153,13 +170,19 @@ pub(crate) struct FileWrites {
 impl FileWrites {
     /// Hold a file with this `length`, declared `size` bytes long.
     pub(crate) fn declare(&self, length: Arc<Length>, size: u64) {
-        *length.alone() = size;
+        length.alone().declare(size);
+        self.keep(length);
+    }
+
+    /// Hold a file again whose `length` stays as another copy may have declared
+    /// it since.
+    pub(crate) fn keep(&self, length: Arc<Length>) {
         let _ = self.length.set(length);
     }
 
     pub(crate) fn redeclare_length(&self, size: u64) {
         if let Some(length) = self.length() {
-            *length.alone() = size;
+            length.alone().declare(size);
         }
     }
 

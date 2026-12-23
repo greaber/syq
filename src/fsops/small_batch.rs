@@ -1434,7 +1434,7 @@ impl FsOps {
         let length = self.guarded_length(file, None)?;
         let mut declared = length.as_ref().map(|length| length.alone());
         if let Some(declared) = &mut declared {
-            **declared = patch.len;
+            declared.declare(patch.len);
         }
         if self.whole_unit_writes && patch.reuse.last().is_some_and(Option::is_none) {
             // It carries the new end of the file.
@@ -1451,7 +1451,9 @@ impl FsOps {
         writing.bytes(written);
         drop(writing);
         check_written_file(&target.root, Some(dev), file, &target.label)?;
-        let current = self.finish_update_length(target, file, file.metadata()?, patch.len)?;
+        // It wrote the new end, or reused it from a file that ends there.
+        let current =
+            self.finish_update_length(target, file, file.metadata()?, patch.len, Some(patch.len))?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
         if patch.condition != TargetCondition::Any
             || target.root.link_counts_trusted_on(current.dev(), file)
