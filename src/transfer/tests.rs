@@ -5416,6 +5416,75 @@ fn dry_run_compares_small_files_in_groups_that_only_hash() {
     }
 }
 
+/// When a connection fails while groups are in flight, the previews already
+/// reported stand, and the other files are compared again on the next one.
+#[test]
+fn a_preview_interrupted_between_groups_reports_each_file_once() {
+    for source_fails in [false, true] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        // Two files fill a group.
+        for n in 0..6 {
+            let mut job = pipeline_job(format!("file-{n}").as_bytes(), 2 << 20);
+            job.dst_entry = Some(job.entry.to_entry());
+            sched.push_file(job);
+        }
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        worker.fast_batch_files = 128;
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.dry_run = true;
+        opts.checksum = true;
+        opts.dst_remote = true;
+        worker.progress.files_total.store(6, Relaxed);
+        worker.progress.bytes_total.store(12 << 20, Relaxed);
+        // Every second file differs. A failing side answers one group.
+        let side = |source: bool, fails: bool| -> Box<dyn Conn> {
+            let mut groups = 0;
+            Box::new(AnsweringConn {
+                answer: move |request| {
+                    let Request::FileHashBatch(files) = request else {
+                        panic!("a dry run asked for {request:?}");
+                    };
+                    assert_eq!(files.len(), 2);
+                    groups += 1;
+                    if fails && groups > 1 {
+                        // Not a reply to this request: the connection is lost.
+                        return Response::Ok;
+                    }
+                    let hash = |file: &HashedFile| {
+                        let odd = file.path.last().unwrap() % 2 == 1;
+                        (2 << 20, [u8::from(source && odd); 32])
+                    };
+                    Response::FileHashBatch(files.iter().map(|file| Ok(hash(file))).collect())
+                },
+                replies: Default::default(),
+            })
+        };
+        worker.src = side(true, source_fails);
+        worker.dst = side(false, !source_fails);
+        assert!(worker.process_item(sched.next()).is_err());
+        // Which two files shared the answered group depends on the queue.
+        let reported = |worker: &Worker| {
+            let progress = &worker.progress;
+            progress.files_unchanged.load(Relaxed) + progress.files_done.load(Relaxed)
+        };
+        assert_eq!(reported(&worker), 2);
+        assert!(!sched.finished());
+
+        worker.src = side(true, false);
+        worker.dst = side(false, false);
+        loop {
+            match sched.next() {
+                Item::Exit => break,
+                item => worker.process_item(item).unwrap(),
+            }
+        }
+        assert_eq!(worker.progress.files_unchanged.load(Relaxed), 3);
+        assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+        assert_eq!(worker.progress.errors.load(Relaxed), 0);
+    }
+}
+
 #[test]
 fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
     for failure in ["none", "error", "disconnect", "regression", "oversize"] {
