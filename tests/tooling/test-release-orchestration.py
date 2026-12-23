@@ -169,14 +169,6 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertLess(zstd, publish.index("scripts/smoke-release-installer.py"))
         self.assertIn("apt-get install --yes --no-install-recommends zstd", publish)
 
-    def test_repository_checks_covers_every_linux_ignored_test(self):
-        spec = importlib.util.spec_from_file_location(
-            "rust_test_timeouts", ROOT / "tests/tooling/test-rust-test-timeouts.py",
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        module.assert_repository_checks_covers_linux_ignored_tests(self, ROOT)
-
     def test_workflow_caches_use_master_only_saves_and_aligned_keys(self):
         import re
 
@@ -186,7 +178,7 @@ class WorkflowTextTests(unittest.TestCase):
         focused = (ROOT / ".github/workflows/focused-check.yml").read_text()
 
         def split_steps(job_text):
-            return re.split(r"\n      - (?=(?:name|uses|run|id):)", job_text)[1:]
+            return re.split(r"\n      - (?=(?:name|uses|run|id|if):)", job_text)[1:]
 
         def step_if(step_text):
             match = re.search(r"^[ \t]*if:[ \t]*(>-)?[ \t]*([^\n]*)$", step_text, re.M)
@@ -208,6 +200,84 @@ class WorkflowTextTests(unittest.TestCase):
             match = re.search(r"^[ \t]*id:[ \t]*(\S+)", step_text, re.M)
             return match.group(1) if match else ""
 
+        def split_top_level(expr, op):
+            parts = []
+            depth = 0
+            in_quote = False
+            start = 0
+            index = 0
+            while index < len(expr):
+                ch = expr[index]
+                if in_quote:
+                    if ch == "'" and index + 1 < len(expr) and expr[index + 1] == "'":
+                        index += 2
+                        continue
+                    if ch == "'":
+                        in_quote = False
+                elif ch == "'":
+                    in_quote = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                elif depth == 0 and expr.startswith(op, index):
+                    parts.append(expr[start:index].strip())
+                    index += len(op)
+                    start = index
+                    continue
+                index += 1
+            parts.append(expr[start:].strip())
+            return parts
+
+        def strip_outer_parens(expr):
+            expr = expr.strip()
+            if expr.startswith("${{") and expr.endswith("}}"):
+                expr = expr[3:-2].strip()
+            while expr.startswith("(") and expr.endswith(")"):
+                depth = 0
+                in_quote = False
+                wraps = True
+                for idx, ch in enumerate(expr):
+                    if in_quote:
+                        if ch == "'":
+                            in_quote = False
+                    elif ch == "'":
+                        in_quote = True
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0 and idx != len(expr) - 1:
+                            wraps = False
+                            break
+                if not wraps:
+                    break
+                expr = expr[1:-1].strip()
+            return expr
+
+        def requires_master(expr, if_by_id, seen=()):
+            expr = strip_outer_parens(expr)
+            if not expr:
+                return False
+            or_branches = split_top_level(expr, "||")
+            if len(or_branches) > 1:
+                return all(requires_master(branch, if_by_id, seen) for branch in or_branches)
+            for term in split_top_level(expr, "&&"):
+                term = strip_outer_parens(term)
+                if term == "github.ref == 'refs/heads/master'":
+                    return True
+                match = re.fullmatch(r"steps\.([a-zA-Z0-9_-]+)\.outcome == 'success'", term)
+                if match and match.group(1) not in seen:
+                    pid = match.group(1)
+                    if requires_master(if_by_id.get(pid, ""), if_by_id, (*seen, pid)):
+                        return True
+                if term != expr and requires_master(term, if_by_id, seen):
+                    return True
+            return False
+
+        self.assertFalse(requires_master("github.ref == 'refs/heads/master' || true", {}))
+        self.assertFalse(requires_master("(github.ref == 'refs/heads/master' || always()) && foo", {}))
+
         # Task branches must never save caches: forbid combined actions/cache@ and
         # require every actions/cache/save@ step to be gated on refs/heads/master
         # directly or via a prerequisite step gated on refs/heads/master.
@@ -224,14 +294,8 @@ class WorkflowTextTests(unittest.TestCase):
                     if "uses: actions/cache/save@" not in step:
                         continue
                     checked_saves += 1
-                    cond = step_if(step)
-                    gated = "github.ref == 'refs/heads/master'" in cond
-                    if not gated:
-                        prereqs = re.findall(r"steps\.([a-zA-Z0-9_-]+)\.outcome == 'success'", cond)
-                        gated = any("github.ref == 'refs/heads/master'" in if_by_id.get(pid, "")
-                                    for pid in prereqs)
                     self.assertTrue(
-                        gated,
+                        requires_master(step_if(step), if_by_id),
                         f"{name} has actions/cache/save without master-only gating:\n{step}",
                     )
             self.assertEqual(checked_saves, text.count("uses: actions/cache/save@"), name)
