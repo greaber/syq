@@ -9,7 +9,7 @@
 //! that comes from another address, the old one has some time then to go on.
 //!
 //! And where many share a slow path, some hear nothing for minutes while the others
-//! move on. So nothing may be heard on those either. Only those from the same
+//! move on. So none of those may move anything either. Only those from the same
 //! address count that were there before: any other may take another path.
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::{
@@ -78,8 +78,8 @@ struct Known {
     /// The open ones, by number.
     open: BTreeMap<u64, Line>,
     number: u64,
-    /// The last one that was made, unless another could not be made since.
-    made: Option<Made>,
+    /// From which address the last one was made, and when.
+    made: Option<(Option<IpAddr>, Instant)>,
     /// When one was last begun only to see if that works.
     tried: Option<Instant>,
     /// By this end's address: those made before the first time are dead if nothing
@@ -90,14 +90,9 @@ struct Known {
 struct Line {
     from: Option<IpAddr>,
     made: Instant,
+    /// When something was last heard, and when that was because it moves something.
     heard: Instant,
-}
-#[derive(Clone, Copy, Debug)]
-struct Made {
-    from: Option<IpAddr>,
-    at: Instant,
-    /// Since when each could be made.
-    since: Instant,
+    moved: Instant,
 }
 impl Lines {
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
@@ -105,15 +100,6 @@ impl Lines {
         self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
-impl Known {
-    fn made(&mut self, from: Option<IpAddr>, look: Duration) {
-        let at = Instant::now();
-        let lately = self.made.filter(|made| at - made.at < 3 * look);
-        let since = lately.map_or(at, |made| made.since);
-        self.made = Some(Made { from, at, since });
-    }
-}
-
 /// Makes a new connection to the service, and drops it. Returns this end's address if
 /// it could be made.
 pub(super) type Another =
@@ -124,9 +110,9 @@ pub(super) type Another =
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Told {
     /// How long ago the other end sent the last packet, be it only to confirm
-    /// something or to answer the question for a sign of life. That is now if it
-    /// owes nothing.
-    Packet(Duration),
+    /// something or to answer the question for a sign of life, and whether something
+    /// is on its way there. If it owes no answer, that is as good as a packet now.
+    Packet(Duration, bool),
     /// How many bytes the other end has not confirmed. While there are none, nobody
     /// knows whether that is there.
     Unconfirmed(u64),
@@ -160,7 +146,8 @@ impl Tell for TokioIo<TcpStream> {
             // What was sent again, and questions, without an answer so far. There
             // are none while a service just does not read.
             let owed = info.tcpi_retransmits > 0 || info.tcpi_probes > 0;
-            Told::Packet(Duration::from_millis(if owed { ago.into() } else { 0 }))
+            let ago = Duration::from_millis(if owed { ago.into() } else { 0 });
+            Told::Packet(ago, info.tcpi_unacked > 0)
         })
     }
     #[cfg(target_os = "macos")]
@@ -190,8 +177,13 @@ pub(super) struct Listening<S> {
     heard: (Instant, Instant),
     /// Grows with every read, and with every byte written.
     moved: u64,
-    /// How much of that was confirmed at the last look, where the system tells that.
-    confirmed: u64,
+    /// What that was at the last look, less what was not confirmed, if the system
+    /// tells that.
+    moved_then: u64,
+    /// When the path was last known to work, when it did so again after it had not,
+    /// and for how long it had not.
+    worked: Instant,
+    works_again: (Instant, Duration),
 }
 impl<S: Tell> Listening<S> {
     /// `stream` has just been connected.
@@ -201,10 +193,11 @@ impl<S: Tell> Listening<S> {
             from,
             made: now,
             heard: now,
+            moved: now,
         };
         let number = {
             let mut known = lines.known();
-            known.made(from, lines.look);
+            known.made = Some((from, now));
             known.number += 1;
             let number = known.number;
             known.open.insert(number, line);
@@ -219,7 +212,9 @@ impl<S: Tell> Listening<S> {
             looked: now,
             heard: (now, now),
             moved: 0,
-            confirmed: 0,
+            moved_then: 0,
+            worked: now,
+            works_again: (now, Duration::ZERO),
         }
     }
     /// Look at the connection now and then while it waits for the other end.
@@ -237,22 +232,27 @@ impl<S: Tell> Listening<S> {
     fn is_dead(&mut self, now: Instant) -> bool {
         let look = self.lines.look;
         let looked = std::mem::replace(&mut self.looked, now);
-        let told = match self.stream.tell() {
-            Told::Packet(ago) => {
+        let told = self.stream.tell();
+        let unconfirmed = match told {
+            Told::Unconfirmed(bytes) => bytes,
+            _ => 0,
+        };
+        let moved = self.moved.saturating_sub(unconfirmed);
+        let more = moved > self.moved_then;
+        self.moved_then = moved.max(self.moved_then);
+        let (known_now, moves) = match told {
+            Told::Packet(ago, sends) => {
                 let then = now.checked_sub(ago).unwrap_or(self.heard.0);
                 self.heard = (then, then);
-                true
+                (true, more || sends)
             }
-            Told::Unconfirmed(bytes) => {
-                let confirmed = self.moved.saturating_sub(bytes);
-                let more = confirmed > self.confirmed;
+            Told::Unconfirmed(_) => {
                 if more {
-                    self.confirmed = confirmed;
                     self.heard = (looked, now);
                 }
-                more || bytes > 0
+                (more || unconfirmed > 0, more)
             }
-            Told::Nothing => false,
+            Told::Nothing => (false, false),
         };
         let (earliest, latest) = self.heard;
         let ago = |then: Instant| now.saturating_duration_since(then);
@@ -261,31 +261,41 @@ impl<S: Tell> Listening<S> {
             return false;
         };
         line.heard = latest;
+        if moves {
+            line.moved = latest;
+        }
         let (from, made) = (line.from, line.made);
-        if !told {
+        if !known_now {
             let dead = known.dead.get(&from);
             return dead.is_some_and(|(before, since)| made <= *before && latest < *since);
         }
-        // Those made at about the same time as this one was last heard were there. The
-        // path worked when something was last heard on any of them.
+        // Those made at about the same time as this one was last heard were there.
         let before = earliest + look / AT_ONCE;
-        let there = |line: &&Line| line.from == from && line.made <= before;
-        let heard = known.open.values().filter(there).map(|line| line.heard);
-        let worked = heard.max().unwrap_or(latest);
+        let (mut worked, mut moved) = (latest, latest);
+        for line in known.open.values() {
+            if line.from == from && line.made <= before {
+                (worked, moved) = (worked.max(line.heard), moved.max(line.moved));
+            }
+        }
+        // A new one shows that the path works, too.
+        let works = |(new, at): (_, Instant)| if new == from { at } else { worked };
+        let worked = worked.max(known.made.map_or(worked, works));
+        if worked - self.worked > 3 * look {
+            self.works_again = (worked, worked - self.worked);
+        }
+        self.worked = worked.max(self.worked);
         // An answer to the question for a sign of life may take a moment. If nobody
         // has waited for anything for some time, what came meanwhile is read first.
-        if ago(worked) < 2 * look || ago(looked) > 2 * look {
+        let lately = 2 * look;
+        if ago(latest) < lately || ago(moved) < lately || ago(looked) > lately {
             return false;
         }
-        let made = known.made;
-        let made = made.filter(|made| made.at > before && ago(made.at) < 3 * look);
-        let had_time = made.is_some_and(|made| {
-            let works = made.since.max(worked);
-            made.from != from || ago(works) >= (works - worked).min(LONGEST_PAUSE * look) + look
-        });
-        // Another one may have been heard a look later than this one.
+        let (again, away) = self.works_again;
+        let had_time = ago(again) >= away.min(LONGEST_PAUSE * look) + look;
+        let new = |(new, at)| at > before && ago(at) < 3 * look && (new != from || had_time);
         let silence = SILENCE * look;
-        if had_time && ago(latest) >= silence && ago(worked) >= silence - look {
+        // Another one may have been heard a look later than this one.
+        if known.made.is_some_and(new) && ago(latest) >= silence && ago(moved) >= silence - look {
             // The others may have been looked at later.
             let since = latest + 2 * look;
             let dead = known.dead.entry(from).or_insert((before, since));
@@ -297,11 +307,8 @@ impl<S: Tell> Listening<S> {
             drop(known);
             let (lines, another) = (self.lines.clone(), (self.another)());
             tokio::spawn(async move {
-                let another = tokio::time::timeout(look, another).await;
-                let mut known = lines.known();
-                match another {
-                    Ok(from @ Some(_)) => known.made(from, look),
-                    _ => known.made = known.made.filter(|made| made.at > now),
+                if let Ok(from @ Some(_)) = tokio::time::timeout(look, another).await {
+                    lines.known().made = Some((from, Instant::now()));
                 }
             });
         }

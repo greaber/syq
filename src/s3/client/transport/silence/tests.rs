@@ -24,6 +24,8 @@ struct State {
     heard: Instant,
     unconfirmed: u64,
     answered: bool,
+    /// Whether something is on its way to the other end.
+    sends: bool,
 }
 impl Fake {
     fn new(system: System) -> Self {
@@ -34,6 +36,7 @@ impl Fake {
             heard: Instant::now(),
             unconfirmed: 0,
             answered: false,
+            sends: true,
         })))
     }
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -85,7 +88,7 @@ impl Tell for Fake {
     fn tell(&self) -> Told {
         let state = self.state();
         match state.system {
-            System::Packets => Told::Packet(state.heard.elapsed()),
+            System::Packets => Told::Packet(state.heard.elapsed(), state.sends),
             _ => Told::Unconfirmed(state.unconfirmed),
         }
     }
@@ -255,15 +258,18 @@ async fn connections_wait_for_the_network() {
 async fn only_connections_from_before_show_that_the_path_works() {
     let seconds = Duration::from_secs;
     for system in [System::Packets, System::Confirmations] {
-        // When the other one is made, from which address, and whether it counts.
-        for (made, from, counts) in [
-            (seconds(0), 1, true),
+        // When the other one is made, from which address, whether it moves something,
+        // and whether it counts.
+        for (made, from, sends, counts) in [
+            (seconds(0), 1, true, true),
             // Those that are made at once may take a moment.
-            (seconds(2), 1, true),
-            (seconds(0), 2, false),
+            (seconds(2), 1, true, true),
+            (seconds(0), 2, true, false),
             // Such as after a change of networks, before the next look.
-            (seconds(5), 1, false),
-            (seconds(30), 1, false),
+            (seconds(5), 1, true, false),
+            (seconds(30), 1, true, false),
+            // That it is there says nothing about how crowded the path is.
+            (seconds(0), 1, false, false),
         ] {
             let (service, stream) = (Service::new(), Fake::new(system));
             let connection = service.connect(&stream);
@@ -272,7 +278,7 @@ async fn only_connections_from_before_show_that_the_path_works() {
                 async move {
                     sleep(made).await;
                     let other = Fake::new(System::Packets);
-                    other.state().from = from;
+                    (other.state().from, other.state().sends) = (from, sends);
                     let connection = service.connect(&other);
                     let ends = until_it_ends(connection, false);
                     tokio::join!(ends, hears(&other, LONG)).0
@@ -283,7 +289,7 @@ async fn only_connections_from_before_show_that_the_path_works() {
             let ended = ended.checked_sub(expected);
             let later = MINUTE - 2 * LOOK..=MINUTE + 3 * LOOK;
             let in_time = ended.is_some_and(|ended| later.contains(&ended));
-            assert!(in_time, "{system:?} {made:?} {from}: {ended:?}");
+            assert!(in_time, "{system:?} {made:?} {from} {sends}: {ended:?}");
             other.abort();
         }
     }
@@ -371,7 +377,7 @@ async fn linux_tells_since_when_nothing_was_heard() {
         return;
     }
     let owed = |stream: &TokioIo<TcpStream>| match stream.tell() {
-        Told::Packet(ago) => ago,
+        Told::Packet(ago, _) => ago,
         told => panic!("{told:?}"),
     };
     for waits in [false, true] {
