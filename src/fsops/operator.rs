@@ -656,8 +656,9 @@ impl<'a> DirectoryAncestry<'a> {
 
     /// Look up `sources`, each a directory or the parent of an exact file, and
     /// the destinations they are to be compared with, several at a time where
-    /// that takes a while. What fails, or needs wider access, is left to
-    /// `check`.
+    /// that takes a while. A destination that fails, or needs wider access, is
+    /// left to `check`. That a source's ancestors could not be searched stays,
+    /// and is reported so.
     pub(super) fn look_up<'s>(
         &mut self,
         sources: Vec<(File, bool)>,
