@@ -11,14 +11,14 @@ skill holds the commands and their details.
 ## Dispatching suites
 
 An ordinary PR push refreshes the `dispatched-checks` status. It does not
-launch the slow suites. Dispatch one that applies when the first review
-starts, so that its result arrives while reviewers work. Before merging,
+launch the slow suites. Dispatch each one that applies when the first review
+starts, so that the results arrive while reviewers work. Before merging,
 recheck the gate at the reviewed head and report any pending suites. Do not
 wait for them or set a watcher for them. This does not apply to retries of a
 known failure, explicit requests to wait, or release certification.
 
 ```bash
-gh workflow run ci.yml --ref <task-branch> -f suites=rust
+gh workflow run ci.yml --ref <task-branch> -f suites='rust real-ssh'
 ```
 
 `suites` takes the names listed in `SUITES` in `scripts/ci-scope.py`. Runs
@@ -40,7 +40,7 @@ Two suites cover behavior Rust unit/local tests cannot reach. Both run in
 Docker and can run locally or in CI (`suites='real-ssh s3'`):
 
 ```bash
-scripts/test-real-ssh.py          # use --case <name> while iterating
+scripts/test-real-ssh.py          # use --case <name> for one scenario
 scripts/test-s3.py                # disposable local S3 (~1 min after build)
 ```
 
