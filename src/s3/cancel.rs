@@ -40,8 +40,9 @@ pub(super) const ABORT_GRACE: Duration = Duration::from_secs(5);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(25);
 
 tokio::task_local! {
-    /// Present while the current task aborts a multipart upload.
-    static ABORTING: ();
+    /// Present while the current task begins or aborts a multipart upload, and
+    /// true if it aborts one.
+    static ABORTING: bool;
 }
 
 /// Abort multipart upload `id` of `key`. Cancellation ends all other requests
@@ -58,12 +59,20 @@ pub(super) fn abort_upload(
         .key(key)
         .upload_id(id)
         .send();
-    ABORTING.scope((), abort)
+    ABORTING.scope(true, abort)
+}
+
+/// Let `request` go on for `ABORT_GRACE` after cancellation if it is under way
+/// then: it creates something at the service that only its answer names.
+pub(super) fn to_its_end<F: Future>(request: F) -> impl Future<Output = F::Output> {
+    ABORTING.scope(false, request)
 }
 
 /// How long the current task's request may go on after cancellation, if at all.
-fn grace() -> Option<Duration> {
-    ABORTING.try_with(|()| ABORT_GRACE).ok()
+/// It is `under_way` if it was sent before that.
+fn grace(under_way: bool) -> Option<Duration> {
+    let aborting = ABORTING.try_with(|aborting| *aborting).ok()?;
+    (aborting || under_way).then_some(ABORT_GRACE)
 }
 
 #[derive(Debug, Default)]
@@ -132,7 +141,8 @@ impl Cancellation {
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
     ) -> HttpConnectorFuture {
         let request = send(request);
-        let mut stop: Stop = Box::pin(self.clone().stopped(grace()));
+        let under_way = self.state.lock().unwrap().cancelled.is_none();
+        let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
         HttpConnectorFuture::new(async move {
             let header_wait = async {
                 match header_timeout {
@@ -219,7 +229,9 @@ pub(in crate::s3) struct Sleep(pub Arc<Cancellation>);
 impl aws_sdk_s3::config::AsyncSleep for Sleep {
     fn sleep(&self, duration: Duration) -> aws_sdk_s3::config::Sleep {
         let loads_credentials = duration > LONGEST_BACKOFF;
-        let grace = loads_credentials.then_some(ABORT_GRACE).or_else(grace);
+        let grace = loads_credentials
+            .then_some(ABORT_GRACE)
+            .or_else(|| grace(false));
         let stopped = self.0.clone().stopped(grace);
         let sleep = super::tuning::back_off(duration);
         aws_sdk_s3::config::Sleep::new(async move {

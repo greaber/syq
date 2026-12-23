@@ -62,19 +62,30 @@ impl Prune<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(in crate::s3) struct Page {
     pub entries: Vec<Entry>,
     pub prefixes: Vec<String>,
     pub next: Option<String>,
     /// Whether the response said that the listing ends here: it was not
-    /// truncated and gave no continuation token. A response that leaves out
-    /// whether it was truncated ends the listing too (`next` is `None`), but
-    /// is not complete.
+    /// truncated and gave no continuation token. A page that leaves out
+    /// whether it was truncated is an error, unless a lookup asks for what it
+    /// shows ([`Self::shown`]). It is not complete then, and `next` is `None`.
     pub complete: bool,
 }
 
 impl Page {
+    /// The page that a request gave, also if it does not say whether the
+    /// listing goes on. Only for a lookup that takes no key to be absent
+    /// unless the page is `complete`, and asks about the others.
+    pub fn shown(page: Result<Self>) -> Result<Self> {
+        page.or_else(
+            |error| match error.downcast::<super::InvalidPagination>()? {
+                super::InvalidPagination(_, Some(page)) => Ok(page),
+                error => Err(error.into()),
+            },
+        )
+    }
     /// Fail unless the response said whether the listing goes on: it gave
     /// the token of the next page, or said that this page is the last. A
     /// service that leaves out whether a page was truncated or sends an

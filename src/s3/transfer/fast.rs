@@ -297,7 +297,7 @@ impl Engine {
         self.tuning.usual_parts();
         for (i, size) in sizes.enumerate() {
             let part = self.part_size(size);
-            if size > part && !self.options.route.between_buckets() {
+            if size > part && !self.options.route.is_server_copy() {
                 divided = (divided.0 + 1, divided.1.saturating_add(size));
                 requests += size.div_ceil(part);
             } else {
@@ -354,11 +354,12 @@ impl Engine {
         // wait for the endpoint, not where it is nearby.
         let more_objects = !single_request
             && !tiny
-            && !self.tuning.local()
+            && !self.nearby()
             && match route {
                 Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
                 Route::Download => true,
-                Route::ServerCopy { .. } | Route::Relay { .. } => false,
+                Route::Relay { .. } => self.tuning.relay_room,
+                Route::ServerCopy { .. } => false,
             }
             && tuning::small_object_capacity_reserving(0, reserve)
                 .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);
@@ -554,6 +555,12 @@ impl Engine {
         }
     }
 
+    /// Whether the endpoint is nearby, or both are.
+    fn nearby(&self) -> bool {
+        let source = self.source.as_ref();
+        self.tuning.local() && source.is_none_or(|source| source.tuning.local())
+    }
+
     pub(super) fn part_size(&self, size: u64) -> u64 {
         let seed = if !self.options.automatic_part_size {
             self.options.part_size
@@ -561,15 +568,25 @@ impl Engine {
             match self.options.route {
                 // No payload buffer: larger parts reduce provider round trips.
                 Route::ServerCopy { .. } => 256 * 1024 * 1024,
-                // Each part passes through memory on its way.
-                Route::Relay { .. } => 16 * 1024 * 1024,
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
                 // Nearby, no connection's rate is limited: more would only cost
                 // more to open.
-                Route::Upload if size > tuning::UPLOAD_PART && !self.tuning.local() => {
+                Route::Upload if size > tuning::UPLOAD_PART && !self.nearby() => {
                     self.tuning.upload_part()
                 }
-                Route::Upload => tuning::UPLOAD_PART,
+                Route::Relay { .. } if size > tuning::UPLOAD_PART && !self.nearby() => {
+                    let part = self.tuning.upload_part();
+                    // Smaller ones only take longer if memory has room for all
+                    // that may be in flight anyway.
+                    let fits = cross_copy::BUFFER_BYTES / tuning::UPLOAD_PART;
+                    let most = self.part_workers().min(self.tuning.request_capacity());
+                    if most as u64 > fits {
+                        part.min(tuning::RELAY_PART)
+                    } else {
+                        part
+                    }
+                }
+                Route::Upload | Route::Relay { .. } => tuning::UPLOAD_PART,
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
@@ -652,10 +669,9 @@ impl Engine {
             self.options.concurrency
         } else {
             match self.options.route {
-                // Every part still acquires a permit from the shared budget.
-                Route::ServerCopy { .. } => self.tuning.request_capacity(),
-                // The relay's buffer budget bounds the parts in memory.
-                Route::Relay { .. } => 32,
+                // Every part still acquires a permit from the shared budget. The
+                // relay's buffer budget bounds its parts in memory as well.
+                Route::ServerCopy { .. } | Route::Relay { .. } => self.tuning.request_capacity(),
                 Route::Download if self.tuning.local() => LOCAL_WORKERS,
                 // Counts measured there; they do not grow for a lone object.
                 Route::Upload if self.tuning.tigris() => 32,
@@ -665,6 +681,17 @@ impl Engine {
             }
         };
         self.cap_part_workers(workers)
+    }
+
+    /// How many parts of an object are copied between services at a time. Each
+    /// takes a request at both, largely one after the other.
+    pub(super) fn relay_workers(&self) -> usize {
+        let workers = self.part_workers();
+        if self.options.automatic_concurrency {
+            self.cap_part_workers(2 * workers)
+        } else {
+            workers
+        }
     }
 
     fn cap_part_workers(&self, workers: usize) -> usize {
