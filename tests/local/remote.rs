@@ -2221,6 +2221,7 @@ fn a_growing_copy_leaves_no_login_running_when_it_exits() {
         .stderr(Stdio::piped())
         .start()
         .unwrap();
+    keep_reading(&mut child);
     wait_for(
         "the small files to arrive over the shared login",
         std::time::Duration::from_secs(60),
@@ -2316,6 +2317,7 @@ pub(super) fn copy_with_the_first_worker_held(
             .env("SYQ_TEST_PLANNED_BATCH_CONTINUE_FILE", &planning);
     }
     let mut child = command.start().unwrap();
+    keep_reading(&mut child);
     let mut wait_until = |what: &str, condition: &dyn Fn() -> bool| {
         let started = std::time::Instant::now();
         while !condition() {
@@ -3128,6 +3130,7 @@ fn a_forced_server_command_is_answered_without_the_hello_in_its_arguments() {
             .stderr(Stdio::piped())
             .start()
             .unwrap();
+        keep_reading(&mut child);
         wait_for(
             "a copy through a forced command",
             std::time::Duration::from_secs(20),
@@ -3178,6 +3181,7 @@ fn small_ssh_updates_share_the_login_but_keep_their_workers() {
             .stderr(Stdio::piped())
             .start()
             .unwrap();
+        keep_reading(&mut child);
         wait_for(
             "the four update workers",
             std::time::Duration::from_secs(30),
@@ -3236,6 +3240,7 @@ fn short_ssh_updates_start_at_most_one_worker_per_file() {
             .stderr(Stdio::piped())
             .start()
             .unwrap();
+        keep_reading(&mut child);
         wait_for(
             "the short update workers",
             std::time::Duration::from_secs(30),
@@ -3358,6 +3363,7 @@ fn shared_ssh_resume_keeps_the_third_comparison_range() {
         .stderr(Stdio::piped())
         .start()
         .unwrap();
+    keep_reading(&mut child);
     wait_for(
         "the third worker",
         std::time::Duration::from_secs(30),
@@ -3417,6 +3423,7 @@ exec "$FAKE_SSH" "$@"
         .stdout(Stdio::piped())
         .start()
         .unwrap();
+    keep_reading(&mut child);
     // Let syq handle the refusal before the transfer can finish and
     // cancel the connection attempt while the fake SSH is exiting.
     let notice = "continuing on the existing connection";
