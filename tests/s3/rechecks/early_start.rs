@@ -254,12 +254,13 @@ fn modes(store: &Store, name: &str, args: &[&str]) -> (Output, Vec<u32>) {
     std::thread::scope(|scope| {
         let copy = scope.spawn(|| store.run(args));
         let mut seen = std::collections::BTreeSet::new();
+        let look = || std::fs::metadata(&directory).ok();
         while !copy.is_finished() {
-            if let Ok(found) = std::fs::metadata(&directory) {
-                seen.insert(found.permissions().mode() & 0o777);
-            }
+            seen.extend(look().map(|found| found.mode() & 0o777));
             thread::sleep(Duration::from_micros(200));
         }
+        // On a busy machine, the copy can end before this thread runs.
+        seen.extend(look().map(|found| found.mode() & 0o777));
         (copy.join().unwrap(), seen.into_iter().collect())
     })
 }

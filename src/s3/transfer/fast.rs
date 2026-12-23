@@ -12,7 +12,7 @@ pub(super) const MULTIPART_OBJECTS: usize = 32;
 /// object sends no parts while it is started or completed.
 pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
-/// small objects on a near endpoint, unless `far_start` applies.
+/// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 /// The bytes that a new connection usually sends in its first round trip.
 const FIRST_TRIP: u64 = 14_600;
@@ -457,10 +457,13 @@ impl Engine {
             }
             capacity.min(requests)
         };
-        let far = self.far_start(&mix);
-        let (initial, gradual) = far
-            .unwrap_or_else(|| self.initial_requests(tiny, small_upload, single_request, capacity));
-        let initial = if more_objects && far.is_none() {
+        let medium = self.medium_from_afar(&mix);
+        let (initial, gradual) = match medium {
+            // Doubling so many would be too much at once for some paths.
+            true => (tuning::FAR_REQUESTS, true),
+            false => self.initial_requests(tiny, small_upload, single_request, capacity),
+        };
+        let initial = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
             // more for each part that the others can be divided into, the
             // short last ones included.
@@ -612,15 +615,14 @@ impl Engine {
         Ok(Some(self.unless_cancelled(TURNS.acquire()).await??))
     }
 
-    /// How a download from a far endpoint starts (see `initial_requests`), unless
-    /// its objects are small. Doubling so many requests is too much at once for
-    /// some paths. But each step waits for the requests under way, and those of
-    /// larger objects take so long that smaller steps would take too many.
-    fn far_start(&self, mix: &Mix) -> Option<(usize, bool)> {
-        let far = self.options.route == Route::Download && !mix.tiny() && self.tuning.far();
-        let gradual = mix.bytes / mix.count <= tuning::DOWNLOAD_PART;
-        (far && tuning::part_room() >= tuning::FAR_REQUESTS)
-            .then_some((tuning::FAR_REQUESTS, gradual))
+    /// Whether this is a download from a far endpoint, mostly of objects of a few
+    /// megabytes that take one request each, and there is room for `FAR_REQUESTS`.
+    fn medium_from_afar(&self, mix: &Mix) -> bool {
+        self.options.route == Route::Download
+            && !mix.tiny()
+            && mix.divided.1 <= mix.bytes / 2
+            && self.tuning.far()
+            && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
     /// Requests in flight when a batch starts, and whether they grow from

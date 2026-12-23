@@ -657,39 +657,45 @@ fn relay_engine(memory: u64, extra: &[&str]) -> Engine {
     engine
 }
 
-/// The requests that a download from far away starts with if this machine has room
-/// for them, instead of the `usual` ones.
-fn far_start(usual: usize) -> usize {
-    crate::raise_nofile();
+/// The requests that a download of files of a few megabytes starts with from far away
+/// if this machine has room for them, and whether it has.
+fn from_afar(usual: usize) -> (usize, bool) {
     match tuning::part_room() >= 96 {
-        true => 96,
-        false => usual,
+        true => (96, true),
+        false => (usual, false),
     }
 }
 
-/// Files of a few megabytes add requests in small steps, and larger ones, which take
-/// longer, double them. A few of the others in the batch do not matter.
+/// A download from far away starts with more requests, and adds some at a time, if
+/// most of it is in files of a few megabytes. A few larger ones do not matter.
 #[test]
-fn distant_downloads_start_alike_and_grow_by_the_time_their_requests_take() {
+fn distant_downloads_of_medium_files_start_with_more_requests() {
+    crate::raise_nofile();
     const MIB: u64 = 1 << 20;
-    let few = |size, count, other| std::iter::repeat_n(size, count).chain([other]);
-    for (sizes, usual, gradual) in [
-        (few(MIB, 900, MIB), 32, true),
-        (few(8 * MIB, 900, 8 * MIB), 32, true),
-        (few(MIB, 900, 9 * MIB), 35, true),
-        (few(3 * MIB, 900, 1 << 30), 64, true),
-        (few(17 * MIB, 100, MIB), 64, false),
-        (few(1 << 30, 3, 1 << 30), 64, false),
+    // Where few files can be open, those in parts count like others.
+    let roomy = tuning::small_object_capacity(0).unwrap() >= PARTS_IN_PROGRESS;
+    let few_parts = if roomy { 35 } else { 64 };
+    for (count, size, other, usual, medium) in [
+        (900, MIB, MIB, 32, true),
+        (900, 8 * MIB, 8 * MIB, 32, true),
+        (900, MIB, 9 * MIB, few_parts, true),
+        (900, 3 * MIB, 1 << 30, 64, true),
+        (900, MIB, 1 << 30, 64, false),
+        (100, 17 * MIB, MIB, 64, false),
+        (3, 1 << 30, 1 << 30, 64, false),
     ] {
-        for (ms, far) in [(10, false), (100, true)] {
+        for ms in [10, 100] {
             let engine = planning_engine(&[]);
             engine.tuning.observe_control(Duration::from_millis(ms));
-            let start = if far { far_start(usual) } else { usual };
-            engine.object_workers(sizes.clone()).unwrap();
-            let case = format!("{ms} ms {:?}", sizes.clone().last());
-            assert_eq!(engine.tuning.request_limit(), start, "{case}");
-            let gradual = gradual && start != usual;
-            assert_eq!(engine.tuning.requests.gradual(), gradual, "{case}");
+            let sizes = std::iter::repeat_n(size, count).chain([other]);
+            engine.object_workers(sizes).unwrap();
+            let start = match medium && ms == 100 {
+                true => from_afar(usual),
+                false => (usual, false),
+            };
+            let requests = &engine.tuning.requests;
+            let found = (requests.limit(), requests.gradual());
+            assert_eq!(found, start, "{count} × {size} and {other}, {ms} ms");
         }
     }
 }
@@ -703,8 +709,8 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     let example = "https://storage.example";
     let tigris = "https://t3.storage.dev";
     // Part size and parts per object for 32 GiB objects; requests in flight
-    // when 512 small ones start (`None`: as many as the batch's memory and
-    // descriptors allow).
+    // when a batch of such objects starts, and when 512 small ones start
+    // (`None`: as many as the batch's memory and descriptors allow).
     for (route, endpoint, ms, parts, small) in [
         ("upload", example, LOCAL, (16 * MIB, 64), Some(64)),
         ("upload", example, FAR, (16 * MIB, 64), None),
@@ -746,9 +752,7 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
                     (parts.0, workers),
                     "{count} × {case}"
                 );
-                let far = (route, ms) == ("download", FAR);
-                let start = fixed.unwrap_or(if far { far_start(64) } else { 64 });
-                assert_eq!(engine.tuning.request_limit(), start, "{case}");
+                assert_eq!(engine.tuning.request_limit(), fixed.unwrap_or(64), "{case}");
             }
             engine.object_workers([1024u64; 512].into_iter()).unwrap();
             let capacity = engine.tuning.request_capacity();
@@ -1333,6 +1337,7 @@ fn files_get_ready_ahead_of_their_requests_only_as_far_as_upload_buffers_hold() 
 
 #[tokio::test]
 async fn whole_object_batches_start_by_distance_and_can_tune_higher() {
+    crate::raise_nofile();
     let initial = crate::s3::tuning::INITIAL_REQUESTS;
     for count in [16, 32, 33, 128, 4096] {
         let engine = planning_engine(&[]);
@@ -1349,8 +1354,8 @@ async fn whole_object_batches_start_by_distance_and_can_tune_higher() {
     }
     for (route, ms, start) in [
         ("download", 10, initial),
-        ("download", 20, far_start(initial)),
-        ("download", 100, far_start(initial)),
+        ("download", 20, from_afar(initial).0),
+        ("download", 100, from_afar(initial).0),
         ("upload", 100, initial),
         ("copy", 100, initial),
     ] {
