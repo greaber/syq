@@ -701,6 +701,7 @@ fn pipeline_worker(
         cached_clone_staging: false,
         fast_batch_files: 1,
         batch_budget: WorkBudget::default(),
+        sharing: None,
         range_budget: None,
         setup_latency: None,
         comparison: Default::default(),
@@ -3027,6 +3028,100 @@ fn same_machine_batches_reach_the_receiver_in_groups_idle_workers_can_take() {
         assert_eq!(groups, expected_groups, "same_host={same_host}");
         assert_eq!(worker.progress.files_done.load(Relaxed), 130);
         sched.complete_fast_batch(batch.len());
+        assert!(sched.finished());
+    }
+}
+
+#[test]
+fn files_that_a_slow_read_leaves_are_copied_once_by_whoever_takes_them() {
+    for peer in [false, true] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        for i in 0..70 {
+            sched.push_file(pipeline_job(format!("file{i}").as_bytes(), 512));
+        }
+        sched.scan_done();
+        assert!(matches!(sched.next(), Item::File(0)));
+        assert_eq!(sched.begin_fast_batch(1, 70), 70);
+        let mut batch = vec![0];
+        batch.extend(sched.take_small(512, 69, u64::MAX));
+        sched.mark_fast(69);
+        let idle = Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &idle, &idle, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.same_host = true;
+        opts.tuning = Default::default();
+        sched.read_in_portions(true);
+        // Every read stops after two files. The first ones are slow.
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let stolen = Arc::new(Mutex::new(Vec::new()));
+        worker.src = Box::new(AnsweringConn {
+            answer: {
+                let (asked, stolen, sched) = (asked.clone(), stolen.clone(), sched.clone());
+                move |request| {
+                    let Request::ReadSmallBatch(reads) = request else {
+                        panic!("unexpected source request {request:?}")
+                    };
+                    let mut asked = asked.lock().unwrap();
+                    asked.push(reads.len());
+                    if asked.len() <= 2 {
+                        std::thread::sleep(sched.read_portion().unwrap());
+                    }
+                    if peer && asked.len() == 5 {
+                        // Another worker takes all that nobody is reading.
+                        while let Some(Item::File(file)) = sched.take(false, None) {
+                            stolen.lock().unwrap().push(file);
+                        }
+                    }
+                    let block = |_| {
+                        let data = vec![0; 512];
+                        Ok(SmallBlock {
+                            source: Some(pipeline_job(b"source", 512).entry.to_entry()),
+                            hash: content_digest(&data),
+                            data,
+                        })
+                    };
+                    Response::SmallBlocks((0..reads.len().min(2)).map(block).collect())
+                }
+            },
+            replies: Default::default(),
+        });
+        let written = Arc::new(Mutex::new(Vec::new()));
+        worker.dst = Box::new(AnsweringConn {
+            answer: {
+                let written = written.clone();
+                move |request| {
+                    let Request::PutSmallBatch(puts) = request else {
+                        panic!("unexpected destination request {request:?}")
+                    };
+                    let count = puts.len();
+                    let mut written = written.lock().unwrap();
+                    written.extend(puts.into_iter().map(|put| put.path));
+                    Response::Applied(vec![Ok(Applied::Done); count])
+                }
+            },
+            replies: Default::default(),
+        });
+        worker.fast_batch(&mut batch).unwrap();
+        let stolen = stolen.lock().unwrap();
+        assert_eq!(batch.len() + stolen.len(), 70);
+        assert_eq!(!stolen.is_empty(), peer);
+        let mut names: Vec<_> = batch.iter().map(|&i| worker.job(i).dst()).collect();
+        let mut written = written.lock().unwrap();
+        names.sort();
+        written.sort();
+        assert_eq!(*written, names);
+        names.dedup();
+        assert_eq!(names.len(), batch.len());
+        assert_eq!(worker.progress.files_done.load(Relaxed), batch.len() as u64);
+        assert_eq!(worker.progress.errors.load(Relaxed), 0);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[0], 64);
+        assert!(asked.len() >= batch.len().div_ceil(2), "{asked:?}");
+        assert!(sched.slow_reads().is_some());
+        sched.complete_fast_batch(batch.len());
+        for &file in &*stolen {
+            sched.ranges_ready(file, Vec::new());
+        }
         assert!(sched.finished());
     }
 }

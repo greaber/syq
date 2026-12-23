@@ -5,7 +5,7 @@ use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1052,6 +1052,8 @@ struct Inner {
     file_work_anticipated: bool,
     early_connection: EarlyConnection,
     scan_done: bool,
+    /// The tuner has not looked since `Sched::slow_since` was set.
+    unseen_slow_reads: bool,
     /// Source-wide preflights passed; more validated jobs may still arrive.
     work_released: bool,
     /// Files were queued a few at a time as their directories were created:
@@ -1143,6 +1145,12 @@ pub struct Sched {
     batch_start: AtomicUsize,
     batch_readers: AtomicUsize,
     slow_batch_reads: OnceLock<Instant>,
+    /// Slow reads of small files stop early and hand back the rest.
+    read_in_portions: AtomicBool,
+    /// When the first slow read of small files began, and how many
+    /// milliseconds later the latest one ended.
+    slow_since: OnceLock<Instant>,
+    slow_for: AtomicU64,
     uploading: AtomicUsize,
     /// The one file sharing an upload across the planner's channel and
     /// workers. Keep its identity even after the initial ranges are claimed.
@@ -1157,6 +1165,14 @@ pub struct Sched {
     receiver_holds: Mutex<HashSet<usize>>,
     worker_setups: Arc<crate::conn::WorkerSetups>,
 }
+
+/// A read of small files that takes this long stops at the end of a file.
+/// Files that are read from slow storage are then delivered a few at a time,
+/// and none waits long for a worker that has others to read first.
+const READ_PORTION: Duration = Duration::from_millis(25);
+/// Reads are slow if they get through no more files than this in that time.
+/// Faster ones leave too little to gain from more workers.
+const SLOW_PORTION_FILES: usize = 8;
 
 /// A worker currently sending file data to this copy's receiver.
 pub(crate) struct Upload(Arc<Sched>);
@@ -1356,6 +1372,7 @@ impl Sched {
                 file_work_anticipated: false,
                 early_connection: EarlyConnection::Open,
                 scan_done: false,
+                unseen_slow_reads: false,
                 work_released: false,
                 trickle_batch: None,
                 bursts: 0,
@@ -1374,6 +1391,9 @@ impl Sched {
             batch_start: AtomicUsize::new(0),
             batch_readers: AtomicUsize::new(0),
             slow_batch_reads: OnceLock::new(),
+            read_in_portions: AtomicBool::new(false),
+            slow_since: OnceLock::new(),
+            slow_for: AtomicU64::new(0),
             uploading: AtomicUsize::new(0),
             shared_upload: OnceLock::new(),
             initial_range_workers: AtomicUsize::new(0),
@@ -1629,7 +1649,8 @@ impl Sched {
             return 0;
         }
         let target = self.batch_start.swap(0, Relaxed);
-        if target == 0 || self.batch_readers.load(Relaxed) <= active / 2 {
+        let slow = self.slow_since.get().is_some() || self.batch_readers.load(Relaxed) > active / 2;
+        if target == 0 || !slow {
             return 0;
         }
         self.slow_batch_reads.get_or_init(Instant::now);
@@ -1637,6 +1658,67 @@ impl Sched {
             return 0;
         }
         target.min((work.queued_files + work.unread_batch_files) / 8)
+    }
+
+    /// Whether a slow read of small files stops after a while and hands back
+    /// what it has not read, for any worker to take.
+    pub fn read_in_portions(&self, on: bool) {
+        self.read_in_portions.store(on, Relaxed);
+    }
+
+    /// How long a read of small files goes on to the next file.
+    pub fn read_portion(&self) -> Option<Duration> {
+        if !self.read_in_portions.load(Relaxed) {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(milliseconds) = std::env::var("SYQ_TEST_READ_PORTION_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            return Some(Duration::from_millis(milliseconds));
+        }
+        Some(READ_PORTION)
+    }
+
+    /// A read took at least a portion of time for so many small files. The
+    /// first slow one wakes the tuner.
+    pub fn note_slow_read(&self, started: Instant, files: usize) {
+        if files > SLOW_PORTION_FILES {
+            return;
+        }
+        let first = self.slow_since.set(started).is_ok();
+        let since = self.slow_since.get().expect("set above").elapsed();
+        self.slow_for.store(since.as_millis() as u64, Relaxed);
+        if first {
+            self.inner.lock().unwrap().unseen_slow_reads = true;
+            self.tune_cv.notify_one();
+        }
+    }
+
+    /// Take back the files of a claimed group that a limited read did not get
+    /// to. Their owner reads on from there, unless another worker takes them.
+    pub fn return_unread(&self, handle: &FastBatchHandle, unread: std::ops::Range<usize>) {
+        let mut g = self.inner.lock().unwrap();
+        let mut batch = handle.lock().unwrap();
+        let bytes = batch.files[unread.clone()].iter().map(|file| file.0).sum();
+        batch.groups.push_front(FastGroup {
+            files: unread,
+            bytes,
+        });
+        drop(batch);
+        if !g.fast_groups.iter().any(|h| Arc::ptr_eq(h, handle)) {
+            g.fast_groups.push(handle.clone());
+        }
+        self.wake_takers(g, 1);
+    }
+
+    /// Slow reads of small files, once the plan is complete.
+    pub fn slow_reads(&self) -> Option<syq_tune::SlowReads> {
+        let since = *self.slow_since.get()?;
+        let until = since + Duration::from_millis(self.slow_for.load(Relaxed));
+        (self.read_in_portions.load(Relaxed) && self.inner.lock().unwrap().scan_done)
+            .then_some(syq_tune::SlowReads { since, until })
     }
 
     pub fn slow_batch_reads(&self) -> bool {
@@ -1687,15 +1769,22 @@ impl Sched {
     }
 
     pub fn wait_for_tuning(&self, timeout: Duration) {
-        let guard = self.inner.lock().unwrap();
-        if self.tune_request.load(Relaxed) == 0 && !guard.abort && !guard.finished() {
-            drop(
-                self.tune_cv
-                    .wait_timeout_while(guard, timeout, |inner| {
-                        self.tune_request.load(Relaxed) == 0 && !inner.abort && !inner.finished()
-                    })
-                    .unwrap(),
-            );
+        let mut guard = self.inner.lock().unwrap();
+        let idle = |inner: &mut Inner| {
+            self.tune_request.load(Relaxed) == 0
+                && !inner.abort
+                && !inner.finished()
+                && !(inner.scan_done && inner.unseen_slow_reads)
+        };
+        if idle(&mut guard) {
+            guard = self
+                .tune_cv
+                .wait_timeout_while(guard, timeout, idle)
+                .unwrap()
+                .0;
+        }
+        if guard.scan_done {
+            guard.unseen_slow_reads = false;
         }
     }
 

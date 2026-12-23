@@ -3177,6 +3177,47 @@ fn slow_reads_leave_other_copies_as_they_were() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn first_files_from_slow_storage_raise_the_count_for_new_files_only() {
+    let t = Tmp::new();
+    small_tree(&t, "source", "tree", 400, 0);
+    // What the tuner made of the first files of a copy: how many scores, and
+    // how many of them kept a higher count.
+    let copy = |history: &str| {
+        let output = history_command(&t)
+            .args(["cp", "--srcs-in", &t.s("source"), "--into", &t.s("copy")])
+            .arg("--no-progress")
+            .env("SYQ_TUNING_HISTORY", t.path(history))
+            .env("SYQ_TEST_SMALL_READ_MS", "40")
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        for file in 0..400 {
+            let name = format!("tree{}/f{file}", file % 8);
+            let copied = read(&t.path("copy").join(&name));
+            assert_eq!(copied, read(&t.path("source").join(&name)), "{name}");
+        }
+        let db = rusqlite::Connection::open(t.path(history)).unwrap();
+        let count = |condition: &str| -> i64 {
+            let query = format!("SELECT count(*) FROM events WHERE {condition}");
+            db.query_row(&query, [], |row| row.get(0)).unwrap()
+        };
+        (
+            count("json_extract(data,'$.data.disposition')='first_files'"),
+            count("json_extract(data,'$.data.trigger')='first_files' AND json_extract(data,'$.data.reason')='probe_accepted'"),
+        )
+    };
+    let (scores, raised) = copy("first.sqlite");
+    assert!(
+        scores >= 2 && raised >= 1,
+        "{scores} scores, {raised} raised"
+    );
+    // The same files again, now all to replace.
+    small_tree(&t, "source", "tree", 400, 10_000);
+    assert_eq!(copy("update.sqlite"), (0, 0));
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn network_destinations_keep_remembered_starting_counts() {
     let t = Tmp::new();
     small_and_large_sources(&t);

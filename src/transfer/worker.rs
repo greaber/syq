@@ -101,6 +101,8 @@ pub(super) struct Worker {
     pub(super) cached_clone_staging: bool,
     pub(super) fast_batch_files: usize,
     pub(super) batch_budget: WorkBudget,
+    /// The small-file batch being copied, whose unread files others can take.
+    pub(super) sharing: Option<crate::sched::FastBatchHandle>,
     pub(super) range_budget: Option<WorkBudget>,
     /// The round trips of the hashing configuration sent when the worker
     /// started, until both replies have been read (`settle_setup_latency`).
@@ -1234,12 +1236,15 @@ impl Worker {
                     }
                     let count = requests.len();
                     if count > 0 {
+                        self.src.limit_small_read(
+                            (self.sharing.as_ref()).and_then(|_| self.sched.read_portion()),
+                        );
                         self.sched
                             .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)))?;
                     }
                     reads.push_back((group.clone(), count, started));
                 }
-                let Some((group, count, mut started)) = reads.pop_front() else {
+                let Some((mut group, count, mut started)) = reads.pop_front() else {
                     // Old writes can prevent refill before this window is full.
                     // Retire their replies and retry with the updated estimate.
                     if let Some(write) = writes.pop_front() {
@@ -1254,8 +1259,27 @@ impl Worker {
                     (Vec::new(), std::time::Duration::ZERO)
                 } else {
                     let (response, waited) = self.src.recv_with_wait()?;
-                    match small_blocks(response, count) {
-                        Ok(blocks) => (blocks, waited),
+                    // A slow local read can stop early.
+                    let shared = self.sharing.as_ref().filter(|_| self.opts.same_host);
+                    let least = shared.map_or(count, |_| 1);
+                    match small_blocks(response, least..=count) {
+                        Ok(blocks) => {
+                            if let Some(batch) = shared {
+                                if let Some(portion) = self.sched.read_portion() {
+                                    let took = started.elapsed();
+                                    self.batch_budget.note_read(blocks.len(), took, portion);
+                                    if took >= portion {
+                                        self.sched.note_slow_read(started, blocks.len());
+                                    }
+                                }
+                                let read = group.start + blocks.len();
+                                if read < group.end {
+                                    self.sched.return_unread(batch, read..group.end);
+                                    group.end = read;
+                                }
+                            }
+                            (blocks, waited)
+                        }
                         Err(error) => {
                             Self::fail_small_batch(results, group, &error);
                             break 'issuing;
@@ -1512,7 +1536,9 @@ impl Worker {
         // None means no destination result: an unissued group or a read
         // drained after another group's error is still safe to requeue.
         let mut results = (0..jobs.len()).map(|_| None).collect::<Vec<_>>();
+        self.sharing = Some(shared.clone());
         let result = self.transfer_small_batches(&jobs, groups, &mut results);
+        self.sharing = None;
         let owned = self.sched.finish_fast_groups(&shared);
         // Fix the caller's ownership even on transport loss, before its retry
         // loop can requeue files that another worker has already taken.

@@ -25,6 +25,8 @@ pub(super) struct WorkBudget {
     target: Duration,
     round_trip: Duration,
     late_floor_samples: Option<(usize, Duration)>,
+    /// How many small files a slow read got through (`note_read`).
+    portion: usize,
 }
 impl Default for WorkBudget {
     fn default() -> Self {
@@ -38,6 +40,7 @@ impl Default for WorkBudget {
             target: Duration::from_millis(250),
             round_trip: Duration::ZERO,
             late_floor_samples: None,
+            portion: usize::MAX,
         }
     }
 }
@@ -60,6 +63,7 @@ impl WorkBudget {
             target,
             round_trip: Duration::ZERO,
             late_floor_samples: None,
+            portion: usize::MAX,
         }
     }
 
@@ -124,7 +128,20 @@ impl WorkBudget {
     }
 
     pub fn limit(&self) -> WorkSize {
-        self.limit
+        WorkSize {
+            files: self.limit.files.min(self.portion),
+            ..self.limit
+        }
+    }
+
+    /// A read of small files got through so many of them. After a slow one
+    /// claim no more than that, which leaves the others for idle workers.
+    pub fn note_read(&mut self, files: usize, took: Duration, portion: Duration) {
+        if took >= portion {
+            self.portion = files.max(1);
+        } else if took < portion / 2 {
+            self.portion = self.portion.saturating_mul(2);
+        }
     }
 
     // A completion target is not a stall deadline. Leave room for ordinary
@@ -216,6 +233,30 @@ mod tests {
         assert_eq!(budget.limit().files, 1);
         budget.observe(file, Duration::from_millis(10));
         assert_eq!(budget.limit().files, 4);
+    }
+
+    #[test]
+    fn a_worker_claims_what_its_last_slow_read_got_through() {
+        let mut budget = WorkBudget::default();
+        let portion = Duration::from_millis(20);
+        let mut after = |files, took| {
+            budget.note_read(files, Duration::from_millis(took), portion);
+            budget.limit().files
+        };
+        assert_eq!(after(64, 5), 64);
+        assert_eq!(after(3, 20), 3);
+        // Neither slow nor clearly faster.
+        assert_eq!(after(3, 15), 3);
+        assert_eq!(after(3, 5), 6);
+        assert_eq!(after(1, 300), 1);
+        assert_eq!([after(1, 5), after(2, 5), after(4, 5)], [2, 4, 8]);
+        // Completions still bound it.
+        let file = WorkSize {
+            bytes: 4096,
+            files: 1,
+        };
+        budget.observe(file, Duration::from_millis(16_000));
+        assert_eq!(budget.limit().files, 1);
     }
 
     #[test]

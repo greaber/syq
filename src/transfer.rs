@@ -1837,10 +1837,10 @@ const CAPPED_SMALL_COPY_SECONDS: u64 = 1;
 
 fn small_blocks(
     response: Response,
-    count: usize,
+    counts: std::ops::RangeInclusive<usize>,
 ) -> Result<Vec<std::result::Result<SmallBlock, WireError>>> {
     match ok(response, "read small batch")? {
-        Response::SmallBlocks(blocks) if blocks.len() == count => Ok(blocks),
+        Response::SmallBlocks(blocks) if counts.contains(&blocks.len()) => Ok(blocks),
         other => bail!("unexpected response {other:?}"),
     }
 }
@@ -2116,7 +2116,7 @@ fn attempt_small_copy(
             } else {
                 let count = reads.len();
                 reader.send(Request::ReadSmallBatch(reads))?;
-                small_blocks(reader.recv()?, count)?
+                small_blocks(reader.recv()?, count..=count)?
             }
             .into_iter();
             let mut payloads = Vec::new();
@@ -4326,6 +4326,7 @@ fn run_transfer(
                         cached_clone_staging: false,
                         fast_batch_files,
                         batch_budget: WorkBudget::default(),
+                        sharing: None,
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
@@ -6100,6 +6101,9 @@ fn run_transfer(
                 (checked..jobs.len()).all(|idx| jobs[idx].entry.size <= streaming_batch_limit),
             );
             streaming_checked_jobs.set(jobs.len());
+            sched.read_in_portions(
+                local_batches && streaming_all_batched.get() && !streaming_replacement.get(),
+            );
         }
         let all_batched =
             streaming_all_batched.get() && anticipated.largest <= streaming_batch_limit;
@@ -6489,6 +6493,7 @@ fn run_transfer(
                 if all_small && !opts.tuning.force_ranges() && bwlimit.is_none() {
                     if local_batches {
                         sched.set_batch_start(slow_first_copy);
+                        sched.read_in_portions(true);
                     }
                     start_rule(args.transfer.connections).batched(files, bytes)
                 } else {
@@ -6625,6 +6630,7 @@ fn run_transfer(
                     // tree share one login just because the tail is small.
                     let share = streaming_all_shareable.get()
                         && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
+                    sched.read_in_portions(local_batches && share);
                     if local_batches && share {
                         // Only new files, none too large for a batch.
                         sched.set_batch_start(slow_first_copy);
