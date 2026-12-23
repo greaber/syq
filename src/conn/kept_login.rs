@@ -9,6 +9,10 @@
 //! belongs to one command, whose data connections can share it, and two
 //! commands never compete for its sessions.
 //!
+//! A small process goes with the login (`session_pool`). It keeps a session
+//! open in which the remote syq already runs, so that the next command need not
+//! start one.
+//!
 //! Persistence (`syq persist on`) does not use this: its logins stay open and
 //! are shared.
 
@@ -21,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const KEPT: Duration = Duration::from_secs(5);
 
 /// [`KEPT`], or longer in a test whose commands may be slow to start.
-fn kept() -> Duration {
+pub(crate) fn kept() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(seconds) = std::env::var("SYQ_TEST_KEPT_LOGIN_SECONDS")
         .ok()
@@ -41,7 +45,19 @@ const OLDEST: Duration = Duration::from_secs(60);
 /// before this command logs in itself. The network may have changed since. A
 /// server where syq takes longer than this to start would cost every command
 /// that time.
-pub(super) const ANSWER: Duration = Duration::from_secs(20);
+const ANSWER: Duration = Duration::from_secs(20);
+
+/// [`ANSWER`], or less in a test in which none comes.
+pub(super) fn answer_time() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("SYQ_TEST_ANSWER_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    ANSWER
+}
 
 /// How long ending a login may take. It usually takes a few milliseconds, and
 /// an interrupted command has little time.
@@ -49,8 +65,12 @@ const END: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub(super) struct KeptLogin {
-    /// Where the logins that belong to no command are.
+    /// The login did not answer in time, so it must not go on.
+    silent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Where the logins that belong to no command are, and the sockets of the
+    /// processes that keep sessions open for them.
     waiting: PathBuf,
+    sessions: PathBuf,
     state: std::sync::Mutex<State>,
 }
 
@@ -59,13 +79,21 @@ struct State {
     /// The `key` of the login at this command's control socket, if that login
     /// can go on to another command.
     key: Option<String>,
-    /// When that login was made.
+    /// When that login was made, and a name that no other login has.
     made: Duration,
+    id: String,
+    /// `sent` for this command.
+    sent: String,
+    /// The sessions that waited or were being opened for the next command have
+    /// been closed.
+    made_room: bool,
     /// Another command's login did not work, so this one makes its own.
     own_only: bool,
     /// The `key` of this command's login that ended, if the next one like it
     /// can stay.
     ended: Option<String>,
+    /// What to open sessions for the next command with.
+    endpoint: Option<crate::session_pool::PoolEndpoint>,
 }
 
 impl KeptLogin {
@@ -74,6 +102,8 @@ impl KeptLogin {
     pub(super) fn new(parent: &Path) -> Self {
         Self {
             waiting: parent.join("logins"),
+            sessions: parent.join("sessions"),
+            silent: Default::default(),
             state: Default::default(),
         }
     }
@@ -97,7 +127,10 @@ impl KeptLogin {
             .filter(|_| !state.own_only)
             .and_then(|key| self.claim(key, socket));
         state.key = key;
-        state.made = taken.as_ref().map_or_else(now, |login| login.made);
+        (state.made, state.id) = match &taken {
+            Some(login) => (login.made, login.id.clone()),
+            None => (now(), new_id()),
+        };
         taken.is_some()
     }
 
@@ -116,9 +149,53 @@ impl KeptLogin {
         };
         let key = key().filter(|key| *key == ended);
         let mut state = self.state();
-        state.made = now();
+        (state.made, state.id) = (now(), new_id());
         state.key = key;
         state.key.is_some()
+    }
+
+    /// The next command can use sessions like this one's.
+    pub(super) fn serves(&self, endpoint: crate::session_pool::PoolEndpoint) {
+        self.state().endpoint = Some(endpoint);
+    }
+
+    /// What ssh sends with the sessions of this command, if `config` are its
+    /// settings.
+    pub(super) fn sends(&self, config: &str) {
+        self.state().sent = sent(config);
+    }
+
+    /// The session that was opened for this command, on the login that it took
+    /// over.
+    pub(super) fn session(&self, program: &str) -> Option<crate::session_pool::PooledSession> {
+        let (name, sent) = self.pool(&self.state())?;
+        crate::session_pool::take(&name, program, Some(&sent))
+    }
+
+    /// This command is about to open sessions of its own, other than its first
+    /// one, or that one if it cannot use the one that waits.
+    pub(super) fn make_room(&self) {
+        let mut state = self.state();
+        if !std::mem::replace(&mut state.made_room, true) {
+            if let Some((name, _)) = self.pool(&state) {
+                crate::session_pool::make_room(&name);
+            }
+        }
+    }
+
+    /// Names the process that keeps sessions open for this login, if it can
+    /// have one, and says what ssh sends with these.
+    fn pool(&self, state: &State) -> Option<(PathBuf, String)> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_NO_KEPT_SESSION").is_some() {
+            return None;
+        }
+        state.key.as_ref()?;
+        let name = self.sessions.join(&state.id);
+        // The longest path of a socket, whose address has room for no more on
+        // macOS.
+        let link = crate::session_pool::login_link(&name, &state.id);
+        (link.as_os_str().len() < 104).then(|| (name, state.sent.clone()))
     }
 
     fn claim(&self, key: &str, socket: &Path) -> Option<Waiting> {
@@ -171,25 +248,44 @@ impl KeptLogin {
     /// a signal ends the command. That may have ended its ssh first, and this
     /// be the result.
     pub(super) fn leave(&self, socket: &Path) {
-        if crate::process::termination::is_terminating() {
+        let mut state = self.state();
+        if crate::process::termination::is_terminating() || self.silent.load(Ordering::Relaxed) {
             return end(socket, std::time::Instant::now() + END);
         }
-        let mut state = self.state();
+        let sessions = state.endpoint.take().zip(self.pool(&state));
         let (made, now) = (state.made, now());
         let of_use = |_: &String| made.abs_diff(now) < OLDEST && is_ready(socket);
         let Some(key) = state.key.take().filter(of_use) else {
+            if let Some((_, (name, _))) = sessions {
+                crate::session_pool::make_room(&name);
+            }
             return;
         };
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&self.waiting);
-        static LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let name = format!(
-            "{key}-{}-{}-{}-{}",
+            "{key}-{}-{}-{}",
             now.as_millis(),
             made.as_millis(),
-            std::process::id(),
-            LEFT.fetch_add(1, Ordering::Relaxed)
+            state.id
         );
-        let _ = std::fs::rename(socket, self.waiting.join(name));
+        // Once the login waits, the next command can move it at any time.
+        let sessions = sessions.and_then(|(endpoint, (name, sent))| {
+            let _ = std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&self.sessions);
+            let link = crate::session_pool::login_link(&name, &new_id());
+            std::fs::hard_link(socket, &link).ok()?;
+            Some((name, endpoint, sent, link))
+        });
+        let waits = self.waiting.join(name);
+        let left = std::fs::rename(socket, &waits).is_ok();
+        if let Some((name, endpoint, sent, link)) = sessions {
+            if left {
+                crate::session_pool::wait(&name, &endpoint, &sent, &waits, &link);
+            } else {
+                let _ = std::fs::remove_file(link);
+            }
+        }
         // OpenSSH cannot remove a socket that was moved.
         for login in self.waiting() {
             if login.since.abs_diff(now) > 2 * kept() {
@@ -212,6 +308,7 @@ impl KeptLogin {
                     key,
                     since: time()?,
                     made: time()?,
+                    id: parts.next()?.to_owned(),
                     path: entry.path(),
                 })
             })
@@ -225,7 +322,17 @@ struct Waiting {
     /// later than when another command began to look.
     since: Duration,
     made: Duration,
+    id: String,
     path: PathBuf,
+}
+
+/// Names a login. Logins that begin at once must not share a name.
+fn new_id() -> String {
+    let mut id = [0; 8];
+    if getrandom::fill(&mut id).is_err() {
+        id = (now().as_nanos() as u64 ^ (u64::from(std::process::id()) << 40)).to_be_bytes();
+    }
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn is_ready(socket: &Path) -> bool {
@@ -327,6 +434,52 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
             .map(|byte| format!("{byte:02x}"))
             .collect(),
     )
+}
+
+/// Names the variables of this command that ssh sends with each session, and
+/// their values. A server can set them for the session's program. ssh takes
+/// them from the command that opens the session, not from that of the login.
+fn sent(config: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let patterns: Vec<_> = crate::ssh_config::entries(config)
+        .filter(|(name, _)| *name == "sendenv")
+        .flat_map(|(_, patterns)| patterns.split_whitespace())
+        .collect();
+    let mut variables: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str());
+            patterns
+                .iter()
+                .any(|pattern| matches_pattern(pattern.as_bytes(), name))
+        })
+        .collect();
+    variables.sort();
+    let mut hasher = Sha256::new();
+    for (name, value) in &variables {
+        for part in [name, value] {
+            let part = std::os::unix::ffi::OsStrExt::as_bytes(part.as_os_str());
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part);
+        }
+    }
+    let digest = hasher.finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Whether `name` matches one of OpenSSH's patterns, with `*` and `?`.
+fn matches_pattern(pattern: &[u8], name: &[u8]) -> bool {
+    match (pattern, name) {
+        ([], []) => true,
+        ([b'*', rest @ ..], _) => (0..=name.len()).any(|at| matches_pattern(rest, &name[at..])),
+        ([b'?', pattern @ ..], [_, name @ ..]) => matches_pattern(pattern, name),
+        ([expected, pattern @ ..], [found, name @ ..]) if expected == found => {
+            matches_pattern(pattern, name)
+        }
+        _ => false,
+    }
 }
 
 /// Whether ssh takes something about a login from this variable: the agent, who
@@ -447,6 +600,51 @@ impl Read for Answer {
         }
         let read = self.output.read(out)?;
         self.by = None;
+        Ok(read)
+    }
+}
+
+/// The same for a session that was opened before this command. What had come by
+/// then says nothing about whether the server can still be reached.
+pub(super) struct FreshAnswer {
+    output: std::fs::File,
+    came_before: usize,
+    by: Option<std::time::Instant>,
+    silent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FreshAnswer {
+    pub(super) fn new(output: std::fs::File, by: std::time::Instant, login: &KeptLogin) -> Self {
+        let mut came_before: libc::c_int = 0;
+        // SAFETY: the descriptor is open, and FIONREAD writes one int.
+        let output_fd = std::os::fd::AsRawFd::as_raw_fd(&output);
+        unsafe { libc::ioctl(output_fd, libc::FIONREAD, &mut came_before) };
+        Self {
+            output,
+            came_before: usize::try_from(came_before).unwrap_or(0),
+            by: Some(by),
+            silent: login.silent.clone(),
+        }
+    }
+}
+
+impl Read for FreshAnswer {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let Some(by) = self.by else {
+            return self.output.read(out);
+        };
+        if let Err(error) = crate::agent_socket::wait(&self.output, libc::POLLIN, by) {
+            self.silent.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::new(
+                error.kind(),
+                "the server does not answer on the connection that an earlier command left open; the next command connects anew",
+            ));
+        }
+        let read = self.output.read(out)?;
+        if read > self.came_before {
+            self.by = None;
+        }
+        self.came_before = self.came_before.saturating_sub(read);
         Ok(read)
     }
 }

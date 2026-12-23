@@ -29,7 +29,7 @@ pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
 mod blocked_port;
 mod kept_login;
-pub(crate) use kept_login::end as end_open_login;
+pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
 mod ssh_multiplexer;
 mod tcp_socket;
 mod udp;
@@ -1263,20 +1263,20 @@ impl RemoteConn {
     /// A control session taken from the session pool: the ssh client's
     /// pipes, with the preamble and hello already sent by the pool and their
     /// replies unread. The pool reaps the ssh client once this process has
-    /// closed the pipes.
+    /// closed the pipes. `answers` can give the output a time limit.
     pub(crate) fn from_pooled(
         session: crate::session_pool::PooledSession,
+        answers: impl FnOnce(std::fs::File) -> Box<dyn Read + Send>,
+        read_ahead: usize,
         compress: bool,
         label: String,
     ) -> Result<Self> {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
-        let replies = reply_queue(
-            crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
-            &ConnectionRole::Control,
-        );
+        let replies = reply_queue(read_ahead, &ConnectionRole::Control);
+        let output = answers(session.stdout);
         let (rx, reader, batch_receipts) =
-            spawn_observed_reader(Box::new(session.stdout), replies, None, observation.clone())?;
+            spawn_observed_reader(output, replies, None, observation.clone())?;
         let stderr = session.stderr;
         std::thread::Builder::new()
             .spawn(move || {
@@ -3226,6 +3226,10 @@ impl RemoteSpec {
         kept.take(self.login_key(login, setups), &mux.path)
     }
 
+    fn kept_login(&self) -> Option<&kept_login::KeptLogin> {
+        self.ssh_multiplexer.as_ref()?.kept.as_ref()
+    }
+
     /// What another login has in common with `login` if it is as good. None if
     /// `login` cannot outlast what it is for.
     fn login_key(
@@ -3238,6 +3242,9 @@ impl RemoteSpec {
         let config = self
             .connections
             .configuration(login, directory.path(), &cancelled)?;
+        if let Some(kept) = self.kept_login() {
+            kept.sends(&config);
+        }
         kept_login::key(&self.rsh, &self.host, &config)
     }
 
@@ -3350,8 +3357,15 @@ impl RemoteSpec {
             return None;
         }
         let program = self.program_command(&["--server".into()]);
-        let session = crate::session_pool::take(&multiplexer.path, &program)?;
-        let conn = RemoteConn::from_pooled(session, compress, self.label()).ok()?;
+        let session = crate::session_pool::take(&multiplexer.path, &program, None)?;
+        let conn = RemoteConn::from_pooled(
+            session,
+            |output| Box::new(output),
+            self.read_ahead,
+            compress,
+            self.label(),
+        )
+        .ok()?;
         match receive_hello(conn, false) {
             Ok(conn) => {
                 if crate::output::debug() {
@@ -3380,6 +3394,58 @@ impl RemoteSpec {
                 None
             }
         }
+    }
+
+    /// The session that was opened ahead on the login that this command took
+    /// over from the one before. Like a pooled one, it has begun with a default
+    /// command's flags.
+    fn take_kept_session(&self, by: std::time::Instant) -> Option<RemoteConn> {
+        let kept = self.kept_login()?;
+        let endpoint = self.kept_endpoint().ok()?;
+        let session = kept.session(&endpoint.program)?;
+        let answers = |output| -> Box<dyn Read + Send> {
+            Box::new(kept_login::FreshAnswer::new(output, by, kept))
+        };
+        let conn = RemoteConn::from_pooled(session, answers, self.read_ahead, true, self.label())
+            .and_then(|conn| receive_hello(conn, false))
+            .and_then(|mut conn| {
+                // The hello may have come long ago. The reply to this one
+                // shows soon that the server still answers, however long
+                // the first real request takes.
+                conn.send(Request::ConfigureHashing(Default::default()))?;
+                conn.deferred.pending.push_back(Deferred::Ok {
+                    what: "use a session that was open",
+                    timed: None,
+                    configure: false,
+                });
+                Ok(conn)
+            });
+        // With debug output no login is kept.
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event(
+            "SYQ_TEST_KEPT_SESSIONS",
+            format_args!("{}", if conn.is_ok() { "used" } else { "unusable" }),
+        );
+        let conn = conn.ok()?;
+        self.record_peer(&conn);
+        kept.serves(endpoint);
+        Some(conn)
+    }
+
+    /// What a session for the next command begins with. A default command's
+    /// hello goes along with the remote command, as in `connect_once`: the next
+    /// command may not wait long enough to save the round trip otherwise.
+    fn kept_endpoint(&self) -> Result<crate::session_pool::PoolEndpoint> {
+        let mut args = vec!["--server".to_owned()];
+        if self.runs_this_build() {
+            args.push("--hello".into());
+            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control);
+            args.push(encoded_hello(true, hello)?);
+        }
+        Ok(crate::session_pool::PoolEndpoint {
+            program: self.program_command(&args),
+            ..self.pool_endpoint()
+        })
     }
 
     /// Say once what a command left running in the background for this
@@ -3767,6 +3833,22 @@ impl RemoteSpec {
                 return self.stream_connection(stream, compress, role);
             }
         }
+        // The sessions that wait for the next command have a default command's
+        // flags and ssh options.
+        let keeps_session = compress
+            && matches!(role, ConnectionRole::Control)
+            && !self.local_process
+            && self.restricted_grant.is_none()
+            && self.receiver_host.is_none()
+            && self.rsh == ["ssh"];
+        if matches!(
+            ssh_connection,
+            SshConnection::Worker | SshConnection::OptionalChannel
+        ) {
+            if let Some(kept) = self.kept_login() {
+                kept.make_room();
+            }
+        }
         let mut server_args = vec!["--server".to_owned()];
         // A session takes no input until its command runs, so waiting for the
         // Hello there costs a round trip. A control's holds no secret, and the
@@ -3861,7 +3943,15 @@ impl RemoteSpec {
             };
             command.arg(&remote_command);
             if ssh_connection == SshConnection::Control && self.take_login(&command, setups) {
-                answer_by = Some(std::time::Instant::now() + kept_login::ANSWER);
+                let by = std::time::Instant::now() + kept_login::answer_time();
+                if keeps_session {
+                    if let Some(conn) = self.take_kept_session(by) {
+                        return Ok(conn);
+                    }
+                } else if let Some(kept) = self.kept_login() {
+                    kept.make_room();
+                }
+                answer_by = Some(by);
                 command = self.ssh_command(SshConnection::TakenControl, false);
                 command.arg(&remote_command);
             }
@@ -4063,7 +4153,7 @@ impl RemoteSpec {
                 if let Some(mux) = &self.ssh_multiplexer {
                     let now = std::time::Instant::now();
                     if now >= by {
-                        end_open_login(&mux.path, now + kept_login::ANSWER);
+                        end_open_login(&mux.path, now + kept_login::answer_time());
                     }
                     mux.forget_login();
                 }
@@ -4094,6 +4184,10 @@ impl RemoteSpec {
             // ready. The pool is started here, after this connection is up,
             // so it never sits on the critical path.
             if let Some(multiplexer) = &self.ssh_multiplexer {
+                let kept = self.kept_login().filter(|_| keeps_session);
+                if let (Some(kept), Ok(endpoint)) = (kept, self.kept_endpoint()) {
+                    kept.serves(endpoint);
+                }
                 let mut pool = false;
                 let mut receiving = false;
                 if multiplexer.persistent && multiplexer.session_pool {

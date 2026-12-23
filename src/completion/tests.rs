@@ -554,7 +554,14 @@ fn completion_transport() -> (RemoteConn, std::os::unix::net::UnixStream) {
         stdout: File::from(OwnedFd::from(client)),
         stderr: File::open("/dev/null").unwrap(),
     };
-    let mut connection = RemoteConn::from_pooled(session, false, "completion test".into()).unwrap();
+    let mut connection = RemoteConn::from_pooled(
+        session,
+        |output| Box::new(output),
+        0,
+        false,
+        "completion test".into(),
+    )
+    .unwrap();
     assert!(matches!(
         connection.recv().unwrap(),
         Response::HelloOk { .. }
