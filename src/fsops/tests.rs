@@ -11859,6 +11859,31 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
     assert!(prepared.entry.is_none() && prepared.selected.is_none());
     assert!(ops.operator_selection.is_none());
 
+    // Nothing remains of an earlier selection either.
+    let mut ops = FsOps::new();
+    let mut select = |request: Request| ops.handle(&request);
+    let selected = select(Request::CheckOperatorDirectory {
+        path: bytes(&path("full")),
+        allow_missing: false,
+        symlink_policy: OperatorSymlinkPolicy::Refuse,
+        require_search: true,
+    });
+    assert!(
+        matches!(selected, Response::DirectorySelection(Some(_))),
+        "{selected:?}"
+    );
+    let prepared = select(Request::PrepareDestination {
+        root: bytes(&path("link")),
+        directory: bytes(&path("link")),
+        symlink_policy: OperatorSymlinkPolicy::Refuse,
+        require_search: true,
+    });
+    assert!(
+        matches!(&prepared, Response::DestinationPrepared(prepared) if prepared.selected.is_none()),
+        "{prepared:?}"
+    );
+    assert!(ops.operator_selection.is_none());
+
     // So does a directory that is no longer the one that was looked up.
     let mut ops = FsOps::new();
     let full = fs::symlink_metadata(path("full")).unwrap();

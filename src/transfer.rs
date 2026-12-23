@@ -284,13 +284,20 @@ fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, bytes: u64) -
 /// Whether a source's filesystem may be a network one, where each file takes a
 /// while and several workers save time: with 5 ms for each operation, one
 /// took 18 s to update 128 files and eight 7 s. FUSE and some NFS mounts
-/// cannot be identified at all.
+/// cannot be identified at all. macOS names a network filesystem's kind but
+/// does not mark it as one.
 fn may_be_network(filesystem: Option<&FilesystemHint>) -> bool {
     #[cfg(debug_assertions)]
     if std::env::var_os("SYQ_TEST_NETWORK_SOURCE").is_some() {
         return true;
     }
-    filesystem.is_none_or(|filesystem| filesystem.network)
+    filesystem.is_none_or(|filesystem| {
+        filesystem.network
+            || matches!(
+                filesystem.kind.as_str(),
+                "nfs" | "smbfs" | "afpfs" | "webdav" | "macfuse"
+            )
+    })
 }
 
 // One already-open control channel and the two ordinary startup channels.
@@ -1863,7 +1870,8 @@ fn small_blocks(
 /// so an offer whose files turn out not to be needed takes no more round trips.
 const OFFER_WITH_CONTENTS_BYTES: u64 = 13 << 10;
 
-/// About what the offer says of each file besides its path.
+/// About what the offer says of each file besides its path. The rest of the
+/// offer, besides its two paths, takes about twice that.
 const OFFERED_FILE_BYTES: u64 = 128;
 
 /// Offer source metadata during receiver configuration, then read and send
@@ -2115,10 +2123,10 @@ fn attempt_small_copy(
     // are then not to be sent. A restricted receiver and a bandwidth cap both
     // settle first what is to be sent, and `--stats` observes the two ends in
     // between.
-    let described: u64 = request
-        .files
-        .iter()
-        .map(|file| file.path.len() as u64 + OFFERED_FILE_BYTES)
+    let described: u64 = [&request.directory, &request.request_prefix]
+        .into_iter()
+        .chain(request.files.iter().map(|file| &file.path))
+        .map(|path| path.len() as u64 + OFFERED_FILE_BYTES)
         .sum();
     if total + described <= OFFER_WITH_CONTENTS_BYTES
         && args.selection.copy_if.is_none()

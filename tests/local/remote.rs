@@ -6617,6 +6617,11 @@ fn checksum_inplace_compares_before_writing_over_ssh_and_tcp() {
 
 #[cfg(debug_assertions)]
 fn named_file_push(t: &Tmp, names: &[String]) -> Command {
+    named_file_push_into(t, names, "dst")
+}
+
+#[cfg(debug_assertions)]
+fn named_file_push_into(t: &Tmp, names: &[String], directory: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .arg("cp")
@@ -6625,7 +6630,7 @@ fn named_file_push(t: &Tmp, names: &[String]) -> Command {
             "--to",
             "fake",
             "--into",
-            &t.s("dst"),
+            &t.s(directory),
             "--no-tcp",
             "--no-progress",
         ])
@@ -6679,12 +6684,27 @@ fn contents_go_with_an_offer_only_where_that_can_save_time() {
             _ => {}
         }
         let (offered, results) = (t.path("offered"), t.path("results"));
-        let out = command
+        command
             .arg("--results")
             .arg(&results)
             .env("SYQ_TEST_OFFERED_CONTENTS", &offered)
-            .run()
-            .unwrap();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = if case == "unchanged" {
+            // Take long enough for the wait to show if it were counted.
+            let (ready, release) = (t.path("ready"), t.path("continue"));
+            let mut child = command
+                .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
+                .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &release)
+                .start()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &ready, "the offer");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            release_confinement_barrier(&release);
+            child.wait_with_output().unwrap()
+        } else {
+            command.run().unwrap()
+        };
         assert_output_ok(&out);
         assert_eq!(
             fs::read_to_string(&offered).unwrap_or_default(),
@@ -6771,19 +6791,23 @@ fn files_sent_with_an_offer_that_fails_are_copied_again() {
 #[cfg(debug_assertions)]
 #[test]
 fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
-    for (size, condition, with_offer, copied) in [
-        (6 << 10, None, true, true),
-        (13 << 9, None, false, true),
-        (10, Some("not dst.exists"), false, true),
-        (10, Some("dst.exists"), false, false),
+    // A long destination counts too: it is in the offer several times.
+    let long = vec!["d".repeat(200); 5].join("/");
+    for (size, directory, condition, with_offer, copied) in [
+        (6 << 10, "dst", None, true, true),
+        (13 << 9, "dst", None, false, true),
+        (5 << 10, "dst", None, true, true),
+        (5 << 10, long.as_str(), None, false, true),
+        (10, "dst", Some("not dst.exists"), false, true),
+        (10, "dst", Some("dst.exists"), false, false),
     ] {
         let t = Tmp::new();
         let names = ["a", "b"].map(String::from);
         for (seed, name) in names.iter().enumerate() {
             write(&t.path(&format!("src/{name}")), &prng(size, seed as u64));
         }
-        fs::create_dir(t.path("dst")).unwrap();
-        let mut command = named_file_push(&t, &names);
+        fs::create_dir_all(t.path(directory)).unwrap();
+        let mut command = named_file_push_into(&t, &names, directory);
         if let Some(condition) = condition {
             command.args(["--copy-if", condition]);
         }
@@ -6796,7 +6820,7 @@ fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
         assert_eq!(
             fs::read_to_string(&offered).unwrap_or_default(),
             if with_offer { "2\n" } else { "" },
-            "{size} {condition:?}"
+            "{size} {directory} {condition:?}"
         );
         let report = String::from_utf8_lossy(&out.stdout);
         let count = if copied { 2 } else { 0 };
@@ -6805,7 +6829,7 @@ fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
             "{report}"
         );
         for (seed, name) in names.iter().enumerate() {
-            let file = t.path(&format!("dst/{name}"));
+            let file = t.path(&format!("{directory}/{name}"));
             if copied {
                 assert_eq!(read(&file), prng(size, seed as u64));
             } else {
