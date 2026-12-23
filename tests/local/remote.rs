@@ -392,8 +392,9 @@ fn a_pull_asks_for_its_data_port_along_with_its_source() {
             .run()
             .unwrap();
         assert_eq!(out.status.success(), !refused, "{out:?}");
+        // It is the source that refuses, not the receiver on this side.
         assert_eq!(
-            stderr_of(&out).contains("could not apply --tcp-congestion"),
+            stderr_of(&out).contains("fake could not apply --tcp-congestion"),
             refused,
             "{out:?}"
         );
@@ -405,63 +406,96 @@ fn a_pull_asks_for_its_data_port_along_with_its_source() {
     }
 }
 
-/// A copy that stops before it reads that listing does not wait for it, and
-/// ends the ssh that would keep its standard error open.
+/// Nothing in a directory that the selector refuses is read.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_of_a_non_directory_reads_nothing_in_a_directory() {
+    for (selector, reads) in [("--src-non-dir", false), ("--src-dir", true)] {
+        let t = Tmp::new();
+        write(&t.path("src/nested/file"), b"nested");
+        let out = named_file_pull(&t)
+            .args([selector, &t.s("src"), "--into", &t.s("dst")])
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("read"))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.success(), reads, "{out:?}");
+        assert_eq!(t.path("read").exists(), reads, "{selector}");
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "registered\n"
+        );
+    }
+}
+
+/// A copy that stops before it reads that listing does not wait for it. It
+/// ends the ssh that would keep its standard error open, except one whose
+/// connection the user's options may share with other commands.
 #[cfg(debug_assertions)]
 #[test]
 fn a_pull_that_stops_early_leaves_a_slow_source_scan_behind() {
-    let t = Tmp::new();
-    write(&t.path("src/nested/file"), b"nested");
-    write(&t.path("dst"), b"in the way");
-    // As ssh, this ends when it is told to, whatever the remote syq does, and
-    // only it has this command's standard error.
-    let ssh = t.path("ssh-like");
-    executable(
-        &ssh,
-        br#"#!/bin/sh
+    for (options, ends) in [("", true), (" -o ControlMaster=auto", false)] {
+        let t = Tmp::new();
+        write(&t.path("src/nested/file"), b"nested");
+        write(&t.path("dst"), b"in the way");
+        // As ssh, this ends when it is told to, whatever the remote syq does,
+        // and only it has this command's standard error.
+        let ssh = t.path("like-ssh");
+        executable(
+            &ssh,
+            br#"#!/bin/sh
 trap 'echo ended > "$SSH_ENDED"; exit 143' TERM
+for last; do :; done
 exec 3<&0
-"$FAKE_RSH" "$@" <&3 2>/dev/null 3<&- &
+"$FAKE_RSH" fake "$last" <&3 2>/dev/null 3<&- &
 exec 3<&- 0<&-
 wait $!
 "#,
-    );
-    let started = std::time::Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .args(["cp", "--from", "fake", "--no-tcp", "--no-progress"])
-        .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")])
-        .arg("--rsh")
-        .arg(&ssh)
-        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
-        .env("FAKE_RSH", fake_rsh(&t))
-        .env("SSH_ENDED", t.path("ended"))
-        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
-        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-        .env("FAKE_RSH_LOG", t.path("rsh.log"))
-        .env("XDG_CONFIG_HOME", t.path("config"))
-        .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
-        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("ready"))
-        .env(
-            "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
-            t.path("continue"),
-        )
-        .run()
-        .unwrap();
-    // The scan would have been held for a minute.
-    let elapsed = started.elapsed();
-    release_confinement_barrier(&t.path("continue"));
-    assert!(!out.status.success());
-    assert!(
-        stderr_of(&out).contains("exists but is not a directory"),
-        "{out:?}"
-    );
-    assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
-    assert!(t.path("ended").exists());
-    assert_eq!(
-        fs::read_to_string(t.path("windows")).unwrap(),
-        "registered\n"
-    );
+        );
+        let started = std::time::Instant::now();
+        let status = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--from", "fake", "--no-tcp", "--no-progress"])
+            .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")])
+            .args(["--rsh", &format!("{}{options}", ssh.display())])
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("FAKE_RSH", fake_rsh(&t))
+            .env("SSH_ENDED", t.path("ended"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("ready"))
+            .env(
+                "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+                t.path("continue"),
+            )
+            .stderr(fs::File::create(t.path("errors")).unwrap())
+            .status()
+            .unwrap();
+        // The scan would have been held for a minute.
+        let elapsed = started.elapsed();
+        if ends {
+            // The signal may still be on its way.
+            let deadline = started + std::time::Duration::from_secs(45);
+            while !t.path("ended").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let ended = t.path("ended").exists();
+        release_confinement_barrier(&t.path("continue"));
+        let errors = fs::read_to_string(t.path("errors")).unwrap();
+        assert!(!status.success());
+        assert!(errors.contains("exists but is not a directory"), "{errors}");
+        assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
+        assert_eq!(ended, ends, "{options}");
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "registered\n"
+        );
+    }
 }
 
 #[cfg(debug_assertions)]

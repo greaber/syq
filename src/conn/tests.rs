@@ -187,6 +187,7 @@ fn response_start_precedes_payload_and_buffered_replies_have_no_wait() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let (keep_open, empty) = std::sync::mpsc::channel();
@@ -246,6 +247,7 @@ fn try_recv_takes_arrived_deferred_replies_and_waits_for_none() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     // Should a read wait after all, end it rather than the test run.
@@ -991,6 +993,7 @@ fn inactive_remote_stream_fence_does_not_write_or_take_the_reader() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: true,
     };
     let fence = conn.fence_streaming_writes();
@@ -1112,6 +1115,7 @@ fn remote_streaming_reuses_the_connection_reader_across_large_ranges() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     assert!(matches!(conn.recv().unwrap(), Response::HelloOk { .. }));
@@ -1420,6 +1424,7 @@ fn hello_carries_destination_initialization_before_readiness() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let conn = hello(
@@ -1479,6 +1484,7 @@ fn unexpected_hello_response_reports_version_skew_without_retry() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let error = hello(conn, false, Vec::new(), ConnectionRole::Control)
@@ -1557,6 +1563,7 @@ fn ssh_exit_255_wins_over_a_missing_wire_preamble() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let missing = FrameReader::new(std::io::empty())
@@ -1613,6 +1620,7 @@ fn dropping_a_pipe_connection_closes_stdin_before_waiting_for_the_peer() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let (done, finished) = std::sync::mpsc::channel();
@@ -1761,6 +1769,7 @@ fn a_full_reply_byte_limit_still_drains_replies_while_requests_are_sent() {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     assert!(matches!(conn.recv().unwrap(), Response::HelloOk { .. }));
@@ -1921,6 +1930,7 @@ fn repeatedly_retiring_timed_out_tcp_connections_joins_their_readers() {
             tcp_socket: Some(std::sync::Arc::new(tcp_socket)),
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             detached: false,
         };
         let timeout = std::time::Duration::from_millis(5);
@@ -2002,6 +2012,7 @@ fn hostile_scan_cannot_deliver_excluded_entries_to_the_planner() {
             tcp_socket: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             detached: false,
         };
         remote = receive_hello(remote, false).unwrap();
@@ -3432,6 +3443,7 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
         tcp_socket: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     receive_hello(conn, false).unwrap()
@@ -3531,7 +3543,7 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         ]);
         let sent = conn.requests_sent().unwrap();
         let registration = conn.send_pending(Request::TransportStats).unwrap();
-        conn.scan_registered(b"root", true).unwrap();
+        conn.scan_registered(b"root", true, false).unwrap();
         // Its reply comes first, and the scan waits behind it.
         assert!(matches!(conn.take_reply(registration), Ok(Response::Ok)));
         if registered {
@@ -4168,6 +4180,7 @@ fn batch_acknowledgments_reach_progress_before_the_worker_consumes_them() {
         tcp_socket: None,
         named_socket: Some(client),
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
         write_stream: None,
     };
@@ -4724,6 +4737,7 @@ fn connection_with_peer() -> (
         tcp_socket: None,
         named_socket: Some(client),
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
         write_stream: None,
     };

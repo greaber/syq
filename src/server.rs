@@ -1430,11 +1430,21 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             continue;
         }
         // From here on it is an ordinary scan, with every check of one.
-        if let Request::ScanRegistered { root, follow_root } = req {
+        if let Request::ScanRegistered {
+            root,
+            follow_root,
+            refuses_directory,
+        } = req
+        {
             let Some(source) = ops.only_source() else {
                 w.write_msg(&Response::Err("no single source is registered".into()))?;
                 continue;
             };
+            // A directory is registered by itself, anything else by its name.
+            if refuses_directory && source.relative().is_empty() {
+                w.write_msg(&Response::ScanDone)?;
+                continue;
+            }
             req = Request::Scan {
                 root,
                 source: Some(source),

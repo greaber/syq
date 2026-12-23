@@ -260,11 +260,17 @@ pub trait Conn: Send {
     fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         Ok(())
     }
-    /// Start the unfiltered scan of the one source that the last request
-    /// registers. Once that has succeeded the caller says which source it is
+    /// Start the unfiltered scan of the one source that a request before
+    /// registers, unless it is a directory and the caller `refuses_directory`.
+    /// Once it is registered the caller says which source it is
     /// (`registered_scan_is_of`) and scans it next, or abandons the
     /// connection. A connection that cannot does nothing.
-    fn scan_registered(&mut self, _root: &[u8], _follow_root: bool) -> Result<()> {
+    fn scan_registered(
+        &mut self,
+        _root: &[u8],
+        _follow_root: bool,
+        _refuses_directory: bool,
+    ) -> Result<()> {
         Ok(())
     }
     fn registered_scan_is_of(&mut self, _source: &RegisteredPath) {}
@@ -956,6 +962,9 @@ pub struct RemoteConn {
     tcp_socket: Option<std::sync::Arc<TcpStream>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
+    /// The child is an ssh whose connection no other command can share
+    /// without syq knowing.
+    own_ssh: bool,
     /// A session taken from the session pool: no child of ours to wait for,
     /// and a reader that ends when the remote closes the pipe.
     detached: bool,
@@ -1214,6 +1223,7 @@ impl RemoteConn {
             tcp_socket: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             detached: true,
         })
     }
@@ -1836,10 +1846,16 @@ impl Conn for RemoteConn {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
     }
-    fn scan_registered(&mut self, root: &[u8], follow_root: bool) -> Result<()> {
+    fn scan_registered(
+        &mut self,
+        root: &[u8],
+        follow_root: bool,
+        refuses_directory: bool,
+    ) -> Result<()> {
         self.send(Request::ScanRegistered {
             root: root.to_vec(),
             follow_root,
+            refuses_directory,
         })?;
         self.deferred.scans.push_back(QueuedScan {
             root: root.to_vec(),
@@ -2147,7 +2163,8 @@ impl Drop for RemoteConn {
         // A scan that nobody reads can be waiting for a slow filesystem. Until
         // it ends, ssh would keep this command's standard error open too.
         let abandoned = !self.deferred.scans.is_empty();
-        if let Some(child) = self.child.as_mut().filter(|_| abandoned) {
+        let ends_ssh = abandoned && self.own_ssh;
+        if let Some(child) = self.child.as_mut().filter(|_| ends_ssh) {
             // Once it has been reaped, its PID can be another process's.
             if matches!(child.try_wait(), Ok(None)) {
                 end_login(child.id() as libc::pid_t, false);
@@ -3570,6 +3587,7 @@ impl RemoteSpec {
                 ssh_connection,
                 SshConnection::Worker | SshConnection::OptionalChannel
             ),
+            own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             admission,
             ..Transport::new(output, input, self.label(), pacing)
         };
@@ -4113,6 +4131,7 @@ struct Transport<R, W> {
     tcp_socket: Option<std::sync::Arc<TcpStream>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
+    own_ssh: bool,
     /// What an enrolled receiver reads before the preamble.
     admission: Vec<u8>,
     /// The data listener's token, which the Hello carries.
@@ -4133,6 +4152,7 @@ impl<R, W> Transport<R, W> {
             tcp_socket: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             admission: Vec::new(),
             token: Vec::new(),
         }
@@ -4222,6 +4242,7 @@ impl RemoteSpec {
             tcp_socket: transport.tcp_socket,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
+            own_ssh: transport.own_ssh,
             detached: false,
         };
         let conn = finish(hello(conn, compress, transport.token, role))?;
