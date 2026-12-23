@@ -198,6 +198,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn of_two_accepted_at_once_the_one_sent_later_counts() {
+        let requests = [
+            request(3.0, 0.0, 1.0),
+            request(1.0, 0.0, 3.0),
+            request(2.0, 9.0, 1.0),
+        ];
+        let done = send(10, &requests, 0.0, |place, at| place < 2 || at >= 4.0).await;
+        assert_eq!(done, [(4.0, 1), (4.0, 1), (5.0, 2)]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_request_goes_early_only_once() {
         // The service refuses the first for a reason of its own.
         let others = [1.0, 2.0, 3.0, 8.0].map(|at| request(at, 0.0, 0.5));
@@ -209,13 +220,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_wait_that_has_just_ended_is_not_an_early_try() {
-        // One is accepted as the backoffs of the others end. They are refused again,
-        // and go early once another one is accepted at four seconds.
-        let others = [request(1.0, 0.0, 1.0), request(3.0, 0.0, 1.0)];
-        let requests = [&others[..], &[request(0.0, 2.0, 1.0); 20]].concat();
-        let accepts = |place, at| place < 2 || at >= 3.5;
+        // One is accepted just as the backoffs of the others end. The service refuses
+        // those again. So they still go early once it accepts another one.
+        let accepted = [request(2.0, 0.0, 0.0), request(2.5, 0.0, 0.5)];
+        let requests = [&accepted[..], &[request(0.0, 2.0, 1.0); 20]].concat();
+        let accepts = |place, at| place < 2 || at >= 2.9;
         let done = send(10, &requests, 0.0, accepts).await;
-        assert!(done[2..].iter().all(|done| *done == (5.0, 3)), "{done:?}");
+        assert!(done[2..].iter().all(|done| *done == (4.0, 3)), "{done:?}");
     }
 
     /// An attempt that failed for another reason has cost a retry as well.
