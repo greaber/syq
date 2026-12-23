@@ -1029,10 +1029,15 @@ impl Authorization {
     pub(crate) fn exchanges_so_far(&self) -> usize {
         self.state.lock().unwrap().exchanges
     }
-    pub(crate) fn signed(&self, request: Unsigned) -> Result<String> {
+    /// Fails once the signed URLs have expired.
+    pub(super) fn check_expiry(&self) -> Result<()> {
         if now()? >= self.configuration.expires_at {
             return Err(self.expired());
         }
+        Ok(())
+    }
+    pub(crate) fn signed(&self, request: Unsigned) -> Result<String> {
+        self.check_expiry()?;
         if request.method == "PUT" {
             let mut streaming = request.clone();
             streaming.headers.remove("content-md5");

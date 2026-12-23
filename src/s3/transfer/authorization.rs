@@ -24,6 +24,15 @@ impl Engine {
             None => Ok(()),
         }
     }
+    /// Fails if nothing more can be signed for, because the copy has been
+    /// cancelled or its authorization has expired.
+    fn check_signing(&self) -> Result<()> {
+        self.check_cancelled()?;
+        match &self.authorization {
+            Some(authorization) => authorization.check_expiry(),
+            None => Ok(()),
+        }
+    }
     pub(super) async fn finish_authorization(&self) -> Result<()> {
         let Some(authorization) = &self.authorization else {
             return Ok(());
@@ -236,7 +245,7 @@ impl Engine {
             let ready = ready;
             let mut group = Vec::new();
             while looked_up.recv_many(&mut group, EXCHANGE_REQUESTS).await > 0 {
-                self.check_cancelled()?;
+                self.check_signing()?;
                 let mut jobs = Vec::with_capacity(group.len());
                 for (job, found) in group.drain(..) {
                     match found {
@@ -252,6 +261,10 @@ impl Engine {
                 }
                 let gets = jobs.iter().filter_map(|job| {
                     let object = job.source_object.as_ref()?;
+                    // A directory marker holds nothing to read.
+                    if object.kind() == ObjectKind::Dir {
+                        return None;
+                    }
                     let get = Unsigned::new("GET", &object.key);
                     Some(match &object.version {
                         Some(version) => get.query("versionId", version),
@@ -269,7 +282,7 @@ impl Engine {
         };
         let ((), (), signed) = tokio::try_join!(signing_lookups, looking_up, signing)?;
         if signed {
-            self.check_cancelled()?;
+            self.check_signing()?;
             self.finish_authorization().await?;
         }
         Ok(())

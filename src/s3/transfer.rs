@@ -1013,7 +1013,9 @@ impl Engine {
                     // Admission invokes this closure in plan order. Preparing
                     // here keeps queued downloads' directories untouched and
                     // needs no lock shared by the running file transfers.
-                    let prepared = directory_access.prepare(&dst, std::slice::from_ref(&job));
+                    let prepared = self
+                        .check_cancelled()
+                        .and_then(|()| directory_access.prepare(&dst, std::slice::from_ref(&job)));
                     async move {
                         engine.check_cancelled()?;
                         let result = match prepared {

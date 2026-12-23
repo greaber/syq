@@ -373,9 +373,14 @@ async fn a_new_directory_stays_private_if_its_marker_cannot_be_read() {
                 gone: Some("tree/a/".into()),
                 ..Bucket::holding(0)
             });
-            let (engine, _, result) = copy(&bucket, &argv, signs).await;
+            let (engine, authorization, result) = copy(&bucket, &argv, signs).await;
             result.unwrap();
             assert_eq!(engine.progress.errors.load(Relaxed), 1);
+            // Markers are only looked up.
+            let signed = authorization.signed_so_far();
+            let read = |r: &&Unsigned| r.method == "GET" && !r.key.is_empty();
+            let read: Vec<_> = signed.iter().filter(read).map(|r| &r.key[..]).collect();
+            assert!(matches!(signs, Unasked) || read == ["tree/a/file", "tree/b/file"]);
             for directory in ["a", "b"] {
                 let file = std::fs::read(into.join(directory).join("file"));
                 assert_eq!(file.unwrap(), BODY.as_bytes());
