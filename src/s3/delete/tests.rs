@@ -831,3 +831,42 @@ async fn a_key_the_service_keeps_refusing_does_not_hold_up_the_others_of_its_bat
     );
     assert!(next.await.is_ok());
 }
+
+/// Ten connections fit even there.
+#[tokio::test(start_paused = true)]
+async fn deletions_run_side_by_side_where_few_files_can_be_open() {
+    use crate::process::CommandExt as _;
+    const CHILD_ENV: &str = "SYQ_TEST_S3_DELETION_LOW_FD_CHILD";
+    const TEST: &str = "s3::delete::tests::deletions_run_side_by_side_where_few_files_can_be_open";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .status_guarded()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut limit = crate::fsops::nofile_limits().unwrap();
+    limit.rlim_cur = 64;
+    crate::fsops::set_nofile_limits(&limit).unwrap();
+    let counts = Arc::new(Counts::default());
+    let client = client(counts.clone());
+    let args = ["rm", "--on=s3://bucket", "key"].map(std::ffi::OsString::from);
+    let args = crate::cli::Args::parse_args(&args).unwrap();
+    let deleter = Deleter {
+        client: &client,
+        bucket: "bucket",
+        individual: true,
+        retries: 2,
+        concurrency: crate::deletion::Concurrency::s3(&args),
+    };
+    let items: Vec<_> = (0..200).collect();
+    let finished = |_: &usize, result: Outcome| assert!(result.is_ok(), "{result:?}");
+    deleter
+        .run(&items, identify, || Ok(()), finished)
+        .await
+        .unwrap();
+    assert_eq!(counts.calls.load(Relaxed), items.len());
+    assert_eq!(counts.peak.load(Relaxed), 10);
+}

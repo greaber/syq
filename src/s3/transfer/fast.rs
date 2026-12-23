@@ -222,9 +222,9 @@ impl Engine {
     /// If either small batch needs the whole-batch allowance, also reserve room
     /// for the DELETE connections. Otherwise there is room for them beside the
     /// workers' three other descriptors each, as long as they take no more than
-    /// a quarter of the free ones. Deletions keep to that unless the user fixed
-    /// the number of requests. Then reserve room for those connections that are
-    /// more than the workers can take over.
+    /// a quarter of the free ones. Deletions keep to that, or to the ten they may
+    /// always have, unless the user fixed the number of requests. Then reserve
+    /// room for those connections that are more than the workers can take over.
     ///
     /// Other batches keep the usual check after pruning.
     pub(super) fn workers_before_pruning(

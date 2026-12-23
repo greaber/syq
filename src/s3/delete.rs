@@ -80,14 +80,14 @@ struct Shared {
     /// Whether the endpoint refused a batch.
     unsupported: AtomicBool,
 }
-impl Shared {
-    fn start(&self, initial: usize) {
-        // Each request in flight has a connection of its own.
-        let descriptors = tuning::small_object_capacity(1).unwrap_or(1);
-        self.requests.configure(initial, descriptors, false);
-    }
-}
 impl Deleter<'_> {
+    fn start(&self, requests: &Budget, initial: usize) {
+        // Each request in flight has a connection of its own. Where few files
+        // can be open, allow at least the number that batches start with.
+        let descriptors = tuning::small_object_capacity(1).unwrap_or(0);
+        let most = descriptors.max(self.concurrency.initial);
+        requests.configure(initial, most, false);
+    }
     fn share(&self) -> Shared {
         let limit = self.concurrency;
         let requests = Budget::new(
@@ -99,11 +99,11 @@ impl Deleter<'_> {
             unsupported: AtomicBool::new(false),
         };
         // A batch holds as many deletions as a thousand single requests.
-        shared.start(if self.individual {
-            tuning::INITIAL_REQUESTS
-        } else {
-            limit.initial
-        });
+        let initial = match self.individual {
+            true => tuning::INITIAL_REQUESTS,
+            false => limit.initial,
+        };
+        self.start(&shared.requests, initial);
         shared
     }
 
@@ -247,7 +247,7 @@ impl Deleter<'_> {
         } else if let Some(results) = slot.run(self.delete_many(targets)).await {
             return results.into_iter().map(Some).collect();
         } else if !shared.unsupported.swap(true, Relaxed) {
-            shared.start(tuning::INITIAL_REQUESTS);
+            self.start(&shared.requests, tuning::INITIAL_REQUESTS);
             crate::output::diagnostic!(
                 "S3 DeleteObjects returned HTTP 501; deleting objects individually"
             );
