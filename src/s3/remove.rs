@@ -558,7 +558,9 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
         let authorization = super::authorization::connect(args, &options).await?;
         // Through this the lookups also learn that the service refuses
         // requests, and send fewer at a time.
-        let outage = Some(Arc::new(super::outage::Outage::not_started()));
+        let outage = Some(Arc::new(super::outage::Outage::not_started(
+            options.retries,
+        )));
         let (client, _, _) = client::connect_authorized(
             &mut options,
             control,
@@ -657,7 +659,8 @@ pub(super) fn run(args: Args) -> Result<i32> {
         let deleting = std::cell::Cell::new(false);
         // The first selector that cannot be looked up ends planning, with an
         // error of its own.
-        let outage = Arc::new(super::outage::Outage::not_started());
+        let retries = args.storage.options.as_ref().unwrap().retries;
+        let outage = Arc::new(super::outage::Outage::not_started(retries));
         let work = async {
             let mut options = args.storage.options.clone().unwrap();
             let control = Arc::<super::tuning::ControlSamples>::default();

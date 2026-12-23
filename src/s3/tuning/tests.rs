@@ -513,6 +513,76 @@ async fn others_go_early_while_requests_refused_time_and_again_wait_in_line() {
     assert!(sent < 60, "{sent}");
 }
 
+/// If the service refuses some requests time and again and accepts all others, that
+/// says nothing about how many it takes.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_do_not_lower_the_limit() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let (_requests, sent) = refuse_always(&budget, 8).await;
+    let mut others = tokio::task::JoinSet::new();
+    for _ in 0..64 {
+        let budget = budget.clone();
+        others.spawn(async move {
+            loop {
+                let other = budget.acquire().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                answer(&other, 200);
+            }
+        });
+    }
+    // It takes a few answers to tell, and as many for the limit to go back.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let before = sent.load(Relaxed);
+    for second in 20..100 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let limit = budget.limit();
+        assert!(limit >= 64, "{limit} after {second} s");
+    }
+    let refused = sent.load(Relaxed) - before;
+    assert!(refused > 200, "{refused}");
+}
+
+/// A request that is accepted now may have been sent when the service took more.
+#[tokio::test(start_paused = true)]
+async fn long_requests_do_not_show_that_others_are_refused_for_what_they_ask() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let mut long = Vec::new();
+    for _ in 0..20 {
+        long.push(budget.acquire().await);
+    }
+    let (_requests, sent) = refuse_always(&budget, 20).await;
+    for request in long {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        answer(&request, 200);
+    }
+    let sent = sent.load(Relaxed);
+    assert!(sent > 40, "{sent}");
+    assert!(!budget.state.lock().unwrap().apart.selective());
+}
+
+/// Nor does a request that is refused for what it asks change the measurements.
+#[tokio::test(start_paused = true)]
+async fn refusals_by_a_selective_service_leave_the_measurements_alone() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    for _ in 0..20 {
+        let apart = &mut budget.state.lock().unwrap().apart;
+        apart.another_try(true);
+        let others = apart.send_first();
+        apart.first_try(false, others);
+    }
+    let (_other, request) = (budget.acquire().await, budget.acquire().await);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    answer(&request, 503);
+    let state = budget.state.lock().unwrap();
+    let control = state.control.as_ref().unwrap();
+    assert!(state.pressure.is_none() && !control.policy.throttled);
+    // Two requests were in flight for a second.
+    assert_eq!((state.limit, control.window.area), (64, 2.0));
+}
+
 /// Those in flight for long count as accepted, and others can go beside them.
 #[tokio::test(start_paused = true)]
 async fn requests_refused_time_and_again_do_not_wait_for_long_ones_to_end() {
@@ -1291,6 +1361,20 @@ async fn files_refused_for_good_do_not_hold_a_copy_up() {
         // Eight late refusals each, two minutes, and the backoffs.
         let most = 8.0 * late as f64 + 120.0 + 100.0;
         assert!(copied.seconds < most, "{copied:?}, {late} s late");
+    }
+}
+
+/// Each of them is refused up to eleven times. If requests take long, few others
+/// are accepted in between.
+#[tokio::test(start_paused = true)]
+async fn files_refused_for_good_do_not_hold_long_requests_up() {
+    for (files, limit, count) in [(3200, 64, 8), (400, 8, 8), (800, 16, 16), (1600, 32, 4)] {
+        let took = Duration::from_secs(2);
+        let copied = copy(files, limit, took, Limit::PartNever(count, 0)).await;
+        assert_eq!(copied.failed, files / count);
+        // The others take up to 100 s, and these about as long to give up. If they
+        // lowered the limit, the copy would take at least 270 s, or up to an hour.
+        assert!(copied.seconds < 240.0, "{copied:?}");
     }
 }
 

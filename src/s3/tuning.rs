@@ -21,7 +21,8 @@
 //!   unless the service has asked for fewer requests in this batch.
 //! - When the service refuses requests (HTTP 429 or 503), `pressure` finds how
 //!   many it accepts, and these measurements resume once that is as many as
-//!   they had chosen.
+//!   they had chosen. If it refuses some requests for what they ask, that says
+//!   nothing about the limit (`apart`).
 //! - A long request that would hold the copy up goes again (`overdue`), with
 //!   one fewer in flight from then on.
 //! - The limit no longer grows once the last long requests will soon have a slot
@@ -757,8 +758,9 @@ struct State {
     /// `None` when the user fixed the count.
     control: Option<Control>,
     /// Sets the limit from the service's first refusal until it accepts as
-    /// many requests as before.
+    /// many requests as before, which may be `soon` after an outage.
     pressure: Option<Pressure>,
+    soon: bool,
     /// When the task that runs `Budget::keep_time` looks again, if one does.
     alarm: Option<Instant>,
     /// Refused requests that will be sent again.
@@ -891,18 +893,34 @@ impl State {
         self.control.as_ref().map_or(self.limit, |c| c.max)
     }
     /// Tell `pressure`, and the limit of its own that the request may have, of
-    /// an answer to one sent at `place`, which has left the service.
+    /// an answer to one sent at `place`, which has left the service. A refusal
+    /// starts `pressure`.
     fn answered(&mut self, refused: bool, place: &Place, now: Instant) {
         let took = now.saturating_duration_since(place.since);
         let jitter = super::retry::jitter;
         if place.refusals == 0 {
-            self.apart.first_try(refused);
+            self.apart.first_try(refused, place.others);
+        } else {
+            self.apart.another_try(refused);
         }
         if !refused {
             self.apart.accepts(now);
         }
         if let Some(flight) = place.apart {
             self.apart.answered(refused, flight, took, jitter, now);
+        }
+        if refused {
+            // If it was for what it asks, fewer requests would not help.
+            if self.apart.selective() {
+                return;
+            }
+            if let Some(control) = &mut self.control {
+                control.policy.refused();
+                control.window.start = None;
+            }
+            let (limit, in_flight, soon) = (self.limit, self.active + 1, self.soon);
+            self.pressure
+                .get_or_insert_with(|| Pressure::new(limit, in_flight, soon, now));
         }
         let Some(pressure) = &mut self.pressure else {
             return;
@@ -1003,6 +1021,9 @@ impl State {
             pressure.sent(self.active, now);
         }
         self.active += 1;
+        if place.refusals == 0 {
+            place.others = self.apart.send_first();
+        }
         place.apart = self.apart.sent(place.refusals, now);
         place.status = Status::Sent;
         place.accepted = false;
@@ -1047,9 +1068,11 @@ struct Place {
     /// of its own.
     accepted: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
-    /// known there about the last time it was sent.
+    /// known there about the last time it was sent. When it was sent for the first
+    /// time, so many others had been refused since the request before.
     refusals: u32,
     apart: Option<apart::Flight>,
+    others: u32,
     /// Retries left after the next one, how often it went again before its
     /// backoff ended, whether such a try has no answer yet, how much time they
     /// saved, and until when the service asked it to wait.
@@ -1288,6 +1311,7 @@ impl Budget {
                 old: 0,
                 control,
                 pressure: None,
+                soon: super::DEFAULT_RETRIES >= ENOUGH_RETRIES,
                 alarm: None,
                 refused: 0,
                 room: limit,
@@ -1305,8 +1329,10 @@ impl Budget {
         }
     }
     /// Expect each request to be sent again up to `retries` times.
-    pub fn retries(self, retries: u32) -> Self {
-        Self { retries, ..self }
+    pub fn retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self.state.get_mut().unwrap().soon = retries >= ENOUGH_RETRIES;
+        self
     }
     /// Admit requests only within `ceiling` as well, which other budgets
     /// may share.
@@ -1439,6 +1465,7 @@ impl Budget {
                         accepted: false,
                         refusals: 0,
                         apart: None,
+                        others: 0,
                         retries: self.retries,
                         skipped: 0,
                         early: false,
@@ -1473,18 +1500,11 @@ impl Budget {
         turn.resume();
         let mut state = self.state.lock().unwrap();
         // A count the user fixed stays, and its requests keep their slots.
-        let Some(control) = &mut state.control else {
+        if state.control.is_none() {
             return;
-        };
-        control.policy.refused();
-        control.window.start = None;
+        }
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
-        let in_flight = state.active;
-        let soon = self.retries >= ENOUGH_RETRIES;
-        state
-            .pressure
-            .get_or_insert_with(|| Pressure::new(before, in_flight, soon, now));
         place.retries = place.retries.saturating_sub(1);
         place.until = now + wait;
         place.status = Status::Refused {
@@ -1492,6 +1512,7 @@ impl Budget {
         };
         place.shared = None;
         state.refused += 1;
+        state.advance(now);
         state.leave(&place, now);
         state.tried(&mut place, Some(true), now);
         state.answered(true, &place, now);
