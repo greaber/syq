@@ -19,6 +19,12 @@ pub(super) fn serve(
     if fault.starts_with("compare-many-") {
         return serve_many(socket, method, target, requests);
     }
+    if fault == "compare-looked-up" {
+        return serve_looked_up(socket, method, target);
+    }
+    if fault == "compare-stalled-listing" {
+        return serve_stalled_listing(socket, target, &gate.0);
+    }
     if fault.starts_with("compare-needless") {
         return serve_needless(socket, fault, method, target);
     }
@@ -115,8 +121,9 @@ pub(super) fn serve(
         "compare-wide-ranges" => (24 << 20) + 17,
         _ => LENGTH,
     };
-    if fault == "compare-wide-ranges" && (method == "HEAD" || target.contains("list-type=2")) {
-        // Objects of an endpoint nearby are read in fewer, larger ranges.
+    let ranged = matches!(fault, "compare-wide-ranges" | "compare-bad-range");
+    if ranged && (method == "HEAD" || target.contains("list-type=2")) {
+        // An endpoint nearby would get requests for fewer, larger ranges.
         thread::sleep(Duration::from_millis(10));
     }
     if target.contains("list-type=2") {
@@ -190,9 +197,7 @@ pub(super) fn serve(
         return reply(socket, 200, &fields, b"target", false);
     }
     let Some(range) = headers.get("range") else {
-        if fault == "compare-bad-range" {
-            fields.push(("Content-Range".into(), "bytes 0-5/6".into()));
-        }
+        assert!(!ranged, "{fault} is about ranges");
         return reply(socket, 200, &fields, &data(0, length), false);
     };
     let (a, b) = range
@@ -201,12 +206,13 @@ pub(super) fn serve(
         .split_once('-')
         .unwrap();
     let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap());
-    assert!(a <= b && b < length && b - a < 8 << 20);
+    let most = if fault == "compare-wide-ranges" { 4 } else { 8 };
+    assert!(a <= b && b < length && b - a < most << 20);
     if fault == "compare-wide-ranges" {
         if a >= 5 * (4 << 20) {
             gate.1.store(true, Ordering::SeqCst);
         }
-        if a == 4 << 20 && !concurrent_request(&gate.1) {
+        if a == 0 && !concurrent_request(&gate.1) {
             return reply(socket, 503, &[], b"range window did not fill", false);
         }
     }
@@ -271,11 +277,58 @@ fn syq_metadata(kind: &str, digest: Option<&str>) -> Vec<(String, String)> {
     fields
 }
 
+/// Objects without a digest. Whether they are selected takes a request each.
+fn serve_looked_up(socket: &mut TcpStream, method: &str, target: &str) {
+    if target.contains("list-type=2") {
+        let page = target
+            .split("continuation-token=p")
+            .nth(1)
+            .map_or(0, |page| {
+                let digits = page.split('&').next().unwrap();
+                digits.parse::<usize>().unwrap()
+            });
+        let more = match page {
+            0 | 1 => format!(
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>p{}</NextContinuationToken>",
+                page + 1
+            ),
+            _ => "<IsTruncated>false</IsTruncated>".into(),
+        };
+        let entries = (page * 1000..(page + 1) * 1000).map(|i| format!(r#"<Contents><Key>f{i:04}</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>1</Size></Contents>"#)).collect::<String>();
+        let listing = format!("<ListBucketResult>{more}{entries}</ListBucketResult>");
+        return reply(socket, 200, &[], listing.as_bytes(), false);
+    }
+    let mut fields = syq_metadata("file", None);
+    fields.push(("ETag".into(), "\"object\"".into()));
+    if method == "HEAD" {
+        fields.push(("Content-Length".into(), "1".into()));
+        return reply(socket, 200, &fields, b"", true);
+    }
+    reply(socket, 200, &fields, b"x", false)
+}
+
+/// The object on the first page cannot be read, and the second page does not
+/// come before the test has `ended`.
+fn serve_stalled_listing(socket: &mut TcpStream, target: &str, ended: &AtomicBool) {
+    if target.contains("continuation-token=") {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !ended.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        return reply(socket, 500, &[], b"", false);
+    }
+    if target.contains("list-type=2") {
+        let listing = r#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken><Contents><Key>first</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>5</Size></Contents></ListBucketResult>"#;
+        return reply(socket, 200, &[], listing.as_bytes(), false);
+    }
+    reply(socket, 403, &[], b"", false)
+}
+
 /// Refuses every request that cannot matter to `needless_tree`. With
 /// `-failing`, it cannot read the one object whose contents do either.
 fn serve_needless(socket: &mut TcpStream, fault: &str, method: &str, target: &str) {
     if target.contains("list-type=2") {
-        let entries = [("extra", 5), ("length", 5), ("link", 6), ("same", 5), ("z", 5)].map(|(key, size)| format!(r#"<Contents><Key>{key}</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>{size}</Size></Contents>"#)).concat();
+        let entries = [("extra", 5), ("length", 5), ("link", 6), ("points", 6), ("same", 5), ("z", 5)].map(|(key, size)| format!(r#"<Contents><Key>{key}</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>{size}</Size></Contents>"#)).concat();
         let listing = format!(
             "<ListBucketResult><IsTruncated>false</IsTruncated>{entries}</ListBucketResult>"
         );
@@ -284,7 +337,7 @@ fn serve_needless(socket: &mut TcpStream, fault: &str, method: &str, target: &st
     let key = target.split('?').next().unwrap().rsplit('/').next();
     let (kind, size) = match key.unwrap() {
         "length" => ("file", 5),
-        "link" => ("symlink", 6),
+        "link" | "points" => ("symlink", 6),
         "same" => ("file", 5),
         key => {
             let error = format!("needless {method} of {key}");
@@ -301,7 +354,7 @@ fn serve_needless(socket: &mut TcpStream, fault: &str, method: &str, target: &st
         "same" if fault != "compare-needless-failing" => {
             reply(socket, 200, &fields, b"hello", false)
         }
-        "link" => reply(socket, 200, &fields, b"target", false),
+        "points" => reply(socket, 200, &fields, b"target", false),
         key => reply(
             socket,
             500,
@@ -313,7 +366,8 @@ fn serve_needless(socket: &mut TcpStream, fault: &str, method: &str, target: &st
 }
 
 /// A tree beside the objects of `serve_needless`: only `same` can have equal
-/// contents, and only a request tells that `link` is a symlink.
+/// contents, and only a request tells that `link` and `points` are symlinks.
+/// Where one leads matters only for `points`, which is one here as well.
 fn needless_tree(tree: &Path) {
     std::fs::create_dir_all(tree.join("z")).unwrap();
     for (name, contents) in [
@@ -324,6 +378,7 @@ fn needless_tree(tree: &Path) {
     ] {
         std::fs::write(tree.join(name), contents).unwrap();
     }
+    std::os::unix::fs::symlink("target", tree.join("points")).unwrap();
 }
 
 // Keep the first response pending until its independently scheduled peer
@@ -844,10 +899,93 @@ fn objects_are_read_only_where_their_contents_matter() {
     let s = Server::start("compare-needless-failing");
     let out = invoke(&s, dir.path(), &diff, 2);
     let error = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        error.contains("same") || error.contains("S3 GET"),
-        "{error}"
-    );
+    assert!(error.contains("\"same\""), "{error}");
+}
+
+/// Requests that the selection needs and those for contents share one limit.
+/// Neither may hold up the other for good.
+#[test]
+fn a_selection_that_asks_about_objects_leaves_room_to_read_them() {
+    use std::os::unix::process::CommandExt;
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-looked-up");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(["manifest", "create", "digests", "--on", "s3://bucket"])
+        .args(["--compare", "hash,rehash", "--where"])
+        .arg("src.mode & 0o111 = 0")
+        .args(["--s3-region", "us-east-1", "--s3-endpoint", &s.address])
+        .args(["--s3-header", "X-Tigris-Consistent: true"])
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_CONFIG_FILE", dir.path().join("no-config"))
+        .current_dir(dir.path());
+    // Few open files allow few requests at once. On one processor, those of the
+    // selection get all of them.
+    unsafe {
+        command.pre_exec(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let mut one: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(libc::sched_getcpu() as usize, &mut one);
+                libc::sched_setaffinity(0, size_of_val(&one), &one);
+            }
+            let limit = libc::rlimit {
+                rlim_cur: 95,
+                rlim_max: 95,
+            };
+            match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the comparison hangs");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success());
+    let manifest = std::fs::read_to_string(dir.path().join("digests")).unwrap();
+    assert_eq!(manifest.lines().count(), 3000 + 3);
+}
+
+/// An error that is known does not wait for a request that no longer matters.
+#[test]
+fn an_error_does_not_wait_for_the_listing() {
+    let dir = test_support::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("tree")).unwrap();
+    std::fs::write(dir.path().join("tree/first"), "hello").unwrap();
+    let diff = [
+        "diff",
+        "--compare",
+        "hash",
+        "tree",
+        "--to",
+        "s3://bucket",
+        ".",
+    ];
+    let create = ["manifest", "create", "digests", "--on", "s3://bucket"];
+    for arguments in [&diff[..], &create] {
+        let s = Server::start("compare-stalled-listing");
+        let started = std::time::Instant::now();
+        let out = invoke(&s, dir.path(), arguments, 2);
+        let took = started.elapsed();
+        s.gate.0.store(true, Ordering::SeqCst);
+        assert!(took < Duration::from_secs(30), "{took:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("\"first\""), "{error}");
+        assert!(!dir.path().join("digests").exists());
+    }
 }
 
 /// SHA-256 has to take the ranges in order. They are read side by side all

@@ -2,7 +2,7 @@
 //! requests, how many there are at once, and the hashing are those of a copy
 //! that compares existing files.
 use super::*;
-use crate::s3::{admission::Concurrency, listing, tuning};
+use crate::s3::{admission::Concurrency, compare::Details, listing, tuning};
 use std::{collections::VecDeque, sync::atomic::AtomicU8};
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -14,6 +14,10 @@ const RANGES: usize = 32;
 /// An object up to this size takes no longer to get than its metadata does: a
 /// new connection carries that much in its first round trip.
 const TINY: u64 = 16 << 10;
+/// Asking first costs a larger object little next to getting it in vain.
+const SMALL: u64 = 1 << 20;
+/// The most objects that are read in several ranges at once.
+const DIVIDED: usize = 32;
 
 /// Whether the object described last came with a digest that we can use. Those
 /// that syq uploaded do, and others do not, and most trees are all one or the
@@ -32,7 +36,7 @@ impl Stored {
     fn read_first(&self, size: u64) -> bool {
         match self.0.load(Relaxed) {
             Self::YES => false,
-            Self::NO => true,
+            Self::NO => size <= SMALL,
             _ => size <= TINY,
         }
     }
@@ -49,12 +53,13 @@ pub(in crate::s3) struct Reader {
     waiting: Arc<Semaphore>,
     /// The memory of ranges that have been hashed, for others. The allocator
     /// would keep it for each of the many threads.
-    buffers: std::sync::Mutex<Vec<Vec<u8>>>,
+    spare: std::sync::Mutex<Vec<Vec<u8>>>,
+    divided: Semaphore,
 }
 
 pub(in crate::s3) struct Description {
     pub object: Object,
-    /// Where it leads, if it is a symlink.
+    /// Where it leads, if it is a symlink and that was asked for.
     pub target: Option<Vec<u8>>,
     pub digest: Option<String>,
 }
@@ -79,7 +84,8 @@ impl Reader {
             engine: Arc::new(engine),
             stored: Stored::default(),
             waiting: Arc::new(Semaphore::new(WAITING_MIB)),
-            buffers: Default::default(),
+            spare: Default::default(),
+            divided: Semaphore::new(DIVIDED),
         };
         Ok((reader, note))
     }
@@ -97,7 +103,12 @@ impl Reader {
     /// ones, and whether their digests are wanted.
     pub fn workers(&self, sizes: impl Iterator<Item = u64>, digests: bool) -> Result<Concurrency> {
         let read = |size| if digests { size } else { 0 };
-        self.engine.object_workers(sizes.map(read))
+        let mut workers = self.engine.object_workers(sizes.map(read))?;
+        // Many large objects only take a question. `divided` bounds the rest.
+        let requests = self.engine.tuning.request_capacity();
+        let sockets = tuning::small_object_capacity(1).unwrap_or(0);
+        workers.objects = workers.objects.max(requests.min(sockets));
+        Ok(workers)
     }
 
     pub async fn head(&self, listed: &listing::engine::Entry) -> Result<Object> {
@@ -128,17 +139,17 @@ impl Reader {
         Ok((object, (output.body, slot)))
     }
 
-    /// Describe a listed object, with its digest if that is wanted. `known` is
+    /// Describe a listed object, with the details that are `wanted`. `known` is
     /// what an earlier request has found.
     pub async fn describe(
         &self,
         listed: &listing::engine::Entry,
         known: Option<Object>,
-        digest: bool,
+        wanted: Details,
     ) -> Result<Description> {
         let (object, body) = match known {
             Some(object) => (object, None),
-            None if digest && self.reads_first(listed.size) => {
+            None if wanted.digest && self.reads_first(listed.size) => {
                 let (object, body) = self.get(listed).await?;
                 (object, Some(body))
             }
@@ -147,14 +158,17 @@ impl Reader {
         if object.kind() == ObjectKind::Symlink {
             anyhow::ensure!(object.size <= MIB, "S3 symlink target is too large");
             let (body, slot) = body.unzip();
-            let target = self.engine.get_small(&object, body, slot).await?;
+            let target = match wanted.target {
+                true => Some(self.engine.get_small(&object, body, slot).await?),
+                false => None,
+            };
             return Ok(Description {
                 object,
-                target: Some(target),
+                target,
                 digest: None,
             });
         }
-        let digest = match digest {
+        let digest = match wanted.digest {
             true => Some(self.digest(&object, body).await?),
             false => None,
         };
@@ -168,13 +182,17 @@ impl Reader {
     /// Whether to get an object at once. One that takes several requests is
     /// always asked about first, as they can then all be sent together.
     fn reads_first(&self, size: u64) -> bool {
-        let single = match self.algorithm {
-            HashAlgorithm::Blake3 => self.engine.part_size(size),
-            _ => tuning::MIN_DOWNLOAD_PART,
-        };
         // Only the answer to a question tells what the service itself knows.
         let asks = self.service_digests && self.stored.0.load(Relaxed) != Stored::NO;
-        size <= single && (self.rehash || !asks && self.stored.read_first(size))
+        size <= self.single_request(size) && (self.rehash || !asks && self.stored.read_first(size))
+    }
+
+    /// The largest object that is read with one request.
+    fn single_request(&self, size: u64) -> u64 {
+        match self.algorithm {
+            HashAlgorithm::Blake3 => self.engine.part_size(size),
+            _ => tuning::MIN_DOWNLOAD_PART,
+        }
     }
 
     async fn digest(
@@ -190,14 +208,22 @@ impl Reader {
             let digest = of_service.filter(|_| self.service_digests).or(of_syq);
             self.stored.saw(digest.is_some());
             if let Some(digest) = digest {
+                if let Some((mut body, _slot)) = body.filter(|_| object.size <= TINY) {
+                    // It is here already, and the connection can be used again
+                    // once it is read.
+                    while let Ok(Some(_)) = next_body_chunk(&mut body).await {}
+                }
                 return Ok(digest.to_ascii_lowercase());
             }
         }
         // BLAKE3 hashes ranges by themselves, whatever their order.
-        if self.algorithm != HashAlgorithm::Blake3
-            && body.is_none()
-            && object.size > tuning::MIN_DOWNLOAD_PART
-        {
+        let in_order = self.algorithm != HashAlgorithm::Blake3;
+        let divided = body.is_none() && object.size > self.single_request(object.size);
+        let _turn = match divided {
+            true => Some(self.divided.acquire().await?),
+            false => None,
+        };
+        if divided && in_order {
             return self.hash_in_order(object).await;
         }
         let read = self
@@ -206,20 +232,28 @@ impl Reader {
         Ok(read.await?.0)
     }
 
+    /// An empty buffer for a range of `size`, for which there is room.
+    fn buffer(&self, size: usize) -> Vec<u8> {
+        let mut spare = self.spare.lock().unwrap();
+        let fits = spare.iter().rposition(|buffer| buffer.capacity() == size);
+        let buffer = fits.map(|at| spare.swap_remove(at));
+        // Those that nobody uses take room as well.
+        let room = self.waiting.available_permits() * MIB as usize;
+        while spare.iter().map(Vec::capacity).sum::<usize>() > room {
+            spare.pop();
+        }
+        buffer.unwrap_or_else(|| Vec::with_capacity(size))
+    }
+
     /// Hash an object front to back while its next ranges are read.
     async fn hash_in_order(&self, object: &Object) -> Result<String> {
-        let most = self.engine.tuning.request_limit().clamp(1, RANGES);
-        // Keep small objects divisible, and send fewer requests for large ones.
-        let part = if object.size.div_ceil(most as u64) >= 2 * tuning::DOWNLOAD_PART {
-            tuning::DOWNLOAD_PART
-        } else {
-            tuning::MIN_DOWNLOAD_PART
-        };
+        let most = || self.engine.tuning.request_limit().clamp(1, RANGES);
+        let part = ordered_part(object.size, most());
         let parts = object.size.div_ceil(part);
         // Room for two ranges is this object's own, and it only borrows more
         // while there is some. So it neither waits for memory with ranges that
         // others wait for, nor takes it all from objects that come later.
-        let own = (most as u64).min(parts).min(2) as usize;
+        let own = (most() as u64).min(parts).min(2) as usize;
         let mib = (part / MIB) as u32;
         let _own = self.waiting.acquire_many(own as u32 * mib).await?;
         let object = Arc::new(object.clone());
@@ -227,7 +261,7 @@ impl Reader {
         let mut ranges = VecDeque::new();
         let (mut next, mut owned) = (0, 0);
         loop {
-            while next < parts && ranges.len() < most {
+            while next < parts && ranges.len() < most() {
                 let borrowed = if owned < own {
                     owned += 1;
                     None
@@ -240,12 +274,10 @@ impl Reader {
                 let offset = next * part;
                 let length = part.min(object.size - offset);
                 let (engine, object) = (self.engine.clone(), object.clone());
-                let spare = self.buffers.lock().unwrap().pop();
-                let mut bytes = spare.unwrap_or_default();
+                let mut bytes = self.buffer(part as usize);
                 // Runs while this task hashes, and ends with it.
                 let mut range = JoinSet::new();
                 range.spawn(async move {
-                    bytes.reserve_exact(length as usize);
                     let sink = fast::DownloadSink::Buffer(&mut bytes);
                     engine
                         .download_fast_range_into(
@@ -263,10 +295,21 @@ impl Reader {
             let mut bytes = range.join_next().await.expect("one range")??;
             hash.update(&bytes);
             bytes.clear();
-            self.buffers.lock().unwrap().push(bytes);
+            self.spare.lock().unwrap().push(bytes);
             owned -= usize::from(borrowed.is_none());
         }
         Ok(Digest::from_hash(self.algorithm, &hash.finalize()).value)
+    }
+}
+
+/// The size of the ranges in which to read an object that is hashed in order,
+/// with `most` of them at once. Small objects stay divisible, and large ones take
+/// fewer requests.
+fn ordered_part(size: u64, most: usize) -> u64 {
+    if size.div_ceil(most as u64) >= 2 * tuning::DOWNLOAD_PART {
+        tuning::DOWNLOAD_PART
+    } else {
+        tuning::MIN_DOWNLOAD_PART
     }
 }
 

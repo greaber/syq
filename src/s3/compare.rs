@@ -21,7 +21,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
 
 /// Entries found by the listing that may wait for their selection.
 const FOUND: usize = 1024;
@@ -44,9 +47,17 @@ impl std::fmt::Debug for Stored {
     }
 }
 
+/// What a comparison needs of an object beyond its kind and its times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Details {
+    pub(crate) digest: bool,
+    /// Where it leads, if it is a symlink.
+    pub(crate) target: bool,
+}
+
 pub(crate) struct Question {
     stored: Box<Stored>,
-    digest: bool,
+    wanted: Details,
     answer: oneshot::Sender<Result<Value>>,
 }
 
@@ -59,13 +70,12 @@ pub(crate) fn questions() -> (Questions, mpsc::Receiver<Question>) {
 }
 
 impl Questions {
-    /// Ask what an object is, and for its digest as well if a `digest` is
-    /// wanted. The answer comes while the caller goes on.
-    pub(crate) fn ask(&self, stored: Box<Stored>, digest: bool) -> Result<Answer> {
+    /// Ask what an object is. The answer comes while the caller goes on.
+    pub(crate) fn ask(&self, stored: Box<Stored>, wanted: Details) -> Result<Answer> {
         let (answer, receive) = oneshot::channel();
         let question = Question {
             stored,
-            digest,
+            wanted,
             answer,
         };
         let sent = self.0.blocking_send(question);
@@ -83,10 +93,15 @@ impl Answer {
 }
 
 impl Stored {
-    async fn answer(self, reader: &Reader, digest: bool) -> Result<Value> {
+    async fn answer(self, reader: &Reader, wanted: Details) -> Result<Value> {
         let listed = self.object;
-        let found = reader.describe(&listed, self.known, digest).await?;
-        if let Some(target) = found.target {
+        let found = reader.describe(&listed, self.known, wanted).await;
+        let found = found.with_context(|| format!("read S3 object {:?}", listed.key))?;
+        if found.object.kind() == client::ObjectKind::Symlink {
+            // Without a target, the length alone tells it from the others. No
+            // real one holds a zero byte.
+            let unknown = || vec![0; found.object.size as usize];
+            let target = found.target.unwrap_or_else(unknown);
             return Ok(Value::Symlink { target });
         }
         let metadata = found.object.metadata;
@@ -169,7 +184,14 @@ impl Scan<'_> {
         let known = match self.policy.selects_known(facts, selected)? {
             Some(false) => return Ok(None),
             None => {
-                let object = self.reader.head(&o).await?;
+                // Its own task, since nothing polls this one while entries wait
+                // to be sent, and it holds one of the requests that reading the
+                // objects sent before needs as well.
+                let mut head = JoinSet::new();
+                let (reader, listed) = (self.reader.clone(), o.clone());
+                head.spawn(async move { reader.head(&listed).await });
+                let object = head.join_next().await.expect("one request")?;
+                let object = object.with_context(|| format!("read S3 object {:?}", o.key))?;
                 if !self.policy.selects(&object.expression_file(), selected)? {
                     return Ok(None);
                 }
@@ -353,7 +375,8 @@ impl Pages {
 }
 
 /// Send the entries of the tree at `operand` to `rows`, and answer
-/// `questions` about them until nobody can ask any more.
+/// `questions` about them until nobody can ask any more. This ends at once when
+/// the other end of `wanted` is dropped.
 pub(crate) fn scan(
     operand: &Operand,
     mode: Mode,
@@ -361,13 +384,14 @@ pub(crate) fn scan(
     rehash: bool,
     rows: &Rows,
     questions: mpsc::Receiver<Question>,
+    wanted: oneshot::Receiver<()>,
 ) -> Result<()> {
     let args = &operand.args;
     let base = local::key_path(crate::native_find::root_display(
         args.native.source_cwd.as_deref().unwrap_or(b"."),
     ))?;
     let path = &args.native.locations[0].path;
-    super::runtime()?.block_on(async {
+    let work = async {
         let mut connection = args.clone();
         // It is for the other tree, which is on an SSH server.
         connection.auth_from = Default::default();
@@ -404,6 +428,10 @@ pub(crate) fn scan(
             }
         };
         let mut page = pages.next(&store, &prefix).await?;
+        while matches!(&page, Some((objects, true)) if objects.is_empty()) {
+            // It would say nothing about the objects to expect.
+            page = pages.next(&store, &prefix).await?;
+        }
         let first = page.iter().flat_map(|(objects, _)| objects);
         let sizes = root.iter().chain(first).map(|object| object.size);
         let workers = reader.workers(sizes, mode == Mode::Content)?;
@@ -450,11 +478,11 @@ pub(crate) fn scan(
             async move {
                 let Question {
                     stored,
-                    digest,
+                    wanted,
                     mut answer,
                 } = question;
                 let value = tokio::select! {
-                    value = stored.answer(&reader, digest) => value,
+                    value = stored.answer(&reader, wanted) => value,
                     // Nobody waits for it any more.
                     () = answer.closed() => return Ok(()),
                 };
@@ -463,6 +491,12 @@ pub(crate) fn scan(
             }
         });
         tokio::join!(entries, answers).1
+    };
+    super::runtime()?.block_on(async {
+        tokio::select! {
+            ended = work => ended,
+            _ = wanted => Ok(()),
+        }
     })
 }
 mod ordered;

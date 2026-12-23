@@ -66,6 +66,11 @@ impl HttpConnector for Service {
     }
 }
 
+const DIGEST: Details = Details {
+    digest: true,
+    target: false,
+};
+
 fn reader(service: &Service, algorithm: HashAlgorithm, rehash: bool, waiting: usize) -> Reader {
     let argv = ["cp", "--from", "s3://bucket", "object", "--as", "local"];
     let mut engine = super::super::tests::engine(&argv);
@@ -77,7 +82,8 @@ fn reader(service: &Service, algorithm: HashAlgorithm, rehash: bool, waiting: us
         service_digests: false,
         stored: Stored::default(),
         waiting: Arc::new(Semaphore::new(waiting)),
-        buffers: Default::default(),
+        spare: Default::default(),
+        divided: Semaphore::new(DIVIDED),
     }
 }
 
@@ -103,6 +109,14 @@ async fn objects_are_read_at_once_unless_others_had_a_stored_digest() {
             false,
             ["HEAD GET", "GET", "GET", "HEAD", "HEAD GET", "GET"],
         ),
+        // A larger one is asked about whatever the others had.
+        (
+            2 << 20,
+            false,
+            [
+                "HEAD GET", "HEAD GET", "HEAD", "HEAD", "HEAD GET", "HEAD GET",
+            ],
+        ),
         (100, true, ["GET"; 6]),
     ] {
         let service = Service {
@@ -114,7 +128,7 @@ async fn objects_are_read_at_once_unless_others_had_a_stored_digest() {
         let keys = ["a", "b", "stored-a", "stored-b", "c", "d"];
         for (key, expected) in keys.into_iter().zip(expected) {
             let listed = listed(key, &service);
-            let found = reader.describe(&listed, None, true).await.unwrap();
+            let found = reader.describe(&listed, None, DIGEST).await.unwrap();
             let stored = key.starts_with("stored") && !rehash;
             let digest = if stored { &"0".repeat(64) } else { &hash };
             assert_eq!(found.digest.as_ref(), Some(digest), "{key}");
@@ -123,7 +137,8 @@ async fn objects_are_read_at_once_unless_others_had_a_stored_digest() {
         }
         // The body does not matter without the digest.
         let listed = listed("a", &service);
-        let found = reader.describe(&listed, None, false).await.unwrap();
+        let nothing = Details::default();
+        let found = reader.describe(&listed, None, nothing).await.unwrap();
         assert!(found.digest.is_none() && found.target.is_none());
         assert_eq!(*service.requests.lock().unwrap(), ["HEAD"]);
     }
@@ -142,13 +157,12 @@ async fn objects_hashed_in_order_share_memory() {
         };
         let reader = reader(&service, HashAlgorithm::Sha256, true, waiting);
         let listed = listed("object", &service);
-        let all = (0..objects).map(|_| reader.describe(&listed, None, true));
+        let all = (0..objects).map(|_| reader.describe(&listed, None, DIGEST));
         for found in futures_util::future::join_all(all).await {
             assert_eq!(found.unwrap().digest.as_deref(), Some(hash.as_str()));
         }
         assert_eq!(service.most.load(Relaxed), most, "{objects} in {waiting}");
         assert_eq!(reader.waiting.available_permits(), waiting);
-        assert!(reader.buffers.lock().unwrap().len() <= most);
     }
 }
 
@@ -158,11 +172,46 @@ async fn an_object_that_changed_after_the_listing_is_an_error() {
         bytes: vec![7; 100].into(),
         ..Default::default()
     };
-    for digest in [true, false] {
+    for wanted in [DIGEST, Details::default()] {
         let reader = reader(&service, HashAlgorithm::Blake3, false, WAITING_MIB);
         let mut listed = listed("a", &service);
         listed.etag = Some("\"earlier\"".into());
-        let error = reader.describe(&listed, None, digest).await.err().unwrap();
+        let error = reader.describe(&listed, None, wanted).await.err().unwrap();
         assert!(error.to_string().contains("changed after listing"));
+    }
+}
+
+#[test]
+fn ranges_hashed_in_order_follow_the_object_and_the_requests() {
+    for (size, most, part) in [
+        ((4 << 20) + 1, 32, 4 << 20),
+        (511 << 20, 32, 4 << 20),
+        (512 << 20, 32, 8 << 20),
+        (8 << 30, 32, 8 << 20),
+        (24 << 20, 2, 4 << 20),
+        (32 << 20, 2, 8 << 20),
+    ] {
+        assert_eq!(ordered_part(size, most), part, "{size} by {most}");
+    }
+}
+
+/// Buffers of both sizes together never take more than what may wait, those
+/// included that nobody uses.
+#[tokio::test]
+async fn buffers_of_all_sizes_share_the_memory() {
+    let reader = reader(&Service::default(), HashAlgorithm::Sha256, true, 256);
+    for round in 0..6 {
+        let mib = if round % 2 == 0 { 4 } else { 8 };
+        let mut used = Vec::new();
+        while let Ok(room) = reader.waiting.clone().try_acquire_many_owned(mib) {
+            used.push((reader.buffer((mib as usize) << 20), room));
+            let spare = reader.spare.lock().unwrap();
+            let held = used.iter().map(|(buffer, _)| buffer).chain(spare.iter());
+            let held: usize = held.map(Vec::capacity).sum();
+            assert!(held <= 256 << 20, "{held} in round {round}");
+        }
+        assert_eq!(used.len(), 256 / mib as usize);
+        let returned = used.into_iter().map(|(buffer, _)| buffer);
+        reader.spare.lock().unwrap().extend(returned);
     }
 }

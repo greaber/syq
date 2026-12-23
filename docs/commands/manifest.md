@@ -110,8 +110,8 @@ syq manifest create [OPTIONS] <FILE> [PATH]
 Verification uses the digest algorithm recorded in the manifest. For S3 it
 can reuse a stored syq digest or an AWS full-object SHA-256. If another tool
 may have changed the bytes while copying syq's metadata, use `--compare rehash`
-to read the current bytes. An object that is missing from the manifest or has
-another size is never downloaded. See [Use S3 storage](../object-storage.md)
+to read the current bytes. The contents of an object that is missing from the
+manifest or has another size are not read. See [Use S3 storage](../object-storage.md)
 for named endpoints and their credentials.
 
 Verification reports `missing`, `extra`, `size-mismatch`, `hash-mismatch`,
