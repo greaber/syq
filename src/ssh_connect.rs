@@ -9,7 +9,8 @@
 //! That command is this program again. It asks the syq that started ssh for a
 //! connection, which syq then makes, hands it to ssh and ends: no data goes
 //! through it. If syq cannot connect, it ends that ssh, which has said nothing
-//! yet, and starts ssh as usual to try for itself and say what is wrong.
+//! about the server yet, and starts ssh as usual to try for itself and say
+//! what is wrong.
 //!
 //! A server counts a connection that does not log in against this machine, so
 //! syq makes none before there is an ssh waiting for it.
@@ -19,7 +20,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{AsFd, AsRawFd as _, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,11 +36,26 @@ const CONFIGURATION: Duration = if cfg!(debug_assertions) {
 
 /// How long looking up the host's key and addresses may take. ssh need not
 /// look for the addresses again.
-const LOOKUP: Duration = Duration::from_secs(1);
+const LOOKUP: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(20)
+} else {
+    Duration::from_secs(1)
+};
 
 /// How long a host has to accept the connection before ssh tries instead. A
 /// first packet that is lost is sent again after a second.
 const CONNECT: Duration = Duration::from_secs(2);
+
+/// How long ssh has to ask for its connection. If its error output goes to a
+/// pipe that nobody reads yet, a very verbose one could fill that before.
+const REQUEST: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(20)
+} else {
+    Duration::from_secs(5)
+};
+
+/// How often a wait looks for an interrupt, in milliseconds.
+const LOOK: libc::c_int = 20;
 
 /// ssh starts a `ProxyCommand` with this shell instead of the user's. That
 /// one may print something as it starts, which would go to ssh in place of
@@ -78,19 +94,18 @@ struct Direct {
 }
 
 impl Connections {
-    /// What ssh says it would do for `login`, a complete ssh command for
-    /// `host`, if it would connect straight to one of the host's addresses.
+    /// What ssh says it would do for `login`, a complete ssh command, if it
+    /// would connect straight to one of its host's addresses.
     /// `directory` is as for `offer`.
     pub(crate) fn configuration(
         &self,
         login: &Command,
-        host: &str,
         directory: &Path,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Option<String> {
         let config = program().and_then(|program| {
             let mut known = self.known();
-            let direct = known.direct(login, host, directory, &program, cancelled)?;
+            let direct = known.direct(login, directory, &program, cancelled)?;
             Some(direct.config.clone())
         });
         if config.is_none() {
@@ -99,24 +114,27 @@ impl Connections {
         config
     }
 
-    /// The command to start instead of `login`, a complete ssh command for
-    /// `host`, and the offer to `serve` it with. The command also gets
+    /// The command to start instead of `login`, a complete ssh command, and
+    /// the offer to `serve` it with. The command also gets
     /// `options`, which take precedence. The offer's socket goes in
-    /// `directory`, if there is a private one. None if ssh would do more
-    /// than connect to one of the host's addresses, if anything here is
-    /// unclear, or once `cancelled`. Then `login` does it all.
+    /// `directory`, if there is a private one. There is no offer if ssh has to
+    /// ask about the host's key, and so to connect itself. None if ssh would
+    /// do more than connect to one of the host's addresses, if anything here
+    /// is unclear, or once `cancelled`. Then `login` does it all.
     pub(crate) fn offer(
         &self,
         login: &Command,
         options: &[String],
-        host: &str,
         directory: Option<&Path>,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Option<(Command, Offer)> {
+    ) -> Option<(Command, Option<Offer>)> {
         let offered = program().and_then(|program| {
-            let (route, socket) = self
+            let prepared = self
                 .known()
-                .prepare(login, host, directory, &program, cancelled)?;
+                .prepare(login, directory, &program, cancelled)?;
+            let Some((route, socket)) = prepared else {
+                return Some((with_options(login, options), None));
+            };
             let command = with_connection_from(&socket, &program, options, login)?;
             let listener =
                 crate::process::with_inheritance_guard(|| UnixListener::bind(&socket)).ok()?;
@@ -125,8 +143,32 @@ impl Connections {
                 socket,
                 route,
             };
-            Some((command, offer))
+            Some((command, Some(offer)))
         });
+        if offered.is_none() {
+            self.leave_to_ssh();
+        }
+        offered
+    }
+
+    /// As `offer`, for a login that has arguments of its own, so that it can
+    /// share no route. It does not wait for the others to find theirs.
+    pub(crate) fn offer_separately(
+        &self,
+        login: &Command,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(Command, Option<Offer>)> {
+        let directory = {
+            let mut known = self.known();
+            if known.left_to_ssh {
+                return None;
+            }
+            known.offered += 1;
+            let name = known.offered.to_string();
+            known.own_directory()?.join(name)
+        };
+        std::fs::create_dir(&directory).ok()?;
+        let offered = Self::default().offer(login, &[], Some(&directory), cancelled);
         if offered.is_none() {
             self.leave_to_ssh();
         }
@@ -168,76 +210,198 @@ impl Offer {
         end: impl FnOnce(),
     ) -> bool {
         // ssh sends no output before it has logged in, only its end.
-        let asking =
-            first_ready(self.listener.as_raw_fd(), output.as_fd().as_raw_fd()).and_then(|()| {
-                let (asking, _) =
-                    crate::process::with_inheritance_guard(|| self.listener.accept()).ok()?;
-                Some(asking)
-            });
-        let served = asking.as_ref().is_some_and(|asking| {
-            let connection = (!cancelled()).then(|| self.route.connect()).flatten();
-            connection.is_some_and(|connection| {
-                let descriptors = [connection.as_raw_fd()];
-                crate::descriptor_broker::send_message(asking.as_raw_fd(), &[0], &descriptors)
-                    .is_ok()
-            })
-        });
+        let mut ended = || cancelled() || wait(output.as_fd().as_raw_fd(), libc::POLLIN, 0);
+        let asking = self.request(&mut ended);
+        let served = self.hand_over(asking.as_ref(), &mut ended);
         if !served {
             // Before `asking` closes, on which ssh would complain.
             end();
         }
         served
     }
+
+    /// The connection of the process that asks. None if ssh has `ended` before.
+    fn request(&self, ended: &mut dyn FnMut() -> bool) -> Option<UnixStream> {
+        while !wait(self.listener.as_raw_fd(), libc::POLLIN, LOOK) {
+            if ended() {
+                return None;
+            }
+        }
+        let accepted = crate::process::with_inheritance_guard(|| self.listener.accept());
+        accepted.ok().map(|(asking, _)| asking)
+    }
+
+    /// Connect for the process that asks, unless ssh has `ended`.
+    fn hand_over(&self, asking: Option<&UnixStream>, ended: &mut dyn FnMut() -> bool) -> bool {
+        asking.is_some_and(|asking| {
+            self.route.connect(ended).is_some_and(|connection| {
+                let descriptors = [connection.as_raw_fd()];
+                crate::descriptor_broker::send_message(asking.as_raw_fd(), &[0], &descriptors)
+                    .is_ok()
+            })
+        })
+    }
 }
 
-/// Wait for one of the descriptors to have something to read, or its end.
-/// None if `other` has.
-fn first_ready(first: RawFd, other: RawFd) -> Option<()> {
-    let mut descriptors = [first, other].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
+/// Wait up to `milliseconds` until `descriptor` is ready for `events`.
+fn wait(descriptor: RawFd, events: libc::c_short, milliseconds: libc::c_int) -> bool {
+    let mut waiting = libc::pollfd {
+        fd: descriptor,
+        events,
         revents: 0,
-    });
-    while unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) } < 0 {
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return None;
-        }
+    };
+    unsafe { libc::poll(&mut waiting, 1, milliseconds) > 0 }
+}
+
+/// An ssh that logs in, however it was started.
+pub(crate) trait Ssh {
+    fn has_ended(&mut self) -> bool;
+    /// How it ended. Kill it if it has not.
+    fn end(&mut self) -> Option<ExitStatus>;
+}
+
+/// Whether an ssh that ended like this without a connection of its own must
+/// not start again. A signal ended it, which may be ending syq as well, or it
+/// ran its command over a connection that was there already.
+pub(crate) fn is_over(status: ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+    const FAILED: i32 = 255;
+    match status.code() {
+        Some(code) => code != FAILED,
+        None => status.signal() != Some(libc::SIGKILL),
     }
-    (descriptors[1].revents == 0).then_some(())
+}
+
+impl Ssh for std::process::Child {
+    fn has_ended(&mut self) -> bool {
+        !matches!(self.try_wait(), Ok(None))
+    }
+
+    fn end(&mut self) -> Option<ExitStatus> {
+        let _ = self.kill();
+        // Waiting closes its input, which the caller may still expect.
+        let input = self.stdin.take();
+        let ended = self.wait().ok();
+        self.stdin = input;
+        ended
+    }
+}
+
+impl Ssh for crate::process_group::ProcessGroup {
+    fn has_ended(&mut self) -> bool {
+        !matches!(self.poll(), Ok(None))
+    }
+
+    fn end(&mut self) -> Option<ExitStatus> {
+        self.close().ok()
+    }
+}
+
+impl Connections {
+    /// As `offer`, for a `login` that joins the master at `control` if that is
+    /// there. None if it is, and otherwise `login` is to become it.
+    pub(crate) fn offer_to_master(
+        &self,
+        login: &Command,
+        control: &Path,
+        directory: Option<&Path>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(Command, Option<Offer>)> {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        // None if a master may be there, and whether a socket is.
+        let abandoned = || match crate::persistence::connect_without_waiting(control) {
+            Err(error) if error.kind() == NotFound => Some(false),
+            Err(error) if error.kind() == ConnectionRefused => Some(true),
+            _ => None,
+        };
+        abandoned()?;
+        // Unlike with `auto`, ssh is then certain to ask for a connection.
+        let master = with_options(login, &["-o".into(), "ControlMaster=yes".into()]);
+        let (master, offer) = self.offer(&master, &[], directory, cancelled)?;
+        // Without one, `login` does as well.
+        let offer = offer?;
+        // Another command may have become the master meanwhile. With `auto`,
+        // ssh would remove the socket of one that is gone.
+        if abandoned()? {
+            let _ = std::fs::remove_file(control);
+        }
+        Some((master, Some(offer)))
+    }
+
+    /// Start `login`, or the command that `offer` returned for it, which this
+    /// then serves. `start` starts a command after it has set what is no
+    /// argument, such as where its output goes. It does so again for `login`
+    /// if the first ssh failed without a connection, unless a signal or this
+    /// process ended that. While a signal is ending syq, it starts nothing.
+    pub(crate) fn start<S: Ssh, E>(
+        &self,
+        offered: Option<(Command, Option<Offer>)>,
+        login: &mut Command,
+        cancelled: &dyn Fn() -> bool,
+        mut start: impl FnMut(&mut Command) -> Result<S, E>,
+    ) -> Result<S, E> {
+        crate::process::termination::wait_if_terminating();
+        if let Some((mut command, offer)) = offered {
+            let mut ssh = start(&mut command)?;
+            let Some(offer) = offer else {
+                return Ok(ssh);
+            };
+            let deadline = Instant::now() + REQUEST;
+            let mut ended = || cancelled() || ssh.has_ended();
+            let asking = offer.request(&mut || ended() || Instant::now() >= deadline);
+            if offer.hand_over(asking.as_ref(), &mut ended) {
+                return Ok(ssh);
+            }
+            let status = ssh.end();
+            // Not before, or ssh would complain.
+            drop(asking);
+            crate::process::termination::wait_if_terminating();
+            if cancelled() || status.is_some_and(is_over) {
+                return Ok(ssh);
+            }
+            self.leave_to_ssh();
+        }
+        start(login)
+    }
 }
 
 impl Known {
-    /// The route for `login`, and a path for the socket to fetch it from.
+    fn own_directory(&mut self) -> Option<&Path> {
+        if self.directory.is_none() {
+            self.directory = crate::conn::private_ssh_directory(&std::env::temp_dir()).ok();
+        }
+        self.directory.as_ref().map(|own| own.path())
+    }
+
+    /// The route for `login`, and a path for the socket to fetch it from. Only
+    /// None inside if ssh has to ask about the host's key. The answer may save
+    /// that for the next login.
     fn prepare(
         &mut self,
         login: &Command,
-        host: &str,
         directory: Option<&Path>,
         program: &str,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Option<(Route, PathBuf)> {
+    ) -> Option<Option<(Route, PathBuf)>> {
         if self.left_to_ssh {
             return None;
         }
-        if directory.is_none() && self.directory.is_none() {
-            self.directory = crate::conn::private_ssh_directory(&std::env::temp_dir()).ok();
-        }
-        let directory = directory
-            .or(self.directory.as_ref().map(|own| own.path()))?
-            .to_owned();
-        let direct = self.direct(login, host, &directory, program, cancelled)?;
-        if direct.route.addresses.is_empty() {
-            direct.route.look_up(cancelled)?;
+        let directory = match directory {
+            Some(directory) => directory.to_owned(),
+            None => self.own_directory()?.to_owned(),
+        };
+        let direct = self.direct(login, &directory, program, cancelled)?;
+        if direct.route.addresses.is_empty() && direct.route.look_up(cancelled).is_none() {
+            return direct.route.key_name.is_some().then_some(None);
         }
         let route = direct.route.clone();
         self.offered += 1;
-        Some((route, directory.join(self.offered.to_string())))
+        Some(Some((route, directory.join(self.offered.to_string()))))
     }
 
     fn direct(
         &mut self,
         login: &Command,
-        host: &str,
         directory: &Path,
         program: &str,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -258,7 +422,7 @@ impl Known {
                     return None;
                 }
                 let connected = with_connection_from(&directory.join("0"), program, &[], login)?;
-                let config = configuration(login, &connected, host, cancelled)?;
+                let config = configuration(login, &connected, cancelled)?;
                 self.recent.push(Direct {
                     arguments,
                     found: Instant::now(),
@@ -272,6 +436,23 @@ impl Known {
     }
 }
 
+/// `login` with `options` before its own. ssh keeps the first value that it is
+/// given for an option.
+fn with_options(login: &Command, options: &[String]) -> Command {
+    let mut command = Command::new(login.get_program());
+    command.args(options).args(login.get_args());
+    for (name, value) in login.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    if let Some(directory) = login.get_current_dir() {
+        command.current_dir(directory);
+    }
+    command
+}
+
 /// `login` with `options`, fetching its connection from `socket`.
 fn with_connection_from(
     socket: &Path,
@@ -280,14 +461,16 @@ fn with_connection_from(
     login: &Command,
 ) -> Option<Command> {
     let socket = socket.to_str().filter(|path| plain(path))?;
-    let mut command = Command::new(login.get_program());
-    command
-        // ssh keeps the first value it is given for an option.
-        .args(["-o", "ProxyUseFdpass=yes", "-o"])
-        .arg(format!("ProxyCommand={program} {FLAG} {socket}"))
-        .args(options)
-        .args(login.get_args())
-        .env("SHELL", SHELL);
+    let mut first = [
+        "-o".to_owned(),
+        "ProxyUseFdpass=yes".to_owned(),
+        "-o".to_owned(),
+        format!("ProxyCommand={program} {FLAG} {socket}"),
+    ]
+    .to_vec();
+    first.extend_from_slice(options);
+    let mut command = with_options(login, &first);
+    command.env("SHELL", SHELL);
     Some(command)
 }
 
@@ -313,7 +496,6 @@ pub(crate) fn run(argv: &[OsString]) -> bool {
 fn configuration(
     login: &Command,
     connected: &Command,
-    host: &str,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
     let deadline = Instant::now() + CONFIGURATION;
@@ -322,11 +504,11 @@ fn configuration(
     // a connection that does not log in, so ssh alone runs it. A setting that
     // contains the shell's path differs between the two.
     let ask = |command: &Command, shell: &str| {
-        let mut question = Command::new(command.get_program());
-        question.args(command.get_args()).env("SHELL", shell);
+        let mut question = with_options(command, &[]);
+        question.env("SHELL", shell);
         crate::ssh_config::SshConfig::for_command(
             &question,
-            host,
+            "a login",
             // An interrupt must not look like an answer (`answer`).
             crate::ssh_config::Group::Own,
             deadline,
@@ -388,6 +570,14 @@ fn is_openssh(program: &OsStr) -> bool {
         })
 }
 
+/// Whether a line of ssh's configuration may send `SHELL` to the server.
+fn sends_shell(line: &str) -> bool {
+    line.strip_prefix("sendenv ").is_some_and(|pattern| {
+        let start = pattern.split(['*', '?']).next();
+        start.is_some_and(|start| "SHELL".starts_with(start))
+    })
+}
+
 /// Neither a shell nor ssh's own `%` expansion changes such text.
 fn plain(text: &str) -> bool {
     !text.is_empty()
@@ -443,13 +633,16 @@ impl Route {
             && !switch("canonicalizehostname")?
             && !switch("checkhostip")?
             && !switch("nohostauthenticationforlocalhost")?
-            // Not every build of ssh has this one.
+            // Not every build of ssh has these. With the second one, which is
+            // Apple's, it would not check who the server is.
             && switch("gssapitrustdns") != Some(true)
+            && matches!(value("nohostauthenticationforproxycommand"), None | Some("no" | "false"))
             // ssh would use a connection it finds there and not this one.
             && (none("controlpath") || switch("controlmaster") == Some(true))
             // These depend on the shell, which is `SHELL` for this login.
             && !switch("permitlocalcommand")?
-            && !config.contains("${SHELL}");
+            && !config.contains("${SHELL}")
+            && !config.lines().any(sends_shell);
         if !direct {
             return None;
         }
@@ -492,7 +685,7 @@ impl Route {
     }
 
     /// Find the host's addresses. None if there are none, or if ssh would ask
-    /// about its key.
+    /// about its key. Only then `key_name` is left.
     fn look_up(&mut self, cancelled: &dyn Fn() -> bool) -> Option<()> {
         let deadline = Instant::now() + LOOKUP;
         if let Some(name) = &self.key_name {
@@ -513,7 +706,11 @@ impl Route {
                             .any(|line| !line.trim_start().starts_with(['#', '@']))
                     })
             };
-            if !self.key_files.iter().any(found) {
+            let found = self.key_files.iter().any(found);
+            if found || cancelled() || Instant::now() >= deadline {
+                self.key_name = None;
+            }
+            if !found {
                 return None;
             }
         }
@@ -530,14 +727,11 @@ impl Route {
         (!self.addresses.is_empty()).then_some(())
     }
 
-    fn connect(&self) -> Option<TcpStream> {
+    fn connect(&self, ended: &mut dyn FnMut() -> bool) -> Option<TcpStream> {
         let deadline = Instant::now() + self.timeout;
         self.addresses.iter().find_map(|&address| {
-            let left = deadline.saturating_duration_since(Instant::now());
             let address = SocketAddr::new(address, self.port);
-            let connection = (!left.is_zero())
-                .then(|| TcpStream::connect_timeout(&address, left).ok())
-                .flatten()?;
+            let connection = connect(&address, deadline, ended)?;
             // As in ssh, the connection is good without these.
             let _ = connection.set_nodelay(true);
             if self.keepalive {
@@ -546,6 +740,40 @@ impl Route {
             Some(connection)
         })
     }
+}
+
+/// Connect until `deadline`, or until ssh has `ended`: a host that does not
+/// answer must not hold up an interrupt.
+fn connect(
+    address: &SocketAddr,
+    deadline: Instant,
+    ended: &mut dyn FnMut() -> bool,
+) -> Option<TcpStream> {
+    let mut over = || ended() || Instant::now() >= deadline;
+    if over() {
+        return None;
+    }
+    let socket = crate::process::with_inheritance_guard(|| {
+        let domain = socket2::Domain::for_address(*address);
+        socket2::Socket::new(domain, socket2::Type::STREAM, None)
+    })
+    .ok()?;
+    socket.set_nonblocking(true).ok()?;
+    if let Err(error) = socket.connect(&(*address).into()) {
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return None;
+        }
+        while !wait(socket.as_raw_fd(), libc::POLLOUT, LOOK) {
+            if over() {
+                return None;
+            }
+        }
+        if !matches!(socket.take_error(), Ok(None)) {
+            return None;
+        }
+    }
+    socket.set_nonblocking(false).ok()?;
+    Some(socket.into())
 }
 
 /// What `command` prints, if it succeeds. It runs in a group of its own: an
@@ -707,6 +935,8 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
             assert_eq!(route(&line).key_name, None);
         }
         route("proxyjump none");
+        route("sendenv LC_*");
+        route("nohostauthenticationforproxycommand no");
         // The master of a private directory always makes a new connection.
         let master = format!("{}\ncontrolmaster true", with("controlpath /tmp/s"))
             .replace("controlmaster false\n", "");
@@ -727,7 +957,13 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
             "controlpath /home/alice/.ssh/shared",
             "gssapitrustdns yes",
             "identityfile ~/.ssh/${SHELL}",
+            "sendenv SHELL",
+            "sendenv S*",
+            "sendenv *",
             "nohostauthenticationforlocalhost yes",
+            "nohostauthenticationforproxycommand yes",
+            "nohostauthenticationforproxycommand true",
+            "nohostauthenticationforproxycommand ask",
             "permitlocalcommand yes",
             "connectionattempts 3",
             "connecttimeout soon",
@@ -790,13 +1026,39 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
         assert_eq!(find("addressfamily inet6", "127.0.0.1"), None);
     }
 
+    /// Otherwise an interrupt would have no effect until the time is up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_that_does_not_answer_does_not_hold_up_an_interrupt() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Nobody accepts, so with a short queue later attempts get no answer.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let soon = || Instant::now() + Duration::from_millis(300);
+        let queued: Vec<_> =
+            std::iter::from_fn(|| connect(&address, soon(), &mut || false)).collect();
+        assert!(!queued.is_empty());
+        let asked = std::cell::Cell::new(0);
+        let mut interrupted = || asked.replace(asked.get() + 1) == 3;
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(600);
+        assert!(connect(&address, deadline, &mut interrupted).is_none());
+        assert!(started.elapsed() < Duration::from_secs(60));
+        // The time that another address took counts as well.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        assert!(connect(&address, Instant::now(), &mut || false).is_none());
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+    }
+
     #[test]
     fn the_next_address_is_tried_after_a_refusal() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut route = Route::direct(DIRECT).unwrap();
         route.port = listener.local_addr().unwrap().port();
         route.addresses = vec!["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()];
-        let connection = route.connect().unwrap();
+        let connection = route.connect(&mut || false).unwrap();
         assert_eq!(
             connection.peer_addr().unwrap(),
             listener.local_addr().unwrap()
@@ -804,6 +1066,6 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
         assert!(connection.nodelay().unwrap());
         assert!(socket2::SockRef::from(&connection).keepalive().unwrap());
         drop(listener);
-        assert!(route.connect().is_none());
+        assert!(route.connect(&mut || false).is_none());
     }
 }

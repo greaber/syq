@@ -19,6 +19,7 @@ return_receiver=no
 enrollment=no
 via=no
 jump=no
+syq_connects=no
 for argument do
     if [ "$next_is_host" = true ]; then
         host=$argument
@@ -39,6 +40,8 @@ for argument do
         FingerprintHash=sha256) enrollment=yes ;;
         # The retry through a server names its own jump.
         ProxyCommand=ssh\ *) via=yes ;;
+        # syq makes the TCP connection for this login.
+        ProxyCommand=*\ --ssh-connect\ *) syq_connects=yes ;;
         -W) jump=yes ;;
         *--return-receiver*) return_receiver=yes ;;
         -S) next_is_control_path=true ;;
@@ -62,14 +65,14 @@ fi
 
 trace=${SYQ_REAL_SSH_TRACE_FILE:-/tmp/syq-real-ssh-ssh.trace}
 # Append fields so positional readers of the existing columns remain valid.
-printf 'phase=start\tpid=%s\thost=%s\tcontrol_master=%s\tcontrol_path=%s\tcontrol_socket=%s\tstrict_mux=%s\treturn_receiver=%s\tentry_key=%s\tquery=%s\tenrollment=%s\tvia=%s\tjump=%s\n' \
-    "$$" "$host" "$control_master" "$control_path" "$control_socket" "$strict_mux" "$return_receiver" "$entry_key" "$query" "$enrollment" "$via" "$jump" >>"$trace"
+printf 'phase=start\tpid=%s\thost=%s\tcontrol_master=%s\tcontrol_path=%s\tcontrol_socket=%s\tstrict_mux=%s\treturn_receiver=%s\tentry_key=%s\tquery=%s\tenrollment=%s\tvia=%s\tjump=%s\tsyq_connects=%s\n' \
+    "$$" "$host" "$control_master" "$control_path" "$control_socket" "$strict_mux" "$return_receiver" "$entry_key" "$query" "$enrollment" "$via" "$jump" "$syq_connects" >>"$trace"
 # Every connection to an enrolled receiver uses its entry key. The copy's
 # control connects first and its workers after it, so while the route test
 # blocks workers, the first of these connections passes and the rest fail.
 blocked=no
 blocked_message='restricted SSH worker blocked by the route test'
-if [ "$entry_key" = yes ] && [ -f /tmp/syq-real-ssh-block-restricted-workers ]; then
+if [ "$entry_key" = yes ] && [ "$query" = no ] && [ -f /tmp/syq-real-ssh-block-restricted-workers ]; then
     if [ -e /tmp/syq-real-ssh-block-restricted-workers.control ]; then
         blocked=yes
     else
@@ -78,7 +81,7 @@ if [ "$entry_key" = yes ] && [ -f /tmp/syq-real-ssh-block-restricted-workers ]; 
 fi
 # The slot test holds a copy's workers the same way until it removes the
 # file, so that they start while other sessions hold the receiver's slots.
-if [ "$entry_key" = yes ] && [ -f /tmp/syq-real-ssh-hold-restricted-workers ]; then
+if [ "$entry_key" = yes ] && [ "$query" = no ] && [ -f /tmp/syq-real-ssh-hold-restricted-workers ]; then
     if [ -e /tmp/syq-real-ssh-hold-restricted-workers.control ]; then
         : >/tmp/syq-real-ssh-hold-restricted-workers.waiting
         waited=0
@@ -123,6 +126,6 @@ else
     "$ssh_client" "$@"
     status=$?
 fi
-printf 'phase=end\tpid=%s\thost=%s\tcontrol_master=%s\tcontrol_path=%s\tcontrol_socket=%s\tstrict_mux=%s\tstatus=%s\treturn_receiver=%s\tentry_key=%s\n' \
-    "$$" "$host" "$control_master" "$control_path" "$control_socket" "$strict_mux" "$status" "$return_receiver" "$entry_key" >>"$trace"
+printf 'phase=end\tpid=%s\thost=%s\tcontrol_master=%s\tcontrol_path=%s\tcontrol_socket=%s\tstrict_mux=%s\tstatus=%s\treturn_receiver=%s\tentry_key=%s\tquery=%s\tsyq_connects=%s\n' \
+    "$$" "$host" "$control_master" "$control_path" "$control_socket" "$strict_mux" "$status" "$return_receiver" "$entry_key" "$query" "$syq_connects" >>"$trace"
 exit "$status"

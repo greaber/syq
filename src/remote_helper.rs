@@ -214,7 +214,7 @@ manifest="$tmp.json"
 zstd_manifest="$tmp.zstd.json"
 {create_directory}
 cleanup() {{ rm -f "$tmp" "$archive" "$manifest" "$zstd_manifest"; }}
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT HUP INT TERM PIPE
 if command -v curl >/dev/null 2>&1; then
     downloader=curl
 elif command -v wget >/dev/null 2>&1; then
@@ -400,7 +400,7 @@ if ! mv "$tmp" "$program"; then
     exit {install_failed_exit}
 fi
 cleanup
-trap - EXIT HUP INT TERM
+trap - EXIT HUP INT TERM PIPE
 {install_command}"#,
         directory = helper_directory(target.key),
         create_directory = create_helper_directory(),
@@ -438,7 +438,7 @@ tmp="$dir/.syq.$$.upload"
 {create_directory}
 umask 077
 cleanup() {{ rm -f "$tmp"; }}
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT HUP INT TERM PIPE
 if ! cat > "$tmp"; then
     echo "syq: could not upload the remote helper" >&2
     exit {install_failed_exit}
@@ -472,7 +472,7 @@ if ! mv "$tmp" "$program"; then
     exit {install_failed_exit}
 fi
 cleanup
-trap - EXIT HUP INT TERM
+trap - EXIT HUP INT TERM PIPE
 umask "$install_umask"
 {install_command}"#,
         directory = helper_directory(target.key),
@@ -727,6 +727,35 @@ mod tests {
             "the download left files behind"
         );
         output
+    }
+
+    /// Nobody reads why it fails then.
+    #[test]
+    fn an_upload_cut_off_with_its_connection_leaves_no_file() {
+        use crate::process::CommandExt as _;
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let root = crate::test_support::tempdir().unwrap();
+        let target = Target::from_uname("Linux", "x86_64").unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &upload_script(target)])
+            .env("HOME", root.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        drop((child.stdout.take(), child.stderr.take()));
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"the first part of a helper").unwrap();
+        drop(input);
+        assert!(!child.wait().unwrap().success());
+        let directory = root
+            .path()
+            .join(".local/lib/syq")
+            .join(helper_identity())
+            .join(target.key);
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
     }
 
     #[test]

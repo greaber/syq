@@ -93,7 +93,9 @@ pub(super) struct Overdue {
     rate: f64,
     share: f64,
     best: f64,
+    /// The most that have been in flight, in all and since the `trail` begins.
     busiest: usize,
+    peak: usize,
     /// Seconds until the rest of the copy is done at that rate.
     end: f64,
 }
@@ -297,6 +299,34 @@ impl Overdue {
             watched: self.watched,
             ..Self::default()
         };
+        self.begin();
+        self.busiest = self.peak;
+    }
+    /// What moves counts from now on. On a busy machine, most requests may be done before
+    /// anything looks at them.
+    fn begin(&mut self) {
+        let at = Instant::now();
+        let began = *self.began.get_or_insert(at);
+        let now = at.saturating_duration_since(began).as_secs_f64();
+        let moving = self.moving.iter().map(|moving| moving.progress().bytes);
+        let total = self.moved + moving.sum::<u64>();
+        self.trail.0 = VecDeque::from([Mark {
+            took: now,
+            bytes: total,
+            now,
+            total,
+        }]);
+        self.peak = self.moving.len();
+    }
+    /// The attempt `moving` starts.
+    fn starts(&mut self, moving: Arc<Moving>) {
+        if !self.watched {
+            // It is the first one, or the first after a while.
+            self.begin();
+        }
+        self.moving.push(moving);
+        self.peak = self.peak.max(self.moving.len());
+        self.busiest = self.busiest.max(self.peak);
     }
     /// The attempt `moving` has ended, and moved all at `speed` if it succeeded.
     fn ended(&mut self, moving: &Arc<Moving>, speed: Option<f64>) {
@@ -335,7 +365,6 @@ impl Overdue {
         let span = (self.end / 8.0).clamp(least, least.max(MOST));
         // The last few requests do not fill the path, least of all those that
         // are overdue. What is left may include files that will be skipped.
-        self.busiest = self.busiest.max(flight);
         let full = active + limit / 8 >= limit;
         let busy = full && left > flying || 2 * flight >= self.busiest;
         let mark = Mark {
@@ -351,7 +380,8 @@ impl Overdue {
             self.best = rate.max(self.best * (1.0 - fades));
             if rate > self.best / 4.0 {
                 self.rate = rate;
-                self.share = rate / flight as f64;
+                // Unless enough of them were in flight, it is that of earlier ones too.
+                self.share = rate / if busy { flight } else { self.peak } as f64;
             }
         }
         if self.rate == 0.0 {
@@ -531,7 +561,7 @@ impl Permit {
             progress: Default::default(),
             overdue: Notify::new(),
         });
-        state.overdue.moving.push(moving.clone());
+        state.overdue.starts(moving.clone());
         if !std::mem::replace(&mut state.overdue.watched, true) {
             tokio::spawn(Budget::watch(Arc::downgrade(budget)));
         }
