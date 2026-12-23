@@ -205,7 +205,7 @@ fn collect_data_extents_with(
     }
 }
 
-fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Result<()> {
+pub(crate) fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Result<()> {
     while remaining > 0 {
         let n = remaining.min(ZEROS.len() as u64) as usize;
         file.write_all_at(&ZEROS[..n], offset)?;
@@ -273,6 +273,22 @@ impl HoleWrite {
             growth: None,
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called before each request that this thread's writes make.
+    pub(crate) static BEFORE_REQUEST: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_request() {
+    BEFORE_REQUEST.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook()
+        }
+    });
 }
 
 /// One ordered request, including both its wire gaps and its scanned extents.
@@ -345,6 +361,8 @@ impl RangeWriter<'_> {
         if len == 0 {
             return Ok(0);
         }
+        #[cfg(test)]
+        before_request();
         #[cfg(target_os = "linux")]
         let zeros = || write_zeros_at(file, offset, len).map(|()| len);
         match self.mode {
@@ -399,6 +417,8 @@ impl RangeWriter<'_> {
     }
 
     pub(crate) fn write_data(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
+        #[cfg(test)]
+        before_request();
         self.finish_write(self.file.write_all_at(data, offset))
     }
 }
@@ -505,6 +525,22 @@ pub(crate) fn plan<'a>(
 }
 
 impl Planned<'_> {
+    /// Whether it takes several requests, between which the file holds old
+    /// bytes beside new ones.
+    pub(crate) fn takes_steps(&self) -> bool {
+        self.requests.len() > 1
+    }
+
+    /// Clear the whole range before `apply`, if that takes several requests.
+    pub(crate) fn clear_first(&self, file: &File) -> io::Result<()> {
+        if self.takes_steps() {
+            HoleWrite::Punch
+                .writer(file)
+                .gap(self.offset, self.data.len() as u64)?;
+        }
+        Ok(())
+    }
+
     /// Make the planned requests, in order.
     pub(crate) fn apply(&self, file: &File) -> io::Result<()> {
         self.apply_counted(file).map(|_| ())
@@ -528,6 +564,8 @@ impl Planned<'_> {
         };
         let mut written = 0;
         for request in &self.requests {
+            #[cfg(test)]
+            before_request();
             match request {
                 Request::Write(range) => {
                     let result = write(&self.data[range.clone()], self.offset + range.start as u64);

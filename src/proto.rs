@@ -1207,44 +1207,6 @@ pub(crate) struct Preparation {
 
 pub(crate) use syq_proto::payload::SparseExtent;
 
-const PAGE: u64 = 4096;
-
-/// Whether the gaps between and around `extents`, in a range of `len` bytes,
-/// start and end where pages do, as those of filesystems do.
-pub(crate) fn gaps_are_pages(len: u64, extents: &[SparseExtent]) -> bool {
-    extents.iter().all(|extent| {
-        let start = u64::from(extent.off);
-        let end = start + extent.data.len() as u64;
-        start.is_multiple_of(PAGE) && (end == len || end.is_multiple_of(PAGE))
-    })
-}
-
-/// `extents`, of a range of `len` bytes, grown to whole pages with the zeros
-/// around them, so that what is left of each gap satisfies `gaps_are_pages`.
-pub(crate) fn whole_page_extents(len: u64, extents: &[SparseExtent]) -> Vec<SparseExtent> {
-    let mut pages: Vec<SparseExtent> = Vec::with_capacity(extents.len());
-    for extent in extents {
-        let start = u64::from(extent.off) / PAGE * PAGE;
-        let stop = u64::from(extent.off) + extent.data.len() as u64;
-        let end = stop.next_multiple_of(PAGE).min(len);
-        // The last page of one extent can be the first of the next.
-        let shared = pages
-            .last()
-            .is_some_and(|last| u64::from(last.off) + last.data.len() as u64 > start);
-        if !shared {
-            pages.push(SparseExtent {
-                off: start as u32,
-                data: Vec::new(),
-            });
-        }
-        let page = pages.last_mut().expect("an extent to grow");
-        page.data.resize((end - u64::from(page.off)) as usize, 0);
-        let at = (extent.off - page.off) as usize;
-        page.data[at..at + extent.data.len()].copy_from_slice(&extent.data);
-    }
-    pages
-}
-
 /// Validate sparse extents against their declared logical length `len`.
 pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {
     if u64::from(len) > MAX_READ_BYTES {

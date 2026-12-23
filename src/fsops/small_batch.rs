@@ -354,6 +354,25 @@ enum Updated {
     Absent,
 }
 
+/// Write `data` at `off` over old bytes, which zeros must replace too, with
+/// `clear_first` as for `CachedFile::write_range_at`.
+fn write_over(
+    file: &File,
+    data: &[u8],
+    off: u64,
+    sparse: bool,
+    clear_first: bool,
+) -> io::Result<()> {
+    if !sparse {
+        return file.write_all_at(data, off);
+    }
+    let planned = crate::sparse::plan(file, data, off, true)?;
+    if clear_first {
+        planned.clear_first(file)?;
+    }
+    planned.apply(file)
+}
+
 /// Write each run of a patch's new blocks into `file` at its offset, over
 /// whatever old bytes lie there, calling `each` with its offset and length
 /// once it is written. Returns the bytes written. `label` names the file.
@@ -361,6 +380,7 @@ fn write_new_blocks(
     file: &File,
     patch: &SmallPatch,
     sparse: bool,
+    clear_first: bool,
     label: &Path,
     mut each: impl FnMut(u64, usize) -> Result<()>,
 ) -> Result<u64> {
@@ -380,13 +400,8 @@ fn write_new_blocks(
             .data
             .get(taken..taken + len)
             .context("patch contents end early")?;
-        // Old bytes lie under these blocks: zeros must replace them.
-        if sparse {
-            crate::sparse::write_at(file, bytes, off, true)
-        } else {
-            file.write_all_at(bytes, off)
-        }
-        .with_context(|| format!("write {} @{off}", label.display()))?;
+        write_over(file, bytes, off, sparse, clear_first)
+            .with_context(|| format!("write {} @{off}", label.display()))?;
         each(off, len)?;
         taken += len;
     }
@@ -1452,14 +1467,21 @@ impl FsOps {
                 reuses_own_end(patch, file.metadata()?.len())?;
             }
         }
-        let written = write_new_blocks(file, patch, self.sparse, &target.label, |_off, _len| {
-            #[cfg(debug_assertions)]
-            record_test_event(
-                "SYQ_TEST_DESTINATION_WRITES",
-                format_args!("write {_off} {_len}"),
-            )?;
-            Ok(())
-        })?;
+        let written = write_new_blocks(
+            file,
+            patch,
+            self.sparse,
+            self.whole_unit_writes,
+            &target.label,
+            |_off, _len| {
+                #[cfg(debug_assertions)]
+                record_test_event(
+                    "SYQ_TEST_DESTINATION_WRITES",
+                    format_args!("write {_off} {_len}"),
+                )?;
+                Ok(())
+            },
+        )?;
         writing.bytes(written);
         drop(writing);
         check_written_file(&target.root, Some(dev), file, &target.label)?;
@@ -1641,7 +1663,14 @@ impl FsOps {
             self.operation
                 .span(crate::transfer_observations::Stage::DestinationWrite)
         });
-        let taken = write_new_blocks(file, patch, self.sparse, &stage.label, |_, _| Ok(()))?;
+        let taken = write_new_blocks(
+            file,
+            patch,
+            self.sparse,
+            self.whole_unit_writes,
+            &stage.label,
+            |_, _| Ok(()),
+        )?;
         match (&writing, unobserved) {
             (Some(writing), _) => writing.bytes(taken),
             (None, Some(bytes)) => {
@@ -1687,7 +1716,7 @@ impl FsOps {
         let patch = source.patch;
         if stage.cloned && self.whole_unit_writes {
             // It is the whole old file, before any new block is written.
-            shorten(&stage.file, patch.len)?;
+            keep_reusable(&stage.file, patch.len, true)?;
             if writes_end(patch) {
                 empty_end(&stage.file, patch.len)?;
             }
@@ -1746,10 +1775,13 @@ impl FsOps {
             let patch = source.patch;
             // The blocks an ordinary patch reuses can end past the last whole
             // unit. Nothing hashes its stage.
-            let len = if self.whole_unit_writes && writes_end(patch) {
-                source.basis.len.min(unit_start(patch.len))
-            } else if self.whole_unit_writes {
-                reusable_len(source.basis.len, patch.len)
+            let len = if self.whole_unit_writes {
+                let reusable = reusable_len(source.basis.len, patch.len, true);
+                if writes_end(patch) {
+                    reusable.min(unit_start(patch.len))
+                } else {
+                    reusable
+                }
             } else {
                 let reusable = patch
                     .len

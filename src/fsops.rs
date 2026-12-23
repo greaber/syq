@@ -67,24 +67,29 @@ fn ensure_copy_length(file: &File, size: u64) -> io::Result<()> {
 
 /// How much of a file of `old_len` bytes a new one of `len` may take over: all
 /// of it, or whole units (`proto::MIN_HASH_BLOCK_BYTES`) if the new one is
-/// shorter. The source sends what follows, as it gets no hash of it.
-fn reusable_len(old_len: u64, len: u64) -> u64 {
+/// shorter. With `whole_units`, as for a restricted receiver, also if it is
+/// longer. The source sends what follows, as it gets no hash of it.
+fn reusable_len(old_len: u64, len: u64, whole_units: bool) -> u64 {
     if old_len > len {
         unit_start(len)
+    } else if old_len < len && whole_units {
+        unit_start(old_len)
     } else {
         old_len
     }
 }
 
-/// Shorten a file with older contents to `len`, if it is longer. It is cut
-/// where a unit starts first, so that it never holds part of one of theirs.
-fn shorten(file: &File, len: u64) -> io::Result<()> {
-    let start = unit_start(len);
-    if file.metadata()?.len() > len {
-        if start < len {
-            file.set_len(start)?;
+/// Leave of a file with older contents what one of `len` bytes may take over,
+/// and shorten it to `len` if it is longer. It is cut where a unit starts
+/// first, so that it never holds part of one of theirs.
+fn keep_reusable(file: &File, len: u64, whole_units: bool) -> io::Result<()> {
+    let old_len = file.metadata()?.len();
+    let reusable = reusable_len(old_len, len, whole_units);
+    if reusable < old_len {
+        file.set_len(reusable)?;
+        if reusable < len && len < old_len {
+            file.set_len(len)?;
         }
-        file.set_len(len)?;
     }
     Ok(())
 }
@@ -112,7 +117,7 @@ fn clear_end_in_place(target: &RootedTarget, file: &File, len: u64) -> Result<()
     if start < len && current.len() > start {
         require_only_name(target, &current)?;
         let end = current.len().min(start + MIN_HASH_BLOCK_BYTES);
-        file.write_all_at(&vec![0; (end - start) as usize], start)
+        crate::sparse::write_zeros_at(file, start, end - start)
             .with_context(|| format!("write {} @{start}", target.label.display()))?;
     }
     Ok(())

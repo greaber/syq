@@ -492,12 +492,7 @@ impl FsOps {
                 .as_ref()
                 .context("streamed patch has no stage")?;
             if stream.seeded {
-                // Old bytes lie under these blocks: zeros must replace them.
-                if self.sparse {
-                    crate::sparse::write_at(&stage.file, bytes, off, true)
-                } else {
-                    stage.file.write_all_at(bytes, off)
-                }
+                write_over(&stage.file, bytes, off, self.sparse, self.whole_unit_writes)
             } else {
                 stream.prefix.write(&stage.file, bytes, off, self.sparse)
             }

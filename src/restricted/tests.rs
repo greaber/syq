@@ -16436,6 +16436,65 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         assert_eq!(hashes(call(&authority, &mut ops, request).unwrap()), [zero]);
     }
 
+    // Nor does one that goes on past the old file's end hold what the old file
+    // had of that unit. A write of a few zeros could leave the last bytes alone
+    // among them, and the old file is there to try again with.
+    let stage_of = |path: &Path| {
+        let partial = format!(".{}.syq-tmp.", path.file_name().unwrap().to_str().unwrap());
+        let mut names = fs::read_dir(&target)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        names.find(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with(&partial)
+        })
+    };
+    for route in 0..4 {
+        let (authority, mut ops, path) = fresh(false);
+        let long = 3 * UNIT;
+        let prepare = |size: usize, attempt: u32| {
+            let mut request = prepare(&path, size);
+            if let Request::Prepare {
+                inplace,
+                update,
+                attempt: at,
+                create_if_missing,
+                ..
+            } = &mut request
+            {
+                (*inplace, *update, *at) = (false, None, attempt);
+                *create_if_missing = false;
+            }
+            request
+        };
+        let seed = |clone_final| Request::SeedBasis {
+            path: path_bytes(&path),
+            copy_id: id,
+            len: long as u64,
+            final_ranges: None,
+            block: UNIT as u64,
+            attempt: 0,
+            clone_final,
+        };
+        let requests = match route {
+            0 => vec![stage(&path, long)],
+            1 => vec![seed(false)],
+            2 => vec![seed(true)],
+            // The stage of the same length has the old end. It is prepared again.
+            _ => vec![stage(&path, secret.len()), prepare(long, 1)],
+        };
+        for request in requests {
+            call(&authority, &mut ops, request).unwrap();
+        }
+        let held = fs::read(stage_of(&path).unwrap()).unwrap();
+        assert_eq!(held.len(), long, "{route}");
+        // Without a clone, the stage may wait for the comparison to fill it.
+        for (new, old) in held.chunks(UNIT).zip(secret.chunks(UNIT)).take(2) {
+            assert!(new == old || new.iter().all(|byte| *byte == 0), "{route}");
+        }
+        assert!(held[2 * UNIT..].iter().all(|byte| *byte == 0), "{route}");
+    }
+
     // The sender writes over whole units of it only.
     let (authority, mut ops, path) = fresh(false);
     call(&authority, &mut ops, stage(&path, secret.len())).unwrap();
@@ -16530,11 +16589,15 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
     // Nor does the stage of a streamed patch hold a unit of both before the
     // patch ends, or the old end that the patch replaces. It has a name that
     // other connections can ask about.
-    for old_len in [32 * UNIT, 18 * UNIT - 1] {
+    for (old_len, len) in [
+        (32 * UNIT, 18 * UNIT - 1),
+        (18 * UNIT - 1, 18 * UNIT - 1),
+        (17 * UNIT + 4097, 18 * UNIT - 1),
+        (17 * UNIT + 4097, 18 * UNIT),
+    ] {
         let long: Vec<u8> = (0..old_len).map(|at| (at % 251 + 1) as u8).collect();
         let (authority, mut ops, path) = fresh(false);
         fs::write(&path, &long).unwrap();
-        let len = 18 * UNIT - 1;
         let read = Request::HashExistingBatch {
             block: UNIT as u64,
             files: vec![existing_read(&path, len as u64)],
@@ -16553,30 +16616,22 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         patch.basis = existing.fingerprint;
         let begin = Request::PatchBegin {
             patch: Box::new(patch),
-            data_len: UNIT as u64 - 1,
+            data_len: (len - 17 * UNIT) as u64,
             compared_in: 1,
         };
         assert!(matches!(
             call(&authority, &mut ops, begin).unwrap(),
             proto::Response::Ok
         ));
-        let partial = format!(".{}.syq-tmp.", path.file_name().unwrap().to_str().unwrap());
         let check = || {
-            let stage = fs::read_dir(&target)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| {
-                    let name = path.file_name().unwrap().to_str().unwrap();
-                    name.starts_with(&partial)
-                })
-                .expect("the patch has a stage");
+            let stage = stage_of(&path).expect("the patch has a stage");
             // Pieces can wait in the receiver, so the unit may be missing.
             let held = fs::read(&stage).unwrap();
             assert!(held[..17 * UNIT] == long[..17 * UNIT]);
             assert!(held[17 * UNIT..].iter().all(|byte| *byte == 0));
         };
         check();
-        let data = vec![0; UNIT - 1];
+        let data = vec![0; len - 17 * UNIT];
         let piece = Request::PatchData {
             hash: crate::fsops::content_digest(&data),
             data: data.clone().into(),
@@ -17160,4 +17215,58 @@ fn a_file_whose_end_was_emptied_is_not_published() {
     run(write);
     run(finalize_request(&path, proto::TargetCondition::Any));
     assert!(fs::read(&path).unwrap() == new);
+}
+
+/// A connection that still has a published file open writes no end of it, as it
+/// would one of the file that is staged for the same name since.
+#[test]
+fn a_published_file_gets_no_new_end_from_a_connection_left_behind() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let path = target.join("file");
+    let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
+    set_hash_block(&mut authority, UNIT as u64);
+    let run = |ops: &mut crate::fsops::FsOps, mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        match response {
+            proto::Response::Err(error) => Err(error),
+            proto::Response::EndpointError(error) => Err(error.message),
+            _ => Ok(()),
+        }
+    };
+    let len = UNIT + 100;
+    let stage = Request::StageBasis {
+        path: path_bytes(&path),
+        copy_id: [1; 16],
+        len: len as u64,
+        block: UNIT as u64,
+        allow_final: false,
+        attempt: 0,
+    };
+    let write = |byte: u8| {
+        let data = vec![byte; len];
+        Request::WriteRange {
+            path: path_bytes(&path),
+            inplace: false,
+            copy_id: [1; 16],
+            attempt: 0,
+            off: 0,
+            hash: crate::fsops::content_digest(&data),
+            data: data.into(),
+        }
+    };
+    let (mut behind, mut ahead) = (authority.test_ops(), authority.test_ops());
+    run(&mut behind, stage.clone()).unwrap();
+    run(&mut behind, write(1)).unwrap();
+    let publish = finalize_request(&path, proto::TargetCondition::Any);
+    run(&mut ahead, publish).unwrap();
+    run(&mut ahead, stage).unwrap();
+    let error = run(&mut behind, write(2)).unwrap_err();
+    assert!(error.contains("is not open in this receiver"), "{error}");
+    assert!(fs::read(&path).unwrap() == vec![1; len]);
 }

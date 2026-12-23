@@ -407,6 +407,15 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
     }))
 }
 
+/// The name of the file held for `target`, if it is still `file`.
+pub(super) fn name_of(target: For<'_>, file: &CachedFile) -> Option<RelativePath> {
+    registry()
+        .held
+        .get(&target.key())
+        .filter(|held| file.is_held_as(&held.in_use))
+        .map(|held| held.relative.clone())
+}
+
 /// Declare the file held for `target` `declared` bytes long, as a request
 /// that prepares it again does.
 pub(super) fn declare(target: For<'_>, declared: u64) {

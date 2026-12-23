@@ -1097,10 +1097,10 @@ impl FsOps {
             // A retry can write directly into the held sidecar without
             // seeding it. Give sparse stages their full length as on first
             // creation: a trailing hole need not write anything at EOF.
-            if old_size > size || (self.sparse && old_size < size) {
+            if old_size > size || ((self.sparse || self.whole_unit_writes) && old_size < size) {
                 let length = self.guarded_length(&file, None)?;
                 let mut declared = length.as_ref().map(|length| length.alone());
-                shorten(&file, size)?;
+                keep_reusable(&file, size, self.whole_unit_writes)?;
                 self.set_copy_length(&file, size)?;
                 if let Some(declared) = &mut declared {
                     declared.declare(size);
@@ -1560,11 +1560,11 @@ impl FsOps {
             None if basis_size.is_some() => output.metadata()?.len(),
             None => 0,
         };
-        let reusable = reusable_len(old_len, len);
+        let reusable = reusable_len(old_len, len, self.whole_unit_writes);
         if input.is_none() {
             // The stage's own contents, before anything is hashed: the hashes
             // tell what it keeps.
-            shorten(&output, len)?;
+            keep_reusable(&output, len, self.whole_unit_writes)?;
         }
         // Another process can change the donor all the same. A sender that may
         // read what the destination holds learns nothing from that.
@@ -1624,7 +1624,7 @@ impl FsOps {
             )?;
             // Never replace an existing partial with an older final-file donor.
             if donor_changed()? {
-                shorten(&output, unit_start(reusable))?;
+                keep_reusable(&output, unit_start(reusable), true)?;
             }
             ensure_copy_length(&output, len)?;
             if let Some(declared) = &mut seeding {
@@ -1681,7 +1681,7 @@ impl FsOps {
         let cloned = false;
         if cloned && donor_changed()? {
             // Before anything is hashed, too.
-            shorten(&output, unit_start(reusable))?;
+            keep_reusable(&output, unit_start(reusable), true)?;
         }
         if basis_size.unwrap_or(0) == 0 && !cloned {
             self.preallocate_new_partial(&output, len)?;
@@ -3461,17 +3461,9 @@ impl FsOps {
             "sparse write offset overflow"
         );
         self.check_sparse_payload(len, extents, hash)?;
-        let whole_pages;
-        let mut extents = extents;
-        if self.whole_unit_writes && !crate::proto::gaps_are_pages(len, extents) {
-            // The gaps are cleared one by one. A sender that chose tiny ones
-            // would leave a few old bytes between its own meanwhile.
-            whole_pages = crate::proto::whole_page_extents(len, extents);
-            extents = &whole_pages;
-        }
-        let sparse = self.sparse;
+        let (sparse, clear_first) = (self.sparse, self.whole_unit_writes);
         self.write_held_range(target, inplace, attempt, off, len, |file| {
-            file.write_sparse_range_at(off, len, extents, sparse, inplace)
+            file.write_sparse_range_at(off, len, extents, sparse, inplace, clear_first)
         })
     }
 
@@ -3484,8 +3476,9 @@ impl FsOps {
         data: &[u8],
         sparse: bool,
     ) -> Result<()> {
+        let clear_first = self.whole_unit_writes;
         self.write_held_range(target, inplace, attempt, off, data.len() as u64, |file| {
-            file.write_range_at(data, off, sparse)?;
+            file.write_range_at(data, off, sparse, clear_first)?;
             Ok(data.len() as u64)
         })
     }
@@ -3559,9 +3552,9 @@ impl FsOps {
             }
             // An in-place request whose name held another file writes a stage
             // (`create_inplace_output`).
-            let in_place = match end.is_some().then(|| stages::get(held)).transpose()? {
+            let in_place = match end.is_some().then(|| stages::name_of(held, file)) {
                 None => false,
-                Some(Some(held)) => inplace && held.relative == rooted.relative,
+                Some(Some(name)) => inplace && name == rooted.relative,
                 // Published since. Its end is not to be written any more.
                 Some(None) => return Ok(Err(stages::not_held(label))),
             };
