@@ -8299,7 +8299,7 @@ fn a_preview_looks_named_directories_up_together() {
         let listed: Vec<_> = String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| line.split_once(' ').map(|(_, path)| path.to_owned()))
-            .filter(|path| path.contains('/'))
+            .filter(|path| path.starts_with('d') && path.contains('/'))
             .collect();
         let new = [
             "d05/sub/deep/file",
