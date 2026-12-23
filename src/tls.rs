@@ -11,9 +11,21 @@ struct Trust {
     empty_store: Option<String>,
 }
 
+#[cfg(test)]
+static ROOTS_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // Load roots for the first client, then reuse them for the lifetime of this
 // process.
-static ROOTS: LazyLock<CertificateResult> = LazyLock::new(rustls_native_certs::load_native_certs);
+static ROOTS: LazyLock<CertificateResult> = LazyLock::new(|| {
+    #[cfg(test)]
+    ROOTS_LOADED.store(true, std::sync::atomic::Ordering::Release);
+    rustls_native_certs::load_native_certs()
+});
+
+#[cfg(test)]
+pub(crate) fn roots_loaded() -> bool {
+    ROOTS_LOADED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 static TRUST: LazyLock<Trust> = LazyLock::new(|| {
     let loaded = &*ROOTS;

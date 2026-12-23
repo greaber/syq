@@ -238,10 +238,23 @@ libc.workspace = true
 serde_json.workspace = true
 jsonschema = { version = "0.64", default-features = false }
 
-# BLAKE3 uses C/NEON on ARM, unlike the x86 assembly backend. Keep it
-# optimized in debug/test builds so hashing does not dominate race-test waits.
-[profile.dev.package.blake3]
-opt-level = 3
+# BLAKE3 uses C/NEON on ARM, unlike the x86 assembly backend, and pure-Rust
+# big-integer RSA and transfer hashing/crypto crates are slow at opt-level = 1.
+# Keep them at opt-level = 3 in development/test builds; disabling overflow and
+# debug checks on `num-bigint-dig` and `rsa` lets LLVM unroll the Montgomery
+# carry loop during 3072/4096-bit RSA key generation.
+[profile.dev.package]
+blake3.opt-level = 3
+chacha20.opt-level = 3
+chacha20poly1305.opt-level = 3
+crypto-bigint.opt-level = 3
+curve25519-dalek.opt-level = 3
+md-5.opt-level = 3
+num-bigint-dig = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+poly1305.opt-level = 3
+rsa = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+sha2.opt-level = 3
+xxhash-rust.opt-level = 3
 
 [lints]
 workspace = true
