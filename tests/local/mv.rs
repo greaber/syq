@@ -1808,3 +1808,40 @@ fn mv_removes_a_source_whose_path_goes_through_another_source() {
     assert_eq!(read(&t.path("d/x/f")), b"f");
     assert!(!t.path("real/x").exists());
 }
+
+/// Sources share the descriptor of the directory that holds them, so a move
+/// can name more of them than the process may open files.
+#[test]
+fn mv_renames_more_sources_than_it_may_open_files() {
+    let t = Tmp::new();
+    let names: Vec<String> = (0..600)
+        .map(|index| format!("d{}/f{index}", index % 3))
+        .collect();
+    for name in &names {
+        write(&t.path(name), name.as_bytes());
+    }
+    let first = inode(&t.path("d0/f0"));
+    let mut args = vec!["mv"];
+    args.extend(names.iter().map(String::as_str));
+    args.extend(["--into", "dest"]);
+    let mut command = verb(&t, &args);
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 256,
+                rlim_max: 256,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.run().unwrap();
+    assert_output_ok(&output);
+    assert_eq!(inode(&t.path("dest/f0")), first);
+    for name in &names {
+        let (_, file) = name.split_once('/').unwrap();
+        assert_eq!(read(&t.path("dest").join(file)), name.as_bytes());
+    }
+}
