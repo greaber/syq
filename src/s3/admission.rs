@@ -6,7 +6,10 @@
 //! whether the request checks the object or transfers it, so objects that
 //! turn out to need nothing hold no permit and finish at once.
 use anyhow::Result;
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{
+    future::{self, Either},
+    stream, Stream, StreamExt,
+};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -179,13 +182,14 @@ impl<T> Drop for Task<T> {
 
 /// The results of `lookups` in their order. Those after the next result run
 /// ahead of it, as many as the limit on `requests` can use and at most
-/// `most`, so no more results than that wait for their turn.
+/// `most`, so no more results than that wait for their turn. What is known
+/// without a lookup is given as its result.
 ///
-/// Each runs in a task of its own. One that has a request in flight then
-/// finishes it, and gives up its slot, also while the caller is busy with an
-/// earlier result and polls nothing here.
+/// Each lookup runs in a task of its own. One that has a request in flight
+/// then finishes it, and gives up its slot, also while the caller is busy with
+/// an earlier result and polls nothing here.
 pub(super) fn in_order<T, F>(
-    lookups: impl Stream<Item = F>,
+    lookups: impl Stream<Item = Either<Result<T>, F>>,
     requests: Arc<super::tuning::Budget>,
     most: usize,
 ) -> impl Stream<Item = Result<T>>
@@ -200,8 +204,11 @@ where
         let mut open = true;
         while open && running.len() < ahead.min(most).max(1) {
             match lookups.as_mut().poll_next(cx) {
-                Poll::Ready(Some(lookup)) => {
-                    running.push_back(Task(tokio::spawn(Box::pin(lookup))));
+                Poll::Ready(Some(Either::Left(known))) => {
+                    running.push_back(Either::Left(future::ready(known)));
+                }
+                Poll::Ready(Some(Either::Right(lookup))) => {
+                    running.push_back(Either::Right(Task(tokio::spawn(Box::pin(lookup)))));
                 }
                 Poll::Ready(None) => open = false,
                 Poll::Pending => break,

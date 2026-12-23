@@ -303,6 +303,10 @@ async fn streamed_jobs_stop_arriving_after_an_error() {
     assert!(feed.await.unwrap() <= started + 2);
 }
 
+fn asked<T, F>(lookups: impl Iterator<Item = F>) -> impl Stream<Item = Either<Result<T>, F>> {
+    stream::iter(lookups.map(Either::Right))
+}
+
 #[tokio::test(start_paused = true)]
 async fn lookups_run_ahead_of_the_next_result_as_the_request_limit_allows() {
     let requests = Arc::new(Budget::new(Some(4), None));
@@ -322,7 +326,7 @@ async fn lookups_run_ahead_of_the_next_result_as_the_request_limit_allows() {
         }
     });
     let begun = tokio::time::Instant::now();
-    let results = in_order(stream::iter(lookups), requests.clone(), usize::MAX);
+    let results = in_order(asked(lookups), requests.clone(), usize::MAX);
     let mut results = std::pin::pin!(results);
     assert_eq!(results.next().await.unwrap().unwrap(), 0);
     // Twice the limit: those that wait for a slot show that there is demand.
@@ -341,7 +345,7 @@ async fn lookups_run_ahead_of_the_next_result_as_the_request_limit_allows() {
         started.fetch_add(1, SeqCst);
         std::future::ready(Ok(()))
     });
-    let results = in_order(stream::iter(lookups), requests.clone(), 3);
+    let results = in_order(asked(lookups), requests.clone(), 3);
     let mut results = std::pin::pin!(results);
     results.next().await.unwrap().unwrap();
     assert_eq!(started.load(SeqCst), 3);
@@ -360,7 +364,7 @@ async fn lookups_finish_their_requests_while_the_caller_is_busy() {
             Ok(n)
         }
     });
-    let results = in_order(stream::iter(lookups), requests.clone(), usize::MAX);
+    let results = in_order(asked(lookups), requests.clone(), usize::MAX);
     let mut results = std::pin::pin!(results);
     for n in 0..8 {
         assert_eq!(results.next().await.unwrap().unwrap(), n);
@@ -376,7 +380,7 @@ async fn results_do_not_wait_for_lookups_still_to_come() {
     let (sender, receiver) = tokio::sync::mpsc::channel(4);
     let lookups = stream::unfold(receiver, |mut receiver| async move {
         let n: usize = receiver.recv().await?;
-        Some((async move { Ok(n) }, receiver))
+        Some((Either::Right(async move { Ok(n) }), receiver))
     });
     let mut results = std::pin::pin!(in_order(lookups, requests, usize::MAX));
     for n in 0..3 {
@@ -411,7 +415,7 @@ async fn lookups_after_a_failure_end_with_their_results() {
             Ok(n)
         }
     });
-    let mut results = Box::pin(in_order(stream::iter(lookups), requests, usize::MAX));
+    let mut results = Box::pin(in_order(asked(lookups), requests, usize::MAX));
     assert_eq!(results.next().await.unwrap().unwrap(), 0);
     let error = results.next().await.unwrap().unwrap_err();
     assert_eq!(error.to_string(), "lookup failed");
@@ -422,4 +426,21 @@ async fn lookups_after_a_failure_end_with_their_results() {
         tokio::task::yield_now().await;
     }
     assert_eq!(progress.active.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_results_wait_for_the_lookups_before_them() {
+    let requests = Arc::new(Budget::new(None, None));
+    let lookups = (0..12u64).map(|n| match n % 3 {
+        0 => Either::Right(async move {
+            tokio::time::sleep(Duration::from_millis(100 - n)).await;
+            Ok(n)
+        }),
+        _ => Either::Left(Ok(n)),
+    });
+    let begun = tokio::time::Instant::now();
+    let results = in_order(stream::iter(lookups), requests, usize::MAX);
+    let found: Vec<_> = results.map(|n| n.unwrap()).collect().await;
+    assert_eq!(found, Vec::from_iter(0..12));
+    assert!(begun.elapsed() <= Duration::from_millis(101));
 }

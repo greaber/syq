@@ -3115,7 +3115,8 @@ impl Engine {
             }
         });
         let requests = self.source_requests().clone();
-        let selectors = super::admission::in_order(stream::iter(lookups), requests, most);
+        let lookups = stream::iter(lookups.map(Either::Right));
+        let selectors = super::admission::in_order(lookups, requests, most);
         tokio::pin!(selectors);
         while let Some(selector) = selectors.next().await {
             self.check_cancelled()?;

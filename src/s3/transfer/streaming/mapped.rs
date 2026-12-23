@@ -38,6 +38,7 @@
 use super::*;
 use crate::mapping::{DeclaredKind, ManifestEntry, Reader};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -560,17 +561,15 @@ impl Engine {
     }
 
     /// Learn what an entry's source is: from the entry itself when it gives
-    /// the object's size and no kind to check, and otherwise from a HEAD,
-    /// of the key or of the directory marker of that name.
-    async fn resolve(
+    /// the object's size and no kind to check, and otherwise from a lookup.
+    fn resolve(
         self: Arc<Self>,
-        roots: Arc<(String, String)>,
+        (base, target): &(String, String),
         read: Result<Read>,
-    ) -> Result<Resolved> {
-        let (base, target) = &*roots;
+    ) -> Result<Either<Resolved, impl Future<Output = Result<Resolved>> + Send + 'static>> {
         let (line, entry) = match read? {
-            Read::Total(total) => return Ok(Resolved::Total(total)),
-            Read::End => return Ok(Resolved::End),
+            Read::Total(total) => return Ok(Either::Left(Resolved::Total(total))),
+            Read::End => return Ok(Either::Left(Resolved::End)),
             Read::Entry(line, entry) => (line, *entry),
         };
         self.check_cancelled()?;
@@ -581,7 +580,7 @@ impl Engine {
         let timed = entry.s3_last_modified.is_some()
             || !self.args.selection.expressions.uses_source_s3_time();
         if let (Some(size), None, true) = (entry.size, entry.kind, timed) {
-            return Ok(Resolved::Object(Box::new(Entry {
+            return Ok(Either::Left(Resolved::Object(Box::new(Entry {
                 key,
                 path,
                 size,
@@ -590,8 +589,21 @@ impl Engine {
                 service_time: entry.s3_last_modified.map(|seconds| (seconds, 0)),
                 metadata: entry.metadata,
                 source: None,
-            })));
+            }))));
         }
+        Ok(Either::Right(self.look_up(line, entry, key, path)))
+    }
+
+    /// Learn what an entry's source is from a HEAD, of the key or of the
+    /// directory marker of that name.
+    async fn look_up(
+        self: Arc<Self>,
+        line: u64,
+        entry: ManifestEntry,
+        key: String,
+        path: String,
+    ) -> Result<Resolved> {
+        self.check_cancelled()?;
         let declared = entry
             .kind
             .and_then(|kind| kind.label().parse::<ObjectKind>().ok());
@@ -681,7 +693,7 @@ impl Mapping {
         entries: mpsc::Receiver<Result<Read>>,
     ) -> Result<()> {
         let engine = self.engine.clone();
-        let roots = Arc::new((self.base.clone(), self.target.clone()));
+        let roots = (self.base.clone(), self.target.clone());
         let reads = stream::unfold(entries, |mut entries| {
             let engine = &engine;
             async move {
@@ -692,7 +704,11 @@ impl Mapping {
             }
         });
         let resolved = crate::s3::admission::in_order(
-            reads.map(|read| engine.clone().resolve(roots.clone(), read)),
+            reads.map(|read| match engine.clone().resolve(&roots, read) {
+                Ok(Either::Left(known)) => Either::Left(Ok(known)),
+                Ok(Either::Right(lookup)) => Either::Right(lookup),
+                Err(error) => Either::Left(Err(error)),
+            }),
             engine.source_requests().clone(),
             lookup_room(),
         );
