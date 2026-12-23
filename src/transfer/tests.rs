@@ -3034,7 +3034,7 @@ fn same_machine_batches_reach_the_receiver_in_groups_idle_workers_can_take() {
 
 #[test]
 fn files_that_a_slow_read_leaves_are_copied_once_by_whoever_takes_them() {
-    for peer in [false, true] {
+    for (peer, lost) in [(false, false), (true, false), (false, true)] {
         let sched = Arc::new(Sched::new(512, 8192));
         for i in 0..70 {
             sched.push_file(pipeline_job(format!("file{i}").as_bytes(), 512));
@@ -3086,22 +3086,51 @@ fn files_that_a_slow_read_leaves_are_copied_once_by_whoever_takes_them() {
             replies: Default::default(),
         });
         let written = Arc::new(Mutex::new(Vec::new()));
-        worker.dst = Box::new(AnsweringConn {
-            answer: {
-                let written = written.clone();
-                move |request| {
-                    let Request::PutSmallBatch(puts) = request else {
-                        panic!("unexpected destination request {request:?}")
-                    };
-                    let count = puts.len();
-                    let mut written = written.lock().unwrap();
-                    written.extend(puts.into_iter().map(|put| put.path));
-                    Response::Applied(vec![Ok(Applied::Done); count])
-                }
-            },
-            replies: Default::default(),
-        });
-        worker.fast_batch(&mut batch).unwrap();
+        let answer = {
+            let written = written.clone();
+            move |request| {
+                let Request::PutSmallBatch(puts) = request else {
+                    panic!("unexpected destination request {request:?}")
+                };
+                let count = puts.len();
+                let mut written = written.lock().unwrap();
+                written.extend(puts.into_iter().map(|put| put.path));
+                Response::Applied(vec![Ok(Applied::Done); count])
+            }
+        };
+        worker.dst = Box::new(PipelineConn(Arc::new(Mutex::new(PipelineState {
+            answer: Some(Box::new(answer)),
+            synchronous: true,
+            fail_receive: lost.then_some(3),
+            ..Default::default()
+        }))));
+        let result = worker.fast_batch(&mut batch);
+        assert_eq!(result.is_err(), lost, "{result:?}");
+        if lost {
+            // The third write went through too, but only four files are known
+            // to be there. All others are copied again, each once.
+            let written = written.lock().unwrap();
+            assert_eq!(written.len(), 6);
+            assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+            assert_eq!(batch.len(), 70);
+            sched.complete_fast_batch(batch.len());
+            batch.retain(|&file| !written[..4].contains(&worker.job(file).dst()));
+            let mut again: Vec<_> = (0..batch.len())
+                .map(|_| match sched.next() {
+                    Item::File(file) => file,
+                    _ => panic!("expected a file"),
+                })
+                .collect();
+            for &file in &again {
+                sched.ranges_ready(file, Vec::new());
+            }
+            assert!(sched.finished());
+            again.sort();
+            batch.sort();
+            assert_eq!(batch.len(), 66);
+            assert_eq!(again, batch);
+            continue;
+        }
         let stolen = stolen.lock().unwrap();
         assert_eq!(batch.len() + stolen.len(), 70);
         assert_eq!(!stolen.is_empty(), peer);

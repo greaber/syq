@@ -3088,7 +3088,9 @@ fn copy_with_delayed_reads(
     destination: &str,
     controls: &[&str],
 ) -> (i64, i64, Option<i64>, bool) {
-    let history = t.path(&format!("history-of-{destination}.sqlite"));
+    // Two copies can have the same destination.
+    let history = t.path(&format!("{}-to-{destination}.sqlite", sources.join("-")));
+    assert!(!history.exists());
     let mut command = history_command(t);
     command.arg("cp");
     for source in sources {

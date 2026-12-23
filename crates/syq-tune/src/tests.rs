@@ -2214,6 +2214,12 @@ fn first_files_score_a_count_once_they_tell_enough() {
     let score = first.score(after(0.5), delivered(100), 50, None).unwrap();
     assert!((score.rate - rate(200.0)).abs() < 1.0, "{score:?}");
     assert_eq!((score.bytes, score.files), (100_000, 100));
+    // An average with a slower score before it counts for everything.
+    let average = score.at(rate(100.0));
+    assert!((average.speed().files - 100.0).abs() < 0.1, "{average:?}");
+    first.rated(50, &average);
+    assert!((first.work_left() as f64 - rate(50.0)).abs() < 2.0);
+    let score = average.at(rate(200.0));
     first.rated(50, &score);
     let half_a_second = rate(200.0) / 2.0;
     assert!((first.work_left() as f64 - half_a_second).abs() < 2.0);

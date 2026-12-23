@@ -393,6 +393,21 @@ fn a_first_copy_from_slow_storage_soon_has_enough_workers() {
 }
 
 #[test]
+fn a_first_score_covers_all_of_the_first_reads() {
+    // They end just before the tuner looks for the first time, or just after.
+    let [before, after] = [9_000, 11_000].map(|setup_us| {
+        let slow = Spec {
+            read_us: 490_000,
+            setup_us,
+            jitter_pct: 0,
+            ..first_copy(500)
+        };
+        run(&slow, 1, 0, 256, None).elapsed_us as f64 / 1e6
+    });
+    assert!((before - after).abs() < 0.5, "{before} and {after} s");
+}
+
+#[test]
 fn a_first_copy_gives_up_a_count_from_better_times() {
     let tmp = crate::test_support::tempdir().unwrap();
     let path = tmp.path().join("history.sqlite");

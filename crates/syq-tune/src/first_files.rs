@@ -66,6 +66,15 @@ pub(super) struct Delivered {
 }
 
 impl Delivered {
+    /// The same files, had they arrived at this rate.
+    pub fn at(self, rate: f64) -> Self {
+        Self {
+            rate,
+            seconds: self.seconds * self.rate / rate,
+            ..self
+        }
+    }
+
     pub fn speed(&self) -> history::Speed {
         history::Speed {
             bytes: self.bytes as f64 / self.seconds,

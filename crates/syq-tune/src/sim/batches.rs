@@ -266,6 +266,8 @@ struct Transfer {
     // Slow reads of new files (Sched::note_slow_read): when the first one
     // began, what was delivered by then, and when the latest one ended.
     slow_portion: Option<(u64, (u64, u64), u64)>,
+    // The driver has not looked since the first one (Inner::unseen_slow_reads).
+    unseen_slow_read: bool,
     read: Pool,
     write: Pool,
     published: usize,
@@ -330,6 +332,7 @@ impl Transfer {
             slow_since: None,
             portions: false,
             slow_portion: None,
+            unseen_slow_read: false,
             published: 0,
             outstanding: 0,
             delivered: 0,
@@ -526,6 +529,7 @@ impl Transfer {
             if group.end - group.first <= 8 {
                 let first = (group.start, group.delivered);
                 let (since, delivered) = self.slow_portion.map_or(first, |slow| (slow.0, slow.1));
+                self.unseen_slow_read |= self.slow_portion.is_none();
                 self.slow_portion = Some((since, delivered, self.now));
             }
         }
@@ -652,15 +656,15 @@ impl Transfer {
                     self.dispatch(gate, id);
                 }
                 Event::Served(side, id) => self.served(side, id),
-                Event::Delivered(Side::Read, id) => {
-                    let known = self.slow_portion.is_some();
-                    self.read_file(gate, id);
-                    // The first slow read wakes the driver too.
-                    if until != u64::MAX && self.slow_portion.is_some() != known {
-                        break;
-                    }
-                }
+                Event::Delivered(Side::Read, id) => self.read_file(gate, id),
                 Event::Delivered(Side::Write, id) => self.write_file(gate, id),
+            }
+            // The first slow read wakes the driver too, once the scan is done.
+            if self.visible == self.spec.files
+                && std::mem::take(&mut self.unseen_slow_read)
+                && until != u64::MAX
+            {
+                break;
             }
         }
         self.set_clock(gate);

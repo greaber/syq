@@ -2008,6 +2008,9 @@ fn activity_rate(last: (u64, u64), now: (u64, u64), seconds: f64) -> Option<f64>
 /// Everything measured at one active count. Replacing this on activation
 /// keeps counters, work availability and the scoring window on the same epoch.
 struct Observations {
+    /// When they began, and what had been delivered by then.
+    began: (Instant, (u64, u64)),
+    /// The same for the current interval.
     start: Instant,
     last: (u64, u64),
     /// Where every interval of the evidence began, and what the last score was
@@ -2022,9 +2025,11 @@ struct Observations {
 impl Observations {
     fn new(meter: &dyn Meter, gate: &Gate, sched: &dyn WorkSource, active: usize) -> Self {
         meter.reset_congestion();
+        let (start, last) = (gate.now(), meter.take_tuning_sample().0);
         Self {
-            start: gate.now(),
-            last: meter.take_tuning_sample().0,
+            began: (start, last),
+            start,
+            last,
             begins: Vec::new(),
             scored: history::Speed {
                 bytes: 0.0,
@@ -2204,10 +2209,11 @@ pub fn run_with_interval<S: WorkSource>(
             if matches!(policy.state, State::Initial) {
                 // Judge the count by all it did since reads became slow, unless
                 // it has changed in the meantime.
-                first_files = Some(if slow.since >= observations.start {
+                let (began, before) = observations.began;
+                first_files = Some(if slow.since >= began {
                     FirstFiles::new(slow.since, slow.delivered)
                 } else {
-                    FirstFiles::new(observations.start, observations.last)
+                    FirstFiles::new(began, before)
                 });
             } else if matches!(policy.state, State::Hold)
                 && policy.n == active
@@ -2426,6 +2432,7 @@ pub fn run_with_interval<S: WorkSource>(
                     if let Some(rate) =
                         trace.check_remembered(&mut policy, score.rate, score.speed())
                     {
+                        let score = score.at(rate);
                         trace.observe(&mut policy, rate, "first_files");
                         // This count stays, or the next trial has to beat it.
                         // After a failed trial, that is the count before.
