@@ -314,11 +314,11 @@ mod platform {
     const DEFAULT: &[u8] = b"system.posix_acl_default";
     const ATTRIBUTE_LIMIT: usize = 65536;
 
-    /// What to read attributes of.
+    /// What to read attributes of: an open file, or an entry of an open
+    /// directory, itself if it is a symlink.
     #[derive(Clone, Copy)]
     enum Subject<'a> {
         Open(&'a File),
-        /// This entry of a directory, itself if it is a symlink.
         Entry(&'a File, &'a CStr),
     }
 
@@ -336,67 +336,71 @@ mod platform {
         }
 
         fn list(self, buffer: *mut libc::c_char, len: usize) -> isize {
-            match self {
-                Subject::Open(_) => {}
-                Subject::Entry(directory, name) => {
-                    if let Some(count) = xattrat(|| unsafe {
-                        libc::syscall(
-                            LISTXATTRAT,
-                            directory.as_raw_fd(),
-                            name.as_ptr(),
-                            libc::AT_SYMLINK_NOFOLLOW,
-                            buffer,
-                            len,
-                        )
-                    }) {
-                        return count;
-                    }
-                    return unsafe { libc::llistxattr(self.path().as_ptr(), buffer, len) };
+            if let Subject::Entry(directory, name) = self {
+                let listed = xattrat(|| unsafe {
+                    libc::syscall(
+                        LISTXATTRAT,
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                        buffer,
+                        len,
+                    )
+                });
+                if let Some(count) = listed {
+                    return count;
                 }
             }
-            unsafe { libc::listxattr(self.path().as_ptr(), buffer, len) }
+            let path = self.path();
+            match self {
+                Subject::Open(_) => unsafe { libc::listxattr(path.as_ptr(), buffer, len) },
+                Subject::Entry(..) => unsafe { libc::llistxattr(path.as_ptr(), buffer, len) },
+            }
         }
 
         fn get(self, attribute: &CStr, buffer: *mut libc::c_void, len: usize) -> isize {
+            /// `struct xattr_args`
             #[repr(C, align(8))]
             struct Arguments {
                 value: u64,
                 size: u32,
                 flags: u32,
             }
-            match self {
-                Subject::Open(_) => {}
-                Subject::Entry(directory, name) => {
-                    let arguments = Arguments {
-                        value: buffer as u64,
-                        size: len as u32,
-                        flags: 0,
-                    };
-                    if let Some(count) = xattrat(|| unsafe {
-                        libc::syscall(
-                            GETXATTRAT,
-                            directory.as_raw_fd(),
-                            name.as_ptr(),
-                            libc::AT_SYMLINK_NOFOLLOW,
-                            attribute.as_ptr(),
-                            &arguments,
-                            std::mem::size_of::<Arguments>(),
-                        )
-                    }) {
-                        return count;
-                    }
-                    let path = self.path();
-                    return unsafe {
-                        libc::lgetxattr(path.as_ptr(), attribute.as_ptr(), buffer, len)
-                    };
+            if let Subject::Entry(directory, name) = self {
+                let arguments = Arguments {
+                    value: buffer as u64,
+                    size: len as u32,
+                    flags: 0,
+                };
+                let read = xattrat(|| unsafe {
+                    libc::syscall(
+                        GETXATTRAT,
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                        attribute.as_ptr(),
+                        &arguments,
+                        std::mem::size_of::<Arguments>(),
+                    )
+                });
+                if let Some(count) = read {
+                    return count;
                 }
             }
-            unsafe { libc::getxattr(self.path().as_ptr(), attribute.as_ptr(), buffer, len) }
+            let (path, attribute) = (self.path(), attribute.as_ptr());
+            match self {
+                Subject::Open(_) => unsafe {
+                    libc::getxattr(path.as_ptr(), attribute, buffer, len)
+                },
+                Subject::Entry(..) => unsafe {
+                    libc::lgetxattr(path.as_ptr(), attribute, buffer, len)
+                },
+            }
         }
     }
 
-    // Linux 6.13 can name an entry of an open directory. These have the same
-    // numbers on every architecture that syq runs on.
+    // Linux 6.13 can name an entry of an open directory, which spares a walk
+    // through procfs. The numbers are the same on x86-64 and AArch64.
     const GETXATTRAT: libc::c_long = 464;
     const LISTXATTRAT: libc::c_long = 465;
 
@@ -555,6 +559,8 @@ mod platform {
         Ok(metadata)
     }
 
+    /// `super::capture_entry`. Its change time, which a rename sets too, shows
+    /// that all was read of the file seen before.
     pub(super) fn capture_entry(
         directory: &File,
         name: &CStr,
@@ -1073,7 +1079,7 @@ mod platform {
     }
 }
 
-/// What a look at a file showed that tells whether it is still the same.
+/// What a look at a file showed by which it is known again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub dev: u64,
@@ -1095,10 +1101,10 @@ impl From<&crate::RootMetadata> for Seen {
     }
 }
 
-/// `capture` for an entry of `directory` without opening it, which takes
-/// several times as long as all else for the many files that have no
-/// attributes. None if it is not the file that was `seen` before, or if this
-/// cannot read it: opening it shows what is wrong.
+/// `capture` for the entry `name` of `directory`, without opening it: that
+/// takes several times as long as finding that a file has no attributes, as
+/// most have none. None if it is no longer the file that was `seen`, or cannot
+/// be read: opening it tells what is wrong.
 #[cfg(target_os = "linux")]
 pub fn capture_entry(
     directory: &File,

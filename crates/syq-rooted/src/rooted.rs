@@ -1167,7 +1167,7 @@ impl Root {
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
-    /// What `open_metadata_held` and `inode_metadata::capture` give for `path`,
+    /// What `inode_metadata::capture` gives for what `open_metadata_held` opens,
     /// without opening it (`inode_metadata::capture_entry`).
     #[cfg(target_os = "linux")]
     pub fn inode_metadata_held(
