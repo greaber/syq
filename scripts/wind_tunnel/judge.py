@@ -237,6 +237,8 @@ def judge(situation, runs, base, new=None, fixed=True):
     count or a build's name to one result per draw. Fixed counts other than
     the best have only the first. What each count is worth comes from there,
     where all of them met the same storage at the same moments."""
+    if not fixed and not new:
+        raise ValueError("fixed counts are required when judging a single build")
     draws = len(runs[base])
     out = {"name": situation.name, "title": situation.title, "words": situation.sentence(),
            "builds": {}}

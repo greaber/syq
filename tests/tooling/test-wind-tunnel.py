@@ -1057,6 +1057,65 @@ class Builds(unittest.TestCase):
                 cli.compare(argparse.Namespace(**(vars(options) | {"html": "out.html"})))
             with self.assertRaisesRegex(ToolError, "two different builds"):
                 cli.compare(argparse.Namespace(**(vars(options) | {"base": "new"})))
+        with (mock.patch.object(machine, "build", side_effect=AssertionError("should not build")),
+              mock.patch.object(machine, "source_of", str)):
+            with self.assertRaisesRegex(ToolError, "omit --no-sweep"):
+                cli.compare(argparse.Namespace(**(vars(options) | {"html": "out.html"})))
+            with mock.patch.object(machine, "WORK", Path("/tmp/wt")):
+                with self.assertRaisesRegex(ToolError, "SYQ_WIND_TUNNEL_CACHE"):
+                    cli.compare(options)
+
+    def test_guest_visible_rejects_masked_directories(self):
+        for bad in ("/tmp/wt", "/root/.cache/syq", "/run/wt", "/proc/self", "/sys/fs"):
+            with self.assertRaisesRegex(ToolError, "SYQ_WIND_TUNNEL_CACHE"):
+                machine.require_guest_visible(bad, "wind-tunnel cache")
+        machine.require_guest_visible("/var/tmp/wt", "wind-tunnel cache")
+
+    def test_build_recipe_includes_toolchain_and_build_script_env(self):
+        with mock.patch.object(machine, "_rustc_version", side_effect=lambda tc, *_: f"rustc {tc}"):
+            with mock.patch.dict(os.environ, {}, clear=True):
+                plain = machine.build_recipe(release=False)
+            with mock.patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "nightly"}, clear=True):
+                nightly = machine.build_recipe(release=False)
+            with mock.patch.dict(os.environ, {"SYQ_RELEASE_BUILD": "1"}, clear=True):
+                release_flag = machine.build_recipe(release=False)
+        self.assertNotEqual(plain, nightly)
+        self.assertNotEqual(plain, release_flag)
+        self.assertNotEqual(nightly, release_flag)
+
+    def test_binary_inputs_match_build_rs(self):
+        text = (machine.ROOT / "build.rs").read_text(encoding="utf-8")
+        block = text.split("const BINARY_INPUTS: &[&str] = &[", 1)[1].split("];", 1)[0]
+        from_rust = tuple(line.strip().strip('",') for line in block.splitlines()
+                          if line.strip().startswith('"'))
+        self.assertEqual(machine.BINARY_INPUTS, from_rust)
+
+    def test_guest_reuses_cached_binaries_and_isolates_cargo_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "checkout"
+            work = Path(directory) / "cache"
+            (root / "tests/wind-tunnel/src").mkdir(parents=True)
+            (root / "tests/wind-tunnel/Cargo.toml").write_text("[package]\nname='g'\n", encoding="utf-8")
+            (root / "tests/wind-tunnel/Cargo.lock").write_text("", encoding="utf-8")
+            (root / "tests/wind-tunnel/src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            built_targets = []
+
+            def fake_cargo(*args, env=None, **_kwargs):
+                target = Path(env["CARGO_TARGET_DIR"])
+                built_targets.append(target)
+                (target / "release").mkdir(parents=True, exist_ok=True)
+                (target / "release/wind-tunnel").write_bytes(b"guest-bin")
+                (target / "release/libwind_tunnel_preload.so").write_bytes(b"preload-so")
+                return ""
+
+            with (mock.patch.multiple(machine, ROOT=root, GUEST=root / "tests/wind-tunnel", WORK=work),
+                  mock.patch.object(machine, "_rustc_version", return_value="rustc 1.94.1"),
+                  mock.patch.object(machine, "output", side_effect=fake_cargo)):
+                first = machine.guest()
+                second = machine.guest()
+            self.assertEqual(first, second)
+            self.assertEqual(built_targets, [root / "target/wind-tunnel/guest"])
+            self.assertTrue(all(path.is_relative_to(work / "guest") for path in first))
 
 
 class CommandLine(unittest.TestCase):

@@ -76,12 +76,12 @@ def choose(names, real=False):
 
 def compare(options):
     chosen = choose(options.only)
+    if options.no_sweep and options.html:
+        raise ToolError("--html needs fixed worker counts; omit --no-sweep")
+    machine.require_guest_visible(machine.WORK, "wind-tunnel cache")
     base, new = builds(subjects(options))
-    if options.no_sweep:
-        if not new:
-            raise ToolError("--no-sweep requires two different builds to compare")
-        if options.html:
-            raise ToolError("--html needs fixed worker counts; omit --no-sweep")
+    if options.no_sweep and not new:
+        raise ToolError("--no-sweep requires two different builds to compare")
     judged = evaluate.compare(machine.Tunnel(options.jobs), chosen, options.draws, base, new,
                               sweep=not options.no_sweep)
     names = [build.name for build in (base, new) if build]
@@ -117,6 +117,7 @@ def real(options):
     both = [situation for situation in chosen if situation.possible(real=False)]
     virtual, best = {}, {}
     if both:
+        machine.require_guest_visible(machine.WORK, "wind-tunnel cache")
         runs = evaluate.Runs(machine.Tunnel(options.jobs), *builds(judged))
         runs.add([(situation, build, evaluate.draws_of(situation, options.draws))
                   for situation in both for build in (runs.base, runs.new) if build],
@@ -167,6 +168,7 @@ def scout(runs, options):
 
 
 def search(options):
+    machine.require_guest_visible(machine.WORK, "wind-tunnel cache")
     base, new = builds(subjects(options))
     runs = evaluate.Runs(machine.Tunnel(options.jobs), base, new)
     if new:

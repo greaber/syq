@@ -78,6 +78,7 @@ impl Place {
         volume: &Value,
         files: &FileSet,
         version: Option<u64>,
+        virtual_time: bool,
     ) -> io::Result<Self> {
         if volume.is_null() || volume["far"].is_string() {
             if let Some(version) = version {
@@ -93,7 +94,7 @@ impl Place {
         if let Some(version) = version {
             tree.fill(files, version);
         }
-        let mount = Mounted::new(&path, tree, volume["disk"].as_u64())?;
+        let mount = Mounted::new(&path, tree, volume["disk"].as_u64(), virtual_time)?;
         Ok(Self {
             path,
             mount: Some((mount, timing(volume))),
@@ -448,13 +449,21 @@ impl Trees {
         let root = work.join("case");
         fs::create_dir_all(&root)?;
         let update = case["update"] == true;
+        let virtual_time = case["virtual"] == true;
         let mut trees = Self {
-            source: Place::new(root.join("source"), &case["source"], files, Some(version))?,
+            source: Place::new(
+                root.join("source"),
+                &case["source"],
+                files,
+                Some(version),
+                virtual_time,
+            )?,
             destination: Place::new(
                 root.join("destination"),
                 &case["destination"],
                 files,
                 update.then(|| version - 1),
+                virtual_time,
             )?,
             far: None,
             nfs: work.join("nfs"),

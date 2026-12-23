@@ -177,6 +177,18 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(paired["change"]["median"], 0.5)
             self.assertEqual(paired["slowdowns"], [dict(case="one", copy=1, seed=2, change=1.3, fixed={})])
             self.assertIn("one/1", out.getvalue())
+            self.assertIn("Largest elapsed slowdowns\n", out.getvalue())
+
+            empty = Path(temp) / "empty"
+            empty.mkdir()
+            plan = dict(cases={}, seeds=[1], workers=[], limit=8)
+            meta = dict(schema=1, mode="simulate", plan=plan, sources={"candidate": "source"},
+                        evaluator="test", environment={})
+            (empty / "manifest.json").write_text(json.dumps(meta))
+            (empty / "runs.ndjson").write_text("")
+            (empty / "complete").touch()
+            with self.assertRaisesRegex(ToolError, "no measurements"):
+                tuner_report.report(empty, display=False)
 
     def test_simulate_builds_release_binary_once_and_runs_chunks_directly(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -192,11 +204,11 @@ class ComparisonTests(unittest.TestCase):
             built = []
             ran = []
 
-            def fake_run(*command, cwd, env=None, capture=False):
+            def fake_run(*command, cwd, env=None, capture=False, timeout=None):
                 if command[0] == "cargo":
-                    built.append((command, capture))
+                    built.append((command, capture, env))
                     return 0, artifact + "\n"
-                ran.append((command, env["SYQ_TUNER_PLAN"]))
+                ran.append((command, env["SYQ_TUNER_PLAN"], timeout))
                 plan_path = Path(env["SYQ_TUNER_PLAN"])
                 rows = [json.loads(line) for line in plan_path.read_text().splitlines()]
                 with plan_path.with_suffix(".results").open("w") as out:
@@ -212,9 +224,22 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(len(built), 1)
             self.assertIn("--release", built[0][0])
             self.assertTrue(built[0][1])
+            self.assertEqual(built[0][2]["CARGO_PROFILE_RELEASE_LTO"], "off")
             self.assertEqual(len(ran), 1)
             self.assertEqual(ran[0][0][0], "/fake/release/syq_tune-1234")
+            self.assertEqual(ran[0][2], evaluate.CHUNK_TIMEOUT_S)
             self.assertEqual(len(log.getvalue().splitlines()), 2)
+
+            def hang(*command, cwd, env=None, capture=False, timeout=None):
+                if command[0] == "cargo":
+                    return 0, artifact + "\n"
+                raise evaluate.subprocess.TimeoutExpired(command, timeout)
+
+            with (tempfile.TemporaryDirectory() as hang_dir,
+                  mock.patch.object(evaluate.ForwardSignals, "run", side_effect=hang),
+                  redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(ToolError, "timed out"):
+                    evaluate.simulate(Path(hang_dir), config, io.StringIO())
 
     def test_checkout_revision_uses_cargo_vcs_info_outside_git(self):
         with tempfile.TemporaryDirectory() as temp:

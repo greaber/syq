@@ -279,7 +279,7 @@ def simulate(build, count, first, rounds):
             for row in map(json.loads, rows):
                 if row["workers"] == 0:
                     times[row["case"]][str(row["seed"])] = row["metrics"]["elapsed_us"] / 1e6
-    machine.keep(times, kept)
+        machine.keep(times, kept)
     return times
 
 

@@ -185,6 +185,7 @@ def report(directory, baseline=None, display=True, writing=False):
                         row["recovery_change"] = recovery_change(arms["candidate"][0], old[0])
                 results.append(row)
         require(not data, "unexpected measurements in results")
+        require(results, "no measurements in results")
     except (ValueError, KeyError, TypeError, IndexError) as error:
         raise ToolError(f"invalid or missing measurement: {error}") from error
     has_fixed = bool(config["workers"])
@@ -272,7 +273,8 @@ def report(directory, baseline=None, display=True, writing=False):
             print(f"{len(shifts)} fixed-count seed pairs also moved{threshold}. "
                   "Check host noise and non-policy changes before attributing differences.")
         if summary.get("slowdowns"):
-            print("Largest elapsed slowdowns with fixed controls from the same seed")
+            print("Largest elapsed slowdowns with fixed controls from the same seed"
+                  if has_fixed else "Largest elapsed slowdowns")
         for r in summary.get("slowdowns", []):
             fixed = list(r["fixed"].values())
             controls = f" fixed changes [{min(fixed):.2f}..{max(fixed):.2f}]" if fixed else ""

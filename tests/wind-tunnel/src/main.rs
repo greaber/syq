@@ -139,8 +139,8 @@ fn prepare_machine(results: &str) -> io::Result<()> {
     start_loopback()
 }
 
-fn run_plan(plan: &[u8], work: &Path, results: &Path, keep_last_case: bool) -> io::Result<()> {
-    let plan: Value = serde_json::from_slice(plan)?;
+fn run_plan(plan: &Path, work: &Path, results: &Path, keep_last_case: bool) -> io::Result<()> {
+    let plan: Value = serde_json::from_slice(&std::fs::read(plan)?)?;
     let mut out = std::fs::File::create(results.join("results.ndjson"))?;
     let runs = plan["runs"].as_array().map_or(&[][..], Vec::as_slice);
     for (index, case) in runs.iter().enumerate() {
@@ -166,28 +166,22 @@ fn main() {
         std::process::exit(2);
     }
     let outcome = match role.as_str() {
-        // Read the plan before `prepare_machine` mounts tmpfs over `/tmp`, so
-        // callers whose cache lives under `/tmp` still work.
-        "guest" => std::fs::read(plan).and_then(|plan_bytes| {
-            prepare_machine(results).and_then(|()| {
-                std::fs::create_dir("/tmp/work")?;
-                run_plan(
-                    &plan_bytes,
-                    Path::new("/tmp/work"),
-                    Path::new("/tmp/results"),
-                    true,
-                )
-            })
+        "guest" => prepare_machine(results).and_then(|()| {
+            std::fs::create_dir("/tmp/work")?;
+            run_plan(
+                Path::new(plan),
+                Path::new("/tmp/work"),
+                Path::new("/tmp/results"),
+                true,
+            )
         }),
         "native" => {
             let work = Path::new(results).join("work");
-            std::fs::read(plan).and_then(|plan_bytes| {
-                std::fs::create_dir_all(&work)
-                    .and_then(|()| start_loopback())
-                    .and_then(|()| seal(Path::new(results)))
-                    .and_then(|()| mount("work", &work.display().to_string(), "tmpfs", ""))
-                    .and_then(|()| run_plan(&plan_bytes, &work, Path::new(results), false))
-            })
+            std::fs::create_dir_all(&work)
+                .and_then(|()| start_loopback())
+                .and_then(|()| seal(Path::new(results)))
+                .and_then(|()| mount("work", &work.display().to_string(), "tmpfs", ""))
+                .and_then(|()| run_plan(Path::new(plan), &work, Path::new(results), false))
         }
         _ => Err(io::Error::other(format!("no role {role}"))),
     };

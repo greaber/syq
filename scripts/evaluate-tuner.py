@@ -130,8 +130,12 @@ def trials(plan):
                        workers=[0, *plan["workers"]])
 
 
+# Matches .config/nextest.toml's 30 s * 4 = 120 s termination limit.
+CHUNK_TIMEOUT_S = 120
+
+
 def chunks(config):
-    """Keep long multi-copy sequences well inside each nextest timeout."""
+    """Keep long multi-copy sequences well inside each chunk timeout."""
     budget = 3_000_000
     batch = []
     files = 0
@@ -154,9 +158,11 @@ def chunks(config):
 
 def simulator_binary(children):
     """Build the syq-tune test binary once with release optimizations."""
+    env = dict(os.environ)
+    env.setdefault("CARGO_PROFILE_RELEASE_LTO", "off")
     status, stdout = children.run(
         "cargo", "test", "--locked", "--release", "-p", "syq-tune", "--lib",
-        "--no-run", "--message-format=json", cwd=ROOT, capture=True)
+        "--no-run", "--message-format=json", cwd=ROOT, capture=True, env=env)
     if status:
         messages = []
         for line in (stdout or "").splitlines():
@@ -192,10 +198,15 @@ def simulate(directory, config, log):
             for trial in batch:
                 print(json.dumps(trial), file=stream)
         print(f"Simulating part {chunk+1}, {len(batch)} matched trials", flush=True)
-        status, _ = children.run(
-            str(binary), "--exact", "sim::batches::driver::evaluate",
-            "--ignored", "--nocapture",
-            cwd=ROOT, env=dict(os.environ, SYQ_TUNER_PLAN=str(plan_path)))
+        try:
+            status, _ = children.run(
+                str(binary), "--exact", "sim::batches::driver::evaluate",
+                "--ignored", "--nocapture",
+                cwd=ROOT, env=dict(os.environ, SYQ_TUNER_PLAN=str(plan_path)),
+                timeout=CHUNK_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise ToolError(
+                f"simulation timed out after {CHUNK_TIMEOUT_S} s in {plan_path}") from None
         if status:
             raise ToolError(f"simulation failed in {plan_path}")
         with plan_path.with_suffix(".results").open() as rows:
