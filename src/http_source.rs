@@ -1,5 +1,6 @@
 //! Download one HTTP resource into a staged local file.
 mod parts;
+mod resume;
 
 use crate::process::signals;
 use crate::{
@@ -12,7 +13,7 @@ use anyhow::{ensure, Context, Result};
 use http::{header, HeaderName, HeaderValue, Response, StatusCode};
 use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use url::Url;
@@ -223,6 +224,16 @@ fn copy_whole(
     Ok(bytes)
 }
 
+/// The server has another version of the file now.
+#[derive(Debug)]
+struct Changed;
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HTTP source changed during the download; retry the copy")
+    }
+}
+impl std::error::Error for Changed {}
+
 /// Begin the download at `url` anew with a single response, after parts of it
 /// could not be had. Fails unless that is of the version and `size` that the
 /// `first` response had.
@@ -247,19 +258,13 @@ fn begin_anew(
         .iter()
         .all(|name| headers.get(name) == first.get(name));
     let length = content_length(headers)?;
-    ensure!(
-        same && length.is_none_or(|length| length == size),
-        "HTTP source changed during the download; retry the copy"
-    );
-    stage.set_len(0)?;
+    ensure!(same && length.is_none_or(|length| length == size), Changed);
+    // What is there already is the same.
     stage.rewind()?;
     // Without a length of its own, being as long as before does not show that
     // it is complete.
     let bytes = copy_whole(agent, &url, response, length, stage, cancelled)?;
-    ensure!(
-        bytes == size,
-        "HTTP source changed during the download; retry the copy"
-    );
+    ensure!(bytes == size, Changed);
     Ok(bytes)
 }
 
@@ -309,36 +314,85 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         mtime_nsec: 0,
     });
     // From here a private stage can exist. A signal ends the download through
-    // the error path, which removes it.
+    // the error path, which removes it, or records what it holds.
     let cancelled = Arc::new(AtomicBool::new(false));
     let _signals = cancel_on_signals(&cancelled)?;
     let source =
         length.and_then(|size| parts::Source::new(&agent, &url, response.headers(), size, setup));
+    let mut recovery = None;
+    let mut kept = 0;
     let copied = crate::descriptor_copy::write_local_stream(
         args,
         &plan.destination,
         &plan.placement,
         metadata,
         || check_cancelled(&cancelled),
-        |stage| {
+        |stage, place| {
+            recovery = resume::Recovery::open(&plan.url, place, source.as_ref());
             let Some(source) = source else {
                 return copy_whole(&agent, &url, response, length, stage, &cancelled);
             };
             let size = source.size();
-            crate::fsops::preallocate_download(stage, size)?;
             let (first, body) = response.into_parts();
+            let mut body = Some(body);
+            let mut before = resume::Written::default();
+            if let Some(recovery) = &mut recovery {
+                if let Some(donor) = recovery.donor(stage) {
+                    // It would bring the whole file once more.
+                    body = None;
+                    before = recovery.seed(stage, donor)?;
+                    kept = recovery.kept();
+                    place.keep.set(kept > 0);
+                }
+            }
+            if before.bytes() > 0 && !args.quiet {
+                crate::output::diagnostic!(
+                    "Resuming {}: {} of {} downloaded before",
+                    plan.destination_name(),
+                    human(before.bytes()),
+                    human(size)
+                );
+            }
+            crate::fsops::preallocate_download(stage, size)?;
             let check = || check_cancelled(&cancelled);
-            let Some(error) = parts::download(source, body, stage, check)? else {
+            let written = Arc::new(Mutex::new(before));
+            let fetch = || parts::download(source, body, stage, &written, check);
+            let result = match &mut recovery {
+                Some(recovery) => {
+                    let complete = |result: &Result<_>| matches!(result, Ok(None));
+                    let (result, saved) = recovery.during(stage, &written, fetch, complete);
+                    kept = saved;
+                    place.keep.set(saved > 0);
+                    result
+                }
+                None => fetch(),
+            };
+            let Some(error) = result? else {
                 return Ok(size);
             };
             let whole = begin_anew(&agent, &plan.url, (&first.headers, size), stage, &cancelled);
             check_cancelled(&cancelled)?;
-            whole.with_context(|| {
+            if whole.as_ref().is_err_and(|error| error.is::<Changed>()) {
+                // Nothing can complete what is there any more.
+                kept = 0;
+                place.keep.set(false);
+            }
+            let whole = whole.with_context(|| {
                 format!("HTTP download did not complete ({error:#}), nor did another attempt")
-            })
+            })?;
+            kept = 0;
+            Ok(whole)
         },
-    )
-    .with_context(|| format!("HTTP download to {}", plan.destination_name()))?;
+    );
+    if let Some(recovery) = recovery {
+        if copied.is_ok() || (kept == 0 && !recovery.has_earlier()) {
+            recovery.end();
+        }
+    }
+    if let (Err(_), Some(size), 1.., false) = (&copied, length, kept, args.quiet) {
+        crate::output::diagnostic!("{}", resume::message(kept, size));
+    }
+    let copied = copied.with_context(|| format!("HTTP download to {}", plan.destination_name()))?;
     if !args.quiet {
         let destination = plan.destination_name();
         match copied {
@@ -478,7 +532,7 @@ mod tests {
             &plan.placement,
             None,
             || check_cancelled(&cancelled),
-            |stage| {
+            |stage, _| {
                 stage.write_all(b"new")?;
                 cancelled.store(true, Relaxed);
                 Ok(3)

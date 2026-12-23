@@ -5969,7 +5969,7 @@ const SEED_THREADS: usize = 4;
 /// where the filesystem can, and its parts are otherwise copied in the
 /// kernel or through a bounded buffer. A few threads share the parts, as
 /// the parallel downloads that checked them in place used to.
-fn seed_download_parts(
+pub(crate) fn seed_download_parts(
     donor: &File,
     output: &File,
     (size, part_size): (u64, u64),
@@ -6061,7 +6061,7 @@ fn recorded_bytes(parts: &BTreeMap<u64, String>, size: u64, part_size: u64) -> u
 }
 
 /// Whether `error` says a filesystem, or the account's quota on it, is full.
-fn out_of_space(error: &anyhow::Error) -> bool {
+pub(crate) fn out_of_space(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
