@@ -1,5 +1,6 @@
 //! Linux direct data-copy operations. File creation, authorization, metadata
 //! and publication stay with FsOps; source preparation is shared with reads.
+use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 
@@ -24,9 +25,80 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
     unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONERANGE, &range) == 0 }
 }
 
-/// Compare and share equal regions. The ioctl number encodes the size of the
-/// header, while the actual buffer must also hold one result per destination.
+/// Share the regions of `destination` that equal `source`, and return how
+/// many bytes the two then share. The kernel alone decides what is equal.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
+    const MAX_RANGE: u64 = 16 << 20;
+    let length = length.min(source.metadata()?.len());
+    if length == 0 {
+        return Ok(0);
+    }
+    // No filesystem shares single bytes, so this only finds out whether these
+    // two files can share at all, before anything is read for them.
+    if let Err(error) = share_range(source, destination, 1, 1) {
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOTTY)
+        ) {
+            return Err(error);
+        }
+    }
+    let mut off = 0;
+    let mut shared = 0;
+    // Start small and double after each match. The kernel stops at the first
+    // difference, and what was read past it is wasted.
+    let mut next = ADVICE_BYTES;
+    while off < length {
+        let end = length.min((off / MAX_RANGE + 1) * MAX_RANGE);
+        let n = next.min(end - off);
+        let matched = if share_extents(source, destination, off, n) {
+            Some(n)
+        } else {
+            read_ahead(source, off, n);
+            read_ahead(destination, off, n);
+            share_range(source, destination, off, n)?
+        };
+        if let Some(bytes) = matched {
+            off += bytes;
+            shared += bytes;
+            next = (next * 2).min(MAX_RANGE);
+        } else {
+            off = end;
+            next = ADVICE_BYTES;
+        }
+    }
+    Ok(shared)
+}
+
+/// Start reading a range into the page cache. The kernel's comparison reads
+/// what is missing there one page at a time. Linux cuts each request down to
+/// the device's read-ahead size, so ask in small steps.
+fn read_ahead(file: &File, offset: u64, length: u64) {
+    let end = offset + length;
+    for step in (offset..end).step_by(ADVICE_BYTES as usize) {
+        // SAFETY: the descriptor stays open. The advice changes no data, and
+        // the comparison reads whatever it did not bring in.
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                step as libc::off_t,
+                ADVICE_BYTES.min(end - step) as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+    }
+}
+
+/// Have the kernel compare a range, and share it if it is equal. Returns the
+/// bytes it shared, or None if the range differs. The ioctl number encodes
+/// the size of the header, while the actual buffer must also hold one result
+/// per destination.
+fn share_range(
+    source: &File,
+    destination: &File,
+    offset: u64,
+    length: u64,
+) -> std::io::Result<Option<u64>> {
     use std::io;
     #[repr(C)]
     struct Header {
@@ -46,22 +118,17 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
         reserved: u32,
     }
     const FIDEDUPERANGE: libc::Ioctl = libc::_IOWR::<Header>(0x94, 54);
-    const MAX_RANGE: u64 = 16 << 20;
-    let length = length.min(source.metadata()?.len());
-    let mut off = 0;
-    let mut shared = 0;
-    while off < length {
-        let n = (length - off).min(MAX_RANGE);
+    loop {
         let mut range = OneRange {
             header: Header {
-                offset: off,
-                length: n,
+                offset,
+                length,
                 destinations: 1,
                 reserved1: 0,
                 reserved2: 0,
             },
             destination: destination.as_raw_fd().into(),
-            destination_offset: off,
+            destination_offset: offset,
             bytes_deduped: 0,
             status: 0,
             reserved: 0,
@@ -75,17 +142,111 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
             }
             return Err(error);
         }
-        match range.status {
-            0 if (1..=n).contains(&range.bytes_deduped) => {
-                off += range.bytes_deduped;
-                shared += range.bytes_deduped;
-            }
-            1 => off += n, // FILE_DEDUPE_RANGE_DIFFERS
-            status if status < 0 => return Err(io::Error::from_raw_os_error(-status)),
-            _ => return Err(io::Error::other("invalid FIDEDUPERANGE result")),
+        return match range.status {
+            0 if (1..=length).contains(&range.bytes_deduped) => Ok(Some(range.bytes_deduped)),
+            1 => Ok(None), // FILE_DEDUPE_RANGE_DIFFERS
+            status if status < 0 => Err(io::Error::from_raw_os_error(-status)),
+            _ => Err(io::Error::other("invalid FIDEDUPERANGE result")),
+        };
+    }
+}
+
+/// Whether both files already keep a range in the same place on disk, as
+/// clones of one file do. Then there is nothing to compare or share.
+fn share_extents(source: &File, destination: &File, offset: u64, length: u64) -> bool {
+    let same = |flags| {
+        let extents = shared_extents(destination, offset, length, flags);
+        extents.is_some() && extents == shared_extents(source, offset, length, flags)
+    };
+    // A write still in the page cache shows the old extents. Look again with
+    // such writes on disk, but do not flush files that differ anyway.
+    same(0) && same(FIEMAP_FLAG_SYNC)
+}
+
+const FIEMAP_FLAG_SYNC: u32 = 1;
+
+/// The (offset, place on disk, length) of each piece of data in a range, if
+/// the filesystem marks all of it as shared and gives its exact place.
+fn shared_extents(
+    file: &File,
+    offset: u64,
+    length: u64,
+    flags: u32,
+) -> Option<Vec<(u64, u64, u64)>> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        length: u64,
+        reserved1: [u64; 2],
+        flags: u32,
+        reserved2: [u32; 3],
+    }
+    #[repr(C)]
+    struct Header {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped: u32,
+        capacity: u32,
+        reserved: u32,
+    }
+    #[repr(C)]
+    struct Map {
+        header: Header,
+        extents: [Extent; CAPACITY],
+    }
+    // A range in more pieces than this is compared instead.
+    // Btrfs can keep 16 MiB in 128 pieces even when it is not fragmented.
+    const CAPACITY: usize = 512;
+    const FS_IOC_FIEMAP: libc::Ioctl = libc::_IOWR::<Header>(b'f' as u32, 11);
+    const LAST: u32 = 0x1;
+    const SHARED: u32 = 0x2000;
+    let mut map = Map {
+        header: Header {
+            start: offset,
+            length,
+            flags,
+            mapped: 0,
+            capacity: CAPACITY as u32,
+            reserved: 0,
+        },
+        extents: [Extent {
+            logical: 0,
+            physical: 0,
+            length: 0,
+            reserved1: [0; 2],
+            flags: 0,
+            reserved2: [0; 3],
+        }; CAPACITY],
+    };
+    // SAFETY: Map is the UAPI header immediately followed by as many
+    // fiemap_extent as its capacity says. The descriptor and buffer are live.
+    if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP, &mut map) } < 0 {
+        return None;
+    }
+    let mapped = map.header.mapped as usize;
+    if mapped >= CAPACITY {
+        return None;
+    }
+    let mut extents: Vec<(u64, u64, u64)> = Vec::with_capacity(mapped);
+    for extent in &map.extents[..mapped] {
+        // Any other flag means that the place is missing or inexact.
+        if extent.flags & !LAST != SHARED {
+            return None;
+        }
+        let start = extent.logical.max(offset);
+        let end = (extent.logical.checked_add(extent.length)?).min(offset + length);
+        let place = extent.physical.checked_add(start - extent.logical)?;
+        let bytes = end.checked_sub(start)?;
+        // Two files can divide the same stretch of disk differently.
+        match extents.last_mut() {
+            Some(last) if last.0 + last.2 == start && last.1 + last.2 == place => last.2 += bytes,
+            _ => extents.push((start, place, bytes)),
         }
     }
-    Ok(shared)
+    Some(extents)
 }
 
 #[cfg(test)]
@@ -93,19 +254,19 @@ mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
 
+    fn create(tree: &tempfile::TempDir, name: &str) -> File {
+        File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(tree.path().join(name))
+            .unwrap()
+    }
+
     #[test]
     fn snapshot_dedupe_reports_shared_and_different_ranges() {
         let tree = crate::test_support::tempdir().unwrap();
-        let create = |name| {
-            File::options()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(tree.path().join(name))
-                .unwrap()
-        };
-        let donor = create("donor");
-        let target = create("target");
+        let (donor, target) = (create(&tree, "donor"), create(&tree, "target"));
         let size = (16 << 20) + 4096;
         let bytes = vec![37; size];
         donor.write_all_at(&bytes, 0).unwrap();
@@ -122,5 +283,60 @@ mod tests {
         let mut original = [0];
         donor.read_exact_at(&mut original, 8).unwrap();
         assert_eq!(original, [37]);
+    }
+
+    #[test]
+    fn dedupe_shares_up_to_a_difference_and_from_the_next_range() {
+        const KIB: usize = 1 << 10;
+        const MIB: usize = 1 << 20;
+        let tree = crate::test_support::tempdir().unwrap();
+        let (donor, target) = (create(&tree, "donor"), create(&tree, "target"));
+        let bytes: Vec<u8> = (0..49 * MIB).map(|i| (i ^ (i >> 9)) as u8).collect();
+        let mut changed = bytes.clone();
+        changed[MIB] ^= 1;
+        changed[20 * MIB] ^= 1;
+        donor.write_all_at(&bytes, 0).unwrap();
+        target.write_all_at(&changed, 0).unwrap();
+        let shared = match dedupe(&donor, &target, bytes.len() as u64) {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) => {
+                eprintln!("skipped: filesystem does not support FIDEDUPERANGE: {error}");
+                return;
+            }
+            result => result.unwrap() as usize,
+        };
+        // Each difference is met after 128 + 256 + 512 KiB, or that and
+        // 1 + 2 MiB. The rest of its 16 MiB is not compared.
+        assert_eq!(shared, 896 * KIB + (3 * MIB + 896 * KIB) + 17 * MIB);
+        for (file, expected) in [(&donor, &bytes), (&target, &changed)] {
+            let mut held = vec![0; expected.len()];
+            file.read_exact_at(&mut held, 0).unwrap();
+            assert!(&held == expected);
+        }
+    }
+
+    #[test]
+    fn clones_share_their_extents_until_one_is_written() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let (donor, target) = (create(&tree, "donor"), create(&tree, "target"));
+        let size = 256 << 10;
+        donor.write_all_at(&vec![37; size as usize], 0).unwrap();
+        if !try_clone(&donor, &target, size) {
+            eprintln!("skipped: filesystem cannot clone");
+            return;
+        }
+        donor.sync_all().unwrap();
+        assert!(share_extents(&donor, &target, 0, size));
+        // Still in the page cache, over an extent the two share.
+        target.write_all_at(b"x", 8).unwrap();
+        assert!(!share_extents(&donor, &target, 0, size));
+        assert!(share_extents(&donor, &target, size / 2, size / 2));
+        assert_eq!(dedupe(&donor, &target, size).unwrap(), size / 2);
+        // Equal data written separately is not in the same place.
+        let copy = create(&tree, "copy");
+        copy.write_all_at(&vec![37; size as usize], 0).unwrap();
+        copy.sync_all().unwrap();
+        assert!(!share_extents(&donor, &copy, 0, size));
+        assert_eq!(dedupe(&donor, &copy, size).unwrap(), size);
+        assert!(share_extents(&donor, &copy, 0, size));
     }
 }
