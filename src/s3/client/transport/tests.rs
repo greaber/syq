@@ -245,13 +245,13 @@ async fn connections_ask_for_signs_of_life() {
     };
     assert_ne!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
     #[cfg(target_os = "linux")]
-    let (idle, times) = (libc::TCP_KEEPIDLE, 90);
+    let idle = libc::TCP_KEEPIDLE;
     #[cfg(target_os = "macos")]
-    let (idle, times) = (libc::TCP_KEEPALIVE, 18);
+    let idle = libc::TCP_KEEPALIVE;
     let options = [idle, libc::TCP_KEEPINTVL, libc::TCP_KEEPCNT];
     assert_eq!(
         options.map(|name| option(libc::IPPROTO_TCP, name)),
-        [10, 10, times]
+        [10, 10, 90]
     );
 }
 

@@ -149,7 +149,8 @@ impl Service {
             async move {
                 sleep(begins).await;
                 let mut pause = system.first;
-                loop {
+                // Until the connection is closed.
+                while Arc::strong_count(&connection.0) > 1 {
                     sleep(pause).await;
                     connection.state().asked += 1;
                     // The way there and back, if it is slow.
