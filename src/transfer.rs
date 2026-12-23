@@ -43,6 +43,7 @@ mod hardlinks;
 mod itemize;
 mod metadata_report;
 mod planner;
+mod previews;
 mod publication;
 mod small_compare;
 mod source_removal;
@@ -102,10 +103,6 @@ fn source_request_len(path: usize, source: usize) -> usize {
     path.saturating_add(source).saturating_add(64)
 }
 const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
-
-/// Named sources of this machine that are looked up, and begun to be scanned,
-/// together. The entry of each is held until its turn.
-const MAX_NAMED_SCANS: usize = 1024;
 
 // Group whole files up to this payload. A larger file travels alone.
 const FAST_GROUP_BYTES: u64 = 1 << 20;
@@ -672,18 +669,6 @@ fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
     })
 }
 
-/// Budget a second group of stages for the first few snapshot workers.
-/// The local receiver inherits our descriptor limit. Only overlap if its
-/// staging quarter can cover the entire registry. Allow for the full worker
-/// pool even before it grows and leave half the spare room for interrupted work.
-fn snapshot_overlap_workers(workers: usize, nofile: u64) -> usize {
-    if nofile / 4 < crate::fsops::MAX_HELD_STAGES as u64 {
-        return 0;
-    }
-    let groups = crate::fsops::MAX_HELD_STAGES / publication::SNAPSHOT_GROUP;
-    workers.min(groups.saturating_sub(workers) / 2)
-}
-
 pub struct Opts {
     /// Worker paths are relative to the selected source base. Keep that
     /// context for verbose output without changing the registered paths.
@@ -721,7 +706,6 @@ pub struct Opts {
     pub widen_dirs: WidenDirs,
     pub hardlinks: bool,
     snapshots: crate::fsops::snapshots::Options,
-    snapshot_overlap_workers: usize,
     pub sparse: bool,
     pub inode_preservation: crate::inode_metadata::Selection,
     hardlink_completions: Mutex<std::collections::HashMap<usize, Option<(u64, u64)>>>,
@@ -826,20 +810,26 @@ pub struct Opts {
 }
 
 impl Opts {
-    /// Only unfiltered, ordinary pulls use the source control connection
-    /// exclusively for scans between these roots. In particular a filter
-    /// can replace a whole scan with a stat of the root.
+    /// Only ordinary pulls use the source control connection exclusively for
+    /// scans between their roots.
     fn can_queue_scans(&self) -> bool {
-        self.src_remote
-            && !self.dst_remote
-            && !self.restricted_source
-            && self.ignore.is_empty()
+        self.src_remote && !self.dst_remote && !self.restricted_source
+    }
+
+    /// Whether no pattern, filter or condition leaves out a part of a source.
+    fn takes_whole_sources(&self) -> bool {
+        self.ignore.is_empty()
             && self.rsync_filter.is_none()
             && self.expressions.selection.is_none()
             && self.expressions.update.is_none()
             && self.min_size.is_none()
             && self.max_size.is_none()
-            && self.source_removals.is_none()
+    }
+
+    /// Whether a preview reports what it cannot look up. Previews never change
+    /// permissions, so a denied lookup is no missing file.
+    fn strict_preview(&self) -> bool {
+        self.dry_run && (self.restricted_receiver || self.rsync_creation)
     }
 
     /// One file left after scanning an existing tree. Below two minimum
@@ -1192,6 +1182,18 @@ fn print_benchmark_observations(opts: &Opts) {
     }
 }
 
+/// How far a command shares its SSH connection. The default is within the
+/// command.
+#[derive(Default)]
+struct Sharing {
+    /// An `--rsh` command's own ssh options.
+    ssh: Option<crate::persistence::SshOptions>,
+    /// With persistence on, the connection stays open.
+    persist: bool,
+    /// Otherwise, the login may go on to the next command.
+    keep: bool,
+}
+
 pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
     if let Some(spec) = crate::destination::account_copy::operation(loc, args)? {
         return Ok(Endpoint::Remote(spec));
@@ -1212,7 +1214,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 .clone()
                 .or_else(|| args.receiver.restricted_grant.clone())
                 .or_else(|| args.receiver.source_directive.clone());
-            let rsh = parse_rsh(&args.rsh)?;
+            let mut rsh = parse_rsh(&args.rsh)?;
             if loc.port.is_some() && args.rsh.is_some() && !rsh[0].ends_with("ssh") {
                 bail!(
                     "an explicit endpoint SSH port requires the default ssh or an --rsh command whose executable is ssh"
@@ -1224,26 +1226,41 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
             // it by the invoking machine and never persists a login on the
             // server. An enrolled receiver's connections log in with the
             // copy's entry key, and share a connection as a copy without
-            // persistence does: one of the copy's own, which ends with it.
+            // persistence does: one of the copy's own, which ends with it. The
+            // same goes for whether the login may go on to the next command,
+            // except that a coordinator on a server never leaves one there.
             let named = crate::destination::is_named(&restricted_grant);
-            let sharing: Option<(Option<crate::persistence::SshOptions>, bool)> = match &args.rsh {
+            let sharing = match &args.rsh {
                 _ if restricted_grant.is_some() && !named => {
-                    crate::conn::shareable_ssh_options(&rsh).map(|_| (None, false))
+                    crate::conn::shareable_ssh_options(&rsh).map(|_| Sharing::default())
                 }
-                None => Some((None, true)),
+                None => Some(Sharing {
+                    ssh: None,
+                    persist: true,
+                    keep: !args.route.delegated,
+                }),
                 Some(_) if args.route.delegated || restricted_grant.is_some() => None,
                 Some(_) => crate::conn::shareable_ssh_options(&rsh).map(|sharing| {
-                    if sharing.options.is_empty() {
-                        return (None, sharing.persist);
-                    }
-                    let directory = std::env::current_dir().ok();
-                    match crate::conn::persistent_ssh_options(sharing.options, directory.as_deref())
-                    {
-                        Some(options) => (Some(options), sharing.persist),
-                        // A relative path or command directory that cannot be
-                        // recorded cannot be keyed safely; share only within
-                        // this run.
-                        None => (None, false),
+                    let ssh = if sharing.options.is_empty() {
+                        None
+                    } else {
+                        let directory = std::env::current_dir().ok();
+                        let options = crate::conn::persistent_ssh_options(
+                            sharing.options,
+                            directory.as_deref(),
+                        );
+                        if options.is_none() {
+                            // A relative path or command directory that cannot
+                            // be recorded cannot be keyed safely; share only
+                            // within this run.
+                            return Sharing::default();
+                        }
+                        options
+                    };
+                    Sharing {
+                        ssh,
+                        persist: sharing.persist,
+                        keep: sharing.keep,
                     }
                 }),
             };
@@ -1252,7 +1269,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 // A receiving machine's route keeps a private connection for
                 // this run.
                 Some(_) if named => Some(Arc::new(SshMultiplexer::new()?)),
-                Some((ssh, persist)) => {
+                Some(Sharing { ssh, persist, keep }) => {
                     // Connection sharing and persistence only save logins. When
                     // their local state cannot be used, connect without them. An
                     // explicit --pscope is a command-line argument, so a bad one
@@ -1286,7 +1303,23 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                             None
                         }
                     };
-                    match persistent {
+                    let handing_on = || {
+                        // Debug output would go on after the command, and an
+                        // operation that handles signals itself might not end
+                        // its login when it is interrupted.
+                        let ends = crate::output::debug()
+                            || crate::process::signals::operation_cancels_on_signals();
+                        let multiplexer = (keep && !ends)
+                            .then(|| SshMultiplexer::handing_on().ok())
+                            .flatten()?;
+                        // Such a login does not run in this directory.
+                        if let Ok(directory) = std::env::current_dir() {
+                            let options = crate::conn::absolute_ssh_files(&rsh[1..], &directory);
+                            rsh.splice(1.., options);
+                        }
+                        Some(multiplexer)
+                    };
+                    match persistent.or_else(handing_on) {
                         Some(multiplexer) => Some(multiplexer),
                         None => SshMultiplexer::new()
                             .inspect_err(|error| {
@@ -1306,6 +1339,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                     && !args.no_bootstrap,
                 restricted_grant,
                 ssh_multiplexer,
+                connections: Default::default(),
                 no_udp_option: (!args.no_udp)
                     .then(|| interface_option(args, "--no-udp", "--syq-no-udp")),
                 quiet: args.quiet,
@@ -1470,6 +1504,8 @@ struct DestinationRoot<'a> {
 }
 
 struct SourceMapping<'a> {
+    /// What it was registered as.
+    kind: Kind,
     follow_root: bool,
     contents: bool,
     selection: SourceSelection,
@@ -3745,7 +3781,6 @@ fn run_transfer(
             .cloned(),
         source_host: plan_host(&srcs[0], &args),
         local_copy_fd_budget: true,
-        snapshot_overlap_workers: 0,
         local_range_workers: Default::default(),
         hash_policy: args.hashing,
         mapping_metadata: mapping_entries
@@ -3909,12 +3944,6 @@ fn run_transfer(
     } else {
         args.transfer.connections
     };
-    if opts.snapshots.enabled() && opts.src_remote && !opts.dst_remote {
-        if let Ok(limits) = crate::fsops::nofile_limits() {
-            opts.snapshot_overlap_workers =
-                snapshot_overlap_workers(maximum_workers, limits.rlim_cur);
-        }
-    }
     let local_descriptors = autotune
         .then(crate::resources::Descriptors::current)
         .flatten();
@@ -4687,6 +4716,8 @@ fn run_transfer(
     let scan_at_once = source_goes_ahead
         && srcs.len() == 1
         && opts.can_queue_scans()
+        // The request that goes along has no patterns.
+        && opts.takes_whole_sources()
         && !helpers_hold_the_only_tcp_port(tcp_ports)
         && !opts.snapshots.enabled()
         && args.files_from.is_none()
@@ -6737,80 +6768,34 @@ fn run_transfer(
         }
     }
     let roots = source_roots.get().expect("source roots registered");
-    let named = srcs.len() > 1
-        && read_ahead
+    let scans_sources = args.files_from.is_none() && args.mapping.input.is_none();
+    let named = scans_sources
+        && srcs.len() > 1
         && srcs.iter().all(|src| {
-            src.is_ssh_server()
+            !src.is_remote()
+                || read_ahead
+                && src.is_ssh_server()
                 && !src.follows_root(args.follows_native_source_paths())
                 && !src.copies_contents()
                 // A bare ~ expands to the parent of other relative names.
                 && src.path != b"~"
                 && !matches!(src.basename().as_slice(), b"" | b"." | b".." | b"/")
         });
-    // Exact files cannot cover another selection, even across parents.
-    // Scan them afresh here: native validation was before destination
-    // setup and its observations can already be stale.
-    let file_scans = named && !opts.inode_preservation.any();
-    let sibling_scans = named && {
-        let parent = parent_path(&srcs[0].path);
-        srcs.iter().all(|src| parent_path(&src.path) == parent)
-    };
-    let mut queued_until = 0;
-    for (source_index, src) in srcs
-        .iter()
-        .filter(|_| args.files_from.is_none() && args.mapping.input.is_none())
-        .enumerate()
-    {
-        if source_index >= queued_until && srcs.len() > 1 && !src.is_remote() {
-            queued_until = srcs.len().min(source_index + MAX_NAMED_SCANS);
-            // Nothing in a source that the rules leave out is to be read. A
-            // directory is registered without a leaf.
-            let sources = (source_index..queued_until)
-                .filter(|&i| {
-                    let (source, directory) = (&srcs[i], roots[i].expected_leaf.is_none());
-                    !st.filter_excludes(&source.path, source.copies_contents(), directory)
-                })
-                .map(|i| roots[i].selection.clone());
-            st.set_scan_batches(&mut *src_ctl);
-            if let Err(error) = src_ctl.queue_named_scans(sources.collect(), &opts.ignore) {
-                scan_err = Some(error);
-                break;
-            }
-        } else if source_index >= queued_until && (file_scans || sibling_scans) {
-            // Take the longer window. A directory between short runs of
-            // siblings still fits in the ordinary four-scan pipeline.
-            let files = if file_scans {
-                (source_index..srcs.len())
-                    .take(MAX_FILE_SCANS)
-                    .take_while(|&i| fits_file_batch(&srcs[i], &roots[i], MAX_FILE_SCANS))
-                    .count()
-            } else {
-                0
-            };
-            let siblings = if sibling_scans {
-                crate::server::REQUEST_QUEUE.min(srcs.len() - source_index)
-            } else {
-                0
-            };
-            let window = files.max(siblings);
-            queued_until = source_index + window;
-            if window > 1 {
-                let scans = srcs[source_index..queued_until]
-                    .iter()
-                    .zip(&roots[source_index..queued_until])
-                    .map(|(src, registered)| (src.path.clone(), registered.selection.clone()))
-                    .collect();
-                let queued = if files >= siblings {
-                    src_ctl.queue_file_scans(scans)
-                } else {
-                    src_ctl.queue_scans(scans)
-                };
-                if let Err(error) = queued {
-                    scan_err = Some(error);
-                    break;
-                }
-            }
-        }
+    if named {
+        // Look at them all afresh here: native validation was before
+        // destination setup and its observations can already be stale.
+        // Nothing in a source that the rules leave out is to be read.
+        let sources = srcs.iter().zip(roots).filter(|(src, root)| {
+            let directory = registered_kind(root) == Kind::Dir;
+            !st.filter_excludes(&src.path, src.copies_contents(), directory)
+        });
+        let sources = sources.map(|(src, root)| (src.path.clone(), Some(root.selection.clone())));
+        st.set_scan_batches(&mut *src_ctl);
+        let queued = src_ctl.queue_scans(sources.collect(), (&opts.ignore, false));
+        scan_err = queued.err();
+    }
+    let scans_sources = scans_sources && scan_err.is_none();
+    for (source_index, src) in srcs.iter().filter(|_| scans_sources).enumerate() {
         st.active_source = Some(roots[source_index].selection.clone());
         let src_root = src.path.clone();
         let contents = src.copies_contents();
@@ -6827,6 +6812,7 @@ fn run_transfer(
             &mut *src_ctl,
             &src_root,
             SourceMapping {
+                kind: registered_kind(&roots[source_index]),
                 follow_root,
                 contents,
                 selection: src.selection,
@@ -7943,14 +7929,6 @@ fn inspect_placement_target(conn: &mut dyn Conn, path: &[u8]) -> Result<Option<E
             .pop()
             .flatten(),
     )
-}
-
-fn fits_file_batch(source: &Location, root: &RegisteredSourceRoot, limit: usize) -> bool {
-    root.expected_leaf
-        .as_ref()
-        .is_some_and(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
-        && source_request_bytes(&source.path, Some(&root.selection))
-            <= SOURCE_BATCH_PATH_BYTES / limit
 }
 
 /// The type of the source that registration selected and holds: a directory,

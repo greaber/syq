@@ -1,5 +1,8 @@
 //! Shared bounded S3 deletion with one outcome per requested key/version.
-use super::client;
+use super::{
+    client,
+    tuning::{self, Budget, Permit},
+};
 use anyhow::Result;
 use aws_sdk_s3::{
     error::ProvideErrorMetadata,
@@ -9,7 +12,10 @@ use aws_sdk_s3::{
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
 };
 
 type Outcome = std::result::Result<u64, Failure>;
@@ -66,7 +72,41 @@ pub(super) struct Deleter<'a> {
     pub individual: bool,
     pub retries: u32,
 }
+/// What the requests of one run share.
+struct Shared {
+    /// Their limit. It adapts as for a copy's other requests, and falls when
+    /// the service refuses some.
+    requests: Arc<Budget>,
+    /// Whether the endpoint refused a batch.
+    unsupported: AtomicBool,
+}
 impl Deleter<'_> {
+    fn start(&self, requests: &Budget, initial: usize) {
+        // Each request in flight has a connection of its own. Where few files
+        // can be open, allow at least the number that batches start with.
+        let descriptors = tuning::small_object_capacity(1).unwrap_or(0);
+        let most = descriptors.max(self.concurrency.initial);
+        requests.configure(initial, most, false);
+    }
+    fn share(&self) -> Shared {
+        let limit = self.concurrency;
+        let requests = Budget::new(
+            (!limit.automatic).then_some(limit.initial),
+            Some(limit.maximum),
+        );
+        let shared = Shared {
+            requests: Arc::new(requests.retries(self.retries)),
+            unsupported: AtomicBool::new(false),
+        };
+        // A batch holds as many deletions as a thousand single requests.
+        let initial = match self.individual {
+            true => tuning::INITIAL_REQUESTS,
+            false => limit.initial,
+        };
+        self.start(&shared.requests, initial);
+        shared
+    }
+
     pub async fn run<T>(
         &self,
         items: &[T],
@@ -74,14 +114,16 @@ impl Deleter<'_> {
         check: impl Fn() -> Result<()>,
         mut finished: impl FnMut(&T, std::result::Result<u64, Failure>),
     ) -> Result<()> {
-        let mut tuning = crate::deletion::Control::new(self.concurrency);
-        let unsupported = &AtomicBool::new(false);
+        if items.is_empty() {
+            return Ok(());
+        }
+        let shared = &self.share();
         // Items not sent yet. Those from batches that the endpoint refused
         // wait in `refused`, one by one, and go first.
         let mut rest = items;
         let mut refused: VecDeque<&[T]> = VecDeque::new();
         let size = || {
-            if self.individual || unsupported.load(Relaxed) {
+            if self.individual || shared.unsupported.load(Relaxed) {
                 1
             } else {
                 1000
@@ -89,74 +131,40 @@ impl Deleter<'_> {
         };
         let mut pending = FuturesUnordered::new();
         let mut failure = None;
-        let mut interval = tokio::time::interval(crate::deletion::SAMPLE);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut sampled = tokio::time::Instant::now();
-        let mut completed = 0;
         let check = &check;
-        let mut generation = 0;
-        let mut old_pending = 0usize;
         loop {
-            while failure.is_none() && pending.len() < tuning.limit() {
-                if refused.is_empty() && rest.is_empty() {
-                    break;
-                }
-                if let Err(error) = check() {
-                    failure = Some(error);
-                    break;
-                }
-                let batch = refused.pop_front().unwrap_or_else(|| {
-                    let (batch, others) = rest.split_at(size().min(rest.len()));
-                    rest = others;
-                    batch
-                });
-                let targets: Vec<_> = batch.iter().map(&identify).collect();
-                let prepared = generation;
-                pending.push(async move {
-                    (
-                        prepared,
-                        batch,
-                        self.batch(&targets, check, unsupported).await,
-                    )
-                });
-            }
-            if pending.is_empty() {
-                break;
-            }
+            let more = failure.is_none() && !(refused.is_empty() && rest.is_empty());
             // Stop admitting on cancellation, but report every request already
             // sent. No detached request may outlive the deletion operation.
             tokio::select! {
-                result = pending.next() => {
-                    let (prepared, batch, (outcomes, cancelled)) = result.unwrap();
+                biased;
+                Some((batch, (outcomes, cancelled))) = pending.next() => {
                     if failure.is_none() { failure = cancelled; }
-                    if prepared != generation {
-                        old_pending -= 1;
-                    }
+                    let batch: &[T] = batch;
                     for (one, outcome) in batch.chunks(1).zip(outcomes) {
-                        let Some(outcome) = outcome else {
-                            refused.push_back(one);
-                            continue;
-                        };
-                        if outcome.is_ok() { completed += 1; }
-                        finished(&one[0], outcome);
-                    }
-                    if old_pending > 0 {
-                        completed = 0;
-                        sampled = tokio::time::Instant::now();
+                        match outcome {
+                            Some(outcome) => finished(&one[0], outcome),
+                            None => refused.push_back(one),
+                        }
                     }
                 }
-                _ = interval.tick(), if self.concurrency.automatic && failure.is_none() => {
-                    let before = tuning.limit();
-                    let waiting = refused.len() + rest.len().div_ceil(size());
-                    let limit = tuning.observe(completed, sampled.elapsed(),
-                        old_pending == 0 && pending.len() >= before && waiting >= before);
-                    completed = 0;
-                    sampled = tokio::time::Instant::now();
-                    if limit != before {
-                        generation += 1;
-                        old_pending = pending.len();
+                slot = shared.requests.acquire(), if more => {
+                    if let Err(error) = check() {
+                        failure = Some(error);
+                        slot.unused();
+                        continue;
                     }
+                    let batch = refused.pop_front().unwrap_or_else(|| {
+                        let (batch, others) = rest.split_at(size().min(rest.len()));
+                        rest = others;
+                        batch
+                    });
+                    let targets: Vec<_> = batch.iter().map(&identify).collect();
+                    pending.push(async move {
+                        (batch, self.batch(&targets, check, shared, &slot).await)
+                    });
                 }
+                else => break,
             }
         }
         failure.map_or(Ok(()), Err)
@@ -168,15 +176,18 @@ impl Deleter<'_> {
         &self,
         targets: &[Target],
         check: &impl Fn() -> Result<()>,
-        unsupported: &AtomicBool,
+        shared: &Shared,
+        slot: &Permit,
     ) -> (Vec<Option<Outcome>>, Option<anyhow::Error>) {
         // A single deletion may have waited since it was admitted.
-        if !self.individual && unsupported.load(Relaxed) {
+        if !self.individual && shared.unsupported.load(Relaxed) {
             if let Err(error) = check() {
                 return (vec![None; targets.len()], Some(error));
             }
         }
-        let mut outcomes = self.batch_once(targets, unsupported).await;
+        // Each request runs in the slot by itself: one that the service refuses
+        // to the end gives the slot up, and the next counts again.
+        let mut outcomes = self.batch_once(targets, shared, slot).await;
         // The SDK retries request-level failures. Errors carried inside an HTTP
         // success need their own bounded retries; never resend successful keys.
         for attempt in 2..=u64::from(self.retries) + 1 {
@@ -195,12 +206,13 @@ impl Deleter<'_> {
                 return (outcomes, Some(error));
             }
             let throttled = retry.iter().any(|&(_, throttled)| throttled);
-            tokio::time::sleep(super::retry::delay((attempt - 2) as u32, throttled)).await;
+            slot.back_off(super::retry::delay((attempt - 2) as u32, throttled))
+                .await;
             if let Err(error) = check() {
                 return (outcomes, Some(error));
             }
             let selected: Vec<_> = retry.iter().map(|&(i, _)| targets[i].clone()).collect();
-            let retried = self.batch_once(&selected, unsupported).await;
+            let retried = self.batch_once(&selected, shared, slot).await;
             for ((index, _), result) in retry.into_iter().zip(retried) {
                 let result = match result {
                     Some(result) => result,
@@ -210,7 +222,7 @@ impl Deleter<'_> {
                         if let Err(error) = check() {
                             return (outcomes, Some(error));
                         }
-                        self.delete_one(&targets[index]).await
+                        slot.run(self.delete_one(&targets[index])).await
                     }
                 };
                 outcomes[index] = Some(result.map(|_| attempt).map_err(|mut error| {
@@ -225,15 +237,17 @@ impl Deleter<'_> {
     async fn batch_once(
         &self,
         targets: &[Target],
-        unsupported: &AtomicBool,
+        shared: &Shared,
+        slot: &Permit,
     ) -> Vec<Option<Outcome>> {
-        if self.individual || unsupported.load(Relaxed) {
+        if self.individual || shared.unsupported.load(Relaxed) {
             if let [target] = targets {
-                return vec![Some(self.delete_one(target).await)];
+                return vec![Some(slot.run(self.delete_one(target)).await)];
             }
-        } else if let Some(results) = self.delete_many(targets).await {
+        } else if let Some(results) = slot.run(self.delete_many(targets)).await {
             return results.into_iter().map(Some).collect();
-        } else if !unsupported.swap(true, Relaxed) {
+        } else if !shared.unsupported.swap(true, Relaxed) {
+            self.start(&shared.requests, tuning::INITIAL_REQUESTS);
             crate::output::diagnostic!(
                 "S3 DeleteObjects returned HTTP 501; deleting objects individually"
             );

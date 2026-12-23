@@ -27,6 +27,9 @@ mod replies;
 mod reverse_tcp;
 pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
+mod blocked_port;
+mod kept_login;
+pub(crate) use kept_login::end as end_open_login;
 mod ssh_multiplexer;
 mod tcp_socket;
 mod udp;
@@ -71,10 +74,6 @@ pub trait Conn: Send {
     /// direct TCP transport. Returns `None` for local and SSH transports.
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
         None
-    }
-    /// Whether data travels over a socket of its own instead of through SSH.
-    fn is_direct(&self) -> bool {
-        false
     }
     fn observe(
         &mut self,
@@ -267,11 +266,6 @@ pub trait Conn: Send {
     fn limit_small_read(&mut self, _limit: Option<std::time::Duration>) {}
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
-    /// Start a short run of unfiltered scans. The caller must scan these
-    /// same registered roots next, in order, or abandon the connection.
-    fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
-        Ok(())
-    }
     /// Start the unfiltered scan of the one source that a request before
     /// registers, unless it is a directory and the caller `refuses_directory`.
     /// Once it is registered the caller says which source it is
@@ -286,18 +280,14 @@ pub trait Conn: Send {
         Ok(())
     }
     fn registered_scan_is_of(&mut self, _source: &RegisteredPath) {}
-    /// Start the scans of these registered sources of this machine. The
-    /// caller scans all of them, in order, with the same patterns, and may scan
-    /// others in between.
-    fn queue_named_scans(
+    /// Start the scans of these roots, or of the first of them. The caller
+    /// scans all of them, in order and in this way, and asks the connection
+    /// for nothing else before, unless one fails.
+    fn queue_scans(
         &mut self,
-        _sources: Vec<RegisteredPath>,
-        _ignore: &[String],
+        _roots: Vec<ScanRoot>,
+        _left_out: crate::scan::LeftOut<'_>,
     ) -> Result<()> {
-        Ok(())
-    }
-    /// As `queue_scans`, for exact regular files in one request.
-    fn queue_file_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         Ok(())
     }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
@@ -568,17 +558,21 @@ enum Deferred {
 /// A scan requested before the caller asks for it.
 struct QueuedScan {
     root: PathBytes,
-    /// None until the registration it was sent along with has succeeded.
+    /// None for a directory of the destination.
     source: Option<RegisteredPath>,
     follow_root: bool,
+    /// The registration of its source, which it was sent along with, has not
+    /// succeeded yet.
+    registering: bool,
 }
 
-impl From<(PathBytes, RegisteredPath)> for QueuedScan {
-    fn from((root, source): (PathBytes, RegisteredPath)) -> Self {
+impl From<ScanRoot> for QueuedScan {
+    fn from((root, source): ScanRoot) -> Self {
         Self {
             root,
-            source: Some(source),
+            source,
             follow_root: false,
+            registering: false,
         }
     }
 }
@@ -586,8 +580,11 @@ impl From<(PathBytes, RegisteredPath)> for QueuedScan {
 /// Requests sent without waiting for their replies.
 #[derive(Default)]
 struct DeferredReplies {
-    /// Streams consumed by scan_ahead, one ScanDone per registered root.
+    /// Streams consumed by scan_ahead, one ScanDone per root.
     scans: VecDeque<QueuedScan>,
+    /// The patterns of these scans, and whether they report what those left
+    /// out.
+    scans_ignore: (Vec<String>, bool),
     capacity: crate::resources::Capacity,
     /// Oldest first. Their replies precede any other.
     pending: std::collections::VecDeque<Deferred>,
@@ -1307,6 +1304,19 @@ impl RemoteConn {
         self.worker_setup.take();
         let detail = format!("{e:#}");
         let preamble = ConnectFailure::of(&e) == Some(ConnectFailure::Preamble);
+        // Only `kept_login::Answer` has a time limit. This ssh would wait on.
+        let late = e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
+        if let Some(child) = self.child.as_mut().filter(|_| late) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return SshConnectError {
+                message: format!("{}: {detail}", self.label),
+                failure: None,
+            }
+            .into();
+        }
         // If the child has exited (or does so shortly), that's usually the
         // more useful error. A multiplexed SSH refusal in particular must win
         // over the missing-preamble EOF so the caller can retry independently.
@@ -1580,9 +1590,6 @@ impl Conn for RemoteConn {
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
         let stream = self.data_socket.as_ref()?.tcp()?;
         Some(std::sync::Arc::downgrade(stream))
-    }
-    fn is_direct(&self) -> bool {
-        self.data_socket.is_some()
     }
     fn observe(
         &mut self,
@@ -1907,59 +1914,56 @@ impl Conn for RemoteConn {
             root: root.to_vec(),
             source: None,
             follow_root,
+            registering: true,
         });
+        self.deferred.scans_ignore = Default::default();
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("registered"))?;
         Ok(())
     }
     fn registered_scan_is_of(&mut self, source: &RegisteredPath) {
-        if let Some(scan) = self.deferred.scans.front_mut() {
-            scan.source.get_or_insert_with(|| source.clone());
+        let queued = self.deferred.scans.front_mut();
+        if let Some(scan) = queued.filter(|scan| scan.registering) {
+            scan.source = Some(source.clone());
+            scan.registering = false;
         }
     }
-    fn queue_file_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+    /// Ask for them in one request. `scan_ahead` takes each in turn.
+    fn queue_scans(
+        &mut self,
+        mut roots: Vec<ScanRoot>,
+        (ignore, report_ignored): crate::scan::LeftOut<'_>,
+    ) -> Result<()> {
         anyhow::ensure!(
-            self.deferred.scans.is_empty() && roots.len() <= MAX_FILE_SCANS,
-            "invalid file scan window"
+            self.deferred.scans.is_empty()
+                && roots.len() <= crate::descriptor_broker::MAX_SOURCE_ROOTS,
+            "invalid scan window"
         );
-        if roots.len() < 2 || !self.deferred.pending.is_empty() || self.deferred.failed.is_some() {
+        // Many patterns fill a request by themselves.
+        let mut bytes = ignore
+            .iter()
+            .map(|pattern| pattern.len() + 8)
+            .sum::<usize>();
+        let fits = |(root, source): &&ScanRoot| {
+            let source = source.as_ref().map_or(0, |source| source.relative().len());
+            bytes += root.len() + source + 64;
+            bytes <= 2 << 20
+        };
+        roots.truncate(roots.iter().take_while(fits).count());
+        // Avoid adding a wait for setup replies.
+        let settled = self.deferred.pending.is_empty() && self.deferred.failed.is_none();
+        if roots.len() < 2 || !settled {
             return Ok(());
         }
-        self.send(Request::ScanFiles(
-            roots.iter().map(|(_, source)| source.clone()).collect(),
-        ))?;
+        self.send(Request::Scans {
+            roots: roots.clone(),
+            ignore: ignore.to_vec(),
+            report_ignored,
+        })?;
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
         self.deferred.scans = roots.into_iter().map(QueuedScan::from).collect();
-        Ok(())
-    }
-    fn queue_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
-        anyhow::ensure!(
-            self.deferred.scans.is_empty() && roots.len() <= crate::server::REQUEST_QUEUE,
-            "invalid source scan window"
-        );
-        // Avoid adding a wait for setup replies, or queuing large paths
-        // while the first scan can be blocked writing its reply.
-        if roots.len() < 2
-            || !self.deferred.pending.is_empty()
-            || roots
-                .iter()
-                .any(|(path, source)| path.len() + source.relative().len() > 64 * 1024)
-        {
-            return Ok(());
-        }
-        for (root, source) in &roots {
-            self.send(Request::Scan {
-                root: root.clone(),
-                source: Some(source.clone()),
-                follow_root: false,
-                ignore: Vec::new(),
-                report_ignored: false,
-            })?;
-        }
-        #[cfg(debug_assertions)]
-        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.deferred.scans = roots.into_iter().map(QueuedScan::from).collect();
+        self.deferred.scans_ignore = (ignore.to_vec(), report_ignored);
         Ok(())
     }
     fn scan(
@@ -1999,14 +2003,15 @@ impl Conn for RemoteConn {
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
         if let Some(scan) = self.deferred.scans.front() {
+            let (patterns, reported) = &self.deferred.scans_ignore;
             anyhow::ensure!(
                 scan.root == root
-                    && scan.source.is_some()
+                    && !scan.registering
                     && scan.source.as_ref() == source
                     && scan.follow_root == follow_root
-                    && ignore.is_empty()
-                    && !report_ignored,
-                "source scan does not match the queued selection"
+                    && ignore == patterns
+                    && report_ignored == *reported,
+                "scan does not match the queued selection"
             );
             self.deferred.scans.pop_front();
         } else {
@@ -2087,7 +2092,11 @@ impl Conn for RemoteConn {
                 Response::ScanWarnAt(w) => warn(w),
                 Response::ScanDone if saw_root => return Ok(ignored_count),
                 Response::ScanDone => bail!("{}: remote scan returned no root entry", self.label),
-                Response::Err(e) => bail!("{}: scan: {e}", self.label),
+                Response::Err(e) => {
+                    // It ends the others that were queued as well.
+                    self.deferred.scans.clear();
+                    bail!("{}: scan: {e}", self.label)
+                }
                 other => bail!("{}: unexpected response during scan: {other:?}", self.label),
             }
         }
@@ -2616,6 +2625,10 @@ pub(crate) struct PendingTcpSetup {
     congestion_control: Option<String>,
     remote_congestion_control: Option<String>,
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
+    /// Told what the probes found.
+    blocked: blocked_port::BlockedPort,
+    /// How long they would wait if it knew nothing.
+    usual_wait: std::time::Duration,
     /// Dropped with a setup that is not finished.
     _lookup: Option<RouteLookup>,
 }
@@ -2726,6 +2739,9 @@ enum SshConnection {
     /// back to a new login itself when the server refuses a channel.
     OptionalChannel,
     Control,
+    /// The first session on a login that the command before left. If it does
+    /// not work, ssh ends, and syq makes a login of its own.
+    TakenControl,
     Worker,
 }
 
@@ -2753,6 +2769,7 @@ pub struct RemoteSpec {
     /// of multiplexing, but workers use it only after the completed plan shows
     /// that every payload is a fresh small file.
     pub(crate) ssh_multiplexer: Option<std::sync::Arc<SshMultiplexer>>,
+    pub(crate) connections: std::sync::Arc<crate::ssh_connect::Connections>,
     /// The option that would keep data off UDP. Without one, it is.
     pub(crate) no_udp_option: Option<&'static str>,
     /// `-q`: suppress the "falling back to ssh" notice.
@@ -2817,6 +2834,7 @@ impl RemoteSpec {
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            connections: Default::default(),
             no_udp_option: None,
             quiet: false,
             pacing: Default::default(),
@@ -2902,6 +2920,9 @@ impl RemoteSpec {
         ) {
             cmd.args(["-o", "BatchMode=yes"]);
         }
+        if connection == SshConnection::TakenControl {
+            cmd.args(["-q", "-o", "ProxyCommand=false"]);
+        }
         cmd.args(&self.rsh[1..]);
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
@@ -2918,14 +2939,19 @@ impl RemoteSpec {
                 cmd.arg("-v");
             }
             let multiplex = match (connection, &self.ssh_multiplexer) {
-                (SshConnection::Control, Some(multiplexer)) => Some((multiplexer, true)),
+                (SshConnection::Control | SshConnection::TakenControl, Some(multiplexer)) => {
+                    Some((multiplexer, true))
+                }
                 (SshConnection::Worker | SshConnection::OptionalChannel, Some(multiplexer)) => {
                     Some((multiplexer, false))
                 }
                 _ => None,
             };
             if let Some((multiplexer, master)) = multiplex {
-                if multiplexer.existing_only {
+                if multiplexer.existing_only
+                    || connection == SshConnection::TakenControl
+                    || (master && multiplexer.login_is_open())
+                {
                     cmd.args(["-o", "ControlMaster=no", "-S"])
                         .arg(crate::persistence::openssh_control_path(&multiplexer.path));
                 } else if master && multiplexer.persistent {
@@ -2984,33 +3010,87 @@ impl RemoteSpec {
         cmd
     }
 
-    /// Offer to connect for `login`, a complete command for a login
-    /// (`ssh_connect`), and return the command to start instead. None if ssh
-    /// is to connect, or needs no connection.
+    /// Take over the login that the command before left, if this copy has none
+    /// yet and it is as good as `login`, a complete command for the copy's own.
+    fn take_login(&self, login: &Command, setups: Option<&std::sync::Arc<WorkerSetups>>) -> bool {
+        let Some(mux) = self.ssh_multiplexer.as_ref() else {
+            return false;
+        };
+        let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) else {
+            return false;
+        };
+        kept.take(self.login_key(login, setups), &mux.path)
+    }
+
+    /// What another login has in common with `login` if it is as good. None if
+    /// `login` cannot outlast what it is for.
+    fn login_key(
+        &self,
+        login: &Command,
+        setups: Option<&std::sync::Arc<WorkerSetups>>,
+    ) -> Option<String> {
+        let directory = self.ssh_multiplexer.as_ref()?.directory.as_ref()?;
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+        let config = self
+            .connections
+            .configuration(login, directory.path(), &cancelled)?;
+        kept_login::key(&self.rsh, &self.host, &config)
+    }
+
+    /// Offer to connect for `login`, a complete command for a login to this
+    /// host, and return the command to start instead, as
+    /// `ssh_connect::Connections::offer` does. None also if ssh needs no
+    /// connection.
     fn offer_connection(
         &self,
         connection: SshConnection,
         login: &Command,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
-    ) -> Option<(Command, crate::ssh_connect::Offer)> {
-        let mux = self.ssh_multiplexer.as_ref()?;
-        let applies = self.rsh[0].ends_with("ssh")
-            && self.receiver_host.is_none()
-            && !mux.existing_only
-            && match connection {
-                SshConnection::Independent | SshConnection::OptionalUpload => true,
-                // It joins a persistent master that is there.
-                SshConnection::Control => !mux.persistent,
-                SshConnection::Worker | SshConnection::OptionalChannel => false,
-            };
+    ) -> Option<(Command, Option<crate::ssh_connect::Offer>)> {
+        let mux = self.ssh_multiplexer.as_deref();
+        if !self.rsh[0].ends_with("ssh") || mux.is_some_and(|mux| mux.existing_only) {
+            return None;
+        }
+        // A session joins a persistent master, or this copy's own login, that
+        // is there.
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
-        applies
-            .then(|| {
-                let directory = mux.directory.as_ref().map(|directory| directory.path());
-                mux.connections
-                    .offer(login, &self.host, directory, &cancelled)
-            })
-            .flatten()
+        match connection {
+            SshConnection::Independent | SshConnection::OptionalUpload => {}
+            SshConnection::Control => match mux {
+                Some(mux) if mux.persistent => {
+                    let connections = &self.connections;
+                    return connections.offer_to_master(login, &mux.path, None, &cancelled);
+                }
+                Some(mux) if mux.login_is_open() => return None,
+                _ => {}
+            },
+            SshConnection::TakenControl
+            | SshConnection::Worker
+            | SshConnection::OptionalChannel => return None,
+        }
+        let directory = mux.and_then(|mux| mux.directory.as_ref());
+        let kept = mux
+            .filter(|_| connection == SshConnection::Control)
+            .and_then(|mux| mux.kept.as_ref());
+        let options = kept.map(|kept| kept.options()).unwrap_or_default();
+        let offered = self.connections.offer(
+            login,
+            &options,
+            directory.map(|directory| directory.path()),
+            &cancelled,
+        );
+        let Some((mut command, offer)) = offered else {
+            // `login` is without these options.
+            if let Some(kept) = kept {
+                kept.end_with_command();
+            }
+            return None;
+        };
+        if !options.is_empty() {
+            // The login must not keep the current directory in use.
+            command.current_dir("/");
+        }
+        Some((command, offer))
     }
 
     fn ssh_connection(&self, limited: bool, first_worker: bool) -> SshConnection {
@@ -3154,12 +3234,47 @@ impl RemoteSpec {
         command
     }
 
-    /// Launch a coordinator on this local connection's selected master. Its
+    /// Start `login`, a complete command for a login to this host over
+    /// `connection`, once `redirect` has set where its input and output go.
+    fn start_login(
+        &self,
+        connection: SshConnection,
+        mut login: Command,
+        redirect: impl Fn(&mut Command),
+    ) -> Result<std::process::Child> {
+        let offered = self.offer_connection(connection, &login, None);
+        let ending = crate::process::termination::is_terminating;
+        self.connections
+            .start(offered, &mut login, &ending, |command| {
+                redirect(command);
+                command
+                    .spawn_guarded()
+                    .with_context(|| format!("spawn {:?}", self.rsh[0]))
+            })
+    }
+
+    /// Start a coordinator on this local connection's selected master. Its
     /// rebuilt remote command does not inherit the local persistence domain.
-    pub(crate) fn coordinator_command(&self, remote_command: &str) -> Command {
-        let mut command = self.ssh_command(SshConnection::Control, false);
-        command.arg(remote_command);
-        command
+    /// Without a master, it has a login of its own, `separate`.
+    pub(crate) fn start_coordinator(
+        &self,
+        remote_command: &str,
+        separate: impl FnOnce() -> Command,
+        redirect: impl Fn(&mut Command),
+    ) -> Result<std::process::Child> {
+        let (connection, login) = if let Some(mux) = &self.ssh_multiplexer {
+            let mut login = self.ssh_command(SshConnection::Control, false);
+            login.arg(remote_command);
+            // It ends with the coordinator. If that has to be installed first,
+            // the next login does all the rest.
+            if let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) {
+                kept.note(self.login_key(&login, None));
+            }
+            (SshConnection::Control, login)
+        } else {
+            (SshConnection::Independent, separate())
+        };
+        self.start_login(connection, login, redirect)
     }
 
     /// A shell command that runs syq with `args` on this host.  Automatic mode
@@ -3504,10 +3619,11 @@ impl RemoteSpec {
                 .map(|authorization| authorization.begin())
                 .transpose()?
         };
+        // On the login of the command before: when it has to have answered.
+        let mut answer_by = None;
         let mut cmd = if let Some(login) = &login {
             let mut command = login.command()?;
             command.arg(self.session_command(&server_args));
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
             command
         } else if self.local_process {
             let mut command = crate::process::self_command()?;
@@ -3538,7 +3654,12 @@ impl RemoteSpec {
             } else {
                 self.session_command(&server_args)
             };
-            command.arg(remote_command);
+            command.arg(&remote_command);
+            if ssh_connection == SshConnection::Control && self.take_login(&command, setups) {
+                answer_by = Some(std::time::Instant::now() + kept_login::ANSWER);
+                command = self.ssh_command(SshConnection::TakenControl, false);
+                command.arg(&remote_command);
+            }
             command
         };
         let independent_approved = login.is_some();
@@ -3547,12 +3668,22 @@ impl RemoteSpec {
             .receiver_host
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+        let offered = if independent_approved {
+            self.connections.offer_separately(&cmd, &cancelled)
+        } else if self.local_process || answer_by.is_some() {
+            None
+        } else {
+            self.offer_connection(ssh_connection, &cmd, setups)
+        };
         let mut offer = None;
-        if !self.local_process && login.is_none() {
-            if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
-                cmd = command;
-                offer = Some(offered);
-            }
+        if let Some((command, offered)) = offered {
+            cmd = command;
+            offer = offered;
+        }
+        if independent_approved {
+            // Its watcher ends the whole group.
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
             if matches!(
@@ -3580,7 +3711,7 @@ impl RemoteSpec {
                     format!("spawn {:?}", self.rsh[0])
                 }
             })?;
-        let approved_login = match login.map(|login| login.watch(child.id())).transpose() {
+        let mut approved_login = match login.map(|login| login.watch(child.id())).transpose() {
             Ok(guard) => guard,
             Err(error) => {
                 // No watcher owns the newly created worker's process group.
@@ -3618,24 +3749,17 @@ impl RemoteSpec {
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
         if let Some(offer) = offer {
-            let cancelled = || setups.is_some_and(|setups| setups.cancelled());
-            let mut interrupted = false;
+            let mut over = false;
             let served = offer.serve(&output, &cancelled, || {
                 let _ = child.kill();
-                // The copy may signal the child until the child is reaped.
-                drop(worker_setup.take());
-                interrupted = child.wait().is_ok_and(|status| {
-                    use std::os::unix::process::ExitStatusExt as _;
-                    status
-                        .signal()
-                        .is_some_and(|signal| signal != libc::SIGKILL)
-                });
+                // These may signal the child until the child is reaped.
+                drop((worker_setup.take(), approved_login.take()));
+                over = child.wait().is_ok_and(crate::ssh_connect::is_over);
             });
-            // The signal that ended ssh may be ending syq as well.
-            if !served && !interrupted {
-                if let Some(mux) = &self.ssh_multiplexer {
-                    mux.connections.leave_to_ssh();
-                }
+            if !served && !over {
+                // A signal may be ending syq that ended what ssh had started.
+                crate::process::termination::wait_if_terminating();
+                self.connections.leave_to_ssh();
                 return self.connect_once(
                     compress,
                     ssh_connection,
@@ -3655,8 +3779,17 @@ impl RemoteSpec {
             ),
             own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             admission,
-            ..Transport::new(output, input, self.label(), pacing)
+            ..Transport::new(
+                kept_login::Answer {
+                    output,
+                    by: answer_by,
+                },
+                input,
+                self.label(),
+                pacing,
+            )
         };
+        let new_login = answer_by.map(|by| (by, role.clone()));
         let conn = self.open(transport, compress, role, |conn| {
             let mut conn = conn.map_err(|mut error| {
                 // Drain diagnostics before reporting any error, including helper
@@ -3710,7 +3843,30 @@ impl RemoteSpec {
                 login.authenticated()?;
             }
             Ok(conn)
-        })?;
+        });
+        let conn = match (conn, new_login) {
+            // The other command's login is gone, allows no further session, or
+            // does not answer.
+            (Err(error), Some((by, role))) if error.is::<SshConnectError>() => {
+                // Or a signal has ended its ssh, and is about to end syq.
+                crate::process::termination::wait_if_terminating();
+                if let Some(mux) = &self.ssh_multiplexer {
+                    let now = std::time::Instant::now();
+                    if now >= by {
+                        end_open_login(&mux.path, now + kept_login::ANSWER);
+                    }
+                    mux.forget_login();
+                }
+                return self.connect_once(
+                    compress,
+                    ssh_connection,
+                    role,
+                    classify_ssh_failure,
+                    setups,
+                );
+            }
+            (conn, _) => conn?,
+        };
         if ssh_connection == SshConnection::Control
             && !self.local_process
             && self.restricted_grant.is_none()
@@ -3889,7 +4045,6 @@ impl RemoteSpec {
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
         let round_trip = arrived.saturating_duration_since(sent);
-        let wait = self.route_probe_wait(Some(round_trip));
         // Its reply follows at once, whatever this one says.
         let udp = match udp {
             Some(udp) => self.udp_listener(ctl, udp, round_trip)?,
@@ -3907,6 +4062,14 @@ impl RemoteSpec {
             },
         };
         validate_advertised_tcp_port(port, ports)?;
+        let blocked = if self.local_process {
+            Default::default()
+        } else {
+            let addresses = advertised.iter().map(|(address, _)| address.as_str());
+            blocked_port::BlockedPort::look_up(&self.host, self.port, ports, addresses)
+        };
+        let usual_wait = self.route_probe_wait(Some(round_trip));
+        let wait = blocked.wait(Some(round_trip), usual_wait);
         let spec = self.clone();
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
@@ -3947,6 +4110,8 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            blocked,
+            usual_wait,
             _lookup: Some(lookup),
         })
     }
@@ -4030,6 +4195,8 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            blocked,
+            usual_wait,
             _lookup,
         } = pending;
         let ProbedRoutes {
@@ -4052,8 +4219,17 @@ impl RemoteSpec {
             .map(|candidate| candidate.address.clone())
             .collect();
         if addrs.is_empty() {
+            // A refusal comes back at once and costs a copy no time.
+            match unanswered_after {
+                Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
+                Some(waited) if waited < usual_wait => {
+                    await_late_answer(blocked, candidates, port, usual_wait);
+                }
+                _ => {}
+            }
             return Err(NoTcpRoute { unanswered_after }.into());
         }
+        blocked.answered();
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",
@@ -4462,6 +4638,31 @@ fn probe_candidates(
         unanswered_after: unanswered.then_some(wait),
         udp,
     })
+}
+
+/// This copy sends its data over SSH, after a short wait. Find out meanwhile
+/// whether an address only answers later than that, as one behind a relay may,
+/// so that the next copy waits for it. More than that copy's `usual` wait would
+/// be of no use.
+fn await_late_answer(
+    blocked: blocked_port::BlockedPort,
+    candidates: Vec<TcpCandidate>,
+    port: u16,
+    usual: std::time::Duration,
+) {
+    // Each on its own, since the copy may end before the last one. That leaves
+    // nothing behind.
+    for candidate in candidates {
+        let blocked = blocked.clone();
+        let _ = std::thread::Builder::new()
+            .name("syq-late-answer".into())
+            .spawn(move || {
+                let answers = probe_candidates(vec![candidate], port, usual, None);
+                if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
+                    blocked.answered();
+                }
+            });
+    }
 }
 
 /// Whether this machine dials an address the remote host advertised for its

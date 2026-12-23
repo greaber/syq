@@ -291,8 +291,7 @@ pub struct FileJobData {
     /// whole instead of comparing it again.
     pub compared: bool,
     /// Compare this file individually to resume an earlier partial or to
-    /// write an in-place edit too large for the grouped reply. Also used to
-    /// continue a snapshot miss without selecting another donor on retry.
+    /// write an in-place edit too large for the grouped reply.
     pub compare_per_file: bool,
     /// The existing destination must be replaced even if its contents
     /// match: the receiver will not change its metadata in place
@@ -461,6 +460,25 @@ pub struct Jobs {
     /// One bit for each job whose first preparation found partials earlier
     /// copies left for it (`found_earlier_partials`).
     earlier_partials: Vec<u64>,
+    /// One bit for each job that has no snapshot file to link
+    /// (`looked_up_snapshot`).
+    snapshots_looked_up: Vec<u64>,
+}
+
+/// Set the bit for job `idx`, and return whether it was clear.
+fn mark(bits: &mut Vec<u64>, idx: usize) -> bool {
+    let (word, bit) = (idx / 64, 1u64 << (idx % 64));
+    if word >= bits.len() {
+        bits.resize(word + 1, 0);
+    }
+    let clear = bits[word] & bit == 0;
+    bits[word] |= bit;
+    clear
+}
+
+fn is_marked(bits: &[u64], idx: usize) -> bool {
+    bits.get(idx / 64)
+        .is_some_and(|word| word & (1u64 << (idx % 64)) != 0)
 }
 
 /// The device and inode of a destination file other names may share.
@@ -554,31 +572,31 @@ impl Jobs {
     /// a dropped connection or a source change can find the partial file an
     /// earlier one made.
     pub fn first_preparation(&mut self, idx: usize) -> bool {
-        let (word, bit) = (idx / 64, 1u64 << (idx % 64));
-        if word >= self.prepared.len() {
-            self.prepared.resize(word + 1, 0);
-        }
-        let first = self.prepared[word] & bit == 0;
-        self.prepared[word] |= bit;
-        first
+        mark(&mut self.prepared, idx)
     }
 
     /// Record that job `idx`'s first preparation found partials earlier
     /// copies left for it.
     pub fn found_earlier_partials(&mut self, idx: usize) {
-        let (word, bit) = (idx / 64, 1u64 << (idx % 64));
-        if word >= self.earlier_partials.len() {
-            self.earlier_partials.resize(word + 1, 0);
-        }
-        self.earlier_partials[word] |= bit;
+        mark(&mut self.earlier_partials, idx);
     }
 
     /// Whether job `idx`'s first preparation found partials earlier copies
     /// left for it.
     pub fn has_earlier_partials(&self, idx: usize) -> bool {
-        self.earlier_partials
-            .get(idx / 64)
-            .is_some_and(|word| word & (1u64 << (idx % 64)) != 0)
+        is_marked(&self.earlier_partials, idx)
+    }
+
+    /// Record that job `idx` has no snapshot file to link: none matched, or
+    /// the one chosen could not be linked. The file is then copied, also
+    /// after a lost connection. Only a source that changes meanwhile is
+    /// looked up again.
+    pub fn looked_up_snapshot(&mut self, idx: usize) {
+        mark(&mut self.snapshots_looked_up, idx);
+    }
+
+    pub fn has_looked_up_snapshot(&self, idx: usize) -> bool {
+        is_marked(&self.snapshots_looked_up, idx)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2216,6 +2234,18 @@ impl Sched {
             return Some(first);
         }
         None
+    }
+
+    /// End the claim on `done` files of a fast batch, which are finished,
+    /// failed or queued again, before the batch itself. It `ends` too when
+    /// it has no other files.
+    pub fn leave_fast_batch(&self, done: usize, ends: bool) {
+        let mut g = self.inner.lock().unwrap();
+        debug_assert!(g.probing >= done && g.fast_probing >= done && g.fast_batches > 0);
+        g.probing -= done;
+        g.fast_probing -= done;
+        g.fast_batches -= usize::from(ends);
+        self.wake_takers(g, 0);
     }
 
     /// Finish all scheduler bookkeeping for one fast batch at once.

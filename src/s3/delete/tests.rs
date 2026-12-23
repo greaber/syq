@@ -91,7 +91,6 @@ async fn deletion_adapts_to_latency_without_losing_or_duplicating_outcomes() {
                 initial: 10,
                 maximum: 64,
                 automatic,
-                startup_doubling: true,
             },
         };
         let items: Vec<_> = (0..4000).collect();
@@ -141,7 +140,6 @@ async fn cancellation_drains_started_deletions_without_admitting_more() {
             initial: 8,
             maximum: 8,
             automatic: false,
-            startup_doubling: true,
         },
     };
     let checked = AtomicUsize::new(0);
@@ -183,7 +181,6 @@ async fn deletion_backoff_recovers_from_request_contention() {
                 initial: 32,
                 maximum: 128,
                 automatic,
-                startup_doubling: true,
             },
         };
         let started = tokio::time::Instant::now();
@@ -566,7 +563,6 @@ async fn refused_batches_are_deleted_one_by_one_as_many_at_a_time_as_the_limit_a
                 initial: 2,
                 maximum: if automatic { 64 } else { 2 },
                 automatic,
-                startup_doubling: true,
             },
         };
         let mut finished = vec![0; items.len()];
@@ -680,4 +676,197 @@ async fn a_refused_retry_keeps_what_is_known_of_each_key() {
         assert_eq!(outcomes, expected);
         assert_eq!(calls.load(Relaxed), if cancelled { 2 } else { 4 });
     }
+}
+
+/// Accepts so many deletions at once, and answers each after 30 ms.
+#[derive(Clone, Debug)]
+struct Busy {
+    accepts: usize,
+    accepted: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+impl HttpConnector for Busy {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        assert_eq!(request.method(), "DELETE");
+        let service = self.clone();
+        HttpConnectorFuture::new(async move {
+            let now = service.accepted.fetch_add(1, Relaxed) + 1;
+            let accepted = now <= service.accepts;
+            if accepted {
+                service.most.fetch_max(now, Relaxed);
+            } else {
+                service.accepted.fetch_sub(1, Relaxed);
+                service.refused.fetch_add(1, Relaxed);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            if accepted {
+                service.accepted.fetch_sub(1, Relaxed);
+            }
+            let status = if accepted { 204 } else { 503 };
+            let body = SdkBody::empty();
+            Ok(HttpResponse::new(status.try_into().unwrap(), body))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_deletions_soon_run_side_by_side_but_not_more_than_the_service_accepts() {
+    const DELETIONS: usize = 3000;
+    // The request limit leaves room for open files, as in the command.
+    crate::raise_nofile();
+    for accepts in [usize::MAX, 16] {
+        let service = Busy {
+            accepts,
+            accepted: Arc::default(),
+            refused: Arc::default(),
+            most: Arc::default(),
+        };
+        let client = crate::s3::client::throttling_tests::client(service.clone());
+        let args = ["rm", "--on=s3://bucket", "key"].map(std::ffi::OsString::from);
+        let args = crate::cli::Args::parse_args(&args).unwrap();
+        let deleter = Deleter {
+            client: &client,
+            bucket: "bucket",
+            individual: true,
+            retries: 10,
+            concurrency: crate::deletion::Concurrency::s3(&args),
+        };
+        let mut deleted = vec![0; DELETIONS];
+        let started = tokio::time::Instant::now();
+        let items: Vec<_> = (0..DELETIONS).collect();
+        let finished = |n: &usize, result: std::result::Result<u64, Failure>| {
+            assert!(result.is_ok(), "{result:?}");
+            deleted[*n] += 1;
+        };
+        deleter
+            .run(&items, identify, || Ok(()), finished)
+            .await
+            .unwrap();
+        assert!(deleted.iter().all(|times| *times == 1));
+        let rounds = started.elapsed().as_millis() as usize / 30;
+        let (most, refused) = (service.most.load(Relaxed), service.refused.load(Relaxed));
+        if accepts == usize::MAX {
+            // Twelve would do if they all began with 256 at once. A low hard
+            // limit on open files allows fewer.
+            assert!((200..=256).contains(&most), "{most}");
+            assert_eq!(refused, 0);
+            assert!(rounds < 24, "{rounds}");
+        } else {
+            assert!(rounds < 2 * DELETIONS / accepts, "{rounds}");
+            assert!(refused < DELETIONS / 4, "{refused}");
+        }
+    }
+}
+
+/// Takes a batch but none of its keys, and no batch after that. It goes on
+/// refusing to delete `busy`.
+#[derive(Clone, Debug, Default)]
+struct Throttled {
+    batches: Arc<AtomicUsize>,
+    deletions: Arc<AtomicUsize>,
+}
+impl HttpConnector for Throttled {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let (status, body) = if request.method() == "POST" {
+            match self.batches.fetch_add(1, Relaxed) {
+                0 => (
+                    200,
+                    "<DeleteResult><Error><Key>busy</Key><Code>SlowDown</Code></Error>\
+                     <Error><Key>slow</Key><Code>SlowDown</Code></Error></DeleteResult>",
+                ),
+                _ => (501, ""),
+            }
+        } else {
+            self.deletions.fetch_add(1, Relaxed);
+            let busy = request.uri().contains("busy");
+            (if busy { 503 } else { 204 }, "")
+        };
+        HttpConnectorFuture::new(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let status = u16::try_into(status).unwrap();
+            Ok(HttpResponse::new(status, SdkBody::from(body)))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_the_service_keeps_refusing_does_not_hold_up_the_others_of_its_batch() {
+    let service = Throttled::default();
+    let client = crate::s3::client::throttling_tests::client(service.clone());
+    let items = ["busy", "slow"].map(|key| Target {
+        key: key.into(),
+        version: None,
+    });
+    let deleter = Deleter {
+        client: &client,
+        bucket: "bucket",
+        individual: false,
+        retries: 10,
+        concurrency: crate::deletion::Concurrency {
+            initial: 1,
+            maximum: 4,
+            automatic: true,
+        },
+    };
+    let shared = deleter.share();
+    let slot = shared.requests.acquire().await;
+    let (outcomes, cancelled) = deleter.batch(&items, &|| Ok(()), &shared, &slot).await;
+    assert!(cancelled.is_none());
+    let [busy, slow] = &outcomes[..] else {
+        panic!("{outcomes:?}");
+    };
+    // Its first answer came with the batch, then all its attempts were refused.
+    let busy = busy.as_ref().unwrap().as_ref().unwrap_err();
+    assert_eq!((busy.attempts, busy.retryable), (2, "yes"));
+    assert_eq!(*slow.as_ref().unwrap().as_ref().unwrap(), 2);
+    assert_eq!(service.batches.load(Relaxed), 2);
+    assert_eq!(service.deletions.load(Relaxed), 11 + 1);
+    // The refusals lowered the limit, and the slot is free again.
+    assert_eq!(shared.requests.limit(), 1);
+    drop(slot);
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        shared.requests.acquire(),
+    );
+    assert!(next.await.is_ok());
+}
+
+/// Ten connections fit even there.
+#[tokio::test(start_paused = true)]
+async fn deletions_run_side_by_side_where_few_files_can_be_open() {
+    use crate::process::CommandExt as _;
+    const CHILD_ENV: &str = "SYQ_TEST_S3_DELETION_LOW_FD_CHILD";
+    const TEST: &str = "s3::delete::tests::deletions_run_side_by_side_where_few_files_can_be_open";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .status_guarded()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut limit = crate::fsops::nofile_limits().unwrap();
+    limit.rlim_cur = 64;
+    crate::fsops::set_nofile_limits(&limit).unwrap();
+    let counts = Arc::new(Counts::default());
+    let client = client(counts.clone());
+    let args = ["rm", "--on=s3://bucket", "key"].map(std::ffi::OsString::from);
+    let args = crate::cli::Args::parse_args(&args).unwrap();
+    let deleter = Deleter {
+        client: &client,
+        bucket: "bucket",
+        individual: true,
+        retries: 2,
+        concurrency: crate::deletion::Concurrency::s3(&args),
+    };
+    let items: Vec<_> = (0..200).collect();
+    let finished = |_: &usize, result: Outcome| assert!(result.is_ok(), "{result:?}");
+    deleter
+        .run(&items, identify, || Ok(()), finished)
+        .await
+        .unwrap();
+    assert_eq!(counts.calls.load(Relaxed), items.len());
+    assert_eq!(counts.peak.load(Relaxed), 10);
 }

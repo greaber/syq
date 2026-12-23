@@ -547,6 +547,7 @@ impl Signer {
             retries: 1,
             automatic_concurrency: false,
             automatic_part_size: false,
+            short_of_memory: false,
             directory_markers: super::DirectoryMarkers::default(),
             extra_destination_paths: Vec::new(),
             prefix: super::prefix::DEFAULT.into(),
@@ -987,6 +988,31 @@ impl Authorization {
             }
         }
     }
+    /// Signs `requests` before they are sent, described as the client that
+    /// `options` configures will send them.
+    pub(super) async fn prepare(
+        self: &Arc<Self>,
+        options: &super::Options,
+        mut requests: Vec<Unsigned>,
+    ) -> Result<()> {
+        for request in &mut requests {
+            // Use the same canonical fields as the executing HTTP transport.
+            // Content headers still travel with metadata updates, but are not
+            // part of this authorization lookup key.
+            request
+                .headers
+                .retain(|name, _| signed_header(name, &request.method));
+            let headers =
+                options.headers_for(&request.method, request.query.keys().map(String::as_str));
+            for super::Header(name, value) in headers {
+                if signed_header(name, &request.method) {
+                    request.headers.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        let authorization = self.clone();
+        tokio::task::spawn_blocking(move || authorization.authorize(requests)).await?
+    }
     /// Every request signed so far.
     #[cfg(test)]
     pub(crate) fn signed_so_far(&self) -> Vec<Unsigned> {
@@ -1003,10 +1029,15 @@ impl Authorization {
     pub(crate) fn exchanges_so_far(&self) -> usize {
         self.state.lock().unwrap().exchanges
     }
-    pub(crate) fn signed(&self, request: Unsigned) -> Result<String> {
+    /// Fails once the signed URLs have expired.
+    pub(super) fn check_expiry(&self) -> Result<()> {
         if now()? >= self.configuration.expires_at {
             return Err(self.expired());
         }
+        Ok(())
+    }
+    pub(crate) fn signed(&self, request: Unsigned) -> Result<String> {
+        self.check_expiry()?;
         if request.method == "PUT" {
             let mut streaming = request.clone();
             streaming.headers.remove("content-md5");
@@ -1042,7 +1073,10 @@ impl Authorization {
             .unwrap();
         // Preparation that failed must not count as finished.
         state.ended(self.started_elsewhere)?;
-        if let Some(mut stream) = state.connection.take() {
+        let connection = state.connection.take();
+        // Requests that are signed already may be sent meanwhile.
+        drop(state);
+        if let Some(mut stream) = connection {
             crate::destination::storage::finish(&mut stream)?;
         }
         Ok(())

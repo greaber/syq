@@ -124,7 +124,7 @@ pub(crate) fn bounded(work: impl FnOnce(Instant)) {
 
 /// Run the `add_first` cleanups on a thread of their own, waiting for them
 /// at most `limit`, so that one that stalls cannot hold the process.
-fn run_first(limit: Duration) {
+pub(crate) fn run_first(limit: Duration) {
     let first: Vec<Action> = cleanups()
         .iter()
         .filter(|((later, _), _)| !later)
@@ -146,11 +146,16 @@ fn run_first(limit: Duration) {
     }
 }
 
+/// Whether a termination signal is about to end this process.
+pub(crate) fn is_terminating() -> bool {
+    STARTED.load(SeqCst)
+}
+
 /// While a termination signal is being handled, wait for its cleanup to end
 /// the process, so that the process ends by that signal and reports nothing
 /// about what the cleanup interrupted.
 pub(crate) fn wait_if_terminating() {
-    if STARTED.load(SeqCst) {
+    if is_terminating() {
         loop {
             std::thread::park();
         }

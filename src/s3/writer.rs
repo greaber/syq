@@ -11,9 +11,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use tokio::sync::watch;
 use tokio::sync::{mpsc, oneshot, Semaphore};
+#[cfg(target_os = "linux")]
+use {
+    crate::progress::Progress,
+    std::sync::atomic::AtomicU64,
+    tokio::sync::{watch, SemaphorePermit},
+};
 
 pub(super) const BUFFERED_CHUNK: usize = 128 * 1024;
 const QUEUE_BYTES: usize = 1024 * 1024;
@@ -21,7 +25,7 @@ const QUEUE_BYTES: usize = 1024 * 1024;
 enum Message {
     Write(bytes::Bytes, u64),
     WriteBatch(Vec<bytes::Bytes>, u64),
-    Barrier(oneshot::Sender<Result<(), String>>),
+    Barrier(oneshot::Sender<std::io::Result<()>>),
 }
 #[derive(Clone)]
 pub(super) struct Writer {
@@ -35,6 +39,8 @@ pub(super) struct Writer {
     /// file to the disk.
     #[cfg(target_os = "linux")]
     writeback: Option<Arc<Writeback>>,
+    #[cfg(target_os = "linux")]
+    early: Option<Early>,
     file: Arc<File>,
     size: u64,
     parallel_ranges: bool,
@@ -57,6 +63,8 @@ impl Writer {
             load: &DISK_LOAD,
             #[cfg(target_os = "linux")]
             writeback,
+            #[cfg(target_os = "linux")]
+            early: None,
             direct,
             file,
             size,
@@ -80,6 +88,28 @@ impl Writer {
         self.writeback.get_or_insert_default();
         self
     }
+    /// Have the disk write the file while it still arrives, if the copy would
+    /// have to wait for that later. Nothing changes for small files, nor for
+    /// files that are written in blocks. Each part arrives in order.
+    #[cfg(target_os = "linux")]
+    pub fn with_early_writes(mut self, part_size: u64, progress: Arc<Progress>) -> Self {
+        static TENTH: OnceLock<u64> = OnceLock::new();
+        let tenth = *TENTH.get_or_init(|| cache_room() / 5);
+        let medium = self.direct.is_none() && self.size >= SMALL;
+        let waits = medium && progress.bytes_left() > tenth;
+        if waits && crate::fsops::on_local_disk(&self.file) {
+            self.early = Some(Early {
+                progress,
+                writeback: self.writeback.get_or_insert_default().clone(),
+                unwritten: &UNWRITTEN,
+                tenth,
+                file: self.file.clone(),
+                size: self.size,
+                part_size,
+            });
+        }
+        self
+    }
     pub fn with_parallel_ranges(mut self, enabled: bool) -> Self {
         self.parallel_ranges = enabled;
         self
@@ -96,13 +126,17 @@ impl Writer {
     fn sender(&self) -> &mpsc::Sender<Message> {
         self.send.get_or_init(|| {
             let file = self.file.clone();
+            #[cfg(target_os = "linux")]
+            let early = self.early.clone();
             // Queue at most 1 MiB per destination, including when parallel
             // ranges send larger batches. Chunks can share SDK allocations.
             let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
             tokio::spawn(async move {
-                let mut error = None;
+                let mut error = None::<std::io::Error>;
                 while let Some(message) = recv.recv().await {
                     let file = file.clone();
+                    #[cfg(target_os = "linux")]
+                    let early = early.clone();
                     // Drain ready writes in order, but never hold a blocking
                     // thread while waiting for network data or verification.
                     let result = tokio::task::spawn_blocking(move || {
@@ -111,26 +145,34 @@ impl Writer {
                             match message {
                                 Message::Write(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
+                                    let length = bytes.len() as u64;
                                     if let Err(e) = file.write_all_at(&bytes, offset) {
-                                        error = Some(e.to_string());
+                                        error = Some(e);
                                     }
-                                    super::diagnostics::elapsed(
-                                        started,
-                                        "buffered_write",
-                                        bytes.len() as u64,
-                                    );
+                                    super::diagnostics::elapsed(started, "buffered_write", length);
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(early) = early.as_ref().filter(|_| error.is_none())
+                                    {
+                                        early.arrived(offset, length);
+                                    }
                                 }
                                 Message::WriteBatch(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
                                     let length = bytes.iter().map(|b| b.len() as u64).sum();
                                     if let Err(e) = write_batch(&file, &bytes, offset) {
-                                        error = Some(e.to_string());
+                                        error = Some(e);
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(early) = early.as_ref().filter(|_| error.is_none())
+                                    {
+                                        early.arrived(offset, length);
+                                    }
                                 }
                                 Message::Write(_, _) | Message::WriteBatch(_, _) => {}
                                 Message::Barrier(reply) => {
-                                    let _ = reply.send(error.clone().map_or(Ok(()), Err));
+                                    let failed = error.as_ref().map(same_error);
+                                    let _ = reply.send(failed.map_or(Ok(()), Err));
                                 }
                             }
                             next = recv.try_recv().ok();
@@ -194,22 +236,72 @@ impl Writer {
             send.send(Message::Barrier(reply))
                 .await
                 .context("S3 destination writer stopped")?;
-            done.await
-                .context("S3 destination writer failed")?
-                .map_err(anyhow::Error::msg)?;
+            done.await.context("S3 destination writer failed")??;
         }
         Ok(())
     }
     pub async fn finish(&self) -> Result<()> {
         self.flush().await?;
-        if self.direct.is_some() {
-            #[cfg(target_os = "linux")]
-            if let Some(writeback) = &self.writeback {
+        #[cfg(target_os = "linux")]
+        if let Some(writeback) = &self.writeback {
+            // The disk may not have been asked for anything of a medium file.
+            if self.direct.is_some() || writeback.task.lock().unwrap().is_some() {
                 writeback.stop(&self.file).await?;
             }
+        }
+        if self.direct.is_some() {
             self.file.set_len(self.size)?;
         }
         Ok(())
+    }
+}
+
+/// What has arrived of medium files, without what the disk wrote when asked.
+#[cfg(target_os = "linux")]
+static UNWRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Asks the disk for a medium file while it still arrives. By itself, Linux
+/// starts once a tenth of memory is unwritten, and holds writers up from 15%
+/// on. So a slow disk would have nothing to do at first, and the copy would
+/// wait for it later. From then on, it is left to Linux, which writes whole
+/// files one after the other. That is easier for a spinning disk.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct Early {
+    progress: Arc<Progress>,
+    writeback: Arc<Writeback>,
+    unwritten: &'static AtomicU64,
+    /// A tenth of the available memory.
+    tenth: u64,
+    file: Arc<File>,
+    size: u64,
+    part_size: u64,
+}
+#[cfg(target_os = "linux")]
+impl Early {
+    /// These bytes of the file are in the page cache now.
+    fn arrived(&self, offset: u64, length: u64) {
+        let unwritten = self.unwritten.fetch_add(length, Relaxed) + length;
+        // Linux has started by itself, or no copy has to wait for what is left.
+        if unwritten >= self.tenth || self.progress.bytes_left() <= self.tenth {
+            return;
+        }
+        let (mut start, end) = (offset, offset + length);
+        while start < end {
+            let part = start - start % self.part_size;
+            let first = start - (start - part) % PIECE;
+            let last = (first + PIECE).min(part + self.part_size).min(self.size);
+            // With its end, all of a piece has arrived.
+            if last <= end && last - first >= SMALL {
+                let turn = PIECES.try_acquire().ok().map(|_permit| Turn { _permit });
+                // A file that ends here would not wait for a turn.
+                if turn.is_some() || last - first < self.size {
+                    let load = Load::Early(self.unwritten);
+                    self.writeback.start(&self.file, load, first..last, turn);
+                }
+            }
+            start = last;
+        }
     }
 }
 
@@ -298,7 +390,8 @@ impl Blocks<'_> {
         let kept = std::mem::take(&mut self.kept);
         #[cfg(target_os = "linux")]
         if let Some(writeback) = self.writer.writeback.as_ref().filter(|_| !kept.is_empty()) {
-            writeback.start(&self.writer.file, self.writer.load, kept);
+            let load = Load::Blocks(self.writer.load);
+            writeback.start(&self.writer.file, load, kept, None);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = kept;
@@ -325,6 +418,9 @@ static CACHED_WRITES: Semaphore = Semaphore::const_new(4);
 static PIECES: Semaphore = Semaphore::const_new(AT_A_TIME);
 const AT_A_TIME: usize = 2;
 const PIECE: u64 = 4 << 20;
+/// Anything smaller is not worth asking for early.
+#[cfg(target_os = "linux")]
+const SMALL: u64 = 1 << 20;
 
 /// Finds out whether data gets away faster through the page cache or directly
 /// to the disk. All large downloads of a process count together, from when the
@@ -341,8 +437,6 @@ pub(super) struct DiskLoad {
     cached: AtomicBool,
     /// Ranges under way that can go either way.
     ranges: AtomicU32,
-    #[cfg(target_os = "linux")]
-    pieces: std::sync::Mutex<Pieces>,
     window: std::sync::Mutex<Window>,
     /// Nothing that happens changes the way.
     #[cfg(test)]
@@ -395,8 +489,6 @@ impl DiskLoad {
         Self {
             cached: AtomicBool::new(true),
             ranges: AtomicU32::new(0),
-            #[cfg(target_os = "linux")]
-            pieces: std::sync::Mutex::new(Pieces::NONE),
             window: std::sync::Mutex::new(Window::NEW),
             #[cfg(test)]
             settled: false,
@@ -409,13 +501,9 @@ impl DiskLoad {
     #[cfg(target_os = "linux")]
     fn write_out(&self, file: &File, piece: std::ops::Range<u64>) -> std::io::Result<()> {
         let bytes = piece.end - piece.start;
-        let change = |by| {
-            let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
-            pieces.change(Instant::now(), by)
-        };
-        let (began, two_before) = change(1);
+        let (began, two_before) = on_disk(1);
         let took = disk_time(|| crate::fsops::write_out(file, piece.start, bytes));
-        let (ended, two_after) = change(-1);
+        let (ended, two_after) = on_disk(-1);
         // Of the time in which the disk had two pieces, half counts for each.
         let two = (two_after - two_before).as_secs_f64();
         let two = two / (ended - began).as_secs_f64().max(1e-9);
@@ -484,6 +572,14 @@ struct Pieces {
     number: i32,
     changed: Option<Instant>,
     two: Duration,
+}
+#[cfg(target_os = "linux")]
+static ON_DISK: std::sync::Mutex<Pieces> = std::sync::Mutex::new(Pieces::NONE);
+/// Count a piece that the disk gets or has written.
+#[cfg(target_os = "linux")]
+fn on_disk(by: i32) -> (Instant, Duration) {
+    let mut pieces = ON_DISK.lock().unwrap_or_else(|e| e.into_inner());
+    pieces.change(Instant::now(), by)
 }
 #[cfg(target_os = "linux")]
 impl Pieces {
@@ -563,14 +659,49 @@ struct Writeback {
     /// Set, or dropped with this, to write no more.
     stopped: watch::Sender<bool>,
 }
+/// For what a piece is written.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum Load {
+    Blocks(&'static DiskLoad),
+    /// Of a medium file, with the count of what is unwritten.
+    Early(&'static AtomicU64),
+}
+#[cfg(target_os = "linux")]
+impl Load {
+    fn write_out(self, file: &File, piece: std::ops::Range<u64>) -> std::io::Result<()> {
+        match self {
+            Self::Blocks(load) => load.write_out(file, piece),
+            Self::Early(unwritten) => {
+                let bytes = piece.end - piece.start;
+                on_disk(1);
+                let written = crate::fsops::write_out(file, piece.start, bytes);
+                on_disk(-1);
+                written?;
+                unwritten.fetch_sub(bytes, Relaxed);
+                Ok(())
+            }
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+struct Piece {
+    range: std::ops::Range<u64>,
+    turn: Option<Turn>,
+}
+/// One of [`PIECES`].
+#[cfg(target_os = "linux")]
+struct Turn {
+    _permit: SemaphorePermit<'static>,
+}
 #[cfg(target_os = "linux")]
 struct WritebackTask {
-    pieces: mpsc::UnboundedSender<std::ops::Range<u64>>,
+    pieces: mpsc::UnboundedSender<Piece>,
     done: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 #[cfg(target_os = "linux")]
 impl Writeback {
-    fn start(&self, file: &Arc<File>, load: &'static DiskLoad, piece: std::ops::Range<u64>) {
+    fn start(&self, file: &Arc<File>, load: Load, range: std::ops::Range<u64>, turn: Option<Turn>) {
         let mut task = self.task.lock().unwrap();
         // A range can still be dropped when the download has ended or, with the
         // runtime, when all of them have.
@@ -585,36 +716,43 @@ impl Writeback {
             WritebackTask { pieces, done }
         });
         // The task has ended only after an error, which `stop` returns.
-        let _ = task.pieces.send(piece);
+        let _ = task.pieces.send(Piece { range, turn });
     }
     async fn run(
         file: Arc<File>,
-        load: &'static DiskLoad,
-        pieces: mpsc::UnboundedReceiver<std::ops::Range<u64>>,
+        load: Load,
+        pieces: mpsc::UnboundedReceiver<Piece>,
         stopped: watch::Receiver<bool>,
     ) -> std::io::Result<()> {
         use futures_util::{stream, StreamExt, TryStreamExt};
         let pieces = stream::unfold(pieces, |mut pieces| async {
             pieces.recv().await.map(|piece| (piece, pieces))
         });
-        let write = |piece: std::ops::Range<u64>| {
+        let write = |piece: Piece| {
             let (file, mut stopped) = (file.clone(), stopped.clone());
             async move {
-                let turn = tokio::select! {
-                    biased;
-                    _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                    turn = PIECES.acquire() => turn.expect("never closed"),
+                let turn = match piece.turn {
+                    Some(turn) => turn,
+                    None => tokio::select! {
+                        biased;
+                        _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
+                        turn = PIECES.acquire() => Turn {
+                            _permit: turn.expect("never closed"),
+                        },
+                    },
                 };
                 tokio::task::spawn_blocking(move || {
                     let _turn = turn;
-                    load.write_out(&file, piece)
+                    load.write_out(&file, piece.range)
                 })
                 .await?
             }
         };
+        // Without a limit here: a piece that has its turn may not wait behind
+        // others that wait for theirs.
         pieces
             .map(write)
-            .buffer_unordered(AT_A_TIME)
+            .buffer_unordered(usize::MAX)
             .try_collect()
             .await
     }
@@ -663,6 +801,14 @@ pub(super) fn write_chunks(file: &File, chunks: &[bytes::Bytes]) -> std::io::Res
         offset += len;
     }
     Ok(())
+}
+
+/// `error` once more: each part that was to be written has to fail with it.
+fn same_error(error: &std::io::Error) -> std::io::Error {
+    match error.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        None => std::io::Error::new(error.kind(), error.to_string()),
+    }
 }
 
 // Each batch contains at most 16 slices, the POSIX minimum IOV_MAX.
@@ -1195,6 +1341,70 @@ mod tests {
         drop(busy);
         writer.finish().await.unwrap();
     }
+    /// The disk is asked for each piece of a medium file once its end arrives,
+    /// but not if the copy would not wait for it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_slow_disk_gets_the_pieces_of_a_file_that_still_arrives() {
+        const MIB: u64 = 1 << 20;
+        static UNWRITTEN: AtomicU64 = AtomicU64::new(0);
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
+        let (pieces, mut asked) = mpsc::unbounded_channel();
+        let done = tokio::spawn(async { Ok(()) });
+        let writeback = Writeback::default();
+        *writeback.task.lock().unwrap() = Some(WritebackTask { pieces, done });
+        let progress = Progress::new(false, false, None);
+        // The last byte is not worth asking for by itself.
+        let size = 12 * MIB + 1;
+        let mut early = Early {
+            progress: progress.clone(),
+            writeback: Arc::new(writeback),
+            unwritten: &UNWRITTEN,
+            tenth: 100 * MIB,
+            file: file.clone(),
+            size,
+            part_size: 8 * MIB,
+        };
+        let mut asked_for = |early: &Early, offset: u64, end: u64| {
+            early.arrived(offset, end - offset);
+            let pieces = std::iter::from_fn(|| asked.try_recv().ok());
+            let pieces = pieces.map(|piece| (piece.range.start / MIB, piece.range.end / MIB));
+            pieces.collect::<Vec<_>>()
+        };
+        let mut arrived = |offset, end| asked_for(&early, offset, end);
+        progress.bytes_total.store(u64::MAX, Relaxed);
+        assert_eq!(arrived(0, 3 * MIB), []);
+        assert_eq!(arrived(3 * MIB, 5 * MIB), [(0, 4)]);
+        assert_eq!(arrived(5 * MIB, 7 * MIB), []);
+        // Another part of the file, and what is left of both.
+        assert_eq!(arrived(8 * MIB, 12 * MIB), [(8, 12)]);
+        assert_eq!(arrived(7 * MIB, 8 * MIB), [(4, 8)]);
+        assert_eq!(arrived(12 * MIB, size), []);
+        progress.bytes_total.store(0, Relaxed);
+        assert_eq!(arrived(0, size), [], "Linux writes the rest by itself");
+        progress.bytes_total.store(u64::MAX, Relaxed);
+        // No piece contains anything of two parts.
+        early.part_size = 5 * MIB;
+        assert_eq!(
+            asked_for(&early, 0, 10 * MIB),
+            [(0, 4), (4, 5), (5, 9), (9, 10)]
+        );
+        // From a tenth of memory on, Linux writes by itself.
+        early.tenth = UNWRITTEN.load(Relaxed) + 6 * MIB;
+        assert_eq!(asked_for(&early, 0, 4 * MIB), [(0, 4)]);
+        assert_eq!(asked_for(&early, 4 * MIB, 8 * MIB), []);
+        let load = Load::Early(&UNWRITTEN);
+        load.write_out(&file, 0..4 * MIB).unwrap();
+        assert_eq!(asked_for(&early, 8 * MIB, 9 * MIB), [(5, 9)]);
+        // The only piece of a file would not wait for a turn.
+        early.size = 2 * MIB;
+        early.tenth += 10 * MIB;
+        let turns = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
+        assert_eq!(asked_for(&early, 0, 2 * MIB), []);
+        drop(turns);
+        assert_eq!(asked_for(&early, 0, 2 * MIB), [(0, 2)]);
+    }
     /// What happens in a tenth of a second.
     #[derive(Clone, Copy)]
     enum Tenth {
@@ -1366,6 +1576,62 @@ mod tests {
             assert_eq!(code, result.err(), "late: {late}");
         }
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_disk_error_behind_a_medium_download_fails_it() {
+        static UNWRITTEN: AtomicU64 = AtomicU64::new(0);
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
+        let progress = Progress::new(false, false, None);
+        progress.bytes_total.store(u64::MAX, Relaxed);
+        let mut writer = Writer::with_readback(file.clone(), SMALL, true).unwrap();
+        let writeback = writer.writeback.get_or_insert_default().clone();
+        writer.early = Some(Early {
+            progress,
+            writeback: writeback.clone(),
+            unwritten: &UNWRITTEN,
+            tenth: 2 * SMALL,
+            file,
+            size: SMALL,
+            part_size: SMALL,
+        });
+        let (pieces, mut asked) = mpsc::unbounded_channel();
+        let done = tokio::spawn(async move {
+            let piece: Piece = asked.recv().await.unwrap();
+            assert!(piece.range == (0..SMALL) && piece.turn.is_some());
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        });
+        *writeback.task.lock().unwrap() = Some(WritebackTask { pieces, done });
+        writer
+            .write(vec![1; SMALL as usize].into(), 0)
+            .await
+            .unwrap();
+        let error = writer.finish().await.unwrap_err();
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.raw_os_error(), Some(libc::EIO));
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_piece_that_has_its_turn_does_not_wait_behind_others() {
+        // Nothing would ever be written if it did.
+        static UNWRITTEN: AtomicU64 = AtomicU64::new(6 * PIECE);
+        let load = Load::Early(&UNWRITTEN);
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
+        let writeback = Writeback::default();
+        let mut turns = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
+        for piece in 0..5 {
+            writeback.start(&file, load, piece * PIECE..(piece + 1) * PIECE, None);
+        }
+        let turn = Turn {
+            _permit: turns.split(1).unwrap(),
+        };
+        writeback.start(&file, load, 5 * PIECE..6 * PIECE, Some(turn));
+        while UNWRITTEN.load(Relaxed) == 6 * PIECE {
+            tokio::task::yield_now().await;
+        }
+        writeback.stop(&file).await.unwrap();
+    }
     /// Not even for its turn, since pieces of other files can take long.
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -1375,7 +1641,8 @@ mod tests {
         let file = Arc::new(File::create(dir.path().join("output")).unwrap());
         let writeback = Writeback::default();
         let start = |piece: u64| {
-            writeback.start(&file, &LOAD, piece * PIECE..(piece + 1) * PIECE);
+            let range = piece * PIECE..(piece + 1) * PIECE;
+            writeback.start(&file, Load::Blocks(&LOAD), range, None);
         };
         (0..3).for_each(start);
         let task = writeback.task.lock().unwrap().take().unwrap();
@@ -1383,7 +1650,7 @@ mod tests {
         task.done.await.unwrap().unwrap();
         let others = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
         (0..10).for_each(start);
-        // The task and the two pieces that wait each hold the file.
+        // The task and the pieces that wait each hold the file.
         while Arc::strong_count(&file) < 4 {
             tokio::task::yield_now().await;
         }
@@ -1416,7 +1683,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            assert!(writer.finish().await.is_err());
+            // The file is not open for writing, and the error still says so.
+            let error = writer.finish().await.unwrap_err();
+            let error = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(error.raw_os_error(), Some(libc::EBADF));
             // Failure stays sticky after a barrier and another drain of the queue.
             writer
                 .write(bytes::Bytes::from_static(b"later"), 0)

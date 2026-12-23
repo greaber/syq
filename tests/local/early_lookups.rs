@@ -5,8 +5,8 @@
 //! and fill its first batch however slow it is, so batches split at the same
 //! entries on every machine.
 //! `SYQ_TEST_EARLY_LOOKUPS` records what became of each: `sent`, then `used`,
-//! `deferred` to chunked lookups, `repeated` in the batch's turn, `withdrawn`
-//! while its batch still waits, or `discarded`.
+//! `deferred` to chunked lookups, `refused` to a preview, `repeated` in the
+//! batch's turn, `withdrawn` while its batch still waits, or `discarded`.
 //! `SYQ_TEST_EARLY_LOOKUPS_UNFILTERED` makes an early lookup
 //! ask about the entries `--where` leaves out too.
 
@@ -106,6 +106,74 @@ fn holds_the_fifth(t: &Tmp) -> bool {
                 == (index % 5 == 0)
         })
     })
+}
+
+/// A preview asks about each batch once and ahead of its turn, as the copy does,
+/// even if directories are missing.
+#[test]
+fn a_preview_uses_every_lookup_it_sent_early() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    fill(&t.path("src/a"), "f", FILES);
+    fill(&t.path("src/b/deep/er"), "g", FILES);
+    fill(&t.path("src/c/new"), "h", 3);
+    assert_output_ok(&copy(&t, &rsh, &[]));
+    fs::remove_dir_all(t.path("dst/c")).unwrap();
+    fs::remove_file(t.path("dst/b/deep/er/g00007")).unwrap();
+
+    let output = copy(&t, &rsh, &["--dry-run", "-v"]);
+    assert_output_ok(&output);
+    let out = stdout(&output);
+    let listed = |name: &str| out.lines().filter(|line| line.contains(name)).count();
+    assert_eq!(listed("b/deep/er/g00007"), 1, "{out}");
+    assert_eq!(listed("c/new/h0"), 3, "{out}");
+    let [sent, used, repeated, withdrawn, discarded] = fates(&t);
+    assert!(sent >= 2, "{sent} lookups were sent early");
+    assert_eq!((used, repeated, withdrawn, discarded), (sent, 0, 0, 0));
+    assert_eq!(batch_lookups(&t), sent + 1);
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert!(!lookups.contains("stat "), "{lookups}");
+}
+
+/// A preview that is refused a batch, for a directory that it cannot search,
+/// looks for that directory without asking for the whole batch again. One that
+/// compares access times, which looking at a symlink can change, never asks for
+/// whole batches.
+#[test]
+fn a_refused_preview_does_not_ask_for_a_batch_twice() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can search all of them
+    }
+    let t = Tmp::new();
+    fill_with_late_directory(&t, Some("late"));
+    let closed = t.path("dst/a/late");
+    fs::create_dir_all(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let preview = |options: &str| {
+        for log in ["early", "lookups"] {
+            let _ = fs::remove_file(t.path(log));
+        }
+        let _ = fs::remove_dir_all(t.path("remote-bin"));
+        let out = remote::confinement_remote_command(&t, false)
+            .args([options, "--dry-run", &t.s("src/")])
+            .arg(format!("fake:{}/", t.s("dst")))
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(23), "{out:?}");
+        let reports = stderr_of(&out).matches("late: not inspected").count();
+        assert_eq!(reports, 1, "{out:?}");
+    };
+    preview("-ri");
+    let early = fs::read_to_string(t.path("early")).unwrap();
+    assert!(early.contains("refused"), "{early}");
+    // All but the first were sent ahead, and none was sent again.
+    assert_eq!(batch_lookups(&t), fates(&t)[0] + 1, "{early}");
+    preview("-riU");
+    assert!(!t.path("early").exists());
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// An unchanged tree asks about every batch after the first before its

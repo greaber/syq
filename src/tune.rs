@@ -134,6 +134,7 @@ mod integration_tests {
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            connections: Default::default(),
             no_udp_option: None,
             quiet: true,
             pacing: Default::default(),

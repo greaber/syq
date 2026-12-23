@@ -1,5 +1,8 @@
 //! Explicit S3 removal. Resolve every selector before issuing any DELETE.
-use super::{client, delete, local, tuning};
+use super::{
+    authorization::{exchanges, Authorization, Unsigned, EXCHANGE_REQUESTS},
+    client, delete, local, tuning,
+};
 use crate::{
     cli::{Args, Location, SourceSelection},
     progress::Progress,
@@ -242,6 +245,8 @@ struct Lookup<'a> {
     /// The bucket key that selectors are relative to.
     base: String,
     requests: Arc<tuning::Budget>,
+    /// Another machine signs the requests.
+    authorization: Option<&'a Arc<Authorization>>,
 }
 
 /// What one selector selects.
@@ -252,7 +257,12 @@ struct Resolved {
 }
 
 impl<'a> Lookup<'a> {
-    fn new(args: &'a Args, client: &'a Client, endpoint: Option<&'a str>) -> Result<Self> {
+    fn new(
+        args: &'a Args,
+        client: &'a Client,
+        endpoint: Option<&'a str>,
+        authorization: Option<&'a Arc<Authorization>>,
+    ) -> Result<Self> {
         let base = local::key_path(
             args.native
                 .rm_root
@@ -275,7 +285,36 @@ impl<'a> Lookup<'a> {
             endpoint,
             base,
             requests: Arc::new(requests),
+            authorization,
         })
+    }
+
+    /// Have the request that looks up each named key signed together with the
+    /// others, rather than each when it is sent. A name that is not valid gets
+    /// its error when it is looked up.
+    async fn authorize(&self) -> Result<()> {
+        let remove = &self.args.storage.remove;
+        let Some(authorization) = self
+            .authorization
+            .filter(|_| !remove.s3_all_versions && remove.s3_version_id.is_none())
+        else {
+            return Ok(());
+        };
+        let named = self.args.native.locations.iter().filter(|location| {
+            !matches!(
+                location.selection,
+                SourceSelection::Directory | SourceSelection::Contents
+            )
+        });
+        let checks = named.filter_map(|location| {
+            let key = selector_key(&self.base, location, false).ok()?;
+            Some(Unsigned::new("HEAD", &key))
+        });
+        let options = self.args.storage.options.as_ref().unwrap();
+        for exchange in exchanges(checks, EXCHANGE_REQUESTS) {
+            authorization.prepare(options, exchange).await?;
+        }
+        Ok(())
     }
 
     async fn resolve(&self, location: &Location) -> Result<Resolved> {
@@ -395,6 +434,7 @@ async fn plan(
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let locations = &lookup.args.native.locations;
+    lookup.authorize().await?;
     let resolved = stream::iter(locations)
         .map(|location| lookup.resolve(location))
         .buffered(lookup.requests.capacity());
@@ -538,7 +578,8 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
             errors: 0,
             elapsed_ms: 0,
         };
-        let lookup = Lookup::new(args, &client, options.endpoint.as_deref())?;
+        let endpoint = options.endpoint.as_deref();
+        let lookup = Lookup::new(args, &client, endpoint, authorization.as_ref())?;
         let entries = plan(&lookup, &progress, &mut summary).await?;
         if let Some(authorization) = &authorization {
             authorization.finish().await?;
@@ -622,7 +663,8 @@ pub(super) fn run(args: Args) -> Result<i32> {
             if let Some(note) = note.filter(|_| args.verbose > 0 && !args.quiet) {
                 progress.println(&note);
             }
-            let lookup = Lookup::new(&args, &client, options.endpoint.as_deref())?;
+            let endpoint = options.endpoint.as_deref();
+            let lookup = Lookup::new(&args, &client, endpoint, authorization.as_ref())?;
             let mut entries = plan(&lookup, &progress, &mut summary).await?;
             if let Some(listed) = &listed {
                 let (remove, new) = split_listed(entries, listed);
@@ -633,17 +675,14 @@ pub(super) fn run(args: Args) -> Result<i32> {
             }
             if let Some(authorization) = &authorization {
                 if !args.dry_run {
-                    let mut requests = Vec::with_capacity(entries.len());
-                    for entry in &entries {
-                        let mut request = super::authorization::Unsigned::new("DELETE", &entry.key);
-                        if let Some(version) = &entry.version { request = request.query("versionId", version); }
-                        for super::Header(name, value) in &options.headers {
-                            if super::authorization::signed_header(name, "DELETE") { request.headers.insert(name.clone(), value.clone()); }
+                    let requests = entries.iter().map(|entry| {
+                        let request = Unsigned::new("DELETE", &entry.key);
+                        match &entry.version {
+                            Some(version) => request.query("versionId", version),
+                            None => request,
                         }
-                        requests.push(request);
-                    }
-                    let authorization = authorization.clone();
-                    tokio::task::spawn_blocking(move || authorization.authorize(requests)).await??;
+                    });
+                    authorization.prepare(&options, requests.collect()).await?;
                 }
                 authorization.finish().await?;
             }
