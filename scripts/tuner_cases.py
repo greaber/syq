@@ -87,6 +87,13 @@ def suite(name, samples, first_seed):
             # The first copy ends just after it found that 16 workers beat 5.
             "first-small-then-update": [first | {"files": 565, "read_us": 8_000},
                                         first | {"files": 8_192, "read_us": 8_000, "new": False}],
+            # Storage that serves two requests at once, and with larger files a
+            # few workers that fill the bandwidth.
+            "first-few-then-update": [first | {"files": 300, "read_slots": 2, "contention_pct": 40},
+                                      first | {"files": 1_000, "read_slots": 2, "contention_pct": 40, "new": False}],
+            "first-large-then-update": [
+                first | {"files": 300, "sizes": [32 * KIB], "read_us": 5_000, "read_bps": 10 * MIB},
+                first | {"sizes": [KIB], "read_us": 5_000, "read_bps": 10 * MIB, "new": False}],
             # Storage pauses while the first copy tries more workers.
             "first-paused-then-update": [first | {"files": 30_000, "stalls": [[250_000, 750_000]]},
                                          first | {"new": False}],

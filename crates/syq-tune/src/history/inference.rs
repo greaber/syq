@@ -567,6 +567,8 @@ pub(super) struct Observation {
 /// and too short to count.
 const STAYED: i64 = 2;
 const GIVEN_UP: i64 = 3;
+/// More workers with less than this share of the speed are clearly slower.
+const SLOWER: f64 = 0.9;
 
 impl Observation {
     pub(super) fn from_event(event: &Value) -> Option<Self> {
@@ -613,13 +615,17 @@ impl Observation {
 #[derive(Clone, Copy)]
 struct Search {
     workers: usize,
-    /// Whether it says anything about the next start: it got to the usual one,
-    /// or came down to this count because fewer were faster. Small copies
-    /// begin with few workers. That more did not pay then can be due to their
-    /// files, or to a pause, and does not make the usual start worse.
+    /// Whether it says anything about the next start. It does if it got to the
+    /// usual one, or came down to this count because fewer were faster. Small
+    /// copies begin with few workers. If more did not pay then, a pause can be
+    /// the reason, or files so large that a few workers fill the bandwidth.
+    /// Two larger counts have to fail, and one has to be clearly slower.
     counts: bool,
     /// Whether more workers did not pay. If not, it was cut short.
     limit: bool,
+    /// How many larger counts it gave up, and whether one was clearly slower.
+    given_up: usize,
+    slower: bool,
     /// The score of this count, and its place in the history.
     rate: f64,
     run: i64,
@@ -742,6 +748,8 @@ impl RunEvidence {
             workers: score.workers,
             counts: score.workers >= self.usual,
             limit: false,
+            given_up: 0,
+            slower: false,
             rate: score.rate,
             run: self.run,
             sequence: self.sequence,
@@ -752,9 +760,16 @@ impl RunEvidence {
                 let down = score.workers < last.workers;
                 found.counts |= down;
                 found.limit = last.limit || down;
+                (found.given_up, found.slower) = (last.given_up, last.slower);
                 *last = found;
             }
-            Some(last) => last.limit |= score.workers > last.workers,
+            Some(last) if score.workers > last.workers => {
+                last.limit = true;
+                last.given_up += 1;
+                last.slower |= score.rate < SLOWER * last.rate;
+                last.counts |= last.given_up > 1 && last.slower;
+            }
+            Some(_) => {}
             None if stayed => self.searches.push(found),
             // Its start is not among the observations.
             None => return,
@@ -1682,15 +1697,21 @@ mod tests {
         }
     }
 
-    /// A search by first files that tried these counts, and gave up the
-    /// negative ones. Ordinary measurements follow.
-    fn search(tried: &[i64]) -> Vec<Value> {
-        let scores = tried.iter().map(|&workers| {
-            let mut event = observation(workers.unsigned_abs() as usize, 100.0, true);
+    /// A search by first files that tried these counts, with their speeds, and
+    /// gave up the negative ones. Ordinary measurements follow.
+    fn scored(tried: &[(i64, f64)]) -> Vec<Value> {
+        let scores = tried.iter().map(|&(workers, rate)| {
+            let mut event = observation(workers.unsigned_abs() as usize, rate, true);
             event["data"]["stayed"] = json!(workers > 0);
             event
         });
         scores.chain([observation(1, 0.0, false)]).collect()
+    }
+
+    /// The same if all were as fast.
+    fn search(tried: &[i64]) -> Vec<Value> {
+        let tried: Vec<_> = tried.iter().map(|&workers| (workers, 100.0)).collect();
+        scored(&tried)
     }
 
     /// The start that these copies on one storage teach, the last one last.
@@ -1731,6 +1752,18 @@ mod tests {
         ] {
             assert_eq!(taught(&[search(tried)]), expected, "{tried:?}");
         }
+        // Storage that serves only a few at once is slower with more.
+        for (tried, expected) in [
+            (&[(4, 100.), (-16, 60.), (-8, 95.)][..], Some(4)),
+            (&[(2, 100.), (-16, 60.), (4, 130.), (-8, 100.)], Some(4)),
+            (&[(4, 100.), (-16, 95.), (-8, 95.)], None),
+            // Once can be a pause.
+            (&[(4, 100.), (-16, 10.)], None),
+            (&[(4, 100.), (-16, 10.), (8, 190.)], None),
+            (&[(16, 100.), (-32, 10.), (-8, 50.)], None),
+        ] {
+            assert_eq!(taught(&[scored(tried)]), expected, "{tried:?}");
+        }
     }
 
     #[test]
@@ -1758,6 +1791,9 @@ mod tests {
             assert_eq!(taught(&copies), expected, "{searches:?}");
             assert_eq!(taught(&[copies.concat()]), expected, "{searches:?}");
         }
+        // However many copies say nothing about it.
+        let many = [vec![search(all)], vec![search(&[5, 16]); 70]].concat();
+        assert_eq!(taught(&many), Some(256));
         // The next one can begin at once.
         let two = [&search(&[32, -64, 16, -8])[..4], &search(&[16, -32])].concat();
         assert_eq!(taught(&[two]), Some(16));
