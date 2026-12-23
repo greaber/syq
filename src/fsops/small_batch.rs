@@ -674,6 +674,18 @@ fn check_patch_layout(patch: &SmallPatch) -> Result<()> {
     Ok(())
 }
 
+/// The copy ID that names the stage of `put`. A file sent again after its
+/// connection dropped can find its first attempt still at work, and a stage
+/// both used could be written after one of them checked and published it. A
+/// file with an expected hash therefore gets a stage of its own each time.
+fn stage_copy_id(put: &SmallPut) -> Result<CopyId> {
+    let mut copy_id = put.copy_id;
+    if put.expected_hash.is_some() {
+        getrandom::fill(&mut copy_id).context("name the stage of a checked file")?;
+    }
+    Ok(copy_id)
+}
+
 /// Open the stage of `put` for writing only, unless its expected hash is to
 /// be read back from it. Its mode may let no one read it by name.
 fn written_stage(put: &SmallPut, policy: StagePolicy) -> StagePolicy {
@@ -1956,7 +1968,7 @@ impl FsOps {
         let mode = staged_file_mode(&put.meta, put.flags);
         let policy = written_stage(put, StagePolicy::new(Sidecar::Stage).mode(mode));
         let _writer = directory.lock().unwrap();
-        let mut stage = self.open_small_stage(target, &put.copy_id, policy)?;
+        let mut stage = self.open_small_stage(target, &stage_copy_id(put)?, policy)?;
         stage.replaced = replaced;
         self.write_small_stage(put, None, &stage, None)?;
         let published = self.publish_small_stage(put, &stage)?;
@@ -2247,13 +2259,14 @@ impl FsOps {
         fresh: bool,
         reuse_clone_staging: bool,
     ) -> Result<SmallStage> {
+        let copy_id = stage_copy_id(put)?;
         #[cfg(not(target_os = "macos"))]
         let _ = reuse_clone_staging;
         #[cfg(target_os = "macos")]
         if let Some(source) = source {
             let creation = sidecars::begin()?;
             if let Some((partial, label, file)) =
-                self.clone_patch_stage(put, source, &target, reuse_clone_staging)?
+                self.clone_patch_stage(&copy_id, source, &target, reuse_clone_staging)?
             {
                 let created = file.metadata()?;
                 let stage = SmallStage {
@@ -2283,7 +2296,7 @@ impl FsOps {
         } else {
             written_stage(put, policy.mode(mode)).new_contents_only()
         };
-        self.open_small_stage(target, &put.copy_id, policy)
+        self.open_small_stage(target, &copy_id, policy)
     }
 
     pub(super) fn open_small_stage(
@@ -2314,7 +2327,7 @@ impl FsOps {
     #[cfg(target_os = "macos")]
     fn clone_patch_stage(
         &mut self,
-        put: &SmallPut,
+        copy_id: &CopyId,
         source: &PatchSource<'_>,
         target: &RootedTarget,
         reuse_clone_staging: bool,
@@ -2325,7 +2338,7 @@ impl FsOps {
         }
         self.uncache_rooted(&target.root, &target.relative);
         let metadata = source.old.metadata()?;
-        let (partial, label, clone) = with_rooted_partial(target, &put.copy_id, |relative, _| {
+        let (partial, label, clone) = with_rooted_partial(target, copy_id, |relative, _| {
             self.uncache_rooted(&target.root, relative);
             let cache = reuse_clone_staging.then(|| self.clone_staging.cache());
             // A clone of a different length fails here; the stage then
@@ -4045,6 +4058,32 @@ mod tests {
             );
             ops.handle(&Request::PatchEnd { commit: true });
         }
+    }
+
+    /// A connection can drop while its receiver has a file's stage open, and
+    /// the file is then sent again on another. A checked file's attempts
+    /// share no stage, or the first could write into what the second
+    /// checked and published.
+    #[test]
+    fn a_late_attempt_cannot_write_into_a_checked_file_another_published() {
+        use crate::hashing::{Digest, ExpectedHashes, HashAlgorithm};
+        let temporary = crate::test_support::tempdir().unwrap();
+        let directory = temporary.path();
+        let algorithm = HashAlgorithm::Sha256;
+        let digest = Digest::from_hash(algorithm, &algorithm.hash(b"good"));
+        let attempt = |contents: &[u8]| SmallPut {
+            expected_hash: Some(ExpectedHashes::Single(digest.clone())),
+            ..put("file", contents)
+        };
+        let (mut first, mut second) = (receiver(directory), receiver(directory));
+        let late = attempt(b"evil");
+        let target = first.destination_mutation_target(b"file").unwrap();
+        let stage = first.create_small_stage(&late, target).unwrap();
+        assert!(second.put_small_batch(&mut [attempt(b"good")])[0].is_ok());
+        assert!(first.write_small_stage(&late, None, &stage, None).is_err());
+        assert_eq!(fs::read(directory.join("file")).unwrap(), b"good");
+        drop(stage);
+        assert_eq!(entries(directory), 1);
     }
 
     #[test]

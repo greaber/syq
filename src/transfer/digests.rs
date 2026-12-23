@@ -37,13 +37,19 @@ impl Worker {
     /// batch: `write_small_stage` checks a staged file, and `prepare_patch`
     /// one it keeps. A restricted receiver checks files its grant expects a
     /// hash of only as it finalizes them one by one. A file of a resumable
-    /// size, one written in place and a hard link keep the per-file path. On
-    /// the same host its round trips cost nothing.
+    /// size, one written in place and a hard link keep the per-file path. So
+    /// does one that must be new: if the reply to its publication is lost,
+    /// only that path recognizes its own file at the name. On the same host
+    /// its round trips cost nothing.
     pub(super) fn verifies_in_batch(&self, job: &FileJobData) -> bool {
-        !self.opts.same_host
-            && !self.opts.restricted_receiver
-            && !job.inplace
-            && !(self.opts.hardlinks && job.entry.nlink > 1)
+        if self.opts.same_host || self.opts.restricted_receiver {
+            return false;
+        }
+        if self.opts.hardlinks && job.entry.nlink > 1 {
+            return false;
+        }
+        !job.inplace
+            && job.target_condition != TargetCondition::Absent
             && job.entry.size < crate::fsops::RESUMABLE_PARTIAL_MIN
     }
 
@@ -219,8 +225,28 @@ impl Worker {
                 }
             }
         })();
-        // After an error, the files whose checks are still owed are checked
-        // on the next connection.
+        // When one side fails, changes already asked of the destination are
+        // still made. Take their outcomes, so that none is made twice.
+        for step in in_flight {
+            let Ok(response) = self.dst.recv() else {
+                break;
+            };
+            if let Step::Applied(group) = step {
+                for &i in &group {
+                    settled[i] = true;
+                }
+                match self.digest_groups_applied(files, &jobs, group, response) {
+                    Ok(kept) => {
+                        for (i, outcome) in kept {
+                            self.sched.requeue_finish(files[i], Some(outcome));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        // The files whose checks are still owed are checked on the next
+        // connection.
         for (idx, outcome) in rechecks.into_iter().flat_map(|(_, kept)| kept) {
             self.sched.requeue_finish(files[idx], Some(outcome));
         }

@@ -552,7 +552,7 @@ impl Worker {
         let mut kept = Vec::new();
         for (&i, outcome) in batch.iter().zip(outcomes) {
             match outcome {
-                Some(Compared::Kept(file)) if self.opts.protects_existing_contents() => {
+                Some(Compared::Kept(file)) if self.rechecks_kept(i) => {
                     kept.push((i, file));
                 }
                 // The receiver did not keep a file the copy may not replace.
@@ -600,7 +600,18 @@ impl Worker {
         completed.and(self.recheck_kept(kept))
     }
 
-    /// Complete protected files the receiver kept, once their sources are
+    /// Whether a kept file's source is checked once more before the file is
+    /// complete. The per-file path does so for every file. The groups do for
+    /// a protected file and for one with an expected hash.
+    fn rechecks_kept(&self, idx: usize) -> bool {
+        self.opts.protects_existing_contents()
+            || (!self.opts.mapping_expected_hashes.is_empty()
+                && self
+                    .opts
+                    .has_expected_for(&self.sched.jobs.lock().unwrap()[idx]))
+    }
+
+    /// Complete files the receiver kept, once their sources are
     /// known not to have changed meanwhile. One that did is copied again, as
     /// on the per-file path. A check that fails is left to that path, which
     /// makes it for each file.
@@ -1031,9 +1042,7 @@ impl Worker {
     ) -> Result<()> {
         for i in files {
             // Its source is still to be checked (`recheck_kept`).
-            if matches!(outcomes[i], Some(Compared::Kept(_)))
-                && self.opts.protects_existing_contents()
-            {
+            if matches!(outcomes[i], Some(Compared::Kept(_))) && self.rechecks_kept(batch[i]) {
                 continue;
             }
             if let Some(
