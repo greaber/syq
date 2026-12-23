@@ -2054,6 +2054,11 @@ impl Engine {
         } else {
             None
         };
+        let turn = if size > part_size && source.kind() == ObjectKind::File && !unread {
+            self.turn_to_read_first().await?
+        } else {
+            None
+        };
         // A streamed single PUT opens the pathname for each attempt anyway.
         // Only multipart files benefit from keeping the hashing descriptor.
         let (retain_file, readers) = if size > part_size
@@ -2067,6 +2072,8 @@ impl Engine {
         self.check_cancelled()?;
         let source_clone = source.clone();
         let (hashes, payload) = tokio::task::spawn_blocking(move || -> Result<_> {
+            // The read goes on if the copy no longer waits for it.
+            let _turn = turn;
             if source_clone.kind() != ObjectKind::File {
                 let held = super::file_body::Held::from_vec(source_clone.bytes()?);
                 return Ok((
