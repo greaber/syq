@@ -1323,6 +1323,8 @@ async fn an_overdue_range_goes_on_where_it_was() {
         );
         file.set_len(size as u64).unwrap();
         let output = writer::Writer::with_readback(file.clone(), size as u64, false).unwrap();
+        // On a slow disk, this can change under way.
+        let direct = output.direct(0);
         let bytes = bytes::Bytes::from(data_sized(size));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let connector = SlowRange {
@@ -1383,7 +1385,7 @@ async fn an_overdue_range_goes_on_where_it_was() {
         // It goes on, and starts over once the answer has broken off.
         assert_eq!((requests.len(), slow.len()), (14, 3), "{requests:?}");
         assert_eq!((*slow[0], *slow[2]), (5 * PART, 5 * PART));
-        assert!(*slow[1] > 5 * PART || output.direct(0), "{requests:?}");
+        assert!(*slow[1] > 5 * PART || direct, "{requests:?}");
         assert_eq!(engine.progress.bytes_left(), 0);
     }
 }
