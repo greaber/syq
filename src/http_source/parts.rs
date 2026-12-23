@@ -92,6 +92,9 @@ const LOOK: Duration = Duration::from_millis(100);
 const FEW: usize = 3;
 /// How often to look for a signal.
 const POLL: Duration = Duration::from_millis(100);
+/// What comes sooner than that does not show how fast a connection is. The
+/// first bytes are there together with the headers.
+const EARLY: Duration = Duration::from_millis(50);
 /// The time that shows how fast a connection is now.
 const RECENT: Duration = Duration::from_millis(500);
 /// How long it has to be silent for a connection beyond the limit to do that.
@@ -329,7 +332,7 @@ impl Part {
     /// Bytes a second, once any have arrived. A connection that has lost its
     /// speed is judged by what it does now.
     fn pace(&self, now: Instant) -> Option<f64> {
-        let seconds = (now - self.began).as_secs_f64().max(1e-3);
+        let seconds = (now - self.began).max(EARLY).as_secs_f64();
         let (_, _, recent) = self.recent(now);
         (self.read > 0).then(|| (self.read as f64 / seconds).min(recent))
     }
@@ -359,7 +362,8 @@ struct Experience {
 /// get up to speed, when that was and what was there then.
 #[derive(Debug)]
 struct Trial {
-    /// With what can have arrived without being seen, and without.
+    /// With what can have arrived without being seen, and without what came
+    /// together with the headers.
     alone: f64,
     seen: f64,
     joined: Instant,
@@ -524,7 +528,7 @@ impl Plan {
         let seconds = (now - part.began).as_secs_f64().max(1e-3);
         self.trial = Some(Trial {
             alone: (part.read + RECORD) as f64 / seconds,
-            seen: part.read as f64 / seconds,
+            seen: (part.read - RECORD) as f64 / seconds,
             joined: now,
             together: None,
         });

@@ -134,7 +134,8 @@ fn step(link: &Link, queue: &mut f64, all: &mut [&mut Connection], now: f64) -> 
 /// The seconds that one connection takes for `size` bytes.
 fn single(link: &Link, size: u64) -> f64 {
     let mut now = 3.0 * link.round_trip;
-    let (mut queue, mut done, mut one) = (0.0, 0.0, Connection::new(State::Reading));
+    let (mut queue, mut done) = (0.0, RECORD as f64);
+    let mut one = Connection::new(State::Reading);
     one.answered = now;
     while done < size as f64 {
         now += STEP;
@@ -174,7 +175,8 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
         range: 0..size,
         asked: now,
         used: 0,
-        buffer: 0.0,
+        // The first bytes come together with the headers.
+        buffer: if whole { RECORD as f64 } else { 0.0 },
         since: now,
     };
     let (mut now, mut queue) = (setup, 0.0);
@@ -185,7 +187,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
     assert!(plan.go_on(&(0..1), start));
     let mut readers = vec![reader(now, true)];
     let mut closed: Vec<Connection> = Vec::new();
-    let (mut came, mut claims) = (0.0, Vec::new());
+    let (mut came, mut claims) = (RECORD as f64, Vec::new());
     while plan.done < size {
         now += STEP;
         let time = zero + seconds(now);
@@ -197,7 +199,8 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             }
             plan.limit = tuner.observe(plan.done, plan.most, time);
         }
-        while plan.wanted(time) {
+        // They start one after another.
+        if plan.wanted(time) {
             plan.running += 1;
             readers.push(reader(now, false));
         }
