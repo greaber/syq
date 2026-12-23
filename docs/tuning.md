@@ -75,11 +75,10 @@ Other metadata requests count only for individual objects in copies between
 buckets. Each request in flight has an HTTP/1.1 connection of its own, also
 with services that offer HTTP/2. Idle connections don't count.
 
-So uploading thousands of small files opens thousands of connections at once.
-That takes CPU time and memory. A server that can't accept them that fast, such
-as nginx with its default settings, can leave some of them waiting for a
-second. If such an upload is slow, try a fixed count such as
-`--performance-tuning s3-requests=512`.
+So uploading thousands of small files can open thousands of connections at
+once. That takes CPU time and memory, and if the server can't accept them that
+fast, some of them wait for a second. If such an upload is slow, try a lower
+limit, such as `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
