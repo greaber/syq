@@ -9,9 +9,6 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// which a receiver would have copied with one worker, and how long that may
 /// delay the listing. Several workers read faster where it takes this long.
 const LISTED_FILES: usize = 128;
-/// The most bytes of files that the receiver has in the same size, together.
-/// They fit in the ten packets that TCP sends before it waits for a reply.
-const SAME_SIZE_BYTES: u64 = 13 << 10;
 const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// What `--in-place=update` would have done to a file it refuses
@@ -2620,46 +2617,25 @@ impl FsOps {
         &mut self,
         source: &RegisteredPath,
         listed: &[Entry],
-        asked: &ContentsAhead,
+        wanted: &ContentsAhead,
     ) -> Result<Vec<(PathBytes, SmallBlock)>> {
-        let bytes = u64::from(asked.bytes);
-        let have: HashMap<_, _> = asked.have.iter().map(|(path, had)| (path, *had)).collect();
-        let wants = |entry: &&Entry| {
-            let Some(&(size, mtime, nsec)) = have.get(&entry.path) else {
-                return true;
-            };
-            let same_time =
-                mtime == entry.mtime && destination_fraction_matches(entry.mtime_nsec, nsec);
-            let newer = (mtime, nsec) > (entry.mtime, entry.mtime_nsec);
-            !(size == entry.size && same_time)
-                && !(asked.keeps_newer && newer)
-                && entry.size <= asked.block
-        };
+        let bytes = u64::from(wanted.bytes);
+        let files: Vec<_> = listed
+            .iter()
+            .filter(|entry| entry.kind == Kind::File && entry.size <= wanted.largest)
+            .filter(|entry| wanted.since < Some((entry.ctime, entry.ctime_nsec)))
+            .collect();
         let attributes = |entry: &Entry| {
             let attributes = entry.inode_metadata.as_ref();
             attributes.map_or(0, |attributes| attributes.size_hint()) as u64
         };
-        let mut files: Vec<_> = listed
-            .iter()
-            .filter(|entry| entry.kind == Kind::File)
-            .filter(wants)
-            .collect();
-        // One of the same size can have the same contents. As many as this take
-        // no more round trips if they are not needed.
-        let maybe = |entry: &&Entry| {
-            have.get(&entry.path)
-                .is_some_and(|(size, ..)| *size == entry.size)
-        };
-        let unsure: u64 = files.iter().copied().filter(maybe).map(|entry| entry.size).sum();
-        if unsure > SAME_SIZE_BYTES {
-            files.retain(|entry| !maybe(entry));
-        }
         let total = files.iter().try_fold(0u64, |total, entry| {
             total
                 .checked_add(entry.size)?
                 .checked_add(attributes(entry))
         });
-        if total.is_none_or(|total| total > bytes) || files.len() > LISTED_FILES {
+        let too_many = total.is_none_or(|total| total > bytes) || files.len() > LISTED_FILES;
+        if files.is_empty() || too_many {
             #[cfg(debug_assertions)]
             record_test_event("SYQ_TEST_LISTED_CONTENTS", format_args!("sent 0"))?;
             return Ok(Vec::new());
@@ -2676,9 +2652,6 @@ impl FsOps {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if reads.is_empty() {
-            return Ok(Vec::new());
-        }
         self.small_read_limit = Some(LISTED_READING);
         #[cfg(debug_assertions)]
         if let Ok(milliseconds) = std::env::var("SYQ_TEST_LISTED_READING_MS") {

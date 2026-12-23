@@ -1,0 +1,208 @@
+//! Remembers the latest change of a file in the last listing of a source.
+//!
+//! A download of a few changed files asks for their contents along with the
+//! listing (`early_contents`), so the source has to know which these are. What
+//! the destination holds is none of its business, as that can have other files
+//! too. So all it gets to hear is something it said itself: when the last of its
+//! files had changed (their `ctime`) as the same copy was made before. The
+//! others that it has changed or got since then have a later time.
+//!
+//! The memory is one small file in the cache directory, for the last copies.
+//! A copy works without it.
+
+use crate::state_file::{
+    open_private_dir, read_private_at, write_atomic_at, DirRule, Durability, FileRule, Publish,
+};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
+
+/// Seconds and nanoseconds.
+pub(super) type Time = (i64, u32);
+
+const NAME: &str = "last-listings";
+/// How many copies are remembered.
+const COPIES: usize = 256;
+type Key = [u8; 16];
+const KEY: usize = size_of::<Key>();
+const RECORD: usize = KEY + size_of::<i64>() + size_of::<u32>();
+
+/// The latest change of a file in a listing.
+pub(super) struct LatestChange {
+    /// Later times are wrong, and would hide every change until then.
+    until: i64,
+    found: Option<Time>,
+}
+
+impl LatestChange {
+    pub(super) fn new() -> Self {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        Self {
+            // The clock of the source may be ahead.
+            until: now.as_secs() as i64 + 24 * 60 * 60,
+            found: None,
+        }
+    }
+
+    pub(super) fn see(&mut self, entry: &super::Entry) {
+        let time = (entry.ctime, entry.ctime_nsec);
+        if entry.kind == super::Kind::File && entry.ctime <= self.until {
+            self.found = self.found.max(Some(time));
+        }
+    }
+
+    pub(super) fn found(&self) -> Option<Time> {
+        self.found
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct LastListing {
+    /// Where the memory is.
+    directory: PathBuf,
+    key: Key,
+    latest: Option<Time>,
+}
+
+impl LastListing {
+    /// The last listing for a copy from `source` on that server to the local
+    /// `destination`.
+    pub(super) fn look_up(
+        server: &crate::conn::RemoteSpec,
+        source: &super::Location,
+        destination: &[u8],
+    ) -> Option<Self> {
+        let destination = std::path::absolute(OsStr::from_bytes(destination)).ok()?;
+        let copy = (
+            (&server.user, &server.host, server.port),
+            (&source.path, source.copies_contents()),
+            destination,
+        );
+        let cache = crate::user_dirs::cache_dir()?;
+        Some(Self::look_up_in(cache, &format!("{copy:?}")))
+    }
+
+    fn look_up_in(cache: PathBuf, copy: &str) -> Self {
+        let mut found = Self {
+            directory: cache.join("syq"),
+            key: blake3::hash(copy.as_bytes()).as_bytes()[..KEY]
+                .try_into()
+                .expect("a part of the hash"),
+            latest: None,
+        };
+        found.latest = found
+            .read()
+            .chunks_exact(RECORD)
+            .find(|record| record.starts_with(&found.key))
+            .map(time);
+        found
+    }
+
+    pub(super) fn latest_change(&self) -> Option<Time> {
+        self.latest
+    }
+
+    /// The files have been copied, and this was the latest change.
+    pub(super) fn note(&self, latest: Time) {
+        if self.latest == Some(latest) {
+            return;
+        }
+        let mut records = self.key.to_vec();
+        records.extend(latest.0.to_le_bytes());
+        records.extend(latest.1.to_le_bytes());
+        for record in self.read().chunks_exact(RECORD) {
+            if records.len() < COPIES * RECORD && !record.starts_with(&self.key) {
+                records.extend(record);
+            }
+        }
+        let cache = self
+            .directory
+            .parent()
+            .expect("it is in the cache directory");
+        let _ = std::fs::create_dir_all(cache);
+        let opened = open_private_dir(&self.directory, "cache directory", true, DirRule::Tighten);
+        if let Ok(Some(directory)) = opened {
+            // Another copy may do this at the same time. The one of both that is
+            // forgotten is noted the next time.
+            let (publish, durability) = (Publish::Replace, Durability::RenameOnly);
+            let name = OsStr::new(NAME);
+            let _ = write_atomic_at(&directory, name, &records, 0o600, publish, durability);
+        }
+    }
+
+    /// The records, those of the last copies first.
+    fn read(&self) -> Vec<u8> {
+        let rule = DirRule::NoGroupOther;
+        let directory = open_private_dir(&self.directory, "cache directory", false, rule);
+        let Ok(Some(directory)) = directory else {
+            return Vec::new();
+        };
+        let (most, rule) = (COPIES * RECORD, FileRule::NoGroupOther);
+        read_private_at(
+            &directory,
+            OsStr::new(NAME),
+            "the last listings",
+            most,
+            rule,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+}
+
+fn time(record: &[u8]) -> Time {
+    let (seconds, nanoseconds) = record[KEY..].split_at(size_of::<i64>());
+    (
+        i64::from_le_bytes(seconds.try_into().expect("eight bytes")),
+        u32::from_le_bytes(nanoseconds.try_into().expect("four bytes")),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_in_the_future_does_not_count() {
+        let mut latest = LatestChange::new();
+        let mut entry = crate::scan::tests::entry();
+        assert_eq!(latest.found(), None);
+        for (time, found) in [(5, 5), (7, 7), (6, 7), (i64::MAX, 7)] {
+            entry.ctime = time;
+            latest.see(&entry);
+            assert_eq!(latest.found().unwrap().0, found);
+        }
+        entry.kind = super::super::Kind::Dir;
+        entry.ctime = 8;
+        latest.see(&entry);
+        assert_eq!(latest.found().unwrap().0, 7);
+    }
+
+    #[test]
+    fn the_last_copies_are_remembered() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |copy: &str| LastListing::look_up_in(cache.path().join("new"), copy);
+        assert_eq!(look_up("one").latest_change(), None);
+        look_up("one").note((-5, 6));
+        look_up("two").note((7, 8));
+        assert_eq!(look_up("one").latest_change(), Some((-5, 6)));
+        look_up("one").note((9, 10));
+        assert_eq!(look_up("one").latest_change(), Some((9, 10)));
+        assert_eq!(look_up("two").latest_change(), Some((7, 8)));
+        // The one that was noted the longest ago is forgotten first.
+        for copy in 0..COPIES - 1 {
+            look_up(&copy.to_string()).note((1, 0));
+        }
+        assert_eq!(look_up("two").latest_change(), None);
+        assert_eq!(look_up("one").latest_change(), Some((9, 10)));
+        assert_eq!(look_up("0").latest_change(), Some((1, 0)));
+        let file = cache.path().join("new/syq").join(NAME);
+        assert_eq!(file.metadata().unwrap().len() as usize, COPIES * RECORD);
+        // One that is damaged is replaced.
+        std::fs::write(&file, vec![0; COPIES * RECORD + 1]).unwrap();
+        assert_eq!(look_up("one").latest_change(), None);
+        look_up("one").note((11, 12));
+        assert_eq!(look_up("one").latest_change(), Some((11, 12)));
+    }
+}

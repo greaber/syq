@@ -3933,7 +3933,14 @@ fn a_listing_brings_only_the_contents_that_were_asked_for() {
         let described = format!("{asked:?} {replies:?}");
         let mut conn = connection_replaying(&[replies, vec![Response::ScanDone]].concat());
         let store = ListedContents::default();
-        let asked = asked.map(|bytes| (bytes, store.clone()));
+        let asked = asked.map(|bytes| {
+            let wanted = crate::proto::ContentsAhead {
+                bytes,
+                since: None,
+                largest: u64::MAX,
+            };
+            (wanted, store.clone())
+        });
         conn.scan_registered(b"root", true, false, asked).unwrap();
         conn.registered_scan_is_of(&source);
         let result = conn.scan(

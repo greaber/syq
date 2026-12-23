@@ -2060,25 +2060,20 @@ impl Conn for RemoteConn {
         refuses_directory: bool,
         contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
-        let (asked, contents) = match contents {
-            Some((asked, contents)) => {
-                let bytes = asked.bytes;
-                (Some(asked), Some((bytes, contents)))
-            }
-            None => (None, None),
-        };
+        let (wanted, contents) = contents.unzip();
+        let bytes = wanted.as_ref().map(|wanted| wanted.bytes);
         self.send(Request::ScanRegistered {
             root: root.to_vec(),
             follow_root,
             refuses_directory,
-            contents: asked,
+            contents: wanted,
         })?;
         self.deferred.scans.push_back(QueuedScan {
             root: root.to_vec(),
             source: None,
             follow_root,
             registering: true,
-            contents,
+            contents: bytes.zip(contents),
         });
         self.deferred.scans_ignore = Default::default();
         #[cfg(debug_assertions)]

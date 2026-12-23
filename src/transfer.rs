@@ -44,6 +44,7 @@ mod early_lookups;
 mod foreseen;
 mod hardlinks;
 mod itemize;
+mod last_listing;
 mod metadata_report;
 mod planner;
 mod previews;
@@ -4845,6 +4846,13 @@ fn run_transfer(
         // The source is looked at again before its new directory is created.
         && !(args.native.placement == Placement::Into
             && args.native.target_existence == Existence::New);
+    // Tells which files have changed since this copy was made before.
+    let last_listing = match &src_ep {
+        Endpoint::Remote(server) if scan_at_once && !dst_ep.is_remote() && !opts.dry_run => {
+            last_listing::LastListing::look_up(server, &srcs[0], &clean_root(&dst.path))
+        }
+        _ => None,
+    };
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
         None => {
@@ -4884,20 +4892,23 @@ fn run_transfer(
                 #[cfg(debug_assertions)]
                 requested("scan")?;
                 // What one worker would receive over this connection anyway.
-                let contents = (!dst_ep.is_remote()
+                // Larger files are not copied in a batch.
+                let bytes = control_copy_bytes(true, tcp_ports.is_some())
+                    .min(fast_file_size_limit(&opts, None));
+                let contents = if !dst_ep.is_remote()
                     && !opts.dry_run
                     && !opts.existing
                     // `rsync` skips a directory without `--recursive`.
                     && (opts.recursive || !srcs[0].copies_contents())
                     && !opts.hardlinks
                     && args.transfer.tuning_options.is_none()
-                    && early_contents::finds_nothing(&args, &srcs[0], dst))
-                .then(|| {
-                    // Larger files are not copied in a batch.
-                    let bytes = control_copy_bytes(true, tcp_ports.is_some())
-                        .min(fast_file_size_limit(&opts, None));
-                    (bytes as u32, opts.listed_contents.clone())
-                });
+                {
+                    let last = last_listing.as_ref();
+                    early_contents::wanted(&args, &opts, (&srcs[0], dst), last, bytes)
+                } else {
+                    None
+                };
+                let contents = contents.map(|wanted| (wanted, opts.listed_contents.clone()));
                 src_ctl.scan_registered(
                     &srcs[0].path,
                     srcs[0].follows_root(args.follows_native_source_paths()),
@@ -6901,6 +6912,7 @@ fn run_transfer(
         unselected_dirs: Default::default(),
         directory_expression_sources: Default::default(),
         source_partials: 0,
+        latest_change: last_listing::LatestChange::new(),
         collision: false,
         deferred: Vec::new(),
         scan_warned: false,
@@ -7649,6 +7661,7 @@ fn run_transfer(
     if args.native.placement != Placement::As && dry_run_changes.directories.remove(&dst_root) {
         dry_run_changes.new_root = Some(opts.display_directory(&dst_root));
     }
+    let latest_change = st.latest_change.found();
     drop(st);
     args.transfer.connections = connections.get();
     if let Some(dst_ctl) = &mut dst_ctl {
@@ -7697,6 +7710,9 @@ fn run_transfer(
         (crate::results::Status::Success, 0)
     };
     drop(finalization);
+    if let (Some(last), Some(latest), 0) = (last_listing, latest_change, exit_code) {
+        last.note(latest);
+    }
     progress.finish(exit_code == 0);
     // Hard v1 rule: the human summary below renders from this same struct,
     // so the numbers a person reads and a machine parses cannot disagree.

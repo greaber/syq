@@ -265,9 +265,7 @@ const HASHED_AHEAD_BYTES: u64 = 4 << 20;
 pub(crate) enum FoundThere {
     NoDirectory,
     Nothing,
-    /// The files, by their paths there, with the size and modification time of
-    /// each.
-    Files(Vec<(PathBytes, (u64, i64, u32))>),
+    Something,
 }
 
 /// Compare at the decimal precision suggested by the destination timestamp.
@@ -3113,56 +3111,34 @@ impl FsOps {
         })
     }
 
-    /// Look for `name` in the operator's directory at `path`, or at that itself,
-    /// and list the files there if there are no more than `most` entries. An
-    /// error if anything else is there, or if links on the way are refused.
-    /// `name` itself is not followed.
+    /// Look at what the operator's directory at `path` holds, or whether it
+    /// holds `name`. An error if anything else is there, or if links on the
+    /// way are refused. `name` itself is not followed.
     pub(crate) fn look_in_operator_directory(
         path: &[u8],
         name: Option<&[u8]>,
         symlink_policy: OperatorSymlinkPolicy,
-        most: usize,
     ) -> Result<FoundThere> {
         let (selection, _) = select_operator_directory(path, true, symlink_policy)?;
         if !selection.missing.is_empty() {
             return Ok(FoundThere::NoDirectory);
         }
         let directory = selection.directory;
-        if let Some(name) = name {
-            let name = RelativePath::new(name)?;
-            anyhow::ensure!(!name.is_empty(), "no name");
-            let root = Root::from_directory(directory.try_clone()?)?;
-            if root.metadata_optional(&name)?.is_none() {
-                return Ok(FoundThere::Nothing);
+        let empty = match name {
+            Some(name) => {
+                let name = RelativePath::new(name)?;
+                anyhow::ensure!(!name.is_empty(), "no name");
+                let found = Root::from_directory(directory)?.metadata_optional(&name)?;
+                found.is_none()
             }
-        } else if Self::selected_directory_empty(&directory) == Some(true) {
-            return Ok(FoundThere::Nothing);
-        }
-        let mut files = Vec::new();
-        let mut entries = 0;
-        crate::scan::scan_descriptor(
-            Arc::new(Root::from_directory(directory)?),
-            name.unwrap_or_default(),
-            None,
-            false,
-            false,
-            &[],
-            false,
-            &mut |batch| {
-                entries += batch.len();
-                anyhow::ensure!(entries <= most, "too many entries");
-                files.extend(
-                    batch
-                        .into_iter()
-                        .filter(|entry| entry.kind == Kind::File)
-                        .map(|entry| (entry.path, (entry.size, entry.mtime, entry.mtime_nsec))),
-                );
-                Ok(())
-            },
-            &mut |_| Ok(()),
-            &mut |_| {},
-        )?;
-        Ok(FoundThere::Files(files))
+            None => {
+                Self::selected_directory_empty(&directory).context("read the selected directory")?
+            }
+        };
+        Ok(match empty {
+            true => FoundThere::Nothing,
+            false => FoundThere::Something,
+        })
     }
 
     /// Inspect emptiness through the retained directory itself. The result can

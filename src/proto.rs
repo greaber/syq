@@ -680,19 +680,15 @@ pub(crate) struct SmallBlock {
     pub hash: ContentDigest,
 }
 
-/// Which contents a receiver wants along with a listing: those of files that it
-/// does not have, or has in another version.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+/// Which contents a receiver wants along with a listing (`early_contents`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ContentsAhead {
-    /// Send none if they take more than this with their attributes.
+    /// None if they take more than this together with their attributes.
     pub bytes: u32,
-    /// The files that it has where the source goes, by their paths in the
-    /// listing: the size and modification time of each.
-    pub have: Vec<(PathBytes, (u64, i64, u32))>,
-    /// It compares the blocks of a larger file that it has.
-    pub block: u64,
-    /// It keeps a file that is newer than its source.
-    pub keeps_newer: bool,
+    /// Only those of files with a later status change.
+    pub since: Option<(i64, u32)>,
+    /// Only those of files that are no larger.
+    pub largest: u64,
 }
 
 impl SmallBlock {

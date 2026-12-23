@@ -1523,7 +1523,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             root,
             follow_root,
             refuses_directory,
-            contents: asked,
+            contents: wanted,
         } = req
         {
             let Some(source) = ops.only_source() else {
@@ -1536,7 +1536,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 continue;
             }
             // An approved source is charged for what it reads.
-            contents = asked.filter(|_| source_permit.is_none());
+            contents = wanted.filter(|_| source_permit.is_none());
             req = Request::Scan {
                 root,
                 source: Some(source),

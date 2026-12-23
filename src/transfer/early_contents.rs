@@ -3,35 +3,56 @@
 //! A worker can ask a source for a small file only once the planner has seen
 //! it in the listing, and has found that the destination needs it: a round
 //! trip after the one of the listing. But a local destination that has nothing
-//! yet where the source goes needs all of it, and one that has little can say
-//! what that is. So the request for the listing asks for the contents too, if
-//! they are so small that one worker would receive them over the same
-//! connection. They come before the listing, so a worker finds them here once
-//! it has a job for the file.
+//! yet where the source goes needs all of it, and one that the same copy was
+//! made to before probably needs what has changed since (`last_listing`). So
+//! the request for the listing asks for the contents too, if they are so small
+//! that one worker would receive them over the same connection. They come
+//! before the listing, so a worker finds them here once it has a job for the
+//! file.
 //!
 //! Each file is read and checked just as for `ReadSmallBatch`, and a worker
-//! takes it as a part of the reply to that. One that it compares first is
-//! compared here instead (`differing`). What did not come, for whatever reason,
-//! is requested as usual.
+//! takes it as a part of the reply to that. One that it compares with the
+//! destination first is compared here (`differing`). What did not come, for
+//! whatever reason, is requested as usual.
 
 use super::*;
 use crate::conn::ListedContents;
 
-/// The most entries at the destination that the source is told about. Those of
-/// more hardly fit in the packets that TCP sends before it waits for a reply.
-const ENTRIES: usize = 1000;
-/// How long the request waits for them. They are looked for while the source
-/// connects, so that they are usually there by then.
-const WAIT: std::time::Duration = std::time::Duration::from_millis(4);
+/// What to ask for along with the listing of `source`, if anything. `bytes` is
+/// the most that one worker would receive over the same connection anyway.
+pub(super) fn wanted(
+    args: &Args,
+    opts: &Opts,
+    (source, dst): (&Location, &Location),
+    last: Option<&last_listing::LastListing>,
+    bytes: u64,
+) -> Option<ContentsAhead> {
+    let everything = ContentsAhead {
+        bytes: bytes as u32,
+        since: None,
+        largest: u64::MAX,
+    };
+    if finds_nothing(args, source, dst) {
+        return Some(everything);
+    }
+    let since = last?
+        .latest_change()
+        .filter(|_| replaces_by_size_and_time(args, opts));
+    since.map(|since| ContentsAhead {
+        since: Some(since),
+        // The blocks of a larger file are compared.
+        largest: match opts.reuses_blocks() {
+            true => small_compare::patch_block(opts),
+            false => u64::MAX,
+        },
+        ..everything
+    })
+}
 
-/// What a copy finds where its source goes at a local destination. This is only
-/// a guess, on which nothing but the contents that are asked for depends.
-pub(super) struct Found(std::sync::mpsc::Receiver<Option<Vec<Stamped>>>);
-type Stamped = (PathBytes, (u64, i64, u32));
-
-/// Begin to look for that. Nothing comes of it if the destination does not hold
-/// what the copy requires.
-pub(super) fn look(args: &Args, source: &Location, dst: &Location) -> Option<Found> {
+/// Whether the copy of `source` finds nothing at the local `dst` where it
+/// goes, but does find what it has to. This is only a guess, on which nothing
+/// but the contents that are asked for depends.
+fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> bool {
     use crate::fsops::{FoundThere, FsOps};
     let root = clean_root(&dst.path);
     let exact = args.native.placement == Placement::As;
@@ -44,46 +65,10 @@ pub(super) fn look(args: &Args, source: &Location, dst: &Location) -> Option<Fou
     };
     let policy = destination_operator_symlink_policy(args, true);
     let has_to_exist = args.native.target_existence == Existence::Existing;
-    let (found, receive) = std::sync::mpsc::sync_channel(1);
-    let look = move || {
-        let looked =
-            FsOps::look_in_operator_directory(&directory, name.as_deref(), policy, ENTRIES);
-        let _ = found.send(match looked {
-            Ok(FoundThere::NoDirectory) => (!has_to_exist).then(Vec::new),
-            Ok(FoundThere::Nothing) => (!(exact && has_to_exist)).then(Vec::new),
-            Ok(FoundThere::Files(files)) => Some(files).filter(|files| !files.is_empty()),
-            Err(_) => None,
-        });
-    };
-    std::thread::Builder::new()
-        .name("syq-look-ahead".into())
-        .spawn(look)
-        .ok()?;
-    Some(Found(receive))
-}
-
-impl Found {
-    /// What to ask for, if anything. `bytes` is the most that one worker would
-    /// receive over the same connection anyway.
-    pub(super) fn wanted(self, args: &Args, opts: &Opts, bytes: u64) -> Option<ContentsAhead> {
-        let have = self.0.recv_timeout(WAIT).ok()??;
-        if !have.is_empty() {
-            // The paths and times take about as much as in `foreseen`.
-            let fits = foreseen::fits_first_packets(have.iter().map(|(path, _)| path), args.compress);
-            if !fits || !replaces_by_size_and_time(args, opts) {
-                return None;
-            }
-        }
-        Some(ContentsAhead {
-            bytes: bytes as u32,
-            have,
-            block: if opts.reuses_blocks() {
-                small_compare::patch_block(opts)
-            } else {
-                u64::MAX
-            },
-            keeps_newer: opts.update,
-        })
+    match FsOps::look_in_operator_directory(&directory, name.as_deref(), policy) {
+        Ok(FoundThere::NoDirectory) => !has_to_exist,
+        Ok(FoundThere::Nothing) => !(exact && has_to_exist),
+        Ok(FoundThere::Something) | Err(_) => false,
     }
 }
 

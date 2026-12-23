@@ -80,8 +80,8 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     let rsync = format!("host:{src}/");
     for (args, expected) in [
         (["--srcs-in", &src, "--into", "new"], all),
-        // It has everything now, so nothing is asked for.
-        (["--srcs-in", &src, "--into", "new"], (None, 0, 0)),
+        // It has everything now, and nothing has changed since.
+        (["--srcs-in", &src, "--into", "new"], (Some(0), 0, 0)),
         (["--srcs-in", &src, "--into", "empty"], all),
         // With something else there, only the listing shows what is needed.
         (["--srcs-in", &src, "--into", "other"], (None, 0, 24)),
@@ -89,7 +89,7 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
         ([&src, "--into", "beside", "-q"], all),
         ([&file, "--as", "copy", "-q"], one),
         ([&file, "--into", "files", "-q"], one),
-        ([&file, "--into", "files", "-q"], (None, 0, 0)),
+        ([&file, "--into", "files", "-q"], (Some(0), 0, 0)),
         (["--srcs-in", &src, "--into-new", "fresh"], (None, 0, 24)),
     ] {
         let args: Vec<_> = from.iter().chain(&args).copied().collect();
@@ -157,6 +157,99 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
         assert_eq!(counts(&t).0, None, "{args:?}");
         assert_eq!(fs::read_dir(t.path("target")).unwrap().count(), 0);
     }
+}
+
+/// A copy that was made before gets the contents of what has changed since. The
+/// source only hears what it said itself then.
+#[test]
+fn changed_files_come_with_the_listing_of_the_next_copy() {
+    let t = Tmp::new();
+    for i in 0..40 {
+        write(&t.path(&format!("src/d{}/f{i}", i % 4)), &prng(3000, i));
+    }
+    // Something else there makes no difference, and is not talked about.
+    write(&t.path("dst/of my own"), b"private");
+    let src = t.s("src");
+    let from = ["cp", "--from", "host", "--no-tcp", "--srcs-in", &src];
+    let copy = |options: &[&str]| {
+        let output = pull(&t, &[&from[..], &["--into", "dst"], options].concat(), &[]);
+        assert_output_ok(&output);
+        let same = |i: u64| {
+            let path = format!("d{}/f{i}", i % 4);
+            read(&t.path("dst").join(&path)) == read(&t.path("src").join(&path))
+        };
+        (counts(&t), (0..40).all(same))
+    };
+    assert_eq!(copy(&[]), ((None, 0, 40), true));
+    assert_eq!(copy(&[]), ((Some(0), 0, 0), true));
+
+    // One with other contents of the same size, one that is longer, one that is
+    // new, and one that was moved there with an older time.
+    write(&t.path("src/d1/f1"), &prng(3000, 100));
+    write(&t.path("src/d2/f2"), &prng(5000, 101));
+    write(&t.path("src/d3/new"), b"new");
+    write(&t.path("moved"), &prng(3000, 102));
+    set_mtime(&t.path("moved"), 1_500_000_000);
+    fs::rename(t.path("moved"), t.path("src/d3/f3")).unwrap();
+    assert_eq!(copy(&[]), ((Some(4), 4, 0), true));
+    assert_eq!(read(&t.path("dst/d3/new")), b"new");
+    assert_eq!(copy(&[]), ((Some(0), 0, 0), true));
+
+    // Only the time has changed, which the destination finds out by itself. It
+    // has the same contents, so nothing replaces it.
+    let inode = || fs::metadata(t.path("dst/d0/f0")).unwrap().ino();
+    let before = inode();
+    set_mtime(&t.path("src/d0/f0"), 1_600_000_000);
+    let checked = "--integrity-checking=transfer=blake3";
+    assert_eq!(copy(&[checked]), ((Some(1), 1, 0), true));
+    assert_eq!(inode(), before);
+
+    // One whose blocks are compared does not come whole.
+    let mut large = prng(300 << 10, 7);
+    write(&t.path("src/d0/large"), &large);
+    assert_eq!(copy(&[]).0 .0, Some(0));
+    large[5] ^= 1;
+    write(&t.path("src/d0/large"), &large);
+    write(&t.path("src/d1/f1"), b"small");
+    assert_eq!(copy(&[]).0 .0, Some(1));
+    assert_eq!(read(&t.path("dst/d0/large")), large);
+
+    // Not where other files than those are replaced, or none.
+    write(&t.path("src/d1/f1"), b"again");
+    for options in [
+        &["--compare", "hash"][..],
+        &["--if-exists=keep"],
+        &["--dry-run"],
+    ] {
+        assert_eq!(copy(options).0 .0, None, "{options:?}");
+    }
+    // Another destination was not copied to before.
+    fs::create_dir(t.path("other")).unwrap();
+    write(&t.path("other/file"), b"file");
+    let output = pull(&t, &[&from[..], &["--into", "other"]].concat(), &[]);
+    assert_output_ok(&output);
+    assert_eq!(counts(&t).0, None);
+}
+
+/// A copy that fails may have left changes out.
+#[test]
+fn a_copy_that_failed_does_not_count_as_the_last() {
+    let t = Tmp::new();
+    let src = t.s("src");
+    let args = ["cp", "--from", "host", "--no-tcp", "--srcs-in", &src];
+    let args = [&args[..], &["--into", "dst"]].concat();
+    write(&t.path("src/file"), b"file");
+    write(&t.path("dst/other"), b"other");
+    assert_output_ok(&pull(&t, &args, &[]));
+    write(&t.path("src/file"), b"changed");
+    write(&t.path("src/blocked"), b"new");
+    write(&t.path("dst/blocked/file"), b"in the way");
+    assert_eq!(pull(&t, &args, &[]).status.code(), Some(23));
+    assert_eq!(counts(&t).0, Some(2));
+    fs::remove_dir_all(t.path("dst/blocked")).unwrap();
+    assert_output_ok(&pull(&t, &args, &[]));
+    // Again both, although one has arrived.
+    assert_eq!(counts(&t), (Some(2), 1, 0));
 }
 
 /// Attributes count as well, which can be much larger than such files.
