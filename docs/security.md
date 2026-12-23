@@ -12,12 +12,73 @@ files and servers can use that authority:
 - Servers connected to your laptop act there only as your approvals allow.
 - Syq checks the release signature of every executable it downloads.
 
-They do not keep the files already in a destination secret from the server a
-copy comes from. When you don't trust that server, see
+**They do not keep your existing files secret from a server you copy from.** If
+you don't trust it, copy to a new directory or a new name. See
 [Copying from a server you don't trust](#copying-from-a-server-you-dont-trust).
 
 Report vulnerabilities through
 [SECURITY.md](https://github.com/greaber/syq/blob/master/SECURITY.md).
+
+## Copying from a server you don't trust
+
+**A server you copy from may learn what is in files that are already at the
+destination.** Don't count on syq to keep them secret from it. The safe way is to
+copy to a place where it finds nothing to compare with:
+
+| Destination | Safe if |
+|---|---|
+| `--into-new DIR`, `--as-new PATH` | Always. Syq stops if it exists |
+| `--as PATH` | Nothing exists at `PATH`. Other files beside it don't matter |
+| `--into DIR`, `--into-existing DIR` | `DIR` has nothing with the names you copy |
+
+```sh
+syq cp --from server project --into-new incoming
+```
+
+Three things can undo that:
+
+- **Copying what is in a directory straight into `DIR`,** as `--srcs-in` does.
+  The server then chooses the names, so it can name any file you have there. Use
+  `--into-new`, or an empty directory.
+- **What an interrupted copy left.** A later copy of the same file compares with
+  its partial file, which is hidden and named like `.FILENAME.syq-tmp.RANDOM`.
+  Remove those first.
+- **`--link-dest`,** which compares with the files of an earlier copy.
+
+### What the server can learn
+
+To avoid sending what you already have, the machine the files come from can
+receive hashes of the existing files. A hash is not the contents, but it lets the
+server check guesses: whether you have a file it knows, or which password is in a
+small settings file, by trying many. This also happens in dry runs and with
+`--if-exists=keep`.
+
+When the server runs the copy itself, as in a signed copy between servers or one
+it sends to your laptop, it chooses what to ask for. It can then also list
+everything in the directory that `--into` names, with sizes, times, and other
+metadata, and see how much space is free. If someone has broken into it, they may
+manage to read existing files. Syq makes that hard: it hashes blocks of 64 KiB or
+more, or what is left at the end of a file, and tries to keep the server from
+mixing its own bytes into a block of yours to find out the rest. Copies with `--sparse` do
+without that last part, which would slow them down. Don't treat any of this as
+safe.
+
+Other programs that send only what changed have the same problem. rsync also
+sends the server hashes of existing files, and its write-only mode, `rrsync -wo`,
+lets the other side ask for hashes of single bytes, which gives the contents
+away. rclone sends no hashes, as it doesn't copy parts of files, but a server can
+still tell which files you skip because you have them.
+
+### What arrives
+
+The server still chooses what it sends: false contents, any names, symlinks to
+anywhere, and, if you copy permissions, programs anyone may run. Check what
+arrived before you move it, and don't run or load any of it unseen.
+
+Uploading to a server you don't trust shows it the files you upload, and which
+of its files matched them, but nothing about your other files. Comparing with
+it through `syq diff --compare hash` can show it which of its files have a
+counterpart of the same name and size on your side.
 
 ## Filesystem safety
 
@@ -164,59 +225,6 @@ For TCP and UDP, a server lists addresses to connect to, and syq also tries the
 server's SSH address. Syq doesn't look up names a server lists, and doesn't
 connect to loopback, link-local, or multicast addresses it lists, except
 loopback when the server's SSH address is your own machine.
-
-## Copying from a server you don't trust
-
-When a copy between machines meets a file that is already in the destination,
-syq compares the two to avoid sending what is already there. For that, the
-machine the files come from can receive hashes of the existing file. In a
-download, that is the server; in a copy between two servers, it is the source
-server.
-
-A hash does not contain the file's contents, but it lets the server check
-guesses. It can tell whether you have a file it knows, and it can find a short
-secret, such as a password in a small settings file, by trying many. The server
-also chooses the names of the files inside a directory it sends, so it can ask
-about any name in the directory you copy into, and it notices which files you
-don't fetch because you have them. In a copy the server runs
-itself, such as a signed copy between servers or one it sends to your laptop, it
-can also list the names, sizes, times, and other metadata there. That holds for
-dry runs and `--if-exists=keep` too.
-
-To show the server nothing about your files, copy to a place that has none:
-
-- **Into a new directory,** with `--into-new DIR`, which refuses one that exists.
-  An empty directory is as good, but look for hidden files too: an interrupted
-  copy can leave a partial file named like `.FILENAME.syq-tmp.RANDOM`, which a
-  later copy of the same file compares and resumes from.
-- **Or to an exact path where nothing exists,** with `--as-new PATH`, in a
-  directory without such partial files. The server then learns nothing about the
-  other files there.
-
-A server that runs the copy itself can still see how much space is free on that
-disk.
-
-Leave out `--link-dest`, which looks at the files of an earlier copy.
-
-```sh
-syq cp --from server project --into-new incoming
-```
-
-Then check what arrived before you move it. An empty destination protects the
-files you have, but the server still chooses what it sends: false contents, any
-names, symlinks to anywhere, and, if you copy permissions, programs anyone may
-run. Don't run or load any of it unseen.
-
-A server cannot have files hashed in small pieces and read them piece by piece:
-syq compares blocks of 64 KiB or more, and what remains at the end of a file. A
-file under 64 KiB has a single hash. In a copy the server runs itself, a hash it
-asks for just as the same block is written, or after such a write failed, can in
-rare cases cover a mix of old and new contents.
-
-Uploading to a server you don't trust shows it the files you upload, and which
-of its files matched them, but nothing about your other files. Comparing with
-it through `syq diff --compare hash` can show it which of its files have a
-counterpart of the same name and size on your side.
 
 ## Downloaded executables
 
@@ -405,8 +413,9 @@ HostA can:
 - Omit a source file and, if pruning is authorized, cause its destination copy
   to be deleted.
 - List the files in the signed destination, with their metadata, and get
-  [hashes of their contents](#copying-from-a-server-you-dont-trust), as
-  planning and comparing require, and use up the allowed space.
+  hashes of them, as planning and comparing require. That
+  [can show what is in them](#copying-from-a-server-you-dont-trust).
+- Use up the allowed space.
 - Ignore `--where` and `--copy-if`; hostB enforces only the destination, the
   write and deletion permissions, and the limits.
 - Stop the transfer or withhold hostB's reports, which fails the copy.
@@ -417,8 +426,6 @@ HostA can:
 
 HostA cannot:
 
-- Read the contents of files that were already in the destination, other than by
-  guessing them from their hashes.
 - Change the signed destination to write into `/etc` or an SSH configuration
   directory.
 - Overwrite existing files, change their permissions, owner, or other
@@ -545,8 +552,8 @@ isolate them.
 Approving a copy permits the destination, overwrite policy, and limits of the
 command shown, and syq enforces them on every filesystem operation. Within
 those limits, the server can supply false contents, list the files in the
-destination and get
-[hashes of their contents](#copying-from-a-server-you-dont-trust), and use disk
+destination, get hashes that
+[can show what is in them](#copying-from-a-server-you-dont-trust), and use disk
 space. Like any copy, it also removes
 syq's leftover partial files beside the files it writes, even when the copy
 may not otherwise delete; these are files named like

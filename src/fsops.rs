@@ -1113,6 +1113,14 @@ impl FsOps {
         crate::write_gate::keep_lengths();
     }
 
+    /// Whether each unit such a sender writes also changes in one request, so
+    /// that no hash can show a few old bytes among its own. In a sparse copy it
+    /// does not: holes would be written as zeros and punched afterwards, which
+    /// takes XFS several times as long.
+    fn writes_units_at_once(&self) -> bool {
+        self.whole_unit_writes && !self.sparse
+    }
+
     /// The length of `file`, for a receiver with such a sender.
     fn guarded_length(
         &self,

@@ -109,9 +109,6 @@ pub(crate) struct Declared {
     pub(crate) size: u64,
     /// The end, inside a unit, that the sender last wrote, once it has.
     pub(crate) written_end: Option<u64>,
-    /// The receiver created the file exclusively, and only the sender's bytes
-    /// went into it.
-    pub(crate) only_new: bool,
 }
 
 impl Declared {
@@ -131,16 +128,7 @@ impl Length {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Hold it alone. What does can put old contents into the file, so it is not
-    /// `only_new` any more.
     pub(crate) fn alone(&self) -> std::sync::RwLockWriteGuard<'_, Declared> {
-        let mut declared = self.alone_for_new();
-        declared.only_new = false;
-        declared
-    }
-
-    /// Hold it alone to write the sender's own bytes.
-    pub(crate) fn alone_for_new(&self) -> std::sync::RwLockWriteGuard<'_, Declared> {
         self.0
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -192,15 +180,9 @@ pub(crate) struct FileWrites {
 }
 
 impl FileWrites {
-    /// Hold a file with this `length`, declared `size` bytes long. `created`
-    /// says that the receiver has just created it exclusively, empty.
-    pub(crate) fn declare(&self, length: Arc<Length>, size: u64, created: bool) {
-        {
-            let mut declared = length.alone();
-            declared.declare(size);
-            // Another file can have the length too, where inode numbers collide.
-            declared.only_new = created && Arc::strong_count(&length) == 1;
-        }
+    /// Hold a file with this `length`, declared `size` bytes long.
+    pub(crate) fn declare(&self, length: Arc<Length>, size: u64) {
+        length.alone().declare(size);
         self.keep(length);
     }
 
@@ -400,7 +382,8 @@ impl CachedFile {
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
         let grown = whole_units.then(|| crate::proto::whole_unit_extents(len, extents));
-        let extents = grown.as_deref().unwrap_or(extents);
+        let sent = extents;
+        let extents = grown.as_deref().unwrap_or(sent);
         // Scan data extents for zero blocks before taking the write gate.
         let planned = if sparse {
             let mut plans = Vec::with_capacity(extents.len());
@@ -429,11 +412,9 @@ impl CachedFile {
         };
         // This request replaces its entire range. On a stage an XFS
         // receiver can clear and allocate all the gaps at once before
-        // writing the data. In-place copies only clear the actual gaps, and so
-        // do whole units: a range cleared again could stay so.
+        // writing the data. In-place copies only clear the actual gaps.
         #[cfg(target_os = "linux")]
         if len != 0
-            && !whole_units
             && clear_staged_range(hole_mode, _inplace, || {
                 crate::fsops::fallocate_at(
                     &self.file,
@@ -444,7 +425,7 @@ impl CachedFile {
             })?
         {
             let mut dirty = 0;
-            for extent in extents {
+            for extent in sent {
                 dirty += extent.data.len() as u64;
                 self.file
                     .write_all_at(&extent.data, offset + u64::from(extent.off))?;
@@ -618,6 +599,11 @@ mod tests {
             .flat_map(|mode| [(mode, false), (mode, true)])
             .flat_map(|(mode, at)| [(mode, at, 4 * UNIT), (mode, at, 4 * UNIT - 5000)])
         {
+            #[cfg(target_os = "linux")]
+            if !in_place && matches!(mode, Some(HoleWrite::AllocateZeros { xfs: true })) {
+                // Such a stage is cleared as a whole first (`clear_staged_range`).
+                continue;
+            }
             let mut holes = extent(0, len);
             holes.data[4096..UNIT + 8192].fill(0);
             holes.data[3 * UNIT..].fill(0);

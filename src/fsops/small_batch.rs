@@ -1486,7 +1486,7 @@ impl FsOps {
             file,
             patch,
             self.sparse,
-            self.whole_unit_writes,
+            self.writes_units_at_once(),
             padding,
             &target.label,
             |_off, _len| {
@@ -1683,7 +1683,7 @@ impl FsOps {
             file,
             patch,
             self.sparse,
-            self.whole_unit_writes,
+            self.writes_units_at_once(),
             0,
             &stage.label,
             |_, _| Ok(()),

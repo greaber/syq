@@ -190,16 +190,6 @@ impl SourceReader<'_> {
     }
 }
 
-/// A range to write into a held file.
-struct HeldRange {
-    off: u64,
-    len: u64,
-    /// Zeros in it become holes.
-    sparse: bool,
-    /// It is what the destination holds elsewhere, not the sender's own bytes.
-    old: bool,
-}
-
 impl FsOps {
     pub fn probe_partial(&mut self, path: &[u8], copy_id: &CopyId) -> Result<Response> {
         let target = self.destination_mutation_target(path)?;
@@ -3280,7 +3270,7 @@ impl FsOps {
             .context("no retained comparison block at this offset and length")?;
         let (_, bytes) = window.blocks.remove(index);
         let sparse = self.sparse || window.sparse;
-        self.write_range_bytes(partial, false, attempt, off, &bytes, sparse, true)
+        self.write_range_bytes(partial, false, attempt, off, &bytes, sparse)
     }
 
     pub(crate) fn begin_source_range(&mut self, _range: std::ops::Range<u64>) {
@@ -3445,7 +3435,7 @@ impl FsOps {
             bail!("test range write failure");
         }
         self.check_payload(data, hash)?;
-        self.write_range_bytes(target, inplace, attempt, off, data, self.sparse, false)
+        self.write_range_bytes(target, inplace, attempt, off, data, self.sparse)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3474,20 +3464,13 @@ impl FsOps {
         );
         self.check_sparse_payload(len, extents, hash)?;
         let sparse = self.sparse;
-        let range = HeldRange {
-            off,
-            len,
-            sparse,
-            old: false,
-        };
-        self.write_held_range(target, inplace, attempt, range, |file, padding, units| {
+        let units = self.writes_units_at_once();
+        self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
             let len = len + padding as u64;
             file.write_sparse_range_at(off, len, extents, sparse, inplace, units)
         })
     }
 
-    /// `old` says that `data` is what the destination holds elsewhere.
-    #[allow(clippy::too_many_arguments)]
     fn write_range_bytes(
         &mut self,
         target: PartialTarget<'_>,
@@ -3496,16 +3479,10 @@ impl FsOps {
         off: u64,
         data: &[u8],
         sparse: bool,
-        old: bool,
     ) -> Result<()> {
         let len = data.len() as u64;
-        let range = HeldRange {
-            off,
-            len,
-            sparse,
-            old,
-        };
-        self.write_held_range(target, inplace, attempt, range, |file, padding, units| {
+        let units = self.writes_units_at_once();
+        self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
             write_padded(data, off, padding, |data, off| {
                 file.write_range_at(data, off, sparse, units)
             })?;
@@ -3518,15 +3495,10 @@ impl FsOps {
         target: PartialTarget<'_>,
         inplace: bool,
         attempt: u32,
-        range: HeldRange,
-        apply: impl Fn(&CachedFile, usize, bool) -> io::Result<u64>,
+        off: u64,
+        len: u64,
+        apply: impl Fn(&CachedFile, usize) -> io::Result<u64>,
     ) -> Result<()> {
-        let HeldRange {
-            off,
-            len,
-            sparse,
-            old,
-        } = range;
         let operation = self.operation.clone();
         let rooted = self.destination_mutation_target(target.path)?;
         if let Some(window) = self.comparison_window.as_mut().filter(|window| {
@@ -3564,15 +3536,10 @@ impl FsOps {
             let whole = off.is_multiple_of(MIN_HASH_BLOCK_BYTES)
                 && len.is_multiple_of(MIN_HASH_BLOCK_BYTES);
             let length = file.length().filter(|_| whole_units_only);
-            if let Some(length) = length.filter(|length| old && length.shared().only_new) {
-                // It is not any more once the writes that count on it are done.
-                drop(length.alone());
-            }
             let (within, mut end) = if whole {
                 (length.map(|length| length.shared()), None)
             } else {
-                // One that is not `only_new` stays so.
-                (None, length.map(|length| length.alone_for_new()))
+                (None, length.map(|length| length.alone()))
             };
             if whole_units_only {
                 let stop = off.checked_add(len);
@@ -3604,14 +3571,7 @@ impl FsOps {
                 "SYQ_TEST_DESTINATION_WRITES",
                 format_args!("write {off} {len}"),
             )?;
-            // With no old bytes in the file, gaps can go one by one, and then the
-            // data. Where holes are punched, that is much faster on XFS.
-            let only_new = match (&within, &end) {
-                (Some(declared), _) => declared.only_new,
-                (_, Some(declared)) => declared.only_new,
-                _ => false,
-            };
-            let result = apply(file, padding, whole_units_only && !(sparse && only_new));
+            let result = apply(file, padding);
             #[cfg(target_os = "linux")]
             let result = result.and_then(|dirty| {
                 if staged_dense {
