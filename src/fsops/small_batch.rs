@@ -806,11 +806,15 @@ impl FsOps {
         expected: &[Option<ContentDigest>],
     ) -> Result<bool> {
         debug_assert_eq!(bytes.len().div_ceil(block as usize), expected.len());
-        if !self.observed_basis_read(file, off, bytes)? {
-            return Ok(false);
-        }
         let len = bytes.len() as u64;
-        if ends_short(len, block) && file.metadata()?.len() != off + len {
+        let held = if ends_short(len, block) {
+            let now = file.metadata()?.len();
+            let read = || self.observed_basis_read(file, off, bytes);
+            self.read_end(file, now, off + len, read)?.unwrap_or(false)
+        } else {
+            self.observed_basis_read(file, off, bytes)?
+        };
+        if !held {
             return Ok(false);
         }
         let _hash = self
@@ -1079,7 +1083,14 @@ impl FsOps {
                 if buffer.len() < len {
                     buffer.resize(len, 0);
                 }
-                if !self.observed_basis_read(&file, off, &mut buffer[..len])? {
+                let mut read = || self.observed_basis_read(&file, off, &mut buffer[..len]);
+                let held = if off + len as u64 == end && ends_short(end, block) {
+                    self.read_end(&file, fingerprint.len, end, read)?
+                        .unwrap_or(false)
+                } else {
+                    read()?
+                };
+                if !held {
                     break 'blocks;
                 }
                 let _hash = self
@@ -1099,9 +1110,6 @@ impl FsOps {
             if let Some(h) = digest {
                 hashes.push(h.finalize());
             }
-        }
-        if ends_short(end, block) && file.metadata()?.len() != end {
-            hashes.truncate((end / block) as usize);
         }
         Ok(ExistingHashes {
             fingerprint: Some(fingerprint),
@@ -1423,6 +1431,11 @@ impl FsOps {
         let writing = self
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
+        let length = self.guarded_length(file)?;
+        let mut declared = length.as_ref().map(|length| length.alone());
+        if let Some(declared) = &mut declared {
+            **declared = patch.len;
+        }
         if self.whole_unit_writes && patch.reuse.last().is_some_and(Option::is_none) {
             // It carries the new end of the file.
             clear_end_in_place(target, file, patch.len)?;
@@ -1704,10 +1717,15 @@ impl FsOps {
             let patch = source.patch;
             let len = reusable_len(source.basis.len, patch.len);
             let target = self.writeback_target(stage);
+            // Another connection that knows the stage's name and updates it
+            // in place waits while it takes old contents.
+            let length = self.guarded_length(&stage.file)?;
+            let taking = || length.as_ref().map(|length| length.alone());
             // Preserve a whole-file offload on NFS. The copy still accounts
             // for writes if it needs the client's buffered path instead.
             let selective = target.is_some_and(|t| t != writeback::Target::Nfs);
             if !check && !selective {
+                let _taking = taking();
                 return Ok(super::basis_copy::seed_stage(
                     &source.old,
                     &stage.file,
@@ -1733,7 +1751,11 @@ impl FsOps {
                     }
                 });
             }
-            if len > 0 && super::basis_copy::try_clone(&source.old, &stage.file, len) {
+            let cloned = len > 0 && {
+                let _taking = taking();
+                super::basis_copy::try_clone(&source.old, &stage.file, len)
+            };
+            if cloned {
                 return if check {
                     self.stage_holds_reused(stage, patch)
                 } else {
@@ -1772,8 +1794,11 @@ impl FsOps {
                 }
                 let start = first as u64 * patch.block;
                 let end = (last as u64 * patch.block).min(len);
-                if start < end && copy.data(start, end, probe).is_err() {
-                    return Ok(false);
+                if start < end {
+                    let _taking = taking();
+                    if copy.data(start, end, probe).is_err() {
+                        return Ok(false);
+                    }
                 }
                 if check {
                     if !self.holds_reused_between(&stage.file, patch, first..last)? {

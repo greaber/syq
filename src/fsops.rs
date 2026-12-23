@@ -89,6 +89,16 @@ fn shorten(file: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Give a stage that may hold older contents another length with `resize`, and
+/// declare it `len` bytes long, while nothing writes it or hashes its end.
+fn resize_stage(file: &File, len: u64, resize: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let length = crate::write_gate::length_of(file, None)?;
+    let mut declared = length.alone();
+    resize()?;
+    *declared = len;
+    Ok(())
+}
+
 /// Before new bytes end at `len`, inside a unit of the existing file at
 /// `target`, which is updated in place and goes on there: clear that unit in one
 /// write, so that it never holds old bytes beside new ones. The rest of the old
@@ -1103,6 +1113,32 @@ impl FsOps {
     /// show the rest of it.
     pub(crate) fn require_whole_unit_writes(&mut self) {
         self.whole_unit_writes = true;
+    }
+
+    /// The length of `file`, for a receiver with such a sender.
+    fn guarded_length(&self, file: &File) -> io::Result<Option<Arc<crate::write_gate::Length>>> {
+        self.whole_unit_writes
+            .then(|| crate::write_gate::length_of(file, None))
+            .transpose()
+    }
+
+    /// What `read` finds in the last bytes of `file`, short of a whole unit,
+    /// which end at `end`. `None` if the file, `len` bytes long when that was
+    /// last read, does not end there: they are the start of what it holds.
+    fn read_end<T>(
+        &self,
+        file: &File,
+        len: u64,
+        end: u64,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let length = self.guarded_length(file)?;
+        let _alone = length.as_ref().map(|length| length.alone());
+        let len = match length {
+            Some(_) => file.metadata()?.len(),
+            None => len,
+        };
+        (len == end).then(read).transpose()
     }
 
     /// Whether a Finalize was answered as one that already published its

@@ -12,21 +12,22 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::OnceLock;
 
-#[cfg(any(target_os = "linux", test))]
 use {
     std::collections::HashMap,
     std::os::unix::fs::MetadataExt,
-    std::sync::{Arc, Mutex, Weak},
+    std::sync::{Arc, Mutex, RwLock, Weak},
 };
 
-#[cfg(any(target_os = "linux", test))]
-struct Registry {
-    gates: HashMap<(u64, u64), Weak<Mutex<()>>>,
+/// One `G` for each file that something uses, by its device and inode.
+struct ByInode<G> {
+    gates: HashMap<(u64, u64), Weak<G>>,
     sweep_at: usize,
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl Registry {
+type Registry = ByInode<Mutex<()>>;
+
+impl<G: Default> ByInode<G> {
     fn new() -> Self {
         Self {
             gates: HashMap::new(),
@@ -34,7 +35,7 @@ impl Registry {
         }
     }
 
-    fn gate(&mut self, key: (u64, u64)) -> Arc<Mutex<()>> {
+    fn gate(&mut self, key: (u64, u64)) -> Arc<G> {
         if self.gates.len() > self.sweep_at {
             self.gates.retain(|_, gate| gate.strong_count() != 0);
             // Leave room above live entries so a busy registry does not rescan
@@ -45,7 +46,7 @@ impl Registry {
             .get(&key)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| {
-                let gate = Arc::new(Mutex::new(()));
+                let gate = Arc::new(G::default());
                 self.gates.insert(key, Arc::downgrade(&gate));
                 gate
             })
@@ -94,36 +95,67 @@ fn profile_serializes_writes(_file: &File) -> bool {
 /// All descriptors of a held output share this token, even across connections.
 pub(crate) type InUse = std::sync::Arc<FileWrites>;
 
+/// The size declared for a file now, whoever declared it: one for each inode,
+/// whatever name, copy ID or connection led to it. A restricted receiver keeps
+/// old contents and its sender's apart with it, in units of
+/// `proto::MIN_HASH_BLOCK_BYTES`. What writes whole units of the file shares it,
+/// and stays within the size. What changes the file's length, or writes or
+/// hashes its last bytes, short of a whole unit, holds it alone.
+#[derive(Debug, Default)]
+pub(crate) struct Length(RwLock<u64>);
+
+impl Length {
+    pub(crate) fn shared(&self) -> std::sync::RwLockReadGuard<'_, u64> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn alone(&self) -> std::sync::RwLockWriteGuard<'_, u64> {
+        self.0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The length of `file`, whose metadata is `known` if that was read already.
+pub(crate) fn length_of(file: &File, known: Option<&std::fs::Metadata>) -> io::Result<Arc<Length>> {
+    static LENGTHS: OnceLock<Mutex<ByInode<Length>>> = OnceLock::new();
+    let key = match known {
+        Some(known) => (known.dev(), known.ino()),
+        None => file.metadata().map(|now| (now.dev(), now.ino()))?,
+    };
+    Ok(LENGTHS
+        .get_or_init(|| Mutex::new(ByInode::new()))
+        .lock()
+        .unwrap()
+        .gate(key))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct FileWrites {
-    /// The size declared for the file now, whichever connection declared it.
-    /// For a restricted receiver, writes of whole units
-    /// (`proto::MIN_HASH_BLOCK_BYTES`) share it. Whoever gives the file
-    /// another length, or writes or hashes its last bytes, short of a whole
-    /// unit, holds it alone, so that no older contents get there meanwhile.
-    end: std::sync::RwLock<u64>,
+    /// The held file's length, which stays the one others find by its inode
+    /// for as long as any connection caches the file.
+    length: OnceLock<Arc<Length>>,
     #[cfg(target_os = "macos")]
     growth: OnceLock<Box<crate::sparse::Growth>>,
 }
 
 impl FileWrites {
-    /// Declare the file `size` bytes long.
-    pub(crate) fn declare(&self, size: u64) {
-        *self.end() = size;
+    /// Hold a file with this `length`, declared `size` bytes long.
+    pub(crate) fn declare(&self, length: Arc<Length>, size: u64) {
+        *length.alone() = size;
+        let _ = self.length.set(length);
     }
 
-    /// The declared size, held alone.
-    pub(crate) fn end(&self) -> std::sync::RwLockWriteGuard<'_, u64> {
-        self.end
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub(crate) fn redeclare_length(&self, size: u64) {
+        if let Some(length) = self.length() {
+            *length.alone() = size;
+        }
     }
 
-    /// The declared size, shared with others that write whole units.
-    pub(crate) fn within(&self) -> std::sync::RwLockReadGuard<'_, u64> {
-        self.end
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub(crate) fn length(&self) -> Option<&Length> {
+        self.length.get().map(Arc::as_ref)
     }
 }
 
@@ -194,9 +226,9 @@ impl CachedFile {
         self.declared
     }
 
-    /// What the connections of a copy share about a held file.
-    pub(crate) fn writes(&self) -> Option<&InUse> {
-        self._in_use.as_ref()
+    /// The length of a held file.
+    pub(crate) fn length(&self) -> Option<&Length> {
+        self._in_use.as_ref().and_then(|in_use| in_use.length())
     }
 
     pub(crate) fn file(&self) -> &File {

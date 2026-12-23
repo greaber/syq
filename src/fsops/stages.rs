@@ -296,7 +296,6 @@ pub(super) fn hold(
         opened,
         created,
         declared,
-        None,
         |registry| registry.running(scope),
     )?;
     held.ok_or_else(|| io::Error::other("the copy has ended"))
@@ -321,7 +320,6 @@ pub(super) fn hold_interrupted(
         Some(opened),
         true,
         declared,
-        None,
         |r| {
             r.running(key.scope)
                 && !r.held.contains_key(key)
@@ -331,10 +329,7 @@ pub(super) fn hold_interrupted(
     );
 }
 
-/// `hold`, if `allowed` says so with the registry locked. `in_use` is what
-/// connections that still cache the file share, if it was held before. A file
-/// that is held already keeps its own.
-#[allow(clippy::too_many_arguments)]
+/// `hold`, if `allowed` says so with the registry locked.
 fn hold_if(
     key: Key,
     relative: &RelativePath,
@@ -342,22 +337,14 @@ fn hold_if(
     opened: Option<fs::Metadata>,
     created: bool,
     declared: u64,
-    in_use: Option<crate::write_gate::InUse>,
     allowed: impl FnOnce(&Registry) -> bool,
 ) -> io::Result<Option<crate::write_gate::InUse>> {
     let file = file.try_clone()?;
-    let identity = |file: &File| file.metadata().map(|m| (m.dev(), m.ino()));
-    let earlier = {
-        let registry = registry();
-        let held = registry.held.get(&key);
-        held.map(|held| Ok::<_, io::Error>((held.file.try_clone()?, held.in_use.clone())))
-            .transpose()?
-    };
-    let in_use = match earlier {
-        Some((held, in_use)) if identity(&held)? == identity(&file)? => in_use,
-        _ => in_use.unwrap_or_default(),
-    };
-    in_use.declare(declared);
+    let in_use = crate::write_gate::InUse::default();
+    in_use.declare(
+        crate::write_gate::length_of(&file, opened.as_ref())?,
+        declared,
+    );
     let mut released = Vec::new();
     {
         let mut registry = registry();
@@ -419,27 +406,8 @@ pub(super) fn declare(target: For<'_>, declared: u64) {
         held.in_use.clone()
     });
     if let Some(in_use) = in_use {
-        in_use.declare(declared);
+        in_use.redeclare_length(declared);
     }
-}
-
-/// Give the file held for `target` another length with `resize`, while no
-/// connection writes it or hashes its end, and declare it `size` bytes long.
-pub(super) fn resize(
-    target: For<'_>,
-    size: u64,
-    resize: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    let in_use = registry()
-        .held
-        .get(&target.key())
-        .map(|held| held.in_use.clone());
-    let mut end = in_use.as_ref().map(|in_use| in_use.end());
-    resize()?;
-    if let Some(end) = &mut end {
-        **end = size;
-    }
-    Ok(())
 }
 
 /// Whether a file is held for `target` at `relative`.
@@ -458,7 +426,7 @@ pub(super) fn take(target: For<'_>) -> Option<Held> {
 /// A running Finalize of a held file. A Finalize for the same file waits
 /// until this is dropped, so a retry sent after its connection dropped sees
 /// what the first one did: the file published, or held again.
-pub(super) struct Finalizing(Key, crate::write_gate::InUse);
+pub(super) struct Finalizing(Key);
 
 impl Finalizing {
     /// The Finalize published the file, as `identity`: remember that as one
@@ -510,7 +478,6 @@ impl Finalizing {
             opened,
             created,
             declared,
-            Some(self.1.clone()),
             |registry| registry.finalizing.get(key) == Some(&false),
         )
         .map(drop)
@@ -551,8 +518,7 @@ pub(super) fn finalize(target: For<'_>) -> Option<Found> {
             .map(|&(_, identity)| Found::Published(identity));
     };
     registry.finalizing.insert(key.clone(), false);
-    let in_use = held.in_use.clone();
-    Some(Found::Held(Box::new(held), Finalizing(key, in_use)))
+    Some(Found::Held(Box::new(held), Finalizing(key)))
 }
 
 /// Let go of every file held for the copy `scope`, and forget those it
