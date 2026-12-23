@@ -1487,3 +1487,71 @@ fn a_listing_shows_where_to_look_next_time() {
     assert_eq!(places(many(PAGE), "").unwrap().1.len(), PAGE);
     assert_eq!(places(many(PAGE + 1), ""), None);
 }
+
+/// Nothing is known, but that there are probably several directories.
+#[tokio::test(start_paused = true)]
+async fn a_listing_ahead_is_complete_or_leaves_the_first_page() {
+    let mut complete = 0;
+    for order in ORDERS {
+        for (name, keys) in trees() {
+            for concurrency in [4, 32] {
+                let case = format!("{name} {order:?} {concurrency}");
+                let store = Fake::new(keys.clone(), order);
+                let mut listed = Vec::new();
+                let mut emit = |entry: Entry| {
+                    listed.push(entry.key);
+                    Ok(())
+                };
+                let page = list_ahead(&store, "", concurrency, &mut emit).await;
+                match page.unwrap() {
+                    None => {
+                        complete += 1;
+                        exact(listed, &keys, &case);
+                    }
+                    Some(page) => {
+                        assert!(listed.is_empty(), "{case}");
+                        let first = read(&store, "", false, None).await.unwrap();
+                        assert_eq!(page.entries.len(), first.entries.len(), "{case}");
+                        assert_eq!(page.next, first.next, "{case}");
+                    }
+                }
+                assert!(store.peak.get() <= concurrency, "{case}");
+            }
+        }
+    }
+    assert!(complete >= 10, "{complete}");
+
+    // The directories' own first pages follow the page that names them.
+    let keys: Vec<_> = (0..8)
+        .flat_map(|d| (0..250).map(move |k| format!("d{d}/k{k:03}")))
+        .collect();
+    let store = Fake::new(keys.clone(), Order::R2);
+    let started = tokio::time::Instant::now();
+    let mut count = 0;
+    let mut emit = |_| {
+        count += 1;
+        Ok(())
+    };
+    assert!(list_ahead(&store, "", 32, &mut emit)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!((count, started.elapsed().as_millis()), (keys.len(), 2));
+    // So does one whose directories are not all on the page that names them.
+    let mut store = Fake::new(keys.clone(), Order::R2);
+    store.rewrite = Some(Box::new(|_, page| {
+        page.prefixes.retain(|name| name != "d0/")
+    }));
+    let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;
+    assert_eq!(page.unwrap().unwrap().entries.len(), PAGE);
+    // Where its own requests fail, the first page is still good.
+    let mut store = Fake::new(tree(4, 500), Order::R2);
+    store.only = Some(String::new());
+    let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;
+    assert_eq!(page.unwrap().unwrap().entries.len(), PAGE);
+    // A few keys are on the page that comes with it.
+    let store = Fake::new(keys[..400].iter().cloned(), Order::R2);
+    let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;
+    assert_eq!(page.unwrap().unwrap().entries.len(), 400);
+    assert!(store.calls.borrow().len() <= 4);
+}

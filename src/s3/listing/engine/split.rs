@@ -571,6 +571,16 @@ impl<S: Store> Store for Decided<'_, S> {
     }
 }
 
+/// Groups of directories, and the first page of each.
+type Groups = (Vec<(String, Vec<String>)>, Vec<Page>);
+
+async fn first_pages(store: &impl Store, groups: &[(String, Vec<String>)]) -> Result<Vec<Page>> {
+    let pages = groups
+        .iter()
+        .map(|(prefix, _)| read(store, prefix, false, None));
+    futures_util::future::try_join_all(pages).await
+}
+
 /// List everything under the prefix of `plan`, without finding its directories
 /// first: ask for the delimiter page of each level and the first page of each
 /// group of directories at the same time. It fails when these do not show
@@ -595,17 +605,99 @@ pub(in crate::s3) async fn list_expected(
         groups,
         most,
     } = plan;
-    let last = names_of.last().context("no prefix")?;
     let levels = try_join_all(names_of.iter().map(async |level| {
         let page = probe(store, level).await?;
         page.context("no whole delimiter page")
     }));
-    let pages = groups
-        .iter()
-        .map(|(prefix, _)| read(store, prefix, false, None));
-    let pages = try_join_all(pages);
-    let (levels, pages) = try_join(levels, pages).await?;
-    let bottom = &levels[levels.len() - 1];
+    let (levels, pages) = try_join(levels, first_pages(store, &groups)).await?;
+    let names = names_of.iter().map(String::as_str);
+    let levels = names.zip(levels).collect();
+    list_rest(store, levels, (groups, pages), most, concurrency, emit).await
+}
+
+/// Whether [`list_ahead`] is of use. Where keys come in byte order, the
+/// ordinary listing divides large directories better, and which are large only
+/// shows afterwards.
+pub(in crate::s3) fn goes_ahead(store: &impl Store, concurrency: usize) -> bool {
+    concurrency > 3 && !store.slash_only() && !store.divides()
+}
+
+/// List everything under `prefix`, which probably holds several directories,
+/// in fewer rounds than an ordinary listing, but with more requests: ask what
+/// is in it beside its first page, and then for each directory's first page.
+/// Where that is of no use, emits nothing and returns the first page, for an
+/// ordinary listing to go on from.
+pub(in crate::s3) async fn list_ahead(
+    store: &impl Store,
+    prefix: &str,
+    concurrency: usize,
+    emit: &mut impl FnMut(Entry) -> Result<()>,
+) -> Result<Option<Page>> {
+    use futures_util::future::{select, Either};
+    use std::pin::pin;
+    let most = concurrency.min(LISTINGS).saturating_sub(2);
+    let store = &Decided(store);
+    let apart = async {
+        let level = probe(store, prefix).await?;
+        let Some(level) = level.filter(|level| level.prefixes.len() > 1) else {
+            return anyhow::Ok(None);
+        };
+        let mut names = level.prefixes.clone();
+        names.sort_unstable();
+        names.dedup();
+        let none = vec![false; names.len()];
+        let target = most.min(LISTINGS / 2);
+        let Some(groups) = group(&names, &none, prefix.len(), target, most) else {
+            return Ok(None);
+        };
+        let pages = first_pages(store, &groups).await?;
+        Ok(Some((level, (groups, pages))))
+    };
+    let whole = read(store, prefix, false, None);
+    let (level, groups) = match select(pin!(whole), pin!(apart)).await {
+        // The one page may be all there is.
+        Either::Left((page, apart)) => match page? {
+            page if page.next.is_none() => return Ok(Some(page)),
+            // A shortcut that fails is no reason for the copy to.
+            page => match apart.await {
+                // What it shows was written, or removed, since if the page
+                // that names the directories differs.
+                Ok(Some((level, groups))) if agrees(prefix, &page.entries, &level) => {
+                    (level, groups)
+                }
+                _ => return Ok(Some(page)),
+            },
+        },
+        Either::Right((found, whole)) => match found {
+            Ok(Some(found)) => found,
+            _ => return whole.await.map(Some),
+        },
+    };
+    list_rest(
+        store,
+        vec![(prefix, level)],
+        groups,
+        most,
+        concurrency,
+        emit,
+    )
+    .await?;
+    Ok(None)
+}
+
+/// Emit what the delimiter pages of `levels`, each the only directory in the
+/// one before, and the first pages of groups of directories in the last show,
+/// and list the rest. Up to `most` listings can start at once.
+async fn list_rest(
+    store: &impl Store,
+    levels: Vec<(&str, Page)>,
+    (groups, pages): Groups,
+    most: usize,
+    concurrency: usize,
+    emit: &mut impl FnMut(Entry) -> Result<()>,
+) -> Result<()> {
+    let ((last, bottom), above) = levels.split_last().context("no level")?;
+    let last = *last;
     ensure!(
         agrees(last, pages.iter().flat_map(|page| &page.entries), bottom),
         "the delimiter page leaves something out"
@@ -613,18 +705,16 @@ pub(in crate::s3) async fn list_expected(
     let mut names = bottom.prefixes.clone();
     names.sort_unstable();
     names.dedup();
-    let above = &levels[..levels.len() - 1];
     // A level is in the one above exactly if there is something in it.
-    for (at, level) in above.iter().enumerate() {
-        let (name, below) = (&names_of[at + 1], &levels[at + 1]);
+    for ((_, level), (name, below)) in levels.iter().zip(&levels[1..]) {
         let empty = below.entries.is_empty() && below.prefixes.is_empty();
         ensure!(
-            level.prefixes.contains(name) != empty,
+            level.prefixes.iter().any(|child| child == name) != empty,
             "two levels disagree"
         );
     }
-    let beside = above.iter().flat_map(|level| &level.prefixes);
-    let beside = beside.filter(|child| !names_of.contains(child));
+    let beside = above.iter().flat_map(|(_, page)| &page.prefixes);
+    let beside = beside.filter(|child| levels.iter().all(|(level, _)| level != child));
     let beside: BTreeSet<_> = beside.cloned().collect();
     ensure!(beside.len() <= most, "too many others above");
     // Whether a listing already sent covers a directory.
@@ -653,9 +743,10 @@ pub(in crate::s3) async fn list_expected(
     }
     let others = group(&names, &covered, last.len(), most, most).context("too many others")?;
 
+    let start = last.len();
     let mut lister = Lister::new(None, None, true, concurrency, emit);
     lister.awaited = Some(names.into_iter().chain(beside.iter().cloned()).collect());
-    for level in levels {
+    for (_, level) in levels {
         lister.keys += level.entries.len();
         lister.report(level.entries)?;
     }
@@ -663,7 +754,7 @@ pub(in crate::s3) async fn list_expected(
         let first = true;
         lister.done(Done::Flat { node, first, page }, 0, false)?;
     }
-    lister.start(others, last.len());
+    lister.start(others, start);
     let beside = beside.into_iter().map(|child| (child, Vec::new()));
     lister.start(beside.collect(), 0);
     let lister = drain(store, lister, concurrency).await?;

@@ -298,29 +298,48 @@ with one HEAD request for the bucket itself.
   change to succeed. Changing an existing object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
-- **Unchanged files:** Syq remembers the objects a copy uploaded, downloaded
-  or checked. When you repeat the copy on the same machine, it finds
-  unchanged files from the bucket listing, without a request for each. It
-  still checks an object that the listing shows was replaced, and any it
-  doesn't remember. With `--copy-metadata`, the first repeat after an upload
-  checks every object once.
+- **Unchanged files:** A file whose size and time match those of its object
+  counts as unchanged. If only the times differ, syq compares the contents. If
+  they are the same, it leaves the file and the object as they are, with their
+  times; add `--copy-metadata=mtime` to make these match. Otherwise it copies
+  the file again.
+
+  To compare, syq uses the hash it stored with the object, or else a checksum
+  or MD5 that the service reports. With `--auth-from`, only the stored hash
+  counts. If there is none of these, it copies the file again. That is so for
+  objects uploaded in parts without a stored hash, unless the service reports a
+  checksum, and with some kinds of encryption. Large files that syq uploads
+  usually have no [stored hash](integrity-checking.md).
+
+  Comparing takes reading the file. On the same machine, syq reads a large file
+  again only after it changed. Elsewhere, such as in a new container, each copy
+  reads it. To avoid that, copy once with `--copy-metadata=mtime`: after that,
+  the times match.
+
+  Syq doesn't need a request for each file to find this out. It goes by the
+  bucket listing, and by what earlier copies on the same machine found. This
+  changes how long a copy takes, not what it does. There is one exception: if
+  syq hasn't seen an object before, it takes a symlink's object for a file's if
+  the target ends in a line break and the file has the same contents. Copies
+  with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
+  `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
+  look at each object. So does the first repeat after an upload with
+  `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. It
   sends up to one LIST request for each 250 objects, or two where the
   directories' names have little in common, instead of one for each 1,000.
+  The first repeat of a download on another machine can send up to 30 more.
 
-  Since it goes by the listing, it doesn't notice an object that someone else
-  replaces after syq has listed it, or that the listing doesn't show as
-  replaced yet; the next copy does. If someone else stores the same contents
-  with other metadata within seconds of syq's own upload, later copies can
-  miss that too. A repeated copy doesn't report an object that you may no
-  longer read, and replaces it if your file changed. `--compare hash`,
-  `--integrity-checking`, `--copy-if`, `--only-existing`, any `--if-exists`
-  other than `update`, `syq mv`, `--auth-from` and copies between buckets
-  don't use what syq remembers. To make one copy check every object, delete
-  `~/.cache/syq/s3-seen/`, which holds 96 bytes per object and the names of
-  some directories.
+  Since it goes by the listing, a repeated copy doesn't notice an object that
+  someone else replaces after syq has listed it, or that the listing doesn't
+  show as replaced yet; the next copy does. If someone else stores the same
+  contents with other metadata within seconds of syq's own upload, later
+  copies can miss that too. A repeated copy doesn't report an object that you
+  may no longer read, and replaces it if your file changed. What syq remembers
+  is in `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names
+  of some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.
