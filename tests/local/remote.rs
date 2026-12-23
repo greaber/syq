@@ -7726,6 +7726,19 @@ fn a_preview_looks_named_directories_up_together() {
         fs::remove_file(t.path("dst/d05/sub/deep/file")).unwrap();
         fs::remove_dir_all(t.path("dst/d11/sub")).unwrap();
         fs::remove_dir_all(t.path("dst/d30")).unwrap();
+        for name in &names {
+            for path in [
+                format!("{name}/sub/deep"),
+                format!("{name}/sub"),
+                name.clone(),
+            ] {
+                for side in ["src", "dst"].map(|side| t.path(&format!("{side}/{path}"))) {
+                    if side.exists() {
+                        set_mtime(&side, 1_600_000_000);
+                    }
+                }
+            }
+        }
         let closed = t.path("dst/d20/sub");
         if denied {
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
@@ -7743,7 +7756,7 @@ fn a_preview_looks_named_directories_up_together() {
         let listed: Vec<_> = String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| line.split_once(' ').map(|(_, path)| path.to_owned()))
-            .filter(|path| path.starts_with('d'))
+            .filter(|path| path.contains('/'))
             .collect();
         let new = [
             "d05/sub/deep/file",
