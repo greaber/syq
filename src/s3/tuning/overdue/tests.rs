@@ -319,10 +319,8 @@ async fn requests_stay_when_the_path_slows_down_for_all() {
             request.attempt.succeeded();
         }
         copy.run(0.5).await;
-        // Three have much more left than the others. If they are the last ones, a
-        // download may try an idle connection.
-        let unsent = if upload { 0 } else { 100 };
-        copy.left.store((7 * 40 + 3 * 100 + unsent) * MIB, Relaxed);
+        // Three have much more left than the others.
+        copy.left.store((7 * 40 + 3 * 100) * MIB, Relaxed);
         for (i, request) in copy.requests.iter_mut().enumerate() {
             request.speed = (5 + i as u64 % 2) * MIB;
         }
@@ -650,45 +648,48 @@ async fn the_limit_does_not_grow_if_the_last_requests_soon_have_a_slot() {
     }
 }
 
-/// A copy whose last request has just been sent, `answer` seconds after the
-/// others ended at 40 MiB per second.
+/// A copy whose last request has not moved anything yet, when the others have
+/// ended at 40 MiB per second. All were answered after `answer` seconds.
 async fn last(upload: bool, answer: f64) -> Fixture {
     let mut copy = Fixture::new(16, 16 * 8 * MIB);
     copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
-    for _ in 0..15 {
-        copy.send(upload, 8 * MIB, 40 * MIB).await;
+    let mut permits = Vec::new();
+    for _ in 0..16 {
+        permits.push(copy.budget.acquire().await);
+    }
+    tokio::time::sleep(Duration::from_secs_f64(answer)).await;
+    for (i, permit) in permits.into_iter().enumerate() {
+        let attempt = permit.attempt(upload, 8 * MIB, 0);
+        copy.requests.push(Request {
+            permit,
+            attempt,
+            speed: if i < 15 { 40 * MIB } else { 0 },
+        });
     }
     copy.run(0.2).await;
-    let permit = copy.budget.acquire().await;
-    for request in copy.requests.drain(..) {
+    for request in copy.requests.drain(..15) {
         request.attempt.succeeded();
     }
     copy.left.store(8 * MIB, Relaxed);
-    tokio::time::sleep(Duration::from_secs_f64(answer)).await;
-    let attempt = permit.attempt(upload, 8 * MIB, 0);
-    copy.requests.push(Request {
-        permit,
-        attempt,
-        speed: 0,
-    });
     copy
 }
 
 /// The last request of a copy crawls, while the connections of the others have
-/// nothing to do. It does not take long to see that it had better go on there. An
-/// upload would have to start over.
+/// nothing to do. It does not take long to see that it had better go on there,
+/// unless no slot is free. An upload would have to start over.
 #[tokio::test(start_paused = true)]
 async fn the_last_slow_download_moves_to_an_idle_connection() {
-    for (upload, overdue) in [(false, vec![0]), (true, vec![])] {
+    for (upload, limit, overdue) in [(false, 2, vec![0]), (false, 1, vec![]), (true, 2, vec![])] {
         let mut copy = last(upload, 0.0).await;
+        copy.budget.state.lock().unwrap().limit = limit;
         copy.requests[0].speed = 4 * MIB;
         copy.run(0.15).await;
-        assert_eq!(copy.overdue(), overdue, "{upload}");
+        assert_eq!(copy.overdue(), overdue, "{upload} {limit}");
     }
 }
 
-/// Another connection would have to wait for the answer again. The first request
-/// for a file has been answered before anything follows it.
+/// It would have to wait for the answer again. The first request for a file has
+/// been answered before anything follows it.
 #[tokio::test(start_paused = true)]
 async fn the_last_download_stays_if_the_service_answers_slowly() {
     for (answer, overdue) in [(0.0, vec![0]), (0.4, vec![])] {

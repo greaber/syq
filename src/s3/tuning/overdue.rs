@@ -60,11 +60,9 @@ const FASTER: f64 = 2.0;
 const LOSES: f64 = 0.25;
 /// What uploads may send twice, as a share of what has been sent.
 const TWICE: u64 = 8;
-/// Once a copy has sent all its requests, a download that goes again takes a
-/// connection that is idle and up to speed, on a path that has room. The old one
-/// is judged by what it moved in so many round trips and seconds, unless it moved
-/// this much more in the second half of them, as a new connection does until it
-/// is up to speed.
+/// At the end of a copy, a download is judged by what it moved in so many round
+/// trips and seconds. If it moved this much more in the second half of them, its
+/// connection is still coming up to speed.
 const LAST_ROUNDS: f64 = 3.0;
 const LAST: f64 = 0.1;
 const GAINS: f64 = 1.5;
@@ -79,9 +77,11 @@ pub(super) struct Overdue {
     watched: bool,
     /// What all attempts have moved that have ended.
     moved: u64,
-    /// The bytes of the requests that succeeded, and the speeds of the last.
+    /// The bytes of the requests that succeeded, and the speeds of the last. Then
+    /// the seconds until the service answered them.
     done: u64,
     speeds: VecDeque<f64>,
+    waits: VecDeque<f64>,
     /// The bytes that uploads sent in vain.
     vain: u64,
     /// What all requests together had moved of late, by the seconds since
@@ -115,9 +115,17 @@ struct Pace {
     best: f64,
     /// The speed of a usual request.
     usual: f64,
-    /// The speed that those reached that finished last, once all have been sent
-    /// and some connections have nothing to do.
-    ending: Option<f64>,
+}
+impl Pace {
+    fn mark(self, took: f64, bytes: u64) -> Mark {
+        let (now, total) = (self.now, self.total);
+        Mark {
+            took,
+            bytes,
+            now,
+            total,
+        }
+    }
 }
 
 /// What a request and all of them together had moved at some time, which a
@@ -145,8 +153,8 @@ impl Trail {
         }
         Some(trail[0]).filter(|then| then.took + span <= mark.took)
     }
-    /// The last mark that is at least half of `span` before `mark`, unless it is
-    /// the one that `back` finds.
+    /// The last mark at least half of `span` before `mark`, unless it is the one
+    /// that `back` finds.
     fn half(&self, mark: Mark, span: f64) -> Option<Mark> {
         let half = |then: &&Mark| then.took + span / 2.0 <= mark.took;
         self.0.iter().skip(1).rev().find(half).copied()
@@ -214,32 +222,18 @@ impl Moving {
     /// request had better go again.
     fn outlasts(&self, now: Instant, pace: Pace) -> Option<f64> {
         let moved = &mut *self.progress();
-        let took = moved.took(now)?;
-        let (wait, usual, least) = match pace.ending {
-            Some(speed) => {
-                // The service will take about as long to answer as it did before.
-                let wait = moved.began?.saturating_duration_since(self.sent);
-                let least = (LAST_ROUNDS * pace.round).max(LAST);
-                (wait.as_secs_f64(), speed, least)
-            }
-            None if took < RAMP * pace.round => return None,
-            None => (CONNECT * pace.round, pace.usual, pace.span),
-        };
+        let took = moved.took(now);
+        let took = took.filter(|took| *took >= RAMP * pace.round)?;
         let rest = self.size.saturating_sub(self.done + moved.bytes);
         let again = if self.upload { self.size } else { rest };
-        let next = wait + again as f64 / usual;
+        let next = CONNECT * pace.round + again as f64 / pace.usual;
         // Each attempt counts for as long as those before it took. The more of
         // them were slow, the less likely are their connections to blame.
-        let mut span = least.max(next / 4.0).max(self.spent);
+        let mut span = pace.span.max(next / 4.0).max(self.spent);
         if self.upload {
             span = span.max(STEPS / pace.usual);
         }
-        let mark = Mark {
-            took,
-            bytes: moved.bytes,
-            now: pace.now,
-            total: pace.total,
-        };
+        let mark = pace.mark(took, moved.bytes);
         let first = *moved.first.get_or_insert(mark);
         let then = moved.trail.back(mark, span)?;
         if rest == 0 || moved.again || pace.rate == 0.0 {
@@ -253,21 +247,9 @@ impl Moving {
         } else {
             pace.rate
         };
+        let end = pace.left / rate;
         let since = |then: Mark| (moved.bytes - then.bytes) as f64 / (took - then.took);
         let mut speed = since(then);
-        let (end, ramp) = if pace.ending.is_some() {
-            // One that still gains speed quickly may stay. The last ones do not
-            // wait for each other.
-            if moved.trail.half(mark, span).is_some_and(|half| {
-                let before = (half.bytes - then.bytes) as f64 / (half.took - then.took);
-                since(half) > GAINS * before
-            }) {
-                return None;
-            }
-            (0.0, 0.0)
-        } else {
-            (pace.left / rate, RAMP * pace.round)
-        };
         if self.upload && !pace.busy {
             // The few that are left do not tell how fast the path is by now. If
             // it got slower, an upload would lose much, unless it was slow all
@@ -278,8 +260,32 @@ impl Moving {
         if self.upload && self.spent + took > LOSES * left {
             return None;
         }
-        (left > OUTLASTS * end + ramp && left > FASTER * next + 0.05).then_some(left)
+        (left > OUTLASTS * end + RAMP * pace.round && left > FASTER * next + 0.05).then_some(left)
     }
+    /// The same for a download once all requests have been sent and most
+    /// connections have nothing to do. It could go on on one of those, which is up
+    /// to speed. A usual request needs `wait` seconds to be answered, and then moves
+    /// `speed` bytes per second.
+    fn crawls(&self, now: Instant, pace: Pace, (wait, speed): (f64, f64)) -> Option<f64> {
+        let moved = &mut *self.progress();
+        let mark = pace.mark(moved.took(now)?, moved.bytes);
+        let rest = self.size.saturating_sub(self.done + moved.bytes) as f64;
+        let next = wait + rest / speed;
+        let least = LAST.max(LAST_ROUNDS * pace.round);
+        let span = least.max(next / 4.0).max(self.spent);
+        let then = moved.trail.back(mark, span)?;
+        let between = |a: Mark, b: Mark| (b.bytes - a.bytes) as f64 / (b.took - a.took);
+        let half = moved.trail.half(mark, span);
+        let gains = half.is_some_and(|half| between(half, mark) > GAINS * between(then, half));
+        let left = rest / between(then, mark).max(1.0);
+        (!moved.again && !gains && left > FASTER * next + 0.05).then_some(left)
+    }
+}
+/// The one in the middle, if there are enough.
+fn median(of: &VecDeque<f64>) -> Option<f64> {
+    let mut of: Vec<f64> = of.iter().copied().collect();
+    of.sort_unstable_by(f64::total_cmp);
+    of.get(of.len() / 2).copied().filter(|_| of.len() >= 4)
 }
 
 impl Overdue {
@@ -297,16 +303,23 @@ impl Overdue {
         self.moved += moving.progress().bytes;
         if let Some(speed) = speed {
             self.done += moving.size;
-            if self.speeds.len() == 32 {
-                self.speeds.pop_front();
+            let began = moving.progress().began;
+            let wait = began.map_or(Duration::ZERO, |began| began - moving.sent);
+            for (all, last) in [
+                (&mut self.speeds, speed),
+                (&mut self.waits, wait.as_secs_f64()),
+            ] {
+                if all.len() == 32 {
+                    all.pop_front();
+                }
+                all.push_back(last);
             }
-            self.speeds.push_back(speed);
         }
     }
     /// Have requests go again that hold the copy up, which has `left` bytes to
-    /// move, all those of the requests in flight included. `full` if hardly any
-    /// slot is free.
-    fn look(&mut self, at: Instant, round: f64, left: u64, full: bool) {
+    /// move, all those of the requests in flight included. `slots` are those in
+    /// use and all.
+    fn look(&mut self, at: Instant, round: f64, left: u64, (active, limit): (usize, usize)) {
         let began = *self.began.get_or_insert(at);
         let now = at.saturating_duration_since(began).as_secs_f64();
         let flight = self.moving.len();
@@ -322,6 +335,7 @@ impl Overdue {
         // The last few requests do not fill the path, least of all those that
         // are overdue. What is left may include files that will be skipped.
         self.busiest = self.busiest.max(flight);
+        let full = active + limit / 8 >= limit;
         let busy = full && left > flying || 2 * flight >= self.busiest;
         let mark = Mark {
             took: now,
@@ -343,15 +357,12 @@ impl Overdue {
             // Nothing is known yet. Follow each request all the same.
             self.share = f64::INFINITY;
         }
-        let mut speeds: Vec<f64> = self.speeds.iter().copied().collect();
-        speeds.sort_unstable_by(f64::total_cmp);
-        let median = speeds.get(speeds.len() / 2).filter(|_| speeds.len() >= 4);
+        let speed = median(&self.speeds);
         // Those that finished before a slowdown were faster than any is now.
-        let usual = median.map_or(self.share, |median| median.min(self.share));
-        let idle = self.busiest - flight;
-        let uploads = self.moving.iter().any(|moving| moving.upload);
-        let ending = median.filter(|_| left <= flying && idle > 0 && !uploads);
-        let ending = ending.copied();
+        let usual = speed.map_or(self.share, |speed| speed.min(self.share));
+        // While many are left, it may be the path that is slow.
+        let ending = left <= flying && !busy && active + flight <= limit;
+        let last = median(&self.waits).zip(speed).filter(|_| ending);
         let left = left.saturating_sub(there) as f64;
         self.end = if self.rate > 0.0 {
             left / self.rate
@@ -368,19 +379,21 @@ impl Overdue {
             rate: self.rate,
             best: self.best,
             usual: usual.max(1.0),
-            ending,
         };
         let mut overdue: Vec<_> = self
             .moving
             .iter()
-            .filter_map(|moving| Some((moving.outlasts(at, pace)?, moving.clone())))
+            .filter_map(|moving| {
+                let left = match last {
+                    Some(usual) if !moving.upload => moving.crawls(at, pace, usual),
+                    _ => moving.outlasts(at, pace),
+                };
+                Some((left?, moving.clone()))
+            })
             .collect();
         overdue.sort_by(|a, b| b.0.total_cmp(&a.0));
         // A few at a time, since the others gain from each.
         let mut few = 1 + flight / 8;
-        if ending.is_some() {
-            few = few.min(idle);
-        }
         for (left, moving) in &overdue {
             if few > 0 && self.send_again(moving, *left) {
                 few -= 1;
@@ -451,18 +464,22 @@ impl Budget {
         };
         let sizes: u64 = overdue.moving.iter().map(|moving| moving.size).sum();
         let unsent = (job.left)().saturating_sub(sizes);
-        let unsent = unsent.div_ceil((sizes / flight as u64).max(1)) as usize;
-        // When the last of them gets a slot.
-        let wait = match unsent.saturating_sub(limit.saturating_sub(active)) {
-            0 => Duration::ZERO,
-            last if last <= flight => {
-                let age = |moving: &Arc<Moving>| now.saturating_duration_since(moving.sent);
-                let mut ages: Vec<_> = overdue.moving.iter().map(age).collect();
-                ages.sort_unstable_by(|a, b| b.cmp(a));
-                response.saturating_sub(ages[last - 1])
-            }
-            last => response.mul_f64(last as f64 / flight as f64),
+        let Some(last) = unsent
+            .div_ceil((sizes / flight as u64).max(1))
+            .checked_sub(1)
+        else {
+            return true;
         };
+        // How long each slot is still taken, the first ones not at all.
+        let taken = |moving: &Arc<Moving>| {
+            let age = now.saturating_duration_since(moving.sent);
+            response.saturating_sub(age)
+        };
+        let mut slots = vec![Duration::ZERO; limit.saturating_sub(active)];
+        slots.extend(overdue.moving.iter().map(taken));
+        slots.sort_unstable();
+        let (rounds, slot) = (last / slots.len() as u64, last % slots.len() as u64);
+        let wait = slots[slot as usize] + response.mul_f64(rounds as f64);
         let round = job.control.round_trip().unwrap_or(UNKNOWN_ROUND);
         wait < round.mul_f64(CONNECT + RAMP)
     }
@@ -478,10 +495,9 @@ impl Budget {
         let round = job.control.round_trip().unwrap_or(UNKNOWN_ROUND);
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
-            let left = (job.left)();
-            let full = state.active + state.limit / 8 >= state.limit;
+            let (left, slots) = ((job.left)(), (state.active, state.limit));
             let round = round.as_secs_f64();
-            state.overdue.look(Instant::now(), round, left, full);
+            state.overdue.look(Instant::now(), round, left, slots);
         }
         Some(round.clamp(OFTEN, SELDOM))
     }
