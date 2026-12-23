@@ -1351,6 +1351,24 @@ async fn an_expected_listing_needs_whole_pages_that_agree() {
     let mut store = Fake::new(inside, Order::Reversed);
     store.empty = Some("t/d/more/".to_owned());
     assert!(list_at(&store, &places, 32).await.unwrap().is_none());
+    // One that was found, but not listed apart, since that was not worth it.
+    let few: Vec<_> = (0..500)
+        .map(|i| format!("t/d/one/{i:03}"))
+        .chain((0..501).map(|i| format!("t/d/three/{i:03}")))
+        .chain(["t/d/two/1".to_owned(), "t/e/1".to_owned()])
+        .collect();
+    let places = place(&few, "");
+    for left_out in [false, true] {
+        let mut store = Fake::new(few.clone(), Order::Bytes);
+        store.rewrite_flat = Some(Box::new(move |_, page| {
+            page.entries
+                .retain(|entry| !left_out || entry.key != "t/d/two/1");
+        }));
+        let found = list_at(&store, &places, 32).await.unwrap();
+        assert_eq!(found.is_none(), left_out);
+        assert!(!store.listed().contains("t/d/two/"));
+        assert!(store.delimited().contains(&"t/d/".to_owned()));
+    }
     // Nor a later one, also of a directory that was not expected.
     let large: Vec<_> = tree(2, 1500).collect();
     for expected in [place(&large, ""), place(&keys, "")] {
