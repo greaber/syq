@@ -227,19 +227,28 @@ fn exchange_report() {
     });
 }
 
+fn check_slow_reader(copy: Copy, least: f64) {
+    let outcome = copy.run();
+    assert!(outcome.rate > least, "{:.1} MB/s", outcome.rate / 1e6);
+    assert!(outcome.held < 64 << 20, "held {} bytes", outcome.held);
+}
+
 #[test]
-fn a_slow_reader_holds_up_the_sender_and_not_much_memory() {
+fn a_slow_reader_holds_up_the_sender_and_not_much_memory_slow() {
     // The path carries 125 MB a second and holds 19 MB.
     let mut copy = Copy::new(200 << 20, 1000.0, 150 * MILLISECOND, 30 * MILLISECOND);
     copy.connections = 16;
-    let mut slow = copy.clone();
-    slow.reader = Some(40e6);
+    copy.reader = Some(40e6);
+    check_slow_reader(copy, 36e6);
+}
+
+#[test]
+fn a_slow_reader_holds_up_the_sender_and_not_much_memory_stalled() {
+    // The path carries 125 MB a second and holds 19 MB.
+    let mut copy = Copy::new(200 << 20, 1000.0, 150 * MILLISECOND, 30 * MILLISECOND);
+    copy.connections = 16;
     copy.stall = Some((SECOND, 4 * SECOND));
-    for (copy, least) in [(slow, 36e6), (copy, 35e6)] {
-        let outcome = copy.run();
-        assert!(outcome.rate > least, "{:.1} MB/s", outcome.rate / 1e6);
-        assert!(outcome.held < 64 << 20, "held {} bytes", outcome.held);
-    }
+    check_slow_reader(copy, 35e6);
 }
 
 #[test]
@@ -253,57 +262,122 @@ fn a_reader_that_stands_still_is_asked_now_and_then() {
     assert!(outcome.sent < packets + 5000, "{} packets", outcome.sent);
 }
 
-#[test]
-fn copies_get_what_a_path_carries() {
-    // Queues shorter than a round trip are the usual case. What a small part
-    // of the copy's data waits for at the end of a long path counts too.
-    let mut cases = Vec::new();
-    for (megabits, round_trip, bytes, least) in [
-        (100.0, 40, 25, 0.90),
-        (100.0, 150, 75, 0.85),
-        (500.0, 40, 100, 0.88),
-    ] {
-        for (queue, loss) in [(10, 0.0), (50, 0.001), (50, 0.05), (200, 0.2)] {
-            let copy = Copy::new(
-                bytes << 20,
-                megabits,
-                round_trip * MILLISECOND,
-                queue * MILLISECOND,
-            );
-            cases.push((
-                format!("{megabits} Mbit/s, {round_trip} ms, {loss}"),
-                best(megabits, loss),
-                least,
-                copy.loss(loss),
-            ));
-        }
-    }
-    check(cases);
-}
-
-#[test]
-fn copies_cope_with_hard_paths() {
-    let cases = hard_paths().into_iter();
-    let cases = cases.filter(|(.., copy)| copy.bytes <= 125 << 20);
-    check(
-        cases
-            .map(|(name, megabits, least, copy)| (name.into(), best(megabits, 0.0), least, copy))
-            .collect(),
+/// Run one copy that must get at least a share of what its path carries.
+fn check_one(name: &str, best: f64, least: f64, copy: Copy) {
+    let outcome = copy.run();
+    let share = outcome.rate / best;
+    assert_eq!(outcome.failed, None, "{name}");
+    assert!(
+        share >= least,
+        "{name}: {share:.3} of the path, not {least}"
     );
 }
 
-/// Run copies that must each get at least a share of what their path carries.
-fn check(cases: Vec<(String, f64, f64, Copy)>) {
-    let copies = cases.iter().map(|(.., copy)| copy.clone()).collect();
-    let mut slow = Vec::new();
-    for ((name, best, least, _), outcome) in cases.iter().zip(run_all(copies)) {
-        let share = outcome.rate / best;
-        assert_eq!(outcome.failed, None, "{name}");
-        if share < *least {
-            slow.push(format!("{name}: {share:.3} of the path, not {least}"));
-        }
-    }
-    assert!(slow.is_empty(), "{}", slow.join("\n"));
+fn check_carried_path(
+    megabits: f64,
+    round_trip: u64,
+    bytes: u64,
+    least: f64,
+    queue: u64,
+    loss: f64,
+) {
+    // Queues shorter than a round trip are the usual case. What a small part
+    // of the copy's data waits for at the end of a long path counts too.
+    let copy = Copy::new(
+        bytes << 20,
+        megabits,
+        round_trip * MILLISECOND,
+        queue * MILLISECOND,
+    )
+    .loss(loss);
+    check_one(
+        &format!("{megabits} Mbit/s, {round_trip} ms, {loss}"),
+        best(megabits, loss),
+        least,
+        copy,
+    );
+}
+
+macro_rules! carried_path_tests {
+    ($( $name:ident => ($megabits:expr, $rtt:expr, $bytes:expr, $least:expr, $queue:expr, $loss:expr) ),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                check_carried_path($megabits, $rtt, $bytes, $least, $queue, $loss);
+            }
+        )*
+    };
+}
+
+carried_path_tests! {
+    copies_get_what_a_path_carries_100m_40ms_q10_loss0 => (100.0, 40, 25, 0.90, 10, 0.0),
+    copies_get_what_a_path_carries_100m_40ms_q50_loss001 => (100.0, 40, 25, 0.90, 50, 0.001),
+    copies_get_what_a_path_carries_100m_40ms_q50_loss05 => (100.0, 40, 25, 0.90, 50, 0.05),
+    copies_get_what_a_path_carries_100m_40ms_q200_loss20 => (100.0, 40, 25, 0.90, 200, 0.2),
+    copies_get_what_a_path_carries_100m_150ms_q10_loss0 => (100.0, 150, 75, 0.85, 10, 0.0),
+    copies_get_what_a_path_carries_100m_150ms_q50_loss001 => (100.0, 150, 75, 0.85, 50, 0.001),
+    copies_get_what_a_path_carries_100m_150ms_q50_loss05 => (100.0, 150, 75, 0.85, 50, 0.05),
+    copies_get_what_a_path_carries_100m_150ms_q200_loss20 => (100.0, 150, 75, 0.85, 200, 0.2),
+    copies_get_what_a_path_carries_500m_40ms_q10_loss0 => (500.0, 40, 100, 0.88, 10, 0.0),
+    copies_get_what_a_path_carries_500m_40ms_q50_loss001 => (500.0, 40, 100, 0.88, 50, 0.001),
+    copies_get_what_a_path_carries_500m_40ms_q50_loss05 => (500.0, 40, 100, 0.88, 50, 0.05),
+    copies_get_what_a_path_carries_500m_40ms_q200_loss20 => (500.0, 40, 100, 0.88, 200, 0.2),
+}
+
+fn check_hard_path(target: &str) {
+    let (name, megabits, least, copy) = hard_paths()
+        .into_iter()
+        .find(|(name, ..)| *name == target)
+        .unwrap_or_else(|| panic!("unknown hard path {target:?}"));
+    check_one(name, best(megabits, 0.0), least, copy);
+}
+
+macro_rules! hard_path_tests {
+    ($( $fn_name:ident => $label:expr ),* $(,)?) => {
+        const TESTED_HARD_PATHS: &[&str] = &[ $( $label ),* ];
+        $(
+            #[test]
+            fn $fn_name() {
+                check_hard_path($label);
+            }
+        )*
+    };
+}
+
+hard_path_tests! {
+    copies_cope_with_hard_paths_jitter_20ms => "jitter 20ms",
+    copies_cope_with_hard_paths_jitter_20ms_loss => "jitter 20ms, 0.5% loss",
+    copies_cope_with_hard_paths_reordering_5ms => "reordering by 5ms",
+    copies_cope_with_hard_paths_duplicated => "2% duplicated",
+    copies_cope_with_hard_paths_burst_loss => "2% loss in runs of 20",
+    copies_cope_with_hard_paths_3s_outage => "3s outage",
+    copies_cope_with_hard_paths_narrow_mtu => "takes no large packets after 3s",
+    copies_cope_with_hard_paths_policer_128kb => "limited to 100 by a 128KB policer",
+    copies_cope_with_hard_paths_policer_2mb => "limited to 100 by a 2MB policer",
+    copies_cope_with_hard_paths_shaped_500_32kb => "shaped to 500, 32KB at once",
+    copies_cope_with_hard_paths_shaped_500_1mb => "shaped to 500, 1MB at once",
+    copies_cope_with_hard_paths_shaped_20_1mb => "shaped to 20, 1MB at once",
+    copies_cope_with_hard_paths_falls_to_30 => "falls to 30 after 2s",
+    copies_cope_with_hard_paths_reader_3mbs => "reader takes 3 MB/s",
+    copies_cope_with_hard_paths_writer_5mbs => "writer supplies 5 MB/s",
+    copies_cope_with_hard_paths_2mbit => "2 Mbit/s",
+    copies_cope_with_hard_paths_10mbit => "10 Mbit/s",
+    copies_cope_with_hard_paths_satellite_100 => "satellite, 100 at 600ms",
+    copies_cope_with_hard_paths_satellite_loss => "satellite, 1% loss",
+    copies_cope_with_hard_paths_one_rival_short => "one rival, short queue",
+    copies_cope_with_hard_paths_one_rival_long => "one rival, long queue",
+    copies_cope_with_hard_paths_eight_rivals_short => "eight rivals, short queue",
+    copies_cope_with_hard_paths_eight_rivals_long => "eight rivals, long queue",
+}
+
+#[test]
+fn copies_cope_with_hard_paths_covers_every_small_case() {
+    let expected: Vec<&str> = hard_paths()
+        .into_iter()
+        .filter(|(.., copy)| copy.bytes <= 125 << 20)
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(TESTED_HARD_PATHS, expected.as_slice());
 }
 
 #[test]
@@ -338,40 +412,35 @@ fn a_connection_fails_when_only_others_are_answered() {
 }
 
 /// Loss, reordering, duplicates, delays and outages of all sizes at once.
-#[test]
-fn every_byte_arrives_whatever_the_network_does() {
-    let cases = (0..60)
-        .map(|seed| {
-            let mut rng = Rng::new(seed);
-            let megabits = 2.0 + rng.below(200) as f64;
-            let round_trip = (1 + rng.below(200)) * MILLISECOND;
-            let queue = (1 + rng.below(100)) * MILLISECOND;
-            let mut copy = Copy::new(1 + rng.below(3 << 20), megabits, round_trip, queue);
-            copy.seed = seed;
-            copy.connections = 1 + rng.below(16) as usize;
-            for link in [&mut copy.there, &mut copy.back] {
-                link.queue = link.queue.max(3000.0);
-                link.loss = [0.0, 0.01, 0.1, 0.3][rng.below(4) as usize];
-                link.burst = 1.0 + rng.below(10) as f64;
-                link.jitter = rng.below(50) * MILLISECOND;
-                link.reorder = rng.below(2) == 0;
-                link.duplicate = rng.below(20) as f64 / 100.0;
-                if rng.below(3) == 0 {
-                    let from = rng.below(500) * MILLISECOND;
-                    link.outage = Some((from, from + rng.below(5000) * MILLISECOND));
-                }
-            }
+fn check_random_network_seeds(seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        let mut rng = Rng::new(seed);
+        let megabits = 2.0 + rng.below(200) as f64;
+        let round_trip = (1 + rng.below(200)) * MILLISECOND;
+        let queue = (1 + rng.below(100)) * MILLISECOND;
+        let mut copy = Copy::new(1 + rng.below(3 << 20), megabits, round_trip, queue);
+        copy.seed = seed;
+        copy.connections = 1 + rng.below(16) as usize;
+        for link in [&mut copy.there, &mut copy.back] {
+            link.queue = link.queue.max(3000.0);
+            link.loss = [0.0, 0.01, 0.1, 0.3][rng.below(4) as usize];
+            link.burst = 1.0 + rng.below(10) as f64;
+            link.jitter = rng.below(50) * MILLISECOND;
+            link.reorder = rng.below(2) == 0;
+            link.duplicate = rng.below(20) as f64 / 100.0;
             if rng.below(3) == 0 {
-                copy.reader = Some(1e5 + rng.below(3_000_000) as f64);
+                let from = rng.below(500) * MILLISECOND;
+                link.outage = Some((from, from + rng.below(5000) * MILLISECOND));
             }
-            if rng.below(3) == 0 {
-                copy.writer = Some(1e5 + rng.below(3_000_000) as f64);
-            }
-            copy
-        })
-        .collect();
-    // `Copy::run` checks the data. All that is left is that it ends.
-    for (seed, outcome) in run_all(cases).iter().enumerate() {
+        }
+        if rng.below(3) == 0 {
+            copy.reader = Some(1e5 + rng.below(3_000_000) as f64);
+        }
+        if rng.below(3) == 0 {
+            copy.writer = Some(1e5 + rng.below(3_000_000) as f64);
+        }
+        // `Copy::run` checks the data. All that is left is that it ends.
+        let outcome = copy.run();
         assert_eq!(outcome.failed, None, "seed {seed}");
         assert!(
             outcome.seconds < 120.0,
@@ -379,6 +448,36 @@ fn every_byte_arrives_whatever_the_network_does() {
             outcome.seconds
         );
     }
+}
+
+#[test]
+fn every_byte_arrives_whatever_the_network_does_seeds_00_09() {
+    check_random_network_seeds(0..10);
+}
+
+#[test]
+fn every_byte_arrives_whatever_the_network_does_seeds_10_19() {
+    check_random_network_seeds(10..20);
+}
+
+#[test]
+fn every_byte_arrives_whatever_the_network_does_seeds_20_29() {
+    check_random_network_seeds(20..30);
+}
+
+#[test]
+fn every_byte_arrives_whatever_the_network_does_seeds_30_39() {
+    check_random_network_seeds(30..40);
+}
+
+#[test]
+fn every_byte_arrives_whatever_the_network_does_seeds_40_49() {
+    check_random_network_seeds(40..50);
+}
+
+#[test]
+fn every_byte_arrives_whatever_the_network_does_seeds_50_59() {
+    check_random_network_seeds(50..60);
 }
 
 #[test]
@@ -811,54 +910,79 @@ fn crowd(megabits: f64, times: (u64, u64), copies: u64, cubic: usize, bbr: usize
 }
 
 /// Copies that share a path must neither flood it nor starve each other or TCP.
+fn check_shared_path(crowd: Crowd, least: f64, least_tcp: f64) {
+    let megabits = crowd.there.rates[0].1 / 125_000.0;
+    let copies = crowd.copies.len();
+    let cubic = crowd.cubic;
+    let shares = crowd.run();
+    let total = shares.copies.iter().sum::<f64>() + shares.cubic;
+    let slowest = shares.copies.iter().copied().fold(f64::INFINITY, f64::min);
+    let even = megabits / shares.copies.len() as f64;
+    assert!(
+        shares.dropped <= 0.08
+            && shares.offered <= 1.1 * megabits
+            && total >= 0.85 * megabits
+            && slowest >= least * even
+            && shares.cubic >= least_tcp * megabits,
+        "{megabits} Mbit/s, {copies} copies, {cubic} Cubic: {shares:?}"
+    );
+}
+
+fn lossy_shared_crowd(loss: f64) -> Crowd {
+    let mut crowd = crowd(100.0, (60, 15), 2, 0, 0);
+    crowd.there.loss = loss;
+    crowd.back.loss = loss;
+    crowd
+}
+
 #[test]
-fn copies_share_a_path() {
-    // How much a copy gets of an even share at the least, and how much TCP does
-    // of the whole.
-    let cases = [
-        (crowd(100.0, (60, 5), 2, 0, 0), 0.5, 0.0),
-        (crowd(100.0, (60, 15), 4, 0, 0), 0.5, 0.0),
-        (crowd(100.0, (60, 60), 2, 0, 0), 0.5, 0.0),
-        (crowd(20.0, (100, 100), 2, 0, 0), 0.5, 0.0),
-        (crowd(30.0, (20, 30), 3, 0, 0), 0.5, 0.0),
-        (crowd(100.0, (60, 15), 1, 8, 0), 0.1, 0.3),
-        (crowd(100.0, (60, 60), 1, 8, 0), 0.1, 0.3),
-        (crowd(20.0, (40, 100), 1, 1, 0), 0.3, 0.1),
-    ];
-    let lossy = |loss| {
-        let mut crowd = crowd(100.0, (60, 15), 2, 0, 0);
-        crowd.there.loss = loss;
-        crowd.back.loss = loss;
-        crowd
-    };
-    let cases = cases
-        .into_iter()
-        .chain([(lossy(0.01), 0.5, 0.0), (lossy(0.05), 0.5, 0.0)]);
-    let (cases, limits): (Vec<_>, Vec<_>) = cases
-        .map(|(crowd, least, tcp)| (crowd, (least, tcp)))
-        .unzip();
-    let mut wrong = Vec::new();
-    for ((shares, crowd), (least, least_tcp)) in
-        share_all(cases.clone()).into_iter().zip(cases).zip(limits)
-    {
-        let megabits = crowd.there.rates[0].1 / 125_000.0;
-        let total = shares.copies.iter().sum::<f64>() + shares.cubic;
-        let slowest = shares.copies.iter().copied().fold(f64::INFINITY, f64::min);
-        let even = megabits / shares.copies.len() as f64;
-        if shares.dropped > 0.08
-            || shares.offered > 1.1 * megabits
-            || total < 0.85 * megabits
-            || slowest < least * even
-            || shares.cubic < least_tcp * megabits
-        {
-            wrong.push(format!(
-                "{megabits} Mbit/s, {} copies, {} Cubic: {shares:?}",
-                crowd.copies.len(),
-                crowd.cubic
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+fn copies_share_a_path_100m_q5_2_copies() {
+    check_shared_path(crowd(100.0, (60, 5), 2, 0, 0), 0.5, 0.0);
+}
+
+#[test]
+fn copies_share_a_path_100m_q15_4_copies() {
+    check_shared_path(crowd(100.0, (60, 15), 4, 0, 0), 0.5, 0.0);
+}
+
+#[test]
+fn copies_share_a_path_100m_q60_2_copies() {
+    check_shared_path(crowd(100.0, (60, 60), 2, 0, 0), 0.5, 0.0);
+}
+
+#[test]
+fn copies_share_a_path_20m_q100_2_copies() {
+    check_shared_path(crowd(20.0, (100, 100), 2, 0, 0), 0.5, 0.0);
+}
+
+#[test]
+fn copies_share_a_path_30m_q30_3_copies() {
+    check_shared_path(crowd(30.0, (20, 30), 3, 0, 0), 0.5, 0.0);
+}
+
+#[test]
+fn copies_share_a_path_100m_q15_with_8_cubic() {
+    check_shared_path(crowd(100.0, (60, 15), 1, 8, 0), 0.1, 0.3);
+}
+
+#[test]
+fn copies_share_a_path_100m_q60_with_8_cubic() {
+    check_shared_path(crowd(100.0, (60, 60), 1, 8, 0), 0.1, 0.3);
+}
+
+#[test]
+fn copies_share_a_path_20m_q100_with_1_cubic() {
+    check_shared_path(crowd(20.0, (40, 100), 1, 1, 0), 0.3, 0.1);
+}
+
+#[test]
+fn copies_share_a_path_100m_q15_2_copies_1pct_loss() {
+    check_shared_path(lossy_shared_crowd(0.01), 0.5, 0.0);
+}
+
+#[test]
+fn copies_share_a_path_100m_q15_2_copies_5pct_loss() {
+    check_shared_path(lossy_shared_crowd(0.05), 0.5, 0.0);
 }
 
 /// Paths that several copies share, by themselves or with TCP: a name, what the
@@ -1001,127 +1125,217 @@ fn falls(from: f64, to: f64, megabytes: f64, round_trip: u64) -> Crowd {
 }
 
 /// As when a route changes. The old round trip must not count for long.
-#[test]
-fn a_path_that_becomes_much_longer_is_still_filled() {
-    let mut crowds = Vec::new();
-    for (megabits, round_trip, longer) in [
-        (20.0, 20, 100),
-        (50.0, 20, 200),
-        (50.0, 40, 120),
-        (100.0, 20, 100),
-        (20.0, 30, 150),
-    ] {
-        for seed in 1..4 {
-            let mut crowd = crowd(megabits, (round_trip, 40), 1, 0, 0);
-            for link in [&mut crowd.there, &mut crowd.back] {
-                let more = (longer - round_trip) * MILLISECOND / 2;
-                link.longer = Some((10 * SECOND + seed * 77 * MILLISECOND, more));
+fn check_longer_path(megabits: f64, round_trip: u64, longer: u64, seed: u64) {
+    let mut crowd = crowd(megabits, (round_trip, 40), 1, 0, 0);
+    for link in [&mut crowd.there, &mut crowd.back] {
+        let more = (longer - round_trip) * MILLISECOND / 2;
+        link.longer = Some((10 * SECOND + seed * 77 * MILLISECOND, more));
+    }
+    (crowd.time, crowd.counted) = (35 * SECOND, 20 * SECOND);
+    let shares = crowd.run();
+    let used = shares.copies[0] / megabits;
+    assert!(used > 0.7, "{megabits} Mbit/s: {used:.2} of the path");
+}
+
+macro_rules! longer_path_tests {
+    ($( $name:ident => ($megabits:expr, $rtt:expr, $longer:expr, $seed:expr) ),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                check_longer_path($megabits, $rtt, $longer, $seed);
             }
-            (crowd.time, crowd.counted) = (35 * SECOND, 20 * SECOND);
-            crowds.push(crowd);
-        }
-    }
-    for (crowd, shares) in crowds.iter().zip(share_all(crowds.clone())) {
-        let megabits = crowd.there.rates[0].1 / 125_000.0;
-        let used = shares.copies[0] / megabits;
-        assert!(used > 0.7, "{megabits} Mbit/s: {used:.2} of the path");
-    }
+        )*
+    };
+}
+
+longer_path_tests! {
+    a_path_that_becomes_much_longer_is_still_filled_20m_20_to_100_s1 => (20.0, 20, 100, 1),
+    a_path_that_becomes_much_longer_is_still_filled_20m_20_to_100_s2 => (20.0, 20, 100, 2),
+    a_path_that_becomes_much_longer_is_still_filled_20m_20_to_100_s3 => (20.0, 20, 100, 3),
+    a_path_that_becomes_much_longer_is_still_filled_50m_20_to_200_s1 => (50.0, 20, 200, 1),
+    a_path_that_becomes_much_longer_is_still_filled_50m_20_to_200_s2 => (50.0, 20, 200, 2),
+    a_path_that_becomes_much_longer_is_still_filled_50m_20_to_200_s3 => (50.0, 20, 200, 3),
+    a_path_that_becomes_much_longer_is_still_filled_50m_40_to_120_s1 => (50.0, 40, 120, 1),
+    a_path_that_becomes_much_longer_is_still_filled_50m_40_to_120_s2 => (50.0, 40, 120, 2),
+    a_path_that_becomes_much_longer_is_still_filled_50m_40_to_120_s3 => (50.0, 40, 120, 3),
+    a_path_that_becomes_much_longer_is_still_filled_100m_20_to_100_s1 => (100.0, 20, 100, 1),
+    a_path_that_becomes_much_longer_is_still_filled_100m_20_to_100_s2 => (100.0, 20, 100, 2),
+    a_path_that_becomes_much_longer_is_still_filled_100m_20_to_100_s3 => (100.0, 20, 100, 3),
+    a_path_that_becomes_much_longer_is_still_filled_20m_30_to_150_s1 => (20.0, 30, 150, 1),
+    a_path_that_becomes_much_longer_is_still_filled_20m_30_to_150_s2 => (20.0, 30, 150, 2),
+    a_path_that_becomes_much_longer_is_still_filled_20m_30_to_150_s3 => (20.0, 30, 150, 3),
 }
 
 /// Old measurements must not count for long behind a queue that takes seconds
 /// to empty.
+fn check_slower_path(from: f64, to: f64, megabytes: f64, round_trip: u64) {
+    let case = (from, to, megabytes, round_trip);
+    let shares = falls(from, to, megabytes, round_trip).run();
+    let dropped = shares.dropped * shares.offered / 8.0 * 58.0;
+    assert!(dropped < 20.0, "{case:?}: {dropped:.0} MB dropped");
+    let used = shares.copies[0] / to;
+    assert!(used > 0.6, "{case:?}: {used:.2} of the path");
+}
+
 #[test]
-fn a_path_that_becomes_much_slower_is_not_flooded() {
-    let cases = [
-        (500.0, 10.0, 8.0, 60),
-        (500.0, 1.0, 4.0, 150),
-        (500.0, 5.0, 8.0, 150),
-        (100.0, 1.0, 4.0, 150),
-        (100.0, 10.0, 1.0, 150),
-    ];
-    let crowds =
-        cases.map(|(from, to, megabytes, round_trip)| falls(from, to, megabytes, round_trip));
-    for (case, shares) in cases.iter().zip(share_all(crowds.into())) {
-        let dropped = shares.dropped * shares.offered / 8.0 * 58.0;
-        assert!(dropped < 20.0, "{case:?}: {dropped:.0} MB dropped");
-        let used = shares.copies[0] / case.1;
-        assert!(used > 0.6, "{case:?}: {used:.2} of the path");
-    }
+fn a_path_that_becomes_much_slower_is_not_flooded_500_to_10_8mb_60ms() {
+    check_slower_path(500.0, 10.0, 8.0, 60);
+}
+
+#[test]
+fn a_path_that_becomes_much_slower_is_not_flooded_500_to_1_4mb_150ms() {
+    check_slower_path(500.0, 1.0, 4.0, 150);
+}
+
+#[test]
+fn a_path_that_becomes_much_slower_is_not_flooded_500_to_5_8mb_150ms() {
+    check_slower_path(500.0, 5.0, 8.0, 150);
+}
+
+#[test]
+fn a_path_that_becomes_much_slower_is_not_flooded_100_to_1_4mb_150ms() {
+    check_slower_path(100.0, 1.0, 4.0, 150);
+}
+
+#[test]
+fn a_path_that_becomes_much_slower_is_not_flooded_100_to_10_1mb_150ms() {
+    check_slower_path(100.0, 10.0, 1.0, 150);
 }
 
 /// A network that limits what a copy sends to a small part of what the link
 /// carries is told from most others. Where the queue is short and TCP shares the
 /// path, there can be false alarms, which only have a copy try TCP.
-#[test]
-fn a_copy_notices_that_it_is_held_back() {
-    let limited = [
-        (200.0, 20.0, 40, 0.0),
-        (200.0, 20.0, 40, 0.001),
-        (200.0, 40.0, 40, 0.0),
-        (100.0, 20.0, 150, 0.002),
-        (200.0, 20.0, 60, 0.01),
-    ];
-    let mut crowds: Vec<Crowd> = Vec::new();
-    for (megabits, limit, round_trip, loss) in limited {
-        let mut crowd = crowd(megabits, (round_trip, 50), 1, 0, 0);
-        crowd.there.policer = Some((limit * 125_000.0, 128e3));
-        crowd.there.loss = loss;
-        crowds.push(crowd);
-    }
-    // Three copies on one path would each get as little as counts as held back.
-    for (copies, cubic, bbr) in [(1, 0, 0), (2, 0, 0), (1, 8, 0), (1, 0, 1)] {
-        for (megabits, times) in [(100.0, (60, 5)), (50.0, (60, 60)), (100.0, (20, 10))] {
-            for loss in [0.0, 0.01] {
-                let mut crowd = crowd(megabits, times, copies, cubic, bbr);
-                crowd.there.loss = loss;
-                crowd.back.loss = loss;
-                crowds.push(crowd);
-            }
-        }
-    }
-    for crowd in &mut crowds {
-        (crowd.time, crowd.counted) = (12 * SECOND, 5 * SECOND);
-    }
-    let shares = share_all(crowds.clone());
-    for (number, (crowd, shares)) in crowds.iter().zip(shares).enumerate() {
-        let megabits = crowd.there.rates[0].1 / 125_000.0;
-        let (copies, cubic, bbr) = (crowd.copies.len(), crowd.cubic, crowd.bbr);
-        let name = format!(
-            "{number}: {megabits} Mbit/s, {copies} copies, {cubic} Cubic, {bbr} BBR, {} lost",
-            crowd.there.loss
+fn check_held_back(mut crowd: Crowd, expect_held: bool) {
+    (crowd.time, crowd.counted) = (12 * SECOND, 5 * SECOND);
+    let megabits = crowd.there.rates[0].1 / 125_000.0;
+    let (copies, cubic, bbr) = (crowd.copies.len(), crowd.cubic, crowd.bbr);
+    let loss = crowd.there.loss;
+    let shares = crowd.run();
+    let name = format!("{megabits} Mbit/s, {copies} copies, {cubic} Cubic, {bbr} BBR, {loss} lost");
+    let first = shares
+        .held
+        .iter()
+        .flatten()
+        .min()
+        .map(|at| *at as f64 / SECOND as f64);
+    if expect_held {
+        assert!(
+            first.is_some_and(|at| at < 5.0),
+            "{name}: held from {first:?} s"
         );
-        let first = shares.held.iter().flatten().min();
-        let first = first.map(|at| *at as f64 / SECOND as f64);
-        if number < limited.len() {
-            assert!(
-                first.is_some_and(|at| at < 5.0),
-                "{name}: held from {first:?} s"
-            );
-        } else {
-            assert!(first.is_none(), "{name}: held from {first:?} s");
-        }
+    } else {
+        assert!(first.is_none(), "{name}: held from {first:?} s");
     }
+}
+
+fn check_policed_held_back(megabits: f64, limit: f64, round_trip: u64, loss: f64) {
+    let mut crowd = crowd(megabits, (round_trip, 50), 1, 0, 0);
+    crowd.there.policer = Some((limit * 125_000.0, 128e3));
+    crowd.there.loss = loss;
+    check_held_back(crowd, true);
+}
+
+fn check_unpoliced_not_held_back(
+    copies: u64,
+    cubic: usize,
+    bbr: usize,
+    megabits: f64,
+    times: (u64, u64),
+) {
+    for loss in [0.0, 0.01] {
+        let mut crowd = crowd(megabits, times, copies, cubic, bbr);
+        crowd.there.loss = loss;
+        crowd.back.loss = loss;
+        check_held_back(crowd, false);
+    }
+}
+
+macro_rules! held_back_policed_tests {
+    ($( $name:ident => ($megabits:expr, $limit:expr, $rtt:expr, $loss:expr) ),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                check_policed_held_back($megabits, $limit, $rtt, $loss);
+            }
+        )*
+    };
+}
+
+held_back_policed_tests! {
+    a_copy_notices_that_it_is_held_back_policed_200_to_20_40ms => (200.0, 20.0, 40, 0.0),
+    a_copy_notices_that_it_is_held_back_policed_200_to_20_40ms_loss => (200.0, 20.0, 40, 0.001),
+    a_copy_notices_that_it_is_held_back_policed_200_to_40_40ms => (200.0, 40.0, 40, 0.0),
+    a_copy_notices_that_it_is_held_back_policed_100_to_20_150ms_loss => (100.0, 20.0, 150, 0.002),
+    a_copy_notices_that_it_is_held_back_policed_200_to_20_60ms_loss => (200.0, 20.0, 60, 0.01),
+}
+
+// Three copies on one path would each get as little as counts as held back.
+macro_rules! held_back_normal_tests {
+    ($( $name:ident => ($copies:expr, $cubic:expr, $bbr:expr, $megabits:expr, $times:expr) ),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                check_unpoliced_not_held_back($copies, $cubic, $bbr, $megabits, $times);
+            }
+        )*
+    };
+}
+
+held_back_normal_tests! {
+    a_copy_notices_that_it_is_held_back_normal_1c_100m_60ms_q5 => (1, 0, 0, 100.0, (60, 5)),
+    a_copy_notices_that_it_is_held_back_normal_1c_50m_60ms_q60 => (1, 0, 0, 50.0, (60, 60)),
+    a_copy_notices_that_it_is_held_back_normal_1c_100m_20ms_q10 => (1, 0, 0, 100.0, (20, 10)),
+    a_copy_notices_that_it_is_held_back_normal_2c_100m_60ms_q5 => (2, 0, 0, 100.0, (60, 5)),
+    a_copy_notices_that_it_is_held_back_normal_2c_50m_60ms_q60 => (2, 0, 0, 50.0, (60, 60)),
+    a_copy_notices_that_it_is_held_back_normal_2c_100m_20ms_q10 => (2, 0, 0, 100.0, (20, 10)),
+    a_copy_notices_that_it_is_held_back_normal_cubic8_100m_60ms_q5 => (1, 8, 0, 100.0, (60, 5)),
+    a_copy_notices_that_it_is_held_back_normal_cubic8_50m_60ms_q60 => (1, 8, 0, 50.0, (60, 60)),
+    a_copy_notices_that_it_is_held_back_normal_cubic8_100m_20ms_q10 => (1, 8, 0, 100.0, (20, 10)),
+    a_copy_notices_that_it_is_held_back_normal_bbr1_100m_60ms_q5 => (1, 0, 1, 100.0, (60, 5)),
+    a_copy_notices_that_it_is_held_back_normal_bbr1_50m_60ms_q60 => (1, 0, 1, 50.0, (60, 60)),
+    a_copy_notices_that_it_is_held_back_normal_bbr1_100m_20ms_q10 => (1, 0, 1, 100.0, (20, 10)),
 }
 
 /// Long bursts tell what the link carries, but one whose queue is short drops
 /// most of each. So they must stay rare.
+fn check_slow_short_queue(megabits: f64, round_trip: u64, queue: u64) {
+    let mut crowd = crowd(megabits, (round_trip, queue), 1, 0, 0);
+    (crowd.time, crowd.counted) = (15 * SECOND, 5 * SECOND);
+    let shares = crowd.run();
+    let used = shares.copies[0] / megabits;
+    assert!(
+        used > 0.8,
+        "{:?}: {used:.2} of the path",
+        (megabits, round_trip, queue)
+    );
+}
+
 #[test]
-fn a_slow_path_with_a_short_queue_is_used_well() {
-    let cases = [
-        (5.0, 40, 5),
-        (10.0, 15, 5),
-        (10.0, 40, 5),
-        (20.0, 15, 2),
-        (20.0, 40, 4),
-        (50.0, 120, 2),
-    ];
-    let crowds = cases.map(|(megabits, round_trip, queue)| {
-        let mut crowd = crowd(megabits, (round_trip, queue), 1, 0, 0);
-        (crowd.time, crowd.counted) = (15 * SECOND, 5 * SECOND);
-        crowd
-    });
-    for (case, shares) in cases.iter().zip(share_all(crowds.into())) {
-        let used = shares.copies[0] / case.0;
-        assert!(used > 0.8, "{case:?}: {used:.2} of the path");
-    }
+fn a_slow_path_with_a_short_queue_is_used_well_5m_40ms_q5() {
+    check_slow_short_queue(5.0, 40, 5);
+}
+
+#[test]
+fn a_slow_path_with_a_short_queue_is_used_well_10m_15ms_q5() {
+    check_slow_short_queue(10.0, 15, 5);
+}
+
+#[test]
+fn a_slow_path_with_a_short_queue_is_used_well_10m_40ms_q5() {
+    check_slow_short_queue(10.0, 40, 5);
+}
+
+#[test]
+fn a_slow_path_with_a_short_queue_is_used_well_20m_15ms_q2() {
+    check_slow_short_queue(20.0, 15, 2);
+}
+
+#[test]
+fn a_slow_path_with_a_short_queue_is_used_well_20m_40ms_q4() {
+    check_slow_short_queue(20.0, 40, 4);
+}
+
+#[test]
+fn a_slow_path_with_a_short_queue_is_used_well_50m_120ms_q2() {
+    check_slow_short_queue(50.0, 120, 2);
 }

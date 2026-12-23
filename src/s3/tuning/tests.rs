@@ -2095,6 +2095,7 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
         tigris,
         upload,
         requests: new_budget(None, None),
+        completions: Peers::new(0),
         reads: crate::s3::read_recovery::Recovery::default(),
         retained_upload_files: Default::default(),
         upload_buffer_bytes: 1,
