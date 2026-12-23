@@ -34,8 +34,6 @@ class Source(Handler):
             return self.reply(403)
         if name == '/unsized' and self.command == 'HEAD':
             return self.unsized(b'')
-        if name == '/changed' and self.command == 'GET':
-            return self.reply(412)
         if name == '/start':
             return self.reply(307, headers={'Location': '/plain'})
         if name == '/fragments':
@@ -173,12 +171,12 @@ def check(binary, directory, server, case):
         refused = cp(url.replace('://', '://user:do-not-print@') + '/plain?private=123',
                      '--as', target, error='embedded credentials')
         assert 'do-not-print' not in refused.stderr and 'private=123' not in refused.stderr
+        count = len(server.requests)
         cp(url + '/start', '--as', target)
         assert target.read_bytes() == PAYLOAD and int(target.stat().st_mtime) == 1_600_000_000
-        assert server.requests[-1][2]['If-Match'] == '"archive"'
+        assert [method for method, _, _ in server.requests[count:]] == ['GET', 'GET']
         cp(url + '/get-only', '--into', 'downloads')
         assert (directory / 'downloads' / 'get-only').read_bytes() == PAYLOAD
-        cp(url + '/changed', '--as', target, error='source changed')
         target.write_bytes(b'keep this file')
         cp(url + '/truncated', '--as', target, error='HTTP download')
         assert target.read_bytes() == b'keep this file'
@@ -192,9 +190,8 @@ def check(binary, directory, server, case):
         target.write_bytes(b'keep this file')
         cp(url + '/no-validator', '--as', target, error='length differs')
         assert target.read_bytes() == b'keep this file'
-        # Different redirect fragments name the same resource for validators and length.
+        # Different redirect fragments name the same resource for the length.
         cp(url + '/fragments', '--as', target, error='length differs')
-        assert server.requests[-1][2]['If-Match'] == '"archive"'
         assert target.read_bytes() == b'keep this file'
         # GET starts at the named URL; HEAD's other resource does not apply.
         count = len(server.requests)

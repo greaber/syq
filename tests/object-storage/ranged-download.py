@@ -1,0 +1,189 @@
+"""Loopback HTTP downloads over several connections, from servers with quirks."""
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+from threading import Event, Lock, Thread
+import time
+
+MIB = 1 << 20
+# Enough for three connections from the start.
+SIZE = 24 * MIB
+CONTENT = b''.join(number.to_bytes(4, 'big') * 256 for number in range(SIZE // 1024))
+# Each connection gets this many bytes a second, so that others get a chance.
+PACE = 16 * MIB
+OLD = 'Sun, 13 Sep 2020 12:26:40 GMT'
+
+
+class Source(BaseHTTPRequestHandler):
+    """The first part of the path names the quirk."""
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        name = self.path.split('/')[1]
+        server, asked = self.server, self.headers['Range']
+        with server.lock:
+            seen = server.seen.setdefault(name, [])
+            seen.append((self.path, self.client_address, asked))
+            number = len(seen)
+            server.active[name] = active = server.active.get(name, 0) + 1
+        try:
+            self.answer(name, asked, number, active)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        finally:
+            with server.lock:
+                server.active[name] -= 1
+
+    def answer(self, name, asked, number, active):
+        headers = {'Accept-Ranges': 'bytes', 'ETag': '"one"', 'Last-Modified': OLD}
+        if name == 'expiring':
+            if self.path.count('/') == 1:
+                return self.send(302, {'Location': f'/expiring/{number}'})
+            # Each signed address serves two requests.
+            with self.server.lock:
+                uses = sum(path == self.path for path, _, _ in self.server.seen[name])
+            if uses > 2:
+                return self.send(403)
+        if name == 'limited' and active > 2:
+            return self.send(503)
+        if name == 'dated':
+            del headers['ETag']
+        if name == 'unversioned':
+            headers = {'Accept-Ranges': 'bytes', 'ETag': 'W/"one"'}
+        if name == 'fresh':
+            headers = {'Accept-Ranges': 'bytes', 'Last-Modified': self.date_time_string()}
+        if name == 'unannounced':
+            del headers['Accept-Ranges']
+        if asked is None or name == 'ignores':
+            length = {'broken': 5 * MIB, 'replaced': 5 * MIB}.get(name) if asked is None else None
+            return self.send(200, headers, CONTENT, length)
+        condition = self.headers['If-Range']
+        assert condition == headers.get('ETag', OLD), condition
+        first, last = map(int, asked.removeprefix('bytes=').split('-'))
+        if name == 'replaced':
+            return self.send(200, {**headers, 'ETag': '"two"'}, CONTENT[::-1])
+        if name == 'shifted':
+            first += 1
+        if name == 'mixed' and number % 2:
+            # Another machine behind the same name.
+            return self.send(200, {**headers, 'ETag': '"other"'}, CONTENT)
+        headers['Content-Range'] = f'bytes {first}-{last}/{SIZE}'
+        length = MIB // 2 if name == 'broken' else None
+        if name == 'stalled' and number == 2:
+            length = -1
+        return self.send(206, headers, CONTENT[first:last + 1], length)
+
+    def send(self, status, headers=None, data=b'', length=None):
+        """Close the connection after `length` bytes, or stall soon if that is negative."""
+        self.send_response(status)
+        self.send_header('Content-Length', str(len(data)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if length is not None:
+            self.close_connection = True
+            data = data[:length if length >= 0 else MIB // 8]
+        began = time.monotonic()
+        for start in range(0, len(data), MIB // 4):
+            self.wfile.write(data[start:start + MIB // 4])
+            time.sleep(max(0, began + start / PACE - time.monotonic()))
+        if length == -1:
+            self.server.release.wait(50)
+
+
+def command(binary, directory, server, name, target):
+    env = {**os.environ, 'SYQ_NO_UPDATE_CHECK': '1', 'XDG_CACHE_HOME': str(directory / 'cache'),
+           'NO_PROXY': '*', 'no_proxy': '*'}
+    process = subprocess.Popen([binary, 'cp', f'http://127.0.0.1:{server.server_port}/{name}', '--as', target],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return process
+
+
+def download(binary, directory, server, name, error=None):
+    target = directory / name
+    target.write_bytes(b'keep this file')
+    began = time.monotonic()
+    process = command(binary, directory, server, name, target)
+    try:
+        output = process.communicate(timeout=60)
+    finally:
+        process.kill()
+    if error is None:
+        assert process.returncode == 0, (name, output)
+        assert target.read_bytes() == CONTENT, f'{name}: wrong content'
+    else:
+        assert process.returncode != 0 and error in output[1], (name, output)
+        assert target.read_bytes() == b'keep this file', name
+    ranged = [seen for seen in server.seen[name] if seen[2]]
+    whole = [seen for seen in server.seen[name] if not seen[2]]
+    return whole, ranged, time.monotonic() - began
+
+
+def check(binary, directory, server):
+    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'mixed', 'broken', 'expiring', 'stalled',
+             'unversioned', 'fresh', 'unannounced']
+    with ThreadPoolExecutor(len(names) + 1) as pool:
+        replaced = pool.submit(download, binary, directory, server, 'replaced', 'changed during the download')
+        results = dict(zip(names, pool.map(lambda name: download(binary, directory, server, name), names)))
+        replaced.result()
+    for name in ('plain', 'dated'):
+        whole, ranged, _ = results[name]
+        assert len(whole) == 1 and len(ranged) >= 2, (name, whole, ranged)
+    # Connections serve several requests, though a busy machine can end one of
+    # these downloads before any has to.
+    reused = [len({client for _, client, _ in results[name][1]}) < len(results[name][1])
+              for name in ('plain', 'dated', 'limited', 'expiring')]
+    assert any(reused), results
+    # A server that refuses more is not asked again and again.
+    assert len(results['limited'][1]) < 40, len(results['limited'][1])
+    for name in ('ignores', 'shifted'):
+        whole, ranged, _ = results[name]
+        assert len(whole) == 1 and 1 <= len(ranged) <= 3, (name, len(whole), len(ranged))
+    assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 2)
+    assert sum(path == '/expiring' for path, _, _ in results['expiring'][1]) >= 1
+    # Others took over long before the connection would have timed out.
+    assert results['stalled'][2] < 30, results['stalled'][2]
+    # Nothing would show that the ranges belong to the same version.
+    for name in ('unversioned', 'fresh', 'unannounced'):
+        assert not results[name][1], (name, results[name][1])
+    interrupt(binary, directory, server)
+    assert not list(directory.glob('.*syq-tmp*'))
+
+
+def interrupt(binary, directory, server):
+    """A signal while several connections read removes the private stage."""
+    target = directory / 'interrupted'
+    process = command(binary, directory, server, 'interrupted', target)
+    try:
+        deadline = time.monotonic() + 10
+        while len(server.seen.get('interrupted', [])) < 3:
+            assert process.poll() is None and time.monotonic() < deadline, 'no further connection'
+            time.sleep(0.01)
+        process.send_signal(signal.SIGTERM)
+        _, stderr = process.communicate(timeout=10)
+    finally:
+        process.kill()
+    assert process.returncode != 0 and 'cancelled' in stderr, stderr
+    assert not target.exists()
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), Source) as server:
+        server.seen, server.active, server.lock, server.release = {}, {}, Lock(), Event()
+        server.daemon_threads = True
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            check(sys.argv[1], Path(temp).resolve(), server)
+        finally:
+            server.release.set()
+            server.shutdown()
+            thread.join()
