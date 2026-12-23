@@ -525,6 +525,9 @@ pub(super) struct Observation {
 /// How the `usable` column marks a complete observation. Older builds read
 /// one as usable, and too short to count.
 const COMPLETE: i64 = 2;
+/// The seconds that a complete observation counts for, at least. An ordinary
+/// score takes 2.5.
+const COMPLETE_SECONDS: f64 = 0.5;
 
 impl Observation {
     pub(super) fn from_event(event: &Value) -> Option<Self> {
@@ -636,8 +639,9 @@ impl RunEvidence {
             self.finish_segment();
             self.current = None;
             self.current_rate = Some(observation.rate);
+            let seconds = observation.seconds.max(COMPLETE_SECONDS);
             self.segments
-                .push((observation.workers, observation.seconds, observation.rate));
+                .push((observation.workers, seconds, observation.rate));
             self.spans.push((self.sequence, self.sequence));
             return;
         }

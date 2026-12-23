@@ -822,6 +822,7 @@ impl Policy {
         self.state = State::Initial;
         self.startup_doubling = true;
         self.local_discovery = true;
+        self.remembered = None;
         self.points.clear();
         self.fails = [0; 2];
     }
@@ -2132,7 +2133,7 @@ pub fn run_with_interval<S: WorkSource>(
     let policy_start = gate.now();
     let mut observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
     meter.set_active(active);
-    let mut ready_growth = false;
+    let mut apply_now = false;
     // A shortened baseline can use ready workers but cannot justify
     // opening the next set of connections before measuring the gain.
     let mut short_ssh_probe = false;
@@ -2142,8 +2143,9 @@ pub fn run_with_interval<S: WorkSource>(
     let delivered = || (meter.bytes(), meter.files());
     loop {
         // A decision to grow can leave the next workers parked for a
-        // whole poll. Recheck admission immediately, once per decision.
-        let immediate = std::mem::take(&mut ready_growth);
+        // whole poll, and one to shrink can leave too many active. Recheck
+        // admission immediately, once per decision.
+        let immediate = std::mem::take(&mut apply_now);
         if !immediate {
             sched.wait_for_tuning(match first_files {
                 Some(_) => first_files::POLL.min(poll),
@@ -2180,6 +2182,7 @@ pub fn run_with_interval<S: WorkSource>(
                     FirstFiles::new(observations.start, observations.last)
                 });
             } else if matches!(policy.state, State::Hold)
+                && policy.n == active
                 && gate.measurement_ready(active)
                 && first_files::still_slow(gate.now(), slow)
             {
@@ -2397,12 +2400,17 @@ pub fn run_with_interval<S: WorkSource>(
                     if let Some(rate) =
                         trace.check_remembered(&mut policy, score.rate, score.speed())
                     {
-                        first.rated(active, &score);
                         trace.observe(&mut policy, rate, "first_files");
+                        // After a failed trial, the next one has to beat the
+                        // score before it.
+                        if policy.probe_base() == Some(rate) {
+                            first.rated(active, &score);
+                        }
                     }
+                    apply_now = policy.n != active;
                 }
             }
-            if too_little_left || matches!(policy.state, State::Hold) {
+            if too_little_left || matches!(policy.state, State::Hold) && policy.n == active {
                 first_files = None;
                 policy.first_files = false;
                 next_search = Some(first_files::next_search(gate.since(policy_start)));
@@ -2442,7 +2450,7 @@ pub fn run_with_interval<S: WorkSource>(
                     congestion,
                     "sequential_evidence",
                 );
-                ready_growth = accelerate && policy.n > active && gate.ready_through(policy.n);
+                apply_now = accelerate && policy.n > active && gate.ready_through(policy.n);
                 if policy.n != active && crate::output::debug() {
                     if let Some(assessment) = policy.last_congestion_rejection() {
                         crate::output::diagnostic!(

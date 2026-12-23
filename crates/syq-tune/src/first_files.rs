@@ -13,9 +13,11 @@ use super::*;
 
 /// How often to look for delivered files during a search.
 pub(super) const POLL: Duration = Duration::from_millis(10);
-/// Files that make a score: so many for each worker, and at least so many.
+/// What makes a score: so many files for each worker, and at least so many
+/// files and seconds. A read can be slow just once on fast storage.
 const FOR_EACH_WORKER: u64 = 2;
 const AT_LEAST: u64 = 32;
+const SHORTEST: f64 = 0.05;
 /// Files that a score takes even if it ends early.
 const EARLY: u64 = 8;
 /// More workers have to be so many times as fast.
@@ -83,7 +85,9 @@ impl FirstFiles {
     pub fn so_far(&self, now: Instant, delivered: (u64, u64)) -> Delivered {
         let seconds = now.saturating_duration_since(self.since).as_secs_f64();
         Delivered {
-            rate: activity_rate(self.before, delivered, seconds).unwrap_or(0.0),
+            rate: activity_rate(self.before, delivered, seconds)
+                .filter(|rate| rate.is_finite())
+                .unwrap_or(0.0),
             seconds,
             bytes: delivered.0.saturating_sub(self.before.0),
             files: delivered.1.saturating_sub(self.before.1),
@@ -101,11 +105,12 @@ impl FirstFiles {
     ) -> Option<Delivered> {
         let score = self.so_far(now, delivered);
         let per_file = self.last.map_or(0.0, |(_, per_file)| per_file);
-        let enough = score.files >= AT_LEAST.max(FOR_EACH_WORKER * workers as u64);
+        let enough = score.files >= AT_LEAST.max(FOR_EACH_WORKER * workers as u64)
+            && score.seconds >= SHORTEST;
         let slower = hopeless.is_some_and(|rate| score.rate < rate)
             && score.files >= EARLY
             && score.seconds >= PATIENCE.max(PATIENCE_FILES * per_file);
-        if score.seconds <= 0.0 || !(enough || slower) {
+        if !(enough || slower) {
             return None;
         }
         self.restart(now, delivered);

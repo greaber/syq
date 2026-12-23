@@ -1693,7 +1693,7 @@ impl Sched {
         let first = self.slow_since.set((began, delivered)).is_ok();
         let since = self.slow_since.get().expect("set above").0;
         self.slow_for
-            .store(since.elapsed().as_millis() as u64, Relaxed);
+            .fetch_max(since.elapsed().as_millis() as u64, Relaxed);
         if first {
             self.inner.lock().unwrap().unseen_slow_reads = true;
             self.tune_cv.notify_one();
