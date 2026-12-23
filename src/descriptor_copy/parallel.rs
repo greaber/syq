@@ -773,7 +773,7 @@ pub(crate) async fn execute(
             })
             .await??;
             // It may have ended right after it asked for others. They come
-            // first in the loop below.
+            // before this in the loop below.
             tokio::task::yield_now().await;
             size
         } else {
@@ -836,7 +836,9 @@ pub(crate) async fn execute(
         let size = loop {
             tokio::select! {
                 biased;
-                _ = &mut one_is_enough, if !others_start => {
+                value = tasks.join_next(), if !tasks.is_empty() => { value.unwrap()??; }
+                // Unless the one is done already.
+                _ = &mut one_is_enough, if !others_start && !tasks.is_empty() => {
                     others_start = true;
                     say_workers(args, prepared.workers);
                     policy = tune::Policy::new(prepared.workers, 1, prepared.worker_limit);
@@ -846,7 +848,6 @@ pub(crate) async fn execute(
                     for id in gate.begin_warming(policy.n) { spawn(&mut tasks, id); }
                 }
                 value = &mut transfer => break value?,
-                value = tasks.join_next(), if !tasks.is_empty() => { value.unwrap()??; }
                 _ = interval.tick(), if args.transfer.connections_default && others_start => {
                     let now = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     let elapsed = now.0.duration_since(last.0).as_secs_f64();
