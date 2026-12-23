@@ -71,12 +71,13 @@ script=tests/real-ssh/scenarios.sh
 for argument; do
     case "$argument" in *:/usr/local/libexec/*) script=${argument%%:*} ;; esac
 done
-cases=$(mktemp "$RUNS/XXXXXX")
 if [ -n "${HANG:-}" ]; then
-    trap 'echo stopped >"$cases"; exit 143' TERM
+    trap 'echo stopped >"$cases"; kill "$sleep"; exit 143' TERM
     sleep 60 &
-    wait
+    sleep=$!
 fi
+cases=$(mktemp "$RUNS/XXXXXX")
+if [ -n "${HANG:-}" ]; then wait; fi
 if [ "${SYQ_REAL_SSH_ROOT_SECURITY:-1}" = 1 ]; then
     echo 'case: privileged copies keep root security checks' >"$cases"
 fi

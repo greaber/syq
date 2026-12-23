@@ -102,11 +102,11 @@ def select_cases(names, includes, skips):
     return selected
 
 
-def latest_case(path):
+def latest_case(path, first):
     """What a running group's output says it is at."""
     with open(path, errors="replace") as log:
         cases = [line for line in log if line.startswith("case: ")]
-    return cases[-1].strip() if cases else "starting its lab"
+    return cases[-1].strip() if cases else f"starting: {first}"
 
 
 def run_groups(groups, jobs, profile, image, state, earlier):
@@ -134,7 +134,8 @@ def run_groups(groups, jobs, profile, image, state, earlier):
         signal.signal(signum, receive)
     if earlier.received is not None:
         received.append(earlier.received)
-    started = next_report = time.monotonic()
+    started = time.monotonic()
+    next_report = started + 30
     try:
         while running or (waiting and not received):
             while waiting and len(running) < jobs and not received:
@@ -166,7 +167,7 @@ def run_groups(groups, jobs, profile, image, state, earlier):
             if running and time.monotonic() >= next_report:
                 next_report = time.monotonic() + 30
                 print(f"{time.monotonic() - started:.0f}s: {len(waiting)} groups waiting, running:",
-                      *(latest_case(f"{path}.log") for _, _, path, _ in running),
+                      *(latest_case(f"{path}.log", cases[0]) for _, cases, path, _ in running),
                       sep="\n  ", flush=True)
             time.sleep(0.2)
     finally:

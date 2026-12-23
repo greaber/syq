@@ -961,35 +961,35 @@ python3 /usr/local/libexec/syq-test-return-ssh.py
 
 # The cases from here on run in another lab.
 printf 'case: native tools reuse laptop-approved account connections\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-ssh-tools.py
 
 printf 'case: ordinary SSH provider account access without agent forwarding\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-provider-ssh.py
 
 printf 'case: receiving switches to a new build once an approved account connection is idle\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-account-switch.py
 
 # The cases from here on run in another lab.
 printf 'case: copies between two other servers run on the enrolled source\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-between-servers.py
 
 # The cases from here on run in another lab.
 printf 'case: an SSH provider approves copies between two other servers\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-provider-between-servers.py
 
 # The cases from here on run in another lab.
 printf 'case: storage authorization through the return connection\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-storage-authorization.py
 
 # The cases from here on run in another lab.
 printf 'case: copies between a server and a bucket signed by the invoking machine\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-server-storage.py
 
 printf 'case: explicit automatic approval supports unattended copies\n'
@@ -1415,6 +1415,7 @@ printf 'return\n' | cmp - "$receive_root/reenabled"
 printf 'case: persistence off stops background receiving\n'
 receive_unattended
 syq persist off
+laptop_receives=
 if ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as after-stop'; then
     echo 'stopped receiver unexpectedly accepted a transfer' >&2
     exit 1
@@ -1424,6 +1425,7 @@ ssh source 'test ! -e ~/.syq-destinations-v3/laptop.json'
 printf 'case: offline names require the original receiver identity or explicit replacement\n'
 receive_unattended
 syq persist off
+laptop_receives=
 python3 /usr/local/libexec/syq-test-receiver-identity.py
 # Unrelated pooling scenarios count SSH commands; explicitly disable receiving.
 syq persist receive off
@@ -2077,10 +2079,10 @@ python3 /usr/local/libexec/syq-test-receiver-revoke.py
 printf 'case: ending the requesting syq stops its server-to-server copy\n'
 python3 /usr/local/libexec/syq-test-requester-loss.py
 
-# The cases from here on run in another lab.
 printf 'case: a detached restricted copy outlives the command that started it\n'
 python3 /usr/local/libexec/syq-test-requester-loss.py detached
 
+# The cases from here on run in another lab.
 printf 'case: source coordinator with constrained agent and restricted destination\n'
 make_tree source /tmp/syq-real-ssh/direct-source direct
 # Exercise explicit congestion selection without requiring the CI kernel to
