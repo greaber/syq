@@ -770,6 +770,20 @@ pub(crate) struct Scans {
     batches: Batching,
     /// Chunks taken by `peek` and not received yet.
     peeked: VecDeque<ScanChunk>,
+    /// It may turn out that nobody needs these scans. Then nobody waits for
+    /// the listing that the producer is reading, which can take long.
+    in_advance: bool,
+}
+
+/// What is known of a scan before it is received (`Conn::peek_scan`).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Peeked<T> {
+    /// All that it finds.
+    All(T),
+    /// It is still under way.
+    NotYet,
+    /// It finds more than was asked about, or has failed.
+    No,
 }
 
 /// What a scan leaves out, and whether it is to give the paths.
@@ -815,13 +829,14 @@ impl Scans {
             rx: Some(rx),
             batches,
             peeked: VecDeque::new(),
+            in_advance: false,
         })
     }
 
     /// Wait until the scan that is received next has ended, but not past
     /// `until`, nor once it has found more than `most` entries. What it found
     /// is received as if this had not been called.
-    fn peek(&mut self, most: usize, until: Instant) -> bool {
+    fn peek(&mut self, most: usize, until: Instant) -> Peeked<()> {
         // Tests see what a scan finds however slow it is.
         #[cfg(debug_assertions)]
         let until = if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
@@ -833,14 +848,23 @@ impl Scans {
         let ended = |chunk: &ScanChunk| matches!(chunk.last(), Some(ScanEvent::End(_)));
         while !self.peeked.back().is_some_and(ended) {
             let remaining = until.saturating_duration_since(Instant::now());
-            let rx = self.rx.as_ref().filter(|_| entries <= most);
-            let Some(Ok(chunk)) = rx.map(|rx| rx.recv_timeout(remaining)) else {
-                return false;
+            let Some(rx) = self.rx.as_ref().filter(|_| entries <= most) else {
+                return Peeked::No;
             };
-            entries += chunk_entries(&chunk).count();
-            self.peeked.push_back(chunk);
+            match rx.recv_timeout(remaining) {
+                Ok(chunk) => {
+                    entries += chunk_entries(&chunk).count();
+                    self.peeked.push_back(chunk);
+                }
+                Err(RecvTimeoutError::Timeout) => return Peeked::NotYet,
+                Err(RecvTimeoutError::Disconnected) => return Peeked::No,
+            }
         }
-        entries <= most
+        if entries <= most {
+            Peeked::All(())
+        } else {
+            Peeked::No
+        }
     }
 
     fn peeked_entries(&self) -> impl Iterator<Item = &Entry> {
@@ -857,6 +881,7 @@ impl Scans {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(ScanWarning),
     ) -> Result<u64> {
+        self.in_advance = false;
         let limit = self.batches.batch();
         let mut batch = Vec::with_capacity(if self.batches == Batching::Minimal {
             (SMALL_BATCH + 1).min(limit + 1)
@@ -894,7 +919,7 @@ impl Drop for Scans {
     fn drop(&mut self) {
         // It stops once nobody takes what it sends.
         self.rx = None;
-        if let Some(producer) = self.producer.take() {
+        if let Some(producer) = self.producer.take().filter(|_| !self.in_advance) {
             let _ = producer.join();
         }
     }
@@ -916,6 +941,7 @@ impl NamedRoots {
         roots: Vec<(ScanRoot, SourceScanRoot)>,
         (ignore, report_ignored): LeftOut<'_>,
         batches: Batching,
+        in_advance: bool,
     ) -> Result<Self> {
         let found = crate::fsops::look_up_each(&roots, |(_, scan)| {
             read_selected_root(&scan.root, &scan.relative, scan.expected_leaf.as_ref())
@@ -938,13 +964,16 @@ impl NamedRoots {
         let scans = (!scans.is_empty()).then(|| {
             let rounds = (batches, Rounds::of(batches));
             let left_out = (ignore, report_ignored);
-            // A single one is received as `scan_descriptor_ahead` would be.
-            let ahead = scans.len() == 1;
-            Scans::start(bases, scans, sources, left_out, rounds, ahead)
+            // One in advance is received as `scan_descriptor_ahead` would be.
+            Scans::start(bases, scans, sources, left_out, rounds, in_advance)
         });
+        let mut scans = scans.transpose()?;
+        if let Some(scans) = &mut scans {
+            scans.in_advance = in_advance;
+        }
         Ok(Self {
             roots: entries,
-            scans: scans.transpose()?,
+            scans,
             ignore: ignore.to_vec(),
             report_ignored,
         })
@@ -964,19 +993,25 @@ impl NamedRoots {
             })
     }
 
-    /// The next root and all that it holds, if that is known by `until` and
-    /// no more than `most` entries. `scan_next` gives it nonetheless.
-    pub fn peek(&mut self, most: usize, until: Instant) -> Option<Vec<&Entry>> {
-        let (_, Ok(root)) = self.roots.front()? else {
-            return None;
+    /// The next root and all that it holds, if that is no more than `most`
+    /// entries. This waits for it until `until`. `scan_next` gives it
+    /// nonetheless.
+    pub fn peek(&mut self, most: usize, until: Instant) -> Peeked<Vec<&Entry>> {
+        let (Some((_, Ok(root))), Some(scans)) = (self.roots.front(), &mut self.scans) else {
+            return Peeked::No;
         };
-        let scans = self.scans.as_mut()?;
-        let known = root.kind == crate::proto::Kind::Dir && scans.peek(most.checked_sub(1)?, until);
-        known.then(|| {
-            std::iter::once(root)
-                .chain(scans.peeked_entries())
-                .collect()
-        })
+        if root.kind != crate::proto::Kind::Dir || most == 0 {
+            return Peeked::No;
+        }
+        match scans.peek(most - 1, until) {
+            Peeked::All(()) => Peeked::All(
+                std::iter::once(root)
+                    .chain(scans.peeked_entries())
+                    .collect(),
+            ),
+            Peeked::NotYet => Peeked::NotYet,
+            Peeked::No => Peeked::No,
+        }
     }
 
     /// Receive batches of this kind from now on.
@@ -1561,7 +1596,7 @@ mod tests {
         }
         let ignore = ["left-out".to_owned()];
         let far = Duration::from_secs(60);
-        for (most, wait, known) in [(6, far, true), (5, far, false), (5, Duration::ZERO, false)] {
+        for (most, known) in [(6, true), (5, false)] {
             let root = std::fs::File::open(tree.path()).unwrap();
             let root = SourceScanRoot {
                 root: Arc::new(Root::from_directory(root).unwrap()),
@@ -1569,15 +1604,17 @@ mod tests {
                 expected_leaf: None,
             };
             let named = vec![((b"tree".to_vec(), None), root)];
-            let mut scans = NamedRoots::look_up(named, (&ignore, false), Batching::Normal).unwrap();
+            let mut scans =
+                NamedRoots::look_up(named, (&ignore, false), Batching::Normal, true).unwrap();
             let paths = |entries: &mut dyn Iterator<Item = &Entry>| {
                 let paths = entries.map(|entry| String::from_utf8(entry.path.clone()).unwrap());
                 paths.collect::<Vec<_>>()
             };
             // Each further look adds to what is known.
-            let peeked = (0..2).map(|_| {
-                let entries = scans.peek(most, Instant::now() + wait)?;
-                Some(paths(&mut entries.into_iter()))
+            let peeked = (0..2).map(|_| match scans.peek(most, Instant::now() + far) {
+                Peeked::All(entries) => Some(paths(&mut entries.into_iter())),
+                Peeked::No => None,
+                Peeked::NotYet => panic!("the scan did not end"),
             });
             let peeked: Vec<_> = peeked.collect();
             let mut received = Vec::new();
@@ -1910,7 +1947,7 @@ mod tests {
             cases.map(move |(ignore, report)| (batches, ignore, report))
         }) {
             let left_out = (&*ignore, report);
-            let mut named = NamedRoots::look_up(queue(), left_out, batches).unwrap();
+            let mut named = NamedRoots::look_up(queue(), left_out, batches, false).unwrap();
             for (name, source) in names.iter().zip(&sources) {
                 assert!(named.is_next(b"", Some(source), left_out));
                 assert!(!named.is_next(b"other", Some(source), left_out));
@@ -1960,7 +1997,7 @@ mod tests {
             assert!(!sources.iter().any(next));
         }
         // Whoever gives up on them does not wait for all to be read.
-        drop(NamedRoots::look_up(queue(), (&[], false), Batching::Normal).unwrap());
+        drop(NamedRoots::look_up(queue(), (&[], false), Batching::Normal, false).unwrap());
     }
 
     #[test]

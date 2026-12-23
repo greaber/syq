@@ -183,6 +183,10 @@ pub trait Conn: Send {
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
+    /// Whether `take_timed_round_trip` has one to give.
+    fn has_timed_round_trip(&mut self) -> bool {
+        false
+    }
     fn call(&mut self, req: Request) -> Result<Response> {
         let expected = reply_shape(&req);
         self.send(req)?;
@@ -297,11 +301,21 @@ pub trait Conn: Send {
     ) -> Result<()> {
         Ok(())
     }
-    /// The root that `queue_scans` has started to scan and all that it holds,
-    /// if that is known by `until` and no more than `most` entries. The scan
-    /// gives it nonetheless. A connection that cannot tell says None.
-    fn peek_scan(&mut self, _most: usize, _until: std::time::Instant) -> Option<Vec<&Entry>> {
-        None
+    /// Start the scan of `root` that `scan_ahead` is likely to be asked for
+    /// next, with these patterns. If the copy ends before that, nobody waits
+    /// for what is being read.
+    fn scan_in_advance(&mut self, _root: ScanRoot, _ignore: &[String]) -> Result<()> {
+        bail!("this connection scans nothing in advance")
+    }
+    /// The root of `scan_in_advance` and all that it holds, if that is no more
+    /// than `most` entries. This waits for it until `until`. The scan gives it
+    /// nonetheless.
+    fn peek_scan(
+        &mut self,
+        _most: usize,
+        _until: std::time::Instant,
+    ) -> crate::scan::Peeked<Vec<&Entry>> {
+        crate::scan::Peeked::No
     }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
@@ -1788,6 +1802,10 @@ impl Conn for RemoteConn {
         Ok(None)
     }
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
+        self.has_timed_round_trip();
+        self.deferred.round_trip.take()
+    }
+    fn has_timed_round_trip(&mut self) -> bool {
         // Read the timed reply if it has arrived, without waiting for it,
         // and nothing behind it. A failure is kept for the next reply that
         // is read.
@@ -1815,7 +1833,7 @@ impl Conn for RemoteConn {
                 }
             }
         }
-        self.deferred.round_trip.take()
+        self.deferred.round_trip.is_some()
     }
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         let expected = reply_shape(&req);

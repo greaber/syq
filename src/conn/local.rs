@@ -308,12 +308,28 @@ impl Conn for LocalConn {
         self.named = None;
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.named = Some(self.ops.named_roots(roots, left_out, self.batches)?);
+        self.named = Some(self.ops.named_roots(roots, left_out, self.batches, false)?);
         Ok(())
     }
 
-    fn peek_scan(&mut self, most: usize, until: std::time::Instant) -> Option<Vec<&Entry>> {
-        self.named.as_mut()?.peek(most, until)
+    fn scan_in_advance(&mut self, root: ScanRoot, ignore: &[String]) -> Result<()> {
+        self.named = None;
+        let named = self
+            .ops
+            .named_roots(vec![root], (ignore, false), self.batches, true)?;
+        self.named = Some(named);
+        Ok(())
+    }
+
+    fn peek_scan(
+        &mut self,
+        most: usize,
+        until: std::time::Instant,
+    ) -> crate::scan::Peeked<Vec<&Entry>> {
+        match &mut self.named {
+            Some(named) => named.peek(most, until),
+            None => crate::scan::Peeked::No,
+        }
     }
 
     fn scan(

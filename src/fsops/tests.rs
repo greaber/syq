@@ -1262,7 +1262,7 @@ fn connections_share_opened_sources_while_the_session_is_open() {
     assert!(connect(&roots[1..]).is_err());
     // Those that have them keep them.
     let named = (Vec::new(), Some(roots[1].selection.clone()));
-    let named = worker.named_roots(vec![named], (&[], false), Default::default());
+    let named = worker.named_roots(vec![named], (&[], false), Default::default(), false);
     let mut found = Vec::new();
     let mut sink = |batch| {
         found.extend(batch);
@@ -12056,7 +12056,7 @@ fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
     // A preview creates none, so it asks for everything at once.
     assert_eq!(
         prepare_for(true, "full", &["full", "full/none"], &["full/file"]),
-        Some((vec![directory, None], Some(vec![file])))
+        Some((vec![directory, None, file], None))
     );
     // There is nothing in an empty one, and nothing to say about one that is
     // missing or about paths outside.

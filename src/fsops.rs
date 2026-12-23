@@ -1398,18 +1398,14 @@ impl FsOps {
             paths.collect::<Result<_>>().ok()
         };
         let (mut directories, mut others) = (beneath(&names.directories)?, beneath(&names.others)?);
-        let count = directories.len();
         if names.preview {
             directories.append(&mut others);
         }
         match self.plan_batch(&directories, &others, names.strict_metadata) {
             Ok(Response::BatchPlan {
-                mut directories,
-                mut others,
+                directories,
+                others,
             }) => {
-                if names.preview {
-                    others = Some(directories.split_off(count));
-                }
                 let found = directories.iter().chain(others.iter().flatten());
                 let bytes: usize = found.flatten().map(Entry::size_hint).sum();
                 (bytes <= METADATA_REPLY_BYTES).then_some(FoundEntries {
@@ -2608,6 +2604,7 @@ impl FsOps {
         roots: Vec<crate::proto::ScanRoot>,
         left_out: crate::scan::LeftOut<'_>,
         batches: crate::scan::Batching,
+        in_advance: bool,
     ) -> Result<crate::scan::NamedRoots> {
         let resolve = |(path, source): crate::proto::ScanRoot| {
             let scan = match &source {
@@ -2625,7 +2622,7 @@ impl FsOps {
             Ok(((path, source), scan))
         };
         let roots = roots.into_iter().map(resolve).collect::<Result<_>>()?;
-        crate::scan::NamedRoots::look_up(roots, left_out, batches)
+        crate::scan::NamedRoots::look_up(roots, left_out, batches, in_advance)
     }
 
     /// A destination mutation needs an authority before it may touch the

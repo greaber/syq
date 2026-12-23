@@ -2227,7 +2227,7 @@ impl Planner<'_> {
         dst_root: &[u8],
         shown: bool,
     ) -> Result<()> {
-        let early = shown.then(|| self.next_early_lookup()).flatten();
+        let early = self.next_early_lookup(shown);
         self.handle_batch_with_lookup(batch, src_root, sub, dst_root, early)
     }
 
@@ -5392,33 +5392,31 @@ impl Planner<'_> {
             }
             return Ok(());
         }
-        let (directories, others, response) = match early
-            .and_then(|early| self.early_reply(early, mapped))
-            .or_else(|| self.foreseen_reply(mapped))
-        {
-            Some(answered) => answered,
-            None => {
-                let directories: Vec<_> = mapped
-                    .dirs
-                    .iter()
-                    .map(|(path, _, _)| path.clone())
-                    .collect();
-                let others: Vec<_> = mapped
-                    .others
-                    .iter()
-                    .map(|planned| planned.dst.clone())
-                    .collect();
-                if directories.is_empty() && others.is_empty() {
-                    return Ok(());
+        let (directories, others, response) =
+            match early.and_then(|early| self.early_reply(early, mapped)) {
+                Some(answered) => answered,
+                None => {
+                    let directories: Vec<_> = mapped
+                        .dirs
+                        .iter()
+                        .map(|(path, _, _)| path.clone())
+                        .collect();
+                    let others: Vec<_> = mapped
+                        .others
+                        .iter()
+                        .map(|planned| planned.dst.clone())
+                        .collect();
+                    if directories.is_empty() && others.is_empty() {
+                        return Ok(());
+                    }
+                    let Some(request) = batch_lookup(self.opts, &directories, &others) else {
+                        return Ok(());
+                    };
+                    self.count_batch_lookup();
+                    let response = self.dst.call(request)?;
+                    (directories, others, response)
                 }
-                let Some(request) = batch_lookup(self.opts, &directories, &others) else {
-                    return Ok(());
-                };
-                self.count_batch_lookup();
-                let response = self.dst.call(request)?;
-                (directories, others, response)
-            }
-        };
+            };
         if let Some(stats) = self.batch_stats(response, directories.len(), others.len())? {
             mapped.dir_stats = Some(stats.dirs);
             mapped.other_stats = stats.others;

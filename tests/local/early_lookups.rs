@@ -932,8 +932,8 @@ fn a_small_upload_is_looked_up_as_its_destination_is_prepared() {
         let env = [&[("SYQ_TEST_FORESEEN_LOOKUPS", &log[..])], env].concat();
         let output = copy_with_batch(&t, &rsh, extra, &env, None);
         assert_output_ok(&output);
-        let foreseen = fs::read_to_string(t.path("foreseen")).unwrap_or_default();
-        let used = foreseen.lines().filter(|line| line.starts_with("used "));
+        let early = fs::read_to_string(t.path("early")).unwrap_or_default();
+        let used = early.lines().filter(|line| *line == "shared used");
         (used.count(), batch_lookups(&t), stdout(&output))
     };
     let changes = |output: &str| {
@@ -985,10 +985,10 @@ fn a_small_upload_is_looked_up_as_its_destination_is_prepared() {
     fs::remove_dir_all(t.path("src/c")).unwrap();
     fs::remove_dir_all(t.path("dst/c")).unwrap();
 
-    // Names that do not compress would hold up the reply of a new destination.
-    let random = prng(20 << 10, 1430);
+    // Names that compress badly would hold up the reply of a new destination.
+    let random = prng(10_000, 1430);
     fs::create_dir(t.path("src/e")).unwrap();
-    for name in random.chunks(40) {
+    for name in random.chunks(20) {
         let name: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
         fs::write(t.path(&format!("src/e/{name}")), b"data").unwrap();
     }
@@ -1062,11 +1062,77 @@ fn a_receiver_is_told_no_names_that_it_has_no_use_for() {
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
             .env("SYQ_TEST_FORESEEN_LOOKUPS", t.path("foreseen"))
+            .env("SYQ_TEST_EARLY_LOOKUPS", t.path("foreseen"))
             .run()
             .unwrap();
         assert_eq!(output.status.code(), Some(status), "{command}: {output:?}");
         assert_eq!(told(&t), tells, "{command}: {output:?}");
         let used = fs::read_to_string(t.path("foreseen")).unwrap_or_default();
-        assert_eq!(used.contains("used "), tells, "{command}: {used}");
+        assert_eq!(used.contains("shared used"), tells, "{command}: {used}");
+    }
+}
+
+/// The destination is prepared while a slow source is still being scanned. If
+/// it is refused, nobody waits for that. Otherwise the copy goes on with the
+/// same scan.
+#[cfg(debug_assertions)]
+#[test]
+fn a_slow_scan_holds_up_neither_the_destination_nor_its_refusal() {
+    for refused in [true, false] {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        fill(&t.path("src"), "f", 5);
+        fill(&t.path("src/nested"), "g", 5);
+        if refused {
+            write(&t.path("dst"), b"in the way");
+        } else {
+            fill(&t.path("dst"), "f", 5);
+        }
+        let started = std::time::Instant::now();
+        let child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--srcs-in", &t.s("src"), "--to", "host", "--into"])
+            .arg(t.path("dst"))
+            .arg("--rsh")
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--no-tcp", "--no-progress"])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .env("SYQ_TEST_FORESEEN_LOOKUPS", t.path("foreseen"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("ready"))
+            .env(
+                "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+                t.path("continue"),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        if !refused {
+            // Both, although the listing is held for a minute.
+            wait_for(
+                "the preparation during the scan",
+                std::time::Duration::from_secs(30),
+                || t.path("ready").exists() && t.path("lookups").exists(),
+            );
+            release_confinement_barrier(&t.path("continue"));
+        }
+        let output = child.wait_with_output().unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
+        assert_eq!(output.status.success(), !refused, "{output:?}");
+        assert!(!told(&t));
+        if refused {
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(errors.contains("exists but is not a directory"), "{errors}");
+        } else {
+            assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 6);
+            assert_eq!(fs::read_dir(t.path("dst/nested")).unwrap().count(), 5);
+        }
     }
 }

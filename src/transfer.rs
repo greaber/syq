@@ -5037,11 +5037,15 @@ fn run_transfer(
     let mut confirmed = None;
     let mut created_destination = None;
     let mut prepared_destination = None;
+    let sampled = std::cell::OnceCell::new();
+    let local_estimate = || {
+        *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
+    };
     let mut foreseen = None;
     // One source directory that is copied entirely. The paths are a guess
     // where the destination's type decides them. The receiver is told no names
     // for a copy that will not take place, or that leaves some of them out.
-    let foreseen_names = |src_ctl: &mut dyn Conn| {
+    let foreseen_names = |src_ctl: &mut dyn Conn, dst_ctl: &mut dyn Conn| {
         let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
             return None;
         };
@@ -5063,20 +5067,29 @@ fn run_transfer(
         } else {
             join(&operator_dst_root, &source.basename())
         };
-        // The planner may choose otherwise once it knows the destination, but
-        // for an upload never the kind that scans in another order.
-        src_ctl.set_scan_batches(if automatic_scan {
+        // The planner receives a scan in other batches if memory is short,
+        // which it knows once it knows the destination
+        // (`Sched::scan_batches`). Then this one reads less ahead.
+        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
+            let (estimate, room) = local_estimate();
+            estimate.job_limit(false, room) < 2 * crate::scan::BATCH
+        };
+        src_ctl.set_scan_batches(if short {
             crate::scan::Batching::Remote
         } else {
             crate::scan::Batching::Normal
         });
         let mut names = foreseen::scan_ahead(
             src_ctl,
+            dst_ctl,
             (source.path.clone(), Some(root.selection.clone())),
             &opts.ignore,
-            &base,
-            (opts.links, opts.devices),
-            args.compress,
+            &foreseen::Telling {
+                base: &base,
+                links: opts.links,
+                specials: opts.devices,
+                compress: args.compress,
+            },
         )?;
         names.strict_metadata = looks_up_strictly(&opts);
         names.preview = opts.dry_run;
@@ -5127,7 +5140,7 @@ fn run_transfer(
                 },
             };
             hold_after_target_precondition_for_test(&args)?;
-            let names = foreseen_names(&mut *src_ctl);
+            let names = foreseen_names(&mut *src_ctl, &mut *dst_ctl);
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
@@ -5149,7 +5162,8 @@ fn run_transfer(
                     } else {
                         dst_ctl.requests_sent()
                     };
-                    foreseen = sent.and_then(|sent| foreseen::Foreseen::new(names, found, sent));
+                    foreseen =
+                        sent.map(|sent| early_lookups::EarlyLookup::answered(names, found, sent));
                 }
                 prepared_destination = prepared.selected;
                 prepared.entry
@@ -6045,10 +6059,6 @@ fn run_transfer(
     let history_context = std::cell::RefCell::new(None);
     let learned_start = std::cell::Cell::new(false);
     let pending_tcp_setups = std::cell::RefCell::new(pending_tcp_setups);
-    let sampled = std::cell::OnceCell::new();
-    let local_estimate = || {
-        *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
-    };
     // Preflight and hard links keep indices across the whole plan. A receiver
     // that reports failures can also retain file claims.
     let automatic = automatic_scan && !progress.receiver_lists_failures() && !network_destination;
