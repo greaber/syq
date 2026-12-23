@@ -1744,8 +1744,9 @@ mod tests {
             wide.names = names.clone().into_iter();
             let mut found_below = 0;
             for part in names.chunks(PART) {
-                // Threads are woken for what is in it, however little time
-                // that takes.
+                // Its names make a few jobs, and threads are woken for what is
+                // in it, however long those seem to take.
+                reader.ahead.pace.store(1_000, Relaxed);
                 reader.ahead.job_pace.store(1 << 40, Relaxed);
                 let Some(Contents::Listed { entries, .. }) = reader.take_part(&mut wide) else {
                     panic!("the part was not read");

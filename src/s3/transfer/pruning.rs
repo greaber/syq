@@ -464,6 +464,7 @@ impl Engine {
                     prefix,
                     concurrency,
                     &slots,
+                    self.seen.get(),
                 )
             })
             .buffer_unordered(discovery::LISTINGS);
