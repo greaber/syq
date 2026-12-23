@@ -48,6 +48,7 @@ mod previews;
 mod publication;
 mod small_compare;
 mod source_removal;
+mod spelling;
 mod summary;
 pub(crate) use summary::print_transfer_summary;
 mod work_budget;
