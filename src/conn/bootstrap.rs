@@ -1,5 +1,8 @@
 use super::*;
 
+/// How ssh exits if it, and not the remote command, fails.
+const SSH_FAILED: i32 = 255;
+
 impl RemoteSpec {
     /// Install a matching release asset or upload this source-built executable.
     pub fn install_helper(&self) -> Result<()> {
@@ -37,13 +40,81 @@ impl RemoteSpec {
         Ok(())
     }
 
+    /// The connection for a command that looks for the helper or installs it.
+    /// That is the login that found the helper missing, if it is still open.
+    /// If it was to end then, and this command's is like it, this one stays
+    /// open for what follows.
+    fn setup_connection(&self, command: &str) -> SshConnection {
+        let mux = self.ssh_multiplexer.as_ref();
+        // Everything on an approved login goes to its socket anyway.
+        let Some(mux) = mux.filter(|mux| !mux.existing_only) else {
+            return SshConnection::Independent;
+        };
+        if crate::persistence::socket_is_ready(&mux.path).unwrap_or(true) {
+            return SshConnection::Worker;
+        }
+        let key = || {
+            let mut login = self.ssh_command(SshConnection::Control, false);
+            login.arg(command);
+            self.login_key(&login, None)
+        };
+        if mux
+            .kept
+            .as_ref()
+            .is_some_and(|kept| kept.keep_if_noted(key))
+        {
+            SshConnection::Control
+        } else {
+            SshConnection::Independent
+        }
+    }
+
+    /// The login that setup shares may have ended just then. What follows makes
+    /// another one.
+    fn forget_shared_login(&self) {
+        // Or a signal has ended ssh, and is about to end syq.
+        crate::process::termination::wait_if_terminating();
+        if let Some(mux) = &self.ssh_multiplexer {
+            mux.forget_login();
+        }
+    }
+
+    fn start_setup(
+        &self,
+        command: &str,
+        connection: SshConnection,
+        input: fn() -> Stdio,
+    ) -> Result<std::process::Child> {
+        let mut login = self.ssh_command(connection, false);
+        login.arg(command);
+        self.start_login(connection, login, |login| {
+            login
+                .stdin(input())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        })
+    }
+
+    /// Run such a command, feeding it `input` when given.
+    fn run_setup(&self, command: &str, input: Option<&[u8]>) -> Result<CapturedOutput> {
+        let stdin = if input.is_some() {
+            Stdio::piped
+        } else {
+            Stdio::null
+        };
+        let run = |connection| capture(self.start_setup(command, connection, stdin)?, input);
+        let connection = self.setup_connection(command);
+        let out = run(connection)?;
+        if connection == SshConnection::Worker && out.status.code() == Some(SSH_FAILED) {
+            self.forget_shared_login();
+            return run(SshConnection::Independent);
+        }
+        Ok(out)
+    }
+
     pub(super) fn remote_bootstrap(&self) -> Result<RemoteBootstrap> {
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
-        cmd.arg(remote_helper::probe_command())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = run_captured(&mut cmd, None)
+        let out = self
+            .run_setup(remote_helper::probe_command(), None)
             .with_context(|| format!("probe platform on {}", self.label()))?;
         if !out.status.success() {
             let message = format!(
@@ -53,7 +124,7 @@ impl RemoteSpec {
                 output_suffix(&out.stderr.bytes)
             );
             // ssh's own failure: say when it rejected the login.
-            if let Some(failure) = (out.status.code() == Some(255))
+            if let Some(failure) = (out.status.code() == Some(SSH_FAILED))
                 .then(|| ssh_auth::classify(&out.stderr.bytes))
                 .flatten()
             {
@@ -170,15 +241,20 @@ impl RemoteSpec {
         self.upload_helper(bootstrap.target, &binary)
     }
 
-    pub(super) fn try_remote_download(&self, target: Target) -> Result<RemoteDownloadOutcome> {
+    fn try_remote_download(&self, target: Target) -> Result<RemoteDownloadOutcome> {
         let script = remote_helper::download_script(target);
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
-        cmd.arg(format!("sh -c {}", shell_words::quote(&script)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn_guarded()
+        let command = format!("sh -c {}", shell_words::quote(&script));
+        self.remote_download(target, &command, self.setup_connection(&command))
+    }
+
+    fn remote_download(
+        &self,
+        target: Target,
+        command: &str,
+        connection: SshConnection,
+    ) -> Result<RemoteDownloadOutcome> {
+        let mut child = self
+            .start_setup(command, connection, Stdio::piped)
             .with_context(|| format!("start helper download on {}", self.label()))?;
         let mut stdin = child
             .stdin
@@ -299,6 +375,16 @@ impl RemoteSpec {
                     helper,
                 })
             }
+            // As in `run_setup`, unless the server has reported something.
+            // This server may be the only one that can reach the release.
+            Some(SSH_FAILED)
+                if connection == SshConnection::Worker
+                    && helper.is_none()
+                    && integrity_warning.is_none() =>
+            {
+                self.forget_shared_login();
+                self.remote_download(target, command, SshConnection::Independent)
+            }
             Some(remote_helper::REMOTE_DOWNLOAD_INTEGRITY_EXIT) => match integrity_warning {
                 Some(warning) => Ok(RemoteDownloadOutcome::Integrity { warning, helper }),
                 // The authorized archive unpacked to something other than
@@ -336,12 +422,9 @@ impl RemoteSpec {
 
     pub(super) fn upload_helper(&self, target: Target, binary: &[u8]) -> Result<()> {
         let script = remote_helper::upload_script(target);
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
-        cmd.arg(format!("sh -c {}", shell_words::quote(&script)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = run_captured(&mut cmd, Some(binary))
+        let command = format!("sh -c {}", shell_words::quote(&script));
+        let out = self
+            .run_setup(&command, Some(binary))
             .with_context(|| format!("run helper upload to {}", self.label()))?;
         self.relay_install_notices(&out.stderr.bytes);
         if !out.status.success() {
@@ -432,14 +515,13 @@ pub(super) struct CapturedOutput {
     pub(super) input_error: Option<std::io::Error>,
 }
 
-/// Run a bootstrap command, feeding it `input` when given, with both output
-/// streams captured under `MAX_BOOTSTRAP_OUTPUT_BYTES`. The command must have
-/// piped stdout and stderr; stdin is piped when there is input.
-pub(super) fn run_captured(cmd: &mut Command, input: Option<&[u8]>) -> Result<CapturedOutput> {
-    if input.is_some() {
-        cmd.stdin(Stdio::piped());
-    }
-    let mut child = cmd.spawn_guarded().context("start command")?;
+/// Wait for a bootstrap command, feeding it `input` when given, with both
+/// output streams captured under `MAX_BOOTSTRAP_OUTPUT_BYTES`. The command must
+/// have piped stdout and stderr, and stdin when there is input.
+pub(super) fn capture(
+    mut child: std::process::Child,
+    input: Option<&[u8]>,
+) -> Result<CapturedOutput> {
     let stdout = child
         .stdout
         .take()

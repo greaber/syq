@@ -2088,16 +2088,18 @@ fn protected_destinations_are_refused_from_their_names_before_enrolling() {
             PathBuf::from("/srv/config/syq"),
             PathBuf::from("/run/user/1000/syq-persist-1000"),
             PathBuf::from("/var/tmp/syq-1000"),
+            PathBuf::from("/var/tmp/syq-persist-1000"),
             PathBuf::from("/run/user/1000/syq-1000"),
         ]
     );
-    // Persistent connection sockets use /tmp on macOS; those of running
+    // SSH connection sockets use /tmp on macOS; the other ones of running
     // copies use the temporary directory.
     assert_eq!(
         server_receiving_state(home, "501", "Darwin", ("", "", "/var/folders/x"))[2..],
         [
             PathBuf::from("/tmp/syq-persist-501"),
-            PathBuf::from("/var/folders/x/syq-501")
+            PathBuf::from("/var/folders/x/syq-501"),
+            PathBuf::from("/tmp/syq-persist-501")
         ]
     );
     assert_eq!(
@@ -2105,7 +2107,8 @@ fn protected_destinations_are_refused_from_their_names_before_enrolling() {
         [
             home.join(".config/syq"),
             PathBuf::from("/var/tmp/syq-persist-7"),
-            PathBuf::from("/var/tmp/syq-7")
+            PathBuf::from("/var/tmp/syq-7"),
+            PathBuf::from("/var/tmp/syq-persist-7")
         ]
     );
 }
@@ -2509,6 +2512,77 @@ fn a_destination_in_the_home_resolves_from_where_the_home_is() {
             .starts_with("refusing to follow symlink \"linked\""),
         "{error:#}"
     );
+}
+
+/// What syq's questions about ssh's configuration and an ssh without a
+/// connection write to the trace is not why the login failed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_management_login_gets_its_connection_from_syq_or_starts_again() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path();
+    crate::test_support::write_executable(
+        &root.join("ssh"),
+        r#"#!/bin/sh
+query= offered= trace= next=
+for argument do
+    [ -z "$next" ] || trace=$argument
+    next=
+    case "$argument" in
+        -G) query=yes ;;
+        -E) next=yes ;;
+        ProxyCommand=*--ssh-connect*) offered=yes ;;
+    esac
+done
+if [ "$query" ]; then
+    echo 'a question' >> "$trace"
+    [ -z "$offered" ] || printf 'proxycommand syq --ssh-connect\nproxyusefdpass yes\n'
+    echo 'hostname 127.0.0.1
+port 9
+addressfamily any
+canonicalizehostname false
+checkhostip no
+nohostauthenticationforlocalhost no
+permitlocalcommand no
+stricthostkeychecking accept-new
+tcpkeepalive true
+connectionattempts 1
+connecttimeout none'
+    exit
+fi
+echo "${offered:-no}" >> "$SYQ_TEST_LOGINS"
+if [ "$offered" ]; then
+    echo 'no connection' >> "$trace"
+    exit "${SYQ_TEST_STATUS:-255}"
+fi
+echo 'ssh: the fixture is no server' >> "$trace"
+exit 255
+"#,
+        0o700,
+    );
+    std::env::set_var("SYQ_TEST_SSH_SCRIPT", "1");
+    std::env::set_var("SYQ_TEST_LOGINS", root.join("logins"));
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", root.display()));
+    let id = EnrollmentId::test_v4(1);
+    let request = RevokeRequest {
+        version: CONFIG_VERSION,
+        id,
+        target_login: "receiver".into(),
+        entry_public_key: String::new(),
+    };
+    let target = endpoint("receiver", "fixture", None).unwrap();
+    let error = revoke_over_route(&target, EnrollmentRoute::Configured, id, &request).unwrap_err();
+    assert!(is_enrollment_transport_failure(&error));
+    let error = format!("{error:#}");
+    assert!(error.contains("(ssh: the fixture is no server)"), "{error}");
+    let logins = fs::read_to_string(root.join("logins")).unwrap();
+    assert_eq!(logins, "yes\nno\n");
+
+    // With another status than ssh's own, it does not start again.
+    std::env::set_var("SYQ_TEST_STATUS", "1");
+    let error = revoke_over_route(&target, EnrollmentRoute::Configured, id, &request).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("(no connection)"), "{error}");
 }
 
 #[test]
@@ -3508,7 +3582,11 @@ fn a_link_where_runtime_state_could_be_protects_nothing() {
         reject_control_plane_path(runtime.as_os_str().as_bytes(), &protected).unwrap_err();
         return;
     }
-    for link in [format!("tmp/syq-{uid}"), format!("run/syq-persist-{uid}")] {
+    for link in [
+        format!("tmp/syq-{uid}"),
+        format!("tmp/syq-persist-{uid}"),
+        format!("run/syq-persist-{uid}"),
+    ] {
         let temporary = crate::test_support::tempdir().unwrap();
         let fixture = temporary.path();
         for directory in ["run", "tmp", "inbox"] {
@@ -9632,6 +9710,49 @@ fn restricted_authority_rejects_caller_source_registration() {
     }
 }
 
+/// A batch of file hashes names only files a single request could: one path
+/// outside the grant, or one source reference, refuses it whole.
+#[test]
+fn a_batch_of_file_hashes_stays_within_the_grants_paths() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("file"), b"contents").unwrap();
+    fs::write(root.join("outside"), b"secret").unwrap();
+    let authority = test_authority(&root, DeletionPolicy::Forbid, 1024);
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session.register(fs::File::open(&root).unwrap()).unwrap();
+    let reference = proto::RegisteredPath::new(ticket.root_id(), Vec::new()).unwrap();
+    let file = |path: &Path, source| proto::HashedFile {
+        path: path_bytes(path),
+        source,
+    };
+    let inside = || file(&target.join("file"), None);
+
+    let mut allowed = Request::FileHashBatch(vec![inside(), inside()]);
+    authority.authorize(&mut allowed, false).unwrap();
+    let response = authority.test_ops().handle(&allowed);
+    assert!(
+        matches!(&response, proto::Response::FileHashBatch(hashes)
+            if hashes.len() == 2 && hashes.iter().all(|hash| matches!(hash, Ok((8, _))))),
+        "{response:?}"
+    );
+    for refused in [
+        file(&root.join("outside"), None),
+        file(&target.join("file"), Some(reference)),
+    ] {
+        let mut batch = Request::FileHashBatch(vec![inside(), refused]);
+        assert!(authority.authorize(&mut batch, false).is_err(), "{batch:?}");
+    }
+    let long = vec![inside(); proto::MAX_HASHED_FILES + 1];
+    let response = authority.test_ops().handle(&Request::FileHashBatch(long));
+    assert!(
+        matches!(response, proto::Response::EndpointError(_)),
+        "{response:?}"
+    );
+}
+
 #[test]
 fn hardlinks_need_the_signed_option_and_keep_to_the_existing_object_policy() {
     use std::os::unix::fs::MetadataExt;
@@ -9972,6 +10093,7 @@ fn small_patch(
         unchanged_flags: 0,
         condition: proto::TargetCondition::Any,
         update_in_place: false,
+        replace: false,
     }
 }
 

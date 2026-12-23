@@ -71,6 +71,7 @@ pub(crate) fn end_switch_at(before: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
         std::thread::sleep(switch_timeout());
         before();
+        crate::process::termination::run_first(CLEANUP);
         unsafe {
             if libc::getpgrp() == libc::getpid() {
                 libc::kill(0, libc::SIGKILL);
@@ -79,6 +80,10 @@ pub(crate) fn end_switch_at(before: impl FnOnce() + Send + 'static) {
         }
     });
 }
+
+/// How long a switch that ends by itself may take to remove its private
+/// directories.
+const CLEANUP: Duration = Duration::from_secs(1);
 
 /// When this process, a switch, ends by itself (`end_switch_at`).
 static ENDS: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -138,6 +143,7 @@ impl LoginWatch {
                 defer_after_login(&control);
                 crate::output::diagnostic!("syq persist: {error}");
                 end_own_group();
+                crate::process::termination::run_first(CLEANUP);
                 unsafe { libc::_exit(LOGIN_NEEDED_EXIT) }
             });
         }

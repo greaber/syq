@@ -24,10 +24,20 @@ pub(crate) struct SshMultiplexer {
     pub(super) session_pool: bool,
     pub(super) reuse_for_workers: AtomicBool,
     pub(super) workers_rejected: AtomicBool,
-    pub(super) connections: crate::ssh_connect::Connections,
     /// A control session ran when no persistent master was live, so it became
     /// the master, which keeps running after this command.
     pub(super) starting_master: AtomicBool,
+    /// This run's private login may come from the command before and go on to
+    /// the next one.
+    pub(super) kept: Option<kept_login::KeptLogin>,
+}
+
+impl Drop for SshMultiplexer {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.kept {
+            kept.leave(&self.path);
+        }
+    }
 }
 
 // Keepalives detect dead transports so a later command can reconnect. Durable
@@ -59,7 +69,14 @@ pub(crate) struct SshSharing<'a> {
     /// connection kept open never forwards (`PERSISTENT_NO_FORWARDING`), so
     /// commands that ask for either share connections only within the run.
     pub(crate) persist: bool,
+    /// Whether a login may go on to the next command (`kept_login`). Only
+    /// commands that ask for debug output, a log file, or port or tunnel
+    /// forwarding rule that out.
+    pub(crate) keep: bool,
 }
+
+/// The option letters that take a value in OpenSSH's ssh(1).
+const VALUED: &[u8] = b"bceilmopBDEFIJLOPQRSwW";
 
 /// The options of an `--rsh` command that syq can treat as its default `ssh`
 /// plus those options: shared and persistent connections work as usual, with
@@ -72,9 +89,7 @@ pub(crate) fn shareable_ssh_options(rsh: &[String]) -> Option<SshSharing<'_>> {
     if !program.ends_with("ssh") {
         return None;
     }
-    // The option letters that take a value in OpenSSH's ssh(1).
-    const VALUED: &[u8] = b"bceilmopBDEFIJLOPQRSwW";
-    let mut persist = true;
+    let (mut persist, mut keep) = (true, true);
     let mut index = 0;
     while index < options.len() {
         let argument = options[index].as_str();
@@ -86,8 +101,11 @@ pub(crate) fn shareable_ssh_options(rsh: &[String]) -> Option<SshSharing<'_>> {
         for (at, letter) in letters.bytes().enumerate() {
             match letter {
                 b'M' => return None,
-                // Debug output, or agent, port or tunnel forwarding.
-                b'v' | b'A' | b'L' | b'R' | b'D' | b'w' => persist = false,
+                b'A' => persist = false,
+                // Debug output, or port or tunnel forwarding.
+                b'v' | b'L' | b'R' | b'D' | b'w' => (persist, keep) = (false, false),
+                // A log file, which the login would keep open.
+                b'E' => keep = false,
                 _ => {}
             }
             if VALUED.contains(&letter) {
@@ -125,15 +143,14 @@ pub(crate) fn shareable_ssh_options(rsh: &[String]) -> Option<SshSharing<'_>> {
                     if quoted
                         || (named("LogLevel")
                             && (setting.starts_with("debug") || setting == "verbose"))
-                        || (["ForwardAgent", "Tunnel"]
-                            .iter()
-                            .any(|option| named(option))
-                            && setting != "no")
+                        || (named("Tunnel") && setting != "no")
                         || (named("ClearAllForwardings") && setting != "yes")
                         || ["LocalForward", "RemoteForward", "DynamicForward"]
                             .iter()
                             .any(|forward| named(forward))
                     {
+                        (persist, keep) = (false, false);
+                    } else if named("ForwardAgent") && setting != "no" {
                         persist = false;
                     }
                 }
@@ -141,7 +158,11 @@ pub(crate) fn shareable_ssh_options(rsh: &[String]) -> Option<SshSharing<'_>> {
             }
         }
     }
-    Some(SshSharing { options, persist })
+    Some(SshSharing {
+        options,
+        persist,
+        keep,
+    })
 }
 
 /// Whether syq can keep a persistent connection for an `--rsh` command
@@ -149,6 +170,56 @@ pub(crate) fn shareable_ssh_options(rsh: &[String]) -> Option<SshSharing<'_>> {
 pub(crate) fn rsh_persists_connections(rsh: &str) -> bool {
     shell_words::split(rsh)
         .is_ok_and(|words| shareable_ssh_options(&words).is_some_and(|sharing| sharing.persist))
+}
+
+/// `options` with the relative files of `-i` and `-F` found from `directory`,
+/// so that they also work in another one. Everything else stays as it is: only
+/// ssh knows whether another value is a path, and how to quote it.
+pub(crate) fn absolute_ssh_files(options: &[String], directory: &std::path::Path) -> Vec<String> {
+    let absolute = |letter: u8, path: &str| {
+        let absolute = directory.join(path).to_str()?.to_owned();
+        // ssh expands these in a key's name, also in the directory's part.
+        let expands = path.starts_with(['~', '%', '$']) || absolute.contains(['%', '$']);
+        let as_written = path.is_empty()
+            || path.starts_with('/')
+            || path.eq_ignore_ascii_case("none")
+            || (letter == b'i' && expands);
+        (!as_written).then_some(absolute)
+    };
+    let mut found = options.to_vec();
+    let mut index = 0;
+    while index < found.len() {
+        let argument = found[index].clone();
+        index += 1;
+        let Some(at) = argument
+            .bytes()
+            .skip(1)
+            .position(|letter| VALUED.contains(&letter))
+            .map(|at| at + 1)
+        else {
+            continue;
+        };
+        let letter = argument.as_bytes()[at];
+        let names_file = matches!(letter, b'i' | b'F');
+        let inline = at + 1 < argument.len();
+        let value = if inline {
+            &argument[at + 1..]
+        } else {
+            index += 1;
+            match found.get(index - 1) {
+                Some(value) => value.as_str(),
+                None => break,
+            }
+        };
+        if let Some(path) = names_file.then(|| absolute(letter, value)).flatten() {
+            if inline {
+                found[index - 1] = format!("{}{path}", &argument[..=at]);
+            } else {
+                found[index - 1] = path;
+            }
+        }
+    }
+    found
 }
 
 /// The options that identify a persistent connection. Relative paths to local
@@ -180,7 +251,6 @@ pub(crate) fn persistent_ssh_options(
         "UserKnownHostsFile",
         "XAuthLocation",
     ];
-    const VALUED: &[u8] = b"bceilmopBDEFIJLOPQRSwW";
     let absolute = |path: &str| -> Option<String> {
         if path.starts_with(['/', '~', '%', '$']) || path.eq_ignore_ascii_case("none") {
             return Some(path.to_owned());
@@ -385,21 +455,41 @@ pub(super) fn background_notice(
     format!("persistence keeps {these} running in the background: {list}. `{stop}` stops {them}.")
 }
 
-/// A directory for this run's SSH sockets.
-pub(crate) fn private_ssh_directory() -> Result<crate::private_broker::SignalCleanedDir> {
+/// The control socket in the directory for this run's SSH sockets.
+pub(crate) const LOGIN_SOCKET: &str = "socket";
+
+/// A directory in `parent` for this run's SSH sockets.
+pub(crate) fn private_ssh_directory(
+    parent: &std::path::Path,
+) -> Result<crate::private_broker::SignalCleanedDir> {
     // An operation that cancels gracefully on a signal keeps it; its
     // directory goes only if something else ends the process on one.
     if crate::process::signals::operation_cancels_on_signals() {
-        crate::private_broker::SignalCleanedDir::when_signals_are_handled("syq-ssh-")
+        crate::private_broker::SignalCleanedDir::when_signals_are_handled(parent, "syq-ssh-")
     } else {
-        crate::private_broker::SignalCleanedDir::new("syq-ssh-")
+        crate::private_broker::SignalCleanedDir::new_in(parent, "syq-ssh-")
     }
 }
 
 impl SshMultiplexer {
     pub(crate) fn new() -> Result<Self> {
-        let directory = private_ssh_directory().context("create private SSH control directory")?;
-        let path = directory.path().join("socket");
+        Self::private(&std::env::temp_dir(), None)
+    }
+
+    /// As `new`, but the login may come from the command before, and may go
+    /// on to the next one.
+    pub(crate) fn handing_on() -> Result<Self> {
+        let parent = crate::persistence::ensure_login_parent()?;
+        Self::private(&parent, Some(kept_login::KeptLogin::new(&parent)))
+    }
+
+    pub(super) fn private(
+        parent: &std::path::Path,
+        kept: Option<kept_login::KeptLogin>,
+    ) -> Result<Self> {
+        let directory =
+            private_ssh_directory(parent).context("create private SSH control directory")?;
+        let path = directory.path().join(LOGIN_SOCKET);
         crate::persistence::validate_openssh_socket_path(&path)?;
         Ok(Self {
             directory: Some(directory),
@@ -413,8 +503,8 @@ impl SshMultiplexer {
             session_pool: false,
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
-            connections: Default::default(),
             starting_master: AtomicBool::new(false),
+            kept,
         })
     }
 
@@ -444,8 +534,8 @@ impl SshMultiplexer {
             session_pool: ssh.is_none(),
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
-            connections: Default::default(),
             starting_master: AtomicBool::new(false),
+            kept: None,
         })
     }
 
@@ -467,8 +557,8 @@ impl SshMultiplexer {
             session_pool: true,
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
-            connections: Default::default(),
             starting_master: AtomicBool::new(false),
+            kept: None,
         }
     }
 
@@ -489,6 +579,20 @@ impl SshMultiplexer {
             && !crate::persistence::socket_is_ready(&self.path).unwrap_or(true)
         {
             self.starting_master.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this run's own login can take further control sessions.
+    pub(super) fn login_is_open(&self) -> bool {
+        self.kept
+            .as_ref()
+            .is_some_and(|kept| kept.is_open(&self.path))
+    }
+
+    /// The next control session makes a new login.
+    pub(super) fn forget_login(&self) {
+        if let Some(kept) = &self.kept {
+            kept.forget(&self.path);
         }
     }
 

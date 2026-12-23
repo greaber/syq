@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -43,6 +44,10 @@ HEADS = collections.Counter()
 # first 32 to pass for chance.
 ACTIVE = {'now': 0, 'most': None, 'refused': 0}
 HAS_REFUSED = threading.Event()
+# The most entries on a page of a listing, how many pages were asked for, and
+# which of them do not say whether the listing goes on: one by its number, or
+# 'all'.
+PAGES = {'size': None, 'asked': 0, 'unsaid': None}
 LOCK = threading.Lock()
 
 
@@ -135,20 +140,31 @@ class Handler(fake_s3.Handler):
         after = query.get('start-after', [''])[0] or query.get('continuation-token', [''])[0]
         with LOCK:
             keys = sorted(key for key in OBJECTS if key.startswith(prefix) and key > after)
+            PAGES['asked'] += 1
+            unsaid = PAGES['unsaid'] in ('all', PAGES['asked'])
+            size = PAGES['size']
         contents, prefixes = [], []
+        ending = '<IsTruncated>false</IsTruncated>'
         for key in keys:
             rest = key[len(prefix):]
-            if delimiter and delimiter in rest:
-                common = prefix + rest.split(delimiter)[0] + delimiter
-                if common not in prefixes:
-                    prefixes.append(common)
+            common = prefix + rest.split(delimiter)[0] + delimiter if delimiter and delimiter in rest else None
+            if common in prefixes:
+                continue
+            if len(contents) + len(prefixes) == size:
+                ending = ('<IsTruncated>true</IsTruncated>'
+                          f'<NextContinuationToken>{escape(last)}</NextContinuationToken>')
+                break
+            # What a next page starts after: this key, or all below this prefix.
+            last = common + chr(0x10ffff) if common else key
+            if common:
+                prefixes.append(common)
                 continue
             with LOCK:
                 data = OBJECTS[key]
             contents.append(f'<Contents><Key>{escape(key)}</Key><Size>{len(data)}</Size>'
                             f'<ETag>{escape(etag(data))}</ETag>'
                             '<LastModified>2020-09-13T12:26:40.000Z</LastModified></Contents>')
-        body = ('<ListBucketResult><IsTruncated>false</IsTruncated>'
+        body = ('<ListBucketResult>' + ('' if unsaid else ending)
                 + ''.join(contents)
                 + ''.join(f'<CommonPrefixes><Prefix>{escape(p)}</Prefix></CommonPrefixes>' for p in prefixes)
                 + f'<KeyCount>{len(contents) + len(prefixes)}</KeyCount></ListBucketResult>')
@@ -377,6 +393,97 @@ def mv_case(s3):
         assert not any(key.startswith('pair/') for key in OBJECTS), OBJECTS.keys()
 
 
+def undecided(s3):
+    """Leave out whether a listing goes on, once in each page that a command
+    asks for and then in all. The command must still do all it says, or fail
+    and lose nothing: more objects may follow, and it must not take them for
+    gone, or not mention that it left them out."""
+    local = Path(TEMP, 'local')
+    names = [f'{directory}/{i}' for directory in ('a', 'b', 'c') for i in range(3)] + ['top']
+    here = lambda: {str(path.relative_to(local)): path.read_bytes()
+                    for path in local.rglob('*') if path.is_file()}
+    there = lambda prefix: {key.removeprefix(prefix): data for key, data in OBJECTS.items()
+                            if key.startswith(prefix)}
+    wanted = {name: name.encode() for name in names}
+    old = {'a/old': b'old', 'old': b'old'}
+    everything = wanted | old
+
+    def reset(files, source, destination):
+        shutil.rmtree(local, ignore_errors=True)
+        local.mkdir()
+        for name, data in files.items():
+            (local / name).parent.mkdir(exist_ok=True)
+            (local / name).write_bytes(data)
+        OBJECTS.clear()
+        META.clear()
+        OBJECTS.update({'src/' + name: data for name, data in source.items()})
+        OBJECTS.update({'dst/' + name: data for name, data in destination.items()})
+
+    bucket = ['s3://bucket', *s3]
+    cases = {
+        'download that prunes': (
+            ['cp', '--from', *bucket, '--srcs-in', 'src', '--into', 'local', '--prune'],
+            (everything, wanted, {}), lambda: here() == wanted, lambda: here() == everything),
+        'download': (
+            ['cp', '--from', *bucket, '--srcs-in', 'src', '--into', 'local'],
+            ({}, wanted, {}), lambda: here() == wanted, lambda: True),
+        'move': (
+            ['mv', '--from', *bucket, '--srcs-in', 'src', '--into', 'local'],
+            ({}, wanted, {}), lambda: here() == wanted and not there('src/'),
+            lambda: there('src/') == wanted),
+        'removal': (
+            ['rm', '--on', *bucket, '--src-dir', 'src'],
+            ({}, wanted, {}), lambda: not there('src/'), lambda: there('src/') == wanted),
+        'copy in the bucket that prunes': (
+            ['cp', '--from', *bucket, '--srcs-in', 'src', '--to', 's3://bucket', '--into', 'dst', '--prune'],
+            ({}, wanted, everything), lambda: there('dst/') == wanted,
+            lambda: there('dst/') == everything),
+        'upload that prunes': (
+            ['cp', '--srcs-in', 'local', '--to', *bucket, '--into', 'dst', '--prune',
+             '--s3-directory-markers=none'],
+            (wanted, {}, everything), lambda: there('dst/') == wanted,
+            lambda: there('dst/') == everything),
+        'upload': (
+            ['cp', '--srcs-in', 'local', '--to', *bucket, '--into', 'dst',
+             '--s3-directory-markers=none'],
+            (wanted, {}, old), lambda: there('dst/') == everything, lambda: False),
+    }
+    PAGES['size'] = 4
+    for name, (command, state, done, safe) in cases.items():
+        # With 1, syq takes this service to list in byte order, and lists in
+        # other ways.
+        for order in ('0', '1'):
+            ENV['SYQ_TEST_S3_DIVIDE_LISTINGS'] = order
+            failures = 0
+            page = 1
+            while True:
+                reset(*state)
+                PAGES.update(asked=0, unsaid=page)
+                result = subprocess.run([SYQ, *command], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        timeout=60, env=ENV, cwd=TEMP)
+                said = result.stderr.decode(errors='replace')
+                case = (name, order, page, result.returncode, said)
+                assert done() if result.returncode == 0 else safe(), (case, here(), OBJECTS)
+                if result.returncode:
+                    failures += 1
+                    assert 'incomplete S3 listing: the service did not say' in said, case
+                    # A copy that only lacks the listing of its destination
+                    # goes on without deleting.
+                    deletes = name == 'removal' or name.endswith('prunes')
+                    kept = 'nothing was deleted' in said or 'skipping deletions' in said
+                    assert not deletes or kept, case
+                if page == 'all':
+                    break
+                # One more run finds no page left to spoil.
+                if PAGES['asked'] < page:
+                    assert result.returncode == 0, case
+                    page = 'all'
+                else:
+                    page += 1
+            assert (result.returncode == 0) == (name == 'upload'), case
+            assert (failures > 1) == (name != 'upload'), (case, failures)
+
+
 with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
         Server(('127.0.0.1', 0), Handler) as server:
     TEMP = str(Path(TEMP).resolve())
@@ -386,5 +493,5 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=os.devnull,
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
-    {'mv': mv_case, 'changed': changed_during_comparison}[CASE](connection(server.server_port))
+    {'mv': mv_case, 'changed': changed_during_comparison, 'undecided': undecided}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

@@ -104,6 +104,8 @@ struct Directories {
     /// Marker directories this download created, recorded before creating
     /// them so a marker job never mistakes one for an existing directory.
     created: std::sync::Mutex<HashSet<Vec<u8>>>,
+    /// The markers that have been copied, or left out on purpose.
+    settled: std::sync::Mutex<HashSet<Vec<u8>>>,
 }
 
 impl Directories {
@@ -128,6 +130,7 @@ impl Directories {
             metadata: Mutex::new(Vec::new()),
             markers,
             created: Default::default(),
+            settled: Default::default(),
         })
     }
 
@@ -189,6 +192,22 @@ impl Directories {
         self.created.lock().unwrap().contains(path)
     }
 
+    fn settle_marker(&self, path: &str) -> Result<()> {
+        let path = directory_key(&RelativePath::new(path.as_bytes())?);
+        self.settled.lock().unwrap().insert(path);
+        Ok(())
+    }
+
+    /// The new directories to give the usual permissions, unless their markers
+    /// ask for others, and those that stay private, since their markers have
+    /// not been read and may ask for that.
+    fn by_marker(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let settled = self.settled.lock().unwrap();
+        let created = self.created.lock().unwrap();
+        let known = |path: &Vec<u8>| !self.markers.contains(path) || settled.contains(path);
+        created.iter().cloned().partition(known)
+    }
+
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
         self.before_write(root, path);
         root.create_missing_parents_with(path, &mut |parent| self.creation_mode(parent))
@@ -219,6 +238,13 @@ pub(super) struct Engine {
     discovery: OnceLock<Discovery>,
     /// What earlier copies learned about the objects this one lists.
     seen: OnceLock<Arc<Seen>>,
+    /// What a listing of the source shows, for a copy between buckets.
+    sources: OnceLock<Arc<Seen>>,
+    /// Told once a copy between buckets lists its source.
+    listing: tokio::sync::Notify,
+    listed_source: std::sync::atomic::AtomicBool,
+    /// The first few keys of the destination, under this prefix.
+    sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -384,6 +410,18 @@ fn slow(took: Duration) -> bool {
 /// Turns to read such a part, for all files together.
 static PARTS_AHEAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
+/// How long a download in parts goes on before there is a record of it. One that
+/// fails or is interrupted before keeps its finished parts all the same. Only if
+/// syq is killed, a rerun starts it over, and the partial file stays.
+fn worth_keeping() -> Duration {
+    // Tests do not wait that long.
+    #[cfg(debug_assertions)]
+    if let Ok(after) = std::env::var("SYQ_TEST_S3_KEEP_AFTER_MS") {
+        return Duration::from_millis(after.parse().expect("milliseconds"));
+    }
+    Duration::from_secs(10)
+}
+
 /// Whether a part of an upload has failed, so that the others can stop.
 type Failed = Arc<tokio::sync::watch::Sender<bool>>;
 
@@ -421,6 +459,9 @@ struct DownloadState {
     version: Option<String>,
     size: u64,
     part_size: u64,
+    /// The path below the root, in a record only the name: the partial file is
+    /// beside the file, and the next run can have another root.
+    #[serde(serialize_with = "file_name")]
     partial: String,
     dev: u64,
     ino: u64,
@@ -428,6 +469,10 @@ struct DownloadState {
     hash_algorithm: HashAlgorithm,
     // Comes last: `State::add` adds parts at the end of the record.
     parts: BTreeMap<u64, String>,
+}
+
+fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(path.rsplit('/').next().unwrap_or(path))
 }
 
 /// What listing an upload's destination found, and under which prefixes it
@@ -600,6 +645,10 @@ impl Engine {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
+            sampled: Default::default(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
@@ -620,13 +669,14 @@ impl Engine {
         let work = async move {
             let result = engine.clone().copy().await;
             // What was learned holds however the copy ended.
-            if let Some(seen) = engine.seen.get().filter(|_| !engine.args.dry_run) {
-                seen.save();
-            }
+            let seen = engine.seen.get().into_iter().chain(engine.sources.get());
+            seen.filter(|_| !engine.args.dry_run)
+                .for_each(|seen| seen.save());
             result
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, terminate) = &mut *signals;
+        let mut hang_up = crate::process::signals::hang_up()?;
         tokio::pin!(work);
         let outage = self.outage.clone();
         let source_outage = self.source.as_ref().map(|source| source.outage.clone());
@@ -644,18 +694,26 @@ impl Engine {
             }),
             _ = sigint.recv() => Some("interrupted"),
             _ = terminate.recv() => Some("terminated"),
+            _ = hang_up.recv() => Some("terminated by a hang-up"),
             _ = outage.stopped() => None,
             _ = source_stopped => None,
         };
-        self.cancelled.store(true, Relaxed);
-        self.cancel_wake.notify_waiters();
-        self.uploads.cancel();
+        // Its requests fail together where the copy has ended by itself.
+        let ended = self.cancelled.load(Relaxed);
+        self.cancel();
         // Drain started requests before exit.
-        let _ = work.await;
+        let result = work.await;
         match interrupted {
+            None if ended && result.is_err() => result,
             Some(interrupted) => bail!("S3 copy {interrupted}; rerun the command to continue"),
             None => bail!("{}", super::outage::Outage::message()),
         }
+    }
+    /// Stop the requests under way, and begin no others.
+    fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+        self.cancel_wake.notify_waiters();
+        self.uploads.cancel();
     }
     fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(!self.cancelled.load(Relaxed), "S3 copy cancelled");
@@ -720,7 +778,8 @@ impl Engine {
             // asked about at once.
             let unknown = plan
                 .iter()
-                .filter(|source| self.remembered_upload(source).is_none());
+                .filter(|source| self.remembered_upload(source).is_none())
+                .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
             if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
@@ -728,6 +787,7 @@ impl Engine {
                 })
                 .await?;
             }
+            self.compare_plan(&plan).await?;
             // The complete listing that pruning needs shows these too.
             if self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
@@ -912,11 +972,11 @@ impl Engine {
             let DownloadPlan {
                 jobs: mut plan,
                 mut prune,
-                service_times,
+                mut service_times,
                 single_object: _,
-            } = self.download_plan(&destination.prefix).await?;
-            self.authorize_downloads(&mut plan).await?;
-            self.finish_authorization().await?;
+            } = self
+                .download_plan(&destination.prefix, Some(&destination))
+                .await?;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
@@ -925,6 +985,19 @@ impl Engine {
             self.progress.scan_done.store(true, Relaxed);
             let report = !self.args.quiet || self.progress.results_writer().is_some();
             let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
+            let overlaps = self.copies_during_lookups();
+            if self.authorization.is_some() {
+                // Each object is looked up first, and shows its time itself.
+                service_times.clear();
+            }
+            if self.authorization.is_some() && !overlaps {
+                let (ready, mut signed) = tokio::sync::mpsc::channel(plan.len().max(1));
+                self.authorize_downloads(plan, ready).await?;
+                plan = Vec::with_capacity(signed.len());
+                while let Some(job) = signed.recv().await {
+                    plan.push(job);
+                }
+            }
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
@@ -938,7 +1011,7 @@ impl Engine {
                 fills_destination,
                 self.args.delete,
             );
-            let mut copies_finished = false;
+            let mut finishes = false;
             let transferred = async {
                 if self.args.copy_policy.prune_before {
                     directory_access.prepare(&destination, &plan)?;
@@ -954,7 +1027,7 @@ impl Engine {
                 } else {
                     None
                 };
-                parallel(plan, workers, |mut job| {
+                let copy = |mut job: Download| {
                     let service_time = service_times.next().flatten();
                     let engine = self.clone();
                     let dst = destination.clone();
@@ -962,13 +1035,21 @@ impl Engine {
                     // Admission invokes this closure in plan order. Preparing
                     // here keeps queued downloads' directories untouched and
                     // needs no lock shared by the running file transfers.
-                    let prepared = directory_access.prepare(&dst, std::slice::from_ref(&job));
+                    let prepared = self
+                        .check_cancelled()
+                        .and_then(|()| directory_access.prepare(&dst, std::slice::from_ref(&job)));
                     async move {
                         engine.check_cancelled()?;
                         let result = match prepared {
                             Ok(()) => {
                                 match engine
-                                    .download(&mut job, &dst, dirs, service_time, local_limit)
+                                    .download(
+                                        &mut job,
+                                        &dst,
+                                        dirs.clone(),
+                                        service_time,
+                                        local_limit,
+                                    )
                                     .await
                                 {
                                     Err(error) => Err(engine.archive_error(&job.key, error).await),
@@ -1006,6 +1087,9 @@ impl Engine {
                             }
                             error
                         });
+                        if job.kind == ObjectKind::Dir && result.is_ok() {
+                            dirs.settle_marker(&job.path)?;
+                        }
                         if matches!(result, Ok(Outcome::Skipped(_))) {
                             engine.progress.bytes_skipped.fetch_add(job.size, Relaxed);
                         }
@@ -1018,9 +1102,27 @@ impl Engine {
                         );
                         Ok(())
                     }
-                })
-                .await?;
-                copies_finished = true;
+                };
+                if overlaps {
+                    let (ready, signed) = tokio::sync::mpsc::channel(plan.len().max(1));
+                    let signing = async {
+                        let result = self.authorize_downloads(plan, ready).await;
+                        if result.is_err() && !self.cancelled.load(Relaxed) {
+                            // The rest cannot be signed for, which ends the
+                            // copy. The directories it has filled are done.
+                            finishes = true;
+                            self.cancel();
+                        }
+                        result
+                    };
+                    let copying =
+                        super::admission::parallel_stream(signed, Vec::new(), workers, copy);
+                    let (signing, copying) = tokio::join!(signing, copying);
+                    signing.and(copying)?;
+                } else {
+                    parallel(plan, workers, copy).await?;
+                }
+                finishes = true;
                 self.progress.finish_transfer();
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(
@@ -1043,13 +1145,17 @@ impl Engine {
                     &destination,
                     &directories,
                     directory_access.into_restorations(),
-                    !copies_finished,
+                    !finishes,
                 )
                 .await;
             // The destination's ancestors are restored last.
             let restored = path_access.restore();
-            finished?;
+            if let (Err(_), Err(error)) = (&transferred, &finished) {
+                // The copy ended for another reason, which it returns.
+                self.progress.error(&format!("{error:#}"));
+            }
             transferred?;
+            finished?;
             restored?;
         }
         Ok(())
@@ -1080,8 +1186,25 @@ impl Engine {
                 .collect::<Result<_>>()?
         };
         if !aborted {
-            for path in directories.created.lock().unwrap().iter() {
-                entries.entry(path.clone()).or_insert(None);
+            let (open, mut private) = directories.by_marker();
+            // One may have failed to be created.
+            private.retain(|path| {
+                RelativePath::new(path)
+                    .is_ok_and(|path| destination.root.metadata(&path).is_ok_and(|m| m.is_dir()))
+            });
+            for path in open {
+                entries.entry(path).or_insert(None);
+            }
+            if let Some(first) = private.first() {
+                self.progress.warning(&format!(
+                    "{} stays private (mode 0700), because its directory marker was not applied{}",
+                    crate::output::display_name(first),
+                    match private.len() - 1 {
+                        0 => String::new(),
+                        1 => "; so does 1 other new directory".into(),
+                        others => format!("; so do {others} other new directories"),
+                    }
+                ));
             }
         }
         for path in widened.keys() {
@@ -1415,7 +1538,8 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
-        if plan.len() < 2 {
+        // A copy between buckets may have listed all of it beside the source.
+        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -1479,7 +1603,13 @@ impl Engine {
                 }
                 plan.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
                 let keys = discovery::Keys::new(plan.iter().map(&key));
-                let whole = discovery::Segment::whole(prefixes[0].clone(), &keys);
+                // A copy between buckets may have had a look at it already.
+                let (prefix, first) = match self.sampled.lock().unwrap().take() {
+                    Some((prefix, page)) => (prefix, Some(page)),
+                    None => (prefixes[0].clone(), None),
+                };
+                let whole = discovery::Segment::whole(prefix, &keys);
+                let keys = keys.after(first);
                 return self.start_discovery(vec![whole], keys).await;
             }
             // Under signatures, each signed prefix is listed for the planned
@@ -1870,7 +2000,7 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
-        if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
+        if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
             return Ok(UploadPreparation::Finished(Outcome::existence_skip(
@@ -1887,8 +2017,18 @@ impl Engine {
                 Listed::Unknown => true,
                 // A later listing knows better.
                 Listed::Absent => false,
-                Listed::Present(size) => size == object.size,
+                Listed::Present(size) | Listed::Copied(size) => size == object.size,
             });
+        if remembered.is_none() && listed != Listed::Absent {
+            let size = match listed {
+                Listed::Present(size) => size,
+                _ => source.object_size(),
+            };
+            let outcome = (size == source.object_size()).then(|| self.listed_upload(&source));
+            if let Some(outcome) = outcome.flatten() {
+                return Ok(UploadPreparation::Finished(outcome));
+            }
+        }
         let head = if listed == Listed::Absent || remembered.is_some() {
             None
         } else {
@@ -1900,7 +2040,7 @@ impl Engine {
                 && match listed {
                     Listed::Unknown => true,
                     Listed::Absent => false,
-                    Listed::Present(listed_size) => listed_size == source.meta.len,
+                    Listed::Present(size) | Listed::Copied(size) => size == source.meta.len,
                 };
             let unresolved = position.filter(|_| {
                 ask_checksums
@@ -1988,11 +2128,17 @@ impl Engine {
             }
         });
         let mut basis = MatchBasis::quick(source.kind(), self.args.copy_policy.compare);
-        if requested_algorithm.is_none()
-            && existing
-                .as_ref()
-                .is_some_and(|o| self.upload_contents_match(&source, size, o))
-        {
+        let quick = existing
+            .as_ref()
+            .is_some_and(|object| self.upload_contents_match(&source, size, object));
+        let known = !quick
+            && existing.as_ref().is_some_and(|object| {
+                object.kind() == source.kind() && self.known_same(object, &source.meta)
+            });
+        if requested_algorithm.is_none() && (quick || known) {
+            if known {
+                basis = MatchBasis::StoredHash;
+            }
             if source.kind() == ObjectKind::File {
                 // Opening validates the pinned scan identity without reading the
                 // body. Explicit content checks still take the hashing path.
@@ -2048,12 +2194,33 @@ impl Engine {
         // existing object, or checksums that all requests carry. Whether the
         // service has asked for Content-MD5 in this run must not matter: a
         // rerun could not go on with an upload that began the other way.
-        let unread = size > part_size
+        let mut unread = size > part_size
             && source.kind() == ObjectKind::File
             && requested_algorithm.is_none()
-            && comparison_algorithm.is_none()
             && algorithm == Algorithm::None
             && !super::checksum::plain_http(self.options.endpoint.as_deref());
+        // Comparing with a checksum of the service takes a read of its own, which
+        // most often finds that there is nothing to send. A file that differs
+        // is read again as it is sent. Where the object has a stored hash, one
+        // read finds that and the one to store.
+        let of_service = stored_hash.is_some()
+            && comparable
+                .and_then(|object| object.metadata.as_ref()?.hash.as_ref())
+                .is_none();
+        let compared = match comparison_algorithm {
+            Some(algorithm) if unread && of_service => {
+                let turn = self.turn_to_read_first().await?;
+                let source = source.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    let _turn = turn;
+                    let hash = local::hash_file_as(source.open()?, algorithm)?;
+                    source.open().map(|_| hash)
+                });
+                Some(read.await??)
+            }
+            _ => None,
+        };
+        unread &= comparison_algorithm.is_none() || compared.is_some();
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
         let reservation = if self.authorization.is_none()
@@ -2098,6 +2265,13 @@ impl Engine {
                 ));
             }
             let file = source_clone.open()?;
+            #[cfg(debug_assertions)]
+            if !unread {
+                crate::fsops::record_test_event(
+                    "SYQ_TEST_LOCAL_HASHES",
+                    format_args!("hash {size}"),
+                )?;
+            }
             if let Some(reservation) = reservation {
                 let trace = super::diagnostics::upload_buffer(reservation.num_permits() as u64);
                 let held = super::file_body::Held::read(&file, size, (reservation, trace))?;
@@ -2141,7 +2315,7 @@ impl Engine {
         .await??;
         let (whole_digest, comparison_digest, checksums) = match hashes {
             Some(hashes) => (Some(hashes.whole), hashes.comparison, hashes.checksums),
-            None => (None, None, Vec::new()),
+            None => (None, compared, Vec::new()),
         };
         if let Some(expected) = expected_hash {
             if !whole_digest
@@ -2163,6 +2337,7 @@ impl Engine {
         } else {
             upload_identity(algorithm, size, part_size, &checksums, &metadata)
         };
+        let mut asked = None;
         let mut same_contents = existing
             .as_ref()
             .is_some_and(|object| self.upload_contents_match(&source, size, object));
@@ -2193,13 +2368,13 @@ impl Engine {
                         .map(|head| client::from_head(&source.key, &head))
                         .transpose()?
                         .inspect(|object| self.learn(object, clock));
-                    same_contents = object.is_some_and(|object| {
-                        let hash = self.stored_comparison_hash(&object);
-                        (object.kind(), object.size) == (source.kind(), size)
-                            && hash.is_some_and(|(stored, hash)| {
-                                stored == algorithm && hash.eq_ignore_ascii_case(&source_hash)
-                            })
-                    });
+                    let still = |object: &Object| {
+                        let seen = self.seen.get();
+                        object.kind() == source.kind()
+                            && seen.is_some_and(|seen| seen.has_contents_of(&source.key, object))
+                    };
+                    same_contents = object.as_ref().is_some_and(still);
+                    asked = object;
                 }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
@@ -2219,6 +2394,11 @@ impl Engine {
             ))
         );
         if same_contents {
+            if source.kind() == ObjectKind::File {
+                let reported = existing.as_ref().filter(|_| head.is_some());
+                let reported = asked.as_ref().or(reported);
+                self.found_same(&source.key, reported, &source.meta);
+            }
             return self
                 .prepare_accepted_upload(
                     source,
@@ -2907,20 +3087,29 @@ impl Engine {
     }
 
     /// Everything under a source prefix, from its `first` page on where that has
-    /// been read.
+    /// been read. `here` tells whether a download goes to a directory that has
+    /// something in it.
     async fn list_source(
         &self,
         base: &str,
         matcher: Option<&ignore::gitignore::Gitignore>,
         prefix: &str,
         first: Option<Page>,
+        here: bool,
     ) -> Result<client::Listing> {
         let locations = &self.args.native.locations;
         let sources = &locations[..locations.len() - 1];
         self.recall_downloads(base, sources);
+        self.listed_source.store(true, Relaxed);
+        self.listing.notify_one();
+        if let Some(seen) = self.seen.get().filter(|_| here) {
+            self.compare(seen);
+        }
         let bucket = self.options.route.source_bucket();
-        // The names after this one are looked up meanwhile.
-        let requests = (sources.len() > 1).then(|| self.source_requests());
+        // The names after this one are looked up meanwhile, or the destination
+        // is listed.
+        let both = self.lists_both();
+        let requests = (sources.len() > 1 || both).then(|| self.source_requests());
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
@@ -2938,13 +3127,29 @@ impl Engine {
                 slots: None,
                 requests,
                 first,
-                seen: self.seen.get().map(Arc::as_ref),
+                seen: self.source_records().map(Arc::as_ref),
+                // With records, or a note that names none, there were not
+                // several. What decides about deletions takes no shortcut without one.
+                again: (both
+                    && sources.len() == 1
+                    && self.sources.get().is_some_and(|seen| !seen.knows_places()))
+                    || (here
+                        && !self.args.delete
+                        && self.seen.get().is_some_and(|seen| seen.is_empty())),
+                beside: both,
+                decided: false,
             },
         )
         .await
     }
 
-    async fn download_plan(self: &Arc<Self>, destination_prefix: &str) -> Result<DownloadPlan> {
+    /// Plan a copy from the objects it names. A download gives its
+    /// `destination`, which can show that it has been there before.
+    async fn download_plan(
+        self: &Arc<Self>,
+        destination_prefix: &str,
+        destination: Option<&Arc<Destination>>,
+    ) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
         let count = self.args.native.locations.len() - 1;
         let base: Arc<str> = local::key_path(
@@ -3066,8 +3271,9 @@ impl Engine {
         if locations.len() == 1 {
             self.recall_downloads(&base, locations);
         }
-        let list = async |prefix: &str, first| {
-            self.list_source(&base, matcher.as_deref(), prefix, first)
+        let list = async |prefix: &str, path: &str, first| {
+            let here = recall::holds_files(destination, path);
+            self.list_source(&base, matcher.as_deref(), prefix, first, here)
                 .await
         };
         // Look up several names side by side, and read the first page of each
@@ -3089,6 +3295,7 @@ impl Engine {
         };
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
+            let destination = destination.cloned();
             async move {
                 engine.check_cancelled()?;
                 let selector = selector?;
@@ -3123,12 +3330,13 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let head = engine.source_head(key, ask_checksums);
-                    let expected = maybe && engine.expects_directory(sources);
+                    let here = maybe && recall::holds_files(destination.as_ref(), &selector.1);
+                    let expected = maybe && engine.expects_directory(sources, here);
                     let listing = async {
                         match expected {
                             true => {
                                 let matcher = matcher.as_deref();
-                                let list = engine.list_source(&base, matcher, &path, None);
+                                let list = engine.list_source(&base, matcher, &path, None, here);
                                 // Listing takes much state, which the other
                                 // lookups have no use for.
                                 Some(Box::pin(list).await)
@@ -3155,6 +3363,13 @@ impl Engine {
                         copy_source = source;
                     } else {
                         exact = source.map(|(object, _)| object);
+                        // Its file need not be read again if that was compared.
+                        if exact
+                            .as_ref()
+                            .is_some_and(|object| object.size > super::seen::LARGE)
+                        {
+                            engine.recall_downloads(&base, sources);
+                        }
                     }
                 }
                 if maybe && exact.is_none() && ahead() {
@@ -3189,12 +3404,12 @@ impl Engine {
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
                 if let Some(first) = first.take() {
-                    Some(list(&prefix, Some(first)).await?)
+                    Some(list(&prefix, &path, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
                     let ((), listed) = tokio::try_join!(
                         self.check_prefix(source_bucket, &key),
-                        list(&prefix, None)
+                        list(&prefix, &path, None)
                     )?;
                     Some(listed)
                 }
@@ -3261,7 +3476,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, first.take()).await?,
+                        None => list(&prefix, &path, first.take()).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -3687,9 +3902,9 @@ impl Engine {
         // Check recovery before fetching it, and keep this state for the normal
         // identity and range checks below so the record is opened only once.
         let recovery = if get_first && job.size > part_size {
-            let recovery = self.open_download_state(root, &job.key, &job.path)?;
-            get_first = recovery.1.is_none();
-            Some(recovery)
+            let recovery = self.open_download_state(root, &job.key, &path)?;
+            get_first = recovery.as_ref().is_none_or(|(_, saved)| saved.is_none());
+            recovery
         } else {
             None
         };
@@ -3697,6 +3912,11 @@ impl Engine {
         let mut marker = (selected == Some(true) && permitted == Some(true))
             .then(|| self.unchanged_download(job, existing))
             .flatten();
+        let directory = job.kind == ObjectKind::Dir && existing.is_some_and(|m| m.is_dir());
+        let wanted = selected == Some(true) && permitted == Some(true);
+        if directory && marker.is_none() && wanted && self.keeps_directory(job) {
+            return Ok(Outcome::ExistingDirectory);
+        }
         if let Some(object) = marker.take_if(|object| object.kind() == ObjectKind::File) {
             let metadata = object.metadata_or_plain();
             let (args, preview) = (&self.args, self.args.dry_run);
@@ -3711,6 +3931,11 @@ impl Engine {
             )? {
                 let basis = MatchBasis::quick(ObjectKind::File, args.copy_policy.compare);
                 return Ok(self.kept(object.size, change, basis));
+            }
+        }
+        if marker.is_none() && wanted {
+            if let Some(outcome) = self.listed_download(job, root, &path, existing) {
+                return Ok(outcome);
             }
         }
         let mut initial_slot = None;
@@ -3966,6 +4191,10 @@ impl Engine {
             unchanged = !self.args.checksum
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
                     || (explicit.mtime.is_none() && same_time));
+            if !unchanged && self.known_same(&object, &m) {
+                basis = MatchBasis::StoredHash;
+                unchanged = true;
+            }
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
                 match self.verify_download(root, &path, &object, same_time).await {
@@ -3981,6 +4210,11 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
                 unchanged = checked.is_some();
+                // It could be another file than the one seen before.
+                let same = |hashed: &Hashed| hashed.state == FileState::from(&m);
+                if !same_time && checked.as_ref().is_some_and(same) {
+                    self.found_same(&object.key, Some(&object), &m);
+                }
             }
         }
         anyhow::ensure!(
@@ -4079,7 +4313,17 @@ impl Engine {
         }
         let (state, mut saved) = match recovery {
             Some(recovery) => recovery,
-            None => self.open_download_state(root, &object.key, &job.path)?,
+            None => {
+                let recovery = self
+                    .open_download_state(root, &object.key, &path)?
+                    .context("the directory of the S3 download is gone")?;
+                // The directory was missing before, and another copy has left a
+                // record since. Then the first request may have a wrong length.
+                if recovery.1.is_some() {
+                    (initial, initial_slot) = (None, None);
+                }
+                recovery
+            }
         };
         if let Some(old) = &saved {
             if old.schema != 1 && old.schema != 2 {
@@ -4149,10 +4393,24 @@ impl Engine {
             let admitted = crate::fsops::SeedAccess::new(&file).admits(&donor);
             (old, admitted.then_some(donor))
         });
-        if let Some((old, None)) = &donor {
-            state.save(&record)?;
-            remove_partial(root, old)?;
-        }
+        // Once the record names the new partial, the earlier one can go. If the
+        // cache cannot be written, the record still names the earlier one, which
+        // then stays for a rerun until the file is published.
+        let mut earlier = None;
+        let mut replace = |record: &DownloadState, old: DownloadState| -> Result<()> {
+            if state.save(record)? {
+                return remove_partial(root, &old);
+            }
+            earlier = Some(old);
+            Ok(())
+        };
+        let donor = match donor {
+            Some((old, None)) => {
+                replace(&record, old)?;
+                None
+            }
+            donor => donor,
+        };
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
             let part_size = old.part_size;
@@ -4189,8 +4447,8 @@ impl Engine {
                     )));
                 }
                 // Any other failure gives that progress up, rather than
-                // meeting it again on every retry: the earlier partial is
-                // removed, and the object downloaded afresh.
+                // meeting it again on every retry: the object is downloaded
+                // afresh, and its record replaces that of the earlier partial.
                 Err(error) => {
                     self.progress.warning(&format!(
                         "{}: cannot reuse what an earlier download left ({error:#}); downloading it again",
@@ -4207,18 +4465,16 @@ impl Engine {
                 record.parts.insert(index, hash);
                 seeded.insert(index);
             }
-            state.save(&record)?;
-            remove_partial(root, &old)?;
+            replace(&record, old)?;
         }
-        let mut cleanup = if state.has_record() {
-            None
-        } else {
-            Some(PartialCleanup::new(
-                root,
-                RelativePath::new(record.partial.as_bytes())?,
-                (record.dev, record.ino),
-            ))
-        };
+        let cleanup = PartialCleanup::new(
+            root,
+            RelativePath::new(record.partial.as_bytes())?,
+            (record.dev, record.ino),
+        );
+        if state.has_record() && earlier.is_none() {
+            cleanup.disarm();
+        }
         let range_algorithm = record.hash_algorithm;
         let part_size = record.part_size;
         let reused_partial = !record.parts.is_empty();
@@ -4230,16 +4486,34 @@ impl Engine {
             range_size
         };
         let record = Arc::new(Mutex::new(record));
+        // The partial file stays only with a record that names it.
+        let keep = |record: &DownloadState| {
+            if state.is_put_off() && state.save(record).is_ok_and(|saved| saved) {
+                cleanup.disarm();
+            }
+        };
         // Without a part, as when there is no room for the object or it can be
         // found but not read, there is no progress for a rerun to keep.
         let abandon = |record: &DownloadState| {
-            if record.parts.is_empty() && remove_partial(root, record).is_ok() {
+            if !record.parts.is_empty() {
+                keep(record);
+            } else if remove_partial(root, record).is_ok() && earlier.is_none() {
                 let _ = state.clear();
             }
         };
+        let size = object.size;
+        let explain = |error: anyhow::Error| match &earlier {
+            Some(old) if out_of_space(&error) => error.context(format!(
+                "while the S3 recovery cache cannot be written, resuming needs room \
+                 for {} beside {} in the destination; free that much space, or \
+                 remove that file to start over",
+                crate::progress::human(size),
+                old.partial,
+            )),
+            _ => error,
+        };
         let file = Arc::new(file);
         let allocation = file.clone();
-        let size = object.size;
         let allocated =
             tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
                 .await
@@ -4247,7 +4521,7 @@ impl Engine {
                 .and_then(|allocated| allocated);
         if let Err(error) = allocated {
             abandon(&*record.lock().await);
-            return Err(error);
+            return Err(explain(error));
         }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
@@ -4280,7 +4554,7 @@ impl Engine {
             .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
             .unwrap_or(workers);
         let ramp = (limit > workers).then(|| Arc::new(fast::RangeRamp::new(limit)));
-        let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
+        let copying = stream::iter((0..parts).step_by((range_size / part_size) as usize))
             .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
             .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
@@ -4374,12 +4648,10 @@ impl Engine {
                     siblings.failed.store(true, Relaxed);
                 }
             })
-            .collect::<Vec<Result<_>>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>();
-        let flushed = output.finish().await;
-        let published = async {
+            .collect::<Vec<Result<_>>>();
+        let publishing = async {
+            let copied = copying.await.into_iter().collect::<Result<Vec<_>>>();
+            let flushed = output.finish().await;
             let copied = copied?;
             flushed?;
             let partial = record.lock().await.partial.clone();
@@ -4388,6 +4660,12 @@ impl Engine {
             let writer = file.clone();
             let label = path.to_path_buf();
             tokio::task::spawn_blocking(move || {
+                #[cfg(debug_assertions)]
+                crate::fsops::test_race_barrier(
+                    "SYQ_TEST_S3_PUBLISH_READY_FILE",
+                    "SYQ_TEST_S3_PUBLISH_CONTINUE_FILE",
+                    "publication of a download",
+                )?;
                 crate::fsops::check_destination_writes(&writer, &label)
             })
             .await??;
@@ -4444,16 +4722,33 @@ impl Engine {
             let m = file.metadata()?;
             self.publish_download(root, &partial_path, &path, (m.dev(), m.ino()), replaces)?;
             Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        };
+        // A slow disk may need long for what is there, so this runs until the end.
+        let keep_later = async {
+            tokio::time::sleep(worth_keeping()).await;
+            keep(&*record.lock().await);
+        };
+        let published = {
+            tokio::pin!(publishing, keep_later);
+            match select(publishing, keep_later).await {
+                Either::Left((published, _)) => published,
+                Either::Right(((), publishing)) => publishing.await,
+            }
+        };
         if let Err(error) = published {
             abandon(&*record.lock().await);
-            return Err(error);
+            return Err(explain(error));
         }
-        if let Some(cleanup) = &mut cleanup {
-            cleanup.disarm();
+        cleanup.disarm();
+        // The object is there, even if the earlier partial cannot be removed.
+        // That then keeps its record.
+        match earlier.map_or(Ok(()), |old| remove_partial(root, &old)) {
+            Ok(()) => state.clear()?,
+            Err(error) => self.progress.warning(&format!(
+                "{}: cannot remove the partial an earlier download left ({error:#})",
+                job.path
+            )),
         }
-        state.clear()?;
         Ok(downloaded(object.size))
     }
     fn download_writer(
@@ -4464,6 +4759,8 @@ impl Engine {
         readback: bool,
     ) -> Result<super::writer::Writer> {
         let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        #[cfg(target_os = "linux")]
+        let writer = writer.with_early_writes(part_size.unwrap_or(size), self.progress.clone());
         // Ranges that are written in different ways may not share a page.
         let shared = part_size.is_some_and(|size| !size.is_multiple_of(super::writer::page()));
         // A move removes the source next. Do not leave more of what is then
@@ -4641,7 +4938,7 @@ impl Engine {
                 let file = root.create_file(&partial, 0o600)?;
                 let m = file.metadata()?;
                 let identity = (m.dev(), m.ino());
-                let mut cleanup = PartialCleanup::new(&root, partial.clone(), identity);
+                let cleanup = PartialCleanup::new(&root, partial.clone(), identity);
                 super::writer::write_chunks(&file, &chunks)?;
                 crate::fsops::check_destination_writes(&file, &path_buf)?;
                 local::apply_file_metadata(
@@ -4672,7 +4969,7 @@ impl Engine {
         let file = Arc::new(root.create_file(&partial, 0o600)?);
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
-        let mut cleanup = PartialCleanup::new(root, partial.clone(), identity);
+        let cleanup = PartialCleanup::new(root, partial.clone(), identity);
         let output = self.download_writer(file.clone(), object.size, None, digests.len() > 1)?;
         let copied = self
             .download_fast_range(
@@ -4715,20 +5012,50 @@ impl Engine {
         cleanup.disarm();
         Ok(Some(object.size))
     }
+    /// The record of a download, and what an earlier run left there. It goes by
+    /// the directory of the file, and there is none before that exists. The
+    /// earlier run had another root if it had to create that directory.
     fn open_download_state(
         &self,
         root: &Root,
         key: &str,
-        path: &str,
-    ) -> Result<(State, Option<DownloadState>)> {
-        let extra = format!(
-            "download:{}:{}:{path}",
-            root.identity().dev,
-            root.identity().ino,
-        );
-        let state = State::open(&self.identity(key, &extra))?;
-        let saved = state.load()?;
-        Ok((state, saved))
+        path: &RelativePath,
+    ) -> Result<Option<(State, Option<DownloadState>)>> {
+        let (parent, name) = path.leaf()?;
+        let (parent, name) = (std::str::from_utf8(parent)?, std::str::from_utf8(name)?);
+        let open = |dev: u64, ino: u64, path: &str| -> Result<(State, Option<DownloadState>)> {
+            let extra = format!("download:{dev}:{ino}:{path}");
+            let state = State::open_or_put_off(&self.identity(key, &extra))?;
+            let mut saved: Option<DownloadState> = state.load()?;
+            if let Some(DownloadState { partial, .. }) = &mut saved {
+                *partial = local::join(parent, partial.rsplit('/').next().unwrap_or_default());
+            }
+            Ok((state, saved))
+        };
+        let above = root.identity();
+        if parent.is_empty() {
+            return open(above.dev, above.ino, name).map(Some);
+        }
+        let directory = pruning::metadata_optional(root, &RelativePath::new(parent.as_bytes())?)?;
+        let Some(directory) = directory.filter(|m| m.is_dir()) else {
+            return Ok(None);
+        };
+        let found = open(directory.dev, directory.ino, name)?;
+        if found.1.is_some() {
+            return Ok(Some(found));
+        }
+        // 0.12 named a record by the root and the path below it. Go on with one
+        // whose partial file is still there.
+        let (state, saved) = open(above.dev, above.ino, &local::join(parent, name))?;
+        if let Some(old) = &saved {
+            let partial = RelativePath::new(old.partial.as_bytes())?;
+            let partial = pruning::metadata_optional(root, &partial)?;
+            if partial.is_some_and(|m| (m.dev, m.ino) == (old.dev, old.ino)) {
+                return Ok(Some((state, saved)));
+            }
+            state.clear()?;
+        }
+        Ok(Some(found))
     }
     fn new_download_state(
         &self,
@@ -4762,7 +5089,7 @@ impl Engine {
             let _ = remove_partial(root, &record);
             return Err(error.into());
         }
-        if save {
+        if save && !state.is_put_off() {
             state.save(&record)?;
         }
         Ok((record, file))
@@ -5016,7 +5343,7 @@ impl Engine {
         let partial_path = RelativePath::new(partial.as_bytes())?;
         let staged = Arc::new(root.create_file(&partial_path, 0o600)?);
         let created = staged.metadata()?;
-        let mut cleanup =
+        let cleanup =
             PartialCleanup::new(root, partial_path.clone(), (created.dev(), created.ino()));
         if !crate::fsops::SeedAccess::new(&staged).admits(&existing) {
             return Ok(LocalReplacement::Download(MatchedFile {
@@ -5117,6 +5444,12 @@ impl Engine {
                     .sha256
                     .as_deref()
                     .map(|sha256| (ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256))
+            })
+            .or_else(|| {
+                // Where the ETag is something else, no file matches it, and is
+                // copied as without it.
+                let md5 = checksums.md5.as_deref()?;
+                Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), md5))
             })
     }
     async fn remote_hash_as(
@@ -5693,6 +6026,17 @@ impl FileState {
     }
 }
 
+impl From<&crate::rooted::RootMetadata> for FileState {
+    fn from(metadata: &crate::rooted::RootMetadata) -> Self {
+        Self {
+            identity: (metadata.dev, metadata.ino),
+            len: metadata.len,
+            mtime: (metadata.mtime, metadata.mtime_nsec.into()),
+            ctime: (metadata.ctime, metadata.ctime_nsec.into()),
+        }
+    }
+}
+
 /// The digests a file was found to match, and the file as it was before
 /// they were computed.
 #[derive(Clone, Debug)]
@@ -5725,7 +6069,7 @@ struct PartialCleanup<'a> {
     root: &'a Root,
     path: RelativePath,
     identity: (u64, u64),
-    active: bool,
+    active: std::sync::atomic::AtomicBool,
 }
 impl<'a> PartialCleanup<'a> {
     fn new(root: &'a Root, path: RelativePath, identity: (u64, u64)) -> Self {
@@ -5733,16 +6077,16 @@ impl<'a> PartialCleanup<'a> {
             root,
             path,
             identity,
-            active: true,
+            active: true.into(),
         }
     }
-    fn disarm(&mut self) {
-        self.active = false;
+    fn disarm(&self) {
+        self.active.store(false, Relaxed);
     }
 }
 impl Drop for PartialCleanup<'_> {
     fn drop(&mut self) {
-        if !self.active {
+        if !self.active.load(Relaxed) {
             return;
         }
         if self
@@ -5798,6 +6142,10 @@ mod tests {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
+            sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
@@ -6111,6 +6459,7 @@ mod tests {
                     checksums: crate::s3::checksum::ProviderChecksums {
                         sha256: sha256.map(str::to_owned),
                         crc64_nvme: crc64.map(str::to_owned),
+                        md5: None,
                     },
                     mtime: 10,
                 }
@@ -6158,9 +6507,25 @@ mod tests {
             default.stored_comparison_hash(&crc_only),
             Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
         );
+        // Nor does anything else go by an MD5, which comes last.
+        let with_md5 = |object: &Object| {
+            let mut object = object.clone();
+            object.checksums.md5 = Some("m".into());
+            object
+        };
+        let crc = with_md5(&crc_only);
+        assert_eq!(
+            default.stored_comparison_hash(&with_md5(&make_object(None, None, None))),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), "m"))
+        );
+        assert_eq!(
+            default.stored_comparison_hash(&crc),
+            Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
+        );
         for engine in strict {
             assert_eq!(engine.stored_comparison_hash(&sha_and_crc), None);
             assert_eq!(engine.stored_comparison_hash(&crc_only), None);
+            assert_eq!(engine.stored_comparison_hash(&crc), None);
         }
     }
 }
