@@ -788,9 +788,9 @@ impl State {
             return;
         };
         window.response = response;
-        let free = limit.saturating_sub(self.active);
+        let slots = (self.active, limit);
         let budget = &permit.turn.budget;
-        let max = if budget.too_late(&self.overdue, free, sample.time) {
+        let max = if budget.too_late(&self.overdue, slots, response, now) {
             limit
         } else {
             control.max
