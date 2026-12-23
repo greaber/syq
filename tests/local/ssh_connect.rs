@@ -41,6 +41,9 @@ if commands:
         if os.environ['FAKE_NO_FETCH'] == 'interrupted':
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGINT)
+        if os.environ['FAKE_NO_FETCH'] == 'interrupts syq':
+            os.kill(os.getppid(), signal.SIGINT)
+            signal.pause()
         sys.exit(255)
     ours, theirs = socket.socketpair()
     helper = subprocess.Popen([os.environ['SHELL'], '-c', 'exec ' + commands[0]], stdin=theirs, stdout=theirs)
@@ -251,14 +254,16 @@ fn an_ssh_session_uses_such_a_connection() {
     let fast = format!("syq connected to {port} nodelay True");
     let (output, log) = session(&[]);
     says_what_the_command_does(&output);
-    assert_eq!(log, [fast.clone()]);
+    assert_eq!(log, [fast.as_str()]);
 
     let (output, log) = session(&[("FAKE_NO_FETCH", "1")]);
     says_what_the_command_does(&output);
     assert_eq!(log, ["ssh gets no connection", "ssh connects"]);
-    let (output, log) = session(&[("FAKE_NO_FETCH", "interrupted")]);
-    assert_eq!(output.status.code(), Some(130));
-    assert_eq!(log, ["ssh gets no connection"]);
+    for signal in ["interrupted", "interrupts syq"] {
+        let (output, log) = session(&[("FAKE_NO_FETCH", signal)]);
+        assert_eq!(output.status.code(), Some(130), "{signal}");
+        assert_eq!(log, ["ssh gets no connection"], "{signal}");
+    }
 
     fs::create_dir_all(t.runtime()).unwrap();
     assert_output_ok(&persistence_command(&t, &["on"]).run().unwrap());
