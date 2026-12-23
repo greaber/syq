@@ -774,46 +774,65 @@ impl Copy {
 /// With a few less in flight, as many are answered only if others had waited in line.
 #[test]
 fn a_step_back_tells_whether_the_path_is_full() {
-    let limits = |seconds: &[(f64, f64)]| {
-        let mut copy = Copy::new(200, 4096);
+    let limits = |limit, seconds: &[(f64, f64)]| {
+        let mut copy = Copy::new(limit, 4096);
         let limits = seconds.iter().map(|second| copy.after(second));
         limits.collect::<Vec<_>>()
     };
     // They have to do so twice in a row, and with as many in flight.
     let (longer, usual) = ((1.2, 5000.0), (1.0, 5000.0));
-    assert_eq!(limits(&[longer, longer]), [200, 160]);
+    assert_eq!(limits(200, &[longer, longer]), [200, 160]);
     let grows = [longer, usual, longer, longer];
-    assert_eq!(limits(&grows)[1..], [250, 250, 200]);
-    // Nearly as many are answered then. So no more fit than now, whatever they seemed to
-    // cost. The next step back is as soon, as it costs nothing.
-    let full = [
-        longer,
-        longer,
-        (1.2, 4501.0),
-        longer,
-        longer,
-        (1.0, 4501.0),
-        longer,
-    ];
-    assert_eq!(limits(&full), [200, 160, 160, 160, 128, 128, 128]);
-    // Fewer are answered. So there was room, and a usual one takes longer now. Then more fit.
-    // The next step back is later.
-    let slower = [longer, longer, (1.2, 4499.0), (1.3, 5000.0), (1.4, 5000.0)];
-    assert_eq!(limits(&slower)[2..], [240, 300, 300]);
-    let much = (1.4, 5000.0);
-    let later = [longer, longer, (1.2, 4499.0), much, much, much, much];
-    assert_eq!(limits(&later)[2..], [240, 240, 240, 240, 192]);
+    assert_eq!(limits(200, &grows)[1..], [250, 250, 200]);
+    // Nearly as many are answered then. So no more fit than now. The next step back is as
+    // soon, as it costs nothing.
+    let full = (1.2, 4501.0);
+    let twice = [longer, longer, full, longer, longer, full, longer];
+    let expected = [200, 160, 160, 160, 128, 128, 128];
+    assert_eq!(limits(200, &twice), expected);
+    // Fewer are answered. So there was room for as many, and a usual one takes longer now.
+    // Then more fit. The next step back is later.
+    let (room, longer_still) = ((1.2, 4499.0), (1.4, 5000.0));
+    let slower = [longer, longer, room, (1.3, 5000.0), longer_still];
+    assert_eq!(limits(200, &slower)[2..], [240, 300, 300]);
+    assert_eq!(limits(300, &slower[..3]), [300, 240, 300]);
+    let mut later = vec![longer, longer, room];
+    later.extend([longer_still; 4]);
+    // The one after that is soon again if the path is full.
+    later.extend([full, longer_still, longer_still]);
+    let expected = [240, 240, 240, 240, 192, 192, 192, 153];
+    assert_eq!(limits(200, &later)[2..], expected);
+}
+
+/// If the path is full, requests cost more than they seemed to, of whatever kind.
+#[test]
+fn a_full_path_puts_the_costs_right() {
+    let (longer, full) = ((1.2, 5000.0), (1.2, 4501.0));
+    // Later, only checks come.
+    let later = |limit| {
+        let mut copy = Copy::new(limit, 4096);
+        for second in [longer, longer, full] {
+            copy.after(&second);
+        }
+        let now = copy.now;
+        (0..2000).for_each(|_| _ = copy.opening.sent(now, true));
+        copy.opening.shown = 0.0;
+        copy.limit = 100;
+        copy.goes_on(1.0)
+    };
+    // They do not cost less if more were in flight than seemed to fit.
+    assert_eq!((later(200), later(300)), (160, 200));
 }
 
 /// What was sent before the step back does not count, and neither does what others show.
 #[test]
 fn a_step_back_waits_for_the_requests_after_it() {
     let longer = (1.2, 5000.0);
-    let mut copy = Copy::new(200, 4096);
-    assert_eq!((copy.after(&longer), copy.after(&longer)), (200, 160));
+    let mut copy = Copy::new(300, 4096);
+    assert_eq!((copy.after(&longer), copy.after(&longer)), (300, 240));
     let mut begins_anew = |later| {
         let number = copy.opening.uploads.last.number;
-        assert_eq!(copy.goes_on(later), 160);
+        assert_eq!(copy.goes_on(later), 240);
         copy.opening.uploads.last.number > number
     };
     // Half of those before took 48 ms.
@@ -824,12 +843,17 @@ fn a_step_back_waits_for_the_requests_after_it() {
     // Then only checks come.
     let now = copy.now;
     (0..2000).for_each(|_| _ = copy.opening.sent(now, true));
-    assert_eq!(copy.goes_on(0.01), 200);
+    assert_eq!(copy.goes_on(0.01), 300);
     let opening = &copy.opening;
     let first = [&opening.checks, &opening.uploads].map(|kind| kind.first.half(now).0);
     assert_eq!(first, [0.04; 2]);
-    // It takes two more to go back again.
-    assert_eq!((copy.after(&longer), copy.after(&longer)), (200, 160));
+    // It takes two more to go back again, with as many in flight.
+    assert_eq!((copy.after(&longer), copy.after(&longer)), (300, 240));
+    let mut copy = Copy::new(200, 4096);
+    assert_eq!(copy.after(&longer), 200);
+    took(&mut copy.opening.uploads.first, copy.now, &[0.05]);
+    let limits = [2.0, 1.5, 1.5].map(|times| copy.after(&(times, 5000.0)));
+    assert_eq!(limits, [250, 250, 200]);
     // One is always allowed.
     let mut copy = Copy::new(1, 1);
     assert_eq!([longer; 5].map(|longer| copy.after(&longer)), [1; 5]);
@@ -846,20 +870,20 @@ fn half_of_a_group_tell_how_long_its_requests_take() {
         ((took * 1e3).round(), pace.map(f64::round))
     };
     // Those that have yet to be sent may take no time.
-    assert_eq!(group.send(at(0), 0), Some((7, 0)));
+    assert_eq!(group.send(at(0), 5), Some((7, 0)));
     assert_eq!(half(&group, 90), (0.0, None));
     assert_eq!(group.send(at(0), 0), Some((7, 1)));
     // The others may take longer than it is since they were sent.
     let last = [50, 60, 60].map(|millis| group.send(at(millis), 10));
     assert_eq!(last, [Some((7, 2)), Some((7, 3)), None]);
     assert_eq!(half(&group, 90), (90.0, None));
-    group.answered(Some((7, 0)), Some(0.1), 20);
+    group.answered(Some((7, 0)), Some(0.1), 25);
     group.answered(Some((7, 3)), Some(0.04), 20);
     assert_eq!(half(&group, 100), (100.0, None));
     // One of an earlier group does not count.
     group.answered(Some((6, 2)), Some(0.08), 24);
     assert_eq!(half(&group, 100), (100.0, None));
-    // Of the one that takes longest of those, 20 were answered while it waited.
+    // While the one that took longest of those waited, 20 were answered.
     group.answered(Some((7, 2)), Some(0.08), 24);
     assert_eq!(half(&group, 130), (100.0, Some(200.0)));
     // One that fails tells nothing, however long ago that was. Another one takes its place.
@@ -899,4 +923,9 @@ fn answers_belong_to_their_groups() {
     let checks = &opening.checks;
     assert_eq!((checks.sent, checks.done), (1, 1));
     assert_eq!((done(&checks.first), done(&checks.last)), (1, 0));
+    // While it waited, 32 others were answered.
+    let took = checks.first.sent[0].unwrap().took;
+    assert_eq!(took, Some((1.0, 33.0)));
+    opening.sent(now, false);
+    assert_eq!(opening.uploads.last.sent[0].unwrap().before, 33);
 }
