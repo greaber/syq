@@ -92,8 +92,9 @@ If BBR is missing, see the
   whose logins often fail or close early
   ([`PerSourcePenalties`](https://man.openbsd.org/sshd_config#PerSourcePenalties)).
   When a copy ends, syq gives logins it no longer needs up to ten seconds to
-  finish so that they do not count. Pressing Ctrl-C while a copy is still
-  logging in can count.
+  finish so that they do not count. An upload from a pipe does not wait for
+  them, so a few `ssh` processes can remain for a moment after it. Pressing
+  Ctrl-C while a copy is still logging in can count.
 - An XFS filesystem with few allocation groups (`agcount` in the
   [`mkfs.xfs` manual](https://man7.org/linux/man-pages/man8/mkfs.xfs.8.html))
   can slow copies that write many files at once.
