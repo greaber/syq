@@ -95,9 +95,10 @@ fn with_trust(config: rustls::ClientConfig) -> SharedHttpClient {
 }
 
 /// The system asks the other end for a sign of life this often while there is nothing to
-/// send, and ends the connection after so many times in vain, a quarter of an hour. That
-/// is how long Linux tries to send something. A connection can die without notice, as
-/// when a laptop changes networks, and an upload would wait for its answer for good.
+/// send, and ends the connection after so many times in vain, a quarter of an hour. Linux
+/// normally tries to send something for about as long. A connection can die without
+/// notice, as when a laptop changes networks, and an upload would then wait for its answer
+/// for good.
 const ASKS_EVERY: Duration = Duration::from_secs(30);
 const ASKS: u32 = 30;
 
