@@ -1782,8 +1782,8 @@ fn changed_groups(t: &Tmp) {
     let mut edited = source.clone();
     edited[150_000] ^= 1;
     for group in [
-        "times", "edited", "longer", "separate", "set-id", "missing", "shared-1", "shared-2",
-        "modes", "new",
+        "times", "edited", "longer", "separate", "set-id", "alone", "missing", "shared-1",
+        "shared-2", "modes", "new",
     ] {
         pair("src", group, &source, 1_600_000_000);
     }
@@ -1811,6 +1811,9 @@ fn changed_groups(t: &Tmp) {
         write(&name("dst", "separate", file), &source);
         set_mtime(&name("dst", "separate", file), 1_500_000_000);
     }
+    // One name, so that `--inplace` writes into it.
+    write(&name("dst", "alone", "a"), &edited);
+    set_mtime(&name("dst", "alone", "a"), 1_500_000_000);
     write(&name("dst", "missing", "b"), &source);
     // Two groups of the source are one file at the destination.
     pair("dst", "shared-1", &source, 1_500_000_000);
@@ -1889,11 +1892,17 @@ fn changed_hardlink_groups_end_the_same_compared_together_or_one_by_one() {
                 .env("XDG_CACHE_HOME", t.path("cache"))
                 .env("SYQ_TEST_REGISTERED_STATS", t.path("stats"))
                 .env("SYQ_DEBUG", "1");
-            if !together {
+            if !together && options.contains(&"-W") {
+                // Nothing is compared, so keep the files out of batches.
+                command.arg("--performance-tuning=copy-path=ranges");
+            } else if !together {
                 command.env("SYQ_TEST_PER_FILE_COMPARISON", "1");
             }
+            let alone = identity(&t.path("dst/alone/a"));
             let output = command.run().unwrap();
             assert_output_ok(&output);
+            let written_in_place = identity(&t.path("dst/alone/a")) == alone;
+            assert_eq!(written_in_place, options.contains(&"--inplace"));
             let source = linked_names(&t.path("src"));
             let names = linked_names(&t.path("dst"));
             let links = |names: &[(String, String, u32, i64, Vec<u8>)]| -> Vec<_> {

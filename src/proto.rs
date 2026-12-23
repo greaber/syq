@@ -553,6 +553,11 @@ pub struct SmallPatch {
     /// (`SmallPatched::replaced`). A compact update may arrive in pieces,
     /// but must fit a single batch patch and is checked in full at commit.
     pub update_in_place: bool,
+    /// Publish a new file even if the existing one already has the patch's
+    /// contents. The planner found that the receiver would not change its
+    /// metadata, and other names are to be linked to the result: kept, the
+    /// existing file could still be one with names of another group.
+    pub replace: bool,
 }
 
 impl SmallPatch {
