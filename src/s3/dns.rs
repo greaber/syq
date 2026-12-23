@@ -82,7 +82,7 @@ impl Default for CoalescingDns {
 }
 
 impl CoalescingDns {
-    fn new(resolver: SharedDnsResolver) -> Self {
+    pub(super) fn new(resolver: SharedDnsResolver) -> Self {
         Self {
             resolver,
             lookups: Default::default(),

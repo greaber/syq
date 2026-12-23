@@ -1,0 +1,581 @@
+//! The SSH logins of a copy from or to a pipe.
+use super::*;
+use std::os::fd::AsRawFd;
+use std::process::ChildStdin;
+use std::time::{Duration, Instant};
+
+/// Stands in for OpenSSH: logs each login and each session on one. A session
+/// waits for the file `go`. As with `ControlPersist=no`, a login ends only
+/// after its sessions. The remote command runs here. It waits for nothing longer
+/// than half a minute, in case its test was killed.
+fn ssh(t: &Tmp) -> PathBuf {
+    let ssh = t.path("bin/ssh");
+    let script = r#"#!/bin/sh
+root=ROOT
+later() {
+    waited=$((${waited:-0} + 1))
+    [ $waited -lt 1500 ] && sleep 0.02
+}
+[ -e /dev/fd/7 ] && echo "inherits the input" >> $root/log
+for argument; do
+    [ "$argument" = -G ] && exit 255
+done
+arguments=$*
+master=no
+while [ "$1" != -- ]; do
+    case "$1" in
+        ControlMaster=yes) master=yes ;;
+        -S) socket=$2 ;;
+    esac
+    shift
+done
+if [ "$master" = yes ]; then
+    echo login >> $root/log
+    : > "$socket"
+    /bin/sh -c "$3"
+    while ls $root/session-* >/dev/null 2>&1 && later; do :; done
+elif [ -e $root/broken ]; then
+    exit 127
+elif [ -e $root/fails-once ]; then
+    rm $root/fails-once
+    sleep 0.3
+    echo failed >> $root/log
+    exit 255
+elif [ -e "$socket" ]; then
+    if [ -e $root/refuses-sessions ] && ls $root/session-* >/dev/null 2>&1; then
+        echo refused >> $root/log
+        exit 255
+    fi
+    echo session >> $root/log
+    : > $root/session-$$
+    while [ ! -e $root/go ] && later; do :; done
+    /bin/sh -c "$3"
+    rm $root/session-$$
+else
+    echo login >> $root/log
+    echo "$arguments" >> $root/arguments
+    # Of the terminal of a test that has one.
+    (: < /dev/tty) 2>/dev/null && : > $root/terminal
+    if [ -e $root/refuses ]; then
+        # The first worker is always long there.
+        while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
+        exit 255
+    fi
+    while [ -e $root/hangs ] && later; do :; done
+    /bin/sh -c "$3"
+    echo finished >> $root/finished
+fi
+"#;
+    executable(&ssh, script.replace("ROOT", &t.s("")).as_bytes());
+    ssh
+}
+
+/// A copy over SSH. With `SEVEN` set, descriptor 7 is its standard input. A
+/// leading `-A` is an option for ssh.
+fn command(t: &Tmp, arguments: &[&str]) -> Command {
+    let ssh = ssh(t).display().to_string();
+    let (rsh, arguments) = match arguments {
+        ["-A", rest @ ..] => (format!("{ssh} -A"), rest),
+        arguments => (ssh, arguments),
+    };
+    let _ = fs::remove_file(t.path("log"));
+    fs::create_dir_all(t.runtime()).unwrap();
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(r#"[ -z "$SEVEN" ] || exec 7<&0 </dev/null; exec "$@""#)
+        .args(["sh", env!("CARGO_BIN_EXE_syq")])
+        .args(["cp", "--no-tcp", "--no-progress", "--syq-path"])
+        .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
+        .arg(rsh)
+        .args(arguments)
+        .env("HOME", t.path(""))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        // Short enough for a control socket.
+        .env("TMPDIR", t.runtime())
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn logged(t: &Tmp) -> Vec<String> {
+    let log = fs::read_to_string(t.path("log")).unwrap();
+    log.lines().map(str::to_owned).collect()
+}
+
+/// Runs a copy, gives its input to `write`, and returns its output and the
+/// logged lines.
+fn copy(
+    t: &Tmp,
+    arguments: &[&str],
+    write: impl FnOnce(ChildStdin) + Send + 'static,
+) -> (Vec<u8>, Vec<String>) {
+    let mut child = command(t, arguments).start().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || write(stdin));
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok(&output);
+    writer.join().unwrap();
+    (output.stdout, logged(t))
+}
+
+/// Uploads what `write` writes to `target`, and returns the logged lines.
+fn upload(
+    t: &Tmp,
+    options: &[&str],
+    target: &str,
+    write: impl FnOnce(ChildStdin) + Send + 'static,
+) -> Vec<String> {
+    let target = t.s(target);
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    copy(t, &[options, &place].concat(), write).1
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the copy has written so much to its partial file.
+fn wait_for_bytes(directory: &Path, bytes: u64) {
+    wait_until("the bytes at their destination", || {
+        fs::read_dir(directory).unwrap().any(|file| {
+            let metadata = file.unwrap().metadata();
+            metadata.is_ok_and(|file| file.len() >= bytes)
+        })
+    });
+}
+
+/// Lets the sessions go on once there are `count` logged lines.
+fn go_at(t: &Tmp, count: usize) -> impl FnOnce() + Send + 'static {
+    let (log, go) = (t.path("log"), t.path("go"));
+    let _ = fs::remove_file(&go);
+    move || {
+        wait_until("the logins", || {
+            fs::read_to_string(&log).is_ok_and(|log| log.lines().count() >= count)
+        });
+        write(&go, b"");
+    }
+}
+
+/// Seven workers with logins of their own besides the one on the first login.
+fn all_workers() -> Vec<&'static str> {
+    [&["login"; 8][..], &["session"]].concat()
+}
+
+#[test]
+fn a_short_stream_needs_no_login_of_its_own() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    let log = upload(&t, &[], "target", drop);
+    assert_eq!(read(&t.path("target")), b"");
+    // It may end before it needs a worker.
+    assert!(log == ["login", "session"] || log == ["login"], "{log:?}");
+    for size in [5, 4 << 20] {
+        let data = prng(size, 3);
+        let input = data.clone();
+        let log = upload(&t, &[], "target", move |mut pipe| {
+            pipe.write_all(&input).unwrap();
+        });
+        assert_eq!(read(&t.path("target")), data);
+        assert_eq!(log, ["login", "session"], "{size}");
+    }
+    // Also if one worker is all there may be.
+    let one = ["--resource-limits", "workers=1"];
+    let log = upload(&t, &one, "target", drop);
+    assert!(log == ["login", "session"] || log == ["login"], "{log:?}");
+    let source = t.s("source");
+    write(&t.path("source"), &prng(4 << 20, 3));
+    let download = ["--from", "server", &source, "--as-fd", "1"];
+    let (data, log) = copy(&t, &download, drop);
+    assert_eq!(data, prng(4 << 20, 3));
+    // It has two requests, which one worker may have done before another starts.
+    assert_eq!(log[0], "login");
+    assert!(log[1..].iter().all(|line| line == "session"), "{log:?}");
+}
+
+/// They would share one connection, and so its bandwidth.
+#[test]
+fn no_worker_of_a_longer_stream_shares_the_first_login() {
+    let t = Tmp::new();
+    let data = prng(5 << 20, 13);
+    write(&t.path("source"), &data);
+    let (source, target) = (t.s("source"), t.s("target"));
+    let download = ["--from", "server", &source, "--as-fd", "1"];
+    let (copied, log) = copy(&t, &download, drop);
+    assert_eq!(copied, data);
+    assert!(log.iter().all(|line| line == "login"), "{log:?}");
+    // The length of a file is known, too.
+    let upload = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let output = command(&t, &upload)
+        .stdin(fs::File::open(source).unwrap())
+        .start()
+        .and_then(|child| child.wait_with_output())
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("target")), data);
+    let log = logged(&t);
+    assert!(log.iter().all(|line| line == "login"), "{log:?}");
+}
+
+#[test]
+fn a_stream_that_one_worker_keeps_up_with_needs_no_other() {
+    let t = Tmp::new();
+    let start = Instant::now();
+    write(&t.path("go"), b"");
+    fs::create_dir(t.path("into")).unwrap();
+    let data = prng(6 << 20, 5);
+    let (input, into) = (data.clone(), t.path("into"));
+    let log = upload(&t, &[], "into/target", move |mut pipe| {
+        let mut sent = 0;
+        for piece in input.chunks(1 << 20) {
+            pipe.write_all(piece).unwrap();
+            sent += piece.len() as u64;
+            wait_for_bytes(&into, sent);
+        }
+    });
+    assert_eq!(read(&t.path("into/target")), data);
+    // After a second, others start in any case.
+    assert!(
+        log == ["login", "session"] || start.elapsed() > Duration::from_secs(1),
+        "{log:?}"
+    );
+}
+
+/// In case the producer is about to write much.
+#[test]
+fn others_log_in_while_the_producer_takes_its_time() {
+    let t = Tmp::new();
+    let go = go_at(&t, 9);
+    let mut log = upload(&t, &[], "target", move |mut pipe| {
+        pipe.write_all(b"data").unwrap();
+        go();
+    });
+    assert_eq!(read(&t.path("target")), b"data");
+    log.sort();
+    assert_eq!(log, all_workers());
+}
+
+#[test]
+fn a_stream_that_one_worker_cannot_keep_up_with_gets_others() {
+    let t = Tmp::new();
+    // In pieces of any size.
+    for piece in [5 << 20, 10_000] {
+        let data = prng(5 << 20, 4);
+        let (input, go) = (data.clone(), go_at(&t, 9));
+        let mut log = upload(&t, &[], "target", move |mut pipe| {
+            for piece in input.chunks(piece) {
+                pipe.write_all(piece).unwrap();
+            }
+            go();
+        });
+        assert_eq!(read(&t.path("target")), data);
+        log.sort();
+        assert_eq!(log, all_workers());
+    }
+}
+
+#[test]
+fn the_workers_of_a_long_stream_log_in_together() {
+    let t = Tmp::new();
+    write(&t.path("hangs"), b"");
+    let data = prng(5 << 20, 11);
+    let (input, go, hangs) = (data.clone(), go_at(&t, 9), t.path("hangs"));
+    // So few bytes fit into the queue.
+    let small = ["--performance-tuning", "request-size=32K"];
+    let mut log = upload(&t, &small, "target", move |mut pipe| {
+        let written = std::thread::spawn(move || pipe.write_all(&input).unwrap());
+        // They do not wait for the first of them.
+        go();
+        fs::remove_file(hangs).unwrap();
+        written.join().unwrap();
+    });
+    assert_eq!(read(&t.path("target")), data);
+    log.sort();
+    assert_eq!(log, all_workers());
+}
+
+/// If they cannot, the first worker goes on, and syq says so once.
+#[test]
+fn a_long_stream_goes_on_with_the_workers_it_gets() {
+    let t = Tmp::new();
+    write(&t.path("refuses"), b"");
+    let target = t.s("target");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let small = ["--performance-tuning", "request-size=32K"];
+    let data = prng(5 << 20, 14);
+    let (input, go) = (data.clone(), go_at(&t, 9));
+    let mut child = command(&t, &[&small[..], &place].concat()).start().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let written = std::thread::spawn(move || pipe.write_all(&input).unwrap());
+    go();
+    let output = child.wait_with_output().unwrap();
+    written.join().unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("target")), data);
+    let told = String::from_utf8_lossy(&output.stderr);
+    let told = told.matches("cannot open more SSH connections").count();
+    assert_eq!(told, 1, "{output:?}");
+}
+
+/// Also if the first of them was refused before.
+#[test]
+fn a_stream_that_becomes_long_gets_the_workers_that_were_refused() {
+    let t = Tmp::new();
+    write(&t.path("refuses"), b"");
+    write(&t.path("refuses-sessions"), b"");
+    let data = prng(5 << 20, 12);
+    let (input, log) = (data.clone(), t.path("log"));
+    let (refuses, hangs) = (t.path("refuses"), t.path("hangs"));
+    let go = go_at(&t, 11);
+    let small = ["--performance-tuning", "request-size=32K"];
+    let mut log = upload(&t, &small, "target", move |mut pipe| {
+        pipe.write_all(&input[..1]).unwrap();
+        wait_until("the refusals", || {
+            fs::read_to_string(&log).is_ok_and(|log| log.lines().count() == 4)
+        });
+        // Or some would be done before the last one starts.
+        write(&hangs, b"");
+        fs::remove_file(refuses).unwrap();
+        let written = std::thread::spawn(move || pipe.write_all(&input[1..]).unwrap());
+        go();
+        fs::remove_file(hangs).unwrap();
+        written.join().unwrap();
+    });
+    assert_eq!(read(&t.path("target")), data);
+    log.sort();
+    let expected = [&["login"; 9][..], &["refused"], &["session"]].concat();
+    assert_eq!(log, expected);
+}
+
+/// The producer may be done before the first worker has even connected. Not all
+/// of the others have to start before there is nothing left to send.
+#[test]
+fn a_burst_that_ends_at_once_gets_other_workers() {
+    let t = Tmp::new();
+    // With small requests, fewer bytes fit into the queue.
+    let small = ["--performance-tuning", "request-size=32K"];
+    for (size, options) in [(12 << 20, &[][..]), (1_200_000, &small)] {
+        let data = prng(size, 6);
+        let (input, go) = (data.clone(), go_at(&t, 3));
+        let log = upload(&t, options, "target", move |mut pipe| {
+            pipe.write_all(&input).unwrap();
+            drop(pipe);
+            go();
+        });
+        assert_eq!(read(&t.path("target")), data);
+        assert!(log.len() > 2, "{log:?}");
+    }
+}
+
+#[test]
+fn a_burst_after_a_pause_gets_other_workers() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    fs::create_dir(t.path("into")).unwrap();
+    let data = prng(12 << 20, 7);
+    let (input, into) = (data.clone(), t.path("into"));
+    // The first worker would otherwise be too fast.
+    let slow = ["--resource-limits", "bandwidth=8M"];
+    let log = upload(&t, &slow, "into/target", move |mut pipe| {
+        pipe.write_all(&input[..1]).unwrap();
+        wait_for_bytes(&into, 1);
+        pipe.write_all(&input[1..]).unwrap();
+    });
+    assert_eq!(read(&t.path("into/target")), data);
+    assert!(log.len() > 2, "{log:?}");
+}
+
+/// It goes on to finish by itself, and keeps nothing of the copy's open. The
+/// others wait for what becomes of it.
+#[test]
+fn a_copy_does_not_wait_for_a_login_it_does_not_need() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    write(&t.path("hangs"), b"");
+    let log = t.path("log");
+    let log = upload(&t, &[], "target", move |mut pipe| {
+        pipe.write_all(b"data").unwrap();
+        wait_until("the login", || {
+            fs::read_to_string(&log).is_ok_and(|log| log.lines().count() == 3)
+        });
+    });
+    assert_eq!(read(&t.path("target")), b"data");
+    assert_eq!(log, ["login", "session", "login"]);
+    assert!(!t.path("finished").exists());
+    assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
+    // It can neither ask anything nor wait for long, and forwards nothing.
+    let login = fs::read_to_string(t.path("arguments")).unwrap();
+    for option in [
+        "BatchMode=yes",
+        "ConnectTimeout=10",
+        "ForwardAgent=no",
+        "ClearAllForwardings=yes",
+    ] {
+        assert!(login.contains(option), "{login}");
+    }
+    assert!(!t.path("terminal").exists());
+    fs::remove_file(t.path("hangs")).unwrap();
+    wait_until("the end of the login", || t.path("finished").exists());
+}
+
+#[test]
+fn workers_share_the_first_login_if_the_server_refuses_another() {
+    let t = Tmp::new();
+    write(&t.path("refuses"), b"");
+    let data = prng((4 << 20) + 50_000, 9);
+    let (input, go) = (data.clone(), go_at(&t, 4));
+    let all = go_at(&t, 10);
+    let mut log = upload(&t, &[], "target", move |mut pipe| {
+        pipe.write_all(&input).unwrap();
+        // The others come once one more session works.
+        go();
+        all();
+    });
+    assert_eq!(read(&t.path("target")), data);
+    log.sort();
+    // Several failed logins could make it refuse this address.
+    assert_eq!(log, [&["login"; 2][..], &["session"; 8]].concat());
+}
+
+#[test]
+fn a_copy_does_not_need_more_than_its_first_login_and_session() {
+    let t = Tmp::new();
+    write(&t.path("refuses"), b"");
+    write(&t.path("refuses-sessions"), b"");
+    let data = prng((4 << 20) + 50_000, 10);
+    let (input, go) = (data.clone(), go_at(&t, 4));
+    let (ends, ended) = std::sync::mpsc::channel();
+    let mut log = upload(&t, &[], "target", move |mut pipe| {
+        pipe.write_all(&input).unwrap();
+        go();
+        ends.send(Instant::now()).unwrap();
+    });
+    // Without trying again and again.
+    let after = ended.recv().unwrap().elapsed();
+    assert!(after < Duration::from_secs(5), "{after:?}");
+    assert_eq!(read(&t.path("target")), data);
+    log.sort();
+    assert_eq!(log, ["login", "login", "refused", "session"]);
+}
+
+/// With a set number of workers or requests, or if a login must not outlast the
+/// copy, since it forwards the agent.
+#[test]
+fn some_streams_start_all_workers_at_once() {
+    let t = Tmp::new();
+    for (options, logins, sessions) in [
+        (&["--performance-tuning", "workers=3"][..], 4, 0),
+        (&["--performance-tuning", "pipeline-depth=1"], 9, 0),
+        (&["-A"], 9, 0),
+    ] {
+        let go = go_at(&t, logins + sessions);
+        let mut log = upload(&t, options, "target", move |mut pipe| {
+            pipe.write_all(b"data").unwrap();
+            go();
+        });
+        log.sort();
+        let expected = [vec!["login"; logins], vec!["session"; sessions]].concat();
+        assert_eq!(log, expected, "{options:?}");
+    }
+}
+
+/// However soon the input has been read.
+#[test]
+fn no_ssh_inherits_the_input() {
+    let t = Tmp::new();
+    let target = t.s("target");
+    for (size, lines) in [(5, 2), (12 << 20, 3)] {
+        let data = prng(size, 8);
+        let go = go_at(&t, lines);
+        let place = ["--src-fd", "7", "--to", "server", "--as", &target];
+        let mut child = command(&t, &place).env("SEVEN", "yes").start().unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&data).unwrap();
+        drop(pipe);
+        go();
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        assert_eq!(read(&t.path("target")), data);
+        let log = logged(&t);
+        assert!(!log.contains(&"inherits the input".into()), "{log:?}");
+    }
+}
+
+#[test]
+fn no_ssh_inherits_an_input_that_failed() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    write(&t.path("fails-once"), b"");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let input = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (other, _) = listener.accept().unwrap();
+    // So that closing it resets the connection.
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let set = unsafe {
+        libc::setsockopt(
+            other.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            std::ptr::from_ref(&linger).cast(),
+            size_of_val(&linger) as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0);
+    let place = ["--src-fd", "7", "--to", "server", "--as", &t.s("target")];
+    let child = command(&t, &place)
+        .env("SEVEN", "yes")
+        .stdin(std::os::fd::OwnedFd::from(input))
+        .start()
+        .unwrap();
+    wait_until("a worker that connects", || !t.path("fails-once").exists());
+    drop(other);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!t.path("target").exists());
+    // It connects once more, though the copy has failed.
+    assert_eq!(logged(&t), ["login", "failed", "login"], "{output:?}");
+}
+
+#[test]
+fn the_tuning_history_has_the_workers_there_are() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    let history = t.path("history.sqlite");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &t.s("target")];
+    let output = command(&t, &place)
+        .env("SYQ_TUNING_HISTORY", &history)
+        .stdin(Stdio::null())
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let most = "SELECT max(json_extract(data, '$.data.active')) FROM events";
+    let history = rusqlite::Connection::open(history).unwrap();
+    let most: i64 = history.query_row(most, [], |row| row.get(0)).unwrap();
+    assert_eq!(most, 1);
+}
+
+#[test]
+fn a_failed_worker_leaves_nothing_behind_while_the_producer_goes_on() {
+    let t = Tmp::new();
+    write(&t.path("broken"), b"");
+    let target = t.s("target");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let mut child = command(&t, &place).start().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(b"data").unwrap();
+    let output = child.wait_with_output().unwrap();
+    drop(pipe);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!t.path("target").exists());
+    assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
+}

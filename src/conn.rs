@@ -2900,6 +2900,12 @@ enum SshConnection {
     /// The first session on a login that the command before left. If it does
     /// not work, ssh ends, and syq makes a login of its own.
     TakenControl,
+    /// A login that the copy can do without and that can outlast syq. OpenSSH
+    /// counts one that ends before it is through against this address, so it
+    /// goes on by itself, finds its input closed, and ends. It cannot reach the
+    /// user or what syq was given. A server that does not answer has ten
+    /// seconds, and one that does ends a login that takes too long.
+    Separate,
     Worker,
 }
 
@@ -3078,6 +3084,15 @@ impl RemoteSpec {
         ) {
             cmd.args(["-o", "BatchMode=yes"]);
         }
+        if connection == SshConnection::Separate {
+            // A jump host's ssh knows nothing of BatchMode, but finds no
+            // terminal either.
+            cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+                .args(PERSISTENT_NO_FORWARDING)
+                .env("SSH_ASKPASS_REQUIRE", "never")
+                .env_remove("SSH_ASKPASS")
+                .env_remove("DISPLAY");
+        }
         if connection == SshConnection::TakenControl {
             cmd.args(["-q", "-o", "ProxyCommand=false"]);
         }
@@ -3214,6 +3229,7 @@ impl RemoteSpec {
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         match connection {
             SshConnection::Independent | SshConnection::OptionalUpload => {}
+            SshConnection::Separate => return None,
             SshConnection::Control => match mux {
                 Some(mux) if mux.persistent => {
                     let connections = &self.connections;
@@ -3843,8 +3859,13 @@ impl RemoteSpec {
             // Its watcher ends the whole group.
             std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         }
+        if ssh_connection == SshConnection::Separate {
+            crate::process::new_session(&mut cmd);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-            if matches!(
+            if ssh_connection == SshConnection::Separate {
+                Stdio::null()
+            } else if matches!(
                 ssh_connection,
                 SshConnection::OptionalUpload | SshConnection::OptionalChannel
             ) && self.quiet
@@ -5453,6 +5474,27 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
     Ok(conn)
 }
 
+/// Makes logins that hold nothing of the copy that they are for.
+#[derive(Clone)]
+pub(crate) struct SeparateLogins(RemoteSpec);
+
+impl SeparateLogins {
+    pub(crate) fn connect(
+        &self,
+        compress: bool,
+        ticket: crate::descriptor_broker::DescriptorTicket,
+        settings: crate::descriptor_copy::Settings,
+    ) -> Result<Box<dyn Conn>> {
+        let _slot = connect_slot(None)?;
+        let role = ConnectionRole::StreamWorker { ticket, settings };
+        let login = SshConnection::Separate;
+        let mut conn = self.0.connect_once(compress, login, role, false, None)?;
+        // Nobody needs to wait for its end, either.
+        conn.detach();
+        Ok(Box::new(conn))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Endpoint {
     Local {
@@ -5610,7 +5652,63 @@ impl Endpoint {
     }
 
     pub(crate) fn connect_control(&self, compress: bool) -> Result<Box<dyn Conn>> {
-        self.connect_with_role(compress, ConnectionRole::Control, false, None)
+        match self {
+            Endpoint::Remote(spec) => Ok(Box::new(spec.connect(compress)?)),
+            Endpoint::Local { .. } => {
+                self.connect_with_role(compress, ConnectionRole::Control, false, None)
+            }
+        }
+    }
+
+    /// For logins of a stream's workers that the stream need not wait for
+    /// (`SshConnection::Separate`). None if its workers do not log in with
+    /// plain ssh, or with options that must not outlast the command.
+    pub(crate) fn separate_logins(&self) -> Option<SeparateLogins> {
+        let Endpoint::Remote(spec) = self else {
+            return None;
+        };
+        let mux = spec.ssh_multiplexer.as_ref()?;
+        if spec.local_process
+            || spec.data_transport() != DataTransport::Ssh
+            || spec.restricted_grant.is_some()
+            || mux.existing_only
+            || mux.approved_workers.is_some()
+            || !shareable_ssh_options(&spec.rsh).is_some_and(|ssh| ssh.persist && ssh.keep)
+        {
+            return None;
+        }
+        let mut spec = spec.clone();
+        // The copy's own of these have files to remove at its end, which must
+        // not wait for such a login.
+        spec.ssh_multiplexer = None;
+        spec.connections = Default::default();
+        Some(SeparateLogins(spec))
+    }
+
+    /// Another session on the copy's own login for a stream's worker. None if
+    /// there can be none.
+    pub(crate) fn connect_stream_channel(
+        &self,
+        compress: bool,
+        ticket: crate::descriptor_broker::DescriptorTicket,
+        settings: crate::descriptor_copy::Settings,
+    ) -> Result<Option<Box<dyn Conn>>> {
+        let Some(spec) = self.private_ssh_login() else {
+            return Ok(None);
+        };
+        // If the server refuses the session, ssh would make a login itself.
+        let mut rsh = spec.rsh.clone();
+        rsh.splice(1..1, ["-o".into(), "ProxyCommand=false".into()]);
+        let spec = RemoteSpec {
+            rsh,
+            quiet: true,
+            ..spec.clone()
+        };
+        let _slot = connect_slot(None)?;
+        let role = ConnectionRole::StreamWorker { ticket, settings };
+        let channel = SshConnection::OptionalChannel;
+        let conn = spec.connect_once(compress, channel, role, false, None)?;
+        Ok(Some(Box::new(conn)))
     }
 
     pub(crate) fn connect_stream(
