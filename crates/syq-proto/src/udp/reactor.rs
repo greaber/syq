@@ -1,6 +1,6 @@
 //! The thread that moves packets for all of one end's connections.
 
-use super::connection::{Broken, Connection};
+use super::connection::{Broken, Connection, STUCK};
 use super::engine::{Engine, Received};
 use super::packet::Side;
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
@@ -13,7 +13,8 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-/// How long a closed connection waits for word of what was written.
+/// How long a closed connection waits for word of what was written. When the
+/// other end answers but does not read, it waits for `STUCK`.
 const LINGER: Time = 5 * SECOND;
 /// How long, at least, a finished one still answers the other end, which may
 /// have missed the last answer.
@@ -23,7 +24,11 @@ const AFTERLIFE: Time = SECOND;
 const PATIENCE: Time = 20 * MILLISECOND;
 /// How long nobody may hear anything before a client considers giving up, and
 /// how often it does.
-const DOUBT: Time = 20 * SECOND;
+const DOUBT: Time = if cfg!(test) {
+    300 * MILLISECOND
+} else {
+    20 * SECOND
+};
 /// How often to check whether to stop when nothing else happens.
 const CHECK: Time = 50 * MILLISECOND;
 
@@ -33,11 +38,12 @@ const SPARE_TIME: Time = 8;
 const WATCH_TIME: Time = 100 * MILLISECOND;
 
 /// Ask for help however much time is left and however few cores there are, and
-/// how many connections were handed over.
+/// how many connections a client and a server handed over.
 #[cfg(test)]
 pub(super) static EAGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-pub(super) static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static MOVED: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 
 /// The server's part: where new connections arrive and what to do with them.
 pub(super) struct Accepting {
@@ -204,7 +210,7 @@ impl Reactor {
             entry.shared.move_to(helper.clone());
             let connection = self.engine.release(slot);
             #[cfg(test)]
-            MOVED.fetch_add(1, Ordering::SeqCst);
+            MOVED[usize::from(self.accepting.is_some())].fetch_add(1, Ordering::SeqCst);
             helper.post(Message::Adopt(Box::new(Moved { connection, entry })));
         }
         self.helpers.push(helper);
@@ -575,7 +581,10 @@ impl Reactor {
             };
             let over = match (entry.finished_at, entry.closed_at) {
                 (Some(at), _) => now > at + afterlife,
-                (None, Some(at)) => now > at.max(self.engine.heard_at(slot)) + LINGER,
+                (None, Some(at)) => {
+                    let (heard, progress) = self.engine.heard_at(slot);
+                    now > at.max(heard) + LINGER || now > at.max(progress) + STUCK
+                }
                 (None, None) => false,
             };
             if over {

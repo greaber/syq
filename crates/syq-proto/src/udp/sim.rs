@@ -392,7 +392,8 @@ struct Outcome {
     rate: f64,
     /// Packets that overflowed the queue, as a share of those offered.
     overflow: f64,
-    /// Packets sent again, as a share of those sent.
+    /// Packets the sender sent, and which share of them was sent again.
+    sent: u64,
     resent: f64,
     /// The mean time in the queue, in milliseconds.
     queued: f64,
@@ -671,6 +672,7 @@ impl Copy {
             seconds,
             rate: total as f64 / seconds,
             overflow: links[1].overflowed as f64 / links[1].offered as f64,
+            sent,
             resent: resent as f64 / sent as f64,
             queued: links[1].waited / links[1].offered as f64 * 1000.0,
             rival_rate: rival_packets as f64 * 1500.0 / seconds,

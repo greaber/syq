@@ -201,11 +201,13 @@ impl Engine {
             .map_or_else(Counters::default, Connection::counters)
     }
 
-    /// When the other end last sent anything on this connection.
-    pub(super) fn heard_at(&self, slot: usize) -> Time {
-        self.connections[slot]
-            .as_ref()
-            .map_or(0, Connection::heard_at)
+    /// When the other end last sent anything on this connection, and when data
+    /// last got through to it.
+    pub(super) fn heard_at(&self, slot: usize) -> (Time, Time) {
+        let connection = self.connections[slot].as_ref();
+        connection.map_or((0, 0), |connection| {
+            (connection.heard_at(), connection.progress_at())
+        })
     }
 
     pub(super) fn backlog(&self, slot: usize) -> u64 {

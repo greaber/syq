@@ -45,7 +45,7 @@ const KEEPALIVE: Time = 5 * SECOND;
 const SILENCE: Time = 900 * SECOND;
 /// How long a connection may get nowhere although the path works: it is not
 /// answered while others are, or answers arrive but no data does.
-const STUCK: Time = 30 * SECOND;
+pub(super) const STUCK: Time = 30 * SECOND;
 /// How long a peer has to show that it is there after the network said that
 /// nobody listens at its address. That may be forged.
 const REFUSED: Time = 2 * SECOND;
@@ -155,6 +155,8 @@ pub(super) struct Connection {
     /// How far the receiver has room, and the acknowledgement that said so.
     peer_window: u64,
     window_by: Option<u64>,
+    /// How often in a row this end asked for more room.
+    window_asks: u32,
     /// The receive window last asked for, and whether the peer still has to
     /// hear what datagrams the path takes.
     asked_window: u64,
@@ -222,6 +224,7 @@ impl Connection {
             resend: RangeSet::default(),
             peer_window: INITIAL_WINDOW,
             window_by: None,
+            window_asks: 0,
             asked_window: INITIAL_WINDOW,
             introduce: side == Side::Client,
             arrived: RangeSet::default(),
@@ -256,6 +259,11 @@ impl Connection {
     /// When the peer last sent anything.
     pub(super) fn heard_at(&self) -> Time {
         self.heard_at
+    }
+
+    /// When data last got through, or began to be on its way.
+    pub(super) fn progress_at(&self) -> Time {
+        self.progress_at
     }
 
     pub(super) fn counters(&self) -> Counters {
@@ -446,6 +454,9 @@ impl Connection {
                 // Acknowledgements may arrive in another order.
                 if self.window_by.is_none_or(|by| by < number) {
                     self.window_by = Some(number);
+                    if ack.window > self.peer_window {
+                        self.window_asks = 0;
+                    }
                     self.peer_window = ack.window;
                 }
                 self.acknowledge(now, &ack, ranges, &mut path.lock().unwrap())?;
@@ -648,7 +659,14 @@ impl Connection {
     /// How long to wait for an acknowledgement before asking again.
     fn probe_interval(&self, path: &Controller) -> Time {
         let base = path.round_trip() + (4 * path.round_trip_deviation()).max(MILLISECOND);
-        ((base + ACK_DELAY + MILLISECOND) << self.backoff.min(16)).min(MAX_PROBE_INTERVAL.max(base))
+        // The receiver says when it has room again. Asking only makes up for
+        // that being lost.
+        let asked = if self.outstanding.is_empty() {
+            self.backoff.max(self.window_asks)
+        } else {
+            self.backoff
+        };
+        ((base + ACK_DELAY + MILLISECOND) << asked.min(16)).min(MAX_PROBE_INTERVAL.max(base))
     }
 
     fn probe_deadline(&self, path: &Controller) -> Option<Time> {
@@ -675,6 +693,7 @@ impl Connection {
         if self.probe_deadline(path).is_some_and(|at| at <= now) {
             // Two packets, so that one more loss does not cost another wait.
             self.probes = 2;
+            self.window_asks += u32::from(self.outstanding.is_empty());
             self.backoff += 1;
             self.asked_at = now;
             if self.backoff >= 2 {

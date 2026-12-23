@@ -281,14 +281,21 @@ mod tests {
         reactor::EAGER.store(true, Ordering::SeqCst);
         let server = Echo::start();
         let client = server.client();
-        let until = Instant::now() + Duration::from_millis(1200);
+        let moved = || {
+            let mut ends = reactor::MOVED.iter();
+            ends.all(|moved| moved.load(Ordering::SeqCst) >= 8)
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
         std::thread::scope(|scope| {
             for connection in 0..16u64 {
                 let stream = client.connect().unwrap();
                 scope.spawn(move || {
                     let (mut reader, mut writer) = stream.split();
                     let mut rng = sim::Rng::new(connection);
-                    while Instant::now() < until {
+                    // A while longer than until both ends have done so.
+                    let mut left = 20;
+                    while left > 0 && Instant::now() < deadline {
+                        left -= u32::from(moved());
                         let length = 1 + rng.below(200_000) as usize;
                         let data: Vec<u8> = (0..length).map(|_| rng.next() as u8).collect();
                         writer.write_all(&data).unwrap();
@@ -301,8 +308,87 @@ mod tests {
             }
         });
         reactor::EAGER.store(false, Ordering::SeqCst);
-        // On both ends, unless this machine gave the threads no time at all.
-        assert!(reactor::MOVED.load(Ordering::SeqCst) >= 8);
+        assert!(moved(), "{:?}", reactor::MOVED);
+    }
+
+    /// Passes datagrams between a server and one client while it is open.
+    fn relay(server: SocketAddr, open: &Arc<AtomicBool>) -> SocketAddr {
+        let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = front.local_addr().unwrap();
+        let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        back.connect(server).unwrap();
+        let client = Arc::new(std::sync::Mutex::new(None));
+        let (sockets, known, passes) = (
+            (front.try_clone().unwrap(), back.try_clone().unwrap()),
+            client.clone(),
+            open.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut packet = [0; 2000];
+            while let Ok((length, from)) = sockets.0.recv_from(&mut packet) {
+                *known.lock().unwrap() = Some(from);
+                if passes.load(Ordering::SeqCst) {
+                    let _ = sockets.1.send(&packet[..length]);
+                }
+            }
+        });
+        let passes = open.clone();
+        std::thread::spawn(move || {
+            let mut packet = [0; 2000];
+            while let Ok(length) = back.recv(&mut packet) {
+                let to = *client.lock().unwrap();
+                if let (Some(to), true) = (to, passes.load(Ordering::SeqCst)) {
+                    let _ = front.send_to(&packet[..length], to);
+                }
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_silent_path_is_given_up_only_when_there_is_a_better_one() {
+        let server = Echo::start();
+        let open = Arc::new(AtomicBool::new(true));
+        let route = Route {
+            address: relay(server.address, &open),
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+        };
+        let (asked, asks) = std::sync::mpsc::channel();
+        let better = Arc::new(AtomicBool::new(false));
+        let is_better = better.clone();
+        let give_up = move || {
+            // Nobody counts any more once the network is back.
+            let _ = asked.send(());
+            is_better.load(Ordering::SeqCst)
+        };
+        let client = Client::new(route, &SECRET, give_up).unwrap();
+        let (mut reader, mut writer) = client.connect().unwrap().split();
+        let mut exchange = |text: &[u8]| {
+            writer.write_all(text)?;
+            writer.flush()?;
+            let mut back = vec![0; text.len()];
+            reader.read_exact(&mut back)?;
+            assert_eq!(back, text);
+            io::Result::Ok(())
+        };
+        exchange(b"at first").unwrap();
+        // The network is down for a while.
+        open.store(false, Ordering::SeqCst);
+        let opens = open.clone();
+        let restoring = std::thread::spawn(move || {
+            asks.recv().unwrap();
+            asks.recv().unwrap();
+            opens.store(true, Ordering::SeqCst);
+        });
+        exchange(b"across the interruption").unwrap();
+        restoring.join().unwrap();
+        // Now only this way to the server is closed.
+        open.store(false, Ordering::SeqCst);
+        better.store(true, Ordering::SeqCst);
+        let error = exchange(b"never").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(error.to_string().contains("one over TCP"), "{error}");
     }
 
     #[test]

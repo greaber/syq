@@ -125,6 +125,17 @@ fn a_slow_reader_holds_up_the_sender_and_not_much_memory() {
 }
 
 #[test]
+fn a_reader_that_stands_still_is_asked_now_and_then() {
+    let mut copy = Copy::new(50 << 20, 100.0, 40 * MILLISECOND, 50 * MILLISECOND);
+    copy.stall = Some((SECOND, 61 * SECOND));
+    let outcome = copy.clone().run();
+    // It goes on soon after the reader does.
+    assert!(outcome.seconds < 66.0, "{:.1} s", outcome.seconds);
+    let packets = copy.bytes / 1400;
+    assert!(outcome.sent < packets + 5000, "{} packets", outcome.sent);
+}
+
+#[test]
 fn copies_get_what_a_path_carries() {
     // Queues shorter than a round trip are the usual case. What a small part
     // of the copy's data waits for at the end of a long path counts too.

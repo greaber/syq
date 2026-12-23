@@ -97,8 +97,8 @@ enum Trouble {
 }
 
 impl UdpRoute {
-    /// A route to the first of `addresses` that answers `probes`. They all
-    /// accept TCP connections.
+    /// A route to the first of `addresses` that answers `probes`. They are
+    /// where TCP connections would go.
     pub(super) fn new(
         listener: UdpListener,
         probes: udp::Probes,
