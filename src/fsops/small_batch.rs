@@ -1266,8 +1266,7 @@ impl FsOps {
                 if let Some(expected) = &patch.expected_hash {
                     // The source has these contents too, so copying it again
                     // could not give the expected ones.
-                    Self::verify_expected_file(&self.stop, file, expected)
-                        .map_err(failed(true, false))?;
+                    Self::verify_expected_file(file, expected).map_err(failed(true, false))?;
                 }
                 let kept = self
                     .keep_open_small(
@@ -2396,7 +2395,7 @@ impl FsOps {
         }
         if let Some(expected) = &put.expected_hash {
             let (root, partial) = (&stage.target.root, &stage.partial);
-            Self::verify_expected_held(&self.stop, root, partial, &stage.file, expected)
+            Self::verify_expected_held(root, partial, &stage.file, expected)
                 // No retry could use the file: its contents are complete.
                 .inspect_err(|_| stream::discard_stage(stage))?;
         }

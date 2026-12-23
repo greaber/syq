@@ -3425,7 +3425,6 @@ impl FsOps {
     /// same-machine copy writes in place is, through `relative`, which must
     /// still lead to it.
     pub(super) fn verify_expected_held(
-        stop: &Stop,
         root: &Root,
         relative: &RelativePath,
         file: &File,
@@ -3439,22 +3438,21 @@ impl FsOps {
             if (written.dev(), written.ino()) != (read.dev(), read.ino()) {
                 bail!("destination changed before digest validation");
             }
-            return Self::verify_expected_file(stop, &reader, expected);
+            return Self::verify_expected_file(&reader, expected);
         }
         expected
-            .verify_reader(&mut stop.reading(ReadAt { file, pos: 0 }))
+            .verify_reader(&mut ReadAt { file, pos: 0 })
             .context("expected file digest mismatch")
     }
 
     pub(super) fn verify_expected_file(
-        stop: &Stop,
         file: &File,
         expected: &crate::hashing::ExpectedHashes,
     ) -> Result<()> {
         let mut reader = file;
         reader.seek(SeekFrom::Start(0))?;
         expected
-            .verify_reader(&mut stop.reading(reader))
+            .verify_reader(&mut reader)
             .context("expected file digest mismatch")
     }
 
@@ -3465,7 +3463,10 @@ impl FsOps {
     ) -> Result<()> {
         let target = self.destination_mutation_target(path)?;
         let file = target.root.open_regular_read(&target.relative)?;
-        Self::verify_expected_file(&self.stop, &file, expected)
+        let mut reader = self.stop.reading(file);
+        expected
+            .verify_reader(&mut reader)
+            .context("expected file digest mismatch")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3480,7 +3481,6 @@ impl FsOps {
     ) -> Result<KeptFile> {
         if let Some(expected) = expected {
             Self::verify_expected_file(
-                &self.stop,
                 &self.held_basis.as_ref().context("no retained basis")?.file,
                 expected,
             )?;
@@ -3679,13 +3679,7 @@ impl FsOps {
                 current = self.finish_update_length(target, &file, current, held.declared)?;
             }
             if let Some(expected) = expected {
-                Self::verify_expected_held(
-                    &self.stop,
-                    &target.root,
-                    &target.relative,
-                    &file,
-                    expected,
-                )?;
+                Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;
             }
             if !created {
                 finish_updated_metadata(target, &file, &current, meta, flags)?;
@@ -3755,7 +3749,7 @@ impl FsOps {
         let dev = created.as_ref().map(MetadataExt::dev);
         check_written_file(&target.root, dev, &file, &src)?;
         if let Some(expected) = expected {
-            Self::verify_expected_held(&self.stop, &target.root, &src_relative, &file, expected)?;
+            Self::verify_expected_held(&target.root, &src_relative, &file, expected)?;
         }
 
         #[cfg(target_os = "linux")]

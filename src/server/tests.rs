@@ -260,6 +260,7 @@ fn read_stream_shrinks_before_the_next_read_and_fences_late_updates() {
 
 use super::*;
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
@@ -434,16 +435,24 @@ impl TestWorker {
     }
 }
 
+/// Hold the first request of a kind from when the first of these files exists
+/// until the second does.
+#[cfg(debug_assertions)]
+fn hold_request(kind: &str, directory: &Path) -> [PathBuf; 2] {
+    let files = ["ready", "go-on"].map(|name| directory.join(name));
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST", kind);
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST_READY_FILE", &files[0]);
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &files[1]);
+    files
+}
+
 /// What arrived on it before is done again over another connection.
 #[cfg(debug_assertions)]
 #[test]
 fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
     let root = crate::test_support::tempdir().unwrap();
     let markers = crate::test_support::tempdir().unwrap();
-    let (ready, go_on) = (markers.path().join("ready"), markers.path().join("go-on"));
-    std::env::set_var("SYQ_TEST_HOLD_REQUEST", "write");
-    std::env::set_var("SYQ_TEST_HOLD_REQUEST_READY_FILE", &ready);
-    std::env::set_var("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on);
+    let [ready, go_on] = hold_request("write", markers.path());
     let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
     let connect = || TestWorker::new(&authority, &Arc::default());
     let target = root.path().join("target");
@@ -490,10 +499,42 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
     let partial = fsops::partial_path(&target, &copy_id).unwrap();
     assert_eq!(std::fs::read(&partial).unwrap(), [0; 8]);
     std::fs::write(&go_on, b"").unwrap();
-    let written = other.reader.read_msg::<Response>().unwrap();
-    assert!(matches!(written, Response::Ok), "{written:?}");
+    // Its client may have lost only the source, and still listen.
+    for worker in [&mut other, &mut slow] {
+        let written = worker.reader.read_msg::<Response>().unwrap();
+        assert!(matches!(written, Response::Ok), "{written:?}");
+    }
     slow.server.join().unwrap().unwrap();
     assert_eq!(std::fs::read(&partial).unwrap(), b"new!\0\0\0\0");
+}
+
+/// A client that still listens would blame the file for it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_request_that_was_cut_short_gets_no_answer() {
+    let root = crate::test_support::tempdir().unwrap();
+    let markers = crate::test_support::tempdir().unwrap();
+    let [ready, go_on] = hold_request("file-hash", markers.path());
+    let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
+    let target = root.path().join("target");
+    std::fs::write(&target, b"contents").unwrap();
+    let hash = Request::FileHash {
+        path: target.as_os_str().as_bytes().to_vec(),
+        source: None,
+    };
+    let [mut slow, mut other] = [(); 2].map(|()| TestWorker::new(&authority, &Arc::default()));
+    slow.writer.write_msg(&hash).unwrap();
+    slow.wait_until(|| ready.exists());
+    let gave_up = Request::GaveUp(vec![slow.number]);
+    other.writer.write_msg(&gave_up).unwrap();
+    other.writer.write_msg(&hash).unwrap();
+    other.wait_until(|| given_up::is_given_up(slow.number));
+    std::fs::write(&go_on, b"").unwrap();
+    let answer = other.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(answer, Response::FileHash { .. }), "{answer:?}");
+    let answer = slow.reader.read_msg::<Response>();
+    assert!(answer.is_err(), "{answer:?}");
+    slow.server.join().unwrap().unwrap();
 }
 
 /// A client that is gone may never take its reply.

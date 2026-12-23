@@ -13,6 +13,7 @@ struct State {
     stopped: AtomicBool,
     /// Locked while the connection can change something.
     busy: Mutex<()>,
+    cut_short: AtomicBool,
 }
 
 impl Stop {
@@ -48,12 +49,20 @@ impl Stop {
         }
     }
 
-    /// Fail if it is set. Ask between two steps of what can take long.
+    /// Fail if it is set. Ask between two steps of what can take long, but
+    /// finishes nothing.
     pub(crate) fn check(&self) -> io::Result<()> {
         if self.is_set() {
+            self.0.cut_short.store(true, Ordering::Relaxed);
             return Err(io::Error::other("this connection was given up"));
         }
         Ok(())
+    }
+
+    /// Whether `check` has ended a request. Do not answer that one. The client
+    /// may still listen, and would take it for a failure of the file.
+    pub(crate) fn cut_short(&self) -> bool {
+        self.0.cut_short.load(Ordering::Relaxed)
     }
 
     /// Read `inner` until it is set.

@@ -12349,7 +12349,8 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
     assert!(ops.destination_root.is_none());
 }
 
-/// Others wait for their end, and nobody needs what they find out.
+/// Others wait for their end, and nobody needs what they find out. What
+/// finishes a file, or many small ones, does not end early.
 #[test]
 fn a_connection_that_was_given_up_ends_its_long_requests() {
     let directory = crate::test_support::tempdir().unwrap();
@@ -12408,10 +12409,11 @@ fn a_connection_that_was_given_up_ends_its_long_requests() {
         assert!(!failed, "{request:?}: {response:?}");
     }
     ops.stop().set();
+    assert!(!ops.stop().cut_short());
     for request in requests(2) {
         let response = ops.handle(&request);
         let ended = matches!(&response, Response::EndpointError(error)
             if error.message.contains("this connection was given up"));
-        assert!(ended, "{request:?}: {response:?}");
+        assert!(ended && ops.stop().cut_short(), "{request:?}: {response:?}");
     }
 }

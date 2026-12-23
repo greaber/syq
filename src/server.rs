@@ -2219,6 +2219,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 if let (Some(gate), Some(settlement)) = (&mut stream_gate, settlement) {
                     gate.settle(settlement, &resp, ops.patch_stream_open());
                 }
+                if worker.as_ref().is_some_and(given_up::Worker::cut_short) {
+                    // Another worker does this again.
+                    break;
+                }
                 if loopback_only && is_control {
                     match (&other, &resp) {
                         (Request::ConfigureTransferHashing(_), Response::Ok) => {
