@@ -1646,7 +1646,7 @@ pub(crate) enum WireRequest<Data> {
         condition: TargetCondition,
         /// Preparing the file found partials earlier copies left for it:
         /// once it is published, remove those nothing is writing.
-        earlier_partials: bool,
+        earlier_partials: Option<PartialsBeside>,
     },
     /// Verify and atomically publish a complete small-file batch in one frame.
     PutSmallBatch(Vec<SmallPut>),
@@ -2006,7 +2006,16 @@ impl SnapshotLookup {
 pub(crate) struct SnapshotLink {
     pub path: PathBytes,
     /// Remove the partials earlier copies left for it.
-    pub remove_partials: bool,
+    pub remove_partials: Option<PartialsBeside>,
+}
+
+/// How to tell the partials earlier copies left beside a file from others.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub(crate) struct PartialsBeside {
+    /// Device and inode of the file's source, as its own machine reports
+    /// them. A source copied to another name in its directory can itself be
+    /// named as a partial of that name.
+    pub source: (u64, u64),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

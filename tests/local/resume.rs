@@ -226,6 +226,44 @@ fn rerun_removes_the_partial_a_killed_copy_left() {
     }
 }
 
+/// A source can be named as a partial of the name it is copied to in its own
+/// directory. It stays, and is not reported, although an earlier copy's
+/// partial beside it goes.
+#[test]
+fn a_copy_beside_its_partial_named_source_keeps_the_source() {
+    for limited in [false, true] {
+        for linked in [false, true] {
+            let t = Tmp::new();
+            let data = prng(6 * 1024 * 1024 + 7, 23);
+            let source = t.path(".big.bin.syq-tmp.aaaaaaaaaaaaaaaa");
+            write(&source, &data);
+            let left = t.path(".big.bin.syq-tmp.bbbbbbbbbbbbbbbb");
+            write(&left, &data[..1 << 20]);
+            let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+            copy.args(["cp", "--no-progress"]);
+            if linked {
+                std::os::unix::fs::symlink(&source, t.path("link")).unwrap();
+                copy.args(["--follow-src", &t.s("link")]);
+            } else {
+                copy.arg(&source);
+            }
+            if limited {
+                copy.args(["--resource-limits", "bandwidth=1G"]);
+            }
+            let out = copy.args(["--as", &t.s("big.bin")]).run().unwrap();
+            assert_output_ok(&out);
+            assert!(read(&t.path("big.bin")) == data);
+            assert!(read(&source) == data, "limited {limited}, linked {linked}");
+            assert_earlier_partial_removed_where_possible(&left);
+            assert_eq!(
+                stderr_of(&out).contains("had a partial file from an earlier copy"),
+                left.exists(),
+                "{out:?}"
+            );
+        }
+    }
+}
+
 /// A partial whose name was shortened to fit reads as the partial of a file
 /// named by its start. Publishing that file leaves it: it can be the longer
 /// file's.

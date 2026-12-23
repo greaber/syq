@@ -2759,7 +2759,8 @@ impl Worker {
         // as one of this file's partials is not an earlier copy's.
         let path = job.dst();
         SnapshotLink {
-            remove_partials: !self.writes_partial_named_payload_for(&path),
+            remove_partials: (!self.writes_partial_named_payload_for(&path))
+                .then(|| partials_beside(job)),
             path,
         }
     }
@@ -4477,7 +4478,7 @@ impl Worker {
                 job.scanned
             },
             condition: job.target_condition,
-            earlier_partials,
+            earlier_partials: earlier_partials.then(|| partials_beside(job)),
         }
     }
 
@@ -4993,6 +4994,12 @@ const UNUSED: SnapshotReply = SnapshotReply::Unused { partials: false };
 
 /// Where snapshot directories hold `job`'s file: its path in the copy's
 /// destination, or, for a file copied to an exact name, that name.
+fn partials_beside(job: &WorkerJob) -> PartialsBeside {
+    PartialsBeside {
+        source: (job.entry.dev, job.entry.ino),
+    }
+}
+
 fn snapshot_lookup(job: &WorkerJob) -> PathBytes {
     if job.rel_bytes().is_empty() {
         let dst = job.dst();

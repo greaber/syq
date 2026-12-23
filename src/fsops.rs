@@ -4045,20 +4045,23 @@ impl FsOps {
             // A directory created without replacing anything is one this
             // receiver made, empty: recorded through the directory it was
             // made in, on the same filesystem.
-            let record = |parent: &File| {
+            let lookups = lookups.filter(|_| {
+                matches!(
+                    op,
+                    Op::Mkdir {
+                        condition: TargetCondition::Absent,
+                        ..
+                    }
+                )
+            });
+            let partials = &self.descriptor_session.partials;
+            let record = |made: &RootedTarget, parent: &File| {
+                partials.made(&made.root, &made.relative);
                 if let (Some(lookups), Some(root)) = (lookups, scope.root) {
                     lookups.record_empty(root, op_path(op), parent);
                 }
             };
-            let made: apply::MadeDirectory<'_> = matches!(
-                op,
-                Op::Mkdir {
-                    condition: TargetCondition::Absent,
-                    ..
-                }
-            )
-            .then_some(&record as &(dyn Fn(&File) + Sync))
-            .filter(|_| lookups.is_some());
+            let made: apply::MadeDirectory<'_> = Some(&record);
             let result = match op {
                 Op::Mkdir { path, mode, .. }
                     if groups.get(path.as_slice()).is_some_and(|&group| {

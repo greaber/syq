@@ -227,7 +227,7 @@ impl FsOps {
     pub(super) fn publish_snapshot(
         &mut self,
         path: &[u8],
-        remove_partials: bool,
+        remove_partials: Option<PartialsBeside>,
     ) -> Result<SnapshotReply> {
         let target = self.destination_mutation_target(path)?;
         let index = self
@@ -260,8 +260,8 @@ impl FsOps {
             true,
         );
         let Err(error) = linked else {
-            let partials_remain =
-                remove_partials && self.remove_earlier_partials(&target) == Some(true);
+            let partials_remain = remove_partials
+                .is_some_and(|beside| self.remove_earlier_partials(&target, beside) == Some(true));
             return Ok(SnapshotReply::Linked {
                 dev: identity.0,
                 ino: identity.1,

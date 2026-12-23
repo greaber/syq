@@ -904,13 +904,18 @@ impl FsOps {
     ///
     /// A partial whose name may hold only the start of the name it was for
     /// (`paths::partial_path_with_name_max`) stays too: it can be another,
-    /// longer-named file's. A failed scan leaves the answer unknown.
-    pub(super) fn remove_earlier_partials(&mut self, target: &RootedTarget) -> Option<bool> {
+    /// longer-named file's. The source this copy read is none, whatever its
+    /// name. A failed scan leaves the answer unknown.
+    pub(super) fn remove_earlier_partials(
+        &mut self,
+        target: &RootedTarget,
+        beside: PartialsBeside,
+    ) -> Option<bool> {
         let shortened = may_be_shortened_partial(target);
         self.descriptor_session.partials.remove(target, |name| {
             !shortened(name)
                 && RelativePath::new(name)
-                    .is_ok_and(|relative| remove_unwritten_partial(&target.root, &relative))
+                    .is_ok_and(|relative| remove_unwritten_partial(&target.root, &relative, beside))
         })
     }
 
@@ -4804,9 +4809,11 @@ impl FsOps {
                 group,
                 update,
             } => {
-                // Looked for before this copy has a partial of its own there. A
-                // smaller file leaves none, and is not worth listing a directory.
+                // Looked for before this copy has a partial of its own there. No
+                // other copy looks for those of a smaller file either: only one
+                // killed outright leaves them.
                 let earlier_partials = !*inplace
+                    && !*replace_partial
                     && *size >= RESUMABLE_PARTIAL_MIN
                     && self.destination_mutation_target(dst).is_ok_and(|target| {
                         self.descriptor_session.partials.contains(&target) == Some(true)
@@ -4969,15 +4976,16 @@ impl FsOps {
                     *condition,
                 )
                 .map(|identity| {
-                    if *earlier_partials
-                        && !*inplace
-                        && self
-                            .destination_mutation_target(path)
-                            // Preparation already observed a partial here.
-                            .is_ok_and(|target| {
-                                self.remove_earlier_partials(&target).unwrap_or(true)
+                    let remain = earlier_partials
+                        .filter(|_| !*inplace)
+                        .is_some_and(|beside| {
+                            self.destination_mutation_target(path).is_ok_and(|target| {
+                                // Preparation already observed a partial here.
+                                self.remove_earlier_partials(&target, beside)
+                                    .unwrap_or(true)
                             })
-                    {
+                        });
+                    if remain {
                         Response::PublishedBesideEarlierPartials(identity)
                     } else {
                         publication_response(identity)
@@ -5491,8 +5499,8 @@ fn may_be_shortened_partial(target: &RootedTarget) -> impl Fn(&[u8]) -> bool {
 }
 
 /// Remove the partial at `relative` when no process has it open for writing,
-/// as `FsOps::remove_earlier_partials` explains, and return whether its name
-/// is now free. A partial that cannot be shown unwritten stays.
+/// as `FsOps::remove_earlier_partials` explains, and return whether no
+/// partial has its name now. One that cannot be shown unwritten stays.
 ///
 /// The lease is refused while anyone has the file open for writing, and is
 /// held until the name is removed: an open for writing that begins first is
@@ -5500,7 +5508,7 @@ fn may_be_shortened_partial(target: &RootedTarget) -> impl Fn(&[u8]) -> bool {
 /// that check, as the name is removed, opens the removed file. Only a
 /// program that opens a partial by name to write it, which no current copy
 /// does, can do that.
-fn remove_unwritten_partial(root: &Root, relative: &RelativePath) -> bool {
+fn remove_unwritten_partial(root: &Root, relative: &RelativePath, beside: PartialsBeside) -> bool {
     let file = match root.open_regular_read(relative) {
         Ok(file) => file,
         Err(error) => return error_is_kind(&error, io::ErrorKind::NotFound),
@@ -5508,6 +5516,9 @@ fn remove_unwritten_partial(root: &Root, relative: &RelativePath) -> bool {
     let Ok(metadata) = file.metadata() else {
         return false;
     };
+    if (metadata.dev(), metadata.ino()) == beside.source {
+        return true;
+    }
     if !is_owned_partial(&metadata) {
         return false;
     }
