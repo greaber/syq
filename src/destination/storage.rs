@@ -1,4 +1,5 @@
-//! Storage signing sessions end before data transfer. Closing receiving after
+//! Storage signing sessions end once every request is signed: before an upload
+//! moves data, and while a download already copies. Closing receiving after
 //! preparation cannot revoke already issued provider bearer capabilities.
 use super::*;
 use crate::s3::authorization::{Configuration, Request, Signer, Unsigned};
