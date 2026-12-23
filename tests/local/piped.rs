@@ -564,6 +564,84 @@ fn the_tuning_history_has_the_workers_there_are() {
     assert_eq!(most, 1);
 }
 
+/// If the tuner wants to see whether more workers are faster, they stay.
+#[cfg(debug_assertions)]
+#[test]
+fn a_stream_can_get_more_workers_than_it_starts_with() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    let (history, log) = (t.path("history.sqlite"), t.path("log"));
+    let target = t.s("target");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let steady = ["--resource-limits", "bandwidth=30M"];
+    let mut child = command(&t, &[&steady[..], &place].concat())
+        .env("SYQ_TUNING_HISTORY", &history)
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+        .start()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let start = Instant::now();
+    let mut enough = None;
+    while enough.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(1)) {
+        assert!(start.elapsed() < Duration::from_secs(20), "no more workers");
+        pipe.write_all(&[7; 1 << 20]).unwrap();
+        let logins = fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+        // It starts with eight workers, and there is one more login.
+        if logins >= 17 {
+            enough.get_or_insert_with(Instant::now);
+        }
+    }
+    drop(pipe);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    let most = "SELECT max(json_extract(data, '$.data.active')) FROM events";
+    let history = rusqlite::Connection::open(history).unwrap();
+    let most: i64 = history.query_row(most, [], |row| row.get(0)).unwrap();
+    assert!(most > 8, "{most}");
+}
+
+/// The server may allow no more. Then the tuner goes on with those there are.
+#[cfg(debug_assertions)]
+#[test]
+fn a_stream_does_without_the_workers_that_the_tuner_only_tries() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    let (history, log) = (t.path("history.sqlite"), t.path("log"));
+    let target = t.s("target");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let steady = ["--resource-limits", "bandwidth=30M"];
+    let mut child = command(&t, &[&steady[..], &place].concat())
+        .env("SYQ_TUNING_HISTORY", &history)
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+        .start()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let start = Instant::now();
+    let logged = || fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+    let mut refused = None;
+    // As fast as it is sent, so that little waits.
+    while refused.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(1)) {
+        assert!(start.elapsed() < Duration::from_secs(20), "no trial");
+        pipe.write_all(&[7; 1 << 20]).unwrap();
+        std::thread::sleep(Duration::from_millis(33));
+        if logged() == 9 {
+            write(&t.path("refuses"), b"");
+            write(&t.path("refuses-sessions"), b"");
+        } else if logged() > 9 {
+            refused.get_or_insert_with(Instant::now);
+        }
+    }
+    drop(pipe);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    let history = rusqlite::Connection::open(history).unwrap();
+    let one = |query: &str| -> i64 { history.query_row(query, [], |row| row.get(0)).unwrap() };
+    let most = one("SELECT max(json_extract(data, '$.data.active')) FROM events");
+    assert_eq!(most, 8);
+    let given_up = one(
+        "SELECT count(*) FROM events WHERE json_extract(data, '$.data.reason') = 'candidate_setup_failed'",
+    );
+    assert!(given_up > 0);
+}
+
 #[test]
 fn a_failed_worker_leaves_nothing_behind_while_the_producer_goes_on() {
     let t = Tmp::new();

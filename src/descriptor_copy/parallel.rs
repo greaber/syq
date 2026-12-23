@@ -256,6 +256,8 @@ enum Joining {
     /// It takes an idle connection, or logs in as the workers of other copies
     /// do. The copy waits for it.
     Connects,
+    /// It gets none, and the tuner need not wait for it.
+    Refused,
     /// It gets none, or has nothing left to do.
     Unneeded,
 }
@@ -290,6 +292,7 @@ impl Workers {
         Ok(match login {
             Login::Made(conn) => Joining::Joined(conn),
             Login::Unneeded => Joining::Unneeded,
+            Login::Failed if self.is_trial(id) => Joining::Refused,
             Login::Failed => tokio::select! {
                 () = self.has_ended() => Joining::Unneeded,
                 () = self.is_long() => self.join_long(),
@@ -398,13 +401,19 @@ impl Workers {
         let taken = || self.jobs.try_lock().is_ok_and(|jobs| jobs.is_empty());
         self.cancelled.load(Relaxed) || (self.draining.load(Relaxed) && taken())
     }
-    /// `joined` is the connection of a worker that joins others.
+    /// Whether the tuner only wants to see if this worker makes the stream
+    /// faster.
+    fn is_trial(&self, id: usize) -> bool {
+        id >= self.gate.active()
+    }
+    /// `joined` is the connection of a worker that joins others. False if the
+    /// worker gets none, and nothing depends on it.
     fn run(
         &self,
         id: usize,
         joined: Option<Box<dyn Conn>>,
         permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.gate.mark_warming(id);
         let worker = self.session.worker(
             self.ticket.clone(),
@@ -415,6 +424,10 @@ impl Workers {
             permit,
         );
         let mut worker = match worker {
+            Err(error) if self.is_trial(id) && !self.cancelled.load(Relaxed) => {
+                without_worker(id, &error);
+                return Ok(false);
+            }
             // The first one goes on.
             Err(error) if id >= self.first && !self.cancelled.load(Relaxed) => {
                 if !self.args.quiet && !self.told.swap(true, Relaxed) {
@@ -422,7 +435,7 @@ impl Workers {
                         "syq: cannot open more SSH connections, continuing with fewer ({error:#})"
                     );
                 }
-                return Ok(());
+                return Ok(true);
             }
             worker => worker?,
         };
@@ -440,10 +453,9 @@ impl Workers {
         } else {
             self.read(worker.connection(), id)
         };
-        if result.is_ok() {
-            worker.completed()?;
-        }
-        result
+        result?;
+        worker.completed()?;
+        Ok(true)
     }
     fn next(&self, id: usize) -> Result<Option<Job>> {
         anyhow::ensure!(!self.cancelled.load(Relaxed), "stream cancelled");
@@ -795,7 +807,7 @@ pub(crate) async fn execute(
                     .worker_permit(&worker.cancelled, &worker.draining)
                     .await?
                 else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 started.fetch_add(1, Relaxed);
                 let joined = if id < worker.first {
@@ -804,7 +816,8 @@ pub(crate) async fn execute(
                     match worker.join(id).await? {
                         Joining::Joined(conn) => Some(conn),
                         Joining::Connects => None,
-                        Joining::Unneeded => return Ok(()),
+                        Joining::Refused => return Ok(false),
+                        Joining::Unneeded => return Ok(true),
                     }
                 };
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -824,8 +837,11 @@ pub(crate) async fn execute(
                 result.context("stream worker stopped")?
             }
             .await;
-            worker.gate.mark_absent(id);
-            result
+            match result {
+                Ok(false) => worker.gate.mark_failed(id),
+                _ => worker.gate.mark_absent(id),
+            }
+            result.map(drop)
         });
     };
     for id in gate.begin_warming(prepared.first) {
@@ -836,13 +852,14 @@ pub(crate) async fn execute(
     let behind = Arc::new(tokio::sync::Notify::new());
     let first_is_behind = behind.clone();
     let mut policy = tune::Policy::new(prepared.first, 1, prepared.worker_limit);
+    let sample = tune::sample_interval();
     let mut trace = tune::trace::Trace::new(
         controls.progress.tuning_history.get().cloned(),
         &policy,
-        tune::SAMPLE,
+        sample,
     );
     let mut sampler = tune::Sampler::default();
-    let mut interval = tokio::time::interval(tune::SAMPLE);
+    let mut interval = tokio::time::interval(sample);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
     let transfer = async {
@@ -1010,6 +1027,12 @@ pub(crate) async fn execute(
                 _ = interval.tick(), if args.transfer.connections_default && others_start => {
                     let now = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     let elapsed = now.0.duration_since(last.0).as_secs_f64();
+                    if policy.n > gate.active() && gate.permanent_failure_through(policy.n) {
+                        trace.cancel(&mut policy, "candidate_setup_failed", None, sample);
+                        gate.clear_failed_from(policy.n);
+                        gate.set_connect_target(policy.n.max(2));
+                        sampler.reset(); last = now; continue;
+                    }
                     if !gate.ready_through(policy.n) {
                         trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,"workers_connecting",None);
                         trace.waiting("workers_connecting",&policy);
@@ -1021,7 +1044,7 @@ pub(crate) async fn execute(
                         trace.transition(&policy,"candidate_ready");
                         sampler.reset(); last = (Instant::now(), controls.progress.bytes_done.load(Relaxed)); continue;
                     }
-                    if elapsed < tune::SAMPLE.as_secs_f64() / 2.0 { continue; }
+                    if elapsed < sample.as_secs_f64() / 2.0 { continue; }
                     let rate = (now.1.saturating_sub(last.1)) as f64 / elapsed;
                     let score = sampler.push(rate);
                     trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,sampler.last_status,score);
@@ -1033,6 +1056,9 @@ pub(crate) async fn execute(
                             if target < gate.active() {
                                 gate.set_active(target); gate.set_connect_target(target.max(2)); policy.activated();
                                 trace.transition(&policy,"decrease_activated");
+                            } else {
+                                // Otherwise the new workers would leave again.
+                                gate.set_connect_target(target);
                             }
                             for id in gate.begin_warming(target) { spawn(&mut tasks, id); }
                             sampler.reset();
