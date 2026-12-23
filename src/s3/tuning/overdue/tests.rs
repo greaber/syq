@@ -637,6 +637,8 @@ async fn the_limit_does_not_grow_if_the_last_requests_soon_have_a_slot() {
     assert!(too_late(1, (16, 16)));
     copy.files.store(16 + 6, Relaxed);
     assert!(!too_late(1, (16, 16)));
+    // How long requests take says little about the long ones if most are short.
+    assert!(!too_late(0, (100, 100)));
 
     for (unsent, limit) in [(0, 16), (16, 32)] {
         let mut copy = Fixture::new(16, (32 + unsent) * 8 * MIB);

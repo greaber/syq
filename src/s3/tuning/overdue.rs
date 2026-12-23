@@ -447,10 +447,10 @@ impl Budget {
             let _ = self.job.set(Job { control, left });
         }
     }
-    /// Whether more requests at once would come too late to help: those that are
-    /// still to be sent will have a slot before a new connection could come up to
-    /// speed. `slots` are those in use and all, and a long request takes about as
-    /// long as `response`.
+    /// Whether more requests at once would come too late to help, if nearly all are
+    /// long: those that are still to be sent will have a slot before a new
+    /// connection could come up to speed. `slots` are those in use and all, and a
+    /// request takes about as long as `response`.
     pub(super) fn too_late(
         &self,
         overdue: &Overdue,
@@ -458,13 +458,14 @@ impl Budget {
         response: Duration,
         now: Instant,
     ) -> bool {
-        let flight = overdue.moving.len() as u64;
-        let Some(job) = self.job.get().filter(|_| flight > 0) else {
+        let flight = overdue.moving.len();
+        let long = flight > 0 && flight >= active - active / 8;
+        let Some(job) = self.job.get().filter(|_| long) else {
             return false;
         };
         let (left, files) = (job.left)();
         let sizes: u64 = overdue.moving.iter().map(|moving| moving.size).sum();
-        let unsent = left.saturating_sub(sizes).div_ceil(sizes / flight);
+        let unsent = left.saturating_sub(sizes).div_ceil(sizes / flight as u64);
         // Each file takes a request, however small it is.
         let unsent = unsent.max(files.saturating_sub(active as u64));
         let Some(last) = unsent.checked_sub(1) else {
