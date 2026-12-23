@@ -723,7 +723,7 @@ pub(crate) async fn execute(
         } else {
             (&session.endpoint, &local)
         };
-        let key = tune::history::context_key(
+        let key = tune::history::endpoint_context_key(
             history,
             source,
             destination,

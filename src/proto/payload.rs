@@ -2,7 +2,7 @@
 //! frames.
 #[cfg(test)]
 use std::sync::Arc;
-pub use syq_proto::payload::{FrameBuffer, FramePool, Payload};
+pub use syq_proto::payload::*;
 
 use super::{Request, Response, WireRequest, WireResponse};
 use crate::wire_budget::{self, Budgeted};

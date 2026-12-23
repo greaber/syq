@@ -35,6 +35,11 @@ struct State {
     aborted: Vec<String>,
     /// The bodies of CompleteMultipartUpload requests.
     completions: Vec<String>,
+    /// When the first of them arrived, the keys for which one was refused, and when
+    /// each was accepted.
+    first_completion: Option<std::time::Instant>,
+    refused_completions: BTreeSet<String>,
+    accepted_completions: BTreeMap<String, std::time::Instant>,
     /// Requests signed with another access key.
     foreign: Vec<String>,
 }
@@ -92,6 +97,8 @@ struct Faults {
     hold_create: Option<Arc<AtomicBool>>,
     /// CompleteMultipartUpload is throttled, asking for a long wait.
     throttle_completion: bool,
+    /// CompleteMultipartUpload is refused for so long from the first one on.
+    refuse_completions_for: Option<Duration>,
     /// PutObject or CopyObject of this key fails with an error retries
     /// cannot fix.
     fail_put: Option<String>,
@@ -339,6 +346,21 @@ impl Drop for Store {
 fn hold_continued_listing(faults: &Mutex<Faults>) {
     let released = faults.lock().unwrap().hold_continued_listing.clone();
     wait_for_release(released);
+}
+
+/// Whether to refuse to complete the upload of `key` now.
+fn refuses_to_complete(key: &str, state: &Mutex<State>, faults: &Mutex<Faults>) -> bool {
+    let now = std::time::Instant::now();
+    let refused_for = faults.lock().unwrap().refuse_completions_for;
+    let mut state = state.lock().unwrap();
+    let first = *state.first_completion.get_or_insert(now);
+    let refuses = refused_for.is_some_and(|time| now < first + time);
+    if refuses {
+        state.refused_completions.insert(key.to_owned());
+    } else {
+        state.accepted_completions.insert(key.to_owned(), now);
+    }
+    refuses
 }
 
 fn wait_for_release(released: Option<Arc<AtomicBool>>) {
@@ -1021,6 +1043,10 @@ fn serve_store(
                 b"<Error><Code>SlowDown</Code></Error>",
                 false,
             );
+        }
+        "POST" if query.contains_key("uploadId") && refuses_to_complete(&key, state, faults) => {
+            let slow_down = b"<Error><Code>SlowDown</Code></Error>";
+            reply(&mut socket, 503, &[], slow_down, false);
         }
         "POST" if query.contains_key("uploadId") => {
             let xml = String::from_utf8(body).unwrap();
@@ -2639,6 +2665,8 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
     }
 }
 
+#[path = "cross_provider/refused_completions.rs"]
+mod refused_completions;
 #[path = "cross_provider/resume.rs"]
 mod resume;
 

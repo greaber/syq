@@ -4,7 +4,7 @@
 //!
 //! The SDK's own file body reads through `tokio::fs::File`, which reads into
 //! its own buffer and copies every byte into a fresh 1 MiB allocation per
-//! chunk. With syq's allocator tuning (see `tune_allocator` in `main.rs`)
+//! chunk. With syq's allocator tuning (see `tune_allocator` in `lib.rs`)
 //! buffers that size come from per-thread glibc arenas that are never
 //! trimmed, and those allocations land on hundreds of worker and blocking
 //! threads, so a large upload kept over a gigabyte of freed memory. Reused

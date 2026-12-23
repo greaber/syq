@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Overlap the independent fault server with the sequential MinIO checks."""
+"""Run independent S3 integration check groups in parallel.
+
+Every script against the shared S3 server owns a fresh random key prefix (or,
+for remove.py, its own versioned bucket), and fast.py runs its own local HTTP
+server. Grouping keeps the slowest scripts overlapping from the start without
+oversubscribing the local S3 container on small CI hosts.
+"""
 import math
 import os
 from pathlib import Path
@@ -8,6 +14,15 @@ import subprocess
 import sys
 import tempfile
 import time
+
+GROUPS = (
+    ('fast',),
+    ('enumeration',),
+    ('listing',),
+    ('check', 'fast-provider', 'mv'),
+    ('server-copy', 'outage', 'streams', 'selection', 'remove', 'prune', 'directories',
+     'expressions'),
+)
 
 
 def stop(children):
@@ -50,10 +65,7 @@ def main():
     timeout = float(os.environ.get('SYQ_S3_TEST_TIMEOUT', '1800'))
     if timeout <= 0 or not math.isfinite(timeout):
         raise ValueError('SYQ_S3_TEST_TIMEOUT must be positive and finite')
-    groups = [['fast'], ['check', 'selection', 'expressions', 'remove', 'prune', 'directories',
-                         'fast-provider', 'streams', 'server-copy', 'listing', 'enumeration',
-                         'mv'],
-              ['outage']]
+    groups = [list(group) for group in GROUPS]
     children = []
     failed = []
     started = time.monotonic()
@@ -63,12 +75,14 @@ def main():
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
     with tempfile.TemporaryDirectory(prefix='syq-s3-suite-') as cache:
-        env = {**os.environ, 'XDG_CACHE_HOME': cache}
         try:
             while children or any(groups):
                 for group in groups:
                     if group and not any(active is group for _, active, _ in children):
                         name = group.pop(0)
+                        script_cache = Path(cache) / name
+                        script_cache.mkdir()
+                        env = {**os.environ, 'XDG_CACHE_HOME': str(script_cache)}
                         print(f'Starting S3 {name}', flush=True)
                         child = subprocess.Popen(
                             [sys.executable, str(Path(__file__).with_name(name + '.py')), binary],
