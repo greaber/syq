@@ -459,7 +459,8 @@ mod tests {
         ] {
             let tree = crate::test_support::tempdir().unwrap();
             let (mut ops, root) = receiver(tree.path());
-            (CREATED.set(0), STAGED.set(0));
+            CREATED.set(0);
+            STAGED.set(0);
             Pace::with(|pace, now| {
                 *pace = Pace::new(now);
                 (0..Pace::FIRST).for_each(|_| pace.note_first(first));
