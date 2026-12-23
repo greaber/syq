@@ -38,12 +38,8 @@ pub(super) const ANSWER: Duration = Duration::from_secs(20);
 const END: Duration = Duration::from_millis(200);
 
 /// The options of a login that may go on to another command: it stays open for
-/// `KEPT`. OpenSSH moves it to the background once it has logged in. Its port
-/// forwards would stay as long.
-const OPTIONS: &[&str] = &["-o", "ControlPersist=5", "-o", NO_FORWARDS];
-
-/// For every session on such a login: ssh would add its forwards to the login.
-pub(super) const NO_FORWARDS: &str = "ClearAllForwardings=yes";
+/// `KEPT`. OpenSSH moves it to the background once it has logged in.
+const OPTIONS: &[&str] = &["-o", "ControlPersist=5"];
 
 #[derive(Debug)]
 pub(super) struct KeptLogin {
@@ -77,15 +73,10 @@ impl KeptLogin {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Whether this command's login can go on to another one.
-    pub(super) fn goes_on(&self) -> bool {
-        self.state().key.is_some()
-    }
-
     /// Whether this command has a login at `socket` that further sessions,
     /// also control sessions, can use.
     pub(super) fn is_open(&self, socket: &Path) -> bool {
-        self.goes_on() && crate::persistence::socket_is_ready(socket).unwrap_or(true)
+        self.state().key.is_some() && crate::persistence::socket_is_ready(socket).unwrap_or(true)
     }
 
     /// Take over a login for `key` at `socket`. If there is none, the login
@@ -129,7 +120,7 @@ impl KeptLogin {
 
     /// The options for this command's own login.
     pub(super) fn options(&self) -> &'static [&'static str] {
-        if self.goes_on() {
+        if self.state().key.is_some() {
             OPTIONS
         } else {
             &[]
@@ -220,12 +211,10 @@ fn now() -> Duration {
 /// `ssh -G` prints them. Not every ssh prints the host as it was given, on
 /// which other settings can depend. Two logins with the same name are as good as each
 /// other: same account, same settings and same agent. None if the login
-/// should not outlast its command, because ssh cannot run in `/` for it. A
-/// login in the background would keep the user's current directory in use, so
-/// that its disk could not be unmounted.
+/// should not outlast its command.
 pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    if !same_anywhere(rsh, config, |name| std::env::var_os(name)) {
+    if !can_outlast_command(rsh, config, |name| std::env::var_os(name)) {
         return None;
     }
     let mut hasher = Sha256::new();
@@ -275,9 +264,12 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
 /// The variable that names a library for security keys.
 const SECURITY_KEYS: &str = "SSH_SK_PROVIDER";
 
-/// Whether ssh would do the same in any directory, and whatever variables
-/// other than those in `key` are set.
-fn same_anywhere(
+/// Whether a login can outlast its command. It would keep port forwards and a
+/// log open as well. It has to run in `/`, or it would keep the user's current
+/// directory in use, so that its disk could not be unmounted. So ssh has to do
+/// the same in any directory, and whatever variables other than those in `key`
+/// are set.
+fn can_outlast_command(
     rsh: &[String],
     config: &str,
     variable: impl Fn(&str) -> Option<OsString>,
@@ -341,6 +333,8 @@ fn same_anywhere(
         .all(|name| variable_is_absolute(name))
         && !config.contains("${")
         && crate::ssh_config::entries(config).all(|(name, value)| match name {
+            "localforward" | "remoteforward" | "dynamicforward" => false,
+            "tunnel" => matches!(value, "no" | "false"),
             "knownhostscommand" => value == "none",
             // The output would end when the login goes to the background.
             "loglevel" => !value.starts_with("DEBUG"),
@@ -584,13 +578,16 @@ sendenv LANG
         assert!(output.status.success(), "{output:?}");
         let config = String::from_utf8(output.stdout).unwrap();
         let path = |name: &str| (name == "PATH").then(|| "/usr/bin:/bin".into());
-        assert!(same_anywhere(&words("ssh"), &config, path), "{config}");
+        assert!(
+            can_outlast_command(&words("ssh"), &config, path),
+            "{config}"
+        );
     }
 
     #[test]
-    fn a_login_that_depends_on_the_directory_is_not_kept() {
+    fn a_login_that_depends_on_the_directory_or_forwards_ports_is_not_kept() {
         let kept = |rsh: &str, line: &str, set: (&str, &str)| {
-            same_anywhere(
+            can_outlast_command(
                 &words(rsh),
                 &format!("{CONFIG}{line}\n"),
                 |name| match name {
@@ -634,6 +631,10 @@ sendenv LANG
             "knownhostscommand /bin/keys %H",
             "forwardagent agent.sock",
             "loglevel DEBUG",
+            "localforward 8080 [localhost]:80",
+            "remoteforward 8080 [localhost]:80",
+            "dynamicforward 1080",
+            "tunnel point-to-point",
         ] {
             assert!(!kept("ssh", line, none), "{line}");
         }
@@ -652,6 +653,6 @@ sendenv LANG
         ] {
             assert!(!kept("ssh", "", set), "{set:?}");
         }
-        assert!(!same_anywhere(&[], CONFIG, |_| None));
+        assert!(!can_outlast_command(&[], CONFIG, |_| None));
     }
 }

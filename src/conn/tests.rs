@@ -3144,7 +3144,6 @@ fn only_a_session_on_another_commands_login_must_not_log_in() {
         (SshConnection::TakenControl, true),
     ] {
         assert!(has(connection, "ControlMaster=no"), "{connection:?}");
-        assert!(has(connection, kept_login::NO_FORWARDS), "{connection:?}");
         assert_eq!(
             has(connection, "ProxyCommand=false"),
             strict,
@@ -3152,10 +3151,6 @@ fn only_a_session_on_another_commands_login_must_not_log_in() {
         );
     }
     assert!(socket.exists());
-    let kept = spec.ssh_multiplexer.as_ref().unwrap().kept.as_ref();
-    kept.unwrap().end_with_command();
-    assert!(!has(SshConnection::Control, kept_login::NO_FORWARDS));
-    assert!(!has(SshConnection::Worker, kept_login::NO_FORWARDS));
 }
 
 #[test]

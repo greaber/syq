@@ -406,15 +406,13 @@ server, such as a new group, don't apply to it. An interrupted command closes
 its connection at once. While the connection is open, your processes can use it
 as described above. If your SSH settings forward your agent, the server can use
 it until the connection closes. A server that keeps using the agent can hold
-the connection open longer, with or without these five seconds. Port forwards
-in your SSH configuration don't apply to such a connection.
+the connection open longer, with or without these five seconds.
 
 A connection through a jump host or another proxy closes with its command. So
-does one made with SSH debug output or a log file, with an `--rsh` command that
-asks for port or tunnel forwarding, or with SSH settings that name a file by a
-relative path. To close another connection with its command, add
-`--rsh 'ssh -o ControlPersist=no'` if the command takes `--rsh`. Each of its
-data connections over SSH then logs in separately.
+does one made with SSH debug output or a log file, or with SSH settings that
+forward ports or name a file by a relative path. To close another connection
+with its command, add `--rsh 'ssh -o ControlPersist=no'` if the command takes
+`--rsh`. Each of its data connections over SSH then logs in separately.
 
 Scopes keep separate connections, authorization choices,
 receiving profiles, and remembered account permissions, but share your

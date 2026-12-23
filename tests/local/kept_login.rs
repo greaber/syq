@@ -48,11 +48,10 @@ def ask(request):
     except OSError:
         return b''
 
-forwards = options.get('ClearAllForwardings') != 'yes'
 master = options.get('ControlMaster')
 if master == 'no' and options.get('ProxyCommand') == 'false':
     joined = ask(b'session') == b'y'
-    log('joins' if joined else 'cannot join', '-A' * ('-A' in words) + ' forwards' * forwards)
+    log('joins' if joined else 'cannot join', '-A' * ('-A' in words))
     if not joined:
         sys.exit(255)
     # A client of another ssh ends like this on a signal.
@@ -68,7 +67,7 @@ elif master == 'yes':
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(control)
     listener.listen()
-    line = 'logs in', persist, os.getcwd() if persist != 'no' else '', 'forwards' * forwards
+    line = 'logs in', persist, os.getcwd() if persist != 'no' else ''
     waits, ready = os.pipe()
     if persist == 'no':
         log(*line)
@@ -193,7 +192,7 @@ connecttimeout none
 }
 
 const KEPT: &str = "logs in 5 /";
-const OWN: &str = "logs in no  forwards";
+const OWN: &str = "logs in no";
 
 #[test]
 fn commands_in_a_loop_share_one_login() {
@@ -268,7 +267,12 @@ fn some_logins_end_with_their_command() {
             assert_eq!(server.rsh(&format!("ssh -o {option}")), [OWN], "{option}");
         }
     }
-    for line in ["proxyjump bastion", "identityfile key", "loglevel DEBUG"] {
+    for line in [
+        "proxyjump bastion",
+        "identityfile key",
+        "loglevel DEBUG",
+        "remoteforward 8080 [localhost]:80",
+    ] {
         server.configure(line);
         for _ in 0..2 {
             assert_eq!(server.copy(|_| ()), [OWN], "{line}");

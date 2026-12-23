@@ -588,11 +588,6 @@ impl SshMultiplexer {
             .is_some_and(|kept| kept.is_open(&self.path))
     }
 
-    /// Whether this run's own login goes on to the next command.
-    pub(super) fn login_goes_on(&self) -> bool {
-        self.kept.as_ref().is_some_and(|kept| kept.goes_on())
-    }
-
     /// The next control session makes a new login.
     pub(super) fn forget_login(&self) {
         if let Some(kept) = &self.kept {

@@ -2847,8 +2847,6 @@ impl RemoteSpec {
                 }
                 if multiplexer.persistent {
                     cmd.args(PERSISTENT_NO_FORWARDING);
-                } else if multiplexer.login_goes_on() {
-                    cmd.args(["-o", kept_login::NO_FORWARDS]);
                 }
             } else {
                 // Large-file data connections need independent TCP streams and
@@ -3572,13 +3570,6 @@ impl RemoteSpec {
             if !served && !interrupted {
                 if let Some(mux) = &self.ssh_multiplexer {
                     mux.connections.leave_to_ssh();
-                    if let Some(kept) = mux
-                        .kept
-                        .as_ref()
-                        .filter(|_| ssh_connection == SshConnection::Control)
-                    {
-                        kept.end_with_command();
-                    }
                 }
                 return self.connect_once(
                     compress,
