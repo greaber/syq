@@ -17255,7 +17255,7 @@ fn a_write_sent_again_takes_nothing_back() {
                 let mixes = fs::read(&read)
                     .unwrap()
                     .chunks(UNIT)
-                    .any(|unit| unit.contains(&9) && unit.contains(&1));
+                    .any(|unit| unit.contains(&9) && unit.iter().any(|byte| *byte != 9));
                 assert!(!mixes);
             })));
             run(&authority, &mut lost, write.clone());

@@ -283,7 +283,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) fn before_request() {
+fn before_request() {
     BEFORE_REQUEST.with_borrow_mut(|hook| {
         if let Some(hook) = hook {
             hook()
