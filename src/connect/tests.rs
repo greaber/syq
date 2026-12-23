@@ -23,7 +23,7 @@ fn run(each: &[(Duration, bool)], limit: Option<Duration>) -> (Option<u16>, usiz
     let addresses: Vec<_> = (1..).zip(each).map(|(n, _)| address(n, n == 1)).collect();
     let (each, asked) = (each.to_vec(), Arc::new(AtomicUsize::new(0)));
     let (count, began) = (asked.clone(), Instant::now());
-    let won = race(&addresses, limit, move |address| {
+    let won = race(&addresses, limit, move |address, _| {
         count.fetch_add(1, Ordering::SeqCst);
         let (wait, answers) = each[usize::from(address.port()) - 1];
         std::thread::sleep(wait);
@@ -71,6 +71,32 @@ fn silent_addresses_do_not_take_longer_than_allowed() {
     assert!(time >= NEXT * 2 && time < LONG / 4, "{time:?}");
 }
 
+/// As when a check for updates may take two seconds to connect.
+#[test]
+fn the_last_of_many_addresses_is_still_tried_in_time() {
+    let mut each = vec![(LONG, true); 7];
+    each.push((Duration::ZERO, true));
+    let limit = Duration::from_secs(2);
+    let (won, asked, time) = run(&each, Some(limit));
+    assert_eq!((won, asked), (Some(8), 8));
+    assert!(time < limit, "{time:?}");
+}
+
+#[test]
+fn an_attempt_gets_only_the_time_that_is_left() {
+    let limit = NEXT * 4;
+    let (first, second) = (address(1, true), address(2, false));
+    let raced = race(&[first, second], Some(limit), move |address, left| {
+        if address == first {
+            std::thread::sleep(LONG);
+        }
+        Ok(left.unwrap())
+    });
+    let (left, _, before) = raced.unwrap().unwrap();
+    assert!(left <= limit - NEXT && !left.is_zero(), "{left:?}");
+    assert_eq!(before, [first]);
+}
+
 #[test]
 fn both_kinds_of_addresses_take_turns() {
     let [a, b, c] = [1, 2, 3].map(|n| address(n, true));
@@ -84,21 +110,30 @@ fn both_kinds_of_addresses_take_turns() {
 /// several servers.
 #[test]
 fn only_what_lost_is_avoided() {
-    let [a, b, c] = [1, 2, 3].map(|n| address(n, true));
+    let [a, b] = [1, 2].map(|n| address(n, true));
     let [d, e] = [4, 5].map(|n| address(n, false));
     let mut seen = Seen::default();
-    assert_eq!(seen.order(&[a, b, d]), None);
-    seen.answered.push(a);
-    assert_eq!(seen.order(&[b, c, a, d]).unwrap(), [b, c, a, d]);
-    // Another host.
-    assert_eq!(seen.order(&[c, e]), None);
-    let mut seen = Seen {
-        answered: vec![d],
-        lost: vec![a],
-    };
-    assert_eq!(seen.order(&[a, b, e, d]).unwrap(), [e, d, b, a]);
-    seen.lost.push(e);
-    assert_eq!(seen.order(&[a, b, e, d]).unwrap(), [b, d, a, e]);
+    seen.won(b, vec![]);
+    assert_eq!(seen.order(&[a, b, d, e]), [a, d, b, e]);
+    seen.won(d, vec![a]);
+    assert_eq!(seen.order(&[a, b, e, d]), [e, d, b, a]);
+    // The other one stopped, and this one is back.
+    seen.won(a, vec![d]);
+    assert_eq!(seen.order(&[a, b, e, d]), [a, b, e, d]);
+}
+
+/// Two hosts with the same addresses, of which each serves only one.
+#[test]
+fn what_is_known_of_one_host_says_nothing_about_another() {
+    let race = Race::default();
+    let (a, b) = (address(1, true), address(2, false));
+    let mut seen = race.seen.lock().unwrap();
+    seen.entry("one.test".into()).or_default().won(b, vec![a]);
+    assert_eq!(seen["one.test"].order(&[a, b]), [b, a]);
+    assert_eq!(
+        seen.entry("two.test".into()).or_default().order(&[a, b]),
+        [a, b]
+    );
 }
 
 #[derive(Debug)]
