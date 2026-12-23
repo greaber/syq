@@ -1000,6 +1000,34 @@ fn falls(from: f64, to: f64, megabytes: f64, round_trip: u64) -> Crowd {
     crowd
 }
 
+/// As when a route changes. The old round trip must not count for long.
+#[test]
+fn a_path_that_becomes_much_longer_is_still_filled() {
+    let mut crowds = Vec::new();
+    for (megabits, round_trip, longer) in [
+        (20.0, 20, 100),
+        (50.0, 20, 200),
+        (50.0, 40, 120),
+        (100.0, 20, 100),
+        (20.0, 30, 150),
+    ] {
+        for seed in 1..4 {
+            let mut crowd = crowd(megabits, (round_trip, 40), 1, 0, 0);
+            for link in [&mut crowd.there, &mut crowd.back] {
+                let more = (longer - round_trip) * MILLISECOND / 2;
+                link.longer = Some((10 * SECOND + seed * 77 * MILLISECOND, more));
+            }
+            (crowd.time, crowd.counted) = (35 * SECOND, 20 * SECOND);
+            crowds.push(crowd);
+        }
+    }
+    for (crowd, shares) in crowds.iter().zip(share_all(crowds.clone())) {
+        let megabits = crowd.there.rates[0].1 / 125_000.0;
+        let used = shares.copies[0] / megabits;
+        assert!(used > 0.7, "{megabits} Mbit/s: {used:.2} of the path");
+    }
+}
+
 /// Old measurements must not count for long behind a queue that takes seconds
 /// to empty.
 #[test]

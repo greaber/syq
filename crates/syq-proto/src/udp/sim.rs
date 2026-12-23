@@ -48,6 +48,8 @@ struct Link {
     /// Bytes per second, from each of these times on.
     rates: Vec<(Time, f64)>,
     delay: Time,
+    /// More delay from this time on.
+    longer: Option<(Time, Time)>,
     /// Bytes the queue holds.
     queue: f64,
     /// The chance that a packet is lost whatever the load.
@@ -88,6 +90,7 @@ impl Link {
         Self {
             rates: vec![(0, rate)],
             delay,
+            longer: None,
             queue: rate * queue as f64 / SECOND as f64,
             loss: 0.0,
             burst: 1.0,
@@ -168,7 +171,9 @@ impl Link {
         if self.losing {
             return None;
         }
-        let arrival = self.busy_until + self.delay + rng.below(self.jitter + 1);
+        let more = self.longer.filter(|(from, _)| now >= *from);
+        let delay = self.delay + more.map_or(0, |(_, more)| more);
+        let arrival = self.busy_until + delay + rng.below(self.jitter + 1);
         if self.reorder {
             return Some(arrival);
         }

@@ -47,19 +47,22 @@ impl Common {
     /// Note that the peer sent something that arrived.
     fn arrived(&self, now: Time) {
         let [since, last] = &self.arriving;
-        let before = last.load(Ordering::Relaxed);
+        let before = last.load(Ordering::Acquire);
         if now >= before + PAUSE {
-            since.store(now, Ordering::Relaxed);
+            since.store(now, Ordering::Release);
         }
         // Most packets can do without a write to memory that threads share.
         if now >= before + MILLISECOND {
-            last.store(now, Ordering::Relaxed);
+            last.store(now, Ordering::Release);
         }
     }
 
     fn arriving(&self) -> (Time, Time) {
         let [since, last] = &self.arriving;
-        (since.load(Ordering::Relaxed), last.load(Ordering::Relaxed))
+        // In this order, so that a new arrival never seems to follow the
+        // arrivals before a long pause.
+        let last = last.load(Ordering::Acquire);
+        (since.load(Ordering::Acquire), last)
     }
 }
 
@@ -530,5 +533,56 @@ mod tests {
         // A copy of an old packet does not start a connection again.
         server.close(0);
         assert_eq!(server.receive(2, 2, &mut packet), Received::Ignored);
+    }
+
+    /// Pass packets between a client and a server until `until`, each taking
+    /// ten milliseconds. What the server sends is lost while `lost` says so.
+    fn pass(engines: &mut [Engine; 2], clock: &mut Time, until: Time, lost: impl Fn(Time) -> bool) {
+        let mut under_way = std::collections::VecDeque::new();
+        let mut out = Vec::new();
+        while *clock < until {
+            for end in 0..2 {
+                while engines[end].transmit(*clock, &mut out).is_some() {
+                    for datagram in out.chunks(engines[end].sent_segment()) {
+                        if end == 0 || !lost(*clock) {
+                            let at = *clock + 10 * MILLISECOND;
+                            under_way.push_back((at, 1 - end, datagram.to_vec()));
+                        }
+                    }
+                }
+            }
+            *clock += MILLISECOND;
+            while under_way.front().is_some_and(|next| next.0 <= *clock) {
+                let (_, end, mut datagram) = under_way.pop_front().unwrap();
+                engines[end].receive(*clock, *clock, &mut datagram);
+            }
+        }
+    }
+
+    #[test]
+    fn an_idle_time_does_not_count_as_waiting_for_an_answer() {
+        const SECOND: Time = 1000 * MILLISECOND;
+        let trip = Some(20 * MILLISECOND);
+        let mut engines = [Side::Client, Side::Server]
+            .map(|side| Engine::new(side, &[3; 32], 0, trip, SMALL_SEGMENT));
+        let mut clock = 0;
+        engines[0].open(0, 7);
+        engines[0].connection(0).write(b"question".to_vec());
+        pass(&mut engines, &mut clock, SECOND / 10, |_| false);
+        // The answer is lost, and one repeat of it arrives.
+        engines[1].connection(0).write(b"answer".to_vec());
+        let lost = clock + 5 * MILLISECOND;
+        pass(&mut engines, &mut clock, SECOND, |now| now < lost);
+        // A long time later, the next one is lost for a second.
+        pass(&mut engines, &mut clock, 45 * SECOND, |_| false);
+        engines[1].connection(0).write(b"answer".to_vec());
+        pass(&mut engines, &mut clock, 46 * SECOND, |_| true);
+        assert!(engines[1].take_failed().is_empty());
+        pass(&mut engines, &mut clock, 48 * SECOND, |_| false);
+        assert!(engines[1].connection(0).all_acknowledged());
+        // But one that stays unanswered fails, as the client is still heard.
+        engines[1].connection(0).write(b"answer".to_vec());
+        pass(&mut engines, &mut clock, 85 * SECOND, |_| true);
+        assert!(!engines[1].take_failed().is_empty());
     }
 }

@@ -48,6 +48,9 @@ const START_GAIN: f64 = 2.77;
 const FIRST_LEAP: f64 = 16.0;
 const LEAP: f64 = 4.0;
 const DRAIN_GAIN: f64 = 0.5;
+/// Round trips after which it should have worked. If not, the path's own round
+/// trip is probably longer than it was.
+const DRAIN_ROUNDS: u64 = 3;
 /// How much faster than measured to send when looking for more. It shrinks
 /// while there is none and grows while there is.
 const UP_GAINS: std::ops::RangeInclusive<f64> = 1.1..=2.0;
@@ -119,8 +122,8 @@ pub(super) struct Stamp {
 enum Phase {
     /// Growing until the path is full.
     Start,
-    /// Letting the queue from growing too far empty.
-    Drain,
+    /// Letting the queue from growing too far empty, since `began`.
+    Drain { began: Time },
     /// Holding the measured rate until this round.
     Cruise { until: u64 },
     /// Sending less for a round, to see whether the loss stays.
@@ -366,7 +369,7 @@ impl Controller {
         let arriving = match self.phase {
             // How much of the loss is there anyway is not known yet.
             Phase::Start => return self.start_rate(measured).max(MIN_RATE),
-            Phase::Drain => DRAIN_GAIN * measured,
+            Phase::Drain { .. } => DRAIN_GAIN * measured,
             Phase::Cruise { .. } | Phase::Look { .. } => measured,
             Phase::Check { .. } => return (CHECK_GAIN * measured).max(MIN_RATE),
             Phase::Compete { cycle, .. } => {
@@ -961,7 +964,7 @@ impl Controller {
                     || self.trip.queue() > queue
                     || (overfull && self.loss_known)
                 {
-                    self.enter(now, Phase::Drain);
+                    self.enter(now, Phase::Drain { began: now });
                 } else if self
                     .bursts
                     .rate()
@@ -972,9 +975,11 @@ impl Controller {
                     self.go_up(now);
                 }
             }
-            Phase::Drain => {
+            Phase::Drain { began } => {
                 if self.inflight <= self.pipe() {
                     self.cruise(now);
+                } else if now >= began + DRAIN_ROUNDS * self.round_trip {
+                    self.look(now);
                 }
             }
             Phase::Cruise { until } => {
@@ -1008,7 +1013,7 @@ impl Controller {
                     self.look(now);
                 } else if self.share(now).is_none_or(|share| share > 0.95) {
                     self.slow_down();
-                    self.enter(now, Phase::Drain);
+                    self.enter(now, Phase::Drain { began: now });
                 }
             }
             Phase::Up { began } => {

@@ -1096,6 +1096,11 @@ impl Connection {
     ) {
         let size = (length + UDP_OVERHEAD) as u32;
         let stamp = path.sent(now, size);
+        if self.outstanding.is_empty() && !self.is_unanswered() {
+            // What was asked before was answered, or lost and not worth asking
+            // again.
+            self.asking_since = None;
+        }
         self.outstanding
             .insert(self.next_number, self.next_number + 1);
         self.record(size, range, ping, copy, stamp);
