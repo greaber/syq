@@ -17,6 +17,9 @@ directory and everything in it, use `--src-dir`:
 syq rm -nv --src-dir old-output
 ```
 
+If another program adds or replaces files in the directory while syq removes
+it, they can be removed too, as with `rm -r`.
+
 To remove everything inside a directory but keep the directory itself:
 
 ```sh

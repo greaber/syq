@@ -694,7 +694,7 @@ fn mv_keeps_entries_added_to_the_sources_during_the_copy() {
         assert_eq!(read(&source("tree/later/added")), b"added");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("kept 2 entries added to the sources during the copy")
+            stderr.contains("kept 2 entries added or replaced in the sources during the move")
                 && stderr.contains("tree/added")
                 && stderr.contains("tree/later/added"),
             "remote={remote}: {stderr}"

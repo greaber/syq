@@ -58,7 +58,7 @@ impl Kept {
             return;
         }
         let mut message = format!(
-            "syq mv: kept {} added to the sources during the copy, and the directories holding them:",
+            "syq mv: kept {} added or replaced in the sources during the move, and the directories holding them:",
             entry_count(self.count)
         );
         for path in &self.paths {
