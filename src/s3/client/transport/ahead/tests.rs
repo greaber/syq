@@ -6,6 +6,7 @@ use super::super::{
 };
 use super::*;
 use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, SharedDnsResolver};
+use futures_util::FutureExt;
 use std::{
     io::Write,
     sync::{
@@ -290,9 +291,15 @@ async fn unused_connections_close_after_a_while() {
     ahead.expect(4);
     ahead.asked(&uri);
     ahead.connected(&uri, FAR);
-    tokio::time::sleep(KEPT - Duration::from_millis(1)).await;
-    assert_eq!((count(&open), unused(&ahead)), (4, 4));
+    // Two more are opened later, and kept for as long.
+    tokio::time::sleep(KEPT / 2).await;
+    ahead.expect(6);
+    ahead.asked(&uri);
+    tokio::time::sleep(KEPT / 2 - Duration::from_millis(1)).await;
+    assert_eq!((count(&open), unused(&ahead)), (6, 6));
     tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!((count(&open), unused(&ahead)), (2, 2));
+    tokio::time::sleep(KEPT / 2).await;
     assert_eq!((count(&open), unused(&ahead)), (0, 0));
     // No others take their place.
     ahead.asked(&uri);
@@ -435,4 +442,21 @@ async fn connections_opened_ahead_tell_what_one_costs() {
     // Too few have gone on yet.
     together.seen.lock().unwrap().went_on.truncate(3 * FEW / 4);
     assert_eq!(cost(), Some((60.0, None)));
+}
+
+/// On a busy machine, the first connections may be there before others have been started.
+#[tokio::test(start_paused = true)]
+async fn a_path_is_not_judged_before_all_connections_have_been_started() {
+    let together = Together::new(64, Duration::from_millis(30));
+    let turn = |place| Turn(together.clone(), place);
+    let fast = || together.seen.lock().unwrap().fast;
+    (0..48).for_each(|place| turn(place).starts());
+    for place in 0..48 {
+        // Those that may not go on to TLS yet wait.
+        assert_eq!(turn(place).comes().now_or_never().is_some(), place < FEW);
+    }
+    assert_eq!(fast(), None);
+    (48..64).for_each(|place| turn(place).starts());
+    assert!(turn(48).comes().now_or_never().is_some());
+    assert_eq!(fast(), Some(true));
 }
