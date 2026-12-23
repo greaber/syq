@@ -169,6 +169,46 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertLess(zstd, publish.index("scripts/smoke-release-installer.py"))
         self.assertIn("apt-get install --yes --no-install-recommends zstd", publish)
 
+    def test_repository_checks_covers_every_linux_ignored_test(self):
+        spec = importlib.util.spec_from_file_location(
+            "rust_test_timeouts", ROOT / "tests/tooling/test-rust-test-timeouts.py",
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.assert_repository_checks_covers_linux_ignored_tests(self, ROOT)
+
+    def test_workflow_caches_use_master_only_saves_and_aligned_keys(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        macos = (ROOT / ".github/workflows/macos.yml").read_text()
+        rsync = (ROOT / ".github/workflows/rsync-compat.yml").read_text()
+        focused = (ROOT / ".github/workflows/focused-check.yml").read_text()
+        # Task branches must restore caches without saving duplicates.
+        for name, text in (("ci.yml", ci), ("macos.yml", macos),
+                           ("rsync-compat.yml", rsync), ("focused-check.yml", focused)):
+            self.assertNotIn("uses: actions/cache@", text,
+                             f"{name} uses combined actions/cache instead of restore + master-only save")
+        # focused-check.yml must restore the same Cargo cache prefixes saved by ci.yml and macos.yml.
+        for prefix in ("cargo-ci-rust-v3-", "cargo-ci-macos_intel-fast-v3-", "cargo-macos-suite-v3-"):
+            self.assertIn(prefix.removeprefix("cargo-").rstrip("-"), focused)
+        self.assertIn("key: cargo-ci-rust-v3-", ci)
+        self.assertIn("key: cargo-ci-macos_intel-fast-v3-", ci)
+        self.assertIn("key: cargo-macos-suite-v3-", macos)
+        # repository-checks restores the rust job's exact Cargo cache key.
+        repo_checks = ci.split("\n  repository-checks:\n", 1)[1].split("\n  release-build:\n", 1)[0]
+        self.assertIn("key: cargo-ci-rust-v3-", repo_checks)
+        # ci.yml sdks and Linux rsync-compat share the ubuntu-26.04 non-test bin cache.
+        sdks = ci.split("\n  sdks:\n", 1)[1].split("\n  linux-arm64:\n", 1)[0]
+        self.assertIn("runs-on: ubuntu-26.04", sdks)
+        self.assertIn("key: cargo-linux-bin-v3-ubuntu-26.04-", sdks)
+        self.assertIn('"os":"ubuntu-26.04","label":"linux"', rsync)
+        self.assertIn("'linux-bin-v3-ubuntu-26.04'", rsync)
+        # Dev wheel builds must not export SOURCE_DATE_EPOCH into Cargo/cc-rs.
+        self.assertNotIn("export SOURCE_DATE_EPOCH", ci)
+        self.assertNotIn("export SOURCE_DATE_EPOCH", macos)
+        # macos.yml runs native tests with 2x oversubscription on 3-core macos-26.
+        native_step = macos.split("      - name: Native tests\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('NEXTEST_TEST_THREADS: "6"', native_step)
+
 
 class PathScopeTests(Scratch):
     """Select affected checks; native changes keep broader cross-subsystem,

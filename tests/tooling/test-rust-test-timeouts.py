@@ -4,12 +4,199 @@ from support import ROOT
 
 import os
 from pathlib import Path
+import re
+import shlex
 import signal
 import subprocess
 import tempfile
 import time
 import tomllib
 import unittest
+
+IGNORE_ATTRIBUTE = re.compile(r"^\s*#\[ignore(?:\s*=|\s*\])")
+MACOS_CFG = re.compile(r"#!?\[cfg\((?!.*\bnot\s*\([^)]*target_os\s*=\s*\"macos\").*target_os\s*=\s*\"macos\"")
+
+
+def _parse_cargo_targets(command):
+    tokens = shlex.split(command)
+    packages = set()
+    bins = set()
+    tests = set()
+    workspace = False
+    all_targets = False
+    lib = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            break
+        if token == "--all-targets":
+            all_targets = True
+        elif token == "--workspace":
+            workspace = True
+        elif token == "--lib":
+            lib = True
+        elif token in ("-p", "--package") and index + 1 < len(tokens):
+            packages.add(tokens[index + 1])
+            index += 1
+        elif token == "--bin" and index + 1 < len(tokens):
+            bins.add(tokens[index + 1])
+            index += 1
+        elif token == "--test" and index + 1 < len(tokens):
+            tests.add(tokens[index + 1])
+            index += 1
+        index += 1
+    return {
+        "all_targets": all_targets,
+        "workspace": workspace,
+        "packages": packages,
+        "lib": lib,
+        "bins": bins,
+        "tests": tests,
+    }
+
+
+def _module_is_macos_only(root, rel_path):
+    """Return True when the module file is gated to macOS via inner #![cfg] or parent mod cfg."""
+    text = (root / rel_path).read_text(encoding="utf-8")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if stripped.startswith("#!["):
+            if MACOS_CFG.search(stripped):
+                return True
+            continue
+        break
+    parts = Path(rel_path).parts
+    if len(parts) < 3 or parts[0] != "tests":
+        return False
+    parent = root / parts[0] / f"{parts[1]}.rs"
+    if not parent.is_file():
+        return False
+    subpath = "/".join(parts[1:])
+    stem = Path(rel_path).stem
+    lines = parent.read_text(encoding="utf-8").splitlines()
+    for index, line in enumerate(lines):
+        if f'#[path = "{subpath}"]' in line or re.match(rf"^\s*(?:pub\s+)?mod\s+{re.escape(stem)}\s*;", line):
+            back = index - 1
+            while back >= 0:
+                prev = lines[back].strip()
+                if not prev or prev.startswith("//"):
+                    back -= 1
+                    continue
+                if prev.startswith("#["):
+                    if MACOS_CFG.search(prev):
+                        return True
+                    back -= 1
+                    continue
+                break
+    return False
+
+
+def _linux_ignored_lines(root, rel_path):
+    """Return line numbers of #[ignore] tests in rel_path that compile on Linux."""
+    if _module_is_macos_only(root, rel_path):
+        return []
+    lines = (root / rel_path).read_text(encoding="utf-8").splitlines()
+    found = []
+    for index, line in enumerate(lines):
+        if not IGNORE_ATTRIBUTE.match(line):
+            continue
+        # Check adjacent attributes on the same test item (both above and below #[ignore]).
+        macos_only = False
+        for step in (-1, 1):
+            cursor = index + step
+            while 0 <= cursor < len(lines):
+                stripped = lines[cursor].strip()
+                if not stripped or stripped.startswith("//"):
+                    cursor += step
+                    continue
+                if stripped.startswith("#["):
+                    if MACOS_CFG.search(stripped):
+                        macos_only = True
+                        break
+                    cursor += step
+                    continue
+                break
+            if macos_only:
+                break
+        if not macos_only:
+            found.append(index + 1)
+    return found
+
+
+def _target_is_covered(selection, rel_path):
+    parts = Path(rel_path).parts
+    if parts[0] == "crates" and len(parts) >= 4:
+        package = parts[1]
+        if not (selection["workspace"] or package in selection["packages"]):
+            return False
+        if selection["all_targets"]:
+            return True
+        if parts[2] == "src":
+            return selection["lib"]
+        if parts[2] == "tests":
+            return Path(parts[3]).stem in selection["tests"]
+        return False
+    if parts[0] == "src":
+        if not (selection["workspace"] or "syq" in selection["packages"]):
+            return False
+        if selection["all_targets"]:
+            return True
+        if rel_path == "src/lib.rs":
+            return selection["lib"]
+        if rel_path == "src/main.rs":
+            return "syq" in selection["bins"]
+        return selection["lib"] and "syq" in selection["bins"]
+    if parts[0] == "tests" and len(parts) >= 2:
+        if not (selection["workspace"] or "syq" in selection["packages"]):
+            return False
+        if selection["all_targets"]:
+            return True
+        return Path(parts[1]).stem in selection["tests"]
+    return False
+
+
+def assert_repository_checks_covers_linux_ignored_tests(testcase, root=ROOT):
+    workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    job = workflow.split("\n  repository-checks:\n", 1)[1].split("\n  release-build:\n", 1)[0]
+    build_step = job.split("- name: Build test binaries and the candidate syq\n", 1)[1].split("\n      - ", 1)[0]
+    run_step = job.split("- name: Run ignored Linux tests\n", 1)[1].split("\n      - ", 1)[0]
+    build_cmd = re.search(r"^\s*run:\s*(.+)$", build_step, re.M).group(1)
+    run_cmd = re.search(r"^\s*run:\s*(.+)$", run_step, re.M).group(1)
+    build = _parse_cargo_targets(build_cmd)
+    run = _parse_cargo_targets(run_cmd)
+    testcase.assertIn("--no-run", shlex.split(build_cmd))
+    testcase.assertIn("--run-ignored", shlex.split(run_cmd))
+    # Build step must compile `target/debug/syq` (via an integration test target
+    # or --all-targets) and be a superset of what the ignored test step runs.
+    testcase.assertTrue(build["all_targets"] or bool(build["tests"]),
+                        f"repository-checks build does not build target/debug/syq: {build_cmd}")
+    if not build["all_targets"]:
+        testcase.assertTrue(build["workspace"] or run["packages"] <= build["packages"],
+                            f"repository-checks build misses packages from run: {build_cmd}")
+        if run["workspace"]:
+            testcase.assertTrue(build["workspace"], build_cmd)
+        if run["lib"]:
+            testcase.assertTrue(build["lib"], build_cmd)
+        testcase.assertTrue(run["bins"] <= build["bins"], build_cmd)
+        testcase.assertTrue(run["tests"] <= build["tests"], build_cmd)
+
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "--", "src", "crates", "tests"], cwd=root, text=True,
+    ).splitlines()
+    uncovered = []
+    for rel_path in tracked:
+        if not rel_path.endswith(".rs") or rel_path.startswith("tests/wind-tunnel/"):
+            continue
+        lines = _linux_ignored_lines(root, rel_path)
+        if lines and not _target_is_covered(run, rel_path):
+            uncovered.append(f"{rel_path}:{','.join(str(n) for n in lines)}")
+    testcase.assertEqual(
+        uncovered, [],
+        f"Linux #[ignore] tests outside ci.yml repository-checks ({run_cmd}): {uncovered}",
+    )
 
 
 class TimeoutTests(unittest.TestCase):
@@ -94,6 +281,41 @@ fn b_runs_after_timeout() {
                         except ProcessLookupError:
                             pass
                 process.wait()
+
+    def test_repository_checks_covers_every_linux_ignored_test(self):
+        assert_repository_checks_covers_linux_ignored_tests(self)
+
+    def test_ignored_test_guard_catches_uncovered_linux_tests(self):
+        with tempfile.TemporaryDirectory(prefix="syq-ignored-guard-") as temporary:
+            root = Path(temporary)
+            (root / "tests/local").mkdir(parents=True)
+            (root / "tests/local.rs").write_text(
+                '#[cfg(target_os = "macos")]\n'
+                '#[path = "local/mac.rs"]\n'
+                'mod mac;\n'
+                '#[path = "local/lin.rs"]\n'
+                'mod lin;\n',
+                encoding="utf-8",
+            )
+            (root / "tests/local/mac.rs").write_text(
+                '#[test]\n#[ignore = "mac only"]\nfn mac_only() {}\n',
+                encoding="utf-8",
+            )
+            (root / "tests/local/lin.rs").write_text(
+                '#[cfg(target_os = "macos")]\n#[test]\n#[ignore]\nfn item_mac_only() {}\n'
+                '#[cfg(not(target_os = "macos"))]\n#[test]\n#[ignore]\nfn linux_only() {}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_linux_ignored_lines(root, "tests/local/mac.rs"), [])
+            self.assertEqual(_linux_ignored_lines(root, "tests/local/lin.rs"), [7])
+            narrow = _parse_cargo_targets(
+                "cargo nextest run --locked --workspace --lib --bin syq --run-ignored only"
+            )
+            self.assertFalse(_target_is_covered(narrow, "tests/local/lin.rs"))
+            self.assertTrue(_target_is_covered(narrow, "src/lib.rs"))
+            self.assertTrue(_target_is_covered(narrow, "src/transfer/tests.rs"))
+            self.assertTrue(_target_is_covered(narrow, "crates/syq-proto/src/udp/sim/paths.rs"))
+            self.assertTrue(_target_is_covered(narrow, "crates/syq-tune/src/sim.rs"))
 
 
 if __name__ == "__main__":

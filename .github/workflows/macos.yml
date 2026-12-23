@@ -46,8 +46,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore pinned development tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-jq-python-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -55,6 +56,12 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github jq python
+      - name: Save pinned development tools
+        if: github.ref == 'refs/heads/master' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       - id: changes
         env:
           SYQ_CI_COMPLETE: ${{ inputs.complete }}
@@ -87,11 +94,13 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-macos-suite-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-macos-suite-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-macos-suite-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-macos-suite-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore pinned development tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-suite-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -99,6 +108,12 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github jq uv python cargo-nextest
+      - name: Save pinned development tools
+        if: github.ref == 'refs/heads/master' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       - name: Show toolchain and environment
         run: |
           rustc --version
@@ -116,6 +131,10 @@ jobs:
       - name: Native tests
         id: native-tests
         if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.components.outcome == 'success' }}
+        env:
+          # Many tests mostly wait, so run twice as many at once as the runner
+          # has cores (3 on macos-26).
+          NEXTEST_TEST_THREADS: "6"
         run: cargo nextest run --locked --all-targets
       # These ignored tests need the runner's live network or root. Nightly and
       # manual suites run them; post-merge runs skip them.
@@ -175,8 +194,10 @@ jobs:
           export SYQ_CANDIDATE_VERSION
           tests/tooling/test-python-sdk-release-tools.py
           uv sync --project sdk/python --frozen --no-install-project
-          export SOURCE_DATE_EPOCH RUSTUP_TOOLCHAIN
+          export RUSTUP_TOOLCHAIN
           RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          # Keep SOURCE_DATE_EPOCH unexported so Cargo/cc-rs does not rebuild C
+          # dependencies on every commit; pass it only to sdist normalization.
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")
           # Match release packaging by stripping macOS debug symbols.
           output=target/sdk-python-dist
@@ -204,8 +225,7 @@ jobs:
           # Archive mtimes can repeat across commits. Rebuild every workspace
           # package while keeping dependencies outside the disposable
           # extraction directory.
-          cargo clean --package syq --package syq-expr --package syq-proto \
-            --package syq-rooted --package syq-tune --target-dir "$GITHUB_WORKSPACE/target"
+          cargo clean --locked --workspace --target-dir "$GITHUB_WORKSPACE/target"
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             MATURIN_PEP517_ARGS="--profile dev --strip" uv build --wheel \
             target/sdk-python-dist/*.tar.gz --out-dir target/sdk-python-from-sdist
@@ -216,14 +236,25 @@ jobs:
             python scripts/check-python-wheel.py --version "$SYQ_CANDIDATE_VERSION"
       # Saved once the lint has shown that everything compiles and the native
       # tests have run, even if a test or a later step failed: a saved entry is
-      # never replaced.
-      - name: Save Cargo dependencies and build output
+      # never replaced. Prune workspace binaries and scratch dirs so the cache
+      # holds only compiled external dependencies.
+      - name: Prune Cargo build output before caching
+        id: prune-cargo-cache
         if: >-
           !cancelled() &&
           github.ref == 'refs/heads/master' &&
           steps.lint.outcome == 'success' &&
           (steps.native-tests.outcome == 'success' || steps.native-tests.outcome == 'failure') &&
           steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf -- target/package-identity target/python-cache target/sdk-python-dist \
+            target/sdk-python-from-sdist target/sdk-python-dev-requirements.txt \
+            target/maturin target/wheels target/doc target/package
+          cargo clean --locked --workspace
+      - name: Save Cargo dependencies and build output
+        if: >-
+          !cancelled() &&
+          steps.prune-cargo-cache.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -253,12 +284,14 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-macos-clone-benchmark-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-macos-clone-benchmark-v3-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-macos-clone-benchmark-v3-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-macos-clone-benchmark-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-            cargo-macos-suite-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            cargo-macos-suite-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Restore pinned development tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-python-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -266,14 +299,26 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github python
+      - name: Save pinned development tools
+        if: github.ref == 'refs/heads/master' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       - name: Measure APFS cloning
         run: |
           cargo build --release --locked --bin syq
           python3 scripts/benchmark-macos-clone.py target/release/syq
-      - name: Save Cargo dependencies and build output
+      - name: Prune Cargo build output before caching
+        id: prune-cargo-cache
         if: >-
           github.ref == 'refs/heads/master' &&
           steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clean --locked --workspace --release
+          cargo clean --locked --workspace
+      - name: Save Cargo dependencies and build output
+        if: steps.prune-cargo-cache.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
