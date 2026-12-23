@@ -8,9 +8,9 @@
 //!
 //! On a slow path, those answers would wait behind the certificates that the service
 //! sends to each new connection. So all connections are opened at once, which takes
-//! only a few bytes, but no more than `FEW` go on to TLS. If the others are there so
-//! soon after each other that all handshakes fit into the time that they save, they go
-//! on as well. Otherwise each waits until requests need it.
+//! only a few bytes, but no more than `FEW` go on to TLS. If they arrive so soon after
+//! each other that all handshakes fit into the time that these save, the others go on
+//! as well. Otherwise each waits until a request takes it.
 use super::{Connecting, Stream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Parts, PathAndQuery};
@@ -23,7 +23,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
+use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 
 /// A round trip from which it is worth it.
 const FAR: Duration = Duration::from_millis(5);
@@ -77,11 +77,35 @@ struct State {
 struct Together {
     /// When each was there, in the order in which they were opened.
     there: Mutex<Vec<Option<Instant>>>,
-    /// How many may go on to TLS. Closed if all may.
-    go: Semaphore,
+    /// Tells each that it may go on to TLS.
+    go: Vec<Notify>,
     round: Duration,
 }
-/// The place of one of them.
+impl Together {
+    fn new(connections: usize, round: Duration) -> Arc<Self> {
+        let go: Vec<_> = (0..connections).map(|_| Notify::new()).collect();
+        go.iter().take(FEW).for_each(Notify::notify_one);
+        Arc::new(Self {
+            there: Mutex::new(vec![None; connections]),
+            go,
+            round,
+        })
+    }
+    /// The one at `place` is there. That may show how fast the path is.
+    fn comes(&self, place: usize) {
+        let mut there = self.there.lock().unwrap();
+        there[place] = Some(Instant::now());
+        let all = there.len();
+        if there.iter().flatten().count() != all.div_ceil(4) * 3 {
+            return;
+        }
+        let handshakes = spread(&there).map(|each| each * all as u32 * HANDSHAKE);
+        if handshakes.is_some_and(|took| took <= 2 * self.round) {
+            self.go.iter().for_each(Notify::notify_one);
+        }
+    }
+}
+/// One of them.
 #[derive(Clone)]
 pub(super) struct Turn(Arc<Together>, usize);
 impl fmt::Debug for Turn {
@@ -94,23 +118,7 @@ impl Turn {
     pub async fn comes(self) {
         let Self(together, place) = self;
         together.comes(place);
-        if let Ok(may) = { together }.go.acquire().await {
-            may.forget();
-        }
-    }
-}
-impl Together {
-    fn comes(&self, place: usize) {
-        let mut there = self.there.lock().unwrap();
-        there[place] = Some(Instant::now());
-        let all = there.len();
-        if there.iter().flatten().count() != all.div_ceil(4) * 3 {
-            return;
-        }
-        let handshakes = spread(&there).map(|each| each * all as u32 * HANDSHAKE);
-        if handshakes.is_some_and(|took| took <= 2 * self.round) {
-            self.go.close();
-        }
+        together.go[place].notified().await;
     }
 }
 /// How much later each of these was than the one before, if most have a time. Whatever
@@ -128,7 +136,7 @@ fn spread(times: &[Option<Instant>]) -> Option<Duration> {
 }
 
 /// A connection that is being opened for as long as this is kept. `None` if that failed.
-pub(super) struct Opening(JoinHandle<Result<Stream, BoxError>>, Arc<Together>);
+pub(super) struct Opening(JoinHandle<Result<Stream, BoxError>>, Turn);
 impl Drop for Opening {
     fn drop(&mut self) {
         self.0.abort();
@@ -182,8 +190,8 @@ impl Ahead {
             state.opened += 1;
             return None;
         };
-        // One more is needed than before.
-        opening.1.go.add_permits(1);
+        let Turn(together, place) = &opening.1;
+        together.go[*place].notify_one();
         Some(opening)
     }
     /// Open the connections that are missing, if that is worth it.
@@ -199,15 +207,13 @@ impl Ahead {
             return;
         };
         state.opened += missing;
-        let together = Arc::new(Together {
-            there: Mutex::new(vec![None; missing]),
-            go: Semaphore::new(FEW),
-            round,
-        });
+        let together = Together::new(missing, round);
         for place in 0..missing {
-            let opening = tokio::spawn(open(to.clone(), Turn(together.clone(), place)));
-            let opening = Opening(opening, together.clone());
-            state.unused.push_back((Instant::now(), opening));
+            let turn = Turn(together.clone(), place);
+            let opening = tokio::spawn(open(to.clone(), turn.clone()));
+            state
+                .unused
+                .push_back((Instant::now(), Opening(opening, turn)));
         }
         // The copy may turn out not to need them.
         let (ahead, kept) = (Arc::downgrade(self), self.kept);

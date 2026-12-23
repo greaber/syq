@@ -158,14 +158,10 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     Service::settle(&service.open, 0).await;
     let failed = tokio::spawn(async { Err("no connection".into()) });
     let stalled = tokio::spawn(std::future::pending());
-    let together = Arc::new(Together {
-        there: Mutex::default(),
-        go: Semaphore::new(0),
-        round: ANY,
-    });
+    let turn = Turn(Together::new(1, ANY), 0);
     for one in [failed, stalled] {
         let unused = &mut ahead.state.lock().unwrap().unused;
-        unused.push_back((Instant::now(), Opening(one, together.clone())));
+        unused.push_back((Instant::now(), Opening(one, turn.clone())));
     }
     let others = futures_util::future::join_all((0..4).map(|_| get(&client, &service.url)));
     let (others, ()) = tokio::join!(others, service.answer(4, 7));
@@ -315,25 +311,26 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
     // the one before.
     let fits = 2 * round / (ALL * HANDSHAKE);
     for (each, varies, go_on) in [
-        (fits - fits / 10, 0, ALL as usize),
-        (fits + fits / 10, 0, FEW),
-        (Duration::ZERO, 100, ALL as usize),
-        (2 * fits, 100, FEW),
+        (fits - fits / 10, 0, ALL),
+        (fits + fits / 10, 0, FEW as u32),
+        (Duration::ZERO, 100, ALL),
+        (2 * fits, 100, FEW as u32),
     ] {
         let kept = 10 * round;
         let usual = Ahead::default();
         let ahead = Arc::new(Ahead { kept, ..usual });
-        let gone_on = Arc::new(AtomicUsize::new(0));
-        let (opened, count) = (AtomicUsize::new(0), gone_on.clone());
+        let gone_on = Arc::new(Mutex::new(Vec::new()));
+        let (opened, went) = (AtomicUsize::new(0), gone_on.clone());
         ahead.opens_with(move |_, turn| {
             let place = opened.fetch_add(1, Relaxed) as u32;
-            // Some take longer than others, whenever they were opened.
-            let comes = round + place * each + place * 7 % 10 * varies * fits;
-            let gone_on = count.clone();
+            // Some take longer than others, whenever they were opened. The first come last.
+            let last = if place < 2 { 2 * round } else { Duration::ZERO };
+            let comes = round + place * each + place * 7 % 10 * varies * fits + last;
+            let went = went.clone();
             Box::pin(async move {
                 tokio::time::sleep(comes).await;
                 turn.comes().await;
-                gone_on.fetch_add(1, Relaxed);
+                went.lock().unwrap().push(place);
                 std::future::pending().await
             })
         });
@@ -342,10 +339,15 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
         assert!(ahead.take(&uri).is_none());
         ahead.connected(&uri, round);
         tokio::time::sleep(kept / 2).await;
-        assert_eq!(gone_on.load(Relaxed), go_on, "{each:?} {varies}");
-        // One more goes on for each that a request takes.
-        let _taken = [ahead.take(&uri).unwrap(), ahead.take(&uri).unwrap()];
+        let went_on = || {
+            let mut places = gone_on.lock().unwrap().clone();
+            places.sort_unstable();
+            places
+        };
+        assert_eq!(went_on(), Vec::from_iter(0..go_on), "{each:?} {varies}");
+        // Each of the others goes on when a request takes it.
+        let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri).unwrap()).collect();
         tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(gone_on.load(Relaxed), (go_on + 2).min(ALL as usize));
+        assert_eq!(went_on(), Vec::from_iter(0..go_on.max(taken.len() as u32)));
     }
 }
