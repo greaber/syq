@@ -446,20 +446,10 @@ mod tests {
         .unwrap();
         let (_, sources) = whole.copy.native.locations.split_last().unwrap();
         let again = parse(&whole.arguments_for(sources)).unwrap();
-        let mut order = sources.to_vec();
-        order.extend(again.copy.native.locations.last().cloned());
+        // Each parse notes the time that expressions compare with.
         let mut expected = whole.copy.clone();
-        expected.native.locations = again.copy.native.locations.clone();
+        expected.selection.expressions = again.copy.selection.expressions.clone();
         assert_eq!(format!("{expected:?}"), format!("{:?}", again.copy));
-        let named = |locations: &[Location]| {
-            let mut named: Vec<_> = locations
-                .iter()
-                .map(|location| (location.path.clone(), format!("{:?}", location.selection)))
-                .collect();
-            named.sort();
-            named
-        };
-        assert_eq!(named(&order), named(&again.copy.native.locations));
 
         let some = parse(&whole.arguments_for(&sources[..1])).unwrap();
         assert_eq!(some.copy.native.locations.len(), 2);
