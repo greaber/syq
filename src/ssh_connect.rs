@@ -158,7 +158,7 @@ impl Offer {
 }
 
 /// Wait for one of the descriptors to have something to read, or its end.
-/// None if that is not `first`.
+/// None if `other` has.
 fn first_ready(first: RawFd, other: RawFd) -> Option<()> {
     let mut descriptors = [first, other].map(|fd| libc::pollfd {
         fd,
@@ -170,7 +170,7 @@ fn first_ready(first: RawFd, other: RawFd) -> Option<()> {
             return None;
         }
     }
-    (descriptors[0].revents != 0).then_some(())
+    (descriptors[1].revents == 0).then_some(())
 }
 
 impl Known {
@@ -249,12 +249,13 @@ fn configuration(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
     let deadline = Instant::now() + CONFIGURATION;
-    let ask = |command: &Command| {
+    // ssh fails when it needs one of these shells for a `Match exec`. Such a
+    // command may depend on the user's shell, be slow, or try the server with
+    // a connection that does not log in, so ssh alone runs it. A setting that
+    // contains the shell's path differs between the two.
+    let ask = |command: &Command, shell: &str| {
         let mut question = Command::new(command.get_program());
-        // ssh fails when it needs this shell for a `Match exec`. Such a
-        // command may depend on the user's shell, be slow, or try the server
-        // with a connection that does not log in, so ssh alone runs it.
-        question.args(command.get_args()).env("SHELL", "/dev/null");
+        question.args(command.get_args()).env("SHELL", shell);
         crate::ssh_config::SshConfig::for_command(
             &question,
             host,
@@ -268,18 +269,18 @@ fn configuration(
     };
     let (login, connected) = std::thread::scope(|scope| {
         let connected = std::thread::Builder::new()
-            .spawn_scoped(scope, || ask(connected))
+            .spawn_scoped(scope, || ask(connected, "/dev/null/none"))
             .ok()?;
-        Some((ask(login)?, connected.join().ok()??))
+        Some((ask(login, "/dev/null")?, connected.join().ok()??))
     })?;
-    let rest = |config: &'_ str| {
-        let lines = config.lines().filter(|line| !line.starts_with("proxy"));
-        lines.map(str::to_owned).collect::<Vec<_>>()
-    };
     let value = |name| crate::ssh_config::value(&connected, name);
     let used = value("proxycommand").is_some_and(|command| command.contains(FLAG))
         && matches!(value("proxyusefdpass"), Some("yes" | "true"));
-    (used && rest(&login) == rest(&connected)).then_some(login)
+    (used && apart_from_proxy(&login).eq(apart_from_proxy(&connected))).then_some(login)
+}
+
+fn apart_from_proxy(config: &str) -> impl Iterator<Item = &str> {
+    config.lines().filter(|line| !line.starts_with("proxy"))
 }
 
 /// The path of this program, unless something replaced it since it started.
@@ -439,7 +440,9 @@ impl Route {
                     .is_some_and(|found| {
                         // Comments, and markers such as `@cert-authority`:
                         // ssh may still ask about a host's own key then.
-                        found.lines().any(|line| !line.starts_with(['#', '@']))
+                        found
+                            .lines()
+                            .any(|line| !line.trim_start().starts_with(['#', '@']))
                     })
             };
             if !self.key_files.iter().any(found) {

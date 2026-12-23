@@ -2643,6 +2643,7 @@ exit {status}
 
 /// An ssh that says it would connect straight to `server`, or as `differs`
 /// says for some of its arguments, and logs each time it is asked.
+#[cfg(debug_assertions)]
 fn ssh_with_configuration(
     directory: &std::path::Path,
     server: &std::net::TcpListener,
@@ -2680,6 +2681,7 @@ connecttimeout none'
     script.to_string_lossy().into_owned()
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn syq_connects_only_for_new_ssh_logins() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -2732,6 +2734,7 @@ fn syq_connects_only_for_new_ssh_logins() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn ssh_connects_when_its_configuration_depends_on_the_login() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -2754,6 +2757,9 @@ fn ssh_connects_when_its_configuration_depends_on_the_login() {
     // As with `Match exec`, for which ssh needs a shell.
     let by_shell = "[ -x \"$SHELL\" ] || exit 255";
     assert_eq!(left_to_ssh(by_shell), [true; 3]);
+    // As with `IdentityAgent ~/${SHELL}`, which ssh prints with the path.
+    let names_shell = "echo \"identityagent /home/alice/$SHELL\"";
+    assert_eq!(left_to_ssh(names_shell), [true; 3]);
     // As with `-J none`, which ssh does not take next to a `ProxyCommand`.
     let refused = "case \"$*\" in *ProxyCommand=*) exit 255 ;; esac";
     assert_eq!(left_to_ssh(refused), [true; 3]);
@@ -2766,9 +2772,19 @@ fn ssh_connects_when_its_configuration_depends_on_the_login() {
     std::env::remove_var("LD_PRELOAD");
 }
 
-/// Stands in for an ssh whose helper asks at the offered socket, or does not,
-/// and tells whether it got a connection and whether it had to be ended.
-fn serve_an_offer(server: &std::net::TcpListener, asks: bool, cancelled: bool) -> (bool, bool) {
+/// What an ssh's helper does with the offered socket.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, PartialEq)]
+enum Helper {
+    Asks,
+    AsksAndEnds,
+    Fails,
+}
+
+/// Stands in for an ssh with such a helper, and tells whether it got a
+/// connection and whether it had to be ended.
+#[cfg(debug_assertions)]
+fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: bool) -> (bool, bool) {
     let temporary = crate::test_support::tempdir().unwrap();
     let ssh = ssh_with_configuration(temporary.path(), server, "");
     let mut login = Command::new(&ssh);
@@ -2777,36 +2793,48 @@ fn serve_an_offer(server: &std::net::TcpListener, asks: bool, cancelled: bool) -
     let (command, offer) = connections
         .offer(&login, "example", None, &|| false)
         .unwrap();
-    let helper = command.get_args().nth(3).unwrap().to_str().unwrap();
-    let socket = helper.rsplit(' ').next().unwrap().to_owned();
+    let fetch = command.get_args().nth(3).unwrap().to_str().unwrap();
+    let socket = fetch.rsplit(' ').next().unwrap().to_owned();
     let (output, ssh_output) = std::os::unix::net::UnixStream::pair().unwrap();
     let ssh = std::thread::spawn(move || {
-        let connections = if asks {
+        let connections = (helper != Helper::Fails).then(|| {
             let syq = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            if helper == Helper::AsksAndEnds {
+                return 0;
+            }
             crate::descriptor_broker::receive_message(&syq, 1).map_or(0, |(_, found)| found.len())
-        } else {
-            0
-        };
+        });
         drop(ssh_output);
-        connections == 1
+        connections == Some(1)
     });
+    if helper == Helper::AsksAndEnds {
+        while !ssh.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     let mut ended = false;
     let served = offer.serve(&output, &|| cancelled, || ended = true);
     assert_eq!(served, !ended);
     (ssh.join().unwrap(), ended)
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_connection_is_made_only_for_an_ssh_that_asks_for_it() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     server.set_nonblocking(true).unwrap();
-    // A server counts connections that do not log in.
-    assert_eq!(serve_an_offer(&server, false, false), (false, true));
-    assert!(server.accept().is_err());
-    // Nor is one made for a copy that has ended.
-    assert_eq!(serve_an_offer(&server, true, true), (false, true));
-    assert!(server.accept().is_err());
-    assert_eq!(serve_an_offer(&server, true, false), (true, false));
+    // A server counts connections that do not log in. The last one here is
+    // for a copy that has ended.
+    for (helper, cancelled) in [
+        (Helper::Fails, false),
+        (Helper::AsksAndEnds, false),
+        (Helper::Asks, true),
+    ] {
+        assert_eq!(serve_an_offer(&server, helper, cancelled), (false, true));
+        assert!(server.accept().is_err());
+    }
+    let served = serve_an_offer(&server, Helper::Asks, false);
+    assert_eq!(served, (true, false));
     assert!(server.accept().is_ok());
 }
 

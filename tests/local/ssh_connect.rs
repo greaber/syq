@@ -135,7 +135,8 @@ fn a_host_whose_key_ssh_would_ask_about_is_left_to_ssh() {
     let ssh = fake_ssh(&t, port, &config);
     let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
     // A server can show its own key even where a certificate is expected.
-    let unknown = format!("127.0.0.1 {key}\n@cert-authority [127.0.0.1]:{port} {key}\n");
+    let unknown =
+        format!("127.0.0.1 {key}\n@cert-authority [127.0.0.1]:{port} {key}\n  @revoked * {key}\n");
     write(&known, unknown.as_bytes());
     let log = copy(&t, &ssh, &[]);
     assert!(log.iter().all(|line| line == "ssh connects"), "{log:?}");
@@ -182,6 +183,9 @@ fn an_interrupted_login_does_not_start_again() {
     let ssh = fake_ssh(&t, port, "");
     let output = run(&t, &ssh, &[("FAKE_NO_FETCH", "interrupted")]);
     assert!(!output.status.success());
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("signal: 2"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(logged(&t), ["ssh gets no connection"]);
 }
 

@@ -3478,13 +3478,14 @@ impl RemoteSpec {
             setup.started(child.id(), independent_approved);
         }
         let output = child.stdout.take().unwrap();
+        let input = child.stdin.take().unwrap();
         if let Some(offer) = offer {
             let cancelled = || setups.is_some_and(|setups| setups.cancelled());
             let mut interrupted = false;
             let served = offer.serve(&output, &cancelled, || {
+                let _ = child.kill();
                 // The copy may signal the child until the child is reaped.
                 drop(worker_setup.take());
-                let _ = child.kill();
                 interrupted = child.wait().is_ok_and(|status| {
                     use std::os::unix::process::ExitStatusExt as _;
                     status
@@ -3506,7 +3507,6 @@ impl RemoteSpec {
                 );
             }
         }
-        let input = child.stdin.take().unwrap();
         let transport = Transport {
             child: Some(child),
             approved_login,

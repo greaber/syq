@@ -1365,5 +1365,6 @@ mod block_reuse;
 #[path = "local/transport_bandwidth.rs"]
 mod transport_bandwidth;
 
+#[cfg(debug_assertions)]
 #[path = "local/ssh_connect.rs"]
 mod ssh_connect;
