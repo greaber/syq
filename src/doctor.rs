@@ -918,13 +918,9 @@ fn linux_filesystem(magic: u32) -> (String, Option<bool>, bool) {
 #[cfg(target_os = "macos")]
 fn filesystem(directory: &File) -> std::io::Result<(String, Option<bool>, bool)> {
     let filesystem = crate::fsops::file_system_of(directory)?;
-    let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: fstatfs writes only into the local structure.
-    crate::sys::retry_zero(|| unsafe { libc::fstatfs(directory.as_raw_fd(), stats.as_mut_ptr()) })?;
-    let local = unsafe { stats.assume_init() }.f_flags & libc::MNT_LOCAL as u32 != 0;
     let kind = String::from_utf8_lossy(filesystem.kind()).into_owned();
     let is_virtual = kind == "devfs";
-    Ok((kind, Some(!local), is_virtual))
+    Ok((kind, Some(filesystem.is_network()), is_virtual))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
