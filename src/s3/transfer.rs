@@ -4271,9 +4271,19 @@ impl Engine {
                 let _ = state.clear();
             }
         };
+        let size = object.size;
+        let explain = |error: anyhow::Error| match &earlier {
+            Some(old) if out_of_space(&error) => error.context(format!(
+                "while the S3 recovery cache cannot be written, resuming needs room \
+                 for {} beside {} in the destination; free that much space, or \
+                 remove that file to start over",
+                crate::progress::human(size),
+                old.partial,
+            )),
+            _ => error,
+        };
         let file = Arc::new(file);
         let allocation = file.clone();
-        let size = object.size;
         let allocated =
             tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
                 .await
@@ -4281,15 +4291,7 @@ impl Engine {
                 .and_then(|allocated| allocated);
         if let Err(error) = allocated {
             abandon(&*record.lock().await);
-            return Err(match &earlier {
-                Some(old) if out_of_space(&error) => error.context(format!(
-                    "while the S3 recovery cache cannot be written, resuming needs room for {} beside {} \
-                     in the destination; free that much space, or remove that file to start over",
-                    crate::progress::human(object.size),
-                    old.partial,
-                )),
-                _ => error,
-            });
+            return Err(explain(error));
         }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
@@ -4505,7 +4507,7 @@ impl Engine {
         };
         if let Err(error) = published {
             abandon(&*record.lock().await);
-            return Err(error);
+            return Err(explain(error));
         }
         cleanup.disarm();
         // The object is there, even if the earlier partial cannot be removed.
