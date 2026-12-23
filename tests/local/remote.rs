@@ -6726,10 +6726,11 @@ fn named_mixed_uploads_share_lookups() {
         assert_eq!(read(&t.path("dst/b/deeper/child")), b"xxxx");
         assert!(!t.path("dst/unselected").exists());
         let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-        // The destination, then what is in the directories and, in the same
-        // round trip, the named files.
-        assert!(lookups.contains("batch 4 3 false\nstat 3\n"), "{lookups}");
-        assert_eq!(destination_lookup_count(&lookups), 3, "{lookups}");
+        // The destination, then in one round trip that again, what is in the
+        // directories, and the named files.
+        let expected = "lookup 1\nbatch 4 3 false\nstat 3\n";
+        assert!(lookups.ends_with(expected), "{lookups}");
+        assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
     }
 }
 
@@ -6750,13 +6751,11 @@ fn named_uploads_batch_files_on_both_sides_of_a_missing_directory() {
     assert_output_ok(&out);
     assert_eq!(read(&t.path("dst/new/child")), b"added");
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-    // The destination, then what is in the directories and, in the same round
-    // trip, the named files, and all of them once more after the creation.
-    assert!(
-        lookups.contains("batch 2 2 false\nstat 4\nstat 6\n"),
-        "{lookups}"
-    );
-    assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
+    // The destination, then in one round trip that again, what is in the
+    // directories, and the named files, and all files again after the creation.
+    let expected = "lookup 1\nbatch 2 2 false\nstat 4\nstat 6\n";
+    assert!(lookups.ends_with(expected), "{lookups}");
+    assert_eq!(destination_lookup_count(&lookups), 5, "{lookups}");
 }
 
 /// A file between named directories does not part them.
@@ -6799,7 +6798,7 @@ fn named_uploads_create_directories_around_a_file_in_one_request() {
         assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "140\n");
         // The destination. What an empty one holds needs no question.
         let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-        let expected = if empty { 1 } else { 4 };
+        let expected = if empty { 1 } else { 5 };
         assert_eq!(destination_lookup_count(&lookups), expected, "{lookups}");
         assert_eq!(read(&t.path("dst/note")), b"new");
         assert_eq!(t.path("dst/extra").exists(), !empty);
@@ -6999,10 +6998,11 @@ fn named_uploads_recheck_existing_siblings_after_creating_the_first() {
     assert_output_ok(&child.wait_with_output().unwrap());
     assert_eq!(read(&t.path("dst/three/file")), b"three");
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-    // The destination, then everything, and the files again after the creation.
-    assert!(lookups.contains("batch 5 5 false"), "{lookups}");
-    assert!(lookups.contains("stat 5"), "{lookups}");
-    assert_eq!(destination_lookup_count(&lookups), 3, "{lookups}");
+    // The destination, then that again with everything in one round trip, and
+    // the files again after the creation.
+    let expected = "lookup 1\nbatch 5 5 false\nstat 5\n";
+    assert!(lookups.ends_with(expected), "{lookups}");
+    assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
 }
 
 /// Five directories named one by one, the last of which does not fit into one
@@ -7017,6 +7017,46 @@ fn two_batches_of_directories(t: &Tmp) -> Vec<String> {
         }
     }
     names
+}
+
+/// A source that takes batches of its own does not part those after it.
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_go_together_after_a_large_source() {
+    let t = Tmp::new();
+    let mut names = Vec::new();
+    for i in 0..60 {
+        let name = if i == 30 {
+            "large".into()
+        } else {
+            format!("d{i}")
+        };
+        write(&t.path(&format!("src/{name}/file")), b"");
+        names.push(name);
+    }
+    for i in 0..4200 {
+        fs::write(t.path(&format!("src/large/{i}")), b"").unwrap();
+    }
+    write(&t.path("dst/extra"), b"keep");
+    let (requests, lookups) = (t.path("requests"), t.path("lookups"));
+    for again in [false, true] {
+        fs::write(&lookups, b"").unwrap();
+        let out = named_file_push(&t, &names)
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", &requests)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let lookups = fs::read_to_string(&lookups).unwrap();
+        // Those after it are looked up and created at once.
+        assert!(lookups.contains("batch 29 29 false\n"), "{lookups}");
+        let created = fs::read_to_string(&requests).unwrap();
+        assert!(created.ends_with("29\n"), "{created}");
+        // The destination twice, those before, the large one in two or three
+        // parts, and those after it, which takes one more for each of the
+        // four if something was created.
+        let most = if again { 7 } else { 11 };
+        assert!(destination_lookup_count(&lookups) <= most, "{lookups}");
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -7086,6 +7126,33 @@ fn named_uploads_fill_a_directory_under_both_of_its_names() {
             let second = t.path(&format!("dst/{second}"));
             assert_eq!(read(&second.join("child")), b"second");
             assert_eq!(read(&second.join("sub/file")), b"third");
+        }
+    }
+    // So does one that comes later, also in a destination that was empty.
+    for empty in [false, true] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("dst")).unwrap();
+        if !empty {
+            write(&t.path("dst/extra"), b"keep");
+        }
+        let names = ["Photo", "a", "b", "other/photo", "other/A"];
+        for name in names {
+            write(&t.path(&format!("src/{name}/{}", name.len())), b"");
+        }
+        let out = named_file_push(&t, &names.map(String::from))
+            .arg("-v")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let there = fs::read_dir(t.path("dst")).unwrap().count() - usize::from(!empty);
+        assert!(there == 3 || there == 5, "{there}");
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(shown.contains(&format!("{there} dirs created")), "{shown}");
+        for (name, path) in names
+            .iter()
+            .map(|name| (name.rsplit('/').next().unwrap(), name))
+        {
+            assert!(t.path(&format!("dst/{name}/{}", path.len())).exists());
         }
     }
 }
@@ -7284,8 +7351,8 @@ fn named_directories_share_requests_in_every_form() {
         };
         lookups();
         assert_output_ok(&copy());
-        // The destination, then everything in it.
-        assert!(deletes || lookups() == 2, "{args:?}");
+        // The destination, then that again with everything in one round trip.
+        assert!(deletes || lookups() == 3, "{args:?}");
         // However little changed, it does not part them either.
         write(&t.path(&format!("src/{}/new/file", names[0])), b"new");
         std::os::unix::fs::symlink("one", t.path(&format!("src/{}/other", names[20]))).unwrap();
@@ -7294,7 +7361,7 @@ fn named_directories_share_requests_in_every_form() {
         fs::set_permissions(narrow, fs::Permissions::from_mode(0o700)).unwrap();
         assert_output_ok(&copy());
         // Then the files again, after a directory was created.
-        assert!(deletes || lookups() == 3, "{args:?}");
+        assert!(deletes || lookups() == 4, "{args:?}");
         assert_eq!(fs::read_to_string(&requests).unwrap(), "140\n1\n");
         let copied = |name: &String, path: &str| dst.join(name).join(path);
         assert_eq!(read(&copied(&names[0], "new/file")), b"new");
@@ -7378,9 +7445,10 @@ fn directories_with_unusual_names_share_requests_once_they_exist() {
             );
         }
     }
-    // The destination, then everything, then the files after the creation.
+    // The destination, then that again with everything in one round trip, then
+    // the files after the creation.
     let lookups = fs::read_to_string(lookups).unwrap();
-    assert_eq!(destination_lookup_count(&lookups), 3, "{lookups}");
+    assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
 }
 
 #[cfg(debug_assertions)]
