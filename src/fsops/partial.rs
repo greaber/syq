@@ -562,6 +562,27 @@ impl FsOps {
         meta: &Meta,
         flags: u8,
     ) -> Result<Option<(File, fs::Metadata)>> {
+        // Another connection, or another process, may be taking old contents
+        // over into a file with such a name.
+        if self.whole_unit_writes
+            && target
+                .relative
+                .to_path_buf()
+                .file_name()
+                .is_some_and(|name| {
+                    // Filesystems can ignore case.
+                    is_partial_name(OsStr::from_bytes(&name.as_bytes().to_ascii_lowercase()))
+                })
+        {
+            return Err(vouch::replace_required(
+                &target.label,
+                UPDATE_IN_PLACE,
+                (
+                    ReplaceReason::NotWritable,
+                    "its name is one that syq gives files it is still writing",
+                ),
+            ));
+        }
         let open = || target.root.open_regular_read_write_known(&target.relative);
         let error = match open() {
             Ok(opened) => return Ok(Some(opened)),
@@ -784,7 +805,16 @@ impl FsOps {
         let try_open = || root.link_counts_trusted() && fat_directory(root, relative).is_none();
         #[cfg(not(target_os = "linux"))]
         let try_open = || root.link_counts_trusted();
-        if policy.new_contents_only && try_open() && !creates_foreign_owners(root.identity().dev) {
+        // Two operations of a restricted copy could both find it empty, and one
+        // fill it with bytes of the file it replaces, beside those of the other.
+        // So each creates its own, except where that costs a request.
+        let may_share = !self.whole_unit_writes
+            || self.destination_on_network_file_system(&[&relative.to_bytes()]);
+        if policy.new_contents_only
+            && may_share
+            && try_open()
+            && !creates_foreign_owners(root.identity().dev)
+        {
             match self.open_or_create_partial(root, relative, mode, write_only) {
                 Ok((file, created))
                     if as_asked(&created) && root.link_counts_trusted_on(created.dev(), &file) =>
@@ -1082,8 +1112,14 @@ impl FsOps {
             // A retry can write directly into the held sidecar without
             // seeding it. Give sparse stages their full length as on first
             // creation: a trailing hole need not write anything at EOF.
-            if old_size > size || (self.sparse && old_size < size) {
+            if old_size > size || ((self.sparse || self.whole_unit_writes) && old_size < size) {
+                let length = self.guarded_length(&file, None)?;
+                let mut declared = length.as_ref().map(|length| length.alone());
+                keep_reusable(&file, size, self.whole_unit_writes)?;
                 self.set_copy_length(&file, size)?;
+                if let Some(declared) = &mut declared {
+                    declared.declare(size);
+                }
             }
         } else {
             self.preallocate_new_partial(&file, size)?;
@@ -1512,6 +1548,52 @@ impl FsOps {
         } else {
             (output, basis_size)
         };
+        // Neither the donor nor the stage changes while the stage takes the
+        // donor's contents over.
+        let stage_length = self.guarded_length(&output, None)?;
+        let mut donor_length = match &input {
+            Some(donor) => self.guarded_length(donor, None)?,
+            None => None,
+        };
+        if let (Some(donor), Some(stage)) = (&donor_length, &stage_length) {
+            if Arc::ptr_eq(donor, stage) {
+                // Where inode numbers can collide, these two cannot be held
+                // apart. The stage does without the donor.
+                donor_length = None;
+                input = None;
+                selected_final = None;
+                final_donor = false;
+            }
+        }
+        let _donor = donor_length.as_ref().map(|length| length.alone());
+        let mut seeding = stage_length.as_ref().map(|length| length.alone());
+        // How long the older contents are that the stage takes or holds, and
+        // how much of them it may keep.
+        let old_len = match &input {
+            Some(donor) => donor.metadata()?.len(),
+            // Not what it was before it was held.
+            None if basis_size.is_some() => output.metadata()?.len(),
+            None => 0,
+        };
+        let reusable = reusable_len(old_len, len, self.whole_unit_writes);
+        if input.is_none() {
+            // The stage's own contents, before anything is hashed: the hashes
+            // tell what it keeps.
+            keep_reusable(&output, len, self.whole_unit_writes)?;
+        }
+        // Another process can change the donor all the same. A sender that may
+        // read what the destination holds learns nothing from that.
+        let donor = input
+            .as_ref()
+            .filter(|_| self.whole_unit_writes)
+            .map(File::try_clone)
+            .transpose()?;
+        let donor_changed = || -> io::Result<bool> {
+            match &donor {
+                Some(donor) => Ok(donor.metadata()?.len() != old_len),
+                None => Ok(false),
+            }
+        };
         if stage_only {
             let mut compare_final = false;
             if let Some(input) = input.as_ref() {
@@ -1521,7 +1603,8 @@ impl FsOps {
                 if final_donor {
                     let donor = input.metadata()?;
                     #[cfg(target_os = "linux")]
-                    let cloned = super::basis_copy::try_clone(input, &output, len.min(donor.len()));
+                    let cloned =
+                        reusable > 0 && super::basis_copy::try_clone(input, &output, reusable);
                     #[cfg(not(target_os = "linux"))]
                     let cloned = false;
                     // APFS was tried before creating the sidecar. Without a
@@ -1539,14 +1622,22 @@ impl FsOps {
                 } else {
                     let donor = input.metadata()?;
                     let stop = Some(&self.stop.clone());
-                    super::basis_copy::seed_stage(input, &output, len, !self.sparse, stop, || {
-                        // Preserve sparse extents and successful clones. Dense
-                        // donors still reserve capacity before copying begins.
-                        if donor.blocks().saturating_mul(512) >= donor.len() {
-                            self.preallocate_new_partial(&output, len)?;
-                        }
-                        Ok(())
-                    })?;
+                    let kept = reusable;
+                    super::basis_copy::seed_stage(
+                        input,
+                        &output,
+                        kept,
+                        !self.sparse,
+                        stop,
+                        || {
+                            // Preserve sparse extents and successful clones. Dense
+                            // donors still reserve capacity before copying begins.
+                            if donor.blocks().saturating_mul(512) >= donor.len() {
+                                self.preallocate_new_partial(&output, len)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
             }
             #[cfg(debug_assertions)]
@@ -1556,7 +1647,14 @@ impl FsOps {
                 "staged comparison basis",
             )?;
             // Never replace an existing partial with an older final-file donor.
+            if donor_changed()? {
+                keep_reusable(&output, unit_start(reusable), true)?;
+            }
             ensure_copy_length(&output, len)?;
+            if let Some(declared) = &mut seeding {
+                declared.declare(len);
+            }
+            drop(seeding);
             let in_use = stages::hold(
                 stages::of(self.stage_scope, &target, copy_id, false),
                 &relative,
@@ -1593,8 +1691,8 @@ impl FsOps {
             && basis_size.unwrap_or(0) == 0
             && match input.as_ref() {
                 Some(donor) if SeedAccess::new(&output).admits(donor) => {
-                    let size = len.min(donor.metadata()?.len());
-                    let cloned = super::basis_copy::try_clone(donor, &output, size);
+                    let size = reusable;
+                    let cloned = size > 0 && super::basis_copy::try_clone(donor, &output, size);
                     #[cfg(debug_assertions)]
                     if cloned {
                         record_test_event("SYQ_TEST_SEED_CLONES", format_args!("clone {size}"))?;
@@ -1605,6 +1703,10 @@ impl FsOps {
             };
         #[cfg(not(target_os = "linux"))]
         let cloned = false;
+        if cloned && donor_changed()? {
+            // Before anything is hashed, too.
+            keep_reusable(&output, unit_start(reusable), true)?;
+        }
         if basis_size.unwrap_or(0) == 0 && !cloned {
             self.preallocate_new_partial(&output, len)?;
         }
@@ -1640,7 +1742,10 @@ impl FsOps {
                 for off in (start..end).step_by(block as usize) {
                     self.stop.check()?;
                     let bytes = &mut buffer[..(len - off).min(block) as usize];
-                    if reader.read_exact_at(bytes, off).is_err() {
+                    if reader.read_exact_at(bytes, off).is_err()
+                        || (ends_short(bytes.len() as u64, block)
+                            && (old_len != len || donor_changed()?))
+                    {
                         // An absent trailing hash means the controller must transfer
                         // that block, even when subsequent selected ranges exist.
                         break 'ranges;
@@ -1668,7 +1773,12 @@ impl FsOps {
                 }
             }
         }
+        // It is no longer than that. Nothing hashed goes.
         ensure_copy_length(&output, len)?;
+        if let Some(declared) = &mut seeding {
+            declared.declare(len);
+        }
+        drop(seeding);
         #[cfg(target_os = "linux")]
         if let Some(mut pending) = copied {
             pending.finish(&output)?;
@@ -3029,7 +3139,35 @@ impl FsOps {
         self.hash_file_blocks(&f, off, block, len)
     }
 
+    /// The hashes of `len` bytes of `file` at `off`, block by block. A short
+    /// last block has none unless the file ends there (`proto::ends_short`),
+    /// and counts as different.
     fn hash_file_blocks(
+        &mut self,
+        file: &File,
+        off: u64,
+        block: u64,
+        len: u64,
+    ) -> Result<Vec<ContentDigest>> {
+        if !ends_short(len, block) {
+            return self.hash_blocks_of(file, off, block, len);
+        }
+        let whole = len / block * block;
+        let mut hashes = self.hash_blocks_of(file, off, block, whole)?;
+        let length = self.guarded_length(file, None)?;
+        let _alone = length.as_ref().map(|length| length.alone());
+        // As in `read_end`, which cannot lend this executor's read buffer.
+        let ends = || Ok::<_, io::Error>(file.metadata()?.len() == off + len);
+        if ends()? {
+            let end = self.hash_blocks_of(file, off + whole, block, len - whole)?;
+            if ends()? {
+                hashes.extend(end);
+            }
+        }
+        Ok(hashes)
+    }
+
+    fn hash_blocks_of(
         &mut self,
         file: &File,
         off: u64,
@@ -3124,13 +3262,25 @@ impl FsOps {
                     let reading = self
                         .operation
                         .span(crate::transfer_observations::Stage::SourceRead);
-                    while got < n {
-                        match file.read_at(&mut bytes[got..], pos + got as u64) {
-                            Ok(0) => break,
-                            Ok(n) => got += n,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e.into()),
+                    let mut read = || {
+                        while got < n {
+                            match file.read_at(&mut bytes[got..], pos + got as u64) {
+                                Ok(0) => break,
+                                Ok(n) => got += n,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) => return Err(e.into()),
+                            }
                         }
+                        Ok(())
+                    };
+                    let ended = if ends_short(n as u64, block) {
+                        self.read_end(&file, &metadata, end, read)?.is_some()
+                    } else {
+                        read()?;
+                        true
+                    };
+                    if !ended {
+                        got = 0;
                     }
                     reading.bytes(got as u64);
                 }
@@ -3141,7 +3291,8 @@ impl FsOps {
                     hashes.push(self.hash_policy.algorithm.hash(&bytes));
                     window.blocks.push((pos, bytes));
                 } else {
-                    // Missing donor bytes can never be confirmed as a match.
+                    // Missing donor bytes, and a short last block that the
+                    // file goes on after, can never be confirmed as a match.
                     hashes.push(self.hash_policy.algorithm.hash(&[]));
                 }
                 pos += n as u64;
@@ -3158,9 +3309,9 @@ impl FsOps {
             let (file, _) = self.cached_held(label, held, relative, attempt)?;
             Ok(file.file().try_clone()?)
         })?;
+        let end = off + u64::from(len);
         let mut buffer = vec![0; block.min(u64::from(len)) as usize];
         let mut hashes = Vec::with_capacity(u64::from(len).div_ceil(block) as usize);
-        let end = off + u64::from(len);
         let mut pos = off;
         while pos < end {
             let n = (end - pos).min(block) as usize;
@@ -3169,7 +3320,13 @@ impl FsOps {
                 let reading = self
                     .operation
                     .span(crate::transfer_observations::Stage::SourceRead);
-                file.read_exact_at(bytes, pos)?;
+                if self.whole_unit_writes && ends_short(n as u64, block) {
+                    let known = file.metadata()?;
+                    self.read_end(&file, &known, end, || Ok(file.read_exact_at(bytes, pos)?))?
+                        .context("invalid hash window")?;
+                } else {
+                    file.read_exact_at(bytes, pos)?;
+                }
                 reading.bytes(n as u64);
             }
             {
@@ -3402,8 +3559,10 @@ impl FsOps {
         );
         self.check_sparse_payload(len, extents, hash)?;
         let sparse = self.sparse;
-        self.write_held_range(target, inplace, attempt, off, len, |file| {
-            file.write_sparse_range_at(off, len, extents, sparse, inplace)
+        let units = self.writes_units_at_once();
+        self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
+            let len = len + padding as u64;
+            file.write_sparse_range_at(off, len, extents, sparse, inplace, units)
         })
     }
 
@@ -3416,9 +3575,12 @@ impl FsOps {
         data: &[u8],
         sparse: bool,
     ) -> Result<()> {
-        self.write_held_range(target, inplace, attempt, off, data.len() as u64, |file| {
-            file.write_range_at(data, off, sparse)?;
-            Ok(data.len() as u64)
+        let len = data.len() as u64;
+        self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
+            write_padded(data, off, padding, |data, off| {
+                file.write_range_at(data, off, sparse)
+            })?;
+            Ok(len)
         })
     }
 
@@ -3429,7 +3591,7 @@ impl FsOps {
         attempt: u32,
         off: u64,
         len: u64,
-        apply: impl Fn(&CachedFile) -> io::Result<u64>,
+        apply: impl Fn(&CachedFile, usize) -> io::Result<u64>,
     ) -> Result<()> {
         let operation = self.operation.clone();
         let rooted = self.destination_mutation_target(target.path)?;
@@ -3448,6 +3610,7 @@ impl FsOps {
             self.comparison_window = None;
         }
         let copy_id = *target.id;
+        let whole_units_only = self.whole_unit_writes;
         #[cfg(target_os = "linux")]
         let staged_dense = !inplace && !self.sparse;
         let mut write = |relative: &RelativePath, label: &Path| {
@@ -3464,13 +3627,45 @@ impl FsOps {
                     label.display()
                 )));
             }
+            let whole = off.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+                && len.is_multiple_of(MIN_HASH_BLOCK_BYTES);
+            let length = file.length().filter(|_| whole_units_only);
+            let (within, mut end) = if whole {
+                (length.map(|length| length.shared()), None)
+            } else {
+                (None, length.map(|length| length.alone()))
+            };
+            if whole_units_only {
+                let stop = off.checked_add(len);
+                let fits = match (&within, &end) {
+                    (Some(declared), _) => stop.is_some_and(|stop| stop <= declared.size),
+                    (_, Some(declared)) => {
+                        off.is_multiple_of(MIN_HASH_BLOCK_BYTES) && stop == Some(declared.size)
+                    }
+                    _ => false,
+                };
+                if !fits {
+                    return Ok(Err(anyhow!(
+                        "write {} @{off} does not cover whole blocks of the file",
+                        label.display()
+                    )));
+                }
+            }
+            // Only a file updated in place is longer than its new contents.
+            let padding = match &end {
+                Some(end) => match end_padding(&rooted, file.file(), end.size) {
+                    Ok(padding) => padding,
+                    Err(error) => return Ok(Err(error)),
+                },
+                None => 0,
+            };
             let writing = operation.span(crate::transfer_observations::Stage::DestinationWrite);
             #[cfg(debug_assertions)]
             record_test_event(
                 "SYQ_TEST_DESTINATION_WRITES",
                 format_args!("write {off} {len}"),
             )?;
-            let result = apply(file);
+            let result = apply(file, padding);
             #[cfg(target_os = "linux")]
             let result = result.and_then(|dirty| {
                 if staged_dense {
@@ -3483,6 +3678,9 @@ impl FsOps {
             let result = result.map(|_| ());
             if result.is_ok() {
                 writing.bytes(len);
+                if let Some(end) = &mut end {
+                    end.written_end = Some(end.size);
+                }
             }
             // Keep a write error inside the successful access result: only
             // opening the name may trigger the filename-limit retry.
@@ -3635,6 +3833,8 @@ impl FsOps {
         // An in-place request whose name held another file wrote a stage
         // (`create_inplace_output`), which is published as any stage is.
         let in_place = inplace && held.relative == target.relative;
+        // What is known of its length outlives an attempt that fails.
+        let _length = self.guarded_length(&held.file, held.opened.as_ref())?;
         let kept = (
             held.file.try_clone()?,
             held.opened.clone(),
@@ -3690,13 +3890,15 @@ impl FsOps {
     /// Finish an existing in-place update after checking its writes. A
     /// sparse write can leave a trailing hole beyond EOF. Keep an old
     /// suffix until now, then trim it before checking hashes or applying
-    /// metadata. Both need the file at its final length.
+    /// metadata. Both need the file at its final length. `written_end` is as in
+    /// `write_gate::Declared`.
     pub(super) fn finish_update_length(
         &self,
         target: &RootedTarget,
         file: &File,
         current: fs::Metadata,
         size: u64,
+        written_end: Option<u64>,
     ) -> Result<fs::Metadata> {
         if current.len() == size {
             return Ok(current);
@@ -3706,16 +3908,19 @@ impl FsOps {
             "incomplete in-place write to {}",
             target.label.display()
         );
-        // Checking the writes can block. Read the name and link count
-        // together afterwards, immediately before resizing.
-        let named = target.root.metadata(&target.relative)?;
+        // If the copy never wrote the new end, the cut would leave part of a
+        // unit of old contents.
         anyhow::ensure!(
-            (named.dev, named.ino) == (current.dev(), current.ino())
-                && named.nlink == 1
-                && named.len == current.len(),
-            "destination {} changed during update",
+            !self.whole_unit_writes
+                || size.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+                || current.len() < size
+                || written_end == Some(size),
+            "the new end of {} was not written",
             target.label.display()
         );
+        // Checking the writes can block. Read the name and link count
+        // together afterwards, immediately before resizing.
+        require_only_name(target, &current)?;
         file.set_len(size)
             .with_context(|| format!("resize confined file {}", target.label.display()))?;
         Ok(file.metadata()?)
@@ -3753,7 +3958,19 @@ impl FsOps {
             require_open_target_known(&current, &target.label, condition)?;
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
             if !created {
-                current = self.finish_update_length(target, &file, current, held.declared)?;
+                let length = self.guarded_length(&file, Some(&current))?;
+                let declared = length.as_ref().map(|length| length.alone());
+                if let Some(declared) = &declared {
+                    anyhow::ensure!(
+                        declared.size == held.declared,
+                        "another copy writes {} now",
+                        target.label.display()
+                    );
+                    current = file.metadata()?;
+                }
+                let written_end = declared.as_ref().and_then(|declared| declared.written_end);
+                current =
+                    self.finish_update_length(target, &file, current, held.declared, written_end)?;
             }
             if let Some(expected) = expected {
                 Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;

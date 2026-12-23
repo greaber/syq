@@ -176,6 +176,10 @@ syq cp report.txt --as-new reports/final.txt
 `--as` can rename a directory too. To rename several sources, use
 [mappings](mappings.md).
 
+If you don't trust the server you copy from, use `--into-new` or `--as-new`. It
+may otherwise learn what is in files you already have. See
+[Copying from a server you don't trust](security.md#copying-from-a-server-you-dont-trust).
+
 <a id="conflicting-names-and-file-types"></a>
 
 Syq refuses to replace a directory with a file, or a file with a directory.

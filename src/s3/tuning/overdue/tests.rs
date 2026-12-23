@@ -67,6 +67,28 @@ impl Fixture {
             .filter_map(overdue)
             .collect()
     }
+    /// The uploads that have a second try.
+    fn late(&self) -> Vec<usize> {
+        let late = |(i, request): (usize, &Request)| request.attempt.is_late().then_some(i);
+        self.requests.iter().enumerate().filter_map(late).collect()
+    }
+    /// Those that hold the copy up at its end.
+    fn last(&self, upload: bool) -> Vec<usize> {
+        let (overdue, late) = (self.overdue(), self.late());
+        assert!(overdue.is_empty() || late.is_empty());
+        if upload {
+            late
+        } else {
+            overdue
+        }
+    }
+}
+impl Attempt {
+    fn is_late(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|followed| followed.moving.progress().second_try)
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -146,13 +168,13 @@ async fn what_moves_before_the_first_look_counts() {
         }
         copy.left.store(8 * MIB, Relaxed);
         copy.run(1.0).await;
-        assert_eq!(copy.overdue(), [0], "{upload} {pause}");
+        assert_eq!(copy.last(upload), [0], "{upload} {pause}");
     }
 }
 
 /// How many were in flight before a pause says nothing about how fast one is after it.
 #[tokio::test(start_paused = true)]
-async fn one_that_is_stuck_after_a_pause_goes_again() {
+async fn one_that_is_stuck_after_a_pause_has_a_second_try() {
     let mut copy = Fixture::new(16, 17 * 8 * MIB);
     for i in 0..16 {
         copy.send(true, 8 * MIB, 0).await;
@@ -167,7 +189,7 @@ async fn one_that_is_stuck_after_a_pause_goes_again() {
     copy.requests[0].attempt.moved(1 << 20);
     copy.left.store(8 * MIB, Relaxed);
     copy.run(2.0).await;
-    assert_eq!(copy.overdue(), [0]);
+    assert_eq!(copy.last(true), [0]);
 }
 
 /// What the others moved is no measure for one alone.
@@ -209,7 +231,7 @@ async fn what_moves_since_a_new_batch_counts() {
         copy.requests[0].speed = MIB;
         copy.left.store(64 * MIB, Relaxed);
         copy.run(2.0).await;
-        assert_eq!(copy.overdue(), [0], "{upload} {left}");
+        assert_eq!(copy.last(upload), [0], "{upload} {left}");
     }
 }
 
@@ -250,22 +272,26 @@ async fn requests_that_have_just_begun_are_not_judged() {
 
 #[tokio::test(start_paused = true)]
 async fn nothing_goes_again_while_the_whole_path_is_down() {
-    let mut copy = Fixture::new(16, 4096 * MIB);
-    for _ in 0..16 {
-        copy.send(false, 256 * MIB, 20 * MIB).await;
+    for upload in [false, true] {
+        let mut copy = Fixture::new(17, 4096 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for _ in 0..16 {
+            copy.send(upload, 256 * MIB, 20 * MIB).await;
+        }
+        copy.run(1.0).await;
+        for request in &mut copy.requests {
+            request.speed = 0;
+        }
+        copy.run(20.0).await;
+        assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
+        assert!(copy.late().is_empty(), "{:?}", copy.late());
+        // All but one recover.
+        for request in &mut copy.requests[1..] {
+            request.speed = 20 * MIB;
+        }
+        copy.run(3.0).await;
+        assert_eq!(copy.overdue(), [0]);
     }
-    copy.run(1.0).await;
-    for request in &mut copy.requests {
-        request.speed = 0;
-    }
-    copy.run(20.0).await;
-    assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
-    // All but one recover.
-    for request in &mut copy.requests[1..] {
-        request.speed = 20 * MIB;
-    }
-    copy.run(3.0).await;
-    assert_eq!(copy.overdue(), [0]);
 }
 
 /// The connection is not to blame if the disk is slow.
@@ -435,14 +461,16 @@ async fn requests_stay_when_the_path_slows_down_for_all() {
         }
         copy.run(1.5).await;
         assert!(copy.overdue().is_empty(), "{upload}: {:?}", copy.overdue());
+        assert!(copy.late().is_empty(), "{upload}: {:?}", copy.late());
     }
 }
 
 /// The last uploads do not start over because the path got slower for them.
+/// Those that are too large for a second try can.
 #[tokio::test(start_paused = true)]
 async fn the_last_uploads_go_again_only_if_they_were_always_slow() {
     let mut copy = Fixture::new(16, 100_000 * MIB);
-    copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+    copy.budget.state.lock().unwrap().overdue.done = 8 * 63 * MIB;
     for i in 0..16 {
         let speed = if i == 0 { 2 * MIB } else { 20 * MIB };
         copy.send(true, 64 * MIB, speed).await;
@@ -454,6 +482,273 @@ async fn the_last_uploads_go_again_only_if_they_were_always_slow() {
     copy.requests[1].speed = 2 * MIB;
     copy.run(4.0).await;
     assert_eq!(copy.overdue(), [0]);
+}
+
+/// Once nothing is left to begin, the slowest uploads have a second try, if there is room
+/// for it and time.
+#[tokio::test(start_paused = true)]
+async fn the_last_slow_uploads_have_a_second_try() {
+    let copy = |slow: u64| async move {
+        let mut copy = Fixture::new(16, 100_000 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for i in 0..16 {
+            // All in steps, as a connection takes them.
+            let speed = if i < 5 { slow + i * MIB / 10 } else { 20 * MIB };
+            copy.send(true, 64 * MIB, speed).await;
+        }
+        copy.run(1.5).await;
+        assert!(copy.last(true).is_empty(), "{:?}", copy.late());
+        copy
+    };
+    // While the others fill the path, one that is slow goes again.
+    let last = copy(2 * MIB).await;
+    last.left.store(16 * 64 * MIB, Relaxed);
+    last.run(1.0).await;
+    assert!(last.late().is_empty(), "{:?}", last.late());
+    // Now they leave room, for a few at a time.
+    let mut last = copy(2 * MIB).await;
+    last.requests.truncate(5);
+    last.left.store(5 * 64 * MIB, Relaxed);
+    last.run(1.0).await;
+    assert_eq!(last.last(true), [0, 1, 2]);
+    // One is done, and the next has its turn.
+    last.requests.remove(1);
+    last.left.store(4 * 64 * MIB, Relaxed);
+    last.run(1.0).await;
+    assert_eq!(last.last(true), [0, 1, 2]);
+
+    // These need only two more seconds. A second try would not be much faster.
+    let mut last = copy(18 * MIB).await;
+    last.requests.truncate(1);
+    last.requests[0].attempt.moved(28 << 20);
+    last.left.store(64 * MIB, Relaxed);
+    last.run(0.4).await;
+    assert!(last.last(true).is_empty(), "{:?}", last.late());
+}
+
+/// A connection that comes up to speed, or gets faster once the others are done, needs no
+/// second try. One that stays slow does.
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_gains_speed_has_no_second_try() {
+    for (speeds, late) in [([1, 200], vec![]), ([1, 1], vec![0])] {
+        let mut copy = Fixture::new(16, 100_000 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for i in 0..16 {
+            let speed = if i == 0 { speeds[0] } else { 20 };
+            copy.send(true, 64 * MIB, speed * MIB).await;
+        }
+        copy.run(3.0).await;
+        copy.requests.truncate(1);
+        copy.left.store(64 * MIB, Relaxed);
+        copy.requests[0].speed = speeds[1] * MIB;
+        // At its speed until now, the rest would take a minute.
+        copy.run(0.25).await;
+        assert_eq!(copy.last(true), late, "{speeds:?}");
+    }
+    let mut copy = Fixture::new(16, 100_000 * MIB);
+    copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+    for _ in 0..16 {
+        copy.send(true, 64 * MIB, 20 * MIB).await;
+    }
+    copy.run(3.0).await;
+    copy.requests.truncate(1);
+    copy.left.store(2 * 64 * MIB, Relaxed);
+    // A new one doubles its speed in each round trip.
+    copy.send(true, 64 * MIB, MIB / 4).await;
+    copy.requests.remove(0);
+    copy.left.store(64 * MIB, Relaxed);
+    for _ in 0..8 {
+        copy.run(0.02).await;
+        copy.requests[0].speed *= 2;
+        assert!(copy.last(true).is_empty(), "{:?}", copy.late());
+    }
+}
+
+/// An upload that is too large for a second try is not kept from going again by looking
+/// for one, nor does it keep a smaller one from having it.
+#[tokio::test(start_paused = true)]
+async fn one_that_is_too_large_for_a_second_try_stands_in_nobodys_way() {
+    let mut copy = Fixture::new(16, 100_000 * MIB);
+    for i in 0..16 {
+        let (size, speed) = match i {
+            0 => (64, 5),
+            1 => (16, 2),
+            _ => (64, 40),
+        };
+        copy.send(true, size * MIB, speed * MIB).await;
+    }
+    copy.run(0.4).await;
+    copy.requests.truncate(2);
+    copy.left.store(80 * MIB, Relaxed);
+    copy.budget.state.lock().unwrap().overdue.done = 8 * 40 * MIB;
+    copy.run(3.0).await;
+    assert_eq!((copy.late(), copy.overdue()), (vec![1], vec![0]));
+}
+
+/// Uploads that only wait for their answers leave the path to the others. Once one of them
+/// has its answer and leaves its slot, a second try starts at once.
+#[tokio::test(start_paused = true)]
+async fn the_last_slow_upload_does_not_wait_until_the_others_are_answered() {
+    for limit in [17, 16] {
+        let mut copy = Fixture::new(limit, 100_000 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for _ in 0..15 {
+            copy.send(true, 64 * MIB, 25 * MIB).await;
+        }
+        copy.run(2.3).await;
+        copy.send(true, 64 * MIB, MIB).await;
+        copy.run(0.1).await;
+        assert!(copy.last(true).is_empty(), "{:?}", copy.late());
+        for request in &mut copy.requests[..15] {
+            let moved = request.attempt.0.as_ref().unwrap().moving.progress().bytes;
+            request.attempt.moved((64 * MIB - moved) as usize);
+            request.speed = 0;
+        }
+        copy.left.store(16 * 64 * MIB, Relaxed);
+        copy.run(0.6).await;
+        let late = if limit > 16 { vec![15] } else { vec![] };
+        assert_eq!(copy.last(true), late);
+        copy.requests.remove(0);
+        copy.left.store(15 * 64 * MIB, Relaxed);
+        copy.run(0.05).await;
+        assert_eq!(copy.last(true), [14]);
+    }
+}
+
+/// One of both tries of an upload is in vain.
+#[tokio::test(start_paused = true)]
+async fn second_tries_count_as_sent_in_vain() {
+    for (done, expected) in [(8 * 64 * MIB - 1, &[][..]), (8 * 64 * MIB, &[0])] {
+        let mut copy = Fixture::new(16, 16 * 64 * MIB);
+        for i in 0..16 {
+            let speed = if i < 2 { (i + 1) * MIB } else { 20 * MIB };
+            copy.send(true, 64 * MIB, speed).await;
+        }
+        copy.run(2.0).await;
+        copy.requests.truncate(2);
+        copy.left.store(2 * 64 * MIB, Relaxed);
+        copy.budget.state.lock().unwrap().overdue.done = done;
+        copy.run(2.0).await;
+        assert_eq!(copy.last(true), expected);
+    }
+}
+
+/// The service gets the whole body of an upload from one of its two tries. That is the one
+/// that sends its last piece first.
+#[tokio::test(start_paused = true)]
+async fn one_of_two_tries_sends_all() {
+    use http_body::Body;
+    type Bodies = Vec<Pin<Box<SdkBody>>>;
+    let copy = Fixture::new(4, 1000 * MIB);
+    let permit = copy.budget.acquire().await;
+    // Four pieces for each.
+    let body = |report: Report| {
+        let pieces = futures_util::stream::iter((0..4).map(|_| {
+            let piece = bytes::Bytes::from(vec![0; 2 << 20]);
+            Ok::<_, std::io::Error>(http_body::Frame::data(piece))
+        }));
+        let body = SdkBody::from_body_1_x(http_body_util::StreamBody::new(pieces));
+        Box::pin(report.on(ByteStream::new(body)).into_inner())
+    };
+    let sends = |bodies: &mut Bodies, which: usize| {
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        matches!(
+            bodies[which].as_mut().poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        )
+    };
+    for winner in [0, 1] {
+        let attempt = permit.attempt(true, 8 * MIB, 0);
+        let moving = attempt.0.as_ref().unwrap().moving.clone();
+        moving.progress().second_try = true;
+        let mut bodies = vec![body(attempt.report()), body(attempt.report_second())];
+        for _ in 0..3 {
+            assert!(sends(&mut bodies, 0) && sends(&mut bodies, 1));
+        }
+        assert!(sends(&mut bodies, winner));
+        assert!(!sends(&mut bodies, 1 - winner));
+        assert_eq!(attempt.is_overdue(), winner == 1);
+        assert_eq!(attempt.goes_alone(), winner == 0);
+        assert!(!attempt.is_cut());
+    }
+    // A connection can still send what is left of a try that has ended.
+    let attempt = permit.attempt(true, 8 * MIB, 0);
+    let mut bodies = vec![body(attempt.report()), body(attempt.report_second())];
+    for _ in 0..3 {
+        assert!(sends(&mut bodies, 1));
+    }
+    assert!(attempt.goes_alone());
+    assert!(!sends(&mut bodies, 1) && sends(&mut bodies, 0));
+}
+
+/// How the first try of an upload ends counts, unless the second one has sent all.
+#[tokio::test(start_paused = true)]
+async fn the_second_try_counts_once_it_has_sent_all() {
+    type Sent = Result<&'static str, SdkError<(), &'static str>>;
+    fn fails(answer: &'static str) -> Sent {
+        Err(SdkError::service_error((), answer))
+    }
+    // Each ends after so many seconds, and the second one may have sent all before.
+    let upload = |first: (u64, Sent), second: (u64, Sent), all: bool| async move {
+        let copy = Fixture::new(4, 1000 * MIB);
+        let permit = copy.budget.acquire().await;
+        let tries = std::cell::RefCell::new(VecDeque::from([first, second]));
+        let active = || {
+            let state = copy.budget.state.lock().unwrap();
+            state.active + state.refused
+        };
+        let result = permit.upload(8 * MIB, None, |report| {
+            let (seconds, result) = tries.borrow_mut().pop_front().unwrap();
+            let tries = &tries;
+            async move {
+                let moving = report.moving.clone().unwrap();
+                assert_eq!(is_second_try(), tries.borrow().is_empty());
+                if !is_second_try() {
+                    moving.late.notify_one();
+                } else if all {
+                    moving.progress().again = true;
+                    moving.overdue.notify_one();
+                }
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                if is_second_try() {
+                    // It has a slot, and what the service answers is its own.
+                    let refused = result.is_err().then_some(503);
+                    assert_eq!(active(), 2);
+                    super::super::attempted(refused.or(Some(200)), Duration::ZERO);
+                }
+                Ok(result)
+            }
+        });
+        let result = result.await.unwrap();
+        assert_eq!(active(), 1);
+        assert!(!permit.turn.refused());
+        result.map_err(|error| *error.raw_response().unwrap())
+    };
+    assert_eq!(
+        upload((1, Ok("first")), (2, Ok("second")), false).await,
+        Ok("first")
+    );
+    assert_eq!(
+        upload((1, fails("first")), (2, Ok("second")), false).await,
+        Err("first")
+    );
+    assert_eq!(
+        upload((2, Ok("first")), (1, fails("second")), false).await,
+        Ok("first")
+    );
+    // The first one is cut.
+    assert_eq!(
+        upload((1, fails("cut")), (2, Ok("second")), true).await,
+        Ok("second")
+    );
+    assert_eq!(
+        upload((2, fails("cut")), (1, Ok("second")), true).await,
+        Ok("second")
+    );
+    assert_eq!(
+        upload((2, fails("cut")), (1, fails("second")), true).await,
+        Err("second")
+    );
 }
 
 /// Small files that take most slots are not followed. How fast they are done
@@ -566,17 +861,18 @@ async fn a_slow_part_does_not_start_over_again_and_again() {
     }
     let started = Instant::now();
     copy.run(0.5).await;
-    copy.requests.truncate(1);
-    copy.left.store(64 * MIB, Relaxed);
-    let last = copy.requests.pop().unwrap();
+    copy.left.store(17 * 64 * MIB, Relaxed);
+    let last = copy.requests.swap_remove(0);
     let (mut attempt, mut moved, mut again) = (last.attempt, 3 * MIB / 2, 0);
     while moved < 64 * MIB {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        copy.run(0.01).await;
         attempt.moved((3 * MIB / 100) as usize);
         moved += 3 * MIB / 100;
         if attempt.is_overdue() {
             (again, moved) = (again + 1, 0);
             drop(attempt);
+            // It waits for one of the others.
+            copy.requests.pop();
             last.permit.go_again().await;
             attempt = last.permit.attempt(true, 64 * MIB, 0);
         }
@@ -795,7 +1091,7 @@ async fn last(upload: bool, answer: f64) -> Fixture {
 /// The last request of a copy crawls, while the connections of the others have
 /// nothing to do. It does not take long to see that it had better go on there,
 /// unless no slot is free or the copy has more to do. An upload would have to
-/// start over.
+/// start over, and has a second try instead.
 #[tokio::test(start_paused = true)]
 async fn the_last_slow_download_moves_to_an_idle_connection() {
     for (upload, limit, left, overdue) in [
@@ -1027,9 +1323,19 @@ async fn copy(parts: usize, upload: bool, follow: bool) -> (f64, usize) {
             let starved = (seed.get() >> 24).is_multiple_of(8);
             tokio::time::sleep(Duration::from_millis(40)).await;
             sharing.fetch_add(usize::from(!starved), Relaxed);
-            let mut moved = 0;
+            let (mut moved, mut second) = (0, None);
             while done + moved < PART && !attempt.is_overdue() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
+                if attempt.is_late() {
+                    // Its second try connects, and then has the path nearly to itself.
+                    let late = second.get_or_insert_with(|| {
+                        sent.fetch_add(1, Relaxed);
+                        Instant::now()
+                    });
+                    if late.elapsed() > Duration::from_millis(60) {
+                        break;
+                    }
+                }
                 let speed = if starved {
                     MIB
                 } else {

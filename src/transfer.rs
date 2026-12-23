@@ -819,6 +819,11 @@ pub struct Opts {
     /// The devices of a move's sources on which another inode number is another
     /// file (`fsops::kind_numbers_files`).
     pub numbered_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
+    /// Those on which it can be the same file: memory cards (`fs_caps::kind_is_card`).
+    pub cards: std::sync::OnceLock<std::collections::HashSet<u64>>,
+    /// The device of a move's destination, if that keeps its inode numbers. It
+    /// cannot be such a card then, even if a server gives it the same number.
+    pub numbered_destination: std::sync::OnceLock<u64>,
     /// For a move between local paths, the devices of its ends that show what
     /// they hold with no other device number, wherever they are mounted.
     pub local_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
@@ -827,6 +832,16 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// The bytes one request writes, given the configured size: a restricted
+    /// receiver takes only whole units (`FsOps::require_whole_unit_writes`).
+    fn write_size(&self, configured: u64) -> u64 {
+        if self.restricted_receiver {
+            crate::proto::whole_units(configured)
+        } else {
+            configured
+        }
+    }
+
     /// Only ordinary pulls use the source control connection exclusively for
     /// scans between their roots.
     fn can_queue_scans(&self) -> bool {
@@ -1141,13 +1156,17 @@ impl Opts {
     /// gets another link or loses one. It misses a directory that stands in for
     /// the file's own, since renaming that changes nothing about the files in
     /// it. And it misses more on filesystems that have no such numbers and times
-    /// of their own, such as SSHFS.
+    /// of their own, such as SSHFS. exFAT has neither: a file there that Linux
+    /// numbers anew gets its modification time for its change time as well.
     fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
         let (dev, ino, changed, changed_nsec) = before.identity();
         let another = |now: &Entry| {
             let same_number = (now.dev, now.ino) == (dev, ino);
             let relinked = same_number && now.nlink != before.nlink();
-            let renamed = (now.ctime, now.ctime_nsec) != (changed, changed_nsec) && !relinked;
+            let changed_now = (now.ctime, now.ctime_nsec);
+            let renumbered = !same_number && now.dev == dev && self.is_card(dev);
+            let made_up = renumbered && changed_now == (now.mtime, now.mtime_nsec);
+            let renamed = changed_now != (changed, changed_nsec) && !relinked && !made_up;
             renamed || (!same_number && self.numbers_files(dev))
         };
         source_changed(before, now) || (self.moving && now.is_some_and(another))
@@ -1157,6 +1176,14 @@ impl Opts {
     /// a FAT memory card, a file that is not in use can get a new one.
     fn numbers_files(&self, device: u64) -> bool {
         self.numbered_devices
+            .get()
+            .is_some_and(|devices| devices.contains(&device))
+    }
+
+    /// Whether `device` is a FAT or exFAT card, where a file can get another inode
+    /// number.
+    fn is_card(&self, device: u64) -> bool {
+        self.cards
             .get()
             .is_some_and(|devices| devices.contains(&device))
     }
@@ -3596,7 +3623,6 @@ fn run_transfer(
     if args.native.interface == Interface::NativeCp {
         crate::destination::prepare(&mut args)?;
     }
-    let block = args.block_size;
     args.transfer
         .tuning_options
         .unwrap_or_default()
@@ -3825,6 +3851,15 @@ fn run_transfer(
         );
     }
 
+    // An approval or grant names whole units, as a restricted receiver takes
+    // (`proto::MIN_HASH_BLOCK_BYTES`).
+    let restricted = args.receiver.restricted_grant.is_some()
+        || matches!(&src_ep, Endpoint::Remote(spec) if spec.restricted_grant.is_some());
+    let block = if restricted {
+        crate::proto::whole_units(args.block_size)
+    } else {
+        args.block_size
+    };
     let mut opts = Opts {
         hashed_ahead: Default::default(),
         source_base: args
@@ -3943,6 +3978,8 @@ fn run_transfer(
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
+        cards: Default::default(),
+        numbered_destination: Default::default(),
         local_devices: Default::default(),
         doubtful: Default::default(),
     };
@@ -3975,10 +4012,10 @@ fn run_transfer(
     if opts.benchmark.is_some() {
         crate::output::diagnostic!(
             "syq: tuning before transport selection: request-size={} bytes (ordinary ceiling, after logical pacing), adaptive-ordinary-requests={}, streaming-block-size={} bytes, pipeline-depth={}, hash-block-size={} bytes, copy-path={}, transfer-strategy={} (block reuse {}), batch-files={}, batch-bytes={}, split-min-size={}",
-            opts.tuning.request_size(block, bwlimit.as_deref()),
+            opts.write_size(opts.tuning.request_size(block, bwlimit.as_deref())),
             opts.adaptive_ranges(),
-            opts.tuning.streaming_request_size(block, bwlimit.as_deref()),
-            opts.tuning.pipeline_label(opts.same_host, opts.tuning.request_size(block, bwlimit.as_deref())), block,
+            opts.write_size(opts.tuning.streaming_request_size(block, bwlimit.as_deref())),
+            opts.tuning.pipeline_label(opts.same_host, opts.write_size(opts.tuning.request_size(block, bwlimit.as_deref()))), block,
             opts.tuning.copy_path.unwrap_or_default(),
             opts.transfer_strategy.as_str(),
             if opts.transfer_strategy.reuse_destination_blocks(opts.same_host) { "on" } else { "off" },
@@ -4516,8 +4553,8 @@ fn run_transfer(
                     if transport_paced && id == 0 && opts.verbose > 0 {
                         crate::output::diagnostic!(
                             "syq: Sender bandwidth cap counts compressed transport bytes: request-size={}, streaming-block-size={}; normal batching applies",
-                            opts.tuning.request_size(opts.block, None),
-                            opts.tuning.streaming_request_size(opts.block, None),
+                            opts.write_size(opts.tuning.request_size(opts.block, None)),
+                            opts.write_size(opts.tuning.streaming_request_size(opts.block, None)),
                         );
                     }
                     // A worker sharing the login can move to its own
@@ -4868,14 +4905,20 @@ fn run_transfer(
                 .all(|root| root.filesystem.as_ref() == Some(first))
         });
     if opts.moving {
-        let filesystems = registered_sources
-            .iter()
-            .filter_map(|root| root.filesystem.as_ref());
-        let numbered = filesystems
-            .filter(|filesystem| crate::fsops::kind_numbers_files(&filesystem.kind))
-            .map(|filesystem| filesystem.device);
+        let devices = |of_kind: fn(&str) -> bool| {
+            let filesystems = registered_sources
+                .iter()
+                .filter_map(|root| root.filesystem.as_ref());
+            let devices = filesystems
+                .filter(|filesystem| of_kind(&filesystem.kind))
+                .map(|filesystem| filesystem.device);
+            devices.collect()
+        };
         opts.numbered_devices
-            .set(numbered.collect())
+            .set(devices(crate::fsops::kind_numbers_files))
+            .expect("source devices set once");
+        opts.cards
+            .set(devices(syq_rooted::fs_caps::kind_is_card))
             .expect("source devices set once");
     }
     source_roots
@@ -5716,6 +5759,10 @@ fn run_transfer(
     let destination_filesystem = initial_destination_filesystem
         .as_ref()
         .and_then(|info| info.filesystem.clone());
+    let numbers = |it: &&FilesystemHint| crate::fsops::kind_numbers_files(&it.kind);
+    if let Some(filesystem) = destination_filesystem.as_ref().filter(numbers) {
+        let _ = opts.numbered_destination.set(filesystem.device);
+    }
     if opts.moving && opts.same_host {
         let sources = source_roots.get().into_iter().flatten();
         let filesystems = sources
