@@ -3273,7 +3273,7 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
 fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    write(&t.path("src/file"), &prng(100 << 10, 5));
+    write(&t.path("src/file"), &prng(160 << 10, 5));
     let copy = |name: &str| {
         let out = compat_command()
             .arg("-e")

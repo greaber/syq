@@ -1128,7 +1128,7 @@ fn held_connections_wait_for_a_small_plan_and_open_for_a_larger_one() {
 
     // A small plan keeps its worker waiting until the control is lent.
     let small = Arc::new(Sched::new(64, 128));
-    small.hold_early_connections(long, 2, 100);
+    small.hold_early_connections(long, 2, (100, 40));
     let rx = waiter(&small);
     small.anticipate_file_work(2, 100);
     small.push_file(test_job(b"one", 50));
@@ -1155,16 +1155,30 @@ fn held_connections_wait_for_a_small_plan_and_open_for_a_larger_one() {
     ];
     for grow in outgrow {
         let sched = Arc::new(Sched::new(64, 128));
-        sched.hold_early_connections(long, 2, 100);
+        sched.hold_early_connections(long, 2, (100, 40));
         let rx = waiter(&sched);
         grow(&sched);
         assert!(rx.recv_timeout(soon).unwrap());
         assert!(!sched.plan_fits_control());
     }
 
+    // There is less room as soon as one of the files replaces another.
+    for (first, second, fits) in [(20, 20, true), (20, 21, false), (41, 1, false)] {
+        let sched = Arc::new(Sched::new(64, 128));
+        sched.hold_early_connections(long, 2, (100, 40));
+        let rx = waiter(&sched);
+        sched.push_file(test_job(b"new", first));
+        let mut job = test_job(b"replacing", second);
+        job.dst_entry = Some(job.entry.to_entry());
+        sched.push_file(job);
+        assert_eq!(rx.recv_timeout(short).is_err(), fits, "{first} {second}");
+        assert_eq!(sched.plan_fits_control(), fits, "{first} {second}");
+        sched.scan_done();
+    }
+
     // So does planning that takes longer than the workers wait.
     let slow = Arc::new(Sched::new(64, 128));
-    slow.hold_early_connections(Duration::from_millis(1), 2, 100);
+    slow.hold_early_connections(Duration::from_millis(1), 2, (100, 40));
     let rx = waiter(&slow);
     slow.push_file(test_job(b"one", 50));
     assert!(rx.recv_timeout(soon).unwrap());
@@ -1173,7 +1187,7 @@ fn held_connections_wait_for_a_small_plan_and_open_for_a_larger_one() {
     // Nothing is held back unless asked for, nor once the copy has failed.
     assert!(!Sched::new(64, 128).plan_fits_control());
     let failed = Arc::new(Sched::new(64, 128));
-    failed.hold_early_connections(long, 2, 100);
+    failed.hold_early_connections(long, 2, (100, 40));
     let rx = waiter(&failed);
     failed.push_file(test_job(b"one", 50));
     failed.abort();

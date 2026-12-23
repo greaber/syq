@@ -268,13 +268,15 @@ const CONTROL_COPY_REPLACEMENTS: usize = 2 * tune::START_SSH;
 /// Measured at 60 ms, that was at about 512 KiB sent over the shared login, and
 /// more than that received over it. Over TCP or UDP, where each worker has a
 /// stream of its own, 128 KiB sent took from one to three round trips less this
-/// way at 1 and 5 ms, and as many from 20 to 200 ms, and 256 KiB one more. One
-/// worker receives new files this small in one batch even over TCP, whose new
-/// stream only delays them: from 0.3 to 120 ms, 256 KiB came sooner over the
-/// login, and 512 KiB sometimes later. So did an update of 256 KiB, which over
-/// TCP starts up to sixteen workers.
-fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
+/// way at 1 and 5 ms, and as many from 20 to 200 ms, and 256 KiB one more. Where
+/// files are replaced, several workers save more time if the storage is slow.
+/// One worker receives new files this small in one batch even over TCP, whose
+/// new stream only delays them: from 0.3 to 120 ms, 256 KiB came sooner over
+/// the login, and 512 KiB sometimes later. So did an update of 256 KiB, which
+/// over TCP starts up to sixteen workers.
+fn control_copy_bytes(download: bool, tcp: bool, replaces: bool) -> u64 {
     match (tcp, download) {
+        (true, false) if replaces => 32 << 10,
         (true, false) => 128 << 10,
         (true, true) | (false, false) => SMALL_UPDATE_BYTES / 2,
         (false, true) => SMALL_UPDATE_BYTES,
@@ -283,15 +285,21 @@ fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
 
 /// Whether one worker on the control connection suits these jobs, each small
 /// enough for a batch (`batch_limit`).
-fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, bytes: u64) -> bool {
+fn suits_control_copy(
+    jobs: &crate::sched::Jobs,
+    batch_limit: u64,
+    download: bool,
+    tcp: bool,
+) -> bool {
     // Look at each only where there are few.
-    jobs.len() <= CONTROL_COPY_FILES
-        && jobs.planned_size().1 <= bytes
+    if jobs.len() > CONTROL_COPY_FILES {
+        return false;
+    }
+    let replaced = (0..jobs.len()).filter(|&idx| jobs.destination(idx).is_some());
+    let replaced = replaced.count();
+    replaced <= CONTROL_COPY_REPLACEMENTS
+        && jobs.planned_size().1 <= control_copy_bytes(download, tcp, replaced > 0)
         && (0..jobs.len()).all(|idx| jobs[idx].entry.size <= batch_limit)
-        && (0..jobs.len())
-            .filter(|&idx| jobs.destination(idx).is_some())
-            .count()
-            <= CONTROL_COPY_REPLACEMENTS
 }
 
 /// Whether a source's filesystem may be a network one, where each file takes a
@@ -321,7 +329,8 @@ struct LentControl {
     /// The request for the final metadata of the directories, which the worker
     /// may send right behind its last files.
     closing: Mutex<Option<Request>>,
-    /// The reply to it, and how many requests had been sent by then.
+    /// The reply to it, if the receiver applied it, and how many requests had
+    /// been sent by then.
     closed: Mutex<Option<(u64, Response)>>,
 }
 
@@ -4894,7 +4903,7 @@ fn run_transfer(
                     && early_contents::finds_nothing(&args, &srcs[0], dst))
                 .then(|| {
                     // Larger files are not copied in a batch.
-                    let bytes = control_copy_bytes(true, tcp_ports.is_some())
+                    let bytes = control_copy_bytes(true, tcp_ports.is_some(), false)
                         .min(fast_file_size_limit(&opts, None));
                     (bytes as u32, opts.listed_contents.clone())
                 });
@@ -6581,7 +6590,10 @@ fn run_transfer(
             // starting a session's processes takes more.
             2 * round_trip.unwrap_or_default() + std::time::Duration::from_millis(10),
             CONTROL_COPY_FILES,
-            control_copy_bytes(opts.src_remote, uses_tcp()),
+            (
+                control_copy_bytes(opts.src_remote, uses_tcp(), false),
+                control_copy_bytes(opts.src_remote, uses_tcp(), true),
+            ),
         );
     }
     let workers_started = std::cell::Cell::new(false);
@@ -6721,7 +6733,7 @@ fn run_transfer(
                 .bytes_total
                 .load(Relaxed)
                 .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
-            planned > control_copy_bytes(opts.src_remote, true) || sched.outgrew_control()
+            planned > control_copy_bytes(opts.src_remote, true, false) || sched.outgrew_control()
         };
         if small_before_route
             && transport_setup.get().is_none()
@@ -7133,11 +7145,8 @@ fn run_transfer(
         scan_err.is_some() || st.collision || {
             let jobs = sched.jobs.lock().unwrap();
             jobs.is_empty()
-                || (suits_control_copy(
-                    &jobs,
-                    streaming_batch_limit,
-                    control_copy_bytes(opts.src_remote, true),
-                ) && st.can_lend_small_copy_control())
+                || (suits_control_copy(&jobs, streaming_batch_limit, opts.src_remote, true)
+                    && st.can_lend_small_copy_control())
         }
     };
     if transport_setup.get().is_none() && !(small_before_route && needs_no_route()) {
@@ -7346,7 +7355,8 @@ fn run_transfer(
                     let suits_control = suits_control_copy(
                         &jobs,
                         streaming_batch_limit,
-                        control_copy_bytes(opts.src_remote, all_remote_endpoints_use_tcp),
+                        opts.src_remote,
+                        all_remote_endpoints_use_tcp,
                     );
                     (share, suits_control, files, bytes)
                 };

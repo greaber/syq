@@ -965,16 +965,20 @@ impl Worker {
                 // that has arrived, as an in-process source's has, so that
                 // the data it holds moves on at once; otherwise wait for the
                 // reply whose request went out first.
-                if unissued.is_empty()
-                    && waiting.is_empty()
-                    && source.is_empty()
-                    && known.is_empty()
-                    && !destination.is_empty()
-                    && destination
+                if self.closes_behind_files() {
+                    // Each file is complete, or on its way to be.
+                    let unsettled = outcomes
                         .iter()
-                        .all(|(_, stage, _)| matches!(stage, Stage::Patch))
-                {
-                    self.close_behind_files()?;
+                        .filter(|outcome| !matches!(outcome, Some(Compared::Completed)))
+                        .count();
+                    let publishing: usize = destination
+                        .iter()
+                        .filter(|(_, stage, _)| matches!(stage, Stage::Patch))
+                        .map(|&(group, ..)| groups[group].published.len())
+                        .sum();
+                    if publishing > 0 && publishing == unsettled {
+                        self.close_behind_files(batch.len());
+                    }
                 }
                 let arrived = if destination.is_empty() {
                     None
@@ -1058,8 +1062,8 @@ impl Worker {
             Ok(())
         };
         let source_end = drain(&mut self.src, source, &mut groups, &mut outcomes);
-        let destination_end = drain(&mut self.dst, destination, &mut groups, &mut outcomes)
-            .and_then(|()| self.take_closing_reply());
+        let destination_end = drain(&mut self.dst, destination, &mut groups, &mut outcomes);
+        self.take_closing_reply(destination_end.is_ok());
         // The files the drained replies kept or published are complete too.
         let settled = self.complete_settled(batch, 0..batch.len(), &mut outcomes);
         let result = result.and(source_end).and(destination_end).and(settled);

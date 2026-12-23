@@ -148,7 +148,8 @@ pub(super) struct Worker {
     /// Set if one side is the control connection, lent after planning:
     /// whether that is the source.
     pub(super) lent: Option<bool>,
-    /// The request after the last files has been sent, and its reply not read.
+    /// `close_behind_files` has sent its request, whose reply is still to be
+    /// read.
     pub(super) closing: bool,
     /// That login failed: the worker ends its shared sessions and logs in
     /// again through the worker loop, as every later connection does.
@@ -1405,11 +1406,12 @@ impl Worker {
             Vec<Option<std::result::Result<SmallBlock, WireError>>>,
         )>::new();
         let mut writes = std::collections::VecDeque::<(Vec<usize>, std::time::Instant)>::new();
+        let mut files_sent = 0;
         let result = (|| -> Result<()> {
             'issuing: loop {
                 // A retired worker finishes its issued groups, but leaves the
                 // unread suffix available to peers instead of refilling the pipe.
-                while reads.len() < read_window && !self.closing {
+                while reads.len() < read_window {
                     let mut started = std::time::Instant::now();
                     if adaptive {
                         // Apply acknowledgments already queued by the reader
@@ -1495,7 +1497,6 @@ impl Worker {
                     // Old writes can prevent refill before this window is full.
                     // Retire their replies and retry with the updated estimate.
                     if let Some(write) = writes.pop_front() {
-                        self.close_behind_files()?;
                         if !self.receive_small_batch(write, jobs, results, early.as_ref())? {
                             break;
                         }
@@ -1604,7 +1605,11 @@ impl Worker {
                         scope.mark_next_initial();
                     }
                     self.dst.send(Request::PutSmallBatch(puts))?;
+                    files_sent += sent.len();
                     writes.push_back((sent, started));
+                    if files_sent == jobs.len() && self.closes_behind_files() {
+                        self.close_behind_files(files_sent);
+                    }
                 }
                 if writes.len() >= write_window
                     && !self.receive_small_batch(
@@ -1641,37 +1646,43 @@ impl Worker {
             }
             Ok(())
         })();
-        let closed = self.take_closing_reply();
-        result.and(source_end).and(destination_end).and(closed)
+        drop(early);
+        self.take_closing_reply(destination_end.is_ok());
+        result.and(source_end).and(destination_end)
     }
 
-    /// Send the final metadata of the directories, if all files have been sent
-    /// and only their replies are missing. The caller sends nothing else until
+    /// Whether this worker may still have to `close_behind_files`.
+    pub(super) fn closes_behind_files(&self) -> bool {
+        self.lent == Some(false) && !self.closing
+    }
+
+    /// Send the final metadata of the directories, if the `last` files that this
+    /// worker has are all that is left. It has sent them all, and only the
+    /// replies are missing. The caller sends nothing else until
     /// `take_closing_reply`.
-    pub(super) fn close_behind_files(&mut self) -> Result<()> {
-        if self.lent != Some(false) || self.closing || !self.sched.all_handed_out() {
-            return Ok(());
+    pub(super) fn close_behind_files(&mut self, last: usize) {
+        if !self.sched.has_only(last) {
+            return;
         }
         let lent = self.opts.ssh_channels.worker_control(self.id);
-        let Some(request) = lent.and_then(|lent| lent.closing.lock().unwrap().take()) else {
-            return Ok(());
-        };
-        self.dst.send(request)?;
-        self.closing = true;
-        Ok(())
+        let request = lent.and_then(|lent| lent.closing.lock().unwrap().take());
+        // The replies to the files say if the connection is lost.
+        self.closing = request.is_some_and(|request| self.dst.send(request).is_ok());
     }
 
-    /// Its reply is the next one, as those to the files have been read.
-    pub(super) fn take_closing_reply(&mut self) -> Result<()> {
-        if !std::mem::take(&mut self.closing) {
-            return Ok(());
+    /// If the replies to the files have all been read, take the one to
+    /// `close_behind_files`. Without it, the planner sends its own request, and
+    /// finds out if the connection is lost.
+    pub(super) fn take_closing_reply(&mut self, is_next: bool) {
+        if !std::mem::take(&mut self.closing) || !is_next {
+            return;
         }
-        let response = self.dst.recv()?;
         let lent = self.opts.ssh_channels.worker_control(self.id);
-        if let (Some(lent), Some(sent)) = (lent, self.dst.requests_sent()) {
-            *lent.closed.lock().unwrap() = Some((sent, response));
+        let response = self.dst.recv().ok();
+        let applied = response.filter(|response| !matches!(response, Response::NotApplied));
+        if let Some(lent) = lent {
+            *lent.closed.lock().unwrap() = self.dst.requests_sent().zip(applied);
         }
-        Ok(())
     }
 
     pub(super) fn minimum_download_buffers(&self) -> bool {

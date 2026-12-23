@@ -19,14 +19,17 @@ pub(crate) struct BatchReceipts {
 struct Active {
     progress: Arc<Progress>,
     next_initial: bool,
+    /// The request after the last batch has been sent.
+    closed: bool,
     pending: VecDeque<(Vec<u64>, bool)>,
     received: VecDeque<(u64, u64, Instant)>,
 }
 
 /// The caller enters with no outstanding destination requests, other than
 /// ones whose reply is a plain `Ok`, and issues only PutSmallBatch until this
-/// scope ends, or one `Apply` after the last of these. Dropping it retracts receipts the
-/// worker never consumed; consumed receipts keep the usual file retry rules.
+/// scope ends, and one ApplyAfterFiles after the last of these. Dropping it
+/// retracts receipts the worker never consumed; consumed receipts keep the
+/// usual file retry rules.
 /// After a failed drain the connection must be discarded, as for other RPCs.
 pub(crate) struct BatchProgress(Arc<BatchReceipts>);
 impl BatchReceipts {
@@ -36,6 +39,7 @@ impl BatchReceipts {
         *active = Some(Active {
             progress,
             next_initial: false,
+            closed: false,
             pending: VecDeque::new(),
             received: VecDeque::new(),
         });
@@ -49,8 +53,10 @@ impl BatchReceipts {
         }
         let mut active = self.active.lock().unwrap();
         if let Some(active) = active.as_mut() {
+            anyhow::ensure!(!active.closed, "a request follows the last batch write");
             // Its reply comes when none is pending.
-            if matches!(request, Request::Apply { .. }) {
+            if matches!(request, Request::ApplyAfterFiles { .. }) {
+                active.closed = true;
                 return Ok(());
             }
             let Request::PutSmallBatch(puts) = request else {
@@ -193,6 +199,22 @@ pub(super) fn test_request(sizes: &[usize]) -> Request {
 mod tests {
     use super::*;
     use crate::tune::Meter;
+
+    /// Its reply is none of a batch, whichever comes first.
+    #[test]
+    fn nothing_follows_the_request_after_the_last_batch() {
+        let receipts = Arc::new(BatchReceipts::default());
+        let scope = receipts.begin(Progress::new(false, false, None)).unwrap();
+        receipts.request(&test_request(&[3])).unwrap();
+        let last = Request::ApplyAfterFiles { ops: Vec::new() };
+        receipts.request(&last).unwrap();
+        for request in [test_request(&[1]), last] {
+            assert!(receipts.request(&request).is_err());
+        }
+        receipts.response(&Response::Applied(vec![Ok(crate::proto::Applied::Done)]));
+        receipts.response(&Response::Applied(Vec::new()));
+        assert_eq!(scope.received_count(), 1);
+    }
 
     #[test]
     fn initial_credit_and_marker_arrive_together_before_consumption() {

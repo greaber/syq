@@ -1013,32 +1013,33 @@ impl Planner<'_> {
         true
     }
 
-    /// The final metadata of the directories, if the receiver can be asked for
-    /// it before it is known that all files have been published. That saves a
-    /// round trip. If anything else is sent after that, it is applied again
-    /// (`apply_deferred`).
-    fn metadata_behind_files(&mut self) -> Option<Request> {
+    /// The final metadata of the directories, if one request holds it. Sent
+    /// right behind the last files, it saves a round trip: the receiver knows
+    /// whether it has written all files. Nothing else should be sent after
+    /// that, but if it is, `apply_deferred` applies the metadata again.
+    fn metadata_behind_files(&self) -> Option<Request> {
         // Tests wait for the request that comes after the files.
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_DIRECTORY_METADATA_READY_FILE").is_some() {
             return None;
         }
-        // Pruning changes directories once the files are there.
-        if self.opts.delete || self.deferred.is_empty() {
+        // Pruning changes directories once the files are there, and a root that
+        // has to be looked at again is (`assert_mutation_root`).
+        if self.opts.delete
+            || self.deferred.is_empty()
+            || self.deferred.len() > directories_per_request()
+            || !(self.mutation_root_condition == TargetCondition::Any || self.root_is_held)
+        {
             return None;
         }
-        // Should a file have to be sent again, its directory has to allow it.
-        let open = |(_, meta, flags, ..): &DirectoryMetadata| {
-            flags & (flags::MODE | flags::RECEIVER_MODE) == 0 || meta.mode & 0o700 == 0o700
-        };
-        let metadata = final_metadata(self.deferred.clone());
+        let mut metadata = one_change_each(self.deferred.clone());
+        metadata.retain(|(_, _, flags, _, _)| *flags != 0);
         let (batch, ops) = DirectoryMetadataRequests::new(&metadata).next()?;
-        (batch.len() == metadata.len() && metadata.iter().all(open))
-            .then_some(Request::Apply { ops })
+        (batch.len() == metadata.len()).then_some(Request::ApplyAfterFiles { ops })
     }
 
-    /// The reply to `metadata_behind_files`, if that was sent and nothing after
-    /// it.
+    /// The reply to `metadata_behind_files`, if that was sent and applied, and
+    /// nothing sent after it.
     fn applied_behind_files(&self) -> Option<Response> {
         let lent = self.opts.ssh_channels.lent_control.get()?;
         let (sent, response) = lent.closed.lock().unwrap().take()?;
@@ -7612,7 +7613,7 @@ impl Planner<'_> {
         } else {
             std::mem::take(&mut self.deferred)
         };
-        d = final_metadata(d);
+        d = one_change_each(d);
         // Without -p the receiver restores the modes of the directories it
         // widened itself.
         let restoration_flags = if self.opts.perms {
@@ -8085,10 +8086,11 @@ pub(super) fn metadata_requests(ops: Vec<Op>) -> Vec<Vec<Op>> {
         .collect()
 }
 
-/// One change for each directory. Several sources can give one directory
-/// metadata, in source order. The receiver applies a batch in parallel, so each
-/// directory gets one change that leaves it as applying them in turn would.
-fn final_metadata(mut metadata: Vec<DirectoryMetadata>) -> Vec<DirectoryMetadata> {
+/// The final metadata as one change for each directory. Several sources can give
+/// one directory metadata, in source order. The receiver applies a batch in
+/// parallel, so each directory gets one change that leaves it as applying them
+/// in turn would.
+fn one_change_each(mut metadata: Vec<DirectoryMetadata>) -> Vec<DirectoryMetadata> {
     metadata.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
     metadata.dedup_by(|later, earlier| {
         later.0 == earlier.0 && {
@@ -8096,7 +8098,6 @@ fn final_metadata(mut metadata: Vec<DirectoryMetadata>) -> Vec<DirectoryMetadata
             true
         }
     });
-    metadata.retain(|(_, _, flags, _, _)| *flags != 0);
     metadata
 }
 
