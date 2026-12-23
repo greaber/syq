@@ -103,7 +103,8 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
             .iter()
             .all(|location| !location.is_remote());
     // A base directory that cannot be resolved is the copy's to report.
-    if let Some(local) = local.then(|| Local::new(copy)).flatten() {
+    let local = if local { Local::new(copy)? } else { None };
+    if let Some(local) = local {
         let landing = local.landing()?;
         let sources = local.find_sources()?;
         let checked = local.check_overlap(landing, &sources)?;
@@ -289,7 +290,9 @@ fn unless_exhausted<T>(found: Result<T>) -> Result<Option<T>> {
     };
     match found {
         Ok(found) => Ok(Some(found)),
-        Err(error) if exhausted(&error) => Err(error).context("check the move"),
+        Err(error) if exhausted(&error) => {
+            Err(error).context("nothing was moved, because its paths cannot be checked")
+        }
         Err(_) => Ok(None),
     }
 }
@@ -441,7 +444,7 @@ enum Landing {
 }
 
 impl<'a> Local<'a> {
-    fn new(copy: &'a Args) -> Option<Self> {
+    fn new(copy: &'a Args) -> Result<Option<Self>> {
         let source_policy = policy(copy.follows_native_source_paths());
         let destination_policy = policy(copy.follows_native_destination_paths());
         // Absolute sources ignore -C, as the copy and the removal do, so an
@@ -450,18 +453,23 @@ impl<'a> Local<'a> {
             .iter()
             .any(|source| !expand(&source.path).starts_with(b"/"));
         let base = match (&copy.native.source_root, &copy.native.source_cwd) {
-            (Some(root), _) => Some((resolve_directory(&expand(root), source_policy)?, true)),
-            (None, Some(cwd)) if relative => {
-                Some((resolve_directory(&expand(cwd), source_policy)?, false))
-            }
+            (Some(root), _) => Some((root, true)),
+            (None, Some(cwd)) if relative => Some((cwd, false)),
             _ => None,
         };
-        Some(Self {
+        let base = match base {
+            Some((path, confined)) => match resolve_directory(&expand(path), source_policy)? {
+                Some(directory) => Some((directory, confined)),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        Ok(Some(Self {
             copy,
             source_policy,
             destination_policy,
             base,
-        })
+        }))
     }
 
     fn sources(&self) -> &'a [Location] {
@@ -876,7 +884,7 @@ impl<'a> Local<'a> {
         if paths.any(|path| leaves(&expand(path))) {
             return false;
         }
-        let Some(working) = resolve_directory(b".", self.source_policy) else {
+        let Ok(Some(working)) = resolve_directory(b".", self.source_policy) else {
             return false;
         };
         let starts = std::iter::once(&working).chain(self.base.iter().map(|(base, _)| base));
@@ -923,17 +931,11 @@ impl<'a> Local<'a> {
             let label = label(path);
             if argument.copies_contents() {
                 let (directory, names) = contents?;
-                let looked = crate::fsops::look_up_scoped(&names, |name| {
-                    let name = CString::new(name.as_slice()).ok()?;
-                    let metadata =
-                        crate::rooted::metadata_at(directory.directory.as_raw_fd(), &name).ok()?;
-                    Some((name, metadata))
-                });
-                for looked in looked {
-                    let (name, metadata) = looked?;
+                for name in names {
+                    let name = CString::new(name).ok()?;
                     let child = label.join(OsStr::from_bytes(name.as_bytes()));
                     let target = name.clone();
-                    found.push((directory.clone(), name, metadata, child, target, argument));
+                    found.push((directory.clone(), name, None, child, target, argument));
                 }
                 continue;
             }
@@ -952,8 +954,12 @@ impl<'a> Local<'a> {
                 return None;
             }
             let target = CString::new(crate::cli::native_basename(path)?).ok()?;
-            found.push((parent?, name, metadata, label, target, argument));
+            found.push((parent?, name, Some(metadata), label, target, argument));
         }
+        // What `--srcs-in` directories hold, looked up together.
+        let sources = crate::fsops::look_up_scoped(&found, |(parent, name, metadata, ..)| {
+            metadata.or_else(|| crate::rooted::metadata_at(parent.directory.as_raw_fd(), name).ok())
+        });
 
         // The directory that receives the renamed entries.
         let exact = copy.native.placement == Placement::As;
@@ -1012,7 +1018,10 @@ impl<'a> Local<'a> {
             }
             _ => None,
         };
-        for (parent, source_name, source, label, target_name, argument) in found {
+        for ((parent, source_name, _, label, target_name, argument), source) in
+            found.into_iter().zip(sources)
+        {
+            let source = source?;
             let target_name = name.clone().unwrap_or(target_name);
             // Two sources with one name: the copy refuses them.
             if !names.insert(target_name.clone()) {
@@ -1246,19 +1255,13 @@ struct Plan {
     fresh: bool,
 }
 
-fn resolve_directory(path: &[u8], policy: OperatorSymlinkPolicy) -> Option<File> {
-    match OperatorResolver::resolve_process(
-        path,
-        policy,
-        OperatorFinalComponent::Directory,
-        false,
-        &mut Vec::new(),
-    )
-    .ok()?
-    {
-        PinnedPath::Directory(directory) => Some(directory.into_parts().0),
+fn resolve_directory(path: &[u8], policy: OperatorSymlinkPolicy) -> Result<Option<File>> {
+    let last = OperatorFinalComponent::Directory;
+    let found = OperatorResolver::resolve_process(path, policy, last, false, &mut Vec::new());
+    Ok(match unless_exhausted(found)? {
+        Some(PinnedPath::Directory(directory)) => Some(directory.into_parts().0),
         _ => None,
-    }
+    })
 }
 
 fn denied(error: &io::Error) -> bool {
@@ -1559,7 +1562,9 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
         // The copy resolved the path again, perhaps through a symlink that
         // has changed.
         let here = |directory: &File| crate::rooted::metadata_at(directory.as_raw_fd(), c".");
-        let now = resolve_directory(&plan.container, plan.policy);
+        let now = resolve_directory(&plan.container, plan.policy)
+            .ok()
+            .flatten();
         if !now.is_some_and(|now| {
             matches!((here(&now), here(&directory)), (Ok(now), Ok(then)) if id(now) == id(then))
         }) {
