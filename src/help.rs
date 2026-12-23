@@ -191,10 +191,10 @@ Local moves need --into or --as. Preview with -nv.
   syq mv report.txt --as final.txt        → final.txt
   syq mv project --to nas --into backup
 
-On one local filesystem, syq renames each source if its
-destination is absent. Otherwise it copies first and
-removes sources only after the whole copy succeeds.
-By default, syq updates files whose contents differ.
+On one local filesystem, syq renames each source, and
+replaces existing files. To merge directories, or move
+elsewhere, it copies first and removes the sources only
+after that whole copy succeeds.
 
   -n, --dry-run      Preview. Remote setup may install syq.
   -v, --verbose      List paths.
@@ -301,7 +301,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
                 "performance_tuning" | "block_size" | "whole_file" | "no_whole_file" => {
                     "Performance tuning"
                 }
-                "auth_from" | "rsh" | "syq_path" | "no_bootstrap" | "no_tcp"
+                "auth_from" | "rsh" | "syq_path" | "no_bootstrap" | "no_tcp" | "no_udp"
                 | "no_tcp_encryption" | "tcp_ports" | "tcp_congestion" | "pscope" | "compress"
                 | "no_compress" => "SSH and transport",
                 "coordinate_at"
@@ -435,6 +435,7 @@ fn copy_heading(id: &str) -> (&'static str, usize) {
         | "syq_path"
         | "no_bootstrap"
         | "no_tcp"
+        | "no_udp"
         | "no_tcp_encryption"
         | "tcp_ports"
         | "tcp_congestion"

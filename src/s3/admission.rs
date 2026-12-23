@@ -6,7 +6,17 @@
 //! whether the request checks the object or transfers it, so objects that
 //! turn out to need nothing hold no permit and finish at once.
 use anyhow::Result;
-use std::sync::Arc;
+use futures_util::{
+    future::{self, Either},
+    stream, Stream, StreamExt,
+};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{ready, Context, Poll},
+};
 use tokio::sync::watch;
 
 /// Objects in progress for each request the limit allows. The objects
@@ -57,7 +67,7 @@ pub(super) async fn parallel<T, F, Fut>(
 ) -> Result<()>
 where
     F: FnMut(T) -> Fut,
-    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
 {
     let mut limits = concurrency
         .requests
@@ -104,7 +114,7 @@ pub(super) async fn parallel_stream<T, F, Fut>(
 ) -> Result<()>
 where
     F: FnMut(T) -> Fut,
-    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
 {
     use tokio::sync::mpsc::error::TryRecvError;
     let mut limits = concurrency
@@ -153,6 +163,67 @@ where
         }
     }
     error.map_or(Ok(()), Err)
+}
+
+/// A task that ends when nothing waits for it any longer.
+struct Task<T>(tokio::task::JoinHandle<Result<T>>);
+impl<T> Future for Task<T> {
+    type Output = Result<T>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = ready!(Pin::new(&mut self.0).poll(cx));
+        Poll::Ready(result.map_err(anyhow::Error::from).and_then(|r| r))
+    }
+}
+impl<T> Drop for Task<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The results of `lookups` in their order. Those after the next result run
+/// ahead of it, as many as the limit on `requests` can use and at most
+/// `most`, so no more results than that wait for their turn. What is known
+/// without a lookup is given as its result.
+///
+/// Each lookup runs in a task of its own. One that has a request in flight
+/// then finishes it, and gives up its slot, also while the caller is busy with
+/// an earlier result and polls nothing here.
+pub(super) fn in_order<T, F>(
+    lookups: impl Stream<Item = Either<Result<T>, F>>,
+    requests: Arc<super::tuning::Budget>,
+    most: usize,
+) -> impl Stream<Item = Result<T>>
+where
+    F: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut lookups = Box::pin(lookups.fuse());
+    let mut running = VecDeque::new();
+    stream::poll_fn(move |cx| {
+        let ahead = requests.room().saturating_mul(OBJECTS_PER_REQUEST);
+        let mut open = true;
+        while open && running.len() < ahead.min(most).max(1) {
+            match lookups.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Either::Left(known))) => {
+                    running.push_back(Either::Left(future::ready(known)));
+                }
+                Poll::Ready(Some(Either::Right(lookup))) => {
+                    running.push_back(Either::Right(Task(tokio::spawn(Box::pin(lookup)))));
+                }
+                Poll::Ready(None) => open = false,
+                Poll::Pending => break,
+            }
+        }
+        match running.front_mut() {
+            Some(next) => {
+                let result = ready!(Pin::new(next).poll(cx));
+                running.pop_front();
+                Poll::Ready(Some(result))
+            }
+            None if open => Poll::Pending,
+            None => Poll::Ready(None),
+        }
+    })
 }
 
 /// Completes when the request limit changes.

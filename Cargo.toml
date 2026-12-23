@@ -47,6 +47,7 @@ serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1.0.157"
 sha2 = "0.11"
+socket2 = "0.6"
 tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
@@ -120,7 +121,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 tower-service = "0.3"
 url = "2"
 percent-encoding = "2"
-socket2 = "0.6"
+socket2.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -176,6 +177,11 @@ opt-level = 1
 # Debug information makes the binary several times larger and slows tests
 # that copy, hash, or install it. Panic messages keep their file and line.
 debug = 0
+# By default, optimized builds also optimize across the parts of each crate,
+# which makes a rebuild after an edit do most of that work again. Without it, a
+# rebuild takes an eighth of the CPU time, and a run of the tests a few percent
+# more.
+lto = "off"
 
 [profile.release]
 opt-level = 3

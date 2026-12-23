@@ -1878,94 +1878,121 @@ fn impossible_sidecar_name_fails_one_file_and_continues() {
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn vanished_source_is_not_published_on_any_filesystem_route() {
-    for route in [
-        "local", "push-tcp", "push-ssh", "pull-tcp", "pull-ssh", "relay",
-    ] {
-        for size in [0, 1024, 8 << 20] {
-            for existing in [false, true] {
-                let t = Tmp::new();
-                write(&t.path("src/file"), &vec![b'a'; size]);
-                set_mtime(&t.path("src/file"), 1_600_000_000);
-                fs::create_dir_all(t.path("dst")).unwrap();
-                if existing {
-                    write(&t.path("dst/file"), b"previous good copy");
-                    set_mtime(&t.path("dst/file"), 1_500_000_000);
-                }
-                let before = fs::metadata(t.path("dst/file")).ok();
-                let ready = t.path("source-recheck-ready");
-                let continuation = t.path("source-recheck-continue");
-                let rsh = fake_rsh(&t);
-                let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-                command.args([
-                    "cp",
-                    "--no-progress",
-                    "--rsh",
-                    rsh.to_str().unwrap(),
-                    "--syq-path",
-                    env!("CARGO_BIN_EXE_syq"),
-                    "--tcp-ports",
-                    EPHEMERAL_TCP_PORTS,
-                ]);
-                if route.ends_with("ssh") {
-                    command.arg("--no-tcp");
-                }
-                if route.starts_with("pull") || route == "relay" {
-                    command.args(["--from", "source"]);
-                }
-                command.args(["--srcs-in", &t.s("src")]);
-                if route.starts_with("push") || route == "relay" {
-                    command.args(["--to", "destination"]);
-                }
-                if route == "relay" {
-                    command.args(["--coordinate-at", "local"]);
-                }
-                command
-                    .args(["--into", &t.s("dst"), "--results", &t.s("results.ndjson")])
-                    .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
-                    .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &continuation)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let mut child = command.start().unwrap();
-                wait_for_confinement_marker(
-                    &mut child,
-                    &ready,
-                    "source recheck before publication",
-                );
-                fs::remove_file(t.path("src/file")).unwrap();
-                release_confinement_barrier(&continuation);
-                let output = child.wait_with_output().unwrap();
-                assert!(!output.status.success(), "{route}: {output:?}");
-                if let Some(before) = before {
-                    let after = fs::metadata(t.path("dst/file")).unwrap();
-                    assert_eq!(read(&t.path("dst/file")), b"previous good copy", "{route}");
-                    assert_eq!(
-                        (after.ino(), after.mtime(), after.mode()),
-                        (before.ino(), before.mtime(), before.mode()),
-                        "{route}"
-                    );
-                } else {
-                    assert!(!t.path("dst/file").exists(), "{route}");
-                }
-                let partials = partial_files(&t.path("dst"));
-                assert!(partials.len() <= 1, "{route}: {partials:?}");
-                // The per-file path leaves the copied contents for a later
-                // resume. A replaced file this size is instead compared and
-                // assembled in a group, which writes nothing before publishing.
-                if size == 8 << 20 && !existing {
-                    assert_eq!(partials.len(), 1, "{route}");
-                }
-                for partial in partials {
-                    assert_eq!(read(&partial), vec![b'a'; size], "{route}");
-                }
-                let records = fs::read_to_string(t.path("results.ndjson")).unwrap();
-                let summary: serde_json::Value =
-                    serde_json::from_str(records.lines().last().unwrap()).unwrap();
-                assert_eq!(summary["files_transferred"], 0, "{route}: {summary}");
+fn vanished_source_is_not_published(route: &str) {
+    for size in [0, 1024, 8 << 20] {
+        for existing in [false, true] {
+            let t = Tmp::new();
+            write(&t.path("src/file"), &vec![b'a'; size]);
+            set_mtime(&t.path("src/file"), 1_600_000_000);
+            fs::create_dir_all(t.path("dst")).unwrap();
+            if existing {
+                write(&t.path("dst/file"), b"previous good copy");
+                set_mtime(&t.path("dst/file"), 1_500_000_000);
             }
+            let before = fs::metadata(t.path("dst/file")).ok();
+            let ready = t.path("source-recheck-ready");
+            let continuation = t.path("source-recheck-continue");
+            let rsh = fake_rsh(&t);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+            command.args([
+                "cp",
+                "--no-progress",
+                "--rsh",
+                rsh.to_str().unwrap(),
+                "--syq-path",
+                env!("CARGO_BIN_EXE_syq"),
+                "--tcp-ports",
+                EPHEMERAL_TCP_PORTS,
+            ]);
+            if route.ends_with("ssh") {
+                command.arg("--no-tcp");
+            }
+            if route.starts_with("pull") || route == "relay" {
+                command.args(["--from", "source"]);
+            }
+            command.args(["--srcs-in", &t.s("src")]);
+            if route.starts_with("push") || route == "relay" {
+                command.args(["--to", "destination"]);
+            }
+            if route == "relay" {
+                command.args(["--coordinate-at", "local"]);
+            }
+            command
+                .args(["--into", &t.s("dst"), "--results", &t.s("results.ndjson")])
+                .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+                .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &continuation)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.start().unwrap();
+            wait_for_confinement_marker(&mut child, &ready, "source recheck before publication");
+            fs::remove_file(t.path("src/file")).unwrap();
+            release_confinement_barrier(&continuation);
+            let output = child.wait_with_output().unwrap();
+            assert!(!output.status.success(), "{route}: {output:?}");
+            if let Some(before) = before {
+                let after = fs::metadata(t.path("dst/file")).unwrap();
+                assert_eq!(read(&t.path("dst/file")), b"previous good copy", "{route}");
+                assert_eq!(
+                    (after.ino(), after.mtime(), after.mode()),
+                    (before.ino(), before.mtime(), before.mode()),
+                    "{route}"
+                );
+            } else {
+                assert!(!t.path("dst/file").exists(), "{route}");
+            }
+            let partials = partial_files(&t.path("dst"));
+            assert!(partials.len() <= 1, "{route}: {partials:?}");
+            // The per-file path leaves the copied contents for a later
+            // resume. A replaced file this size is instead compared and
+            // assembled in a group, which writes nothing before publishing.
+            if size == 8 << 20 && !existing {
+                assert_eq!(partials.len(), 1, "{route}");
+            }
+            for partial in partials {
+                assert_eq!(read(&partial), vec![b'a'; size], "{route}");
+            }
+            let records = fs::read_to_string(t.path("results.ndjson")).unwrap();
+            let summary: serde_json::Value =
+                serde_json::from_str(records.lines().last().unwrap()).unwrap();
+            assert_eq!(summary["files_transferred"], 0, "{route}: {summary}");
         }
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn vanished_source_is_not_published_locally() {
+    vanished_source_is_not_published("local");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn vanished_source_is_not_published_by_a_tcp_push() {
+    vanished_source_is_not_published("push-tcp");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn vanished_source_is_not_published_by_an_ssh_push() {
+    vanished_source_is_not_published("push-ssh");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn vanished_source_is_not_published_by_a_tcp_pull() {
+    vanished_source_is_not_published("pull-tcp");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn vanished_source_is_not_published_by_an_ssh_pull() {
+    vanished_source_is_not_published("pull-ssh");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn vanished_source_is_not_published_by_a_relay() {
+    vanished_source_is_not_published("relay");
 }
 
 #[cfg(debug_assertions)]
