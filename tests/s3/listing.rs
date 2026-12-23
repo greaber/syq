@@ -1555,6 +1555,31 @@ fn lookups_made_together_keep_the_order_of_the_expression() {
     }
 }
 
+/// Objects that the listing rules out do not keep those that need a lookup
+/// apart: here more lie between 40 matches than `map` reads ahead.
+#[test]
+fn a_mapping_reads_metadata_of_scattered_matches_together() {
+    let temp = test_support::tempdir().unwrap();
+    let keys: Vec<String> = (0..8000).map(|i| format!("k/{i:04}")).collect();
+    let objects: Vec<(&str, &str)> = (keys.iter().enumerate())
+        .map(|(i, key)| (key.as_str(), if i % 200 == 0 { "xx" } else { "x" }))
+        .collect();
+    let bucket = Bucket::start(
+        &objects,
+        Faults {
+            heads_together: 40,
+            ..Faults::default()
+        },
+    );
+    let mut args = vec!["map", "--from", "s3://bucket", "--src-dir", "k"];
+    args.extend(["--include", "kind", "--where", "src.size > 1B"]);
+    let written = printed(&bucket.find(temp.path(), &args));
+    assert_eq!(written.len(), 40);
+    for (line, key) in written.iter().zip(keys.iter().step_by(200)) {
+        assert!(line.contains(key.as_str()), "{line}");
+    }
+}
+
 /// An object that the selection fails on ends the mapping, before requests
 /// for the objects after it.
 #[test]

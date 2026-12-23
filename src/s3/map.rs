@@ -474,29 +474,29 @@ impl<W: Write> Mapping<'_, W> {
         };
         // A key that cannot be a mapping path, or that the selection fails on,
         // ends the listing where it is met, before any request for the keys
-        // after it.
+        // after it. Keys that are ruled out take no place among those ahead.
         let listed = stream::try_unfold(keys, |mut keys| async move {
-            let Some(key) = keys.next().await? else {
-                return Ok(None);
-            };
-            if key.key.ends_with('/') && !client::is_directory_marker(&key.key, key.size) {
-                bail!("S3 object {:?} ends in '/' but is not a directory marker and cannot be represented as a mapping path", key.key);
+            while let Some(key) = keys.next().await? {
+                if key.key.ends_with('/') && !client::is_directory_marker(&key.key, key.size) {
+                    bail!("S3 object {:?} ends in '/' but is not a directory marker and cannot be represented as a mapping path", key.key);
+                }
+                if let Some(shown) = show(key)? {
+                    return Ok(Some((shown, keys)));
+                }
             }
-            Ok::<_, anyhow::Error>(Some((show(key)?, keys)))
+            Ok::<_, anyhow::Error>(None)
         });
         // As in `find`, one entry at a time waits for a slot.
         let records = listed
             .then(|listed| async move {
                 let slot = match &listed {
-                    Ok(Some((_, Some(_)))) => Some(lookups.slot().await),
+                    Ok((_, Some(_))) => Some(lookups.slot().await),
                     _ => None,
                 };
                 (listed, slot)
             })
             .map(|(listed, slot)| async move {
-                let Some((mut record, lookup)) = listed? else {
-                    return Ok(None);
-                };
+                let (mut record, lookup) = listed?;
                 let Some((key, undecided)) = lookup else {
                     return Ok(Some(record));
                 };
