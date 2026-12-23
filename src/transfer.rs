@@ -4920,8 +4920,12 @@ fn run_transfer(
                     &args,
                 ));
             }
+            // The receiver can still refuse these settings, whose replies are
+            // read after this one.
+            let settings_can_fail = args.tcp_congestion.is_some() || opts.inode_preservation.any();
             let creates = !args.dry_run
                 && !defer_destination_mutations
+                && !settings_can_fail
                 && args.native.target_existence != Existence::Existing
                 && confirmed.as_ref().is_none_or(Result::is_ok)
                 && check_native_sources(

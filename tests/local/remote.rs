@@ -4069,6 +4069,34 @@ fn tcp_congestion_override_is_applied_on_both_socket_ends_and_reported() {
     );
 }
 
+/// A new directory would make the same command fail again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_setting_creates_no_destination_directory() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--srcs-in", &t.s("src"), "--to", "fake"])
+        .args(["--into-new", &t.s("dst"), "--no-progress"])
+        .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+        .args(["--tcp-congestion", "syq_missing_cc"])
+        .arg("--rsh")
+        .arg(fake_rsh(&t))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .run()
+        .unwrap();
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("could not apply --tcp-congestion"),
+        "{stderr}"
+    );
+    assert!(!t.path("dst").exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rejected_tcp_congestion_override_is_fatal_instead_of_falling_back() {
