@@ -4982,7 +4982,7 @@ fn run_transfer(
     let mut prepared_anchor = None;
     // The destination directory itself, where the receiver holds the one it
     // has just created open: every request reaches that very directory.
-    let mut held_root = None;
+    let mut new_root = None;
     let mut prepared_filesystem = None;
     let mut directory_selection = if prepare_existing {
         let (selection, filesystem, anchor) = prepare_existing_destination(
@@ -5552,7 +5552,7 @@ fn run_transfer(
             }
             directory_selection = Some(selection);
             prepared_anchor = Some(anchor);
-            held_root = Some(entry).filter(|_| dst_is_dir);
+            new_root = Some(entry).filter(|_| dst_is_dir);
         }
         if let Some(selection) = directory_selection.take() {
             let anchor = match prepared_anchor.take() {
@@ -6236,7 +6236,8 @@ fn run_transfer(
         selected_root_metadata: false,
         exact_condition,
         mutation_root_condition,
-        held_root,
+        root_is_held: new_root.is_some(),
+        new_root,
         buffer: if defer_destination_mutations {
             Some(Vec::new())
         } else {

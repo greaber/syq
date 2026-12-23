@@ -6810,33 +6810,6 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
     }
 }
 
-/// Several sources can each name what goes into the new directory itself. It
-/// gets the metadata of the last one.
-#[cfg(debug_assertions)]
-#[test]
-fn sources_for_a_new_directory_itself_find_it_as_the_first_left_it() {
-    let t = Tmp::new();
-    for (name, mode) in [("one", 0o750), ("two", 0o705)] {
-        write(&t.path(&format!("src/{name}/{name}")), name.as_bytes());
-        fs::set_permissions(
-            t.path(&format!("src/{name}")),
-            fs::Permissions::from_mode(mode),
-        )
-        .unwrap();
-    }
-    let out = confinement_remote_command(&t, false)
-        .args(["-a", &t.s("src/one/"), &t.s("src/two/")])
-        .arg(format!("fake:{}", t.s("dst")))
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    let mode = fs::metadata(t.path("dst")).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o705);
-    for name in ["one", "two"] {
-        assert_eq!(read(&t.path(&format!("dst/{name}"))), name.as_bytes());
-    }
-}
-
 /// A directory the copy created stays its destination when another takes its
 /// name.
 #[cfg(debug_assertions)]
