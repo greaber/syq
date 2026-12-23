@@ -238,13 +238,20 @@ fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Ou
         unshare.arg("--").args(command).current_dir(t.path(""));
         unshare.run()
     };
-    let probe = run(&[(".", ".")], &["true"]);
-    if !probe.as_ref().is_ok_and(|out| out.status.success()) {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    let allowed = ALLOWED.get_or_init(|| {
+        let probe = run(&[(".", ".")], &["true"]);
+        let allowed = probe.as_ref().is_ok_and(|out| out.status.success());
         assert!(
-            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            allowed || std::env::var_os("GITHUB_ACTIONS").is_none(),
             "CI must allow mounts in a user namespace (kernel.apparmor_restrict_unprivileged_userns=0): {probe:?}"
         );
-        eprintln!("skipping bind mounts: not allowed here: {probe:?}");
+        if !allowed {
+            eprintln!("skipping bind mounts: not allowed here: {probe:?}");
+        }
+        allowed
+    });
+    if !allowed {
         return None;
     }
     Some(run(mounts, &[&[env!("CARGO_BIN_EXE_syq")], args].concat()).unwrap())
@@ -302,8 +309,11 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
             &["cp", "--prune", "-n"],
         ] {
             let t = Tmp::new();
+            // `src/sub/file` and `src/other/file` are where a copy of another
+            // source file lands when its directory is mounted in the destination.
             let sources = [
                 "src/file",
+                "src/sub/file",
                 "src/sub/only",
                 "src/sub/deep/file",
                 "src/other/file",
@@ -322,15 +332,30 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
             let Some(out) = syq_with_mounts(&t, mounts, &args) else {
                 return;
             };
-            assert_eq!(out.status.code(), Some(23), "{mounts:?} {args:?}: {out:?}");
+            // Pruning first finds this before the copy has written anything.
+            let before = options.contains(&"--prune-before");
+            let status = if before { 1 } else { 23 };
+            assert_eq!(
+                out.status.code(),
+                Some(status),
+                "{mounts:?} {args:?}: {out:?}"
+            );
             let message = format!("the copy also reads from {shown:?}");
             assert!(
                 stderr_of(&out).contains(&message),
                 "{mounts:?} {args:?}: {out:?}"
             );
             for path in sources {
-                assert_eq!(read(&t.path(path)), path.as_bytes(), "{mounts:?} {args:?}");
+                // Copying first can write into the source through its mount.
+                if before || options.contains(&"-n") {
+                    assert_eq!(read(&t.path(path)), path.as_bytes(), "{mounts:?} {args:?}");
+                }
+                assert!(t.path(path).exists(), "{path}: {mounts:?} {args:?}");
             }
+            assert!(
+                !before || !t.path("dst/file").exists(),
+                "{mounts:?} {args:?}"
+            );
             assert!(t.path("dst/empty").is_dir(), "{mounts:?} {args:?}");
             assert_eq!(read(&t.path("dst/extra")), b"extra", "{mounts:?} {args:?}");
         }

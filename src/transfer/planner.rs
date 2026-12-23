@@ -5938,7 +5938,8 @@ impl Planner<'_> {
             paths.sort_unstable();
             paths
         });
-        // Destination paths of `source_directories`.
+        let source_directories = self.source_directories.take();
+        // Destination paths of these directories.
         let mut source_paths = std::collections::HashSet::new();
         // Destination-only directories a removal may find without access.
         let mut access_candidates = Vec::new();
@@ -6001,8 +6002,7 @@ impl Planner<'_> {
                                     entry.path = join(&prefix, &entry.path);
                                 }
                                 if entry.kind == Kind::Dir
-                                    && self
-                                        .source_directories
+                                    && source_directories
                                         .as_ref()
                                         .is_some_and(|read| read.contains(&(entry.dev, entry.ino)))
                                 {
@@ -6348,9 +6348,17 @@ impl Planner<'_> {
                 Ok((self.run_deletes(original_times)?, planned))
             }
             Err(error) => {
-                let (class, os_kind) = copy_error_details(&error);
-                self.progress
-                    .error_classified(&format!("syq: delete: {error:#}"), class, os_kind);
+                let overlap = error.is::<CopyProblem>();
+                if overlap && before {
+                    // Nothing is written yet, and a copy into a directory it
+                    // reads could overwrite its source.
+                    return Err(error);
+                }
+                self.progress.error_classified(
+                    &format!("syq: delete: {error:#}"),
+                    overlap.then_some("conflict"),
+                    None,
+                );
                 Ok((0, DeletePlan::Skipped("destination planning failed")))
             }
         }
