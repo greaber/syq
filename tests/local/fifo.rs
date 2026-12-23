@@ -97,6 +97,29 @@ fn rejected_control_fifos_do_not_connect_a_producer() {
     }
 }
 
+/// A snapshot can hold a FIFO where the source has a file.
+#[test]
+fn a_fifo_in_a_snapshot_does_not_connect_a_producer() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"data");
+    fs::create_dir(t.path("old")).unwrap();
+    let fifo = t.path("old/file");
+    mkfifo(&fifo);
+    let mut writer = WaitingWriter::start(&t, &fifo);
+    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--link-dest"])
+        .arg(t.path("old"))
+        .arg("--srcs-in")
+        .arg(t.path("src"))
+        .arg("--into")
+        .arg(t.path("dst"))
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("dst/file")), b"data");
+    writer.assert_waiting();
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn replaced_control_fifo_does_not_connect_a_producer() {

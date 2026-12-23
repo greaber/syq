@@ -1494,24 +1494,14 @@ fn a_multipart_upload_goes_on_in_a_rerun_of_the_mapping() {
                 .args(["--performance-tuning", "s3-part-size=5M"]);
             command
         };
-        // Interrupted once the destination has the first part, while the
-        // read of the second waits out a throttle.
+        // Interrupted once the first part is recorded, while the read of the
+        // second waits out a throttle.
         mapping(BIG as u64);
         ends.source.faults.lock().unwrap().throttle_range_from = Some(PART);
         let (status, text, _) = interrupt(
             copy().env("SYQ_S3_RETRIES", "src=3|dst=0"),
             temp.path(),
-            || {
-                ends.destination
-                    .log()
-                    .iter()
-                    .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
-                    && ends.source.log().iter().any(|r| {
-                        r.headers
-                            .get("range")
-                            .is_some_and(|range| range.starts_with("bytes=5242880-"))
-                    })
-            },
+            || resume::recorded_first_part(temp.path(), &ends.source),
         );
         assert!(!status.success(), "{text}");
         assert!(text.contains("rerun the command to continue"), "{text}");
@@ -1769,17 +1759,7 @@ fn a_resumed_multipart_replaced_by_a_directory_marker_copies_the_marker() {
         let (status, text, _) = interrupt(
             copy().env("SYQ_S3_RETRIES", "src=3|dst=0"),
             temp.path(),
-            || {
-                ends.destination
-                    .log()
-                    .iter()
-                    .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
-                    && ends.source.log().iter().any(|r| {
-                        r.headers
-                            .get("range")
-                            .is_some_and(|range| range.starts_with("bytes=5242880-"))
-                    })
-            },
+            || resume::recorded_first_part(temp.path(), &ends.source),
         );
         assert!(!status.success(), "extra={extra}: {text}");
         assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);

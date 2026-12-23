@@ -1030,6 +1030,28 @@ pub fn kind_sets_symlink_times(kind: &str) -> bool {
     )
 }
 
+/// Whether a file on a filesystem of this reported kind has one inode number for
+/// good, so that another number is another file: where counts and numbers are
+/// relied on, but for FAT and exFAT, which can give a file a new one when nobody
+/// has it open.
+pub fn kind_numbers_files(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ext"
+            | "xfs"
+            | "tmpfs"
+            | "btrfs"
+            | "overlay"
+            | "zfs"
+            | "f2fs"
+            | "ntfs3"
+            | "ceph"
+            | "nfs"
+            | "apfs"
+            | "hfs"
+    )
+}
+
 /// The filesystem kind a Linux receiver reports for FAT (vfat or msdos).
 pub const FAT_KIND: &str = "fat";
 
@@ -1344,6 +1366,12 @@ mod tests {
             let facts = type_facts(magic);
             let bit = |value: bool| u8::from(value);
             let read = profile_of_type(facts, |_| false);
+            // What a coordinator takes a source of this kind for.
+            assert_eq!(
+                kind_numbers_files(facts.kind),
+                read.link_counts_trusted && read.hard_links,
+                "{kind}"
+            );
             assert_eq!(
                 (
                     facts.kind,

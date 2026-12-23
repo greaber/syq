@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     cli::{Args, Location, SourceSelection},
+    native_rm::{object_key, Listed},
     progress::Progress,
     results::{RemovalRecord, RmResultRecord, RunMode, SelectionResultRecord},
 };
@@ -544,9 +545,11 @@ fn finished(
     }
 }
 
-/// For `rm --move-fd`: the keys the selectors select now, then wait for
-/// `syq mv`'s copy. None when the move gave up, so nothing is removed.
-fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
+/// For `rm --move-fd`: list the keys the selectors select now, then wait for
+/// `syq mv`'s copy. Returns those that it copied, or None when the move gave
+/// up, so nothing is removed.
+fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
+    let socket = crate::rm::move_socket(fd)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -590,20 +593,24 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
         if let Some(authorization) = &authorization {
             authorization.finish().await?;
         }
-        anyhow::Ok(entries.into_iter().map(|entry| entry.key).collect())
+        let mut keys = Listed::default();
+        for entry in entries {
+            keys.insert(object_key(&entry.key));
+        }
+        anyhow::Ok(keys)
     })?;
     drop(runtime);
     // The copy can take hours: wait without holding connections.
-    Ok(crate::rm::listed_then_wait(fd)?.then_some(keys))
+    crate::rm::listed_then_wait(socket, keys)
 }
 
 /// For `rm --move-fd`: split planned entries into those to remove, which
-/// the listing holds, and the keys created since, which stay. A directory
-/// marker stays too while it holds such a key.
-fn split_listed(entries: Vec<Entry>, listed: &HashSet<String>) -> (Vec<Entry>, Vec<String>) {
+/// `listed` holds, and the keys created since or not copied, which stay. A
+/// directory marker stays too while it holds such a key.
+fn split_listed(entries: Vec<Entry>, listed: &Listed) -> (Vec<Entry>, Vec<String>) {
     let (listed_entries, new): (Vec<_>, Vec<_>) = entries
         .into_iter()
-        .partition(|entry| listed.contains(&entry.key));
+        .partition(|entry| listed.contains(&object_key(&entry.key)));
     let new = new.into_iter().map(|entry| entry.key).collect::<Vec<_>>();
     let holding = new
         .iter()
@@ -850,10 +857,10 @@ mod tests {
             marker: false,
             selector: 0,
         };
-        let listed = ["tree/", "tree/a", "tree/sub/", "tree/sub/b", "tree/other/"]
-            .map(str::to_owned)
-            .into_iter()
-            .collect::<HashSet<_>>();
+        let mut listed = Listed::default();
+        for key in ["tree/", "tree/a", "tree/sub/", "tree/sub/b", "tree/other/"] {
+            listed.insert(object_key(key));
+        }
         let planned = [
             "tree/",
             "tree/a",

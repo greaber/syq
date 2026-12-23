@@ -152,6 +152,32 @@ pub fn proc_fd_path(file: &impl AsRawFd) -> String {
     format!("{PROC_FD_DIRECTORY}/{}", file.as_raw_fd())
 }
 
+/// Have a network filesystem ask its server for the attributes of the regular
+/// file `file` now, for later stats to find. A local one has nothing to ask.
+#[cfg(target_os = "linux")]
+pub fn refresh_attributes(file: &File) -> io::Result<()> {
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: the path is empty, and the buffer has room for one statx.
+    let asked = retry_zero(|| unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
+            libc::STATX_BASIC_STATS,
+            stat.as_mut_ptr(),
+        )
+    });
+    // So does opening it to be read, where there is no such call: before Linux
+    // 4.11, and in a sandbox that does not know it.
+    asked.or_else(|_| File::open(proc_fd_path(file)).map(drop))
+}
+
+/// macOS has no call for it, and asks when a file is opened.
+#[cfg(not(target_os = "linux"))]
+pub fn refresh_attributes(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 /// Run a call that reports success as zero, retrying while it is interrupted.
 pub fn retry_zero(mut operation: impl FnMut() -> libc::c_int) -> io::Result<()> {
     loop {

@@ -30,13 +30,22 @@ const PATIENCE: f64 = 0.2;
 const PATIENCE_FILES: f64 = 3.0;
 /// A trial needs so many seconds of work left at the last score.
 const WORK_LEFT: f64 = 0.5;
-/// Search again when a copy is so many times as old.
+/// Search again when a copy is so many times as old. When a copy settled
+/// quickly below the maximum, cap the first recheck wait so mid-copy capacity
+/// increases do not wait for `AGAIN` times age; once confirmed unchanged, or
+/// once the copy is already older, return to `AGAIN` times age.
 const AGAIN: u32 = 4;
+const RECHECK_CAP: Duration = Duration::from_secs(6);
+const RECHECK_CAP_MAX_AGE: Duration = Duration::from_secs(15);
 /// Reads are still slow if one was so shortly ago.
 const LATELY: Duration = Duration::from_millis(250);
 
-pub(super) fn next_search(age: Duration) -> Duration {
-    age * AGAIN
+pub(super) fn next_search(age: Duration, unchanged: bool, at_max: bool) -> Duration {
+    let scaled = age.saturating_mul(AGAIN);
+    if at_max || unchanged || age > RECHECK_CAP_MAX_AGE {
+        return scaled;
+    }
+    scaled.min(age.saturating_add(RECHECK_CAP))
 }
 
 pub(super) fn still_slow(now: Instant, slow: SlowReads) -> bool {

@@ -14,13 +14,14 @@
 //! The copy path first starts the `syq rm` that removes the sources, which
 //! lists what they hold and waits. Then it runs `syq cp` with the same
 //! arguments, comparing the contents of destination files that already
-//! exist, and reads its result stream. Only when the copy's terminal record
-//! says it succeeded with no errors, left nothing out, and was not a preview
-//! does it let the removal go on, which then removes the listed entries:
-//! every one of them is at the destination. Entries created in the sources
-//! meanwhile, which the copy may not have seen, stay, and so do the
-//! directories that hold them. A failed or partial copy removes nothing, and
-//! a preview only previews the removal.
+//! exist, and reads its result stream. There the copy tells which sources it
+//! has copied, which goes on to the removal. Only when the copy's terminal
+//! record says it succeeded with no errors, left nothing out, and was not a
+//! preview does it let the removal begin, which then removes the entries that
+//! were both listed and copied: every one of them is at the destination.
+//! Entries created in the sources meanwhile, or away when the copy looked,
+//! stay, and so do the directories that hold them. A failed or partial copy
+//! removes nothing, and a preview only previews the removal.
 //!
 //! Where only some sources need the copy, the others are renamed between
 //! that copy and its removal, if they are still what they were. Whether a
@@ -1681,6 +1682,8 @@ struct Outcome {
     errors: Option<u64>,
     excluded: Option<u64>,
     dry_run: Option<bool>,
+    /// It told what sources it copied, and that was passed on.
+    told_sources: bool,
 }
 
 impl Outcome {
@@ -1690,6 +1693,7 @@ impl Outcome {
             errors: record["errors"].as_u64(),
             excluded: record["files_excluded"].as_u64(),
             dry_run: record["dry_run"].as_bool(),
+            told_sources: false,
         }
     }
 
@@ -1708,6 +1712,9 @@ impl Outcome {
             });
         }
         match self.excluded {
+            Some(0) if !dry_run && !self.told_sources => {
+                Some("the copy did not report which sources it copied".into())
+            }
             Some(0) => None,
             Some(excluded) => Some(format!(
                 "the copy left out {excluded} {}; special files need --copy-metadata=specials, and a source cannot be its own destination",
@@ -1732,8 +1739,9 @@ fn copy_then_remove(argv: &[OsString], request: &Request, renames: Option<Plan>)
 }
 
 /// Owns the pre-copy listing/removal child alongside our end of its control
-/// socket, guaranteeing the socket closes before waiting on the child on every
-/// exit path (including errors from `copy()`).
+/// socket, guaranteeing the socket is shut down before waiting on the child on
+/// every exit path (including errors from `copy()`). Closing it is not enough:
+/// what passes on the copy's sources can still hold it.
 struct ListedRemover {
     control: Option<UnixStream>,
     child: signals::Running,
@@ -1748,9 +1756,16 @@ impl ListedRemover {
         matches!(read_word(control, &mut word), Ok(1) if word == *b"L")
     }
 
+    /// The end of its input tells the waiting removal child to remove nothing,
+    /// unless it was told to.
+    fn end_input(&mut self) {
+        if let Some(control) = self.control.take() {
+            let _ = control.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     fn cancel(mut self) -> io::Result<std::process::ExitStatus> {
-        // Closing the socket tells the waiting removal child to remove nothing.
-        self.control.take();
+        self.end_input();
         self.child.wait()
     }
 
@@ -1762,14 +1777,14 @@ impl ListedRemover {
                 "removal control socket closed",
             )),
         };
-        self.control.take();
+        self.end_input();
         (sent, self.child.wait())
     }
 }
 
 impl Drop for ListedRemover {
     fn drop(&mut self) {
-        self.control.take();
+        self.end_input();
     }
 }
 
@@ -1780,7 +1795,7 @@ fn run_children(argv: &[OsString], request: &Request, renames: Option<Plan>) -> 
         None => anyhow::Ok(0),
     };
     if request.copy.dry_run {
-        if let Some(code) = copy(argv, request)? {
+        if let Some(code) = copy(argv, request, None)? {
             return Ok(code);
         }
         if !request.copy.quiet {
@@ -1792,8 +1807,9 @@ fn run_children(argv: &[OsString], request: &Request, renames: Option<Plan>) -> 
             code => Ok(code.unwrap_or(1)),
         };
     }
-    // List the sources before the copy starts, so that the removal takes
-    // only what existed then, all of which the copy sees.
+    // List the sources before the copy starts, and have the copy tell which
+    // it copied. The removal takes only what is among both: nothing that was
+    // added since, and nothing that was away when the copy looked.
     let (ours, theirs) = crate::process::with_inheritance_guard(UnixStream::pair)?;
     let child = removal(request, Some(theirs.as_raw_fd()))?;
     drop(theirs);
@@ -1808,7 +1824,9 @@ fn run_children(argv: &[OsString], request: &Request, renames: Option<Plan>) -> 
         );
         return Ok(status.code().filter(|code| *code != 0).unwrap_or(1));
     }
-    if let Some(code) = copy(argv, request)? {
+    let control = remover.control.as_ref().map(UnixStream::try_clone);
+    let control = control.transpose().context("reach the source removal")?;
+    if let Some(code) = copy(argv, request, control)? {
         let _ = remover.cancel();
         return Ok(code);
     }
@@ -1867,9 +1885,10 @@ fn removal(request: &Request, socket: Option<RawFd>) -> Result<signals::Running>
     signals::Running::start(&mut command, signals::REMOVAL).context("start syq rm")
 }
 
-/// Run the copy. None when it took every source; otherwise the status for
-/// the move, which then removes nothing.
-fn copy(argv: &[OsString], request: &Request) -> Result<Option<i32>> {
+/// Run the copy, and tell `removal` what sources it copies. None when it took
+/// every one that it found; otherwise the status for the move, which then
+/// removes nothing.
+fn copy(argv: &[OsString], request: &Request, removal: Option<UnixStream>) -> Result<Option<i32>> {
     let (reader, writer) = crate::process::with_inheritance_guard(io::pipe)?;
     // The results option goes first: after `--` it would name a source.
     let mut arguments = vec![
@@ -1890,7 +1909,7 @@ fn copy(argv: &[OsString], request: &Request) -> Result<Option<i32>> {
     drop(writer);
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(read_outcome(reader));
+        let _ = sender.send(read_outcome(reader, removal));
     });
     let status = process.wait()?;
     // A helper that outlived the copy could hold the stream open; the
@@ -2039,17 +2058,48 @@ mod signals {
     }
 }
 
-fn read_outcome(reader: io::PipeReader) -> Outcome {
+fn read_outcome(reader: io::PipeReader, mut removal: Option<UnixStream>) -> Outcome {
+    let mut told_sources = false;
     for line in io::BufRead::lines(io::BufReader::new(reader)) {
         let Ok(line) = line else { break };
         let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        if record["type"] == "result" {
-            return Outcome::from_record(&record);
+        if record["type"] == crate::results::SOURCES {
+            let Some(removal) = &mut removal else {
+                continue;
+            };
+            let Ok(message) = copied_sources(&record) else {
+                break;
+            };
+            // If the removal has ended, that shows when it is told to begin.
+            // If it has not, the word to begin must not end this message.
+            if removal.write_all(&message).is_err() {
+                let _ = removal.shutdown(std::net::Shutdown::Both);
+            }
+            told_sources = true;
+        } else if record["type"] == "result" {
+            return Outcome {
+                told_sources,
+                ..Outcome::from_record(&record)
+            };
         }
     }
     Outcome::default()
+}
+
+/// What to tell the removal, which waits for the sources that were copied
+/// (`rm::listed_then_wait`).
+fn copied_sources(record: &serde_json::Value) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    const KEY: usize = std::mem::size_of::<crate::native_rm::EntryKey>();
+    let keys = record["keys"].as_str().context("the keys are missing")?;
+    let keys = base64::engine::general_purpose::STANDARD_NO_PAD.decode(keys)?;
+    anyhow::ensure!(keys.len() % KEY == 0, "a key is cut short");
+    let mut message = vec![b'K'];
+    message.extend(u32::try_from(keys.len() / KEY)?.to_le_bytes());
+    message.extend(keys);
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -2057,7 +2107,10 @@ mod tests {
     use super::*;
 
     fn outcome(record: &str) -> Outcome {
-        Outcome::from_record(&serde_json::from_str(record).unwrap())
+        Outcome {
+            told_sources: true,
+            ..Outcome::from_record(&serde_json::from_str(record).unwrap())
+        }
     }
 
     #[test]
@@ -2065,6 +2118,12 @@ mod tests {
         let complete =
             r#"{"type":"result","status":"success","errors":0,"files_excluded":0,"dry_run":false}"#;
         assert_eq!(outcome(complete).refusal(false), None);
+        // Without word of its sources, nothing is known to be copied.
+        let silent = Outcome {
+            told_sources: false,
+            ..outcome(complete)
+        };
+        assert!(silent.refusal(false).is_some());
         let preview =
             r#"{"type":"result","status":"success","errors":0,"files_excluded":0,"dry_run":true}"#;
         assert_eq!(outcome(preview).refusal(true), None);
@@ -2086,6 +2145,65 @@ mod tests {
             assert!(outcome(record).refusal(false).is_some(), "{record}");
         }
         assert!(Outcome::default().refusal(false).is_some());
+    }
+
+    /// What the copy tells of the sources it copied goes on to the removal.
+    #[test]
+    fn the_removal_hears_what_sources_were_copied() {
+        use base64::Engine as _;
+        let result =
+            r#"{"type":"result","status":"success","errors":0,"files_excluded":0,"dry_run":false}"#;
+        for (keys, told) in [
+            (vec![vec![1; 32], vec![2; 16]], true),
+            (vec![], false),
+            // One that is cut short makes the rest worthless.
+            (vec![vec![1; 32], vec![2; 3]], false),
+        ] {
+            let (reader, mut writer) = io::pipe().unwrap();
+            for keys in &keys {
+                let keys = base64::engine::general_purpose::STANDARD_NO_PAD.encode(keys);
+                writeln!(writer, r#"{{"type":"move_sources","keys":"{keys}"}}"#).unwrap();
+            }
+            writeln!(writer, "{result}").unwrap();
+            drop(writer);
+            let (ours, mut removal) = UnixStream::pair().unwrap();
+            let outcome = read_outcome(reader, Some(ours));
+            assert_eq!(outcome.refusal(false).is_none(), told, "{keys:?}");
+            let mut heard = Vec::new();
+            removal.read_to_end(&mut heard).unwrap();
+            if told {
+                let expected = [&b"K\x02\0\0\0"[..], &[1; 32], b"K\x01\0\0\0", &[2; 16]];
+                assert_eq!(heard, expected.concat());
+            }
+        }
+    }
+
+    /// Once a message to the removal was cut short, it hears of nothing more:
+    /// neither that it may begin, nor anything that it takes for the rest.
+    #[test]
+    fn a_removal_that_misses_a_source_is_not_told_to_begin() {
+        use base64::Engine as _;
+        let (ours, mut removal) = UnixStream::pair().unwrap();
+        // It does not read, and the message is more than the socket holds.
+        ours.set_write_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
+        let mut control = ours.try_clone().unwrap();
+        let (reader, mut writer) = io::pipe().unwrap();
+        let telling = std::thread::spawn(move || {
+            let keys = base64::engine::general_purpose::STANDARD_NO_PAD.encode(vec![7; 16 << 20]);
+            let result = r#"{"type":"result","status":"success","errors":0,"files_excluded":0,"dry_run":false}"#;
+            write!(
+                writer,
+                "{{\"type\":\"move_sources\",\"keys\":\"{keys}\"}}\n{result}\n"
+            )
+            .unwrap();
+        });
+        assert_eq!(read_outcome(reader, Some(ours)).refusal(false), None);
+        telling.join().unwrap();
+        assert!(control.write_all(b"R").is_err());
+        let mut heard = Vec::new();
+        removal.read_to_end(&mut heard).unwrap();
+        assert!(heard.starts_with(b"K") && heard[5..].iter().all(|&byte| byte == 7));
     }
 
     #[test]
