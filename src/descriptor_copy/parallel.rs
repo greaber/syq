@@ -346,18 +346,23 @@ impl Workers {
             () = self.has_ended() => return Ok(Joining::Unneeded),
             turn = first.lock() => turn,
         };
+        if self.trial_is_over(id) {
+            return Ok(Joining::Unneeded);
+        }
         let mut login = self.after_first(turn, self.log_in(id)).await?;
         // If the first one worked, there may have been too many at once.
         let mut wait = conn::CONNECT_RETRY;
         for _ in 1..conn::CONNECT_ATTEMPTS {
-            let worked = *first.lock().await == Some(true);
-            if !matches!(login, Login::Failed) || !worked || !self.gate.connection_needed(id) {
+            if !matches!(login, Login::Failed) || *first.lock().await == Some(false) {
                 break;
             }
             conn::tighten_connect_limit();
             tokio::select! {
-                () = self.has_ended() => return Ok(Joining::Unneeded),
+                () = self.has_ended() => {}
                 () = tokio::time::sleep(wait) => wait *= 2,
+            }
+            if self.trial_is_over(id) {
+                return Ok(Joining::Unneeded);
             }
             login = self.log_in(id).await?;
         }
@@ -473,6 +478,11 @@ impl Workers {
     /// faster.
     fn is_trial(&self, id: usize) -> bool {
         id >= self.gate.active()
+    }
+    /// Whether the tuner cannot use this worker any more. It is done once
+    /// everything has been read, even if some still has to be sent.
+    fn trial_is_over(&self, id: usize) -> bool {
+        self.draining.load(Relaxed) || !self.gate.connection_needed(id)
     }
     /// Whether the stream goes only as fast as its producer or consumer, so that
     /// its speed says nothing about the number of workers.
