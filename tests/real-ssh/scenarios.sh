@@ -986,11 +986,13 @@ python3 /usr/local/libexec/syq-test-provider-between-servers.py
 printf 'case: storage authorization through the return connection\n'
 receive_unattended
 python3 /usr/local/libexec/syq-test-storage-authorization.py
+receives_unattended=  # it ends with receiving off
 
 # The cases from here on run in another lab.
 printf 'case: copies between a server and a bucket signed by the invoking machine\n'
 receive_unattended
 python3 /usr/local/libexec/syq-test-server-storage.py
+receives_unattended=  # it ends with receiving off
 
 printf 'case: explicit automatic approval supports unattended copies\n'
 receive_on_laptop
