@@ -4044,7 +4044,16 @@ fn a_worker_leaves_files_for_those_that_took_only_a_few() {
                 assert_eq!(sched.directory_batch(first, 20), Some(1));
             }
         }
-        assert!(matches!(sched.try_next(), Some(Item::File(_))));
+        let Some(Item::File(next)) = sched.try_next() else {
+            panic!("expected a file")
+        };
         assert_eq!(sched.begin_fast_batch(20, 2048), target);
+        // It counts as busy again once it has more than a few.
+        if few {
+            sched.directory_batch(next, 20);
+            drop(sched.in_directory(next));
+            let inner = sched.inner.lock().unwrap();
+            assert_eq!(inner.files.spread.as_ref().unwrap().small.len(), 19);
+        }
     }
 }

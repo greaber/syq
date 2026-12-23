@@ -3106,7 +3106,7 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
 fn requests_to_a_slow_destination_hold_what_it_does_at_once() {
     use std::time::Duration;
     for (reads_fast, busy, expected) in [
-        (true, true, vec![8]),
+        (true, true, vec![12]),
         // They can grow from there.
         (true, false, vec![8, 8, 16, 8]),
         (false, false, vec![1, 4, 16, 19]),
@@ -3116,7 +3116,8 @@ fn requests_to_a_slow_destination_hold_what_it_does_at_once() {
         let second = Duration::from_secs(1);
         sched.note_directory_turns(8, second * if busy { 1 } else { 9 }, second);
         sched.release_preflighted_work();
-        for i in 0..40 {
+        // The last few files of a directory go together.
+        for i in 0..if busy { 12 } else { 40 } {
             sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
         }
         let endpoint = || {
