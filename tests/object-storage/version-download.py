@@ -58,6 +58,8 @@ class Source(Handler):
             return self.unsized(PAYLOAD[:-2])
         if name == '/split' and self.command == 'HEAD':
             return self.reply(302, headers={'Location': '/head-only'})
+        if name == '/split':
+            return self.unsized(PAYLOAD)
         if name == '/head-only':
             return self.reply(200, headers={'ETag': '"other"'}, length=999)
         if name == '/slow' and self.command == 'GET':
@@ -212,12 +214,12 @@ def check(binary, directory, server, case):
         # Different redirect fragments name the same resource for the length.
         cp(url + '/fragments', '--as', target, error='length differs')
         assert target.read_bytes() == b'keep this file'
-        # GET starts at the named URL; HEAD's other resource does not apply.
+        # HEAD leads to another resource, so its length does not apply.
         count = len(server.requests)
         cp(url + '/split', '--as', target)
         assert target.read_bytes() == PAYLOAD
-        gets = [(path.path, headers) for method, path, headers in server.requests[count:] if method == 'GET']
-        assert [path for path, _ in gets] == ['/split'] and 'If-Match' not in gets[0][1], gets
+        assert [(method, path.path) for method, path, _ in server.requests[count:]] == [
+            ('GET', '/split'), ('HEAD', '/split'), ('HEAD', '/head-only')]
         # Replacing a set-ID file never publishes a set-ID download.
         target.chmod(0o6755)
         assert target.stat().st_mode & 0o4000

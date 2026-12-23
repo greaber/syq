@@ -3,76 +3,91 @@ use super::*;
 const MIB: u64 = 1 << 20;
 
 /// A connection in virtual time.
+#[derive(Clone, Copy)]
 struct Line {
-    id: usize,
     /// Bytes a second.
     pace: f64,
     /// Brings nothing after this many bytes.
     stalls: u64,
-    known: Experience,
-    /// Where it reads, from when on.
-    at: Option<(u64, Instant)>,
-    brought: u64,
+    /// How long each request waits for an answer.
+    wait: Duration,
+}
+impl Line {
+    fn new(pace: f64) -> Self {
+        Self {
+            pace,
+            stalls: u64::MAX,
+            wait: SETUP,
+        }
+    }
 }
 
-/// Download `size` bytes over connections of these paces, the first of which
-/// has the whole file ahead of it. Returns the seconds that took and the
-/// requests for ranges.
-fn simulate(size: u64, lines: &[(f64, u64)], wait: Duration) -> (f64, usize) {
+const SETUP: Duration = Duration::from_millis(100);
+
+/// Download `size` bytes over `lines`, the first of which has the response
+/// with the whole file. Returns the seconds that took, the requests for
+/// ranges, and the bytes that arrived for nothing.
+fn simulate(size: u64, lines: &[Line]) -> (f64, usize, u64) {
     const STEP: Duration = Duration::from_millis(10);
+    struct State {
+        known: Experience,
+        /// The part, where the response is, where it ends, and from when on.
+        reading: Option<(usize, u64, u64, Instant)>,
+        whole: bool,
+        brought: u64,
+        used: u64,
+    }
     let start = Instant::now();
     let mut now = start;
-    let mut plan = Plan::new(size, lines.len(), wait);
+    let mut plan = Plan::new(size, lines.len(), SETUP, now);
     plan.running = lines.len();
     assert!(plan.go_on(0, now));
-    let mut lines: Vec<_> = (lines.iter().enumerate())
-        .map(|(number, &(pace, stalls))| Line {
-            id: if number == 0 {
-                FIRST
-            } else {
-                AFTER_FIRST + number
+    let mut states: Vec<_> = (0..lines.len())
+        .map(|number| State {
+            known: Experience {
+                pace: None,
+                wait: SETUP,
             },
-            pace,
-            stalls,
-            known: Experience { pace: None, wait },
-            at: None,
+            reading: (number == 0).then_some((FIRST, 0, size, now)),
+            whole: number == 0,
             brought: 0,
+            used: 0,
         })
         .collect();
-    lines[0].at = Some((0, now));
-    let (mut claims, mut requests) = (Vec::new(), 0);
+    let (mut claims, mut requests, mut wasted) = (Vec::new(), 0, 0);
     while plan.done < size {
         now += STEP;
         assert!(now - start < Duration::from_secs(600), "{plan:?}");
-        for line in &mut lines {
-            let id = line.id;
-            let Some((at, _)) = line.at.filter(|(_, from)| *from <= now) else {
-                if line.at.is_none() {
-                    if let Some(range) = plan.take(id, line.known, now) {
-                        line.at = Some((range.start, now + wait));
-                        requests += 1;
-                    }
+        for (line, state) in lines.iter().zip(&mut states) {
+            let Some((id, at, end, from)) = state.reading else {
+                if let Some((id, range)) = plan.take(state.known, now) {
+                    state.reading = Some((id, range.start, range.end, now + line.wait));
+                    state.used = 0;
+                    requests += 1;
                 }
                 continue;
             };
-            if line.brought >= line.stalls {
+            if from > now || state.brought >= line.stalls {
                 continue;
             }
-            let length = ((line.pace * STEP.as_secs_f64()) as u64).min(size - at);
-            line.brought += length;
-            let (wanted, more) = plan.arrived(id, at..at + length, id == FIRST, now);
-            for range in wanted {
-                plan.done += range.end - range.start;
-                claims.push((range.start, range.end));
-            }
-            line.at = Some((at + length, now));
-            if !more {
-                line.known.pace = plan.parts[&id].pace(now);
-                plan.give_back(id);
-                line.at = None;
-                if id == FIRST {
-                    line.id = AFTER_FIRST;
-                }
+            let length = ((line.pace * STEP.as_secs_f64()) as u64).min(end - at);
+            state.brought += length;
+            let (wanted, more) = plan.arrived(id, at..at + length, state.whole, now);
+            let used: u64 = wanted.iter().map(|range| range.end - range.start).sum();
+            state.used += used;
+            wasted += length - used;
+            plan.done += used;
+            claims.extend(wanted.into_iter().map(|range| (range.start, range.end)));
+            state.reading = Some((id, at + length, end, from));
+            if !more || at + length == end {
+                plan.leave(id);
+                state.reading = None;
+                state.whole = false;
+                let seconds = (now + STEP + line.wait - from).as_secs_f64();
+                state.known = Experience {
+                    pace: Some(state.used as f64 / seconds).filter(|pace| *pace > 0.0),
+                    wait: line.wait,
+                };
             }
         }
     }
@@ -81,14 +96,12 @@ fn simulate(size: u64, lines: &[(f64, u64)], wait: Duration) -> (f64, usize) {
     assert_eq!(claims.first().unwrap().0, 0);
     assert_eq!(claims.last().unwrap().1, size);
     assert!(claims.windows(2).all(|pair| pair[0].1 == pair[1].0));
-    ((now - start).as_secs_f64(), requests)
+    ((now - start).as_secs_f64(), requests, wasted)
 }
-
-const NEVER: u64 = u64::MAX;
 
 #[test]
 fn equal_connections_share_a_file_evenly() {
-    let (seconds, requests) = simulate(256 * MIB, &[(4e6, NEVER); 8], Duration::from_millis(100));
+    let (seconds, requests, _) = simulate(256 * MIB, &[Line::new(4e6); 8]);
     let ideal = 256.0 * MIB as f64 / 32e6;
     assert!(seconds < ideal * 1.15, "{seconds} s, ideally {ideal} s");
     assert!(requests < 100, "{requests} requests");
@@ -96,9 +109,9 @@ fn equal_connections_share_a_file_evenly() {
 
 #[test]
 fn slow_connections_do_not_hold_up_a_fast_first_one() {
-    let mut lines = [(5e4, NEVER); 4];
-    lines[0].0 = 10e6;
-    let (seconds, _) = simulate(64 * MIB, &lines, Duration::from_millis(100));
+    let mut lines = [Line::new(5e4); 4];
+    lines[0].pace = 10e6;
+    let (seconds, ..) = simulate(64 * MIB, &lines);
     let alone = 64.0 * MIB as f64 / 10e6;
     // The others would need another 14 seconds for what they had taken.
     assert!(seconds < alone + 1.5, "{seconds} s, alone {alone} s");
@@ -106,73 +119,157 @@ fn slow_connections_do_not_hold_up_a_fast_first_one() {
 
 #[test]
 fn a_slow_first_connection_is_relieved() {
-    let mut lines = [(10e6, NEVER); 4];
-    lines[0].0 = 1e5;
-    let (seconds, _) = simulate(64 * MIB, &lines, Duration::from_millis(100));
+    let mut lines = [Line::new(10e6); 4];
+    lines[0].pace = 1e5;
+    let (seconds, ..) = simulate(64 * MIB, &lines);
     let ideal = 64.0 * MIB as f64 / 30e6;
-    assert!(seconds < ideal * 1.5, "{seconds} s, ideally {ideal} s");
+    assert!(seconds < ideal + 1.5, "{seconds} s, ideally {ideal} s");
+}
+
+/// A rule that helps one case can cost another more. A change of the rules
+/// should not raise the average.
+#[test]
+fn little_time_is_lost_over_many_kinds_of_connections() {
+    let (mut lost, mut cases) = (0.0, 0);
+    for size in [16, 48, 128, 256] {
+        for count in [2, 4, 8, 16] {
+            for (pace, wait) in [(1e6, 30), (2.5e6, 10), (5e6, 80), (12e6, 30), (12e6, 250)] {
+                for uneven in [0.0, 0.15] {
+                    let line = |number: usize| Line {
+                        pace: pace * (1.0 - (number * 7 % 5) as f64 * uneven),
+                        wait: Duration::from_millis(wait),
+                        ..Line::new(pace)
+                    };
+                    let lines: Vec<_> = (0..count).map(line).collect();
+                    let together: f64 = lines.iter().map(|line| line.pace).sum();
+                    let ideal = (size * MIB) as f64 / together;
+                    let (seconds, ..) = simulate(size * MIB, &lines);
+                    lost += (seconds - ideal) / (ideal + 3.0 * wait as f64 / 1e3);
+                    cases += 1;
+                }
+            }
+        }
+    }
+    let average = lost / f64::from(cases);
+    assert!(average < 0.25, "{:.1}% on average", average * 100.0);
 }
 
 #[test]
 fn stalled_connections_are_relieved() {
     for stalled in [0, 2] {
-        let mut lines = [(10e6, NEVER); 4];
-        lines[stalled].1 = 3 * MIB;
-        let (seconds, _) = simulate(64 * MIB, &lines, Duration::from_millis(100));
+        let mut lines = [Line::new(10e6); 4];
+        lines[stalled].stalls = 3 * MIB;
+        let (seconds, ..) = simulate(64 * MIB, &lines);
         assert!(
-            seconds < 6.0,
+            seconds < 5.0,
             "{seconds} s with connection {stalled} stalled"
         );
     }
 }
 
+/// Answers can take much longer than the first one did. Asking again must
+/// not make the server start over, whichever connections it is slow for.
 #[test]
-fn what_a_connection_gives_back_joins_what_is_free() {
-    let now = Instant::now();
-    let mut plan = Plan::new(8 * MIB, 4, Duration::ZERO);
-    let known = Experience {
+fn slow_answers_are_waited_for() {
+    for seconds in [1, 3, 10, 50] {
+        for slow in [&[1, 2, 3][..], &[1, 2], &[3]] {
+            let mut lines = [Line::new(4e6); 4];
+            for number in slow {
+                lines[*number].wait = Duration::from_secs(seconds);
+            }
+            let (took, requests, wasted) = simulate(64 * MIB, &lines);
+            let alone = 64.0 * MIB as f64 / 4e6;
+            let case = format!(
+                "{slow:?} at {seconds} s: {took} s, {requests} requests, {wasted} bytes for nothing"
+            );
+            assert!(took < alone + 2.0 * seconds as f64, "{case}");
+            assert!(requests < 60 && wasted < 16 * MIB, "{case}");
+        }
+    }
+}
+
+fn new() -> Experience {
+    Experience {
         pace: None,
         wait: Duration::ZERO,
-    };
-    for id in 1..=3 {
-        let range = plan.take(id, known, now).unwrap();
-        assert_eq!(range.end - range.start, MIB);
     }
-    assert_eq!(
-        plan.claim(2, 6 * MIB, MIB / 2, now),
-        6 * MIB..6 * MIB + MIB / 2
-    );
-    for id in [2, 1, 3] {
-        plan.give_back(id);
+}
+
+fn plan(size: u64, limit: usize) -> (Plan, Instant) {
+    let now = Instant::now();
+    (Plan::new(size, limit, Duration::ZERO, now), now)
+}
+
+#[test]
+fn what_a_connection_gives_back_joins_what_is_free() {
+    let (mut plan, now) = plan(8 * MIB, 4);
+    let ids: Vec<_> = (0..3)
+        .map(|_| {
+            let (id, range) = plan.take(new(), now).unwrap();
+            assert_eq!(range.end - range.start, MIB);
+            id
+        })
+        .collect();
+    let half = plan.claim(ids[1], 6 * MIB, MIB / 2, false, now);
+    assert_eq!(half, 6 * MIB..6 * MIB + MIB / 2);
+    for id in [ids[1], ids[0], ids[2]] {
+        plan.leave(id);
     }
     let free: Vec<_> = plan.free.into_iter().collect();
     assert_eq!(free, [(0, 6 * MIB), (6 * MIB + MIB / 2, 8 * MIB)]);
 }
 
+#[test]
+fn a_silent_part_gets_one_more_reader_and_the_first_response_counts() {
+    for breaks in [true, false] {
+        let (mut plan, start) = plan(MIB, 4);
+        let (id, range) = plan.take(new(), start).unwrap();
+        assert_eq!(range, 0..MIB);
+        assert_eq!(plan.take(new(), start), None);
+        let later = start + STALLED;
+        assert_eq!(plan.take(new(), later), Some((id, 0..MIB)));
+        assert_eq!(plan.take(new(), later + STALLED * 100), None);
+        // Both use the same part, so they only differ in what comes when.
+        let half = MIB / 2;
+        let (wanted, more) = plan.arrived(id, 0..half, false, later);
+        assert_eq!((wanted[0].clone(), more), (0..half, true));
+        let (wanted, more) = plan.arrived(id, 0..half, false, later);
+        assert!(wanted.is_empty() && !more);
+        plan.leave(id);
+        assert!(plan.free.is_empty());
+        if breaks {
+            // The one that is left ends too, and the rest is free again.
+            plan.leave(id);
+            assert_eq!(plan.take(new(), later).unwrap().1, half..MIB);
+        } else {
+            let (wanted, more) = plan.arrived(id, half..MIB, false, later);
+            assert_eq!((wanted[0].clone(), more), (half..MIB, false));
+        }
+    }
+}
+
 /// Ranges that were asked for may all be refused.
 #[test]
 fn the_first_connection_waits_for_no_range_before_one_has_arrived() {
-    let now = Instant::now();
-    let known = Experience {
-        pace: None,
-        wait: Duration::ZERO,
-    };
     for arrived in [false, true] {
-        let mut plan = Plan::new(8 * MIB, 4, Duration::ZERO);
+        let (mut plan, now) = plan(8 * MIB, 4);
         assert!(plan.go_on(0, now));
-        plan.claim(FIRST, 0, MIB, now);
-        assert_eq!(plan.take(2, known, now), Some(7 * MIB..8 * MIB));
-        assert_eq!(plan.take(3, known, now), Some(6 * MIB..7 * MIB));
+        plan.claim(FIRST, 0, MIB, true, now);
+        let (a, range) = plan.take(new(), now).unwrap();
+        assert_eq!(range, 7 * MIB..8 * MIB);
+        let (b, range) = plan.take(new(), now).unwrap();
+        assert_eq!(range, 6 * MIB..7 * MIB);
         if arrived {
-            plan.claim(2, 7 * MIB, MIB / 2, now);
+            plan.claim(a, 7 * MIB, MIB / 2, false, now);
         }
-        plan.claim(FIRST, MIB, 5 * MIB, now);
+        plan.claim(FIRST, MIB, 5 * MIB, true, now);
         assert_eq!(plan.go_on(6 * MIB, now), !arrived);
         // What still comes after all is not written twice.
-        let late = plan.claim(3, 6 * MIB, MIB, now);
+        let late = plan.claim(b, 6 * MIB, MIB, false, now);
         assert_eq!(late.is_empty(), !arrived);
         if !arrived {
-            assert_eq!(plan.claim(FIRST, 6 * MIB, 2 * MIB, now), 6 * MIB..8 * MIB);
+            let rest = plan.claim(FIRST, 6 * MIB, 2 * MIB, true, now);
+            assert_eq!(rest, 6 * MIB..8 * MIB);
         }
     }
 }
@@ -180,45 +277,35 @@ fn the_first_connection_waits_for_no_range_before_one_has_arrived() {
 /// Bytes arrive in pieces that do not end where parts do.
 #[test]
 fn bytes_can_reach_into_what_is_free_behind_a_part() {
-    let now = Instant::now();
-    let known = Experience {
-        pace: None,
-        wait: Duration::ZERO,
-    };
-    let mut plan = Plan::new(8 * MIB, 4, Duration::ZERO);
-    assert!(plan.go_on(0, now));
-    assert_eq!(plan.take(2, known, now), Some(7 * MIB..8 * MIB));
-    let (wanted, more) = plan.arrived(FIRST, 0..7 * MIB - 5, true, now);
-    assert_eq!(wanted.as_slice(), std::slice::from_ref(&(0..7 * MIB - 5)));
-    assert!(more);
     // The other connection was refused, or still waits.
     for refused in [true, false] {
-        let mut plan = Plan {
-            free: plan.free.clone(),
-            parts: BTreeMap::from([
-                (FIRST, Part::new(&(7 * MIB - 5..7 * MIB), now)),
-                (2, Part::new(&(7 * MIB..8 * MIB), now)),
-            ]),
-            ..Plan::new(8 * MIB, 4, Duration::ZERO)
-        };
+        let (mut plan, now) = plan(8 * MIB, 4);
+        assert!(plan.go_on(0, now));
+        let (other, range) = plan.take(new(), now).unwrap();
+        assert_eq!(range, 7 * MIB..8 * MIB);
+        let (wanted, more) = plan.arrived(FIRST, 0..7 * MIB - 5, true, now);
+        assert_eq!((wanted[0].clone(), more), (0..7 * MIB - 5, true));
         if refused {
-            plan.give_back(2);
+            plan.leave(other);
         }
         let (wanted, more) = plan.arrived(FIRST, 7 * MIB - 5..7 * MIB + 9, true, now);
         assert_eq!(wanted, [7 * MIB - 5..7 * MIB, 7 * MIB..7 * MIB + 9]);
         assert!(more);
         let (wanted, more) = plan.arrived(FIRST, 7 * MIB + 9..8 * MIB, true, now);
-        let rest = 7 * MIB + 9..8 * MIB;
-        assert_eq!(wanted.as_slice(), std::slice::from_ref(&rest));
-        assert!(!more);
+        assert_eq!((wanted[0].clone(), more), (7 * MIB + 9..8 * MIB, false));
     }
 }
 
 #[test]
-fn another_version_ends_the_sharing() {
-    let mut plan = Plan::new(MIB, 8, Duration::ZERO);
+fn another_version_ends_the_sharing_for_good() {
+    let (mut plan, now) = plan(MIB, 8);
     plan.running = 8;
-    plan.failed(Refusal::Changed.into(), false, Instant::now());
+    plan.ranged = true;
+    plan.failed(Refusal::Changed.into(), false, now);
+    assert_eq!((plan.limit, plan.most), (1, 1));
+    // Others that fail later do not raise it again, nor does time.
+    plan.failed(refused(), false, now);
+    plan.recover(now + HOLD * 2);
     assert_eq!((plan.limit, plan.most), (1, 1));
 }
 
@@ -226,18 +313,15 @@ fn another_version_ends_the_sharing() {
 /// what is free behind that when nobody else can.
 #[test]
 fn the_first_connection_reads_across_a_gap_only_alone() {
-    let now = Instant::now();
-    let mut plan = Plan::new(8 * MIB, 2, Duration::ZERO);
+    let (mut plan, now) = plan(8 * MIB, 2);
     plan.free = BTreeMap::from([(4 * MIB, 8 * MIB)]);
     plan.ranged = true;
     assert!(!plan.go_on(MIB, now));
     plan.most = 1;
     assert!(plan.go_on(MIB, now));
-    assert!(plan.claim(FIRST, MIB, MIB, now).is_empty());
-    assert_eq!(
-        plan.claim(FIRST, 7 * MIB / 2, MIB, now),
-        4 * MIB..9 * MIB / 2
-    );
+    assert_eq!(plan.arrived(FIRST, MIB..2 * MIB, true, now), (vec![], true));
+    let (wanted, more) = plan.arrived(FIRST, 7 * MIB / 2..9 * MIB / 2, true, now);
+    assert_eq!((wanted[0].clone(), more), (4 * MIB..9 * MIB / 2, true));
 }
 
 fn refused() -> Error {
@@ -246,20 +330,26 @@ fn refused() -> Error {
 
 #[test]
 fn refusals_lower_the_number_of_connections() {
-    let now = Instant::now();
-    let mut plan = Plan::new(MIB, 4, Duration::ZERO);
+    let (mut plan, now) = plan(MIB, 4);
     plan.running = 4;
     plan.failed(anyhow::anyhow!("broken"), true, now);
     assert_eq!((plan.limit, plan.most), (4, MOST));
     plan.failed(refused(), false, now);
     assert_eq!((plan.limit, plan.most, plan.running), (2, 2, 2));
     assert!(!plan.wanted(now));
+    // It may allow more again later, unless it never sent a range.
+    plan.recover(now + HOLD);
+    assert_eq!(plan.most, 2);
+    plan.ranged = true;
+    plan.recover(now + HOLD / 2);
+    assert_eq!(plan.most, 2);
+    plan.recover(now + HOLD);
+    assert_eq!(plan.most, 4);
 }
 
 #[test]
 fn many_refusals_at_once_leave_all_attempts_to_the_last_connection() {
-    let now = Instant::now();
-    let mut plan = Plan::new(MIB, 16, Duration::ZERO);
+    let (mut plan, now) = plan(MIB, 16);
     plan.running = 16;
     for _ in 0..16 {
         plan.failed(refused(), false, now);
@@ -381,6 +471,9 @@ fn a_part_has_to_be_what_was_asked_for() {
         accept(here, 200, &[tag]),
         Err(Refusal::Status(StatusCode::OK))
     );
+    // The version of an error page says nothing.
+    let status = Refusal::Status(StatusCode::FORBIDDEN);
+    assert_eq!(accept(here, 403, &[other]), Err(status));
 }
 
 /// Nothing may write once the file is no longer the download's own.
@@ -413,11 +506,29 @@ fn content_ranges_have_to_be_complete() {
 /// The numbers of connections that `Tuner` goes through when `speed` tells
 /// what so many reach together, in bytes a second.
 fn tune(size: u64, setup: u64, most: usize, speed: impl Fn(usize) -> f64) -> Vec<usize> {
+    follow(size, setup, most, usize::MAX, speed)
+}
+
+/// The same for a long download, but only for so many hundredths of a second.
+fn tune_for(steps: usize, speed: impl FnMut(usize) -> f64) -> Vec<usize> {
+    follow(1 << 40, 20, MOST, steps, speed)
+}
+
+fn follow(
+    size: u64,
+    setup: u64,
+    most: usize,
+    steps: usize,
+    mut speed: impl FnMut(usize) -> f64,
+) -> Vec<usize> {
     let mut now = Instant::now();
     let mut tuner = Tuner::new(size, Duration::from_millis(setup), now);
     let (mut done, mut limit) = (0.0, tuner.limit());
     let mut limits = vec![limit];
-    while (done as u64) < size {
+    for _ in 0..steps {
+        if done as u64 >= size {
+            break;
+        }
         now += Duration::from_millis(10);
         done += speed(limit) * 0.01;
         let next = tuner.observe((done as u64).min(size), most, now);
@@ -442,6 +553,21 @@ fn more_connections_are_opened_while_they_pay() {
 #[test]
 fn connections_that_do_not_pay_are_closed() {
     assert_eq!(tune(1 << 30, 20, MOST, |_| 100e6), [4, 8, 4]);
+}
+
+#[test]
+fn silence_changes_nothing() {
+    assert_eq!(tune_for(200, |_| 0.0), [4]);
+    let mut calls = 0;
+    let paused = move |_| {
+        calls += 1;
+        if calls > 1000 {
+            0.0
+        } else {
+            100e6
+        }
+    };
+    assert_eq!(tune_for(3000, paused), [4, 8, 4]);
 }
 
 #[test]

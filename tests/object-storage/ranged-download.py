@@ -80,6 +80,12 @@ class Source(BaseHTTPRequestHandler):
         first, last = map(int, asked.removeprefix('bytes=').split('-'))
         if name == 'moved' and self.path == '/moved':
             return self.send(302, {'Location': '/moved/elsewhere'})
+        if name == 'delayed':
+            with self.server.lock:
+                began = self.server.began.setdefault(name, time.monotonic())
+            if asked and time.monotonic() > began + 0.5:
+                # It was quick at first.
+                time.sleep(3)
         if name == 'turned' and number > 2:
             return self.send(429)
         if name == 'overlong':
@@ -108,19 +114,20 @@ class Source(BaseHTTPRequestHandler):
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
+        name = self.path.split('/')[1]
+        pace = PACE / 8 if name == 'delayed' else PACE
         if length is not None:
             self.close_connection = True
             data = data[:length if length >= 0 else MIB // 8]
         if self.headers['Range'] is None and len(data) > MIB:
             self.wfile.write(data[:MIB])
             data = data[MIB:]
-            name = self.path.split('/')[1]
             with self.server.lock:
                 self.server.lock.wait_for(lambda: len(self.server.seen[name]) >= REQUESTS.get(name, 2), 30)
         began = time.monotonic()
         for start in range(0, len(data), MIB // 4):
             self.wfile.write(data[start:start + MIB // 4])
-            time.sleep(max(0, began + start / PACE - time.monotonic()))
+            time.sleep(max(0, began + start / pace - time.monotonic()))
         if length == -1:
             self.server.release.wait(50)
 
@@ -155,7 +162,7 @@ def download(binary, directory, server, name, error=None):
 
 def check(binary, directory, server):
     names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'overlong', 'mixed',
-             'broken', 'turned', 'expiring', 'stalled', 'weak', 'unversioned', 'fresh', 'unannounced']
+             'broken', 'turned', 'delayed', 'expiring', 'stalled', 'weak', 'unversioned', 'fresh', 'unannounced']
     with ThreadPoolExecutor(len(names) + 1) as pool:
         replaced = pool.submit(download, binary, directory, server, 'replaced', 'changed during the download')
         results = dict(zip(names, pool.map(lambda name: download(binary, directory, server, name), names)))
@@ -176,6 +183,8 @@ def check(binary, directory, server):
         assert len(whole) == 1 and 1 <= len(ranged) <= 6, (name, len(whole), len(ranged))
     assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 2)
     assert sum(path == '/expiring' for path, _, _ in results['expiring'][1]) >= 1
+    # Slow answers are not asked for again and again.
+    assert len(results['delayed'][1]) < 60, len(results['delayed'][1])
     # The server sent part of a range and then nothing but whole files.
     assert len(results['turned'][0]) >= 1, results['turned']
     # Others took over long before the connection would have timed out.
@@ -206,7 +215,8 @@ def interrupt(binary, directory, server):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), Source) as server:
-        server.seen, server.active, server.lock, server.release = {}, {}, Condition(), Event()
+        server.seen, server.active, server.began = {}, {}, {}
+        server.lock, server.release = Condition(), Event()
         server.daemon_threads = True
         thread = Thread(target=server.serve_forever)
         thread.start()

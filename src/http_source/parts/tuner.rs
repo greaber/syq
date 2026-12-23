@@ -1,5 +1,5 @@
 //! How many connections to use, from how fast the file arrives.
-use super::{LEAST, MOST};
+use super::{HOLD, LEAST, MOST};
 use std::time::{Duration, Instant};
 
 /// The connections to begin with, as far as the file is large enough.
@@ -18,8 +18,6 @@ const WINDOW: Duration = Duration::from_millis(100);
 /// The share of their fair speed that further connections have to add. When
 /// something else holds the download back, they add nothing.
 const PAYING: f64 = 0.25;
-/// How long to stay with a number after more did not pay.
-const HOLD: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(super) struct Tuner {
@@ -97,6 +95,10 @@ impl Tuner {
     }
 
     fn judge(&mut self, speed: f64, left: u64, most: usize, now: Instant) {
+        if speed <= 0.0 {
+            // Nothing arrives at all, whatever the number.
+            return;
+        }
         if let Some((fewer, slower)) = self.before {
             let added = self.limit as f64 / fewer as f64 - 1.0;
             if speed < slower * (1.0 + PAYING * added) {

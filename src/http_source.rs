@@ -104,22 +104,6 @@ fn request(
     }
 }
 
-/// The condition that asks for the representation that `headers` describe: a
-/// strong ETag, or else a valid Last-Modified time.
-fn validator(headers: &http::HeaderMap) -> Option<(HeaderName, HeaderValue)> {
-    if let Some(tag) = headers
-        .get(header::ETAG)
-        .filter(|tag| tag.as_bytes().starts_with(b"\""))
-    {
-        return Some((header::IF_MATCH, tag.clone()));
-    }
-    last_modified(headers)?;
-    Some((
-        header::IF_UNMODIFIED_SINCE,
-        headers[header::LAST_MODIFIED].clone(),
-    ))
-}
-
 fn last_modified(headers: &http::HeaderMap) -> Option<i64> {
     http_date(headers.get(header::LAST_MODIFIED)?)
 }
@@ -151,24 +135,31 @@ fn complete(status: StatusCode) -> Result<()> {
 
 /// Whether the body says itself where it ends.
 fn framed(headers: &http::HeaderMap) -> bool {
-    headers.contains_key(header::TRANSFER_ENCODING)
+    let codings = headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .next_back();
+    codings.is_some_and(|codings| {
+        codings
+            .as_bytes()
+            .to_ascii_lowercase()
+            .ends_with(b"chunked")
+    })
 }
 
 /// The length that HEAD gives for the file at `url`. A response that only
 /// ends with its connection does not show whether it is complete.
 fn length_from_head(agent: &ureq::Agent, url: &Url, get: &http::HeaderMap) -> Result<Option<u64>> {
     let mut inspected = url.clone();
-    let head = match request(agent, &mut inspected, true, &[]) {
-        Ok((head, _)) if head.status() == StatusCode::OK => head,
-        _ => return Ok(None),
-    };
+    let (head, _) = request(agent, &mut inspected, true, &[])
+        .context("check the length of an HTTP source that did not announce it")?;
+    if head.status() != StatusCode::OK || inspected != *url {
+        return Ok(None);
+    }
     let head = head.headers();
     let same = [header::ETAG, header::LAST_MODIFIED]
         .iter()
         .all(|name| (get.get(name).zip(head.get(name))).is_none_or(|(a, b)| a == b));
-    if inspected != *url {
-        return Ok(None);
-    }
     ensure!(
         same,
         "HTTP source changed during the download; retry the copy"
