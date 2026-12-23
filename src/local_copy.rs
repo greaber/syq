@@ -40,8 +40,9 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     let mut next = block;
     while off < length {
         let end = length.min((off / MAX_RANGE + 1) * MAX_RANGE);
-        // The kernel has accepted these two files once it has compared a
-        // block, so the places of their extents are on the same device.
+        // By now the kernel has compared a block, so it can share between
+        // these two files. Places on different filesystems would say nothing
+        // about each other.
         if off > 0 && share_extents(source, destination, off, end - off) {
             shared += end - off;
             off = end;
