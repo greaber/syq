@@ -4312,6 +4312,7 @@ impl Worker {
             // the contents even when that same quick check would pass.
             let quick = opts.hardlinks
                 && job.entry.nlink > 1
+                && !job.replace
                 && !job.compared
                 && !opts.has_expected_for(job)
                 && self.quick_match(job);

@@ -1787,6 +1787,12 @@ fn changed_groups(t: &Tmp) {
     ] {
         pair("src", group, &source, 1_600_000_000);
     }
+    // Large enough to be streamed: one new, and one with no block in common.
+    let large = prng(3 << 20, 6);
+    for group in ["large-new", "large-changed"] {
+        pair("src", group, &large, 1_600_000_000);
+    }
+    pair("dst", "large-changed", &prng(3 << 20, 7), 1_500_000_000);
     pair("dst", "times", &source, 1_500_000_000);
     pair("dst", "edited", &edited, 1_500_000_000);
     pair(
@@ -1850,20 +1856,39 @@ fn linked_names(root: &Path) -> Vec<(String, String, u32, i64, Vec<u8>)> {
 #[test]
 fn changed_hardlink_groups_end_the_same_compared_together_or_one_by_one() {
     // `-rtH` keeps the set-ID bits of a file it replaces, as `-aH` does not.
-    for options in [
-        &["-aH"][..],
-        &["-aH", "-W"],
-        &["-aH", "--checksum"],
-        &["-rtH"],
+    for (pull, options) in [
+        (false, &["-aH"][..]),
+        (true, &["-aH"]),
+        (false, &["-aH", "-W"]),
+        (false, &["-aH", "--checksum"]),
+        (false, &["-aH", "--inplace"]),
+        (false, &["-rtH"]),
     ] {
         let copy = |together: bool| {
             let t = Tmp::new();
             changed_groups(&t);
-            let (src, dst) = (t.s("src/"), format!("host:{}", t.s("dst/")));
-            let mut args = options.to_vec();
-            args.extend(["--rsync-path", env!("CARGO_BIN_EXE_syq"), &src, &dst]);
-            let mut command = remote_syq_command(&t, &fake_rsh(&t), &args);
-            command.env("SYQ_TEST_REGISTERED_STATS", t.path("stats"));
+            let (mut src, mut dst) = (t.s("src/"), t.s("dst/"));
+            if pull {
+                src.insert_str(0, "host:");
+            } else {
+                dst.insert_str(0, "host:");
+            }
+            // Any tuning option would keep new files from being streamed.
+            let mut command = compat_command();
+            command
+                .args(options)
+                .arg("-e")
+                .arg(fake_rsh(&t))
+                .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+                .args(["--syq-no-tcp", "--no-progress"])
+                .args(["--resource-limits=workers=1", &src, &dst])
+                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                .env("XDG_CONFIG_HOME", t.path("config"))
+                .env("XDG_CACHE_HOME", t.path("cache"))
+                .env("SYQ_TEST_REGISTERED_STATS", t.path("stats"))
+                .env("SYQ_DEBUG", "1");
             if !together {
                 command.env("SYQ_TEST_PER_FILE_COMPARISON", "1");
             }
@@ -1889,16 +1914,22 @@ fn changed_hardlink_groups_end_the_same_compared_together_or_one_by_one() {
                 .lines()
                 .map(|line| line.parse().unwrap())
                 .collect();
-            (names, checks)
+            let streamed = tuning_observed(&output)["streamed_patches"].clone();
+            (names, checks, streamed)
         };
-        let (together, grouped_checks) = copy(true);
-        let (alone, single_checks) = copy(false);
+        let (together, grouped_checks, streamed) = copy(true);
+        let (alone, single_checks, _) = copy(false);
         assert!(together == alone, "{options:?}");
         // Without block reuse nothing is compared first.
         assert!(
             options.contains(&"-W") || grouped_checks.len() < single_checks.len(),
             "{options:?}: {grouped_checks:?} {single_checks:?}"
         );
+        if options == ["-aH"] {
+            // The large new file, and in an upload the changed one too.
+            let least = if pull { 1 } else { 2 };
+            assert!(streamed.as_u64() >= Some(least), "pull {pull}: {streamed}");
+        }
     }
 }
 
