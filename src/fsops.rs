@@ -2489,6 +2489,15 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
+    /// The source this session registered, if it is a single one.
+    pub(crate) fn only_source(&self) -> Option<RegisteredPath> {
+        let mut roots = self.source_roots.iter();
+        let (Some((&root, handle)), None) = (roots.next(), roots.next()) else {
+            return None;
+        };
+        RegisteredPath::new(root, handle.selection.clone()).ok()
+    }
+
     /// Require an exact regular file at registration and recheck its
     /// identity at scan time, as for an individual scan.
     pub(crate) fn scan_registered_file(&self, source: &RegisteredPath) -> Result<Entry> {
@@ -2831,7 +2840,9 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
-            Request::ScanFiles(_) => bail!("file scans require a source session"),
+            Request::ScanFiles(_) | Request::ScanRegistered { .. } => {
+                bail!("file scans require a source session")
+            }
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
                 for path in paths {
