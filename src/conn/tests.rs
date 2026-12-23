@@ -1264,6 +1264,7 @@ fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let info = TcpInfo {
@@ -2242,12 +2243,15 @@ fn capped_reads_keep_the_prefix_and_drain_the_rest() {
 
 #[test]
 fn captured_commands_bound_both_streams_and_feed_input() {
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
+    let child = Command::new("sh")
+        .arg("-c")
         .arg("cat >/dev/null; head -c 3000000 /dev/zero; echo boom >&2; exit 3")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = run_captured(&mut cmd, Some(b"input")).unwrap();
+        .stderr(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let out = capture(child, Some(b"input")).unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(out.stdout.bytes.len(), MAX_BOOTSTRAP_OUTPUT_BYTES);
     assert!(out.stdout.truncated);
@@ -2361,6 +2365,7 @@ fn ssh_inherits_host_key_policy() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let command = spec.ssh_command(SshConnection::Independent, false);
@@ -2429,6 +2434,7 @@ fn worker_tcp_fallback_survives_broken_stderr() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let endpoint = Endpoint::Remote(spec.clone());
@@ -2470,6 +2476,7 @@ fn ssh_workers_reuse_the_private_control_socket_only_when_enabled() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let args = |connection| {
@@ -2565,6 +2572,7 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let resolved = |connection| {
@@ -2727,16 +2735,23 @@ fn syq_connects_only_for_new_ssh_logins() {
     let offered = |spec: &RemoteSpec, connection| {
         let mut login = spec.ssh_command(connection, false);
         login.arg("syq --server");
-        let offered = spec.offer_connection(connection, &login, None);
-        offered.map(|(command, _)| command)
+        let (command, offer) = spec.offer_connection(connection, &login, None)?;
+        offer.map(|_| command)
     };
-    assert!(offered(&spec, SshConnection::Independent).is_none());
-    spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::new().unwrap()));
-    for login in [
+    let logins = [
         SshConnection::Control,
         SshConnection::Independent,
         SshConnection::OptionalUpload,
-    ] {
+    ];
+    // As for a copy that a server runs, or one to an enrolled receiver.
+    spec.receiver_host = Some(std::sync::Arc::new(ReceiverHost {
+        hostname: "example".into(),
+        approving: None,
+        proxied: false,
+    }));
+    assert!(logins.iter().all(|login| offered(&spec, *login).is_some()));
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::new().unwrap()));
+    for login in logins {
         let command = offered(&spec, login).unwrap();
         // ssh takes the first value, so these come before the user's own.
         let arguments: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
@@ -2747,7 +2762,8 @@ fn syq_connects_only_for_new_ssh_logins() {
     for session in [SshConnection::Worker, SshConnection::OptionalChannel] {
         assert!(offered(&spec, session).is_none(), "{session:?}");
     }
-    // A control may join a persistent master and need no connection.
+    // The first control becomes the persistent master, which a later one
+    // joins, and then needs no connection.
     let directory = crate::test_support::short_tempdir().unwrap();
     let base = directory.path().join("scope");
     crate::persistence::initialize_scope(&base).unwrap();
@@ -2755,8 +2771,22 @@ fn syq_connects_only_for_new_ssh_logins() {
     spec.ssh_multiplexer = Some(std::sync::Arc::new(
         SshMultiplexer::persistent(&scope, None, "example", None, None).unwrap(),
     ));
-    assert!(offered(&spec, SshConnection::Control).is_none());
+    let control = spec.ssh_multiplexer.as_ref().unwrap().control_path();
+    let becomes_master = || {
+        let command = offered(&spec, SshConnection::Control)?;
+        let arguments: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        let master = arguments.iter().find(|a| a.starts_with("ControlMaster="));
+        Some(master.unwrap().to_string())
+    };
+    assert_eq!(becomes_master().unwrap(), "ControlMaster=yes");
+    let master = std::os::unix::net::UnixListener::bind(control).unwrap();
+    assert_eq!(becomes_master(), None);
     assert!(offered(&spec, SshConnection::Independent).is_some());
+    // One that is gone must not keep the next one from its socket.
+    drop(master);
+    assert!(control.exists());
+    assert_eq!(becomes_master().unwrap(), "ControlMaster=yes");
+    assert!(!control.exists());
     // A server counts connections that do not log in.
     assert!(
         server.accept().is_err(),
@@ -2775,9 +2805,7 @@ fn ssh_connects_when_its_configuration_depends_on_the_login() {
         ["one", "proxied", "one"].map(|remote| {
             let mut login = Command::new(&ssh);
             login.args(["--", "example", remote]);
-            connections
-                .offer(&login, &[], "example", None, &|| false)
-                .is_none()
+            connections.offer(&login, &[], None, &|| false).is_none()
         })
     };
     assert_eq!(left_to_ssh(""), [false; 3]);
@@ -2802,6 +2830,41 @@ fn ssh_connects_when_its_configuration_depends_on_the_login() {
     std::env::remove_var("LD_PRELOAD");
 }
 
+/// ssh asks the user about the key once, and saves it for the next login.
+#[cfg(debug_assertions)]
+#[test]
+fn ssh_connects_only_until_it_knows_the_hosts_key() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let keys = temporary.path().join("known_hosts");
+    let config = format!(
+        "echo 'stricthostkeychecking ask'\necho 'userknownhostsfile {}'",
+        keys.display()
+    );
+    let ssh = ssh_with_configuration(temporary.path(), &server, &config);
+    let connections = crate::ssh_connect::Connections::default();
+    let left_to_ssh = || {
+        let mut login = Command::new(&ssh);
+        login.args(["--", "example", "syq --server"]);
+        let options = ["-o".into(), "ControlPersist=5".into()];
+        let (command, offer) = connections
+            .offer(&login, &options, None, &|| false)
+            .unwrap();
+        let arguments: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        let (options, login) = arguments.split_at(arguments.len() - 3);
+        assert!(options.ends_with(&["-o", "ControlPersist=5"]));
+        assert_eq!(login, ["--", "example", "syq --server"]);
+        assert_eq!(options.len() == 2, offer.is_none());
+        offer.is_none()
+    };
+    assert!(left_to_ssh());
+    assert!(left_to_ssh());
+    let port = server.local_addr().unwrap().port();
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    std::fs::write(&keys, format!("[127.0.0.1]:{port} {key}\n")).unwrap();
+    assert!(!left_to_ssh());
+}
+
 /// What an ssh's helper does with the offered socket.
 #[cfg(debug_assertions)]
 #[derive(Clone, Copy, PartialEq)]
@@ -2820,9 +2883,8 @@ fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: boo
     let mut login = Command::new(&ssh);
     login.args(["--", "example", "syq --server"]);
     let connections = crate::ssh_connect::Connections::default();
-    let (command, offer) = connections
-        .offer(&login, &[], "example", None, &|| false)
-        .unwrap();
+    let (command, offer) = connections.offer(&login, &[], None, &|| false).unwrap();
+    let offer = offer.unwrap();
     let fetch = command.get_args().nth(3).unwrap().to_str().unwrap();
     let socket = fetch.rsplit(' ').next().unwrap().to_owned();
     let (output, ssh_output) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -2866,6 +2928,57 @@ fn a_connection_is_made_only_for_an_ssh_that_asks_for_it() {
     let served = serve_an_offer(&server, Helper::Asks, false);
     assert_eq!(served, (true, false));
     assert!(server.accept().is_ok());
+}
+
+/// How often such an ssh starts for one login: it asks for its connection if
+/// `asks`, and has ended with `status` before syq could connect.
+#[cfg(debug_assertions)]
+fn starts(server: &std::net::TcpListener, asks: bool, status: i32, cancelled: bool) -> usize {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let mut login = Command::new(ssh_with_configuration(temporary.path(), server, ""));
+    login.args(["--", "example", "touch file"]);
+    let connections = crate::ssh_connect::Connections::default();
+    let offered = connections.offer(&login, &[], None, &|| false);
+    let (mut starts, mut helper) = (0, None);
+    let ssh: Result<_> = connections.start(offered, &mut login, &|| cancelled, |command| {
+        starts += 1;
+        let mut arguments = command
+            .get_args()
+            .map(|argument| argument.to_str().unwrap());
+        let fetch = arguments.find(|argument| argument.contains(crate::ssh_connect::FLAG));
+        if let Some(fetch) = fetch.filter(|_| asks) {
+            let socket = fetch.rsplit(' ').next().unwrap();
+            helper = Some(std::os::unix::net::UnixStream::connect(socket).unwrap());
+        }
+        let mut ssh = Command::new("sh")
+            .args(["-c", &format!("exit {status}")])
+            .stdout(Stdio::piped())
+            .spawn_guarded()?;
+        // It has ended once this is closed.
+        std::io::copy(ssh.stdout.as_mut().unwrap(), &mut std::io::sink())?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        Ok(ssh)
+    });
+    assert_eq!(ssh.unwrap().wait().unwrap().code(), Some(status));
+    assert!(
+        server.accept().is_err(),
+        "a connection for an ssh that ended"
+    );
+    starts
+}
+
+/// It may have run its command, over a connection that was there already.
+#[cfg(debug_assertions)]
+#[test]
+fn only_an_ssh_that_failed_without_a_connection_starts_again() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    for asks in [false, true] {
+        assert_eq!(starts(&server, asks, 255, false), 2);
+        assert_eq!(starts(&server, asks, 255, true), 1);
+        assert_eq!(starts(&server, asks, 0, false), 1);
+        assert_eq!(starts(&server, asks, 17, false), 1);
+    }
 }
 
 #[test]
@@ -3052,6 +3165,7 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let args = |connection| {
@@ -3135,7 +3249,6 @@ fn verbose_ssh_is_limited_to_nonpersistent_unrestricted_helpers() {
         session_pool: true,
         reuse_for_workers: AtomicBool::new(false),
         workers_rejected: AtomicBool::new(false),
-        connections: Default::default(),
         starting_master: AtomicBool::new(false),
         kept: None,
     }));
@@ -3237,7 +3350,6 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         session_pool: true,
         reuse_for_workers: AtomicBool::new(false),
         workers_rejected: AtomicBool::new(false),
-        connections: Default::default(),
         starting_master: AtomicBool::new(false),
         kept: None,
     };
@@ -3260,6 +3372,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
 
@@ -3581,8 +3694,9 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
         scanned.unwrap();
         found
     };
-    let queued = || sources.clone();
-    conn.queue_named_scans(queued(), &[]).unwrap();
+    let named = |source: &RegisteredPath| (Vec::new(), Some(source.clone()));
+    let queued = || sources.iter().map(named).collect::<Vec<_>>();
+    conn.queue_scans(queued(), (&[], false)).unwrap();
     std::fs::write(paths[1], b"changed").unwrap();
     assert_eq!(scan(&mut conn, &sources[0], &[])[1], (b"in".to_vec(), 1));
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 1)]);
@@ -3590,7 +3704,7 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
     // Other patterns, and a source that is not next, take a scan of their own.
     // The queued ones stay.
-    conn.queue_named_scans(vec![sources[1].clone()], &[])
+    conn.queue_scans(vec![named(&sources[1])], (&[], false))
         .unwrap();
     std::fs::write(paths[1], b"again").unwrap();
     assert_eq!(
@@ -3600,7 +3714,7 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
     assert_eq!(scan(&mut conn, &sources[2], &[]), [(Vec::new(), 1)]);
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
     // A scan that failed leaves nothing to the next.
-    conn.queue_named_scans(queued(), &[]).unwrap();
+    conn.queue_scans(queued(), (&[], false)).unwrap();
     let failed = conn.scan(
         b"",
         Some(&sources[0]),
@@ -3681,12 +3795,12 @@ fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
     ]);
     let mut conn = connection_replaying(&responses);
     let sent = conn.requests_sent().unwrap();
-    conn.queue_scans(vec![
-        (b"one".to_vec(), first.clone()),
-        (b"two".to_vec(), second.clone()),
-    ])
-    .unwrap();
-    assert_eq!(conn.requests_sent(), Some(sent + 2));
+    let roots = vec![
+        (b"one".to_vec(), Some(first.clone())),
+        (b"two".to_vec(), Some(second.clone())),
+    ];
+    conn.queue_scans(roots, (&[], false)).unwrap();
+    assert_eq!(conn.requests_sent(), Some(sent + 1));
     let mut scan = |root: &[u8], source: &RegisteredPath| {
         let mut entries = 0;
         conn.scan(
@@ -3714,7 +3828,7 @@ fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
         error.to_string().contains("unsafe remote scan"),
         "{error:#}"
     );
-    assert_eq!(conn.requests_sent(), Some(sent + 2));
+    assert_eq!(conn.requests_sent(), Some(sent + 1));
 }
 
 #[test]
@@ -3936,6 +4050,7 @@ fn only_sessions_within_a_run_use_the_handshake_platform() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let server = ["--server".to_string()];

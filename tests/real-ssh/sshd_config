@@ -24,6 +24,8 @@ X11Forwarding no
 PermitTunnel no
 PermitUserEnvironment no
 AcceptEnv SYQ_REAL_SSH_SENT_ENV
+# `ssh` is a script here (ssh-wrapper.sh), but syq is to treat it as OpenSSH.
+SetEnv SYQ_TEST_SSH_SCRIPT=1
 GatewayPorts no
 PermitTTY yes
 

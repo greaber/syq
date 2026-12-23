@@ -2252,6 +2252,7 @@ fn run_remote(
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            connections: Default::default(),
             no_udp_option: None,
             quiet: args.quiet,
             pacing: Default::default(),
@@ -2490,10 +2491,7 @@ fn run_remote(
     }
     ensure_coordinator_command_fits(remote_cmd.len(), command_sources)?;
 
-    let make_command = || {
-        if spec.ssh_multiplexer.is_some() {
-            return spec.coordinator_command(&remote_cmd);
-        }
+    let separate_login = || {
         direct_command(
             &rsh,
             coordinator.user.as_deref(),
@@ -2514,17 +2512,15 @@ fn run_remote(
         // attached one does; the launcher passes the input on to it.
         let input = entry_key.as_ref().zip(directive.as_ref());
         let run = || {
-            let mut cmd = make_command();
-            cmd.stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-            let mut child = cmd
-                .spawn_guarded()
-                .with_context(|| format!("spawn {:?}", rsh[0]))?;
+            let mut child = spec.start_coordinator(&remote_cmd, separate_login, |cmd| {
+                cmd.stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit());
+            })?;
             let writer = child
                 .stdin
                 .take()
@@ -2619,25 +2615,23 @@ fn run_remote(
                 ))
             })
             .transpose()?;
-        let mut cmd = make_command();
-        cmd.stdin(
-            if follow_requester
-                || args.mapping.contents.is_some()
-                || entry_key.is_some()
-                || sources_input.is_some()
-            {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            },
-        )
-        .stderr(Stdio::inherit());
-        if relay.is_some() {
-            cmd.stdout(Stdio::piped());
-        }
-        let mut child = cmd
-            .spawn_guarded()
-            .with_context(|| format!("spawn {:?}", rsh[0]))?;
+        let mut child = spec.start_coordinator(&remote_cmd, separate_login, |cmd| {
+            cmd.stdin(
+                if follow_requester
+                    || args.mapping.contents.is_some()
+                    || entry_key.is_some()
+                    || sources_input.is_some()
+                {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                },
+            )
+            .stderr(Stdio::inherit());
+            if relay.is_some() {
+                cmd.stdout(Stdio::piped());
+            }
+        })?;
         // Read stdout while sending the manifest, including for large manifests
         // and setup errors. Reuse the same bytes if helper bootstrap retries.
         // When the coordinator follows this process, keep its input open
@@ -2917,19 +2911,24 @@ fn run_coordinated(
     // a coordinator retries such a worker.
     let mut delay = std::time::Duration::from_millis(200);
     let mut attempt = 0;
+    let mut login = Command::new(program);
+    // The receiver's forced command runs whatever command is asked for.
+    login
+        .args(options)
+        .args(["-l", &copy.login, "--", source, "syq"]);
+    let connections = crate::ssh_connect::Connections::default();
+    let ending = crate::process::termination::is_terminating;
     let status = loop {
         attempt += 1;
-        let mut command = Command::new(program);
-        // The receiver's forced command runs whatever command is asked for.
-        command
-            .args(options)
-            .args(["-l", &copy.login, "--", source, "syq"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn_guarded()
-            .with_context(|| format!("spawn {program:?}"))?;
+        let offered = connections.offer(&login, &[], None, &ending);
+        let mut child = connections.start(offered, &mut login, &ending, |command| {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn_guarded()
+                .with_context(|| format!("spawn {program:?}"))
+        })?;
         // ssh's and the coordinator's messages pass through as they come.
         let diagnosis = crate::conn::ssh_auth::capture(
             child.stderr.take().context("receiver errors missing")?,

@@ -1579,7 +1579,8 @@ direct_logins() {
         $1 == "phase=end" &&
         $3 == "host=source" &&
         $4 == "control_master=auto" &&
-        $8 == "status=0" { count++ }
+        $8 == "status=0" &&
+        $11 == "query=no" { count++ }
         END { print count + 0 }
     ' "$trace"
 }
@@ -1609,6 +1610,12 @@ completion_login_ended() {
 if ! wait_until 5 'the first completion login to end' completion_login_ended ||
     [ "$(direct_logins)" -ne 1 ]; then
     echo "first completion login count: expected 1, observed $(direct_logins)" >&2
+    cat "$trace" >&2
+    exit 1
+fi
+# syq makes the TCP connection for a login that could become the master.
+if ! grep -q '^phase=end.*	status=0	.*query=no	syq_connects=yes$' "$trace"; then
+    echo 'ssh made the TCP connection for the first completion login by itself:' >&2
     cat "$trace" >&2
     exit 1
 fi
@@ -2345,6 +2352,13 @@ syq cp --prune --no-progress --performance-tuning workers=2 \
     --from source --srcs-in /tmp/syq-real-ssh/prune-source \
     --to destination --into-existing /tmp/syq-real-ssh/prune-destination
 ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e extra && test ! -e other && test "$(cat kept)" = kept'
+# Named directories are searched together, and nothing beside them.
+ssh source 'mkdir -p /tmp/syq-real-ssh/prune-named/one /tmp/syq-real-ssh/prune-named/two && printf kept | tee /tmp/syq-real-ssh/prune-named/one/kept > /tmp/syq-real-ssh/prune-named/two/kept'
+ssh destination 'cd /tmp/syq-real-ssh/prune-destination && mkdir one two three && touch one/extra two/extra three/extra'
+syq cp --prune --no-progress --performance-tuning workers=2 \
+    --from source /tmp/syq-real-ssh/prune-named/one /tmp/syq-real-ssh/prune-named/two \
+    --to destination --into-existing /tmp/syq-real-ssh/prune-destination
+ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e one/extra && test ! -e two/extra && test -e three/extra && test -e kept && test "$(cat one/kept two/kept)" = keptkept'
 
 # The cases from here on run in another lab.
 printf 'case: restricted receiver stages an --as-new file under --in-place=new\n'
