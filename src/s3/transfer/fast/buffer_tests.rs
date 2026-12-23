@@ -171,9 +171,12 @@ fn objects_in_progress_have_enough_parts_together() {
     // Between two services, each part passes through memory.
     let relay = relay_engine(u64::MAX);
     assert_eq!(plan(&relay, &[17 * MIB; 1000]), (128, 64, 128));
+    assert_eq!(relay.part_size(17 * MIB), 16 * MIB);
     let mut files = [5 * MIB; 400];
     files[7] = 20 * MIB;
     assert_eq!(plan(&relay, &files), (74, 37, 255));
+    assert_eq!(relay.part_size(20 * MIB), 5 * MIB);
+    assert_eq!(relay.part_size(16 * MIB), 16 * MIB);
 
     // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
     let (download, _temp) = route_engine("download", &[]);
@@ -183,9 +186,11 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&download, &files).1, 32 + 1 + 25);
 
     // Nearby, objects hardly wait for an answer.
-    for engine in [upload, download] {
+    for (engine, part) in [(upload, 16), (download, 64), (relay, 16)] {
         engine.tuning.observe_control(Duration::from_millis(1));
         assert_eq!(plan(&engine, &[100 * MIB; 1000]), (32, 64, 32));
+        plan(&engine, &[100 * MIB]);
+        assert_eq!(engine.part_size(100 * MIB), part * MIB);
     }
 }
 

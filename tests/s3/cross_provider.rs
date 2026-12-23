@@ -1651,12 +1651,11 @@ fn failed_parts_abort_the_upload_and_changed_sources_are_detected() {
                 "big.bin",
                 "--to",
                 "dst://backup",
-            ])
-            .capture_output()
-            .unwrap()
+            ]);
+        command
     };
     destination.faults.lock().unwrap().fail_part = Some(2);
-    let output = copy();
+    let output = copy().capture_output().unwrap();
     assert!(!output.status.success(), "{}", output_text(&output));
     let summary = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -1680,7 +1679,11 @@ fn failed_parts_abort_the_upload_and_changed_sources_are_detected() {
 
     destination.faults.lock().unwrap().fail_part = None;
     source.faults.lock().unwrap().change_after_get = Some("logs/big.bin".into());
-    let output = copy();
+    // Else all parts can be read before the change.
+    let output = copy()
+        .arg("--performance-tuning=s3-parts-per-object=1")
+        .capture_output()
+        .unwrap();
     assert!(!output.status.success(), "{}", output_text(&output));
     assert!(
         output_text(&output).contains("changed during the copy"),
@@ -1692,7 +1695,7 @@ fn failed_parts_abort_the_upload_and_changed_sources_are_detected() {
     assert!(databases(temp.path()).is_empty());
 
     // The next run copies the object as it now is.
-    let output = copy();
+    let output = copy().capture_output().unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(
         destination.object("backup", "big.bin").unwrap().body,

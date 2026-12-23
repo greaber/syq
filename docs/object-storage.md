@@ -501,13 +501,13 @@ at most 1 GiB of it is in memory at once. `--resource-limits s3-requests=N`
 limits both services' requests together. An object that changes during the
 copy fails rather than mixing versions.
 
-An object larger than one part (16 MiB unless you set
-`--performance-tuning s3-part-size=SIZE`, at most `1G`) is copied as a
+An object larger than 16 MiB, or than the part size you set with
+`--performance-tuning s3-part-size=SIZE` (at most `1G`), is copied as a
 multipart upload. When you interrupt the copy, or such an object fails for a
 reason that may pass, such as throttling that outlasts the retries, its
 upload stays at the destination, and running the same command again uploads
-only the parts the destination lacks. If the source object, the part size or
-what the copy would write has changed, the rerun aborts the old upload and
+only the parts the destination lacks. If the source object, the part size you
+set or what the copy would write has changed, the rerun aborts the old upload and
 starts the object again. An upload left by a command that you give up or
 change is not found again: remove its parts with provider tools or a
 lifecycle rule.

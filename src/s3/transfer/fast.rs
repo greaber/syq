@@ -331,14 +331,9 @@ impl Engine {
         // More objects in progress take more open files and memory, and reserve
         // disk space for downloads from the start. They only pay where objects
         // wait for the endpoint, not where it is nearby.
-        let nearby = self.tuning.local()
-            && self
-                .source
-                .as_ref()
-                .is_none_or(|source| source.tuning.local());
         let more_objects = !single_request
             && !tiny
-            && !nearby
+            && !self.nearby()
             && match route {
                 Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
                 Route::Download => true,
@@ -539,6 +534,12 @@ impl Engine {
         }
     }
 
+    /// Whether the endpoint is nearby, or both are.
+    fn nearby(&self) -> bool {
+        let source = self.source.as_ref();
+        self.tuning.local() && source.is_none_or(|source| source.tuning.local())
+    }
+
     pub(super) fn part_size(&self, size: u64) -> u64 {
         let seed = if !self.options.automatic_part_size {
             self.options.part_size
@@ -546,15 +547,15 @@ impl Engine {
             match self.options.route {
                 // No payload buffer: larger parts reduce provider round trips.
                 Route::ServerCopy { .. } => 256 * 1024 * 1024,
-                // Each part passes through memory on its way.
-                Route::Relay { .. } => 16 * 1024 * 1024,
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
                 // Nearby, no connection's rate is limited: more would only cost
                 // more to open.
-                Route::Upload if size > tuning::UPLOAD_PART && !self.tuning.local() => {
+                Route::Upload | Route::Relay { .. }
+                    if size > tuning::UPLOAD_PART && !self.nearby() =>
+                {
                     self.tuning.upload_part()
                 }
-                Route::Upload => tuning::UPLOAD_PART,
+                Route::Upload | Route::Relay { .. } => tuning::UPLOAD_PART,
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,

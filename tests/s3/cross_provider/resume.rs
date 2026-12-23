@@ -150,6 +150,51 @@ fn an_interrupted_copy_keeps_its_upload_and_a_rerun_writes_only_what_is_missing(
     assert!(offsets_read(&source.log()).is_empty());
 }
 
+/// How an object is divided depends on what else is copied, and on how many
+/// requests may be sent. An upload that is left goes on as it began.
+#[test]
+fn an_unfinished_upload_keeps_its_automatic_part_size() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let large: Vec<u8> = (0..20 << 20).map(|i: u32| (i % 253) as u8).collect();
+    // These services take a moment to answer. For nearby ones, parts are large.
+    let slow = || Some(Arc::<Concurrency>::default());
+    let objects: &[Seed<'_>] = &[("data", "large.bin", &large, &[])];
+    let source = Store::start_counting("source-key", objects, slow());
+    let destination = Store::start_counting("destination-key", &[], slow());
+    let copy = || {
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, &destination);
+        command
+            .args(["cp", "--no-progress", "--from", "src://data", "large.bin"])
+            .args(["--to", "dst://backup"]);
+        command
+    };
+    source.faults.lock().unwrap().throttle_range_from = Some(PART);
+    let (status, text, _) = interrupt(
+        copy().env("SYQ_S3_RETRIES", "src=3|dst=0"),
+        temp.path(),
+        || {
+            let state = destination.state.lock().unwrap();
+            let mut uploads = state.uploads.values();
+            uploads.any(|upload| upload.parts.contains_key(&1))
+        },
+    );
+    assert!(!status.success(), "{text}");
+    source.faults.lock().unwrap().throttle_range_from = None;
+    source.clear_log();
+    destination.clear_log();
+    // One request at a time would take two parts of 10 MiB.
+    let output = copy()
+        .arg("--resource-limits=s3-requests=1")
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(parts_written(&destination.log()), [2, 3, 4]);
+    let read = [PART, 2 * PART, 3 * PART];
+    assert_eq!(offsets_read(&source.log()), read);
+    assert!(destination.object("backup", "large.bin").unwrap().body == large);
+}
+
 #[test]
 fn a_part_is_kept_only_as_the_destination_lists_it_and_the_copy_saved_it() {
     let big = big();

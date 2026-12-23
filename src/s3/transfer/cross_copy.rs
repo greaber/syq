@@ -799,7 +799,17 @@ impl Engine {
             );
         }
         let checkpoints = self.checkpoints().await?;
-        let resumed = match checkpoints.left_upload(&relay.source_key, &relay.key) {
+        let left = checkpoints.left_upload(&relay.source_key, &relay.key);
+        // The automatic size depends on the rest of the batch, which may have
+        // changed since: the upload goes on with the parts it began with.
+        let saved = left.as_ref().map(|(_, saved)| saved.part_size);
+        let part_size = saved
+            .filter(|&part| {
+                self.options.automatic_part_size
+                    && crate::s3::tuning::automatic_upload_part(part, size)
+            })
+            .unwrap_or(part_size);
+        let resumed = match left {
             Some((row, saved)) => {
                 self.resume_relay(&mut relay, part_size, kind, checkpoints, row, saved)
                     .await?
