@@ -904,6 +904,9 @@ struct ReleaseBootstrapFixture {
     zstd_manifest: Vec<u8>,
     public_key: String,
     asset: &'static str,
+    /// Shared lock on `entry_dir/ready` held for the lifetime of the test
+    /// process so concurrent pruning cannot evict an entry while it is in use.
+    _ready_lock: File,
 }
 
 fn is_cached_bootstrap_inode(md: &fs::Metadata) -> bool {
@@ -1082,7 +1085,42 @@ fn write_stat_hint(cache_root: &Path, stat_name: &str, content_key: &str) {
     }
 }
 
-fn remove_cache_dir_atomically(cache_root: &Path, path: &Path) {
+fn is_valid_cache_key_name(hint: &str) -> bool {
+    !hint.is_empty() && !hint.contains('/') && hint != "." && hint != ".."
+}
+
+fn open_bootstrap_cache_lock(cache_root: &Path) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(cache_root.join(BOOTSTRAP_CACHE_LOCK))
+        .unwrap()
+}
+
+/// Try to claim an exclusive non-blocking lock on `entry_dir/ready` before
+/// evicting `entry_dir`. Returns `None` if a live test process holds a shared
+/// pin on `ready` (or if opening/locking fails unexpectedly), in which case
+/// the caller must skip evicting the entry.
+fn try_lock_for_eviction(entry_dir: &Path) -> Option<Option<File>> {
+    let ready = entry_dir.join("ready");
+    if !fs::symlink_metadata(&ready).is_ok_and(|md| md.is_file()) {
+        return Some(None);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&ready)
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(Some(file)),
+        Err(_) => None,
+    }
+}
+
+fn remove_cache_dir_atomically(cache_root: &Path, path: &Path, evict_lock: Option<File>) {
     let stale = cache_root.join(format!(
         ".stale.{}.{}",
         std::process::id(),
@@ -1093,6 +1131,7 @@ fn remove_cache_dir_atomically(cache_root: &Path, path: &Path) {
     } else {
         path.to_path_buf()
     };
+    drop(evict_lock);
     // Ensure the directory itself is removable without touching file modes on
     // shared hard-linked archives (unlinking only requires parent dir write).
     let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
@@ -1102,11 +1141,12 @@ fn remove_cache_dir_atomically(cache_root: &Path, path: &Path) {
 const BOOTSTRAP_CACHE_LOCK: &str = "cache.lock";
 const BOOTSTRAP_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
 const BOOTSTRAP_CACHE_GRACE_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-const BOOTSTRAP_CACHE_REFRESH_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const BOOTSTRAP_CACHE_REFRESH_AGE: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 const BOOTSTRAP_CACHE_MAX_ENTRIES: usize = 6;
 
 /// Prune expired and excess bootstrap cache entries while holding `cache.lock`.
-/// Never removes `cache.lock` or modifies permissions of hard-linked archive files.
+/// Never removes `cache.lock`, evicts an entry pinned by a live test process's
+/// shared lock on `ready`, or modifies permissions of hard-linked archive files.
 fn prune_stale_bootstrap_caches(cache_root: &Path, keep_key: &str, keep_stat: &str) {
     let now = std::time::SystemTime::now();
     let expiry_cutoff = now
@@ -1147,7 +1187,9 @@ fn prune_stale_bootstrap_caches(cache_root: &Path, keep_key: &str, keep_stat: &s
             if modified < expiry_cutoff
                 || (!path.join("ready").is_file() && modified < grace_cutoff)
             {
-                remove_cache_dir_atomically(cache_root, &path);
+                if let Some(evict_lock) = try_lock_for_eviction(&path) {
+                    remove_cache_dir_atomically(cache_root, &path, evict_lock);
+                }
             } else {
                 live_dirs.push((modified, path));
             }
@@ -1169,14 +1211,16 @@ fn prune_stale_bootstrap_caches(cache_root: &Path, keep_key: &str, keep_stat: &s
         .skip(BOOTSTRAP_CACHE_MAX_ENTRIES.saturating_sub(1))
     {
         if modified < grace_cutoff {
-            remove_cache_dir_atomically(cache_root, &path);
+            if let Some(evict_lock) = try_lock_for_eviction(&path) {
+                remove_cache_dir_atomically(cache_root, &path, evict_lock);
+            }
         }
     }
 
     for (modified, path) in stat_hints {
         let target_missing = fs::read_to_string(&path).ok().is_none_or(|hint| {
             let hint = hint.trim();
-            hint.is_empty() || hint.contains('/') || !cache_root.join(hint).join("ready").is_file()
+            !is_valid_cache_key_name(hint) || !cache_root.join(hint).join("ready").is_file()
         });
         if modified < expiry_cutoff || (target_missing && modified < grace_cutoff) {
             let _ = fs::remove_file(&path);
@@ -1184,6 +1228,9 @@ fn prune_stale_bootstrap_caches(cache_root: &Path, keep_key: &str, keep_stat: &s
     }
 }
 
+/// Load a cached entry and pin it with a shared lock on `entry_dir/ready`.
+/// Callers must hold `cache.lock` (shared or exclusive) so pruning cannot race
+/// between opening `ready` and acquiring the shared pin.
 fn load_cached_bootstrap_fixture(
     entry_dir: &Path,
     target: &str,
@@ -1194,6 +1241,12 @@ fn load_cached_bootstrap_fixture(
     if !ready_md.is_file() {
         return None;
     }
+    let ready_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&ready)
+        .ok()?;
+    ready_file.lock_shared().ok()?;
     let archive_path = entry_dir.join("release.gz");
     let zstd_archive_path = entry_dir.join("release.zst");
     let archive_md = fs::symlink_metadata(&archive_path).ok()?;
@@ -1223,9 +1276,7 @@ fn load_cached_bootstrap_fixture(
         .and_then(|modified| modified.elapsed().ok())
         .is_some_and(|age| age > BOOTSTRAP_CACHE_REFRESH_AGE)
     {
-        if let Ok(file) = OpenOptions::new().write(true).open(&ready) {
-            let _ = file.set_modified(std::time::SystemTime::now());
-        }
+        let _ = ready_file.set_modified(std::time::SystemTime::now());
     }
     let (manifest, public_key) = signed_release_manifest_for_digests(
         target,
@@ -1247,6 +1298,7 @@ fn load_cached_bootstrap_fixture(
         zstd_manifest,
         public_key,
         asset,
+        _ready_lock: ready_file,
     })
 }
 
@@ -1267,13 +1319,17 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
         let binary_md = binary_file.metadata().unwrap();
         let cache_root = release_bootstrap_cache_root();
         let stat_name = format!("by-stat-{}", release_bootstrap_stat_key(&binary_md, target));
-        if let Ok(hint) = fs::read_to_string(cache_root.join(&stat_name)) {
-            let hint = hint.trim();
-            if !hint.is_empty() && !hint.contains('/') && hint != "." && hint != ".." {
-                if let Some(loaded) =
-                    load_cached_bootstrap_fixture(&cache_root.join(hint), target, asset)
-                {
-                    return loaded;
+        {
+            let shared_lock = open_bootstrap_cache_lock(&cache_root);
+            shared_lock.lock_shared().unwrap();
+            if let Ok(hint) = fs::read_to_string(cache_root.join(&stat_name)) {
+                let hint = hint.trim();
+                if is_valid_cache_key_name(hint) {
+                    if let Some(loaded) =
+                        load_cached_bootstrap_fixture(&cache_root.join(hint), target, asset)
+                    {
+                        return loaded;
+                    }
                 }
             }
         }
@@ -1283,20 +1339,16 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
         // inode and mtime without changing its contents).
         let key = release_bootstrap_content_key(&mut binary_file, target);
         let entry_dir = cache_root.join(&key);
-        if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, target, asset) {
-            write_stat_hint(&cache_root, &stat_name, &key);
-            return loaded;
+        {
+            let shared_lock = open_bootstrap_cache_lock(&cache_root);
+            shared_lock.lock_shared().unwrap();
+            if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, target, asset) {
+                write_stat_hint(&cache_root, &stat_name, &key);
+                return loaded;
+            }
         }
 
-        let lock_path = cache_root.join(BOOTSTRAP_CACHE_LOCK);
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .unwrap();
+        let lock_file = open_bootstrap_cache_lock(&cache_root);
         lock_file.lock().unwrap();
         if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, target, asset) {
             write_stat_hint(&cache_root, &stat_name, &key);
@@ -1306,7 +1358,7 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
         // Remove any partial or corrupt entry at `entry_dir` before publishing.
         if let Ok(md) = fs::symlink_metadata(&entry_dir) {
             if md.is_dir() {
-                remove_cache_dir_atomically(&cache_root, &entry_dir);
+                remove_cache_dir_atomically(&cache_root, &entry_dir, None);
             } else {
                 let _ = fs::remove_file(&entry_dir);
             }
@@ -1892,3 +1944,54 @@ mod transport_bandwidth;
 #[cfg(debug_assertions)]
 #[path = "local/ssh_connect.rs"]
 mod ssh_connect;
+
+#[test]
+fn bootstrap_cache_pruning_skips_pinned_entry() {
+    let t = Tmp::new();
+    let cache_root = t.path("bootstrap-cache");
+    fs::create_dir_all(&cache_root).unwrap();
+    let _lock = open_bootstrap_cache_lock(&cache_root);
+
+    let expired = std::time::SystemTime::now()
+        .checked_sub(BOOTSTRAP_CACHE_MAX_AGE + std::time::Duration::from_secs(600))
+        .unwrap();
+    let make_expired_entry = |name: &str| {
+        let dir = cache_root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let ready = dir.join("ready");
+        fs::write(&ready, b"ok").unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ready)
+            .unwrap();
+        file.set_modified(expired).unwrap();
+        (dir, file)
+    };
+
+    let (pinned_dir, pinned_ready) = make_expired_entry("linux-x86_64-pinned");
+    pinned_ready.lock_shared().unwrap();
+    let (unpinned_dir, unpinned_ready) = make_expired_entry("linux-x86_64-unpinned");
+    drop(unpinned_ready);
+
+    prune_stale_bootstrap_caches(&cache_root, "linux-x86_64-keep", "by-stat-keep");
+    assert!(
+        pinned_dir.is_dir(),
+        "entry pinned by a shared lock on ready must not be evicted"
+    );
+    assert!(
+        !unpinned_dir.exists(),
+        "expired unpinned entry should be evicted"
+    );
+    assert!(
+        cache_root.join(BOOTSTRAP_CACHE_LOCK).is_file(),
+        "cache.lock must never be unlinked during pruning"
+    );
+
+    drop(pinned_ready);
+    prune_stale_bootstrap_caches(&cache_root, "linux-x86_64-keep", "by-stat-keep");
+    assert!(
+        !pinned_dir.exists(),
+        "expired entry should be evicted once its shared pin is released"
+    );
+}

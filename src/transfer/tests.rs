@@ -7169,11 +7169,12 @@ fn aged_batch_requests_drain_before_refill_at_slow_destination() {
 fn aged_batch_requests_drain_before_refill(slow_source: bool) {
     let size = 1024;
     // Lower the budget's latency target from 250 ms to 100 ms (overdue after
-    // 200 ms, leaving ample scheduling headroom) with a 250 ms simulated delay
-    // (same 2.5x ratio as 600 ms / 250 ms) and just enough jobs beyond the
-    // initial 4- or 7-batch window to issue shrunk batches after the drain.
+    // 200 ms) with a 300 ms simulated delay (preserving the full 100 ms
+    // `delay - 2 * target` scheduling margin of 600 ms / 250 ms) and just
+    // enough jobs beyond the initial 4- or 7-batch window to issue shrunk
+    // batches after the drain.
     let target = std::time::Duration::from_millis(100);
-    let delay = std::time::Duration::from_millis(250);
+    let delay = std::time::Duration::from_millis(300);
     let job_count = if slow_source { 288 } else { 480 };
     let src = Arc::new(Mutex::new(PipelineState {
         auto_small_size: Some(size),

@@ -24,7 +24,7 @@ const _: () = assert!(FILES.is_multiple_of(5));
 
 /// Representative wide-directory size above `scan::FIRST_BATCH` (1,000) paired
 /// with a >1,000 batch cap so ordinary early lookups still exercise stepped
-/// wide-directory reads (`Contents::Wide` / `read_directory_in_steps`) and
+/// wide-directory reads (`Contents::Wide` / `Reader::take_part`) and
 /// multi-chunk batch assembly (two 1,000-entry chunks per batch, yielding 3
 /// batches across `2 * WIDE_FILES` entries).
 const WIDE_FILES: usize = 2100;
