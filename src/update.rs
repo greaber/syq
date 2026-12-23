@@ -1053,9 +1053,8 @@ fn embedded_public_key() -> Result<Cow<'static, str>> {
             // Release preflight checks this public trust anchor against the
             // repository variable used to build official releases.
             // Source builds opting into official helpers need no private key.
-            (env!("SYQ_RELEASE_HELPERS") == "1" && !crate::identity::is_release_build()).then_some(
-                include_str!("release-public-key.txt")
-            )
+            (crate::identity::compiled_release_helpers() && !crate::identity::is_release_build())
+                .then_some(include_str!("release-public-key.txt"))
         })
         .map(str::trim)
         .filter(|key| !key.is_empty())

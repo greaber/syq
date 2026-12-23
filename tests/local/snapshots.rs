@@ -809,6 +809,230 @@ fn a_link_keeps_a_selected_file_named_as_its_partial() {
     assert_eq!(read(&tree.path(&format!("dst/{payload}"))), b"selected");
 }
 
+/// A local copy checks its sources and links in groups too, although files
+/// of 80 directories take turns by their size. It looks for partials of
+/// earlier copies once in each directory.
+#[cfg(debug_assertions)]
+#[test]
+fn local_snapshots_are_made_in_groups() {
+    let tree = Tmp::new();
+    for directory in 0..80 {
+        for i in 0..5 {
+            let name = format!("d{directory:02}/{i}");
+            for side in ["src", "old"] {
+                fixture(&tree, &format!("{side}/{name}"), &vec![b'x'; 100 * i]);
+            }
+        }
+    }
+    for existing in [false, true] {
+        let dst = if existing { "existing" } else { "new" };
+        let logs = ["stats", "scans"].map(|log| tree.path(&format!("{dst}.{log}")));
+        for directory in (0..80).filter(|_| existing) {
+            fs::create_dir_all(tree.path(&format!("{dst}/d{directory:02}"))).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&tree.0)
+            .args(["cp", "--link-dest=old", "--performance-tuning=workers=1"])
+            .args(["--srcs-in", "src", "--into", dst])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_REGISTERED_STATS", &logs[0])
+            .env("SYQ_TEST_PARTIAL_SCANS", &logs[1])
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        for directory in 0..80 {
+            for i in 0..5 {
+                let name = format!("d{directory:02}/{i}");
+                assert_eq!(
+                    inode(&tree, &format!("{dst}/{name}")),
+                    inode(&tree, &format!("old/{name}"))
+                );
+            }
+        }
+        let [checks, scans] = logs.map(|log| fs::read_to_string(log).unwrap());
+        // With few open files allowed, a group is smaller.
+        let groups: Vec<usize> = checks.lines().map(|n| n.parse().unwrap()).collect();
+        assert_eq!(groups.iter().sum::<usize>(), 400);
+        assert!(
+            groups.iter().all(|&n| n <= 64) && groups.len() <= 30,
+            "{groups:?}"
+        );
+        assert_eq!(scans.lines().count(), 80);
+    }
+}
+
+/// Each new name changes the inode of a snapshot file, by which the other
+/// workers tell whether theirs has changed. They take turns with its names
+/// instead of copying some, also where existing files are compared one by one
+/// before they are replaced.
+#[test]
+fn a_local_snapshot_links_every_name_of_one_file() {
+    for existing in [false, true] {
+        let tree = Tmp::new();
+        fixture(&tree, "old/basis", b"good");
+        for i in 0..300 {
+            fixture(&tree, &format!("src/{i:03}"), b"good");
+            fs::hard_link(tree.path("old/basis"), tree.path(&format!("old/{i:03}"))).unwrap();
+            if existing {
+                fixture(&tree, &format!("dst/{i:03}"), b"evil");
+            }
+        }
+        copy(
+            &tree,
+            &[
+                "--compare=hash",
+                "--link-dest=old",
+                "--srcs-in",
+                "src",
+                "--into",
+                "dst",
+            ],
+        );
+        let names = tree.path("old/basis").metadata().unwrap().nlink();
+        assert_eq!(names, 601, "{existing}");
+    }
+}
+
+/// A snapshot file that gets or loses another name while it is held, as when
+/// another copy links it or an old snapshot is deleted, is linked all the same.
+/// But not if anything else about it changed, its contents included, which
+/// its size and time need not show.
+#[cfg(debug_assertions)]
+#[test]
+fn a_snapshot_file_is_linked_although_its_other_names_come_and_go() {
+    let names = ["second", "third", "lost", "replaced", "mode", "contents"];
+    // Files looked up together, by their size and time or by their contents,
+    // and one that is compared with an existing file first.
+    let single = ["second", "third", "replaced", "contents"].map(|name| (Some(name), "hash"));
+    for (single, compare) in [(None, "metadata"), (None, "hash")]
+        .into_iter()
+        .chain(single)
+    {
+        let tree = Tmp::new();
+        for name in names
+            .iter()
+            .filter(|name| single.is_none_or(|one| one == **name))
+        {
+            fixture(&tree, &format!("src/{name}"), b"good");
+            fixture(&tree, &format!("old/{name}"), b"good");
+            if *name != "second" {
+                fs::hard_link(tree.path(&format!("old/{name}")), tree.path(name)).unwrap();
+            }
+            if single.is_some() {
+                fixture(&tree, &format!("dst/{name}"), b"evil");
+            }
+        }
+        let (ready, go) = (tree.path("ready"), tree.path("continue"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&tree.0)
+            .args(["cp", "--link-dest=old", "--compare", compare])
+            .args(["--performance-tuning=workers=1"])
+            .args(["--srcs-in", "src", "--into", "dst"])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_SNAPSHOT_HELD_FILE", &ready)
+            .env("SYQ_TEST_SNAPSHOT_LINK_FILE", &go)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "held snapshot files");
+        let there = |name: &str| single.is_none_or(|one| one == name);
+        for gains in ["second", "third"].into_iter().filter(|name| there(name)) {
+            let old = tree.path(&format!("old/{gains}"));
+            fs::hard_link(old, tree.path(&format!("{gains}-name"))).unwrap();
+        }
+        if there("lost") {
+            fs::remove_file(tree.path("lost")).unwrap();
+        }
+        if there("replaced") {
+            fs::remove_file(tree.path("old/replaced")).unwrap();
+            fixture(&tree, "old/replaced", b"evil");
+        }
+        if there("mode") {
+            fs::remove_file(tree.path("mode")).unwrap();
+            let mode = fs::metadata(tree.path("old/mode")).unwrap().mode() ^ 0o100;
+            fs::set_permissions(tree.path("old/mode"), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        if there("contents") {
+            fs::remove_file(tree.path("contents")).unwrap();
+            fixture(&tree, "old/contents", b"evil");
+        }
+        release_confinement_barrier(&go);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        for name in names.into_iter().filter(|name| there(name)) {
+            let (new, old) = (format!("dst/{name}"), format!("old/{name}"));
+            let context = format!("{name}, {single:?}, {compare}");
+            assert_eq!(read(&tree.path(&new)), b"good", "{context}");
+            let linked = inode(&tree, &new) == inode(&tree, &old);
+            assert_eq!(
+                linked,
+                ["second", "third", "lost"].contains(&name),
+                "{context}"
+            );
+        }
+    }
+}
+
+/// A snapshot file that changes while it is held, contents and all, is not
+/// linked by a worker that takes the file over either, which looks for a
+/// match afresh, though size and time still match.
+#[cfg(debug_assertions)]
+#[test]
+fn a_changed_snapshot_file_is_compared_after_a_reconnect() {
+    for existing in [false, true] {
+        let tree = Tmp::new();
+        fixture(&tree, "src/file", b"good");
+        fixture(&tree, "old/file", b"good");
+        if existing {
+            fixture(&tree, "dst/file", b"existing");
+        }
+        let (ready, go) = (tree.path("ready"), tree.path("continue"));
+        let dropped = tree.path("dropped");
+        let mut child = ssh_pull_command(&tree, "--link-dest=old")
+            .arg("--srcs-in")
+            .arg(tree.path("src"))
+            .args(["--into", "dst", "--performance-tuning=workers=1"])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_SNAPSHOT_HELD_FILE", &ready)
+            .env("SYQ_TEST_SNAPSHOT_LINK_FILE", &go)
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "file-hash")
+            .env("SYQ_TEST_DROP_MARKER", &dropped)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "held snapshot file");
+        fixture(&tree, "old/file", b"evil");
+        release_confinement_barrier(&go);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert!(dropped.exists(), "existing={existing}");
+        assert_eq!(read(&tree.path("dst/file")), b"good", "existing={existing}");
+        assert_ne!(inode(&tree, "dst/file"), inode(&tree, "old/file"));
+    }
+}
+
+/// Linking a file needs no permission to read it, as leaving an unchanged one
+/// alone does not. Comparing its contents does.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snapshot_file_that_cannot_be_read_is_linked() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let tree = Tmp::new();
+    for name in ["src/file", "old/file"] {
+        fixture(&tree, name, b"good");
+        fs::set_permissions(tree.path(name), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let args = ["--link-dest=old", "--srcs-in", "src", "--into"];
+    copy(&tree, &[&args[..], &["dst"]].concat());
+    assert_eq!(inode(&tree, "dst/file"), inode(&tree, "old/file"));
+    let compared = [&["--compare=hash"], &args[..], &["compared"]].concat();
+    let output = syq_cp_in(&tree.0, &compared, None);
+    assert_eq!(output.status.code(), Some(23));
+    assert!(!tree.path("compared/file").exists());
+}
+
 /// The single-name donors are held before we change anything. The shared
 /// inode needs fresh validation after its sibling has been linked.
 #[cfg(debug_assertions)]

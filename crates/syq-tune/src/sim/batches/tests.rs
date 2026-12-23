@@ -842,3 +842,92 @@ fn first_files_teach_the_next_copy() {
     );
     assert!(next.elapsed_us < alone.elapsed_us, "{next:?} {alone:?}");
 }
+
+#[test]
+fn mid_copy_capacity_open_up_recovers_without_waiting_four_times_age() {
+    // Settles quickly at 16 around ~7s while slots are tight, then capacity
+    // opens to 152 at 9s. Waiting 4x age (~29s) took ~41s; bounding the first
+    // recheck recovers around ~14s and finishes well under 32s.
+    let opened = Spec {
+        files: 8192,
+        sizes: vec![4096],
+        read_us: 150_000,
+        write_us: 120,
+        read_slots: 12,
+        contention_pct: 60,
+        jitter_pct: 10,
+        change: Some((9_000_000, 152)),
+        ..Spec::default()
+    };
+    let copy = run(&opened, 1, 0, 256, None);
+    let time = copy.elapsed_us as f64 / 1e6;
+    assert!(time < 32.0, "took {time:.2}s, path={:?}", copy.path);
+    assert!(
+        copy.path.iter().any(|&(t, n)| t < 20_000_000 && n >= 128),
+        "did not grow promptly after opening: {:?}",
+        copy.path
+    );
+}
+
+#[test]
+fn slower_uncrowded_storage_still_restores_remembered_count() {
+    // Regression guard: higher read latency with unchanged parallel capacity
+    // must still restore the remembered 256-worker count immediately instead
+    // of stepping slowly through 64 -> 128 -> 256.
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("history.sqlite");
+    let first = Spec {
+        files: 8192,
+        sizes: vec![4096],
+        read_us: 60_000,
+        write_us: 100,
+        jitter_pct: 15,
+        ..Spec::default()
+    };
+    let slower = Spec {
+        files: 2048,
+        read_us: 200_000,
+        ..first.clone()
+    };
+    run(&first, 1, 0, 256, Some(&path));
+    let copy = run(&slower, 1, 0, 256, Some(&path));
+    let alone = run(&slower, 1, 0, 256, None);
+    assert_eq!(copy.learned, Some(256));
+    assert!(
+        copy.path[1].1 >= 240,
+        "expected direct restoration near 256, got {:?}",
+        copy.path
+    );
+    assert!(
+        copy.elapsed_us < alone.elapsed_us,
+        "remembered copy ({:?}) should beat unguided ({:?})",
+        copy.elapsed_us,
+        alone.elapsed_us
+    );
+}
+
+#[test]
+fn pause_and_recovery_at_settled_count_stays_close_to_fixed_optimum() {
+    // A copy that settles at 64, endures a mid-copy stall, and then recovers
+    // to normal speed must not spin on false speedup rechecks.
+    let paused = Spec {
+        files: 8192,
+        sizes: vec![4096],
+        read_us: 60_000,
+        write_us: 100,
+        read_slots: 64,
+        contention_pct: 40,
+        jitter_pct: 15,
+        stalls: vec![(3_500_000, 5_000_000)],
+        ..Spec::default()
+    };
+    let copy = run(&paused, 1, 0, 256, None);
+    let fixed = run(&paused, 1, 64, 256, None);
+    let ratio = copy.elapsed_us as f64 / fixed.elapsed_us as f64;
+    assert!(
+        ratio < 1.20,
+        "ratio={ratio:.2}x copy={:?} fixed={}",
+        copy.path,
+        fixed.elapsed_us as f64 / 1e6
+    );
+}
