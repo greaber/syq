@@ -1241,6 +1241,14 @@ mod tests {
         assert!(!apart.out());
         refuse_new(&mut apart, 7);
         assert!(!apart.out());
+        again(&mut apart, false);
+        // The answers may come in another order.
+        let mut last: Vec<_> = (0..8).map(|_| apart.send(true)).collect();
+        while let Some(first) = last.pop() {
+            assert!(!apart.out());
+            refuse(&mut apart, first);
+        }
+        assert!(apart.out());
         // Those of the last batch say nothing about the next one.
         apart.restart(4096, now);
         sent.drain(..).for_each(|first| refuse(&mut apart, first));
