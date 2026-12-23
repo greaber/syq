@@ -30,30 +30,65 @@ class Store:
     def __init__(self, mode):
         self.mode = mode
         self.objects = set()
+        self._lock = threading.Lock()
+        self._listed_cache = None
+        self._items_cache = {}
+
+    def add(self, key):
+        with self._lock:
+            self.objects.add(key)
+            self._listed_cache = None
+            self._items_cache.clear()
+
+    def discard(self, key):
+        with self._lock:
+            self.objects.discard(key)
+            self._listed_cache = None
+            self._items_cache.clear()
+
+    def contains(self, key):
+        with self._lock:
+            return key in self.objects
 
     def position(self, key):
         data = key.encode()
         return data + b"9\xff" if self.mode == "r2" else data
 
-    def listed(self):
-        if self.mode != "hide":
-            return self.objects
-        return {key for key in self.objects
-                if not any(key.startswith(other + "/") for other in self.objects)}
+    def _listed_locked(self):
+        if self._listed_cache is None:
+            if self.mode != "hide":
+                self._listed_cache = set(self.objects)
+            else:
+                objects = self.objects
+                self._listed_cache = {
+                    key for key in objects
+                    if not any(key[:i] in objects for i, ch in enumerate(key) if ch == "/")
+                }
+        return self._listed_cache
 
-    def items(self, prefix, delimiter):
-        out = []
-        for key in sorted((k for k in self.listed() if k.startswith(prefix)), key=self.position):
-            rest = key[len(prefix):]
-            item = ("prefix", prefix + rest[:rest.index("/") + 1]) if delimiter and "/" in rest else ("key", key)
-            if item not in out:
-                out.append(item)
-        return out
+    def _items_locked(self, prefix, delimiter):
+        cache_key = (prefix, delimiter)
+        cached = self._items_cache.get(cache_key)
+        if cached is None:
+            out = []
+            seen = set()
+            for key in sorted((k for k in self._listed_locked() if k.startswith(prefix)),
+                              key=self.position):
+                rest = key[len(prefix):]
+                item = (("prefix", prefix + rest[:rest.index("/") + 1])
+                        if delimiter and "/" in rest else ("key", key))
+                if item not in seen:
+                    seen.add(item)
+                    out.append(item)
+            cached = tuple(out)
+            self._items_cache[cache_key] = cached
+        return list(cached)
 
     def page(self, query):
         prefix = query.get("prefix", "")
         delimiter = "delimiter" in query
-        items = self.items(prefix, delimiter)
+        with self._lock:
+            items = self._items_locked(prefix, delimiter)
         size = int(query.get("max-keys", "1000"))
         token = query.get("continuation-token")
         if token is not None:
@@ -78,6 +113,13 @@ class Store:
             body += (f"<Contents><Key>{name}</Key><Size>1</Size></Contents>" if kind == "key"
                      else f"<CommonPrefixes><Prefix>{name}</Prefix></CommonPrefixes>")
         return (body + "</ListBucketResult>").encode()
+
+
+class ProbeHTTPServer(http.server.ThreadingHTTPServer):
+    # s3-order-probe issues 16 concurrent PUT/DELETE connections; Python's
+    # default listen backlog of 5 drops SYNs under load with ECONNRESET.
+    request_queue_size = 128
+    daemon_threads = True
 
 
 def serve(store):
@@ -105,23 +147,23 @@ def serve(store):
                 return self.reply(400, b"<Error><Code>InvalidObjectName</Code></Error>")
             if store.mode == "merge":
                 key = unicodedata.normalize("NFC", key)
-            store.objects.add(key)
+            store.add(key)
             self.reply(200)
 
         def do_DELETE(self):
-            store.objects.discard(self.key())
+            store.discard(self.key())
             self.reply(204)
 
         def do_HEAD(self):
-            self.reply(200 if self.key() in store.objects else 404)
+            self.reply(200 if store.contains(self.key()) else 404)
 
         def do_GET(self):
             query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query,
                                                 keep_blank_values=True))
             self.reply(200, store.page(query))
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server = ProbeHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     return server
 
 
