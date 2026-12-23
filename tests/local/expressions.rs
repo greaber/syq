@@ -26,6 +26,59 @@ fn selection_traverses_unselected_directories_and_protects_pruning() {
     assert!(!t.path("dst/ignored").exists());
 }
 
+/// Several sources can fill the new directory itself. Each finds it as those
+/// before it have left it, not as it was created.
+#[test]
+fn sources_for_a_new_directory_itself_see_what_those_before_made_of_it() {
+    let t = Tmp::new();
+    for (name, mode) in [("one", 0o750), ("two", 0o700)] {
+        fs::create_dir_all(t.path(name)).unwrap();
+        fs::set_permissions(t.path(name), fs::Permissions::from_mode(mode)).unwrap();
+        set_mtime(&t.path(name), i64::from(mode));
+    }
+    run_native_ok(&[
+        "cp",
+        "--copy-metadata=permissions",
+        "--copy-if",
+        "src.mode = 0o750 or dst.mode = 0o750",
+        "--srcs-in",
+        &t.s("one"),
+        "--srcs-in",
+        &t.s("two"),
+        "--into",
+        &t.s("new"),
+    ]);
+    let made = fs::metadata(t.path("new")).unwrap();
+    assert_eq!((made.mode() & 0o777, made.mtime()), (0o700, 0o700));
+}
+
+/// So does the first of them, if a directory was put into the new one before.
+#[test]
+fn a_source_for_a_new_directory_itself_sees_what_was_put_into_it() {
+    let t = Tmp::new();
+    for name in ["child", "contents"] {
+        write(&t.path(&format!("{name}/{name}")), b"file");
+        fs::set_permissions(t.path(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    if fs::metadata(&t.0).unwrap().nlink() < 4 {
+        eprintln!("skipped: directories do not count their subdirectories here");
+        return;
+    }
+    run_native_ok(&[
+        "cp",
+        "--copy-metadata=permissions",
+        "--copy-if",
+        "not dst.exists or dst.nlink > 2",
+        &t.s("child"),
+        "--srcs-in",
+        &t.s("contents"),
+        "--into",
+        &t.s("new"),
+    ]);
+    let mode = fs::metadata(t.path("new")).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
 #[test]
 fn filtered_pruning_removes_only_destination_only_children() {
     for predicate in ["false", "src.name = 'selected'"] {

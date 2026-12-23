@@ -138,9 +138,12 @@ pub(super) struct Planner<'a> {
     pub(super) selected_root_metadata: bool,
     pub(super) exact_condition: TargetCondition,
     pub(super) mutation_root_condition: TargetCondition,
-    /// The new destination directory, if the receiver holds it open and
-    /// resolves every path beneath it: no other can take its place.
-    pub(super) held_root: Option<Entry>,
+    /// The receiver holds the new destination directory open and resolves
+    /// every path beneath it: no other can take its place.
+    pub(super) root_is_held: bool,
+    /// That directory as it was created, for the first batch. Each batch can
+    /// change it, if only its link count.
+    pub(super) new_root: Option<Entry>,
     /// A missing retained operator directory: (request prefix, creation
     /// condition, whether it is the destination root). Create it only after
     /// final-destination conflict checks. Restricted transfers use the
@@ -573,6 +576,11 @@ pub(super) struct Mapped {
 }
 
 impl Mapped {
+    fn destinations(&self) -> impl Iterator<Item = &PathBytes> {
+        let directories = self.dirs.iter().map(|(path, _, _)| path);
+        directories.chain(self.others.iter().map(|planned| &planned.dst))
+    }
+
     // Only the start of a scan can stand on its own. A continuation
     // may contain leaves below a directory blocked by an earlier batch.
     fn plain_root(&self) -> bool {
@@ -707,13 +715,18 @@ impl Planner<'_> {
         Some(idx)
     }
 
+    /// As for a single upload, directory modes must not depend on the control
+    /// connection a worker uses.
+    pub(super) fn can_lend_small_copy_control(&self) -> bool {
+        self.directory_restorations.is_empty() && !self.sched.outgrew_control()
+    }
+
     /// Called after planning a small copy with one remote side, whose files
     /// each fit in a batch: let worker zero copy them over the connection
     /// that planned them. False means that workers need their own, as when
     /// one has begun to connect.
     pub(super) fn lend_small_copy_control(&mut self, source: &mut PlannerControl) -> bool {
-        // As for a single upload, directory modes must not depend on it.
-        if !self.directory_restorations.is_empty() || !self.sched.plan_fits_control() {
+        if !self.can_lend_small_copy_control() || !self.sched.plan_fits_control() {
             return false;
         }
         let opts = self.opts;
@@ -880,10 +893,18 @@ impl Planner<'_> {
         }
     }
 
-    pub(super) fn assert_mutation_root(&mut self) -> Result<Option<Entry>> {
-        if self.held_root.is_some() {
-            return Ok(self.held_root.clone());
+    /// Fail if the destination root is no longer the directory that this copy
+    /// created. Where the receiver holds that one, there is nothing to ask.
+    pub(super) fn assert_mutation_root(&mut self) -> Result<()> {
+        if !self.root_is_held {
+            self.inspect_mutation_root()?;
         }
+        Ok(())
+    }
+
+    /// The same, with the root's entry as the batches before have left it, if
+    /// this copy created it.
+    fn inspect_mutation_root(&mut self) -> Result<Option<Entry>> {
         let (dev, ino) = match self.mutation_root_condition {
             TargetCondition::Matches { dev, ino }
             | TargetCondition::MatchesFingerprint { dev, ino, .. } => (dev, ino),
@@ -921,6 +942,16 @@ impl Planner<'_> {
         ))
     }
 
+    /// Whether the filter rules leave out the source `src_root` itself, if it
+    /// is a directory or if it is not. Rsync applies them to one given without
+    /// a trailing slash too; the translated patterns cover only what is below.
+    pub(super) fn filter_excludes(&self, src_root: &[u8], contents: bool, directory: bool) -> bool {
+        let rules = self.opts.rsync_filter.as_ref().filter(|_| !contents);
+        let name = crate::cli::native_basename(src_root);
+        let excludes = rules.zip(name);
+        excludes.is_some_and(|(rules, name)| rules.excludes_top_level(name, directory))
+    }
+
     pub(super) fn scan_source(
         &mut self,
         src: &mut dyn Conn,
@@ -947,32 +978,28 @@ impl Planner<'_> {
         // A source given without a trailing slash that the filter rules
         // exclude is settled from its own entry, so nothing below it is read:
         // an excluded tree costs no walk and reports no scan errors.
-        if let (false, Some(rules), Some(name)) = (
-            contents,
-            self.opts.rsync_filter.clone(),
-            crate::cli::native_basename(src_root),
-        ) {
-            if rules.excludes_top_level(name, true) || rules.excludes_top_level(name, false) {
-                let root = stat_many_registered(
-                    src,
-                    vec![src_root.to_vec()],
-                    Some(vec![source.clone()]),
-                    follow_root,
-                )?
-                .pop()
-                .flatten()
-                .filter(|root| rules.excludes_top_level(name, root.kind == Kind::Dir));
-                if let Some(root) = root {
-                    let (mapping, skip) = self.settle_source_root(
-                        &root,
-                        src_root,
-                        (contents, selection),
-                        &destination,
-                        &mut sub,
-                    )?;
-                    anyhow::ensure!(skip, "an excluded source root was not skipped");
-                    return Ok(mapping);
-                }
+        if self.filter_excludes(src_root, contents, true)
+            || self.filter_excludes(src_root, contents, false)
+        {
+            let root = stat_many_registered(
+                src,
+                vec![src_root.to_vec()],
+                Some(vec![source.clone()]),
+                follow_root,
+            )?
+            .pop()
+            .flatten()
+            .filter(|root| self.filter_excludes(src_root, contents, root.kind == Kind::Dir));
+            if let Some(root) = root {
+                let (mapping, skip) = self.settle_source_root(
+                    &root,
+                    src_root,
+                    (contents, selection),
+                    &destination,
+                    &mut sub,
+                )?;
+                anyhow::ensure!(skip, "an excluded source root was not skipped");
+                return Ok(mapping);
             }
         }
         scan_into_planner(
@@ -1075,16 +1102,10 @@ impl Planner<'_> {
                 }
             },
         };
-        // Rsync applies its filter rules to a source given without a
-        // trailing slash too; the translated patterns cover only what is
-        // below it.
-        let excluded = match &self.opts.rsync_filter {
-            Some(rules) => {
-                !contents
-                    && crate::cli::native_basename(src_root)
-                        .is_some_and(|name| rules.excludes_top_level(name, root.kind == Kind::Dir))
-            }
-            None => root.kind != Kind::Dir && self.selected_file_is_ignored(src_root)?,
+        let excluded = if self.opts.rsync_filter.is_some() {
+            self.filter_excludes(src_root, contents, root.kind == Kind::Dir)
+        } else {
+            root.kind != Kind::Dir && self.selected_file_is_ignored(src_root)?
         };
         if excluded {
             self.progress.paths_ignored.fetch_add(1, Relaxed);
@@ -2448,14 +2469,15 @@ impl Planner<'_> {
                         .filter(|_| is_destination_root)
                         .unwrap_or(NEW_DIRECTORY_MODE),
                 };
-                let (selection, created) =
-                    create_operator_directory(&mut *self.dst, condition, mode)
+                let (selection, created, anchor, entry) =
+                    create_anchored_directory(&mut *self.dst, condition, mode, root.clone())
                         .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))
                         .map_err(|error| with_failure_hint(self.opts, error))?;
                 if is_destination_root && !created {
                     self.adopt_existing_root(&root, &selection);
                 }
-                let anchor = activate_control_destination(&mut *self.dst, selection, root.clone())?;
+                self.root_is_held = is_destination_root;
+                self.new_root = Some(entry).filter(|_| is_destination_root);
                 if is_destination_root && created {
                     self.progress.container_created.store(true, Relaxed);
                     self.mutation_root_condition = TargetCondition::Matches {
@@ -2541,13 +2563,12 @@ impl Planner<'_> {
 
     fn can_replay_plain(&self) -> bool {
         let opts = self.opts;
-        opts.dst_remote
-            && !opts.dry_run
+        !opts.dry_run
             && self.buffer.is_none()
             && self.container_access.is_none()
             && self.dst.requests_sent().is_some()
             && self.root_access_check.is_none()
-            && self.mutation_root_condition == TargetCondition::Any
+            && (self.mutation_root_condition == TargetCondition::Any || self.root_is_held)
             && !opts.src_remote
             && !opts.restricted_receiver
             && !opts.hardlinks
@@ -2639,12 +2660,7 @@ impl Planner<'_> {
             if entries > crate::scan::BATCH || !mapped.plain_root() {
                 break;
             }
-            for path in mapped
-                .dirs
-                .iter()
-                .map(|(p, _, _)| p)
-                .chain(mapped.others.iter().map(|p| &p.dst))
-            {
+            for path in mapped.destinations() {
                 bytes += source_request_bytes(path, None);
             }
             if bytes > SOURCE_BATCH_PATH_BYTES {
@@ -2910,7 +2926,16 @@ impl Planner<'_> {
         if self.collision {
             return Ok(());
         }
-        let root_entry = self.assert_mutation_root()?;
+        // Only a batch for the root itself needs its entry.
+        let created_root = self.new_root.take();
+        let root_entry = if !mapped.destinations().any(|path| *path == self.dst_root) {
+            self.assert_mutation_root()?;
+            None
+        } else if created_root.is_some() {
+            created_root
+        } else {
+            self.inspect_mutation_root()?
+        };
         if !mapped.dirs.is_empty() || !mapped.others.is_empty() {
             self.prepare_container_access()?;
         }
@@ -6261,7 +6286,7 @@ impl Planner<'_> {
         let mut original_times = std::collections::HashMap::new();
         match self
             .assert_mutation_root()
-            .and_then(|_| self.plan_deletes(before, &mut original_times))
+            .and_then(|()| self.plan_deletes(before, &mut original_times))
         {
             Ok(()) if self.delete_walk_failed => {
                 self.progress

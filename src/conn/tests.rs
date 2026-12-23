@@ -3346,6 +3346,76 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
     receive_hello(conn, false).unwrap()
 }
 
+/// Scans of named sources of this machine come from what was looked up when
+/// they were queued, unless they are scanned in another way.
+#[test]
+fn queued_named_sources_are_scanned_as_they_were_found() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let paths = ["directory", "file", "other"].map(|name| temporary.path().join(name));
+    std::fs::create_dir(&paths[0]).unwrap();
+    for path in [&paths[0].join("in"), &paths[1], &paths[2]] {
+        std::fs::write(path, b"1").unwrap();
+    }
+    let mut conn = LocalConn::new(&ConnectionRole::Control, Default::default());
+    let paths = [&*paths[0], &*paths[1], &*paths[2]];
+    let request = crate::test_support::register_source_roots(&paths, 0);
+    let Response::SourceRootsRegistered(roots) = conn.call(request).unwrap() else {
+        panic!("the sources were not registered");
+    };
+    let sources: Vec<_> = roots.into_iter().map(|root| root.selection).collect();
+    let scan = |conn: &mut LocalConn, source: &RegisteredPath, ignore: &[String]| {
+        let mut found = Vec::new();
+        let mut sink = |batch: Vec<Entry>| {
+            found.extend(batch.into_iter().map(|entry| (entry.path, entry.size)));
+            Ok(())
+        };
+        let scanned = conn.scan(
+            b"",
+            Some(source),
+            false,
+            ignore,
+            false,
+            &mut sink,
+            &mut |_| Ok(()),
+            &mut |warning| panic!("{warning}"),
+        );
+        scanned.unwrap();
+        found
+    };
+    let queued = || sources.clone();
+    conn.queue_named_scans(queued(), &[]).unwrap();
+    std::fs::write(paths[1], b"changed").unwrap();
+    assert_eq!(scan(&mut conn, &sources[0], &[])[1], (b"in".to_vec(), 1));
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 1)]);
+    // It has been taken, so another scan finds what is there now.
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
+    // Other patterns, and a source that is not next, take a scan of their own.
+    // The queued ones stay.
+    conn.queue_named_scans(vec![sources[1].clone()], &[])
+        .unwrap();
+    std::fs::write(paths[1], b"again").unwrap();
+    assert_eq!(
+        scan(&mut conn, &sources[1], &["x".into()]),
+        [(Vec::new(), 5)]
+    );
+    assert_eq!(scan(&mut conn, &sources[2], &[]), [(Vec::new(), 1)]);
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
+    // A scan that failed leaves nothing to the next.
+    conn.queue_named_scans(queued(), &[]).unwrap();
+    let failed = conn.scan(
+        b"",
+        Some(&sources[0]),
+        false,
+        &[],
+        false,
+        &mut |_| anyhow::bail!("full"),
+        &mut |_| Ok(()),
+        &mut |warning| panic!("{warning}"),
+    );
+    assert!(failed.is_err() && conn.named.is_none());
+    assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 5)]);
+}
+
 #[test]
 fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
     let temporary = crate::test_support::tempdir().unwrap();
