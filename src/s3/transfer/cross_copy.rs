@@ -124,6 +124,9 @@ fn head_from_get(output: &GetObjectOutput) -> HeadObjectOutput {
         .build()
 }
 
+/// Of an object in parts, the contents are not known yet.
+const NO_BODY: Option<&[bytes::Bytes]> = None;
+
 /// The syq metadata the destination object stores: the source's, or for an
 /// object without it, what downloading and uploading it would store, with
 /// its Last-Modified time as the modification time. Later copies compare
@@ -135,9 +138,15 @@ pub(super) fn relay_metadata(
     key: &str,
     size: u64,
     mut head: HeadObjectOutput,
-    body: Option<&[u8]>,
+    body: Option<&[impl AsRef<[u8]>]>,
     algorithm: HashAlgorithm,
 ) -> Result<(HeadObjectOutput, Option<Digest>, ObjectKind)> {
+    let hash = |algorithm: HashAlgorithm, body: &[_]| {
+        let mut hasher = algorithm.hasher();
+        body.iter()
+            .for_each(|piece: &_| hasher.update(AsRef::<[u8]>::as_ref(piece)));
+        Digest::from_hash(algorithm, &hasher.finalize()).value
+    };
     let stored = Metadata::decode(head.metadata())?;
     client::check_marker_kind(key, size, stored.as_ref())?;
     let mut metadata = match stored {
@@ -165,9 +174,8 @@ pub(super) fn relay_metadata(
         match (&metadata.hash, body) {
             (Some(stored), Some(body)) => {
                 let algorithm = metadata.hash_algorithm;
-                let computed = Digest::from_hash(algorithm, &algorithm.hash(body)).value;
                 anyhow::ensure!(
-                    computed == *stored,
+                    hash(algorithm, body) == *stored,
                     "the contents read from the source do not match the {} hash stored with it",
                     algorithm.as_str()
                 );
@@ -179,7 +187,7 @@ pub(super) fn relay_metadata(
                 });
             }
             (None, Some(body)) if metadata.kind == ObjectKind::File => {
-                metadata.hash = Some(Digest::from_hash(algorithm, &algorithm.hash(body)).value);
+                metadata.hash = Some(hash(algorithm, body));
                 metadata.hash_algorithm = algorithm;
             }
             (None, _) => {}
@@ -192,37 +200,23 @@ pub(super) fn relay_metadata(
     Ok((head, check, kind))
 }
 
-/// Read a response body of `length` bytes into one buffer of that size,
-/// failing as soon as it holds more, and if it ends with less.
-async fn read_body(mut body: ByteStream, length: u64) -> Result<bytes::Bytes> {
-    let mut buffer = Vec::with_capacity(length as usize);
-    while let Some(chunk) = client::body_read(body.try_next()).await?? {
-        anyhow::ensure!(
-            buffer.len() + chunk.len() <= length as usize,
-            "S3 GET returned more than the {length} bytes it announced"
-        );
-        buffer.extend_from_slice(&chunk);
-    }
-    anyhow::ensure!(
-        buffer.len() as u64 == length,
-        "S3 GET returned {} bytes of {length}",
-        buffer.len()
-    );
-    Ok(buffer.into())
-}
-
-/// The checksum of all contents of a part, which have to be there first.
-async fn checksum(contents: &Arriving, algorithm: Algorithm) -> Result<Option<String>> {
-    let Some(mut hasher) = algorithm.hasher() else {
-        return Ok(None);
-    };
+/// All contents, once they are there.
+async fn complete(contents: &Arriving) -> Result<Vec<bytes::Bytes>> {
     let pieces = contents.complete().await;
-    let pieces = pieces.context("the source did not send all of a part")?;
-    let hash = move || {
-        pieces.iter().for_each(|piece| hasher.update(piece));
-        hasher.finish()
-    };
-    Ok(Some(tokio::task::spawn_blocking(hash).await?))
+    pieces.context("the source did not send all of it")
+}
+fn digest(pieces: &[bytes::Bytes], algorithm: Algorithm) -> Option<String> {
+    let mut hasher = algorithm.hasher()?;
+    pieces.iter().for_each(|piece| hasher.update(piece));
+    Some(hasher.finish())
+}
+/// The checksum of the contents, which have to be there first.
+async fn checksum(contents: &Arriving, algorithm: Algorithm) -> Result<Option<String>> {
+    if algorithm == Algorithm::None {
+        return Ok(None);
+    }
+    let pieces = complete(contents).await?;
+    Ok(tokio::task::spawn_blocking(move || digest(&pieces, algorithm)).await?)
 }
 
 /// Why a copy in parts stopped.
@@ -594,54 +588,26 @@ impl Engine {
         Ok(())
     }
 
-    /// Read the whole source object, pinned to `etag` when given. A body that
-    /// fails is retried within the source's retries, like an error.
-    async fn read_source(
-        &self,
-        source: &Source,
-        relay: &Relay,
-        etag: Option<&str>,
-    ) -> std::result::Result<(GetObjectOutput, bytes::Bytes), Stopped> {
-        let mut reading = Reading::start(source).await;
-        loop {
-            let mut output = self
-                .ask_source(source, relay, etag, (0, relay.size), true, &mut reading)
-                .await?;
-            let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
-            // One buffer of the expected length, which the memory budget
-            // counts, holds the body as it arrives.
-            match read_body(body, relay.size).await {
-                Ok(bytes) => {
-                    reading.slot.completed(relay.size);
-                    source.outage.responded();
-                    return Ok((output, bytes));
-                }
-                Err(failure) => self.broke_off(source, relay, &mut reading, failure).await?,
-            }
-        }
-    }
-
-    /// Take in a part of the source object, whose answer brings `body`. If that
-    /// breaks off, the source is asked for the rest, within its retries.
+    /// Take in what the source sends in `body`, up to `end` in the object. If
+    /// that breaks off, it is asked for the rest, within its retries.
     async fn receive(
         &self,
-        part: &Part<'_>,
-        mut body: ByteStream,
-        mut reading: Reading,
+        (source, relay, etag): (&Source, &Relay, &str),
+        end: u64,
+        (mut body, mut reading): (ByteStream, Reading),
         mut contents: Intake,
     ) -> std::result::Result<(), Stopped> {
-        let Part { source, relay, .. } = *part;
+        let length = contents.missing();
         loop {
             let Err(failure) = contents.fill(body).await else {
-                reading.slot.completed(part.length);
+                reading.slot.completed(length);
                 source.outage.responded();
                 return Ok(());
             };
             self.broke_off(source, relay, &mut reading, failure).await?;
-            let missing = contents.missing();
-            let rest = (part.offset + part.length - missing, missing);
+            let rest = (end - contents.missing(), contents.missing());
             body = self
-                .ask_source(source, relay, Some(part.etag), rest, false, &mut reading)
+                .ask_source(source, relay, Some(etag), rest, false, &mut reading)
                 .await?
                 .body;
         }
@@ -695,10 +661,16 @@ impl Engine {
         kind: &mut ObjectKind,
     ) -> Result<u64> {
         let size = relay.size;
-        let _buffer = source.buffer(size).await?;
-        let etag = relay.etag.take();
-        let (output, body) = self
-            .read_source(source, &relay, etag.as_deref())
+        let (intake, contents) = arriving(size, source.buffer(size).await?);
+        let mut reading = Reading::start(source).await;
+        let (etag, range) = (relay.etag.take(), (0, size));
+        let mut output = self
+            .ask_source(source, &relay, etag.as_deref(), range, true, &mut reading)
+            .await
+            .map_err(|stopped| stopped.error)?;
+        let answer = (std::mem::take(&mut output.body), reading);
+        let of = (source, &relay, output.e_tag().unwrap_or_default());
+        self.receive(of, size, answer, intake)
             .await
             .map_err(|stopped| stopped.error)?;
         if relay.mapped_size {
@@ -711,21 +683,21 @@ impl Engine {
             None => head_from_get(&output),
         };
         let key = relay.key.clone();
-        let hashed = body.clone();
         let (algorithm, hash) = (self.relay_checksums(), self.relay_hash());
+        let pieces = complete(&contents).await?;
         let (head, stored, checksum) = tokio::task::spawn_blocking(move || {
-            let (head, _, kind) = relay_metadata(&key, size, head, Some(&hashed), hash)?;
-            Ok::<_, anyhow::Error>((head, kind, algorithm.digest(&hashed)))
+            let (head, _, kind) = relay_metadata(&key, size, head, Some(&pieces), hash)?;
+            Ok::<_, anyhow::Error>((head, kind, digest(&pieces, algorithm)))
         })
         .await??;
         *kind = stored;
         let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
         let mut slot = self.tuning.requests.acquire().await;
-        let md5_body = body.clone();
-        let md5 = async move { Ok(Algorithm::Md5.digest(&md5_body).unwrap()) };
+        let md5 = async { Ok(self::checksum(&contents, Algorithm::Md5).await?.unwrap()) };
         self.upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
             .send(md5, |content_md5| {
-                let (body, headers, relay) = (body.clone(), headers.clone(), &relay);
+                let body = ByteStream::new(contents.body(Default::default()));
+                let (headers, relay) = (headers.clone(), &relay);
                 let checksum = checksum.as_deref();
                 async move {
                     self.check_cancelled()?;
@@ -735,7 +707,7 @@ impl Engine {
                         .put_object()
                         .bucket(&self.options.bucket)
                         .key(&relay.key)
-                        .body(ByteStream::from(body))
+                        .body(body)
                         .content_length(size as i64)
                         .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
                         .set_content_md5(content_md5)
@@ -877,7 +849,7 @@ impl Engine {
                     .ask_source(source, relay, etag.as_deref(), range, false, &mut reading)
                     .await
                     .map_err(|stopped| stopped.error)?;
-                let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
+                let body = std::mem::take(&mut output.body);
                 let etag = match etag {
                     Some(etag) => etag,
                     None => output.e_tag().context("S3 GET omitted ETag")?.to_owned(),
@@ -887,7 +859,7 @@ impl Engine {
             }
         };
         let (head, check, stored) =
-            relay_metadata(&relay.key, relay.size, head, None, self.relay_hash())?;
+            relay_metadata(&relay.key, relay.size, head, NO_BODY, self.relay_hash())?;
         *kind = stored;
         Ok(Started {
             etag,
@@ -1020,7 +992,7 @@ impl Engine {
             unreachable!("a resumed copy knows its source's attributes")
         };
         let (head, check, stored) =
-            match relay_metadata(&relay.key, size, head, None, self.relay_hash()) {
+            match relay_metadata(&relay.key, size, head, NO_BODY, self.relay_hash()) {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     let _ = discard().await;
@@ -1378,18 +1350,20 @@ impl Engine {
         intake: Intake,
         contents: Arriving,
     ) -> std::result::Result<CompletedPart, Stopped> {
-        let (body, reading) = match answer {
+        let Part { source, relay, .. } = part;
+        let answer = match answer {
             Some(answer) => answer,
             None => {
-                let mut reading = Reading::start(part.source).await;
+                let mut reading = Reading::start(source).await;
                 let (etag, range) = (Some(part.etag), (part.offset, part.length));
                 let output = self
-                    .ask_source(part.source, part.relay, etag, range, false, &mut reading)
+                    .ask_source(source, relay, etag, range, false, &mut reading)
                     .await?;
                 (output.body, reading)
             }
         };
-        let receive = self.receive(&part, body, reading, intake);
+        let (of, end) = ((source, relay, part.etag), part.offset + part.length);
+        let receive = self.receive(of, end, answer, intake);
         if let Some(held) = part.held.clone() {
             receive.await?;
             self.progress
@@ -1424,10 +1398,7 @@ impl Engine {
         }
         let sent = Arc::<std::sync::atomic::AtomicBool>::default();
         let mut slot = self.tuning.requests.acquire().await;
-        let md5 = async {
-            let md5 = self::checksum(&contents, Algorithm::Md5).await?;
-            Ok(md5.unwrap())
-        };
+        let md5 = async { Ok(self::checksum(&contents, Algorithm::Md5).await?.unwrap()) };
         let output = self
             .upload_request(
                 &relay.key,
@@ -1568,7 +1539,7 @@ mod tests {
     fn objects_without_syq_metadata_get_their_time_and_hash() {
         let blake3 = HashAlgorithm::Blake3;
         let (written, check, kind) =
-            relay_metadata("a/file", 3, head(None), Some(b"abc"), blake3).unwrap();
+            relay_metadata("a/file", 3, head(None), Some(&[b"abc"]), blake3).unwrap();
         assert!(check.is_none());
         assert_eq!(kind, ObjectKind::File);
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
@@ -1580,8 +1551,14 @@ mod tests {
             Some(blake3::hash(b"abc").to_hex().as_str())
         );
         // A requested transfer algorithm chooses the hash a file gets.
-        let (written, _, _) =
-            relay_metadata("a/file", 3, head(None), Some(b"abc"), HashAlgorithm::Sha256).unwrap();
+        let (written, _, _) = relay_metadata(
+            "a/file",
+            3,
+            head(None),
+            Some(&[b"abc"]),
+            HashAlgorithm::Sha256,
+        )
+        .unwrap();
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
         assert_eq!(metadata.hash_algorithm, HashAlgorithm::Sha256);
         assert_eq!(
@@ -1589,7 +1566,8 @@ mod tests {
             Some(Digest::hash_bytes(HashAlgorithm::Sha256, b"abc").value)
         );
         // A part-by-part copy cannot know the hash before it starts.
-        let (written, check, _) = relay_metadata("a/file", 3, head(None), None, blake3).unwrap();
+        let (written, check, _) =
+            relay_metadata("a/file", 3, head(None), None::<&[&str]>, blake3).unwrap();
         assert!(check.is_none());
         assert!(Metadata::decode(written.metadata())
             .unwrap()
@@ -1597,7 +1575,7 @@ mod tests {
             .hash
             .is_none());
         let (written, _, kind) =
-            relay_metadata("a/dir/", 0, head(None), Some(b""), blake3).unwrap();
+            relay_metadata("a/dir/", 0, head(None), Some(&[b""]), blake3).unwrap();
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
         assert_eq!(
             (metadata.kind, metadata.mode, kind),
@@ -1614,7 +1592,7 @@ mod tests {
                 "k",
                 8,
                 head(Some(source.clone())),
-                Some(b"contents"),
+                Some(&["cont", "ents"]),
                 HashAlgorithm::Blake3,
             )
             .unwrap();
@@ -1624,7 +1602,7 @@ mod tests {
                 "k",
                 8,
                 head(Some(stored(ObjectKind::File, algorithm, b"other"))),
-                Some(b"contents"),
+                Some(&["cont", "ents"]),
                 HashAlgorithm::Blake3,
             )
             .unwrap_err();
@@ -1634,7 +1612,7 @@ mod tests {
                 "k",
                 8,
                 head(Some(stored(ObjectKind::File, algorithm, b"contents"))),
-                None,
+                None::<&[&str]>,
                 HashAlgorithm::Blake3,
             )
             .unwrap();
@@ -1657,7 +1635,7 @@ mod tests {
             "link",
             6,
             head(Some(link.clone())),
-            Some(b"target"),
+            Some(&["target"]),
             HashAlgorithm::Blake3,
         )
         .unwrap();
@@ -1674,7 +1652,7 @@ mod tests {
                 HashAlgorithm::Blake3,
                 b"other",
             ))),
-            Some(b"target"),
+            Some(&["target"]),
             HashAlgorithm::Blake3,
         )
         .unwrap_err();
@@ -1686,7 +1664,7 @@ mod tests {
             "link",
             6,
             head(Some(unhashed)),
-            Some(b"target"),
+            Some(&["target"]),
             HashAlgorithm::Blake3,
         )
         .unwrap();
@@ -1711,7 +1689,7 @@ mod tests {
                     key,
                     0,
                     head(Some(metadata)),
-                    Some(b""),
+                    Some(&[b""]),
                     HashAlgorithm::Blake3
                 )
                 .is_err(),

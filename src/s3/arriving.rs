@@ -4,10 +4,14 @@
 //! as it is read from the other. All of it stays in memory until then, so that
 //! it can be sent again, hashed in its turn, and read at the source's speed,
 //! whatever that of the destination.
+//!
+//! It is kept in pieces that are used again and again. One block for all of a
+//! part would take its memory before anything has arrived, from the heap of
+//! the thread that happens to ask for it, which keeps it afterwards.
 use super::{client, retry::Permanent};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_types::body::SdkBody;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use std::{
     any::Any,
     future::poll_fn,
@@ -22,7 +26,41 @@ use std::{
 /// How much arrives before it is passed on, unless it is the end. A connection
 /// brings far less at a time, and each piece wakes those who wait for it. Even
 /// a slow one brings this much in a few milliseconds.
-const PIECE: usize = 128 << 10;
+const PIECE: usize = 256 << 10;
+
+/// The memory of pieces that nothing needs any more. All of them were in use at
+/// once, within the budget for the contents.
+static FREE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+fn free() -> std::sync::MutexGuard<'static, Vec<Vec<u8>>> {
+    // It holds no invariant a panic could break.
+    FREE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Piece(Vec<u8>);
+impl Piece {
+    /// Room for the next of `missing` bytes.
+    fn new(missing: u64) -> Self {
+        if missing < PIECE as u64 {
+            return Self(Vec::with_capacity(missing as usize));
+        }
+        let used = free().pop();
+        Self(used.unwrap_or_else(|| Vec::with_capacity(PIECE)))
+    }
+}
+impl AsRef<[u8]> for Piece {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl Drop for Piece {
+    fn drop(&mut self) {
+        let mut memory = std::mem::take(&mut self.0);
+        if memory.capacity() >= PIECE {
+            memory.clear();
+            free().push(memory);
+        }
+    }
+}
 
 /// The contents so far. Clones share them, and the room they take in memory.
 #[derive(Clone)]
@@ -48,22 +86,24 @@ enum End {
 /// Takes the contents in. If it is dropped before they are complete, they stay
 /// incomplete.
 pub(super) struct Intake {
-    /// Room for all that is missing. Each piece is split off its beginning.
-    buffer: BytesMut,
+    /// The piece that is being filled.
+    piece: Option<Piece>,
     missing: u64,
     to: Arriving,
 }
 
-/// `length` bytes, at least one, that are yet to arrive. `room` is what they take
-/// of a budget.
+/// `length` bytes that are yet to arrive. `room` is what they take of a budget.
 pub(super) fn arriving(length: u64, room: impl Any + Send + Sync) -> (Intake, Arriving) {
     let contents = Arriving(Arc::new(Shared {
         length,
-        state: Mutex::default(),
+        state: Mutex::new(State {
+            end: (length == 0).then_some(End::Complete),
+            ..State::default()
+        }),
         _room: Box::new(room),
     }));
     let intake = Intake {
-        buffer: BytesMut::with_capacity(length as usize),
+        piece: None,
         missing: length,
         to: contents.clone(),
     };
@@ -91,15 +131,19 @@ impl Intake {
         );
         Ok(())
     }
-    fn take(&mut self, bytes: &[u8]) {
-        self.buffer.extend_from_slice(bytes);
-        self.missing -= bytes.len() as u64;
-        if self.missing == 0 {
-            let last = self.buffer.split().freeze();
-            self.to.go_on(Some(last), Some(End::Complete));
-        } else if self.buffer.len() >= PIECE {
-            let piece = self.buffer.split().freeze();
-            self.to.go_on(Some(piece), None);
+    fn take(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let missing = self.missing;
+            let piece = self.piece.get_or_insert_with(|| Piece::new(missing));
+            let (now, rest) = bytes.split_at(bytes.len().min(PIECE - piece.0.len()));
+            piece.0.extend_from_slice(now);
+            self.missing -= now.len() as u64;
+            bytes = rest;
+            if piece.0.len() == PIECE || self.missing == 0 {
+                let full = self.piece.take().map(Bytes::from_owner);
+                let end = (self.missing == 0).then_some(End::Complete);
+                self.to.go_on(full, end);
+            }
         }
     }
 }
@@ -241,7 +285,7 @@ mod tests {
         assert!(frame(&mut body).is_none());
         intake.take(&all[PIECE - 1..PIECE + 7]);
         let first = frame(&mut body).unwrap().unwrap().unwrap();
-        assert_eq!(first, all[..PIECE + 7]);
+        assert_eq!(first, all[..PIECE]);
         assert!(frame(&mut body).is_none());
         assert_eq!(intake.missing(), (LENGTH - PIECE - 7) as u64);
 
@@ -273,9 +317,11 @@ mod tests {
         let (mut intake, contents) = arriving(LENGTH as u64, ());
         let half = ByteStream::from(all[..2 * PIECE].to_vec());
         let error = intake.fill(half).await.unwrap_err().to_string();
-        assert!(error.contains("ended 65536 bytes early"), "{error}");
+        assert!(error.contains("ended 131072 bytes early"), "{error}");
         let mut body = contents.body(Default::default());
-        assert!(frame(&mut body).unwrap().unwrap().is_ok());
+        for _ in 0..2 {
+            assert!(frame(&mut body).unwrap().unwrap().is_ok());
+        }
         assert!(frame(&mut body).is_none());
         let more = ByteStream::from(all[PIECE..].to_vec());
         let error = intake.fill(more).await.unwrap_err().to_string();
@@ -301,5 +347,29 @@ mod tests {
         assert_eq!(budget.available_permits(), 0);
         drop(body);
         assert_eq!(budget.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn pieces_are_used_again_and_nothing_is_complete_at_once() {
+        // Tests in the same process can use the same pieces.
+        let addresses = |pieces: Vec<Bytes>| -> std::collections::BTreeSet<_> {
+            pieces.iter().map(|piece| piece.as_ptr() as usize).collect()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut again = 0;
+        for _ in 0..20 {
+            let (mut intake, contents) = arriving(LENGTH as u64, ());
+            intake.take(&[7; LENGTH]);
+            let used = addresses(contents.complete().await.unwrap());
+            assert_eq!(used.len(), 3);
+            again += used.intersection(&seen).count();
+            seen.extend(used);
+        }
+        assert!(again >= 19, "{again}");
+        let (_, empty) = arriving(0, ());
+        assert!(empty.complete().await.unwrap().is_empty());
+        assert!(frame(&mut empty.body(Default::default()))
+            .unwrap()
+            .is_none());
     }
 }
