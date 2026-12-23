@@ -1557,14 +1557,14 @@ impl ReleaseClient {
                     (Duration::from_secs(2), Some(Duration::from_secs(5)))
                 }
             };
-            crate::tls::config_builder()
+            let config = crate::tls::config_builder()
                 .https_only(true)
                 .timeout_connect(Some(connect_timeout))
                 .timeout_recv_response(Some(DOWNLOAD_STALL))
                 .timeout_global(global_timeout)
                 .user_agent(concat!("syq/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .new_agent()
+                .build();
+            crate::connect::agent(config)
         })
     }
 

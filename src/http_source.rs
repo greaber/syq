@@ -264,15 +264,15 @@ fn begin_anew(
 }
 
 pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
-    let agent = crate::tls::config_builder()
+    let config = crate::tls::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_per_read(Some(Duration::from_secs(60)))
         .max_idle_connections(parts::MOST)
         .max_idle_connections_per_host(parts::MOST)
-        .build()
-        .new_agent();
+        .build();
+    let agent = crate::connect::agent(config);
     let mut url = plan.url.clone();
     // GET-only signed URLs can reject HEAD with 403, even when GET is
     // permitted, so a preview then asks for the file without reading it.
