@@ -265,15 +265,17 @@ const CONTROL_COPY_REPLACEMENTS: usize = 2 * tune::START_SSH;
 
 /// How much file data that worker may copy. A new TCP stream takes several
 /// round trips to carry more, and at some size other workers save as many.
-/// Measured at 60 ms, that was at about 512 KiB sent over the shared login,
-/// more than that received over it, and 32 KiB sent over TCP, where each
-/// worker has a stream of its own. One worker receives new files this small
-/// in one batch even over TCP, whose new stream only delays them: from 0.3 to
-/// 120 ms, 256 KiB came sooner over the login, and 512 KiB sometimes later.
-/// So did an update of 256 KiB, which over TCP starts up to sixteen workers.
+/// Measured at 60 ms, that was at about 512 KiB sent over the shared login, and
+/// more than that received over it. Over TCP or UDP, where each worker has a
+/// stream of its own, 128 KiB sent took from one to three round trips less this
+/// way at 1 and 5 ms, and as many from 20 to 200 ms, and 256 KiB one more. One
+/// worker receives new files this small in one batch even over TCP, whose new
+/// stream only delays them: from 0.3 to 120 ms, 256 KiB came sooner over the
+/// login, and 512 KiB sometimes later. So did an update of 256 KiB, which over
+/// TCP starts up to sixteen workers.
 fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
     match (tcp, download) {
-        (true, false) => 32 << 10,
+        (true, false) => 128 << 10,
         (true, true) | (false, false) => SMALL_UPDATE_BYTES / 2,
         (false, true) => SMALL_UPDATE_BYTES,
     }

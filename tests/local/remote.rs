@@ -2793,7 +2793,7 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     // Too large for one worker on the control connection.
-    let contents = prng(64 << 10, 1616);
+    let contents = prng(160 << 10, 1616);
     write(&t.path("src"), &contents);
     let remote = format!("127.0.0.1:{}", t.s("dst"));
 
@@ -3090,8 +3090,8 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
 fn a_small_plan_needs_no_tcp_workers() {
     // One worker receives what several would send.
     for (pull, size, on_control) in [
-        (false, 8 << 10, true),
-        (false, 9 << 10, false),
+        (false, 32 << 10, true),
+        (false, 33 << 10, false),
         (true, 64 << 10, true),
         (true, 65 << 10, false),
     ] {
@@ -3148,7 +3148,7 @@ fn a_small_plan_needs_no_tcp_workers() {
 fn a_small_copy_does_not_wait_for_a_data_route() {
     for pull in [false, true] {
         // The larger ones would use TCP if it can be reached.
-        let most = if pull { 128 << 10 } else { 16 << 10 };
+        let most = if pull { 128 << 10 } else { 64 << 10 };
         for (size, waits) in [(0, false), (most, false), (most + 1024, true)] {
             let t = Tmp::new();
             let ssh = fake_ssh(&t);
@@ -3232,7 +3232,7 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
-    for (size, reported) in [(100, 0), (40 << 10, 1)] {
+    for (size, reported) in [(100, 0), (160 << 10, 1)] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         write(&t.path("src/file"), &prng(size, 5));
