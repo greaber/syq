@@ -295,24 +295,28 @@ with one HEAD request for the bucket itself.
 - **Unchanged files:** A file whose size and time match those of its object
   counts as unchanged. If only the times differ, syq compares the contents. If
   they are the same, it leaves the file and the object as they are, with their
-  times; add `--copy-metadata=times` to make these match. Otherwise it copies
+  times; add `--copy-metadata=mtime` to make these match. Otherwise it copies
   the file again.
 
   To compare, syq uses the hash it stored with the object, or else a checksum
-  or MD5 that the service reports. If there is none, it copies the file again.
-  That is so for objects that another tool uploaded in parts, usually large
-  ones, unless the service reports a checksum, and with some kinds of
-  encryption.
+  or MD5 that the service reports. With `--auth-from`, only the stored hash
+  counts. If there is none of these, it copies the file again. That is so for
+  objects uploaded in parts without a stored hash, unless the service reports a
+  checksum, and with some kinds of encryption. Large files that syq uploads
+  usually have no [stored hash](integrity-checking.md).
+
+  Comparing takes reading the file, sometimes in every copy. To avoid that,
+  copy once with `--copy-metadata=mtime`: after that, the times match.
 
   Syq doesn't need a request for each file to find this out. It goes by the
   bucket listing, and by what earlier copies on the same machine found. This
   changes how long a copy takes, not what it does. There is one exception: if
   syq hasn't seen an object before, it takes a symlink's object for a file's if
   the target ends in a line break and the file has the same contents. Copies
-  with `--compare hash`, `--integrity-checking`, `--copy-if`,
-  `--only-existing`, any `--if-exists` other than `update` or `--auth-from`,
-  and `syq mv`, look at each object. So does the first repeat after an upload
-  with `--copy-metadata`.
+  with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
+  `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
+  look at each object. So does the first repeat after an upload with
+  `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. It
