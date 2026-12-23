@@ -66,7 +66,8 @@ Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
 or removal it is running too; an interrupted copy removes nothing.
 
 A source can't be its own destination: then syq leaves every source where it
-was, and the command fails. It notices that behind a server too, if that is this
+was, and the command fails. If such a file changes while the move runs, it may be
+the only one that stays. Syq notices this behind a server too, if that is this
 machine or shares its storage, such as home directories on NFS. There, it goes by
 the inode number, the size and the change time that both ends show. Many SMB,
 SSHFS, and other FUSE mounts show other ones for the same file. Don't move files

@@ -2203,22 +2203,36 @@ fn mv_keeps_what_a_server_shows_as_its_own_destination() {
 #[test]
 fn mv_keeps_its_own_destination_on_a_server_after_changing_it() {
     use std::os::unix::fs::{symlink, PermissionsExt as _};
-    let t = Tmp::new();
-    write(&t.path("tree/file"), b"file");
     // The first source replaces a link of the second one.
-    fs::hard_link(t.path("tree/file"), t.path("tree/other")).unwrap();
-    fs::create_dir(t.path("first")).unwrap();
-    symlink("nowhere", t.path("first/other")).unwrap();
-    let tree = t.s("tree");
-    let args = ["mv", "--srcs-in", "first", "tree/file", "--to", "fake"];
-    let output = remote_verb(&t, &[&args[..], &["--into", &tree]].concat())
-        .run()
-        .unwrap();
-    let said = stderr_of(&output);
-    assert_eq!(read(&t.path("tree/file")), b"file", "{said}");
-    assert!(said.contains("tree/file"), "{said}");
-    assert!(t.path("tree/other").is_symlink(), "{said}");
+    type Make = fn(&Path);
+    let file: Make = |path| write(path, b"file");
+    let link: Make = |path| symlink("nowhere", path).unwrap();
+    for (kind, make) in [("file", file), ("pipe", mkfifo), ("symlink", link)] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path("tree")).unwrap();
+        make(&t.path("tree/it"));
+        // Some filesystems have no hard links of a symlink.
+        if fs::hard_link(t.path("tree/it"), t.path("tree/other")).is_err() {
+            assert_eq!(kind, "symlink");
+            continue;
+        }
+        fs::create_dir(t.path("first")).unwrap();
+        symlink("elsewhere", t.path("first/other")).unwrap();
+        let tree = t.s("tree");
+        let args = ["mv", "--copy-metadata=specials", "--srcs-in", "first"];
+        let ends = ["--src-non-dir", "tree/it", "--to", "fake", "--into", &tree];
+        let output = remote_verb(&t, &[&args[..], &ends].concat()).run().unwrap();
+        let said = format!("{kind}: {}", stderr_of(&output));
+        assert!(fs::symlink_metadata(t.path("tree/it")).is_ok(), "{said}");
+        assert!(
+            said.contains("tree/it") || said.contains("skipping it"),
+            "{said}"
+        );
+        let replaced = fs::read_link(t.path("tree/other")).unwrap();
+        assert_eq!(replaced, Path::new("elsewhere"), "{said}");
+    }
 
+    let t = Tmp::new();
     // This gives an empty directory other permissions for a while.
     let empty = t.path("empty");
     fs::create_dir(&empty).unwrap();
@@ -2268,9 +2282,45 @@ fn mv_keeps_a_changing_file_only_if_a_server_shows_it_as_its_own_destination() {
     let output = child.wait_with_output().unwrap();
     let said = stderr_of(&output);
     assert!(said.contains("changed during transfer, retrying"), "{said}");
+    assert!(
+        said.contains("file: it looks like its own destination"),
+        "{said}"
+    );
     assert_eq!(read(&t.path("tree/file")), b"file and more", "{said}");
     assert!(t.path("tree/second/later").is_dir(), "{said}");
     assert!(!t.path("second").exists(), "{said}");
+
+    // All the names of a file with several.
+    fs::create_dir_all(t.path("second/later")).unwrap();
+    for name in ["tree/b", "tree/c"] {
+        fs::hard_link(t.path("tree/file"), t.path(name)).unwrap();
+    }
+    [&ready, &go_on].map(|path| fs::remove_file(path).unwrap());
+    let args = [
+        "mv",
+        "--copy-metadata=hardlinks",
+        "tree/file",
+        "tree/b",
+        "tree/c",
+    ];
+    let ends = ["--src-dir", "second", "--to", "fake", "--into", &tree];
+    let mut command = remote_verb(&t, &[&args[..], &ends].concat());
+    command
+        .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &go_on);
+    let child = start(command, &ready);
+    add(&t.path("tree/file"));
+    release_confinement_barrier(&go_on);
+    let output = child.wait_with_output().unwrap();
+    let said = stderr_of(&output);
+    for name in ["tree/file", "tree/b", "tree/c"] {
+        assert_eq!(
+            read(&t.path(name)),
+            b"file and more and more",
+            "{name}: {said}"
+        );
+    }
 
     let t = Tmp::new();
     write(&t.path("file"), b"file");

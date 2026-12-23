@@ -3085,8 +3085,7 @@ impl Worker {
     /// a retry uses as its block-diff basis. Without -p its mode is the
     /// source's proposal rather than the one the receiver chose; the retry's
     /// publication chooses again from the plan's scan (`scanned`), as the
-    /// first attempt did. Its identity stays that of what was there before the
-    /// copy, for `settled_source_job`.
+    /// first attempt did.
     pub(super) fn published_entry(&self, job: &WorkerJob) -> Entry {
         let mut entry = job.entry.to_entry();
         let meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
@@ -3095,10 +3094,6 @@ impl Worker {
         entry.gid = meta.gid;
         entry.mtime = meta.mtime;
         entry.mtime_nsec = meta.mtime_nsec;
-        let before = job.dst_entry.as_deref();
-        let identity = before.map(ScannedFile::identity).unwrap_or_default();
-        (entry.dev, entry.ino, entry.ctime, entry.ctime_nsec) = identity;
-        entry.nlink = before.map_or(0, ScannedFile::nlink);
         entry
     }
 

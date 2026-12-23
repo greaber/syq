@@ -49,6 +49,10 @@ struct PinnedRoot {
     root: Arc<Root>,
 }
 
+/// A file of a move that can be its own destination: its path, its source and its
+/// destination, and the device, inode and change time that it was copied with.
+pub(crate) type Doubtful = (PathBytes, RegisteredPath, PathBytes, (u64, u64, i64, u32));
+
 /// A source file the copy settled, as it was when the copy read it.
 #[derive(Debug)]
 struct Settled {
@@ -99,15 +103,18 @@ impl Opts {
         if self.same_host && (destination.dev, destination.ino) == (source.dev, source.ino) {
             return true;
         }
-        // Two local filesystems hold nothing together. But they can number what
-        // they hold alike, and two directories can have been made at one time.
-        let local = |entry: &Entry| {
-            let devices = self.local_devices.get();
-            devices.is_some_and(|devices| devices.contains(&entry.dev))
-        };
         self.moving
-            && !(local(source) && local(destination))
+            && !self.are_apart(source.dev, destination.dev)
             && same_file(self.same_host, source, destination)
+    }
+
+    /// Whether these are the devices of two local filesystems, which hold nothing
+    /// together. But they can number what they hold alike, and two directories
+    /// can have been made at one time.
+    fn are_apart(&self, one: u64, other: u64) -> bool {
+        let devices = self.local_devices.get();
+        let local = |device| devices.is_some_and(|devices| devices.contains(device));
+        one != other && [one, other].iter().all(local)
     }
 
     /// `settled_source_file` for a queued file job, whose source paths are
@@ -119,22 +126,71 @@ impl Opts {
         destination: Option<&impl ScannedFile>,
     ) {
         if self.moving {
-            // The planner cannot tell that a file is its own destination if
-            // something changed it before that was looked at. The copy finds out
-            // about that and starts again, or a link of the file was made or
-            // removed, as by the copy itself. Then the inode number is reason
-            // enough to keep the file.
-            let source = job.entry.identity();
-            let unsure = |found: u64| job.attempt > 0 || found != job.entry.nlink();
-            let itself =
-                destination.is_some_and(|it| it.identity().1 == source.1 && unsure(it.nlink()));
-            if !itself {
-                moved_file(progress, &job.src(), source);
-            }
+            let found = destination.map(|found| (found.identity().0, found.identity().1));
+            let ends = || (job.source(), job.dst());
+            self.moved_file(progress, job.src(), ends, job.entry.identity(), found);
         }
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
         }
+    }
+
+    /// Tell `syq mv`, if this is its copy, that the file that it was to copy from
+    /// `path` is at the destination. `source` is that file's device, inode and
+    /// change time, and `found` the device and inode of what was at its destination
+    /// before. `ends` gives both places.
+    ///
+    /// What was there with the file's inode number can be the file itself, even if
+    /// `is_itself` said no: something can have changed the file before that was
+    /// looked at, as the copy does by replacing a link of it, or an NFS client can
+    /// still have shown an older change time. So look again at the end.
+    pub(super) fn moved_file(
+        &self,
+        progress: &crate::progress::Progress,
+        path: PathBytes,
+        ends: impl FnOnce() -> (RegisteredPath, PathBytes),
+        source: (u64, u64, i64, u32),
+        found: Option<(u64, u64)>,
+    ) {
+        let doubtful = |(dev, ino)| ino == source.1 && !self.are_apart(source.0, dev);
+        if self.moving && found.is_some_and(doubtful) {
+            let (from, to) = ends();
+            let mut files = self.doubtful.lock().unwrap();
+            files.push((path, from, to, source));
+        } else {
+            tell_moved(progress, &path, source);
+        }
+    }
+
+    /// Tell of those of the `doubtful` files that are not their own destinations.
+    /// Each was read since it was first looked for there, so that the end shows its
+    /// present state by now.
+    pub(super) fn tell_of_doubtful_files(
+        &self,
+        progress: &crate::progress::Progress,
+        source: &mut dyn crate::conn::Conn,
+        destination: &mut dyn crate::conn::Conn,
+    ) -> Result<()> {
+        let files = std::mem::take(&mut *self.doubtful.lock().unwrap());
+        if files.is_empty() {
+            return Ok(());
+        }
+        let paths = files.iter().map(|file| file.0.clone()).collect();
+        let sources = files.iter().map(|file| file.1.clone()).collect();
+        let targets = files.iter().map(|file| file.2.clone()).collect();
+        let now = super::stat_many_registered(source, paths, Some(sources), false)?;
+        let there = super::stat_many(destination, targets, false)?;
+        for ((path, _, _, copied), (now, there)) in files.iter().zip(now.iter().zip(&there)) {
+            if is_another(self.same_host, *copied, now.as_ref(), there.as_ref()) {
+                tell_moved(progress, path, *copied);
+            } else if !self.quiet {
+                progress.eprintln(&format!(
+                    "syq: keeping {}: it looks like its own destination",
+                    crate::output::display_name(path)
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Record that the copy published `source`, read from `source_path`
@@ -212,7 +268,7 @@ impl Opts {
 
 /// Tell `syq mv`, if this is its copy, that the file it was to copy from `path`
 /// is at the destination. `source` is that file's device, inode and change time.
-pub(super) fn moved_file(
+fn tell_moved(
     progress: &crate::progress::Progress,
     path: &[u8],
     (dev, ino, ..): (u64, u64, i64, u32),
@@ -330,6 +386,21 @@ fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl Scan
         step(destination_ctime) == step(source_ctime)
     };
     (destination_ino, destination.size()) == (ino, source.size()) && times_match
+}
+
+/// Whether a file that was `copied` with this device, inode and change time is
+/// certainly not what is `there`, at its destination, if it is `now` like this. One
+/// that changes all the time can do so between those two looks.
+fn is_another(
+    same_host: bool,
+    copied: (u64, u64, i64, u32),
+    now: Option<&Entry>,
+    there: Option<&Entry>,
+) -> bool {
+    let (Some(now), Some(there)) = (now, there) else {
+        return false;
+    };
+    now.identity() == copied && !same_file(same_host, now, there)
 }
 
 #[derive(Debug)]
@@ -522,6 +593,25 @@ mod tests {
                     assert_eq!(same_file(same_host, scanned, &kept_destination), same);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_doubtful_file_is_another_one_only_if_both_looks_say_so() {
+        let copied = file(1, 42, 10, (100, 0), (90, 1));
+        let another = file(7, 42, 10, (300, 0), (90, 1));
+        let changed = file(1, 42, 10, (200, 0), (90, 1));
+        let changed_again = file(7, 42, 10, (400, 0), (90, 1));
+        for (now, there, certain) in [
+            (Some(&copied), Some(&another), true),
+            (Some(&copied), Some(&copied), false),
+            (Some(&changed), Some(&changed), false),
+            (Some(&changed), Some(&changed_again), false),
+            (Some(&copied), None, false),
+            (None, Some(&another), false),
+        ] {
+            let judged = is_another(false, copied.identity(), now, there);
+            assert_eq!(judged, certain, "{now:?} {there:?}");
         }
     }
 
