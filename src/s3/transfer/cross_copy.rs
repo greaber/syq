@@ -124,9 +124,6 @@ fn head_from_get(output: &GetObjectOutput) -> HeadObjectOutput {
         .build()
 }
 
-/// Of an object in parts, the contents are not known yet.
-const NO_BODY: Option<&[bytes::Bytes]> = None;
-
 /// The syq metadata the destination object stores: the source's, or for an
 /// object without it, what downloading and uploading it would store, with
 /// its Last-Modified time as the modification time. Later copies compare
@@ -138,15 +135,9 @@ pub(super) fn relay_metadata(
     key: &str,
     size: u64,
     mut head: HeadObjectOutput,
-    body: Option<&[impl AsRef<[u8]>]>,
+    body: Option<&[bytes::Bytes]>,
     algorithm: HashAlgorithm,
 ) -> Result<(HeadObjectOutput, Option<Digest>, ObjectKind)> {
-    let hash = |algorithm: HashAlgorithm, body: &[_]| {
-        let mut hasher = algorithm.hasher();
-        body.iter()
-            .for_each(|piece: &_| hasher.update(AsRef::<[u8]>::as_ref(piece)));
-        Digest::from_hash(algorithm, &hasher.finalize()).value
-    };
     let stored = Metadata::decode(head.metadata())?;
     client::check_marker_kind(key, size, stored.as_ref())?;
     let mut metadata = match stored {
@@ -175,7 +166,7 @@ pub(super) fn relay_metadata(
             (Some(stored), Some(body)) => {
                 let algorithm = metadata.hash_algorithm;
                 anyhow::ensure!(
-                    hash(algorithm, body) == *stored,
+                    hash_pieces(body, algorithm) == *stored,
                     "the contents read from the source do not match the {} hash stored with it",
                     algorithm.as_str()
                 );
@@ -187,7 +178,7 @@ pub(super) fn relay_metadata(
                 });
             }
             (None, Some(body)) if metadata.kind == ObjectKind::File => {
-                metadata.hash = Some(hash(algorithm, body));
+                metadata.hash = Some(hash_pieces(body, algorithm));
                 metadata.hash_algorithm = algorithm;
             }
             (None, _) => {}
@@ -198,6 +189,12 @@ pub(super) fn relay_metadata(
     fields.retain(|name, _| !name.starts_with("syq-"));
     fields.extend(metadata.encode());
     Ok((head, check, kind))
+}
+
+fn hash_pieces(pieces: &[bytes::Bytes], algorithm: HashAlgorithm) -> String {
+    let mut hasher = algorithm.hasher();
+    pieces.iter().for_each(|piece| hasher.update(piece));
+    Digest::from_hash(algorithm, &hasher.finalize()).value
 }
 
 /// All contents, once they are there.
@@ -234,16 +231,6 @@ impl From<anyhow::Error> for Stopped {
         Self {
             error,
             transient: false,
-        }
-    }
-}
-
-impl Reading {
-    /// Take a slot for a request to the source.
-    async fn start(source: &Source) -> Self {
-        Self {
-            slot: source.tuning.requests.acquire().await,
-            attempt: 0,
         }
     }
 }
@@ -286,6 +273,16 @@ enum Upload {
 struct Reading {
     slot: crate::s3::tuning::Permit,
     attempt: u32,
+}
+
+impl Reading {
+    /// Take a slot for a request to the source.
+    async fn start(source: &Source) -> Self {
+        Self {
+            slot: source.tuning.requests.acquire().await,
+            attempt: 0,
+        }
+    }
 }
 
 /// One part to copy.
@@ -859,7 +856,7 @@ impl Engine {
             }
         };
         let (head, check, stored) =
-            relay_metadata(&relay.key, relay.size, head, NO_BODY, self.relay_hash())?;
+            relay_metadata(&relay.key, relay.size, head, None, self.relay_hash())?;
         *kind = stored;
         Ok(Started {
             etag,
@@ -992,7 +989,7 @@ impl Engine {
             unreachable!("a resumed copy knows its source's attributes")
         };
         let (head, check, stored) =
-            match relay_metadata(&relay.key, size, head, NO_BODY, self.relay_hash()) {
+            match relay_metadata(&relay.key, size, head, None, self.relay_hash()) {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     let _ = discard().await;
@@ -1539,7 +1536,7 @@ mod tests {
     fn objects_without_syq_metadata_get_their_time_and_hash() {
         let blake3 = HashAlgorithm::Blake3;
         let (written, check, kind) =
-            relay_metadata("a/file", 3, head(None), Some(&[b"abc"]), blake3).unwrap();
+            relay_metadata("a/file", 3, head(None), Some(&["abc".into()]), blake3).unwrap();
         assert!(check.is_none());
         assert_eq!(kind, ObjectKind::File);
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
@@ -1555,7 +1552,7 @@ mod tests {
             "a/file",
             3,
             head(None),
-            Some(&[b"abc"]),
+            Some(&["abc".into()]),
             HashAlgorithm::Sha256,
         )
         .unwrap();
@@ -1566,8 +1563,7 @@ mod tests {
             Some(Digest::hash_bytes(HashAlgorithm::Sha256, b"abc").value)
         );
         // A part-by-part copy cannot know the hash before it starts.
-        let (written, check, _) =
-            relay_metadata("a/file", 3, head(None), None::<&[&str]>, blake3).unwrap();
+        let (written, check, _) = relay_metadata("a/file", 3, head(None), None, blake3).unwrap();
         assert!(check.is_none());
         assert!(Metadata::decode(written.metadata())
             .unwrap()
@@ -1575,7 +1571,7 @@ mod tests {
             .hash
             .is_none());
         let (written, _, kind) =
-            relay_metadata("a/dir/", 0, head(None), Some(&[b""]), blake3).unwrap();
+            relay_metadata("a/dir/", 0, head(None), Some(&["".into()]), blake3).unwrap();
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
         assert_eq!(
             (metadata.kind, metadata.mode, kind),
@@ -1592,7 +1588,7 @@ mod tests {
                 "k",
                 8,
                 head(Some(source.clone())),
-                Some(&["cont", "ents"]),
+                Some(&["cont".into(), "ents".into()]),
                 HashAlgorithm::Blake3,
             )
             .unwrap();
@@ -1602,7 +1598,7 @@ mod tests {
                 "k",
                 8,
                 head(Some(stored(ObjectKind::File, algorithm, b"other"))),
-                Some(&["cont", "ents"]),
+                Some(&["cont".into(), "ents".into()]),
                 HashAlgorithm::Blake3,
             )
             .unwrap_err();
@@ -1612,7 +1608,7 @@ mod tests {
                 "k",
                 8,
                 head(Some(stored(ObjectKind::File, algorithm, b"contents"))),
-                None::<&[&str]>,
+                None,
                 HashAlgorithm::Blake3,
             )
             .unwrap();
@@ -1635,7 +1631,7 @@ mod tests {
             "link",
             6,
             head(Some(link.clone())),
-            Some(&["target"]),
+            Some(&["target".into()]),
             HashAlgorithm::Blake3,
         )
         .unwrap();
@@ -1652,7 +1648,7 @@ mod tests {
                 HashAlgorithm::Blake3,
                 b"other",
             ))),
-            Some(&["target"]),
+            Some(&["target".into()]),
             HashAlgorithm::Blake3,
         )
         .unwrap_err();
@@ -1664,7 +1660,7 @@ mod tests {
             "link",
             6,
             head(Some(unhashed)),
-            Some(&["target"]),
+            Some(&["target".into()]),
             HashAlgorithm::Blake3,
         )
         .unwrap();
@@ -1689,7 +1685,7 @@ mod tests {
                     key,
                     0,
                     head(Some(metadata)),
-                    Some(&[b""]),
+                    Some(&["".into()]),
                     HashAlgorithm::Blake3
                 )
                 .is_err(),
