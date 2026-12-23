@@ -1221,9 +1221,9 @@ fn connections_share_opened_sources_while_the_session_is_open() {
     session.close();
     assert!(connect(&roots[1..]).is_err());
     // Those that have them keep them.
-    let source = roots[1].selection.clone();
+    let named = (Vec::new(), Some(roots[1].selection.clone()));
     assert!(worker
-        .named_sources(vec![source], &[], Default::default())
+        .named_roots(vec![named], (&[], false), Default::default())
         .is_ok());
 }
 

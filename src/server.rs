@@ -1082,14 +1082,11 @@ pub(crate) fn return_tcp_addresses(listeners: &[TcpListener]) -> Vec<(String, u3
 
 /// What is left of a `Scans` request. It comes before the next request.
 struct PendingScans {
-    roots: std::collections::VecDeque<(
-        crate::proto::PathBytes,
-        Option<crate::proto::RegisteredPath>,
-    )>,
+    roots: std::collections::VecDeque<crate::proto::ScanRoot>,
     ignore: Vec<String>,
     report_ignored: bool,
-    /// The sources among it, which threads may be reading.
-    named: Option<crate::scan::NamedSources>,
+    /// All of them, if threads may be reading ahead.
+    named: Option<crate::scan::NamedRoots>,
 }
 
 impl PendingScans {
@@ -1489,18 +1486,20 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         } = req
         {
             // Each is then authorized and answered like any other scan.
-            if !(1..=MAX_SCANS).contains(&roots.len()) {
+            if !(1..=crate::descriptor_broker::MAX_SOURCE_ROOTS).contains(&roots.len()) {
                 w.write_msg(&Response::Err("invalid scan batch".into()))?;
                 continue;
             }
-            let sources = roots.iter().map(|(_, source)| source.clone());
-            let sources = sources.collect::<Option<Vec<_>>>();
+            let batches = match roots[0] {
+                (_, Some(_)) => scan_batches,
+                (_, None) => crate::scan::Batching::Normal,
+            };
+            let left_out = (&*ignore, report_ignored);
             // A restricted session looks at nothing before it is authorized.
             let ordinary = checker.is_none() && source_permit.is_none();
-            let named = sources
-                .filter(|_| ordinary && !report_ignored)
-                // What fails here fails again for the source it concerns.
-                .and_then(|sources| ops.named_sources(sources, &ignore, scan_batches).ok());
+            let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches));
+            // What fails here fails again for the root it concerns.
+            let named = named.and_then(Result::ok);
             scans = Some(PendingScans {
                 roots: roots.into(),
                 ignore,
@@ -1965,11 +1964,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Ok(())
                 };
                 let named = scans.as_mut().and_then(|scans| scans.named.as_mut());
-                let named = named
-                    .zip(source.as_ref())
-                    .filter(|(named, source)| !report_ignored && named.is_next(source, &ignore));
-                let res = if let Some((named, _)) = named {
-                    named.scan_next(&mut sink, None, &mut |msg| warns.borrow_mut().push(msg))
+                let named = named.filter(|named| {
+                    named.is_next(&root, source.as_ref(), (&ignore, report_ignored))
+                });
+                let res = if let Some(named) = named {
+                    let mut warn = |warning| warns.borrow_mut().push(warning);
+                    named.scan_next(&mut sink, None, &mut ignored, &mut warn)
                 } else if let Some(source) = source_scan {
                     crate::scan::scan_descriptor_ahead(
                         source.root,

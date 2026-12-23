@@ -255,28 +255,13 @@ pub trait Conn: Send {
     }
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
-    /// Start a short run of unfiltered scans. The caller must scan these
-    /// same registered roots next, in order, or abandon the connection.
-    fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
-        Ok(())
-    }
-    /// As `queue_scans`, for directories of the destination and with patterns.
-    /// The caller scans all of them, and nothing else before, unless one fails.
-    fn queue_destination_scans(
+    /// Start the scans of these roots, or of the first of them. The caller
+    /// scans all of them, in order and in this way, and asks the connection
+    /// for nothing else before, unless one fails.
+    fn queue_scans(
         &mut self,
-        _roots: Vec<PathBytes>,
-        _ignore: &[String],
-        _report_ignored: bool,
-    ) -> Result<()> {
-        Ok(())
-    }
-    /// Start the scans of these registered sources of this machine. The
-    /// caller scans all of them, in order, with the same patterns, and may scan
-    /// others in between.
-    fn queue_named_scans(
-        &mut self,
-        _sources: Vec<RegisteredPath>,
-        _ignore: &[String],
+        _roots: Vec<ScanRoot>,
+        _left_out: crate::scan::LeftOut<'_>,
     ) -> Result<()> {
         Ok(())
     }
@@ -549,7 +534,7 @@ enum Deferred {
 #[derive(Default)]
 struct DeferredReplies {
     /// Streams consumed by scan_ahead, one ScanDone per root.
-    scans: VecDeque<(PathBytes, Option<RegisteredPath>)>,
+    scans: VecDeque<ScanRoot>,
     /// The patterns of these scans, and whether they report what those left
     /// out.
     scans_ignore: (Vec<String>, bool),
@@ -1819,22 +1804,37 @@ impl Conn for RemoteConn {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
     }
-    fn queue_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+    /// Ask for them in one request. `scan_ahead` takes each in turn.
+    fn queue_scans(
+        &mut self,
+        mut roots: Vec<ScanRoot>,
+        (ignore, report_ignored): crate::scan::LeftOut<'_>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.deferred.scans.is_empty()
+                && roots.len() <= crate::descriptor_broker::MAX_SOURCE_ROOTS,
+            "invalid scan window"
+        );
+        let mut bytes = 0;
+        let fits = |(root, source): &&ScanRoot| {
+            bytes += root.len() + source.as_ref().map_or(0, |source| source.relative().len());
+            bytes <= 1 << 20
+        };
+        roots.truncate(roots.iter().take_while(fits).count());
         // Avoid adding a wait for setup replies.
-        if !self.deferred.pending.is_empty() {
+        if roots.len() < 2 || !self.deferred.pending.is_empty() {
             return Ok(());
         }
-        let roots = roots.into_iter().map(|(root, source)| (root, Some(source)));
-        self.start_scans(roots.collect(), &[], false)
-    }
-    fn queue_destination_scans(
-        &mut self,
-        roots: Vec<PathBytes>,
-        ignore: &[String],
-        report_ignored: bool,
-    ) -> Result<()> {
-        let roots = roots.into_iter().map(|root| (root, None)).collect();
-        self.start_scans(roots, ignore, report_ignored)
+        self.send(Request::Scans {
+            roots: roots.clone(),
+            ignore: ignore.to_vec(),
+            report_ignored,
+        })?;
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
+        self.deferred.scans = roots.into();
+        self.deferred.scans_ignore = (ignore.to_vec(), report_ignored);
+        Ok(())
     }
     fn scan(
         &mut self,
@@ -2049,36 +2049,6 @@ impl Conn for RemoteConn {
 }
 
 impl RemoteConn {
-    /// Ask for these scans in one request. `scan_ahead` takes each in turn.
-    fn start_scans(
-        &mut self,
-        roots: Vec<(PathBytes, Option<RegisteredPath>)>,
-        ignore: &[String],
-        report_ignored: bool,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            self.deferred.scans.is_empty() && roots.len() <= crate::proto::MAX_SCANS,
-            "invalid scan window"
-        );
-        let length = |(root, source): &(PathBytes, Option<RegisteredPath>)| {
-            root.len() + source.as_ref().map_or(0, |source| source.relative().len())
-        };
-        // A few long paths would not fit in one request.
-        if roots.len() < 2 || roots.iter().map(length).sum::<usize>() > 1 << 20 {
-            return Ok(());
-        }
-        self.send(Request::Scans {
-            roots: roots.clone(),
-            ignore: ignore.to_vec(),
-            report_ignored,
-        })?;
-        #[cfg(debug_assertions)]
-        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.deferred.scans = roots.into();
-        self.deferred.scans_ignore = (ignore.to_vec(), report_ignored);
-        Ok(())
-    }
-
     fn native_remove_outcomes(
         &mut self,
         trace: &mut dyn FnMut(Vec<String>) -> Result<()>,

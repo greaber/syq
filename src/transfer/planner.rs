@@ -1178,6 +1178,7 @@ impl Planner<'_> {
         destination: DestinationRoot<'_>,
     ) -> Result<DryRunMapping> {
         let SourceMapping {
+            kind,
             follow_root,
             contents,
             selection,
@@ -1194,31 +1195,18 @@ impl Planner<'_> {
             .clone()
             .context("registered source reference was not initialized")?;
         // A source given without a trailing slash that the filter rules
-        // exclude is settled from its own entry, so nothing below it is read:
-        // an excluded tree costs no walk and reports no scan errors.
-        if self.filter_excludes(src_root, contents, true)
-            || self.filter_excludes(src_root, contents, false)
-        {
-            let root = stat_many_registered(
-                src,
-                vec![src_root.to_vec()],
-                Some(vec![source.clone()]),
-                follow_root,
-            )?
-            .pop()
-            .flatten()
-            .filter(|root| self.filter_excludes(src_root, contents, root.kind == Kind::Dir));
-            if let Some(root) = root {
-                let (mapping, skip) = self.settle_source_root(
-                    &root,
-                    src_root,
-                    (contents, selection),
-                    &destination,
-                    &mut sub,
-                )?;
-                anyhow::ensure!(skip, "an excluded source root was not skipped");
-                return Ok(mapping);
-            }
+        // exclude is settled by what it was registered as, so nothing in it is
+        // read: an excluded tree costs no walk and reports no scan errors.
+        if self.filter_excludes(src_root, contents, kind == Kind::Dir) {
+            let (mapping, skip) = self.settle_source_root(
+                kind,
+                src_root,
+                (contents, selection),
+                &destination,
+                &mut sub,
+            )?;
+            anyhow::ensure!(skip, "an excluded source root was not skipped");
+            return Ok(mapping);
         }
         scan_into_planner(
             self,
@@ -1245,7 +1233,7 @@ impl Planner<'_> {
                     first = false;
                     if let Some(root) = batch.first() {
                         let (settled, skip) = pl.settle_source_root(
-                            root,
+                            root.kind,
                             src_root,
                             (contents, selection),
                             &destination,
@@ -1265,14 +1253,14 @@ impl Planner<'_> {
         mapping.ok_or_else(|| anyhow::anyhow!("source scan returned no root entry"))
     }
 
-    /// Settle how a source maps from its root entry: check its type against
-    /// the destination, then decide whether anything it holds is copied.
+    /// Settle how a source of this `kind` maps: check that against the
+    /// destination, then decide whether anything it holds is copied.
     /// `source` is whether its contents are copied, and how it was selected.
     /// Returns its mapping, and whether everything below the root is
     /// skipped.
     fn settle_source_root(
         &mut self,
-        root: &Entry,
+        kind: Kind,
         src_root: &[u8],
         source: (bool, crate::cli::SourceSelection),
         destination: &DestinationRoot<'_>,
@@ -1281,8 +1269,8 @@ impl Planner<'_> {
         let (contents, selection) = source;
         let dst_root = destination.path;
         let dst_is_dir = destination.is_container;
-        validate_native_source_type(src_root, selection, root.kind)?;
-        if destination.exact && destination.entry_is_dir && root.kind != Kind::Dir {
+        validate_native_source_type(src_root, selection, kind)?;
+        if destination.exact && destination.entry_is_dir && kind != Kind::Dir {
             bail!(CopyProblem::Conflict(format!(
                 "destination {} is an existing directory; cannot replace it with non-directory source {}",
                 self.shown_dst_root,
@@ -1290,7 +1278,7 @@ impl Planner<'_> {
             )));
         }
         if self.opts.dry_run
-            && root.kind == Kind::Dir
+            && kind == Kind::Dir
             && !contents
             && self.opts.recursive
             && destination.existed
@@ -1304,7 +1292,7 @@ impl Planner<'_> {
                 display(src_root)
             )));
         }
-        if root.kind != Kind::Dir && !dst_is_dir {
+        if kind != Kind::Dir && !dst_is_dir {
             sub.clear();
         }
         let mapping = DryRunMapping {
@@ -1312,7 +1300,7 @@ impl Planner<'_> {
             semantics: if destination.exact {
                 "exact destination path"
             } else {
-                match (root.kind, contents, dst_is_dir) {
+                match (kind, contents, dst_is_dir) {
                     (Kind::Dir, true, _) => "directory contents",
                     (Kind::Dir, false, _) => "directory as child",
                     (_, _, true) => "entry inside destination directory",
@@ -1321,9 +1309,9 @@ impl Planner<'_> {
             },
         };
         let excluded = if self.opts.rsync_filter.is_some() {
-            self.filter_excludes(src_root, contents, root.kind == Kind::Dir)
+            self.filter_excludes(src_root, contents, kind == Kind::Dir)
         } else {
-            root.kind != Kind::Dir && self.selected_file_is_ignored(src_root)?
+            kind != Kind::Dir && self.selected_file_is_ignored(src_root)?
         };
         if excluded {
             self.progress.paths_ignored.fetch_add(1, Relaxed);
@@ -1332,14 +1320,14 @@ impl Planner<'_> {
             }
             return Ok((mapping, true));
         }
-        if root.kind == Kind::Dir && !self.opts.recursive {
+        if kind == Kind::Dir && !self.opts.recursive {
             if !self.opts.quiet {
                 self.progress
                     .eprintln(&format!("skipping directory {}", display(src_root)));
             }
             return Ok((mapping, true));
         }
-        if root.kind == Kind::Dir {
+        if kind == Kind::Dir {
             self.refuse_pruning_snapshots(&join(dst_root, sub))?;
             self.delete_roots.push(join(dst_root, sub));
         }
@@ -1820,14 +1808,15 @@ impl Planner<'_> {
                         if queue_scans && index >= queued_until && !overlaps.contains(rel) {
                             let scans = current.subtrees[index..]
                                 .iter()
-                                .take(crate::proto::MAX_SCANS)
+                                .take(crate::descriptor_broker::MAX_SOURCE_ROOTS)
                                 .take_while(|path| !overlaps.contains(**path))
                                 .map(|path| {
-                                    Ok((join(src_root, path), state.source_base.join(path)?))
+                                    let source = state.source_base.join(path)?;
+                                    Ok((join(src_root, path), Some(source)))
                                 })
                                 .collect::<Result<Vec<_>>>()?;
                             queued_until = index + scans.len();
-                            src.queue_scans(scans)?;
+                            src.queue_scans(scans, (&[], false))?;
                         }
                         let scan = self.scan_subtree(
                             src,
@@ -5962,47 +5951,36 @@ impl Planner<'_> {
         // Every root is walked with its own --ignore anchoring. A root nested in
         // another one (`syq rsync --delete a b/ dst`: dst/a inside dst) is left
         // to its own walk, so its patterns apply and nothing is deleted twice.
-        // Many roots are looked up and walked in a few requests.
-        let mut walks = std::collections::VecDeque::new();
-        let mut windows = roots.chunks(crate::proto::MAX_SCANS);
-        loop {
-            if walks.is_empty() {
-                let Some(window) = windows.next() else {
-                    break;
-                };
-                // Not there yet (a dry run into a new destination): nothing to delete.
-                let found = stat_many(&mut *self.dst, window.to_vec(), false)?;
-                let there = window
-                    .iter()
-                    .zip(found)
-                    .filter(|(_, entry)| entry.is_some());
-                let there: Vec<_> = there.map(|(root, _)| root).collect();
-                self.dst.queue_destination_scans(
-                    there.iter().copied().cloned().collect(),
-                    &ignore,
-                    true,
-                )?;
-                for root in there {
-                    let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
-                    let mut walk = DeleteWalk::new(root, &roots, walk);
-                    let times = save_times.then_some(&mut *original_times);
-                    walk.scan(
-                        &mut *self.dst,
-                        root,
-                        &ignore,
-                        &directories_read,
-                        &mut source_paths,
-                        times,
-                    )?;
-                    if !enter && walk.walk.entries.is_empty() {
-                        // Only candidates need them, and no more will come.
-                        walk.walk.unmatched = Default::default();
-                    }
-                    walks.push_back(walk);
-                }
-                continue;
+        // All of them, no more than there are sources, are looked up and walked
+        // together.
+        let mut there = stat_many(&mut *self.dst, roots.clone(), false)?.into_iter();
+        // Not there yet (a dry run into a new destination): nothing to delete.
+        let there = roots
+            .iter()
+            .filter(|_| there.next().is_some_and(|entry| entry.is_some()));
+        let there: Vec<_> = there.collect();
+        let scans = there.iter().map(|&root| (root.clone(), None));
+        self.dst.queue_scans(scans.collect(), (&ignore, true))?;
+        let mut walks = Vec::with_capacity(there.len());
+        for root in there {
+            let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
+            let mut walk = DeleteWalk::new(root, &roots, walk);
+            let times = save_times.then_some(&mut *original_times);
+            walk.scan(
+                &mut *self.dst,
+                root,
+                &ignore,
+                &directories_read,
+                &mut source_paths,
+                times,
+            )?;
+            if !enter && walk.walk.entries.is_empty() {
+                // Only candidates need them, and no more will come.
+                walk.walk.unmatched = Default::default();
             }
-            let mut found_beneath = walks.pop_front().expect("checked above");
+            walks.push(walk);
+        }
+        for mut found_beneath in walks {
             let root = found_beneath.root.clone();
             let mut found = Deletes::default();
             let mut partial_parents = std::collections::HashMap::new();

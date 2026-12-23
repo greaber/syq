@@ -2364,21 +2364,30 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
-    /// Look registered sources up together, to scan them in order.
-    pub(crate) fn named_sources(
+    /// Look several roots up together, to scan them in order.
+    pub(crate) fn named_roots(
         &self,
-        sources: Vec<RegisteredPath>,
-        ignore: &[String],
+        roots: Vec<crate::proto::ScanRoot>,
+        left_out: crate::scan::LeftOut<'_>,
         batches: crate::scan::Batching,
-    ) -> Result<crate::scan::NamedSources> {
-        let sources = sources
-            .into_iter()
-            .map(|source| {
-                let scan = self.source_scan_root(Some(&source))?;
-                Ok((source, scan.context("a named source is not registered")?))
-            })
-            .collect::<Result<_>>()?;
-        crate::scan::NamedSources::look_up(sources, ignore, batches)
+    ) -> Result<crate::scan::NamedRoots> {
+        let resolve = |(path, source): crate::proto::ScanRoot| {
+            let scan = match &source {
+                Some(_) => self.source_scan_root(source.as_ref())?,
+                None => {
+                    let found = self.destination_scan_root(&path)?;
+                    found.map(|(root, relative)| SourceScanRoot {
+                        root,
+                        relative,
+                        expected_leaf: None,
+                    })
+                }
+            };
+            let scan = scan.context("neither a registered source nor in the destination")?;
+            Ok(((path, source), scan))
+        };
+        let roots = roots.into_iter().map(resolve).collect::<Result<_>>()?;
+        crate::scan::NamedRoots::look_up(roots, left_out, batches)
     }
 
     /// A destination mutation needs an authority before it may touch the

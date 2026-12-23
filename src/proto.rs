@@ -1195,8 +1195,8 @@ pub(crate) fn expand_sparse(len: u32, extents: Vec<SparseExtent>) -> Vec<u8> {
 
 pub type Request = WireRequest<Payload>;
 
-/// Maximum number of roots in one `Scans` request.
-pub(crate) const MAX_SCANS: usize = 256;
+/// The path of a directory to scan, or of a source with what registered it.
+pub(crate) type ScanRoot = (PathBytes, Option<RegisteredPath>);
 
 // The writer and borrowed receiver view share one enum and field order.
 
@@ -1813,11 +1813,11 @@ pub enum WireRequest<Data> {
     /// Control setup for an automatic transfer. As `ConfigureHashing`,
     /// but a successful peer may include its estimated worker budget.
     ConfigureTransferHashing(crate::hashing::HashPolicy),
-    /// `Scan` several roots with the same patterns, one after the other and
-    /// without following them. Each has the replies of a scan of its own. The
-    /// first error ends the request.
+    /// `Scan` several roots, no more than a copy has sources, with the same
+    /// patterns, one after the other and without following them. Each has the
+    /// replies of a scan of its own. The first error ends the request.
     Scans {
-        roots: Vec<(PathBytes, Option<RegisteredPath>)>,
+        roots: Vec<ScanRoot>,
         ignore: Vec<String>,
         report_ignored: bool,
     },

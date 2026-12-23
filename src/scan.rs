@@ -10,7 +10,7 @@ use crate::fsops::{
 };
 #[cfg(test)]
 use crate::process::CommandExt as _;
-use crate::proto::{Entry, PathBytes, RegisteredPath, ScanWarning, SourceLeafIdentity};
+use crate::proto::{Entry, PathBytes, RegisteredPath, ScanRoot, ScanWarning, SourceLeafIdentity};
 use crate::rooted::{RelativePath, Root, RootDirectoryEntry, RootMetadata};
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -724,7 +724,7 @@ pub(crate) struct Scans {
 }
 
 /// What a scan leaves out, and whether it is to give the paths.
-type LeftOut<'a> = (&'a [String], bool);
+pub(crate) type LeftOut<'a> = (&'a [String], bool);
 
 impl Scans {
     /// Start `scans`, each beneath its own one of `bases` or all beneath the
@@ -809,30 +809,32 @@ impl Drop for Scans {
     }
 }
 
-/// Named sources of a copy, looked up together. What the directories among
-/// them hold is scanned in one go, so that threads read ahead from one to the
-/// next.
-pub(crate) struct NamedSources {
-    /// Those not taken yet, in order, by what registered them.
-    sources: VecDeque<(RegisteredPath, Result<Entry>)>,
+/// Roots that are scanned one after the other, sources or directories of the
+/// destination, looked up together. What the directories among them hold is
+/// scanned in one go, so that threads read ahead from one to the next.
+pub(crate) struct NamedRoots {
+    /// Those not taken yet, in order.
+    roots: VecDeque<(ScanRoot, Result<Entry>)>,
     scans: Option<Scans>,
     ignore: Vec<String>,
+    report_ignored: bool,
 }
 
-impl NamedSources {
+impl NamedRoots {
     pub fn look_up(
-        sources: Vec<(RegisteredPath, SourceScanRoot)>,
-        ignore: &[String],
+        roots: Vec<(ScanRoot, SourceScanRoot)>,
+        (ignore, report_ignored): LeftOut<'_>,
         batches: Batching,
     ) -> Result<Self> {
-        let found = crate::fsops::look_up_each(&sources, |(_, scan)| {
+        let found = crate::fsops::look_up_each(&roots, |(_, scan)| {
             read_selected_root(&scan.root, &scan.relative, scan.expected_leaf.as_ref())
         });
-        let mut entries = VecDeque::with_capacity(sources.len());
+        let sources = roots.iter().all(|((_, source), _)| source.is_some());
+        let mut entries = VecDeque::with_capacity(roots.len());
         let (mut bases, mut scans) = (Vec::new(), Vec::new());
-        for ((source, scan), found) in sources.into_iter().zip(found) {
+        for ((root, scan), found) in roots.into_iter().zip(found) {
             entries.push_back((
-                source,
+                root,
                 found.map(|(seen, entry)| {
                     if entry.kind == crate::proto::Kind::Dir {
                         bases.push((scan.root, scan.relative));
@@ -844,33 +846,44 @@ impl NamedSources {
         }
         let scans = (!scans.is_empty()).then(|| {
             let rounds = (batches, Rounds::of(batches));
-            Scans::start(bases, scans, true, (ignore, false), rounds, false)
+            let left_out = (ignore, report_ignored);
+            Scans::start(bases, scans, sources, left_out, rounds, false)
         });
         Ok(Self {
-            sources: entries,
+            roots: entries,
             scans: scans.transpose()?,
             ignore: ignore.to_vec(),
+            report_ignored,
         })
     }
 
-    /// Whether the scan of `source` with these patterns is next.
-    pub fn is_next(&self, source: &RegisteredPath, ignore: &[String]) -> bool {
-        let next = self.sources.front();
-        self.ignore == ignore && next.is_some_and(|(next, _)| next == source)
+    /// Whether the scan of this root with these patterns is next.
+    pub fn is_next(
+        &self,
+        root: &[u8],
+        source: Option<&RegisteredPath>,
+        (ignore, report_ignored): LeftOut<'_>,
+    ) -> bool {
+        self.ignore == ignore
+            && self.report_ignored == report_ignored
+            && self.roots.front().is_some_and(|((path, registered), _)| {
+                path == root && registered.as_ref() == source
+            })
     }
 
-    /// Give what the next source holds.
+    /// Give what the next root holds.
     pub fn scan_next(
         &mut self,
         sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
         upcoming: Option<Upcoming<'_>>,
+        ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(ScanWarning),
     ) -> Result<u64> {
-        let (_, entry) = self.sources.pop_front().context("no source is left")?;
+        let (_, entry) = self.roots.pop_front().context("no root is left")?;
         let entry = entry?;
         match &mut self.scans {
             Some(scans) if entry.kind == crate::proto::Kind::Dir => {
-                scans.receive(Some(entry), sink, upcoming, &mut |_| Ok(()), warn)
+                scans.receive(Some(entry), sink, upcoming, ignored, warn)
             }
             _ => sink(vec![entry]).map(|()| 0),
         }
@@ -1712,7 +1725,12 @@ mod tests {
         let (ops, sources, _session) = crate::fsops::registered_source_worker(&paths);
         fs::remove_file(temp.path().join("gone")).unwrap();
         type Sink<'a> = &'a mut dyn FnMut(Vec<Entry>) -> Result<()>;
-        let root = |source| ops.source_scan_root(Some(source)).unwrap().unwrap();
+        let root = |source: &RegisteredPath| ops.source_scan_root(Some(source)).unwrap().unwrap();
+        let queue = || {
+            let named =
+                |source: &RegisteredPath| ((Vec::new(), Some(source.clone())), root(source));
+            sources.iter().map(named).collect::<Vec<_>>()
+        };
         let modes = [
             Batching::Normal,
             Batching::Remote,
@@ -1723,11 +1741,14 @@ mod tests {
             let patterns = [Vec::new(), vec!["*.tmp".to_owned()]];
             patterns.map(|ignore| (batches, ignore))
         }) {
-            let named = sources.iter().map(|source| (source.clone(), root(source)));
-            let mut named = NamedSources::look_up(named.collect(), &ignore, batches).unwrap();
+            let left_out = (&*ignore, false);
+            let mut named = NamedRoots::look_up(queue(), left_out, batches).unwrap();
             for (name, source) in names.iter().zip(&sources) {
-                assert!(named.is_next(source, &ignore));
-                assert!(!named.is_next(source, &["other".to_owned()]));
+                assert!(named.is_next(b"", Some(source), left_out));
+                assert!(!named.is_next(b"other", Some(source), left_out));
+                assert!(!named.is_next(b"", None, left_out));
+                assert!(!named.is_next(b"", Some(source), (&ignore, true)));
+                assert!(!named.is_next(b"", Some(source), (&["other".to_owned()], false)));
                 let run = |scan: &mut dyn FnMut(Sink<'_>) -> Result<u64>| {
                     let mut paths = Vec::new();
                     let left_out = scan(&mut |batch| {
@@ -1737,7 +1758,8 @@ mod tests {
                     (paths, left_out.map_err(|error| format!("{error:#}")))
                 };
                 let mut warn = |warning: ScanWarning| panic!("{warning}");
-                let found = run(&mut |sink| named.scan_next(sink, None, &mut warn));
+                let found =
+                    run(&mut |sink| named.scan_next(sink, None, &mut |_| Ok(()), &mut warn));
                 let alone = run(&mut |sink| {
                     let root = root(source);
                     scan_descriptor_ahead(
@@ -1762,11 +1784,11 @@ mod tests {
                     !ignore.is_empty() && name.ends_with("st")
                 );
             }
-            assert!(!sources.iter().any(|source| named.is_next(source, &ignore)));
+            let next = |source| named.is_next(b"", Some(source), left_out);
+            assert!(!sources.iter().any(next));
         }
         // Whoever gives up on them does not wait for all to be read.
-        let named = sources.iter().map(|source| (source.clone(), root(source)));
-        drop(NamedSources::look_up(named.collect(), &[], Batching::Normal).unwrap());
+        drop(NamedRoots::look_up(queue(), (&[], false), Batching::Normal).unwrap());
     }
 
     #[test]

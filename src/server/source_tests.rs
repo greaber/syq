@@ -329,7 +329,10 @@ fn several_scans_are_answered_in_turn_until_one_fails() {
     };
     let exact = &roots[0].selection;
     let sub = roots[1].selection.join(b"sub").unwrap();
-    for rejected in [vec![], vec![exact.clone(); MAX_SCANS + 1]] {
+    for rejected in [
+        vec![],
+        vec![exact.clone(); crate::descriptor_broker::MAX_SOURCE_ROOTS + 1],
+    ] {
         assert!(matches!(
             control.request(scans(rejected, &[])),
             Response::Err(_)

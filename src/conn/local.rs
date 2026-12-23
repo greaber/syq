@@ -10,8 +10,8 @@ pub struct LocalConn {
     pub(super) read_stream_limit: u64,
     pub(super) read_stream_done_sent: bool,
     pub(super) write_stream: Option<crate::streaming::Completions>,
-    /// Sources whose scans have begun (`queue_named_scans`).
-    pub(super) named: Option<crate::scan::NamedSources>,
+    /// Sources whose scans have begun (`queue_scans`).
+    pub(super) named: Option<crate::scan::NamedRoots>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,14 +54,14 @@ impl LocalConn {
                 .capture_scan_metadata(root, source, follow_root, &mut batch)?;
             sink(batch)
         };
-        if let Some(source) = source.filter(|_| !report_ignored) {
-            let named = self.named.take_if(|named| named.is_next(source, ignore));
-            if let Some(mut named) = named {
-                // After a failure, others are scanned by themselves.
-                let left_out = named.scan_next(&mut capture, upcoming, warn)?;
-                self.named = Some(named);
-                return Ok(left_out);
-            }
+        let named = self
+            .named
+            .take_if(|named| named.is_next(root, source, (ignore, report_ignored)));
+        if let Some(mut named) = named {
+            // After a failure, others are scanned by themselves.
+            let left_out = named.scan_next(&mut capture, upcoming, ignored, warn)?;
+            self.named = Some(named);
+            return Ok(left_out);
         }
         if let Some(source) = self.ops.source_scan_root(source)? {
             return crate::scan::scan_descriptor_ahead(
@@ -295,15 +295,16 @@ impl Conn for LocalConn {
         self.batches = batches;
     }
 
-    fn queue_named_scans(&mut self, sources: Vec<RegisteredPath>, ignore: &[String]) -> Result<()> {
+    fn queue_scans(
+        &mut self,
+        roots: Vec<ScanRoot>,
+        left_out: crate::scan::LeftOut<'_>,
+    ) -> Result<()> {
         // Those before are done with, or their threads would run on.
         self.named = None;
         #[cfg(debug_assertions)]
-        crate::fsops::record_test_event(
-            "SYQ_TEST_SCAN_WINDOWS",
-            format_args!("{}", sources.len()),
-        )?;
-        self.named = Some(self.ops.named_sources(sources, ignore, self.batches)?);
+        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
+        self.named = Some(self.ops.named_roots(roots, left_out, self.batches)?);
         Ok(())
     }
 

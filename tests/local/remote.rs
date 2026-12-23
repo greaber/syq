@@ -287,17 +287,15 @@ fn pull_scans_queue_only_independent_selected_roots() {
             }
         }
         assert!(!t.path("dst/outside").exists());
-        if filtered {
-            assert!(!t.path("windows").exists());
-        } else {
-            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "10\n");
-        }
+        // Nothing is asked about the one that is left out.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, if filtered { "9\n" } else { "10\n" });
     }
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots() {
+fn pull_scans_go_together_with_filters_and_for_independent_list_roots() {
     for filter in ["--min-size=100", "--max-size=1", "--files-from"] {
         let t = Tmp::new();
         for path in ["one/file", "two/file", "parent/child/file"] {
@@ -322,12 +320,9 @@ fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots(
             .run()
             .unwrap();
         assert_output_ok(&out);
-        if filter == "--files-from" {
-            // Only one and two are independent of every other listed root.
-            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
-        } else {
-            assert!(!t.path("windows").exists(), "{filter}");
-        }
+        // In the list, only these two are independent of every other root.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, "2\n", "{filter}");
     }
     let t = Tmp::new();
     for path in ["one/file", "two/file"] {
@@ -356,7 +351,8 @@ fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots(
         .run()
         .unwrap();
     assert_output_ok(&out);
-    assert!(!t.path("windows").exists());
+    let windows = fs::read_to_string(t.path("windows")).unwrap();
+    assert_eq!(windows, "2\n");
 }
 
 #[cfg(debug_assertions)]
@@ -577,10 +573,10 @@ fn check_partial_pull_list(list: &[u8]) {
 
 #[cfg(debug_assertions)]
 #[test]
-fn named_file_pulls_scan_in_bounded_groups_across_parents() {
+fn named_file_pulls_scan_together_across_parents() {
     for native in [true, false] {
         let t = Tmp::new();
-        let paths: Vec<_> = (0..261)
+        let paths: Vec<_> = (0..131)
             .map(|i| {
                 let path = t.path(&format!("src/set{}/file{i}", i % 8));
                 write(&path, format!("contents {i}").as_bytes());
@@ -604,7 +600,7 @@ fn named_file_pulls_scan_in_bounded_groups_across_parents() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "256\n5\n");
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "131\n");
         for i in 0..paths.len() {
             assert_eq!(
                 read(&t.path(&format!("dst/file{i}"))),
@@ -7336,13 +7332,16 @@ fn named_uploads_look_a_later_batch_up_after_the_first() {
 fn named_directories_are_searched_together_for_what_to_delete() {
     for remote in [false, true] {
         let t = Tmp::new();
-        let mut names: Vec<_> = (0..300).map(|i| format!("d{i:03}")).collect();
+        let mut names: Vec<_> = (0..200).map(|i| format!("d{i:03}")).collect();
+        let full = |name: &str| name.ends_with("77");
         for name in &names {
             write(&t.path(&format!("src/{name}/file")), b"");
-            write(&t.path(&format!("dst/{name}/file")), b"old");
             write(&t.path(&format!("dst/{name}/extra")), b"");
-            write(&t.path(&format!("dst/{name}/sub/extra")), b"");
-            write(&t.path(&format!("dst/{name}/keep.log")), b"");
+            if full(name) {
+                write(&t.path(&format!("dst/{name}/file")), b"old");
+                write(&t.path(&format!("dst/{name}/sub/extra")), b"");
+                write(&t.path(&format!("dst/{name}/keep.log")), b"");
+            }
         }
         // This source fills the destination, with a directory of its own.
         names.push("contents/".into());
@@ -7369,7 +7368,7 @@ fn named_directories_are_searched_together_for_what_to_delete() {
         assert_output_ok(&out);
         // A local copy starts the scans of all of its sources as well.
         let windows = fs::read_to_string(t.path("windows")).unwrap();
-        assert!(windows.ends_with("256\n45\n"), "{windows}");
+        assert!(windows.ends_with("201\n"), "{windows}");
         let left = |path: &str| {
             let entries = fs::read_dir(t.path(path)).unwrap();
             let mut names: Vec<_> = entries
@@ -7378,8 +7377,13 @@ fn named_directories_are_searched_together_for_what_to_delete() {
             names.sort();
             names
         };
-        for name in &names[..300] {
-            assert_eq!(left(&format!("dst/{name}")), ["file", "keep.log"]);
+        for name in &names[..200] {
+            let kept: &[_] = if full(name) {
+                &["file", "keep.log"]
+            } else {
+                &["file"]
+            };
+            assert_eq!(left(&format!("dst/{name}")), kept);
             assert_eq!(read(&t.path(&format!("dst/{name}/file"))), b"");
         }
         assert_eq!(left("dst/inner"), ["file"]);
