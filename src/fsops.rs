@@ -97,6 +97,7 @@ use syq_rooted::fs_caps;
 pub(crate) use syq_rooted::fs_traits::*;
 pub(crate) mod keep;
 mod leases;
+pub(crate) use leases::LEASE_MIN_BYTES;
 use syq_rooted::limits;
 pub(crate) mod lookups;
 mod operator;

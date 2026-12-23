@@ -5249,6 +5249,177 @@ fn dry_run_hash_errors_drain_both_endpoints_without_writes() {
     }
 }
 
+/// A dry run compares small files in groups that carry no contents and ask
+/// the destination for nothing but hashes. It previews on its own each file
+/// a group could not decide: one that changed since the scan, on either
+/// side, one the destination could not hash, and one too large to group.
+#[test]
+fn dry_run_compares_small_files_in_groups_that_only_read() {
+    use std::os::unix::fs::MetadataExt;
+    for (src_remote, refuse_groups, protect) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let case = format!("src_remote={src_remote} refuse={refuse_groups} protect={protect}");
+        let temp = crate::test_support::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let small = vec![7; 100 << 10];
+        let mut edited = small.clone();
+        edited[90 << 10] = 8;
+        let large = vec![7; 1 << 20];
+        let grown = [small.as_slice(), b"more"].concat();
+        for (name, source, destination) in [
+            ("same", &small, &small),
+            ("empty", &Vec::new(), &Vec::new()),
+            ("edited", &small, &edited),
+            ("replaced", &small, &small),
+            ("touched-source", &small, &small),
+            ("grown-destination", &small, &grown),
+            ("large", &large, &large),
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            std::fs::write(target.join(name), destination).unwrap();
+            let md = std::fs::metadata(&path).unwrap();
+            let mut job = pipeline_job(name.as_bytes(), md.len());
+            job.edit_paths(|paths| {
+                paths.src = path.as_os_str().as_bytes().to_vec();
+                paths.dst = target.join(name).as_os_str().as_bytes().to_vec();
+            });
+            job.entry.mtime = md.mtime() - i64::from(name == "touched-source");
+            job.entry.mtime_nsec = md.mtime_nsec() as u32;
+            job.entry.dev = md.dev();
+            job.entry.ino = md.ino();
+            // As the scan found it: a file of the same size.
+            job.dst_entry = Some(Entry {
+                mtime: 1,
+                ..job.entry.to_entry()
+            });
+            job.replace = name == "replaced";
+            sched.push_file(job);
+        }
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        worker.fast_batch_files = 128;
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.dry_run = true;
+        opts.checksum = true;
+        opts.if_exists = protect.then_some(crate::cli::IfExists::ErrorIfDifferent);
+        opts.src_remote = src_remote;
+        opts.dst_remote = !src_remote;
+        opts.block = 4 << 20;
+        let asked = |request: &Request| match request {
+            Request::HashExistingBatch { files, .. } => {
+                assert!(files.iter().all(|file| file.len < 1 << 20));
+                format!("group {}", files.len())
+            }
+            Request::ReadDifferingBatch { reads, .. }
+            | Request::ReadCompactDifferingBatch { reads, .. } => {
+                assert!(reads.iter().all(|read| read.compare_only));
+                format!("group {}", reads.len())
+            }
+            Request::FileHash { path, .. } => {
+                let name = path.rsplit(|&byte| byte == b'/').next().unwrap();
+                String::from_utf8(name.to_vec()).unwrap()
+            }
+            other => panic!("a dry run asked for {other:?}"),
+        };
+        let requests: [Arc<Mutex<Vec<String>>>; 2] = Default::default();
+        let mut source = crate::fsops::FsOps::new();
+        let seen = requests[0].clone();
+        worker.src = Box::new(AnsweringConn {
+            answer: move |mut request| {
+                seen.lock().unwrap().push(asked(&request));
+                // Read by path, as no source roots are registered.
+                match &mut request {
+                    Request::ReadDifferingBatch { reads, .. }
+                    | Request::ReadCompactDifferingBatch { reads, .. } => {
+                        reads.iter_mut().for_each(|read| read.source = None);
+                    }
+                    Request::FileHash { source, .. } => *source = None,
+                    _ => {}
+                }
+                let reply = source.handle(&request);
+                if let Response::DifferingBlocks(files) = &reply {
+                    assert!(files.iter().flatten().all(|file| file.data.is_empty()));
+                }
+                reply
+            },
+            replies: Default::default(),
+        });
+        let mut receiver = crate::fsops::FsOps::test_destination(&target);
+        let seen = requests[1].clone();
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request| {
+                seen.lock().unwrap().push(asked(&request));
+                if refuse_groups && matches!(request, Request::HashExistingBatch { .. }) {
+                    return Response::Err("injected hash failure".into());
+                }
+                receiver.handle(&request)
+            },
+            replies: Default::default(),
+        });
+        worker.progress.files_total.store(7, Relaxed);
+        worker
+            .progress
+            .bytes_total
+            .store((5 * (100 << 10)) + (1 << 20), Relaxed);
+        loop {
+            match sched.next() {
+                Item::Exit => break,
+                item => worker.process_item(item).unwrap(),
+            }
+        }
+
+        let per_file = |side: usize| {
+            let mut names: Vec<String> = requests[side].lock().unwrap().clone();
+            names.retain(|name| !name.starts_with("group "));
+            names.sort();
+            names
+        };
+        let expected: &[&str] = if refuse_groups {
+            &[
+                "edited",
+                "empty",
+                "grown-destination",
+                "large",
+                "replaced",
+                "same",
+                "touched-source",
+            ]
+        } else {
+            &["grown-destination", "large", "touched-source"]
+        };
+        for side in [0, 1] {
+            assert_eq!(per_file(side), expected, "{case}");
+        }
+        assert!(
+            requests[1].lock().unwrap().contains(&"group 6".to_string()),
+            "{case}: {requests:?}"
+        );
+        // The edited and the grown file differ, and the receiver would not
+        // keep the replaced one. The policy reports only the first two.
+        let progress = &worker.progress;
+        let (copied, conflicts) = if protect { (1, 2) } else { (3, 0) };
+        assert_eq!(progress.files_done.load(Relaxed), copied, "{case}");
+        assert_eq!(progress.errors.load(Relaxed), conflicts, "{case}");
+        assert_eq!(progress.files_unchanged.load(Relaxed), 4, "{case}");
+        assert_eq!(progress.hash_matches.load(Relaxed), 4, "{case}");
+        assert_eq!(
+            progress.bytes_unchanged.load(Relaxed),
+            2 * (100 << 10) + (1 << 20),
+            "{case}"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 7, "{case}");
+        assert!(std::fs::read(target.join("edited")).unwrap() == edited);
+        assert!(std::fs::read(target.join("grown-destination")).unwrap() == grown);
+    }
+}
+
 #[test]
 fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
     for failure in ["none", "error", "disconnect", "regression", "oversize"] {

@@ -979,8 +979,10 @@ impl Worker {
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
+        if self.opts.dry_run {
+            return self.previews_in_group(j, jobs.destination(idx));
+        }
         !self.opts.snapshots.enabled() && !j.compared
-            && !self.opts.dry_run
             && j.attempt == 0
             && !self.opts.has_expected_for(j)
             && !self.opts.tuning.force_ranges()
@@ -1007,6 +1009,25 @@ impl Worker {
                 // comparing first. On the same host without block reuse,
                 // the per-file path copies it in the kernel.
                 (j.inplace || self.compares_first(j, existing)) && !self.probes_per_file()
+            })
+    }
+
+    /// Whether a dry run compares a file in a group (`small_compare`), which
+    /// then only reports whether its contents match. `preview_file` settles
+    /// every other file: one that needs no comparison, or, with a round trip
+    /// of its own, one that is large, could not be compared in its group, or
+    /// comes from an approved source, whose previews serve only the hashes
+    /// of whole files. On the same host a round trip costs nothing, and that
+    /// path hashes both files at once.
+    fn previews_in_group(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
+        !self.opts.same_host
+            && !self.opts.restricted_source
+            && !job.compare_per_file
+            && !(self.opts.hardlinks && job.entry.nlink > 1)
+            && !self.opts.tuning.force_ranges()
+            && job.entry.size <= self.compare_group_limits().0
+            && existing.is_some_and(|existing| {
+                existing.kind() == Kind::File && existing.size() == job.entry.size
             })
     }
 
@@ -4467,7 +4488,19 @@ impl Worker {
         } else {
             self.sched.ranges_ready(idx, vec![]);
         }
-        let contents_match = result?;
+        self.report_preview(idx, &job, result?, quick)
+    }
+
+    /// Count and report what the copy would do with a file, now that it is
+    /// known whether its destination holds its contents: `quick` when their
+    /// size and time alone say so.
+    pub(super) fn report_preview(
+        &self,
+        idx: usize,
+        job: &WorkerJob,
+        contents_match: bool,
+        quick: bool,
+    ) -> Result<()> {
         // A file the receiver would not keep is replaced even when its
         // contents match (`fsops::vouch`).
         let matched = contents_match && !job.replace;
@@ -4517,7 +4550,7 @@ impl Worker {
             self.opts
                 .note_directory_change(&self.progress, &job.dst(), true);
             self.progress.add_files(1);
-            self.note_replaced(&job);
+            self.note_replaced(job);
             self.progress.bytes_done.fetch_add(job.entry.size, Relaxed);
             (
                 Some(job.entry.size),
