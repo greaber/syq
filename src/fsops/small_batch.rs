@@ -2105,11 +2105,10 @@ impl FsOps {
         // at once, as when each worker wrote its files in turn. Only this
         // thread records observations, so the whole phase, metadata
         // included, counts as writing.
-        let network = stages
-            .first()
-            .is_some_and(|(_, stage)| on_network_file_system(&stage.file, stage.created.dev()));
-        let parallel = network && stages.len() > 1;
-        let pool = parallel
+        let network = stages.first().is_some_and(|(_, stage)| {
+            stages.len() > 1 && on_network_file_system(&stage.file, stage.created.dev())
+        });
+        let pool = network
             .then(|| {
                 self.small_writers
                     .get_or_init(|| {
@@ -2118,7 +2117,7 @@ impl FsOps {
                     .as_ref()
             })
             .flatten();
-        let written: Vec<Result<()>> = if parallel {
+        let written: Vec<Result<()>> = if network {
             let writing = self
                 .operation
                 .span(crate::transfer_observations::Stage::DestinationWrite);
@@ -2188,7 +2187,9 @@ impl FsOps {
             }
         }
         turns.held += asked.elapsed();
-        if network && !self.restricted_destination() {
+        // Asking for a single file would cost a system call each time. The root
+        // knows, unless another filesystem is mounted beneath it.
+        if (network || root.on_network_file_system()) && !self.restricted_destination() {
             let all = self.directory_turns.get_or_insert_default();
             all.waited += turns.waited;
             all.held += turns.held;
