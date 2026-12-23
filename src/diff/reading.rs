@@ -1,9 +1,16 @@
 //! A tree as the merge reads it: its entries in path order, and what else the
 //! merge asks about them.
-use super::{manifest, Entry};
-use crate::s3::compare::Questions;
-use anyhow::{anyhow, ensure, Result};
-use std::task::Poll;
+use super::{endpoint::ATTENTION, manifest, Entry};
+use crate::{
+    hashing::{Digest, HashAlgorithm},
+    proto::ContentDigest,
+    s3::compare::Questions,
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::{
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender},
+    task::Poll,
+};
 use tokio::sync::{
     mpsc::{self, error::TryRecvError},
     oneshot,
@@ -17,10 +24,44 @@ pub(super) enum Source<'scope> {
     ),
 }
 
+/// Asks a tree about its entries, one after the other.
+pub(super) enum Asker {
+    /// The entries say everything already.
+    Known,
+    Objects(Questions),
+    /// The scan hashes the files that are asked for. Their `Digests` come in
+    /// the same order.
+    Files(Requests),
+}
+
+impl Asker {
+    /// The decisions that are not on their way yet.
+    pub(super) fn pending(&self) -> usize {
+        match self {
+            Self::Files(requests) => requests.decided.len(),
+            Self::Known | Self::Objects(_) => 0,
+        }
+    }
+    /// Make sure that what was asked is on its way.
+    pub(super) fn flush(&mut self) {
+        if let Self::Files(requests) = self {
+            requests.flush();
+        }
+    }
+    /// Say that all is asked. A scan that does not hear this has nobody to work
+    /// for any more.
+    pub(super) fn finish(&mut self) {
+        if let Self::Files(requests) = self {
+            requests.flush();
+            let _ = requests.send.send(Vec::new());
+        }
+    }
+}
+
 pub(super) struct Reading<'scope> {
     pub(super) entries: Entries<'scope>,
-    /// Asks about its objects, if they are in S3.
-    pub(super) questions: Option<Questions>,
+    pub(super) asker: Asker,
+    pub(super) digests: Option<Digests>,
     /// The scan of a bucket ends once this is dropped, whatever it waits for.
     pub(super) wanted: Option<oneshot::Sender<()>>,
 }
@@ -106,5 +147,119 @@ impl<'scope> Entries<'scope> {
             self.previous = Some(entry.path.clone());
         }
         Ok(entry)
+    }
+}
+
+/// Decisions about rows that are sent together.
+const DECISIONS: usize = 1000;
+
+/// Tells a scan, for each of its rows in turn, whether to hash its file.
+pub(super) struct Requests {
+    send: Sender<Vec<bool>>,
+    decided: Vec<bool>,
+    /// What the scan sends ahead of them.
+    pub(super) window: usize,
+}
+
+impl Requests {
+    pub(super) fn new(send: Sender<Vec<bool>>, window: usize) -> Self {
+        Self {
+            send,
+            decided: Vec::new(),
+            window,
+        }
+    }
+    pub(super) fn decide(&mut self, wanted: bool) {
+        self.decided.push(wanted);
+        if self.decided.len() == DECISIONS {
+            self.flush();
+        }
+    }
+    pub(super) fn flush(&mut self) {
+        if !self.decided.is_empty() {
+            // A scan that has ended early says why where its results are read.
+            let _ = self.send.send(std::mem::take(&mut self.decided));
+        }
+    }
+}
+
+/// The digests that a scan returns for its `Requests`, one after the other.
+pub(super) struct Digests {
+    receive: Receiver<Result<Vec<ContentDigest>>>,
+    batch: std::vec::IntoIter<ContentDigest>,
+    algorithm: HashAlgorithm,
+}
+
+impl Digests {
+    pub(super) fn new(
+        receive: Receiver<Result<Vec<ContentDigest>>>,
+        algorithm: HashAlgorithm,
+    ) -> Self {
+        Self {
+            receive,
+            batch: Vec::new().into_iter(),
+            algorithm,
+        }
+    }
+    /// The next digest, unless the comparison has `ended` before it comes.
+    pub(super) fn next(&mut self, ended: &dyn Fn() -> bool) -> Result<String> {
+        loop {
+            ensure!(!ended(), "comparison ended");
+            if let Some(hash) = self.batch.next() {
+                return Ok(Digest::from_hash(self.algorithm, &hash).value);
+            }
+            self.batch = match self.receive.recv_timeout(ATTENTION) {
+                Ok(batch) => {
+                    let batch = batch?;
+                    ensure!(!batch.is_empty(), "comparison scan ended early");
+                    batch.into_iter()
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => bail!("comparison scan ended early"),
+            };
+        }
+    }
+
+    /// Wait until the scan is complete. It can still fail after the last digest.
+    pub(super) fn finish(mut self) -> Result<()> {
+        let rest = match self.batch.next() {
+            Some(_) => 1,
+            None => {
+                let rest = self.receive.recv();
+                rest.ok().context("comparison scan ended early")??.len()
+            }
+        };
+        ensure!(rest == 0, "more digests than were asked for");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a scan says after the last digest that was asked for still counts.
+    #[test]
+    fn a_scan_that_fails_after_its_last_digest_has_failed() {
+        let digests = |replies: Vec<Result<Vec<ContentDigest>>>| {
+            let (send, receive) = std::sync::mpsc::channel();
+            for reply in replies {
+                send.send(reply).unwrap();
+            }
+            drop(send);
+            let mut digests = Digests::new(receive, HashAlgorithm::Blake3);
+            assert_eq!(digests.next(&|| false).unwrap(), "01".repeat(32));
+            digests.finish().map_err(|error| error.to_string())
+        };
+        let one = || Ok(vec![[1; 32]]);
+        let end = || Ok(Vec::new());
+        assert_eq!(digests(vec![one(), end()]), Ok(()));
+        let cut = digests(vec![one()]);
+        assert_eq!(cut, Err("comparison scan ended early".into()));
+        let lost = digests(vec![one(), Err(anyhow!("connection lost"))]);
+        assert_eq!(lost, Err("connection lost".into()));
+        let more = "more digests than were asked for".to_owned();
+        assert_eq!(digests(vec![one(), one()]), Err(more.clone()));
+        assert_eq!(digests(vec![Ok(vec![[1; 32]; 2])]), Err(more));
     }
 }

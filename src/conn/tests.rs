@@ -2865,6 +2865,36 @@ fn ssh_connects_only_until_it_knows_the_hosts_key() {
     assert!(!left_to_ssh());
 }
 
+/// Each has settings of its own, such as the socket of its agent.
+#[cfg(debug_assertions)]
+#[test]
+fn separate_logins_do_not_wait_for_each_others_configuration() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let released = temporary.path().join("released");
+    let slow = format!(
+        "case \"$*\" in *slow) while [ ! -e {} ]; do sleep 0.05; done ;; esac",
+        shell_words::quote(released.to_str().unwrap())
+    );
+    let ssh = ssh_with_configuration(temporary.path(), &server, &slow);
+    let connections = crate::ssh_connect::Connections::default();
+    let offered = |remote: &str| {
+        let mut login = Command::new(&ssh);
+        login.args(["--", "example", remote]);
+        let offered = connections.offer_separately(&login, &|| false);
+        offered.is_some_and(|(_, offer)| offer.is_some())
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| offered("slow"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(offered("fast"));
+        std::fs::write(&released, "").unwrap();
+        assert!(first.join().unwrap());
+    });
+    connections.leave_to_ssh();
+    assert!(!offered("fast"));
+}
+
 /// What an ssh's helper does with the offered socket.
 #[cfg(debug_assertions)]
 #[derive(Clone, Copy, PartialEq)]
@@ -5179,4 +5209,95 @@ fn small_batches_start_without_waiting_for_a_configuration_reply() {
     replies.write_msg(&Response::Stats(vec![])).unwrap();
     let _scope = conn.track_small_batches(progress).unwrap().unwrap();
     assert!(conn.reply_arrived(&pending));
+}
+
+/// A peer that fails may have stopped to read before. Requests for digests can
+/// then be stuck on their way, which must not keep the failure from being told.
+#[test]
+fn a_failed_tree_read_does_not_wait_for_its_requests() {
+    use crate::diff::{OnRequest, Tree, Wanted, LOCAL_WINDOW};
+    let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let watchdog = peer.try_clone().unwrap();
+    let (rx, reader) = spawn_reader(Box::new(socket.try_clone().unwrap()), 4);
+    let mut peer = FrameWriter::new(peer, false);
+    peer.write_msg(&hello_ok()).unwrap();
+    assert!(matches!(
+        rx.recv().unwrap().unwrap().value,
+        Response::HelloOk { .. }
+    ));
+    let mut conn = RemoteConn {
+        batch_receipts: Default::default(),
+        deferred: Default::default(),
+        transport_stop: None,
+        observation: Default::default(),
+        child: None,
+        approved_login: None,
+        worker_setup: None,
+        w: FrameWriter::new(Box::new(socket.try_clone().unwrap()), false),
+        rx: Some(rx),
+        replies: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
+        reader: Some(reader),
+        label: "peer".into(),
+        dead: false,
+        rpc_observation: None,
+        write_stream: None,
+        peer: None,
+        data_socket: None,
+        udp: None,
+        named_socket: Some(socket),
+        multiplexed_ssh: false,
+        own_ssh: false,
+        detached: false,
+    };
+    let root = crate::test_support::tempdir().unwrap();
+    let (_ops, sources, _session) = crate::fsops::registered_source_worker(&[root.path()]);
+    let tree = Tree {
+        source: sources[0].clone(),
+        path: b"tree".to_vec(),
+        directory: true,
+        ignore: Vec::new(),
+        where_expression: None,
+        expression_now: 0,
+        digest: Some(crate::hashing::HashAlgorithm::Blake3),
+        on_request: Some(OnRequest {
+            window: LOCAL_WINDOW,
+            unasked: 0,
+        }),
+    };
+    // Should this hang after all, end it rather than the test run.
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let hung = std::thread::spawn(move || {
+        let wait = std::time::Duration::from_secs(20);
+        let hung = finished.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        let _ = watchdog.shutdown(std::net::Shutdown::Both);
+        hung
+    });
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asking = asked.clone();
+    let failing = std::thread::spawn(move || {
+        // Once no more requests fit in the socket.
+        let mut before = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let now = asked.load(Ordering::Relaxed);
+            if now > 0 && now == before {
+                break;
+            }
+            before = now;
+        }
+        peer.write_msg(&Response::Err("disk on fire".into()))
+            .unwrap();
+        peer
+    });
+    let mut wants = move |_| {
+        asking.fetch_add(1, Ordering::Relaxed);
+        Ok(Wanted::Rows(vec![true; 1000]))
+    };
+    let error = conn.read_tree(tree, &mut wants, &mut |_| Ok(()));
+    let error = format!("{:#}", error.unwrap_err());
+    done.send(()).unwrap();
+    assert!(!hung.join().unwrap(), "waited for the requests");
+    assert_eq!(error, "peer: scan: disk on fire");
+    assert!(conn.is_dead());
+    drop(failing.join().unwrap());
 }

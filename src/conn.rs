@@ -349,11 +349,12 @@ pub trait Conn: Send {
         Ok(false)
     }
     /// Read a registered tree in path order (`diff::read`). A remote
-    /// endpoint does all of it, hashing included, before it answers.
+    /// endpoint does all of it, hashing included.
     fn read_tree(
         &mut self,
         _tree: crate::diff::Tree,
-        _sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+        _wants: &mut crate::diff::Wants,
+        _sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
     ) -> Result<()> {
         bail!("this connection cannot compare trees")
     }
@@ -982,6 +983,36 @@ pub struct RemoteConn {
     write_stream: Option<crate::streaming::WriteReplies>,
 }
 
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Send what `wants` says until its end, or until the replies are `received`, and
+/// then the end in any case, up to which the helper reads. If this fails, it
+/// closes the connection's requests, so that the helper ends as well.
+fn send_wants(
+    mut writer: FrameWriter<Box<dyn Write + Send>>,
+    wants: &mut crate::diff::Wants,
+    received: &AtomicBool,
+) -> Result<FrameWriter<Box<dyn Write + Send>>> {
+    use crate::diff::Wanted;
+    while !received.load(Ordering::Relaxed) {
+        match wants(std::time::Duration::from_millis(100))? {
+            Wanted::Nothing => {}
+            Wanted::Rows(wanted) => {
+                writer.write_request(Request::TreeWants(wanted))?;
+            }
+            Wanted::End => break,
+        }
+    }
+    writer.write_request(Request::TreeWants(Vec::new()))?;
+    Ok(writer)
+}
+
 fn streaming_result(error: Option<crate::streaming::Failure>) -> Result<()> {
     match error {
         None => Ok(()),
@@ -1264,6 +1295,50 @@ impl RemoteConn {
             local,
             peer,
         })
+    }
+
+    /// Give the connection up after a failure, without waiting for an answer. Its
+    /// peer may neither read nor answer any more.
+    fn abandon(&mut self) {
+        self.dead = true;
+        // The watchers may signal the child too.
+        self.approved_login.take();
+        self.worker_setup.take();
+        self.rx.take();
+        if let Some(socket) = &self.data_socket {
+            socket.shutdown();
+        }
+        if let Some(socket) = &self.named_socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
+    }
+
+    /// Pass on the replies to a `ReadTree`.
+    fn receive_tree(
+        &mut self,
+        matcher: Option<&ignore::gitignore::Gitignore>,
+        sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
+    ) -> Result<()> {
+        use crate::diff::Reply;
+        let mut saw_root = false;
+        loop {
+            match self.recv()? {
+                Response::TreeRows(rows) => {
+                    let entries = rows.iter().map(|(entry, _)| entry);
+                    validate_remote_entries(entries, &mut saw_root, matcher)
+                        .with_context(|| format!("{}: unsafe remote scan", self.label))?;
+                    sink(Reply::Rows(rows))?;
+                }
+                Response::TreeDigests(digests) => sink(Reply::Digests(digests))?,
+                // A selection can leave out a named file, the only entry.
+                Response::ScanDone => return sink(Reply::End),
+                Response::Err(error) => bail!("{}: scan: {error}", self.label),
+                other => bail!("{}: unexpected response during scan: {other:?}", self.label),
+            }
+        }
     }
 
     /// Note that `error` ended this connection.
@@ -2105,25 +2180,48 @@ impl Conn for RemoteConn {
     fn read_tree(
         &mut self,
         tree: crate::diff::Tree,
-        sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+        wants: &mut crate::diff::Wants,
+        sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
     ) -> Result<()> {
         let matcher = crate::scan::build_ignore(&tree.ignore)?;
-        let mut saw_root = false;
+        let on_request = tree.on_request.is_some();
         self.send(Request::ReadTree(tree))?;
-        loop {
-            match self.recv()? {
-                Response::TreeRows(rows) => {
-                    let entries = rows.iter().map(|(entry, _)| entry);
-                    validate_remote_entries(entries, &mut saw_root, matcher.as_ref())
-                        .with_context(|| format!("{}: unsafe remote scan", self.label))?;
-                    sink(rows)?;
-                }
-                // A selection can leave out a named file, the only entry.
-                Response::ScanDone => return Ok(()),
-                Response::Err(error) => bail!("{}: scan: {error}", self.label),
-                other => bail!("{}: unexpected response during scan: {other:?}", self.label),
-            }
+        if !on_request {
+            return self.receive_tree(matcher.as_ref(), sink);
         }
+        // Send from another thread while this one receives, so that neither
+        // end ever waits for the other to read.
+        let unused: Box<dyn Write + Send> = Box::new(std::io::sink());
+        let writer = std::mem::replace(&mut self.w, FrameWriter::new(unused, false));
+        let received = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let sending = std::thread::Builder::new()
+                .name("syq-compare-want".into())
+                .spawn_scoped(scope, || send_wants(writer, wants, &received));
+            let sending = match sending {
+                Ok(sending) => sending,
+                Err(error) => {
+                    self.abandon();
+                    return Err(error).context("start comparison thread");
+                }
+            };
+            let result = {
+                // Set even if this panics.
+                let _received = SetOnDrop(&received);
+                self.receive_tree(matcher.as_ref(), sink)
+            };
+            if result.is_err() {
+                // Requests may fill the pipe that they wait in.
+                self.abandon();
+            }
+            match sending.join() {
+                Ok(Ok(writer)) if result.is_ok() => self.w = writer,
+                // Receiving tells whether anything is missing. A helper that has
+                // sent all needs no more answers.
+                _ => self.abandon(),
+            }
+            result
+        })
     }
 
     fn native_remove(
@@ -3624,7 +3722,6 @@ impl RemoteSpec {
         let mut cmd = if let Some(login) = &login {
             let mut command = login.command()?;
             command.arg(self.session_command(&server_args));
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
             command
         } else if self.local_process {
             let mut command = crate::process::self_command()?;
@@ -3669,12 +3766,22 @@ impl RemoteSpec {
             .receiver_host
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+        let offered = if independent_approved {
+            self.connections.offer_separately(&cmd, &cancelled)
+        } else if self.local_process || answer_by.is_some() {
+            None
+        } else {
+            self.offer_connection(ssh_connection, &cmd, setups)
+        };
         let mut offer = None;
-        if !self.local_process && login.is_none() && answer_by.is_none() {
-            if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
-                cmd = command;
-                offer = offered;
-            }
+        if let Some((command, offered)) = offered {
+            cmd = command;
+            offer = offered;
+        }
+        if independent_approved {
+            // Its watcher ends the whole group.
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
             if matches!(
@@ -3702,7 +3809,7 @@ impl RemoteSpec {
                     format!("spawn {:?}", self.rsh[0])
                 }
             })?;
-        let approved_login = match login.map(|login| login.watch(child.id())).transpose() {
+        let mut approved_login = match login.map(|login| login.watch(child.id())).transpose() {
             Ok(guard) => guard,
             Err(error) => {
                 // No watcher owns the newly created worker's process group.
@@ -3740,12 +3847,11 @@ impl RemoteSpec {
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
         if let Some(offer) = offer {
-            let cancelled = || setups.is_some_and(|setups| setups.cancelled());
             let mut over = false;
             let served = offer.serve(&output, &cancelled, || {
                 let _ = child.kill();
-                // The copy may signal the child until the child is reaped.
-                drop(worker_setup.take());
+                // These may signal the child until the child is reaped.
+                drop((worker_setup.take(), approved_login.take()));
                 over = child.wait().is_ok_and(crate::ssh_connect::is_over);
             });
             if !served && !over {

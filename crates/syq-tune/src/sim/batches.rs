@@ -85,7 +85,7 @@ impl Spec {
     // Whether slow reads can stop after a while (Sched::read_portion). They
     // do in automatic copies.
     fn portions(&self) -> bool {
-        self.new && !self.ssh && self.small()
+        !self.ssh && self.small()
     }
 
     // Mirror StartRule for a local replacement, including the discontinuity:
@@ -269,7 +269,7 @@ struct Transfer {
     batch_start: usize,
     slow_since: Option<u64>,
     portions: bool,
-    // Slow reads of new files (Sched::note_slow_read): when the first one
+    // Slow reads of small files (Sched::note_slow_read): when the first one
     // began, what was delivered by then, and when the latest one ended.
     slow_portion: Option<(u64, (u64, u64), u64)>,
     // The driver has not looked since the first one (Inner::unseen_slow_reads).
@@ -312,7 +312,7 @@ impl Transfer {
             })
             .collect();
         Self {
-            batch_start: if spec.portions() {
+            batch_start: if spec.new && spec.portions() {
                 target.min(16)
             } else if spec.update() {
                 target

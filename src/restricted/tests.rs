@@ -2514,6 +2514,77 @@ fn a_destination_in_the_home_resolves_from_where_the_home_is() {
     );
 }
 
+/// What syq's questions about ssh's configuration and an ssh without a
+/// connection write to the trace is not why the login failed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_management_login_gets_its_connection_from_syq_or_starts_again() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path();
+    crate::test_support::write_executable(
+        &root.join("ssh"),
+        r#"#!/bin/sh
+query= offered= trace= next=
+for argument do
+    [ -z "$next" ] || trace=$argument
+    next=
+    case "$argument" in
+        -G) query=yes ;;
+        -E) next=yes ;;
+        ProxyCommand=*--ssh-connect*) offered=yes ;;
+    esac
+done
+if [ "$query" ]; then
+    echo 'a question' >> "$trace"
+    [ -z "$offered" ] || printf 'proxycommand syq --ssh-connect\nproxyusefdpass yes\n'
+    echo 'hostname 127.0.0.1
+port 9
+addressfamily any
+canonicalizehostname false
+checkhostip no
+nohostauthenticationforlocalhost no
+permitlocalcommand no
+stricthostkeychecking accept-new
+tcpkeepalive true
+connectionattempts 1
+connecttimeout none'
+    exit
+fi
+echo "${offered:-no}" >> "$SYQ_TEST_LOGINS"
+if [ "$offered" ]; then
+    echo 'no connection' >> "$trace"
+    exit "${SYQ_TEST_STATUS:-255}"
+fi
+echo 'ssh: the fixture is no server' >> "$trace"
+exit 255
+"#,
+        0o700,
+    );
+    std::env::set_var("SYQ_TEST_SSH_SCRIPT", "1");
+    std::env::set_var("SYQ_TEST_LOGINS", root.join("logins"));
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", root.display()));
+    let id = EnrollmentId::test_v4(1);
+    let request = RevokeRequest {
+        version: CONFIG_VERSION,
+        id,
+        target_login: "receiver".into(),
+        entry_public_key: String::new(),
+    };
+    let target = endpoint("receiver", "fixture", None).unwrap();
+    let error = revoke_over_route(&target, EnrollmentRoute::Configured, id, &request).unwrap_err();
+    assert!(is_enrollment_transport_failure(&error));
+    let error = format!("{error:#}");
+    assert!(error.contains("(ssh: the fixture is no server)"), "{error}");
+    let logins = fs::read_to_string(root.join("logins")).unwrap();
+    assert_eq!(logins, "yes\nno\n");
+
+    // With another status than ssh's own, it does not start again.
+    std::env::set_var("SYQ_TEST_STATUS", "1");
+    let error = revoke_over_route(&target, EnrollmentRoute::Configured, id, &request).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("(no connection)"), "{error}");
+}
+
 #[test]
 fn enrollment_ssh_failures_distinguish_transport_from_remote_rejection() {
     let target = SshEndpoint::from_parts("backup", "host-b", Some(2222)).unwrap();
@@ -4550,6 +4621,7 @@ fn authority_rejects_scope_and_option_escalation() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     }]);
     authority.authorize(&mut small, false).unwrap();
 
@@ -5213,6 +5285,7 @@ fn small_put(path: &Path) -> Request {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     }])
 }
 
@@ -7500,6 +7573,7 @@ fn a_small_file_batch_with_links_reports_each_failed_write() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     };
     let mut batch = Request::PutSmallBatch(vec![put(&written), put(&failed)]);
     let settlement = authority.authorize(&mut batch, false).unwrap();
@@ -7560,6 +7634,7 @@ fn results_list_each_settled_change_in_ordinary_form() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     };
     let mut batch = Request::PutSmallBatch(vec![put(&copied), put(&failed)]);
     let settlement = authority.authorize(&mut batch, false).unwrap();
@@ -7662,6 +7737,7 @@ fn results_report_a_declined_metadata_change_as_the_replacement() {
         block,
         files: vec![existing_read(&small, 3)],
         batch: 0,
+        check_only: false,
     };
     let settlement = authority.authorize(&mut hash, false).unwrap();
     let response = authority.test_ops().handle(&hash);
@@ -7708,6 +7784,157 @@ fn results_report_a_declined_metadata_change_as_the_replacement() {
         "{:?}",
         results.records
     );
+}
+
+/// A patch that may only keep its file holds no room for a new one, and when
+/// it fails the results list nothing: nothing was to be written, and the
+/// sender compares the file again and reports what it finds.
+#[test]
+fn a_patch_that_may_only_keep_its_file_reserves_and_reports_no_publication() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    for name in ["same", "changed"] {
+        fs::write(target.join(name), b"old").unwrap();
+    }
+    let (secret, policy) = results_recipient();
+    let authority = existence_authority_with_results(&root, &policy, 60_000);
+    let mut reader = start_results(&authority, secret);
+    let mut ops = authority.test_ops();
+    let block = authority.rules.copy.limits.hash_block_bytes;
+    let files = ["same", "changed"].map(|name| existing_read(&target.join(name), 3));
+    let hash = Request::HashExistingBatch {
+        block,
+        files: files.to_vec(),
+        batch: 1,
+        check_only: true,
+    };
+    let response = execute_authorized(&authority, &mut ops, hash);
+    let proto::Response::ExistingHashes(existing) = response else {
+        panic!("unexpected hash response {response:?}")
+    };
+    fs::write(target.join("changed"), b"new, and longer").unwrap();
+    let patches = ["same", "changed"]
+        .into_iter()
+        .zip(existing)
+        .map(|(name, existing)| {
+            let existing = existing.unwrap();
+            let reuse = existing.hashes.iter().copied().map(Some).collect();
+            let mut patch = small_patch(&target.join(name), 3, block, reuse, b"");
+            patch.basis = existing.fingerprint;
+            patch.keep_only = true;
+            patch
+        })
+        .collect();
+    let mut request = Request::PatchSmallBatch(patches);
+    let settlement = authority.authorize(&mut request, false).unwrap();
+    assert!(authority.state.lock().unwrap().reserved.is_empty());
+    let response = ops.handle(&request);
+    let proto::Response::PatchedBatch(outcomes) = &response else {
+        panic!("unexpected patch response {response:?}")
+    };
+    assert!(outcomes[0].as_ref().unwrap().kept.is_some());
+    assert!(outcomes[1].as_ref().unwrap_err().retried());
+    authority.settle(settlement, &response);
+    assert!(authority.state.lock().unwrap().reserved.is_empty());
+    assert_eq!(
+        fs::read(target.join("changed")).unwrap(),
+        b"new, and longer"
+    );
+
+    let results = finish_results(&authority, &mut reader);
+    assert_eq!(results.totals.failed, 0, "{:?}", results.records);
+    assert_eq!(results.totals.files_transferred, 0, "{:?}", results.records);
+    assert!(
+        !results.changes().iter().any(|(_, _, d)| d == "failed"),
+        "{:?}",
+        results.records
+    );
+}
+
+/// A patch marked to only keep its file but not describing it whole is
+/// refused and listed, whether it carries a change, in one piece or several,
+/// or leaves blocks out.
+#[test]
+fn a_patch_that_may_only_keep_its_file_is_refused_with_a_change() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("file"), b"old").unwrap();
+    let (secret, policy) = results_recipient();
+    let authority = existence_authority_with_results(&root, &policy, 60_000);
+    let mut reader = start_results(&authority, secret);
+    let block = authority.rules.copy.limits.hash_block_bytes;
+    let mut changes = small_patch(&target.join("file"), 3, block, vec![None], b"new");
+    changes.keep_only = true;
+    let batch = Request::PatchSmallBatch(vec![changes.clone()]);
+    changes.data.clear();
+    let mut short = changes.clone();
+    short.reuse.clear();
+    short.basis = Some(proto::FileFingerprint {
+        dev: 1,
+        ino: 1,
+        len: 3,
+        ctime: 0,
+        ctime_nsec: 0,
+    });
+    let short = Request::PatchSmallBatch(vec![short]);
+    let begin = Request::PatchBegin {
+        patch: Box::new(changes),
+        data_len: 3,
+        compared_in: 1,
+    };
+    for mut request in [batch, short, begin] {
+        assert!(authority.authorize(&mut request, false).is_err());
+    }
+    assert_eq!(fs::read(target.join("file")).unwrap(), b"old");
+    let results = finish_results(&authority, &mut reader);
+    assert_eq!(results.totals.refused, 3, "{:?}", results.records);
+}
+
+/// Only a grant says which hash a restricted receiver checks a file for, and
+/// it does so when it finalizes the file. A sender's own is refused on every
+/// form of a small file, and so is a batch of hashes to check.
+#[test]
+fn a_sender_chooses_no_expected_hash_at_a_restricted_receiver() {
+    use crate::hashing::{Digest, ExpectedHashes, HashAlgorithm};
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let file = target.join("file");
+    fs::write(&file, b"old").unwrap();
+    let authority = test_authority(&root, DeletionPolicy::Forbid, 1024);
+    let block = authority.rules.copy.limits.hash_block_bytes;
+    let algorithm = HashAlgorithm::Sha256;
+    let digest = Digest::from_hash(algorithm, &algorithm.hash(b"new"));
+    let expected = ExpectedHashes::Single(digest);
+
+    let Request::PutSmallBatch(mut puts) = small_put(&file) else {
+        unreachable!()
+    };
+    authority
+        .authorize(&mut Request::PutSmallBatch(puts.clone()), false)
+        .unwrap();
+    puts[0].expected_hash = Some(expected.clone());
+    let mut patch = small_patch(&file, 3, block, vec![None], b"new");
+    patch.expected_hash = Some(expected.clone());
+    let batch = Request::PatchSmallBatch(vec![patch.clone()]);
+    patch.data.clear();
+    let begin = Request::PatchBegin {
+        patch: Box::new(patch),
+        data_len: 3,
+        compared_in: 1,
+    };
+    let check = Request::ValidateDigestBatch(vec![(path_bytes(&file), expected)]);
+    for mut request in [Request::PutSmallBatch(puts), batch, begin, check] {
+        assert!(
+            authority.authorize(&mut request, false).is_err(),
+            "{request:?}"
+        );
+    }
 }
 
 #[test]
@@ -8474,6 +8701,7 @@ fn receiver_chosen_modes_keep_existing_objects_and_limit_new_ones() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     };
     let mut files =
         Request::PutSmallBatch(vec![put(&existing_file), put(&setuid_file), put(&new_file)]);
@@ -8881,6 +9109,7 @@ fn signed_read_only_modes_reject_every_destination_mutation() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     }]);
     assert!(authority.authorize(&mut small, false).is_err());
 
@@ -10022,6 +10251,8 @@ fn small_patch(
         unchanged_flags: 0,
         condition: proto::TargetCondition::Any,
         update_in_place: false,
+        keep_only: false,
+        expected_hash: None,
         replace: false,
     }
 }
@@ -10047,6 +10278,7 @@ fn grouped_comparison_keeps_and_patches_files_within_the_grant() {
         block,
         files: vec![existing_read(&same, 4), existing_read(&edited, 4)],
         batch: 0,
+        check_only: false,
     };
     let settlement = authority.authorize(&mut hash, false).unwrap();
     let response = authority.test_ops().handle(&hash);
@@ -10155,6 +10387,7 @@ fn compare_and_keep(
         block,
         files: paths.iter().map(|path| existing_read(path, 4)).collect(),
         batch: 0,
+        check_only: false,
     };
     let proto::Response::ExistingHashes(existing) = execute_authorized(authority, ops, hash) else {
         panic!("unexpected hash response")
@@ -10222,6 +10455,7 @@ fn a_linked_file_whose_times_change_is_replaced_name_by_name() {
         block,
         files: vec![existing_read(&a, 4)],
         batch: 0,
+        check_only: false,
     };
     let proto::Response::ExistingHashes(mut existing) =
         execute_authorized(&authority, &mut ops, hash)
@@ -10297,6 +10531,7 @@ fn a_stale_patch_holds_no_bytes_and_leaves_its_record_to_the_retry() {
         block,
         files: vec![existing_read(&a, 4), existing_read(&b, 4)],
         batch: 0,
+        check_only: false,
     };
     let proto::Response::ExistingHashes(existing) = execute_authorized(&authority, &mut ops, hash)
     else {
@@ -10369,6 +10604,7 @@ fn grouped_comparison_refuses_what_the_grant_does_not_authorize() {
         block,
         files,
         batch: 0,
+        check_only: false,
     };
     let patch = |patch| Request::PatchSmallBatch(vec![patch]);
     let reused = |path: &Path| small_patch(path, 4, block, vec![Some([0; 32])], b"");
@@ -10385,6 +10621,7 @@ fn grouped_comparison_refuses_what_the_grant_does_not_authorize() {
         block: small,
         files: vec![existing_read(&file, 4)],
         batch: 0,
+        check_only: false,
     };
     authority.authorize(&mut allowed, false).unwrap();
     let mut allowed = patch(small_patch(&file, 4, small, vec![Some([0; 32])], b""));
@@ -10404,6 +10641,7 @@ fn grouped_comparison_refuses_what_the_grant_does_not_authorize() {
                 block: 4096,
                 files: vec![existing_read(&file, 4)],
                 batch: 0,
+                check_only: false,
             },
             "comparison block size is outside protocol limits",
         ),
@@ -10449,6 +10687,7 @@ fn grouped_comparison_refuses_what_the_grant_does_not_authorize() {
         block: proto::MIN_HASH_BLOCK_BYTES,
         files: vec![existing_read(&file, half), existing_read(&file, half)],
         batch: 0,
+        check_only: false,
     };
     assert_eq!(
         authority
@@ -11086,6 +11325,7 @@ fn streamed_patches_keep_to_the_grant_from_their_begin_to_their_end() {
         block,
         files: paths.iter().map(|path| existing_read(path, len)).collect(),
         batch: 0,
+        check_only: false,
     };
     let proto::Response::ExistingHashes(existing) = execute_authorized(&authority, &mut ops, hash)
     else {
@@ -11592,6 +11832,7 @@ fn parity_modes(preserve: bool, inplace: bool) -> [Vec<(String, u32)>; 2] {
                 condition: proto::TargetCondition::Any,
                 replaces: false,
                 scanned: crate::proto::ScannedDestination::Unknown,
+                expected_hash: None,
             };
             receiver.send(Request::PutSmallBatch(vec![
                 put("new-file", 0o755),
@@ -11754,6 +11995,7 @@ fn only_an_ordinary_receiver_takes_a_senders_word_for_what_a_file_replaces() {
                 condition: proto::TargetCondition::Any,
                 replaces: false,
                 scanned,
+                expected_hash: None,
             }]));
             let data = b"contents".to_vec();
             receiver.send(Request::Prepare {
@@ -12165,6 +12407,7 @@ fn both_receivers_settle_each_file_of_an_in_place_batch_alike() {
                 .map(|name| existing_read(&target.join(name), new.len() as u64))
                 .collect(),
             batch: 0,
+            check_only: false,
         }) else {
             panic!("{case}: unexpected hash response");
         };
@@ -12378,6 +12621,7 @@ fn both_receivers_hold_leases_on_the_files_they_compared() {
                 .map(|name| existing_read(&target.join(name), new.len() as u64))
                 .collect(),
             batch,
+            check_only: false,
         };
         crate::fsops::with_coarse_change_times(|| {
             let proto::Response::ExistingHashes(hashed) = receiver.send(hash(&names, 1)) else {

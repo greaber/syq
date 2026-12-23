@@ -30,6 +30,7 @@
 //! the pages listed (`Walk::affordable`), as for the listing in parts
 //! (`engine::parts`).
 use super::engine::{self, Page, Store};
+use crate::s3::seen::Shown;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::collections::VecDeque;
@@ -86,6 +87,7 @@ pub(in crate::s3) struct Object {
     pub size: u64,
     /// Seconds and nanoseconds since the Unix epoch.
     pub last_modified: Option<(i64, u32)>,
+    pub shown: Option<Shown>,
 }
 
 /// Consecutive keys, and whether they are the listing's last.
@@ -541,6 +543,7 @@ impl Walk {
             }
             self.ranges[index].last.clone_from(&entry.key);
             objects.push(Object {
+                shown: Shown::new(&entry),
                 key: entry.key,
                 size: entry.size,
                 last_modified: entry.last_modified,

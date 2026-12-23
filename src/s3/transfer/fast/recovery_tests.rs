@@ -368,6 +368,12 @@ async fn slow_read_recovery_preserves_contents_and_identity() {
 
 #[tokio::test(start_paused = true)]
 async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree() {
+    for key in [None, Some(Key::of(7))] {
+        paired_range_retry(key).await;
+    }
+}
+
+async fn paired_range_retry(key: Option<Key>) {
     let size = SIZE - 13;
     let bytes = data_sized(size);
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -405,6 +411,7 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
     let mut chunks = Vec::new();
     let mut tree = subtrees::Part::new(0, object.size);
     let algorithm = HashAlgorithm::Blake3;
+    let check = PartCheck::new(key, algorithm);
     let (first, second) = engine
         .download_fast_range_into(
             &object,
@@ -413,7 +420,7 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
             object.size,
             Some(initial),
             None,
-            Some((algorithm, part as u64)),
+            Some((check, part as u64)),
             Some(&mut tree),
             None,
             None,
@@ -422,11 +429,14 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
         .unwrap();
     assert_eq!(requests.lock().unwrap()[0].0, 0);
     assert_eq!(chunks.concat(), bytes);
-    assert_eq!(first, Digest::hash_bytes(algorithm, &bytes[..part]).value);
-    assert_eq!(
-        second.unwrap(),
-        Digest::hash_bytes(algorithm, &bytes[part..]).value
-    );
+    for (sum, part) in [(first, &bytes[..part]), (second.unwrap(), &bytes[part..])] {
+        let mut expected = check.again(&sum);
+        expected.update(part);
+        assert_eq!(sum, expected.finish());
+        if key.is_none() {
+            assert_eq!(sum, Digest::hash_bytes(algorithm, part).value);
+        }
+    }
     assert_eq!(
         subtrees::merge(&tree.finish(), object.size),
         algorithm.hash(&bytes)

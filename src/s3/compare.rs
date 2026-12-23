@@ -41,6 +41,21 @@ pub(crate) struct Stored {
     known: Option<client::Object>,
 }
 
+#[cfg(test)]
+impl Stored {
+    pub(crate) fn of_test() -> Self {
+        let object = Object {
+            key: "object".into(),
+            size: 1,
+            last_modified: None,
+            etag: None,
+            storage_class: None,
+        };
+        let known = None;
+        Self { object, known }
+    }
+}
+
 impl std::fmt::Debug for Stored {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Stored").field(&self.object.key).finish()
@@ -70,6 +85,10 @@ pub(crate) fn questions() -> (Questions, mpsc::Receiver<Question>) {
 }
 
 impl Questions {
+    /// Whether the next question has to wait for others to be taken up.
+    pub(crate) fn wait(&self) -> bool {
+        self.0.capacity() == 0
+    }
     /// Ask what an object is. The answer comes while the caller goes on.
     pub(crate) fn ask(&self, stored: Box<Stored>, wanted: Details) -> Result<Answer> {
         let (answer, receive) = oneshot::channel();

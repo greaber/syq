@@ -238,6 +238,43 @@ impl<'a> Copy<'a> {
 
 const ROUTES: [Route; 2] = [Route::Relay, Route::Server];
 
+/// How finely objects are divided depends on all that a copy holds, which its
+/// first keys do not tell.
+#[test]
+fn a_copy_that_goes_on_listing_keeps_the_usual_parts() {
+    let large = vec![7; 20 << 20];
+    // These services take a moment to answer. For nearby ones, parts are large.
+    let slow = || Some(Arc::<Concurrency>::default());
+    let objects: &[Seed<'_>] = &[
+        ("data", "tree/a", &large, &[]),
+        ("data", "tree/b", b"b", &[]),
+        ("data", "tree/c", b"c", &[]),
+    ];
+    let source = Store::start_counting("source-key", objects, slow());
+    for (goes_on, parts) in [(false, vec![1, 2, 3, 4]), (true, vec![1, 2, 3])] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let destination = Store::start_counting("destination-key", &[], slow());
+        {
+            let mut faults = source.faults.lock().unwrap();
+            faults.page_size = goes_on.then_some(2);
+            // Longer than the copy waits for more keys before it plans.
+            faults.slow_continued_listing = goes_on.then_some(Duration::from_millis(1500));
+        }
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, &destination);
+        let output = command
+            .env(DOCUMENTED.0, DOCUMENTED.1)
+            .args(["cp", "--no-progress", "--from", "src://data/tree"])
+            .args(["--to", "dst://backup/tree"])
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(destination.keys("backup").len(), 3);
+        let written = resume::parts_written(&destination.log());
+        assert_eq!(written, parts, "goes on: {goes_on}");
+    }
+}
+
 #[test]
 fn a_fresh_copy_a_rerun_and_a_prune_join_the_two_listings() {
     for route in ROUTES {

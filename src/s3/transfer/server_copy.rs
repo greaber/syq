@@ -114,6 +114,17 @@ fn same_contents(
     (etags && source.etag == old.etag) || quick_check
 }
 
+fn match_basis(kind: ObjectKind, compare: CopyCompare) -> MatchBasis {
+    match (kind, compare) {
+        (ObjectKind::Dir, _) => MatchBasis::Directory,
+        (ObjectKind::File, CopyCompare::Size) => MatchBasis::Size,
+        (_, CopyCompare::Digest(_)) => MatchBasis::StoredHash,
+        // The service may have supplied a digest, checksum, or ETag, or the
+        // quick check may have sufficed.
+        _ => MatchBasis::Object,
+    }
+}
+
 pub(super) fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> {
     if client::is_directory_marker(&job.key, job.size) {
         format!("{}/", job.path).into()
@@ -242,6 +253,17 @@ impl Engine {
         key: &str,
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
+        self.source_head_within(self.source_requests(), key, checksums)
+            .await
+    }
+
+    /// [`Self::source_head`] within the limit of `requests`.
+    pub(super) async fn source_head_within(
+        &self,
+        requests: &Arc<crate::s3::tuning::Budget>,
+        key: &str,
+        checksums: bool,
+    ) -> Result<Option<(Object, HeadObjectOutput)>> {
         let bucket = self
             .options
             .route
@@ -252,7 +274,7 @@ impl Engine {
         } else {
             client::HeadPurpose::Comparison
         };
-        let slot = self.source_requests().acquire().await;
+        let slot = requests.acquire().await;
         let head = client::version_head_output(
             self.source_client(),
             bucket,
@@ -313,13 +335,18 @@ impl Engine {
 
     async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
+        self.compare_buckets()?;
+        let (planned, larger) = self
+            .plan_beside_copies(self.download_plan(&target, None))
+            .await?;
         let DownloadPlan {
             jobs: mut plan,
             mut prune,
             single_object,
             ..
-        } = self.download_plan(&target).await?;
+        } = planned;
         self.check_upload_placement(single_object).await?;
+        let mut copied = false;
         if self.destination_unordered.load(Relaxed)
             && !self.args.delete
             && !self.args.existing
@@ -328,14 +355,16 @@ impl Engine {
             // The streaming pass already saw this destination list out of
             // byte order. Probe once for listability and emptiness, then
             // let workers check keys with HEAD instead of walking in order.
-            if plan.len() >= 2 {
+            if plan.len() >= 2 && self.upload_keys.get().is_none() {
                 self.probe_destination(&self.destination_prefixes()?[0])
                     .await?;
             }
         } else {
             self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
                 .await?;
+            copied = self.compare_plan(&plan).await?;
         }
+        let places = self.copied_places(&plan, copied && !larger)?;
         let workers = self.object_workers(plan.iter().map(|p| p.size))?;
         self.progress.files_total.store(plan.len() as u64, Relaxed);
         self.progress
@@ -422,6 +451,11 @@ impl Engine {
         if !self.args.copy_policy.prune_before {
             self.prune(prune, None).await?;
         }
+        if let (Some(places), Some(seen)) = (places, self.seen.get()) {
+            if self.progress.errors.load(Relaxed) == 0 {
+                seen.found(&self.copies_prefix()?, Some(places));
+            }
+        }
         Ok(())
     }
 
@@ -431,6 +465,21 @@ impl Engine {
         local::key_path(key.trim_end_matches('/').as_bytes())?;
         anyhow::ensure!(key.len() <= 1024, "S3 key exceeds 1024 bytes");
         let relay = self.options.route.is_relay();
+        let copied = match listed {
+            Listed::Copied(_) => true,
+            Listed::Absent => false,
+            Listed::Present(size) if size != job.size => false,
+            _ => self.listed_copy(job, &key),
+        };
+        if copied && job.copy_source.is_none() && job.mapping.is_none() {
+            self.progress.bytes_unchanged.fetch_add(job.size, Relaxed);
+            let basis = match_basis(job.kind, self.args.copy_policy.compare);
+            return Ok(CopyPreparation::Skipped(Outcome::Matched(basis)));
+        }
+        let listed = match listed {
+            Listed::Copied(size) => Listed::Present(size),
+            listed => listed,
+        };
         // When the listing already decides the outcome, a copy between
         // services needs nothing from a HEAD: its first GET brings the
         // metadata to copy with it. The listing decides for a new object,
@@ -447,7 +496,7 @@ impl Engine {
                         None | Some(crate::cli::IfExists::Update)
                     )
             }
-            Listed::Unknown => false,
+            Listed::Unknown | Listed::Copied(_) => false,
         };
         if relay
             && decided
@@ -491,7 +540,7 @@ impl Engine {
             && match listed {
                 Listed::Unknown => true,
                 Listed::Absent => false,
-                Listed::Present(size) => size == job.size,
+                Listed::Present(size) | Listed::Copied(size) => size == job.size,
             };
         let destination = async {
             if listed == Listed::Absent {
@@ -709,14 +758,7 @@ impl Engine {
                     self.progress
                         .bytes_unchanged
                         .fetch_add(source.size, Relaxed);
-                    let basis = match (source.kind(), compare) {
-                        (ObjectKind::Dir, _) => MatchBasis::Directory,
-                        (ObjectKind::File, CopyCompare::Size) => MatchBasis::Size,
-                        (_, CopyCompare::Digest(_)) => MatchBasis::StoredHash,
-                        // The service may have supplied a digest, checksum,
-                        // or ETag, or the quick check may have sufficed.
-                        _ => MatchBasis::Object,
-                    };
+                    let basis = match_basis(source.kind(), compare);
                     return Ok(CopyPreparation::Skipped(Outcome::Matched(basis)));
                 }
             }
