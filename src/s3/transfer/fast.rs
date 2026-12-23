@@ -457,9 +457,13 @@ impl Engine {
             }
             capacity.min(requests)
         };
-        let (initial, gradual) =
-            self.initial_requests(tiny, small_upload, single_request, capacity);
-        let initial = if more_objects {
+        let medium = self.medium_from_afar(&mix);
+        let (initial, gradual) = match medium {
+            // Doubling so many would be too much at once for some paths.
+            true => (tuning::FAR_REQUESTS, true),
+            false => self.initial_requests(tiny, small_upload, single_request, capacity),
+        };
+        let initial = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
             // more for each part that the others can be divided into, the
             // short last ones included.
@@ -609,6 +613,17 @@ impl Engine {
             return Ok(None);
         }
         Ok(Some(self.unless_cancelled(TURNS.acquire()).await??))
+    }
+
+    /// Whether this is a download from a far endpoint, mostly of objects of a few
+    /// megabytes that take one request each, and there is room for `FAR_REQUESTS`.
+    fn medium_from_afar(&self, mix: &Mix) -> bool {
+        self.options.route == Route::Download
+            && !mix.tiny()
+            && mix.bytes / mix.count <= tuning::FAR_AVERAGE
+            && mix.divided.1 <= mix.bytes / 2
+            && self.tuning.far()
+            && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
     /// Requests in flight when a batch starts, and whether they grow from

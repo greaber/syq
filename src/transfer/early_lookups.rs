@@ -157,6 +157,21 @@ impl BatchSelection {
 }
 
 impl EarlyLookup {
+    /// `found` is what the destination replied about `names`, when it had been
+    /// sent `after` other requests (`Planner::other_requests`).
+    pub(super) fn answered(names: PlannedNames, found: FoundEntries, after: u64) -> Self {
+        let response = Response::BatchPlan {
+            directories: found.directories,
+            others: found.others,
+        };
+        Self {
+            directories: names.directories,
+            others: names.others,
+            selection: None,
+            reply: Some((PendingReply::Ready(response), after)),
+        }
+    }
+
     // A slice of a shared lookup has no separate send event.
     #[cfg(debug_assertions)]
     fn trace_prefix(reply: &PendingReply) -> &'static str {
@@ -211,8 +226,20 @@ pub(super) struct EarlyLookups {
     /// by others that do, so the count starts again from none, and a copy
     /// whose batches keep sending more wastes few.
     quiet_run: usize,
+    /// The lookup of the first batch, if that was made before the planner
+    /// started (`foreseen`).
+    first: Option<EarlyLookup>,
     /// The receiver asked for chunked rich metadata lookups on this run.
     pub(super) rich_batch_deferred: bool,
+}
+
+impl EarlyLookups {
+    pub(super) fn new(first: Option<EarlyLookup>) -> Self {
+        Self {
+            first,
+            ..Self::default()
+        }
+    }
 }
 
 impl Planner<'_> {
@@ -311,9 +338,15 @@ impl Planner<'_> {
         self.send_early_lookups();
     }
 
-    /// The next shown batch, whose turn has come.
-    pub(super) fn next_early_lookup(&mut self) -> Option<EarlyLookup> {
-        self.early_lookups.shown.pop_front()
+    /// The lookup of the batch whose turn has come, if it was `shown` or was
+    /// looked up before the planner started.
+    pub(super) fn next_early_lookup(&mut self, shown: bool) -> Option<EarlyLookup> {
+        let first = self.early_lookups.first.take();
+        if shown {
+            self.early_lookups.shown.pop_front()
+        } else {
+            first
+        }
     }
 
     /// Send the lookups of the next shown batches that have none in flight,

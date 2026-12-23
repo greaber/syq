@@ -504,6 +504,46 @@ fn selected_hash_is_independent_of_payload_integrity() {
     }
 }
 
+/// A file that is shorter than it was listed is left out, and a request for it
+/// finds the one that has replaced it meanwhile.
+#[test]
+fn a_file_whose_early_read_failed_is_opened_again() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let selected = directory.path().join("source");
+    fs::create_dir(&selected).unwrap();
+    let path = |name: &str| selected.join(name);
+    fs::write(path("whole"), b"whole").unwrap();
+    fs::write(path("short"), b"shor").unwrap();
+    let (mut worker, selections, _control) = registered_source_worker(&[&selected]);
+    let listed: Vec<_> = ["whole", "short"]
+        .into_iter()
+        .map(|name| Entry {
+            size: 5,
+            ..lstat_entry(name.as_bytes().to_vec(), &path(name)).unwrap()
+        })
+        .collect();
+    let files = worker.read_listed(&selections[0], &listed, 100).unwrap();
+    let names: Vec<_> = files.iter().map(|(path, _)| path.as_slice()).collect();
+    assert_eq!(names, [b"whole"]);
+    assert_eq!(files[0].1.data, b"whole");
+    assert!(worker
+        .read_listed(&selections[0], &listed, 9)
+        .unwrap()
+        .is_empty());
+    fs::write(path("new"), b"newer").unwrap();
+    fs::rename(path("new"), path("short")).unwrap();
+    let response = worker.handle(&Request::ReadSmallBatch(vec![SmallRead {
+        path: b"short".to_vec(),
+        source: Some(selections[0].join(b"short").unwrap()),
+        attempt: 0,
+        len: 5,
+    }]));
+    let Response::SmallBlocks(blocks) = response else {
+        panic!("{response:?}");
+    };
+    assert_eq!(blocks[0].as_ref().unwrap().data, b"newer");
+}
+
 #[test]
 fn small_batch_reads_sparse_sources_without_seeking_extents() {
     use std::io::Seek;
@@ -1262,7 +1302,7 @@ fn connections_share_opened_sources_while_the_session_is_open() {
     assert!(connect(&roots[1..]).is_err());
     // Those that have them keep them.
     let named = (Vec::new(), Some(roots[1].selection.clone()));
-    let named = worker.named_roots(vec![named], (&[], false), Default::default());
+    let named = worker.named_roots(vec![named], (&[], false), Default::default(), false);
     let mut found = Vec::new();
     let mut sink = |batch| {
         found.extend(batch);
@@ -3245,7 +3285,9 @@ fn acl_and_xattr_writes_follow_held_file_and_directory_handles_after_rename() {
             xattrs: true,
             ..Default::default()
         };
-        capture(&File::open(path).unwrap(), selection, Default::default())
+        let file = File::open(path).unwrap();
+        let mode = file.metadata().unwrap().mode();
+        capture(&file, mode, selection, Default::default())
             .unwrap()
             .unwrap()
     };
@@ -3336,6 +3378,63 @@ fn the_mode_is_set_where_setting_an_acl_leaves_it_alone() {
         }
     }
     assert!(wrong.is_empty(), "the requested 640 was not set: {wrong:?}");
+}
+
+/// The attributes of a file count only if it is still the one that was scanned,
+/// and has not changed since: a copy could keep those of another otherwise.
+#[test]
+fn attributes_of_a_file_that_changed_since_the_scan_are_refused() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| temporary.path().join(name);
+    let (file, other, link) = (path("file"), path("other"), path("link"));
+    let (mut source, selections, _control) = registered_source_worker(&[temporary.path()]);
+    source.inode_preservation = crate::inode_metadata::Selection {
+        xattrs: true,
+        ..Default::default()
+    };
+    let capture =
+        |entry: Entry| source.capture_scan_metadata(b"", Some(&selections[0]), false, &mut [entry]);
+    // Change times come from a clock that ticks: go on until one has changed.
+    let changed_mode = {
+        let file = file.clone();
+        move || {
+            let time = || fs::metadata(&file).map(|now| (now.ctime(), now.ctime_nsec()));
+            let before = time().unwrap();
+            while time().unwrap() == before {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    };
+    let rename = |from: &Path| {
+        let (from, to) = (from.to_path_buf(), file.clone());
+        move || fs::rename(from, to).unwrap()
+    };
+    type Change = Box<dyn FnOnce()>;
+    let changes: [(&str, bool, Change); 4] = [
+        ("replaced", false, Box::new(rename(&other))),
+        ("replaced by a link", false, Box::new(rename(&link))),
+        ("changed", false, Box::new(changed_mode.clone())),
+        ("changed after the reading", true, Box::new(changed_mode)),
+    ];
+    for (what, late, change) in changes {
+        let _ = fs::remove_file(&file);
+        fs::write(&file, b"contents").unwrap();
+        fs::write(&other, b"contents").unwrap();
+        let _ = fs::remove_file(&link);
+        symlink("other", &link).unwrap();
+        let entry = lstat_entry(b"file".to_vec(), &file).unwrap();
+        capture(entry.clone()).unwrap();
+        if late {
+            entry::AFTER_READING.set(Some(change));
+        } else {
+            change();
+        }
+        let error = format!("{:#}", capture(entry).unwrap_err());
+        assert!(
+            error.contains("changed before or while reading inode metadata"),
+            "{what}: {error}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -12011,6 +12110,68 @@ fn no_destination_is_anchored_after_its_directory_could_not_be_created() {
     assert!(ops.destination_root.is_none());
 }
 
+/// What the copy will ask about first is looked up in the directory that was
+/// just prepared, as `PlanBatch` would in a request of its own.
+#[test]
+fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| tree.path().join(name);
+    let bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
+    fs::create_dir_all(path("full/sub")).unwrap();
+    fs::write(path("full/file"), b"file").unwrap();
+    fs::create_dir(path("empty")).unwrap();
+    let prepare_for = |preview: bool, root: &str, directories: &[&str], others: &[&str]| {
+        let named = |names: &[&str]| names.iter().map(|name| bytes(&path(name))).collect();
+        let mut ops = FsOps::new();
+        let response = ops.handle(&Request::PrepareDestination {
+            root: bytes(&path(root)),
+            within: DestinationDirectory::Root,
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: true,
+            create: None,
+            names: Some(PlannedNames {
+                directories: named(directories),
+                others: named(others),
+                strict_metadata: false,
+                preview,
+            }),
+        });
+        let Response::DestinationPrepared(prepared) = response else {
+            panic!("{response:?}");
+        };
+        let found = prepared.selected?.found?;
+        let kinds = |entries: Vec<Option<Entry>>| {
+            let kinds = entries.into_iter().map(|entry| Some(entry?.kind));
+            kinds.collect::<Vec<_>>()
+        };
+        Some((kinds(found.directories), found.others.map(kinds)))
+    };
+    let prepare = |root: &str, directories: &[&str], others: &[&str]| {
+        prepare_for(false, root, directories, others)
+    };
+    let (directory, file) = (Some(Kind::Dir), Some(Kind::File));
+    assert_eq!(
+        prepare("full", &["full", "full/sub"], &["full/file", "full/none"]),
+        Some((vec![directory, directory], Some(vec![file, None])))
+    );
+    // What directories hold can be told only once all of them are there.
+    assert_eq!(
+        prepare("full", &["full", "full/none"], &["full/file"]),
+        Some((vec![directory, None], None))
+    );
+    // A preview creates none, so it asks for everything at once.
+    assert_eq!(
+        prepare_for(true, "full", &["full", "full/none"], &["full/file"]),
+        Some((vec![directory, None, file], None))
+    );
+    // There is nothing in an empty one, and nothing to say about one that is
+    // missing or about paths outside.
+    assert_eq!(prepare("empty", &["empty"], &["empty/file"]), None);
+    assert_eq!(prepare("none", &["none"], &["none/file"]), None);
+    assert_eq!(prepare("full", &["full"], &["empty/file"]), None);
+    assert_eq!(prepare("full", &["full"], &["full/../empty"]), None);
+}
+
 #[test]
 fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
     let tree = crate::test_support::tempdir().unwrap();
@@ -12032,6 +12193,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
             create: None,
+            names: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");
@@ -12061,6 +12223,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
             create: None,
+            names: None,
         });
         assert!(
             matches!(&again, Response::EndpointError(error)
@@ -12139,6 +12302,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         symlink_policy: OperatorSymlinkPolicy::Refuse,
         require_search: true,
         create: None,
+        names: None,
     });
     assert!(
         matches!(&prepared, Response::DestinationPrepared(prepared) if prepared.selected.is_none()),
@@ -12200,6 +12364,7 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
                 mode: 0o700,
                 require_absent,
             }),
+            names: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");
