@@ -273,10 +273,12 @@ EOF
 receive_root=/tmp/syq-real-ssh-receive
 
 # receive_on_laptop
-# Unless this lab did so before: a tree on the source at return-source, and
-# this machine receiving there as @laptop below $receive_root, once approved.
+# Unless this lab did so before: a tree on the source at return-source,
+# connections kept open, and this machine receiving on the source as @laptop
+# below $receive_root, once approved.
 receive_on_laptop() {
-    if [ -d "$receive_root" ]; then return; fi
+    if [ -n "${laptop_receives:-}" ]; then return; fi
+    laptop_receives=yes
     mkdir -p "$receive_root" /tmp/syq-real-ssh-receive-other
     make_tree source /tmp/syq-real-ssh/return-source return
     syq persist connect source
@@ -741,6 +743,7 @@ syq persist receive on --name laptop --root "$receive_root"
 syq persist receive remove "$(hostname)"
 syq persist receive wait source --timeout 30
 ssh source 'syq persist destinations wait laptop --timeout 30'
+laptop_receives=yes
 # The return connection's secret reaches the server on standard input, never
 # in a command line that other users there can read.
 ssh source python3 - <<'PY_RETURN_SECRET'
@@ -764,6 +767,7 @@ assert registering, "no registration process was found"
 PY_RETURN_SECRET
 # The cases from here on run in another lab.
 printf 'case: hardlinks survive SSH and TCP copies, updates, reruns, and pulls\n'
+receive_on_laptop
 python3 - <<'PY_HARDLINKS'
 import os
 from pathlib import Path
@@ -952,13 +956,16 @@ receive_on_laptop
 python3 /usr/local/libexec/syq-test-send-copy.py
 
 printf 'case: direct SSH sessions authorized through the return connection\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-return-ssh.py
 
 # The cases from here on run in another lab.
 printf 'case: native tools reuse laptop-approved account connections\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-ssh-tools.py
 
 printf 'case: ordinary SSH provider account access without agent forwarding\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-provider-ssh.py
 
 printf 'case: receiving switches to a new build once an approved account connection is idle\n'
@@ -1416,6 +1423,7 @@ test ! -e "$receive_root/after-stop"
 ssh source 'test ! -e ~/.syq-destinations-v3/laptop.json'
 printf 'case: offline names require the original receiver identity or explicit replacement\n'
 receive_unattended
+syq persist off
 python3 /usr/local/libexec/syq-test-receiver-identity.py
 # Unrelated pooling scenarios count SSH commands; explicitly disable receiving.
 syq persist receive off
@@ -1622,34 +1630,43 @@ done
 # The cases from here on run in another lab.
 printf 'case: restricted copies refuse an SSH control-plane destination\n'
 make_tree source /tmp/syq-real-ssh/protected-source protected
-# A refused destination leaves no enrollment on either machine.
-protected_server_state='cat ~/.ssh/authorized_keys 2>/dev/null; find ~/.local/share/syq/enrollments -mindepth 1 -maxdepth 1 2>/dev/null | sort'
-# shellcheck disable=SC2029
-protected_server_before=$(ssh destination "$protected_server_state" | sha256sum)
-protected_local_before=$(find "$home/.local/state/syq/enrollments" -mindepth 1 -maxdepth 1 2>/dev/null | sort | sha256sum)
-# The laptop expands a leading ~ with the server's home, so it stays literal.
-# shellcheck disable=SC2088
-for protected_destination in /home/syq/.ssh/sender-controlled '~/.local/lib/syq/sender-controlled' .local/share/syq/enrollments/sender-controlled; do
-    if protected_output=$(syq cp --no-progress --performance-tuning workers=2 --copy-metadata=permissions \
-        --from source --srcs-in /tmp/syq-real-ssh/protected-source \
-        --to destination --into "$protected_destination" 2>&1); then
-        echo 'copy into the restricted receiver control plane unexpectedly succeeded' >&2
-        exit 1
+# The first round would enroll the destination, and the second finds it enrolled
+# by the copy between them.
+for enrolled in no yes; do
+    if [ "$enrolled" = yes ]; then
+        syq cp --no-progress --from source --srcs-in /tmp/syq-real-ssh/protected-source \
+            --to destination --into /tmp/syq-real-ssh/protected-allowed
+        ssh destination 'test -n "$(ls ~/.local/share/syq/enrollments)"'
     fi
-    case "$protected_output" in
-        *"protected SSH configuration directory"*|*"protected store of syq executables"*|*"protected enrollment state directory"*) ;;
-        *)
-            echo 'control-plane refusal did not report the protected directory:' >&2
-            printf '%s\n' "$protected_output" >&2
-            exit 1
-            ;;
-    esac
+    # A refused destination changes no enrollment on either machine.
+    protected_server_state='cat ~/.ssh/authorized_keys 2>/dev/null; find ~/.local/share/syq/enrollments -mindepth 1 -maxdepth 1 2>/dev/null | sort'
     # shellcheck disable=SC2029
-    ssh destination "cd && test ! -e $protected_destination"
+    protected_server_before=$(ssh destination "$protected_server_state" | sha256sum)
+    protected_local_before=$(find "$home/.local/state/syq/enrollments" -mindepth 1 -maxdepth 1 2>/dev/null | sort | sha256sum)
+    # The laptop expands a leading ~ with the server's home, so it stays literal.
+    # shellcheck disable=SC2088
+    for protected_destination in /home/syq/.ssh/sender-controlled '~/.local/lib/syq/sender-controlled' .local/share/syq/enrollments/sender-controlled; do
+        if protected_output=$(syq cp --no-progress --performance-tuning workers=2 --copy-metadata=permissions \
+            --from source --srcs-in /tmp/syq-real-ssh/protected-source \
+            --to destination --into "$protected_destination" 2>&1); then
+            echo 'copy into the restricted receiver control plane unexpectedly succeeded' >&2
+            exit 1
+        fi
+        case "$protected_output" in
+            *"protected SSH configuration directory"*|*"protected store of syq executables"*|*"protected enrollment state directory"*) ;;
+            *)
+                echo 'control-plane refusal did not report the protected directory:' >&2
+                printf '%s\n' "$protected_output" >&2
+                exit 1
+                ;;
+        esac
+        # shellcheck disable=SC2029
+        ssh destination "cd && test ! -e $protected_destination"
+    done
+    # shellcheck disable=SC2029
+    test "$(ssh destination "$protected_server_state" | sha256sum)" = "$protected_server_before"
+    test "$(find "$home/.local/state/syq/enrollments" -mindepth 1 -maxdepth 1 2>/dev/null | sort | sha256sum)" = "$protected_local_before"
 done
-# shellcheck disable=SC2029
-test "$(ssh destination "$protected_server_state" | sha256sum)" = "$protected_server_before"
-test "$(find "$home/.local/state/syq/enrollments" -mindepth 1 -maxdepth 1 2>/dev/null | sort | sha256sum)" = "$protected_local_before"
 # Released versions' state is never created.
 ssh destination '
     test ! -e ~/.local/share/syq/restricted

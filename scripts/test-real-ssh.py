@@ -30,7 +30,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 from tooling import ForwardSignals
@@ -103,28 +102,44 @@ def select_cases(names, includes, skips):
     return selected
 
 
-def run_groups(groups, jobs, profile, image):
+def latest_case(path):
+    """What a running group's output says it is at."""
+    with open(path, errors="replace") as log:
+        cases = [line for line in log if line.startswith("case: ")]
+    return cases[-1].strip() if cases else "starting its lab"
+
+
+def run_groups(groups, jobs, profile, image, state, earlier):
     """Run each group of cases with this script in a lab of its own, `jobs` at a
-    time. Each group's output is printed when it ends."""
+    time. Each group's output goes to a file in `state` and is printed when it
+    ends. `earlier` handled signals until now."""
     waiting = list(groups)
     running = []
     failed = []
     received = []
+    told = set()
 
-    def forward(signum, frame):
-        received.append(signum)
+    def tell_children():
+        """Pass the first signal on, once, to each child that is known."""
         for child, *_ in running:
-            if child.poll() is None:
-                child.send_signal(signum)
+            if child not in told and child.poll() is None:
+                told.add(child)
+                child.send_signal(received[0])
+
+    def receive(signum, frame):
+        received.append(signum)
+        tell_children()
 
     for signum in ForwardSignals.SIGNALS:
-        signal.signal(signum, forward)
+        signal.signal(signum, receive)
+    if earlier.received is not None:
+        received.append(earlier.received)
     started = next_report = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="syq-real-ssh-groups-") as directory:
+    try:
         while running or (waiting and not received):
             while waiting and len(running) < jobs and not received:
                 cases = waiting.pop(0)
-                path = f"{directory}/{len(waiting)}"
+                path = f"{state}/group-{len(groups) - len(waiting)}"
                 with open(f"{path}.cases", "w") as listed:
                     listed.write("\n".join(cases))
                 with open(f"{path}.log", "w") as log:
@@ -134,6 +149,8 @@ def run_groups(groups, jobs, profile, image):
                          "--image", image, "--jobs", "1", "--cases-from", f"{path}.cases"],
                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 running.append((child, cases, path, time.monotonic()))
+                if received:  # while the child was starting
+                    tell_children()
             for entry in running[:]:
                 child, cases, path, began = entry
                 if child.poll() is None:
@@ -146,11 +163,18 @@ def run_groups(groups, jobs, profile, image):
                 print(f"real-SSH group {'failed' if child.returncode else 'passed'} in "
                       f"{time.monotonic() - began:.0f}s; {len(running)} running, "
                       f"{len(waiting)} waiting: {cases[0]}", flush=True)
-            if time.monotonic() >= next_report:
-                next_report += 30
+            if running and time.monotonic() >= next_report:
+                next_report = time.monotonic() + 30
                 print(f"{time.monotonic() - started:.0f}s: {len(waiting)} groups waiting, running:",
-                      *(cases[0] for _, cases, _, _ in running), sep="\n  ", flush=True)
+                      *(latest_case(f"{path}.log") for _, _, path, _ in running),
+                      sep="\n  ", flush=True)
             time.sleep(0.2)
+    finally:
+        # Only an unexpected error leaves any running.
+        for child, *_ in running:
+            child.terminate()
+        for child, *_ in running:
+            child.wait()
     if received:
         raise SystemExit(128 + received[0])
     if failed:
@@ -251,7 +275,10 @@ def lab():
     scenarios = open(f"{root}/{SCENARIOS}").read()
     setup, cases, final = scenario_parts(scenarios)
     selected = select_cases([ROOT_SECURITY, *(name for name, _ in cases)], includes, skips)
-    groups = [[name for name in group if name in selected] for group in case_groups(scenarios)]
+    groups = case_groups(scenarios)
+    if sum(groups, []) != [ROOT_SECURITY, *(name for name, _ in cases)]:
+        raise Die(f"the groups in {SCENARIOS} do not hold every case once, in order")
+    groups = [[name for name in group if name in selected] for group in groups]
     groups = [group for group in groups if group]
     split = suite == "core" and jobs > 1 and len(groups) > 1
     os.makedirs(f"{root}/target", exist_ok=True)
@@ -275,8 +302,9 @@ def lab():
                 if name in selected:
                     filtered.writelines(lines)
             # The full suite ends with persistence off; a subset may skip
-            # the case that turns it off.
-            filtered.write("syq persist off >/dev/null\n")
+            # the case that turns it off. Otherwise the final checks must
+            # find what a case left running.
+            filtered.write('if [ -n "${laptop_receives:-}" ]; then syq persist off >/dev/null; fi\n')
             filtered.writelines(final)
         os.chmod(script, 0o755)
         mount = ["--volume", f"{script}:/usr/local/libexec/syq-real-ssh-scenarios:ro"]
@@ -310,7 +338,8 @@ def lab():
         else:
             print(f"real-SSH lab image: {image}")
         if split:
-            status = run_groups(groups, jobs, profile, os.environ["SYQ_REAL_SSH_IMAGE"])
+            status = run_groups(groups, jobs, profile, os.environ["SYQ_REAL_SSH_IMAGE"],
+                                state, children)
             passed = status == 0
             return status
         execution_started = time.monotonic()
@@ -322,7 +351,7 @@ def lab():
     finally:
         children.shield()
         sys.stdout.flush()
-        cleanup(compose, state, root, passed, remove_image=image is None)
+        cleanup(compose, state, root, passed, remove_image=image is None, ran_lab=not split)
     return 0
 
 
@@ -338,8 +367,8 @@ def list_cases():
     return 0
 
 
-def cleanup(compose, state, root, passed, remove_image):
-    if not passed:
+def cleanup(compose, state, root, passed, remove_image, ran_lab):
+    if not passed and ran_lab:
         with open(f"{state}/compose.log", "w") as log:
             subprocess.run([*compose, "logs", "--no-color", "--timestamps"], stdout=log,
                            stderr=subprocess.STDOUT)
