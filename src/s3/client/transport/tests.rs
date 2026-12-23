@@ -10,7 +10,7 @@ use std::{
 };
 
 /// Read a request without a body, unless the client is gone.
-fn request(connection: &mut impl Read) -> Option<String> {
+pub(super) fn request(connection: &mut impl Read) -> Option<String> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -28,18 +28,17 @@ fn connector(client: &SharedHttpClient) -> SharedHttpConnector {
     client.http_connector(&settings, &components)
 }
 
-async fn get(client: &SharedHttpClient, url: &str) -> Result<HttpResponse, ConnectorError> {
+pub(super) async fn get(
+    client: &SharedHttpClient,
+    url: &str,
+) -> Result<HttpResponse, ConnectorError> {
     let request = http::Request::get(url).body(SdkBody::empty()).unwrap();
     let request = HttpRequest::try_from(request).unwrap();
     connector(client).call(request).await
 }
 
-/// Many services offer HTTP/2 and prefer it. A request must get a connection of
-/// its own all the same, and leave it to a later one.
-#[tokio::test(flavor = "multi_thread")]
-async fn each_request_in_flight_has_a_connection_of_its_own() {
-    const REQUESTS: usize = 3;
-    const LATER: usize = 5;
+/// A service at 127.0.0.1, and a client that trusts it.
+pub(super) fn certified() -> (ServerConfig, rustls::ClientConfig) {
     let certified = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
     let certificate = certified.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into();
@@ -58,6 +57,16 @@ async fn each_request_in_flight_has_a_connection_of_its_own() {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    (config, trust)
+}
+
+/// Many services offer HTTP/2 and prefer it. A request must get a connection of
+/// its own all the same, and leave it to a later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_request_in_flight_has_a_connection_of_its_own() {
+    const REQUESTS: usize = 3;
+    const LATER: usize = 5;
+    let (config, trust) = certified();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("https://{}/bucket/object", listener.local_addr().unwrap());
@@ -158,7 +167,7 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
 async fn errors_are_told_apart() {
     // Pre-warm TLS before pausing-clock requests so `spawn_blocking` cannot
     // race with virtual time auto-advance before the TCP/TLS handshake runs.
-    let client = http_client_with_tls(crate::tls::client_config(), false);
+    let client = http_client_for(Default::default(), Some(crate::tls::client_config()), false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
 
@@ -206,7 +215,7 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
         .unwrap();
     let mut kept = Vec::new();
     for short_of_memory in [false, true] {
-        let mut connect = Connect::new(short_of_memory);
+        let mut connect = Connect::new(Default::default(), None, short_of_memory);
         let MaybeHttpsStream::Http(stream) = connect.call(uri.clone()).await.unwrap() else {
             panic!("a plain address got TLS");
         };
@@ -225,6 +234,37 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
     }
     assert_eq!(kept[1], 1 << 20);
     assert_ne!(kept[0], kept[1]);
+}
+
+/// While nothing is sent, the system asks the other end for signs of life.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn connections_ask_for_signs_of_life() {
+    use std::os::fd::AsRawFd;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let connection = Connect::new(Default::default(), None, false)
+        .call(uri.parse().unwrap())
+        .await;
+    let MaybeHttpsStream::Http(stream) = connection.unwrap() else {
+        panic!("a plain address got TLS");
+    };
+    let option = |level, name| {
+        let socket = stream.inner().as_raw_fd();
+        let (mut value, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
+        let to = std::ptr::from_mut(&mut value).cast();
+        let status = unsafe { libc::getsockopt(socket, level, name, to, &mut length) };
+        assert_eq!(status, 0);
+        value
+    };
+    assert_ne!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+    #[cfg(target_os = "linux")]
+    let after = libc::TCP_KEEPIDLE;
+    #[cfg(target_os = "macos")]
+    let after = libc::TCP_KEEPALIVE;
+    let options = [after, libc::TCP_KEEPINTVL, libc::TCP_KEEPCNT];
+    let options = options.map(|name| option(libc::IPPROTO_TCP, name));
+    assert_eq!(options, [30, 30, 30]);
 }
 
 /// Plain HTTP S3 requests must not trigger system certificate loading, while
@@ -251,7 +291,7 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
 
         assert!(!crate::tls::roots_loaded(), "TLS roots loaded before start");
         let client = http_client();
-        let _ = http_client_for(true);
+        let _ = http_client_for(Default::default(), None, true);
         assert!(
             !crate::tls::roots_loaded(),
             "creating S3 HTTP clients must not load TLS roots"
@@ -269,7 +309,7 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
             "plain HTTP requests must not load TLS roots"
         );
 
-        let mut connect = Connect::new(false);
+        let mut connect = Connect::new(Default::default(), None, false);
         let plain_uri: http::Uri = http_url.parse().unwrap();
         assert!(matches!(
             connect.call(plain_uri).await.unwrap(),
@@ -305,7 +345,7 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
             "unsupported or missing schemes must not load TLS roots"
         );
 
-        // Explicit trust (`with_trust` / `http_client_with_tls`) must never
+        // Explicit trust (`with_trust`) must never
         // load system roots.
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = rustls::RootCertStore::empty();

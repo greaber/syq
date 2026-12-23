@@ -1,8 +1,8 @@
-//! Small round-trip counts for a download with `--link-dest`. A worker looks
-//! up many files at once in the earlier snapshots, which are on its own
-//! machine, and holds the ones that match open. Then it checks all their
-//! sources again with one request, and links them. The files without a match
-//! are copied as they would be without `--link-dest`.
+//! Few requests for a copy with `--link-dest`. A worker looks up many files
+//! at once in the earlier snapshots, which are on its own machine, and holds
+//! the ones that match open. Then it checks all their sources again with one
+//! request, which for a download is one round trip, and links them. The files
+//! without a match are copied as they would be without `--link-dest`.
 //!
 //! The order for each file is that of `Worker::try_snapshot`: choose and hold
 //! a snapshot file, check the source again, then link if neither has changed.
@@ -10,6 +10,26 @@
 use super::*;
 use crate::hashing::Digest;
 use crate::transfer::publication::{source_recheck_reply, source_recheck_request};
+
+/// How many files a worker of a local copy claims at once. More requests cost
+/// little there, but on slow storage the last worker with many files would keep
+/// the others waiting for seconds.
+const LOCAL_GROUP_FILES: usize = 64;
+
+/// How often to look again after a snapshot file changed just before the link.
+/// The contents are compared then, whatever the copy goes by otherwise: that the
+/// file got or lost a name can hide another change. After that it is copied.
+pub(super) const SNAPSHOT_RETRIES: usize = 3;
+
+/// Wait while matching snapshot files are held, for a test to change them.
+#[cfg(debug_assertions)]
+pub(super) fn hold_with_snapshot_files_for_test() -> Result<()> {
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_SNAPSHOT_HELD_FILE",
+        "SYQ_TEST_SNAPSHOT_LINK_FILE",
+        "held snapshot files",
+    )
+}
 
 /// What is known of a claimed file.
 enum Probe {
@@ -34,6 +54,8 @@ struct Claimed {
     partials: bool,
     /// Snapshot files that were reserved for it and did not match after all.
     ruled_out: Vec<(u64, u64)>,
+    /// How often its snapshot file changed just before the link.
+    changes: usize,
     /// The source's hash, where a link needs equal contents.
     hash: Option<Digest>,
 }
@@ -44,12 +66,10 @@ impl Worker {
     /// replaced for its metadata, keeps the per-file path.
     pub(in crate::transfer) fn snapshot_candidate(&self, idx: usize) -> bool {
         if !self.opts.snapshots.enabled()
-            || !self.opts.src_remote
             || self.opts.dst_remote
-            || self.opts.same_host
             || self.opts.restricted_receiver
             || self.opts.dry_run
-            || !self.src.supports_request_pipelining()
+            || self.opts.src_remote && !self.src.supports_request_pipelining()
         {
             return false;
         }
@@ -93,10 +113,15 @@ impl Worker {
         } else {
             u64::MAX
         };
+        let max_files = if self.opts.same_host {
+            self.fast_batch_files.min(LOCAL_GROUP_FILES)
+        } else {
+            self.fast_batch_files
+        };
         let siblings = self.sched.take_comparison_peers(
             (idx, size),
             self.gate.active(),
-            self.fast_batch_files,
+            max_files,
             max_bytes,
             max_bytes,
             false,
@@ -105,13 +130,20 @@ impl Worker {
             .into_iter()
             .partition(|&i| self.snapshot_candidate(i));
         self.sched.return_comparison_peers(&others);
-        let mut files: Vec<_> = std::iter::once(idx)
-            .chain(siblings)
+        // The receiver opens the directory of files that follow each other once.
+        let mut files: Vec<_> = std::iter::once(idx).chain(siblings).collect();
+        {
+            let jobs = self.sched.jobs.lock().unwrap();
+            files.sort_by_cached_key(|&idx| jobs[idx].dst());
+        }
+        let mut files: Vec<_> = files
+            .into_iter()
             .map(|idx| Claimed {
                 idx,
                 probe: Probe::Lookup,
                 partials: false,
                 ruled_out: Vec::new(),
+                changes: 0,
                 hash: None,
             })
             .collect();
@@ -284,7 +316,7 @@ impl Worker {
             let mut bytes = 0usize;
             for (file, reserved) in &files {
                 let job = self.job(file.idx);
-                let mut plan = self.snapshot_plan(&job);
+                let mut plan = self.snapshot_plan(file.idx, &job);
                 plan.hash = file.hash.clone();
                 let lookup = SnapshotLookup {
                     path: job.dst(),
@@ -309,6 +341,10 @@ impl Worker {
             let replies = self.snapshot_requests(request, count)?;
             for ((file, reserved), reply) in files.drain(..count).zip(replies) {
                 file.probe = match reply {
+                    Ok(SnapshotReply::Changed) => {
+                        self.look_again(file);
+                        continue;
+                    }
                     Ok(SnapshotReply::Ready { partials }) => {
                         ready = true;
                         file.partials = partials;
@@ -342,6 +378,21 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// The snapshot file of `file` changed: look at it again, or copy the file
+    /// after a few times.
+    fn look_again(&self, file: &mut Claimed) {
+        self.sched.jobs.lock().unwrap().snapshot_changed(file.idx);
+        file.changes += 1;
+        if file.changes <= SNAPSHOT_RETRIES {
+            file.probe = Probe::Lookup;
+        } else {
+            // The lookup ended before it could tell.
+            file.partials = true;
+            self.looked_up(file.idx);
+            file.probe = Probe::Copy;
+        }
     }
 
     fn looked_up(&self, idx: usize) {
@@ -400,6 +451,10 @@ impl Worker {
             "SYQ_TEST_SNAPSHOT_CONTINUE_FILE",
             "snapshot source checks",
         )?;
+        #[cfg(debug_assertions)]
+        if files.iter().any(|file| matches!(file.probe, Probe::Ready)) {
+            hold_with_snapshot_files_for_test()?;
+        }
         let mut groups: Vec<(Vec<&mut Claimed>, Vec<WorkerJob>)> = Vec::new();
         let mut bytes = usize::MAX;
         for file in files {
@@ -449,7 +504,7 @@ impl Worker {
             for ((file, job), found) in files.into_iter().zip(jobs).zip(found) {
                 match found {
                     // Copying it finds the change again, and retries.
-                    Ok(now) if source_changed(&job.entry, now.as_ref()) => {
+                    Ok(now) if self.opts.source_changed(&job.entry, now.as_ref()) => {
                         self.looked_up(file.idx);
                         file.probe = Probe::Copy;
                     }
@@ -471,12 +526,16 @@ impl Worker {
             let replies =
                 self.snapshot_requests(Request::PublishSnapshots(links), unchanged.len())?;
             for ((file, job), reply) in unchanged.into_iter().zip(replies) {
+                if matches!(reply, Ok(SnapshotReply::Changed)) {
+                    self.look_again(file);
+                    continue;
+                }
                 match reply.and_then(|reply| self.snapshot_linked(file.idx, &job, reply)) {
                     Ok(true) => {
                         file.probe = Probe::Settled;
                         self.complete_link(job)?;
                     }
-                    // Never choose what took its place.
+                    // It cannot be linked here.
                     Ok(false) => {
                         self.looked_up(file.idx);
                         file.probe = Probe::Copy;

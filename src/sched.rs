@@ -95,6 +95,8 @@ pub trait ScannedFile {
     fn mtime(&self) -> (i64, u32);
     /// Device, inode and change time.
     fn identity(&self) -> (u64, u64, i64, u32);
+    /// How many names it has.
+    fn nlink(&self) -> u64;
     /// A symlink's target.
     fn link(&self) -> Option<&[u8]>;
     /// A device's number.
@@ -124,6 +126,9 @@ impl ScannedFile for Entry {
     }
     fn identity(&self) -> (u64, u64, i64, u32) {
         (self.dev, self.ino, self.ctime, self.ctime_nsec)
+    }
+    fn nlink(&self) -> u64 {
+        self.nlink
     }
     fn link(&self) -> Option<&[u8]> {
         self.link.as_deref()
@@ -160,6 +165,9 @@ impl ScannedFile for SourceFile {
     }
     fn identity(&self) -> (u64, u64, i64, u32) {
         (self.dev, self.ino, self.ctime, self.ctime_nsec)
+    }
+    fn nlink(&self) -> u64 {
+        self.nlink
     }
     // A regular file has neither.
     fn link(&self) -> Option<&[u8]> {
@@ -252,6 +260,9 @@ impl ScannedFile for Destination {
     }
     fn identity(&self) -> (u64, u64, i64, u32) {
         self.file.identity()
+    }
+    fn nlink(&self) -> u64 {
+        self.file.nlink
     }
     fn link(&self) -> Option<&[u8]> {
         self.other.as_ref().and_then(|other| other.0.as_deref())
@@ -466,6 +477,9 @@ pub struct Jobs {
     /// One bit for each job that has no snapshot file to link
     /// (`looked_up_snapshot`).
     snapshots_looked_up: Vec<u64>,
+    /// One bit for each job whose snapshot file changed before its link
+    /// (`snapshot_changed`).
+    snapshots_changed: Vec<u64>,
 }
 
 /// Set the bit for job `idx`, and return whether it was clear.
@@ -600,6 +614,16 @@ impl Jobs {
 
     pub fn has_looked_up_snapshot(&self, idx: usize) -> bool {
         is_marked(&self.snapshots_looked_up, idx)
+    }
+
+    /// The snapshot file held for job `idx` changed before it was linked.
+    /// Whichever worker looks again compares the contents then.
+    pub fn snapshot_changed(&mut self, idx: usize) {
+        mark(&mut self.snapshots_changed, idx);
+    }
+
+    pub fn has_changed_snapshot(&self, idx: usize) -> bool {
+        is_marked(&self.snapshots_changed, idx)
     }
 
     pub fn is_empty(&self) -> bool {

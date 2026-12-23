@@ -1034,6 +1034,45 @@ fn operator_resolver_follows_only_components_requested_by_the_caller() {
     assert_eq!(hops[0].target, b"real");
 }
 
+/// The link that a path names is told apart from those on the way to it, and
+/// from those that it leads to.
+#[test]
+fn operator_resolver_tells_which_named_link_it_followed() {
+    let tree = TestDir::new("operator-followed");
+    fs::create_dir_all(tree.path().join("real/directory")).unwrap();
+    fs::write(tree.path().join("real/file"), b"file").unwrap();
+    for (target, link) in [
+        ("real", "container"),
+        ("file", "real/second"),
+        ("second", "real/first"),
+        ("directory", "real/to-directory"),
+    ] {
+        symlink(target, tree.path().join(link)).unwrap();
+    }
+    let base = File::open(tree.path()).unwrap();
+    let resolver =
+        OperatorResolver::beneath(&base, true, OperatorSymlinkPolicy::FollowAll).unwrap();
+    for (path, follow_symlink, link) in [
+        ("container/first", true, Some("real/first")),
+        ("container/to-directory", true, Some("real/to-directory")),
+        ("container", true, Some("container")),
+        ("container/file", true, None),
+        ("container/directory", true, None),
+        ("container/first", false, None),
+    ] {
+        let last = OperatorFinalComponent::Entry { follow_symlink };
+        let pinned = resolver
+            .resolve(path.as_bytes(), last, false, &mut Vec::new())
+            .unwrap();
+        let followed = pinned.followed_link().map(|link| (link.dev, link.ino));
+        let expected = link.map(|link| {
+            let link = fs::symlink_metadata(tree.path().join(link)).unwrap();
+            (link.dev(), link.ino())
+        });
+        assert_eq!(followed, expected, "{path}");
+    }
+}
+
 #[test]
 fn operator_resolver_reports_the_missing_suffix_from_a_retained_parent() {
     let tree = TestDir::new("operator-missing");
@@ -3482,6 +3521,45 @@ fn hardlink_publication_removes_a_temporary_that_names_another_file() {
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, ["existing", "source"], "{condition:?}");
+    }
+}
+
+/// What the filesystem gives a new file can depend on the permissions it is
+/// created with, as an NFSv4 access list does. Nothing is left of the file.
+#[test]
+fn a_probe_is_created_with_the_permissions_asked_for() {
+    let tree = TestDir::new("probe-mode");
+    let directory = File::open(tree.path()).unwrap();
+    for mode in [0o600, 0o700, 0o400] {
+        let seen = with_new_file(&directory, mode, |file| file.metadata().unwrap().mode());
+        assert_eq!(seen.unwrap() & 0o7777, mode);
+    }
+    assert_eq!(fs::read_dir(tree.path()).unwrap().count(), 0);
+}
+
+/// On Linux a name that is not there is linked at once, whatever the
+/// condition allows it to replace.
+#[cfg(target_os = "linux")]
+#[test]
+fn hardlink_publication_makes_no_temporary_for_a_new_name() {
+    let tree = TestDir::new("hardlink-new-name");
+    let root = Root::open(tree.path()).unwrap();
+    fs::write(tree.path().join("source"), b"payload").unwrap();
+    let source = relative(b"source");
+    let original = root.metadata(&source).unwrap();
+    let identity = (original.dev, original.ino);
+    for condition in [crate::TargetCondition::Any, crate::TargetCondition::Absent] {
+        let target = relative(b"new");
+        let _hook = install_publication_test_hook(
+            root.identity(),
+            &target,
+            PublicationTestPoint::AfterHardlinkTemporary,
+            || panic!("a temporary was made"),
+        );
+        root.publish_hardlink(&source, &target, identity, condition)
+            .unwrap();
+        assert_eq!(root.metadata(&target).unwrap().ino, original.ino);
+        fs::remove_file(tree.path().join("new")).unwrap();
     }
 }
 

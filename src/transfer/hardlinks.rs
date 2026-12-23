@@ -1,5 +1,10 @@
 use super::*;
 
+/// The most links in one request, and the most whose sources are asked about in
+/// one. Several requests are on their way at once (`requests_in_flight`), so
+/// that many links take few round trips.
+const LINKS_IN_REQUEST: usize = 4096;
+
 /// Only multiply linked source inodes consume group state. All selections in
 /// one copy use the same source endpoint; device/inode are scoped to that host.
 #[derive(Default)]
@@ -123,6 +128,24 @@ impl Linked {
         }
     }
 
+    /// About how much a reply about one of its names carries, with any ACLs
+    /// and extended attributes copied.
+    fn reply_size(&self) -> usize {
+        let metadata = match self {
+            Self::Job(job) => job.entry.inode_metadata.as_ref(),
+            Self::Kept(kept) => kept.leaf.e.inode_metadata.as_ref(),
+        };
+        Entry::FIXED_SIZE + metadata.map_or(0, |metadata| metadata.size_hint())
+    }
+
+    /// Its source's device, inode and change time.
+    fn source_identity(&self) -> (u64, u64, i64, u32) {
+        match self {
+            Self::Job(job) => job.entry.identity(),
+            Self::Kept(kept) => kept.leaf.e.identity(),
+        }
+    }
+
     /// Whether `current` is the source file the scan found (`same_source`).
     fn same_source(&self, current: Option<&Entry>) -> bool {
         match self {
@@ -149,6 +172,17 @@ struct ReadyGroup {
     representative: Linked,
     published: Option<(u64, u64)>,
     followers: Vec<Follower>,
+}
+
+/// A name and the group with the file it is to be linked to.
+type Link<'a> = (&'a ReadyGroup, &'a Follower);
+
+/// Whether the next link of a batch is to another file than `last`, whose
+/// source is asked about once for the links that follow each other.
+fn is_next_group<'a>(last: &mut Option<&'a ReadyGroup>, group: &'a ReadyGroup) -> bool {
+    !last
+        .replace(group)
+        .is_some_and(|last| std::ptr::eq(last, group))
 }
 
 /// Hardlink copies already buffer the source scan before destination changes.
@@ -604,9 +638,7 @@ impl Planner<'_> {
         // Up to four requests await their replies, as for the links. Each
         // part's operations are built when its turn to be sent comes, so
         // that only the parts in flight hold their metadata.
-        let unanswered = self.dst.reply_queue().map_or(1, |replies| {
-            replies.min(super::directory_stream::REQUESTS_IN_FLIGHT)
-        });
+        let unanswered = requests_in_flight(&*self.dst);
         self.withdraw_early_lookups();
         // The files to replace are queued together.
         let _burst = self.sched.file_burst();
@@ -742,31 +774,65 @@ impl Planner<'_> {
             .collect();
         // The files to copy again are queued together.
         let _burst = self.sched.file_burst();
-        for groups in self.hardlinks.kept_parts(&kept, 4096, true) {
-            self.recheck_representatives(source, groups)?;
+        let mut parts = self.hardlinks.kept_parts(&kept, 4096, true).into_iter();
+        let unanswered = requests_in_flight(source);
+        let mut asked = std::collections::VecDeque::new();
+        loop {
+            while asked.len() < unanswered {
+                let Some(groups) = parts.next() else {
+                    break;
+                };
+                let request = self.representative_sources(groups);
+                #[cfg(debug_assertions)]
+                record_question("recheck", &request, asked.len());
+                asked.push_back((source.send_pending(request)?, groups));
+            }
+            let Some((reply, groups)) = asked.pop_front() else {
+                return Ok(());
+            };
+            let current = source.take_reply(reply).and_then(stat_reply);
+            self.settle_representatives(source, groups, current)?;
         }
-        Ok(())
     }
 
-    /// `recheck_kept_representatives` for `groups`, in one request. If it
-    /// fails for one of them, as for a named source that vanished, each
-    /// half is asked again, so that only that one fails.
-    fn recheck_representatives(&mut self, source: &mut dyn Conn, groups: &[usize]) -> Result<()> {
-        let (paths, references): (Vec<_>, Vec<_>) = groups
+    /// The request for what the sources of the kept `groups` are now.
+    fn representative_sources(&self, groups: &[usize]) -> Request {
+        let (paths, sources): (Vec<_>, Vec<_>) = groups
             .iter()
             .map(|&group| {
                 let leaf = self.hardlinks.kept_leaf(group);
                 (leaf.src.clone(), leaf.source.clone())
             })
             .unzip();
-        let current = match stat_many_registered(source, paths, Some(references), false) {
+        Request::StatMany {
+            paths,
+            sources: Some(sources),
+            follow: false,
+        }
+    }
+
+    /// `recheck_kept_representatives` for `groups`, whose sources were found
+    /// as `current`. If the request failed for one of them, as for a named
+    /// source that vanished, each half is asked again, so that only that one
+    /// fails.
+    fn settle_representatives(
+        &mut self,
+        source: &mut dyn Conn,
+        groups: &[usize],
+        current: Result<Vec<Option<Entry>>>,
+    ) -> Result<()> {
+        let current = match current {
             Ok(current) if current.len() == groups.len() => current,
             Ok(_) => bail!("source returned an incomplete stat batch"),
             Err(error) if source.is_dead() => return Err(error),
             Err(_) if groups.len() > 1 => {
                 let (first, second) = groups.split_at(groups.len() / 2);
-                self.recheck_representatives(source, first)?;
-                return self.recheck_representatives(source, second);
+                for half in [first, second] {
+                    let request = self.representative_sources(half);
+                    let current = source.call(request).and_then(stat_reply);
+                    self.settle_representatives(source, half, current)?;
+                }
+                return Ok(());
             }
             Err(error) => {
                 self.representative_source_failed(groups[0], &format!("{error:#}"), "unknown");
@@ -774,7 +840,8 @@ impl Planner<'_> {
             }
         };
         for (&group, now) in groups.iter().zip(current) {
-            if !source_changed(&self.hardlinks.kept_leaf(group).e, now.as_ref()) {
+            let kept = &self.hardlinks.kept_leaf(group).e;
+            if !self.opts.source_changed(kept, now.as_ref()) {
                 continue;
             }
             let kept = self.hardlinks.groups[group].kept.as_ref().unwrap();
@@ -911,6 +978,28 @@ impl Planner<'_> {
                 followers: group.followers,
             });
         }
+        if self.opts.dry_run {
+            for group in &ready {
+                for follower in &group.followers {
+                    if self.check_hardlink_contents(source, follower)? {
+                        let representative = group.representative.dst();
+                        self.preview_hardlink(follower, &representative, group.published);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Most names of a file that was copied before lead to it already.
+        for group in &mut ready {
+            let names = group.followers.len();
+            let published = group.published;
+            group
+                .followers
+                .retain(|follower| !self.is_linked(follower, published));
+            let linked = (names - group.followers.len()) as u64;
+            self.progress.linked_matches.fetch_add(linked, Relaxed);
+            self.progress.files_unchanged.fetch_add(linked, Relaxed);
+        }
         let mut links = ready
             .iter()
             .flat_map(|group| group.followers.iter().map(move |f| (group, f)))
@@ -918,15 +1007,15 @@ impl Planner<'_> {
         // The receiver runs a connection's requests in the order sent, and
         // each link names a follower no other request names, so several link
         // requests can await their replies, as final directory metadata does
-        // (`apply_deferred`). Checking a follower's contents first asks the
-        // destination itself, so those copies wait for each reply.
-        let unanswered = if self.opts.protects_existing_contents() {
-            1
+        // (`apply_deferred`), and so can the questions about their sources.
+        // Checking a follower's contents first asks both sides itself, so
+        // those copies wait for each reply.
+        let (questions, unanswered) = if self.opts.protects_existing_contents() {
+            (1, 1)
         } else {
-            self.dst.reply_queue().map_or(1, |replies| {
-                replies.min(super::directory_stream::REQUESTS_IN_FLIGHT)
-            })
+            (requests_in_flight(source), requests_in_flight(&*self.dst))
         };
+        let mut asked = std::collections::VecDeque::new();
         let mut prepared = std::collections::VecDeque::new();
         let mut in_flight = std::collections::VecDeque::new();
         let mut root_checked = false;
@@ -935,35 +1024,7 @@ impl Planner<'_> {
         // link.
         let mut failure = None;
         loop {
-            while failure.is_none() && in_flight.len() < unanswered {
-                if prepared.is_empty() {
-                    let mut batch = Vec::new();
-                    let mut bytes = 0usize;
-                    while let Some((group, follower)) = links.peek() {
-                        let size = group
-                            .representative
-                            .dst()
-                            .len()
-                            .saturating_add(follower.dst.len())
-                            .saturating_add(64);
-                        if !batch.is_empty()
-                            && (batch.len() >= 256
-                                || bytes.saturating_add(size) > SOURCE_BATCH_PATH_BYTES)
-                        {
-                            break;
-                        }
-                        bytes = bytes.saturating_add(size);
-                        batch.push(links.next().unwrap());
-                    }
-                    if batch.is_empty() {
-                        break;
-                    }
-                    match self.prepare_link_batch(source, &batch) {
-                        Ok(requests) => prepared.extend(requests),
-                        Err(error) => failure = Some(error),
-                    }
-                    continue;
-                }
+            while failure.is_none() && in_flight.len() < unanswered && !prepared.is_empty() {
                 // The destination root is checked once, before the first
                 // link, as before the final directory metadata.
                 if !root_checked {
@@ -986,6 +1047,28 @@ impl Planner<'_> {
                     Err(error) => failure = Some(error),
                 }
             }
+            while failure.is_none() && asked.len() < questions && links.peek().is_some() {
+                let (request, batch) = ask_about_links(&mut links);
+                #[cfg(debug_assertions)]
+                record_question("sources", &request, asked.len());
+                match source.send_pending(request) {
+                    Ok(reply) => asked.push_back((reply, batch)),
+                    Err(error) => failure = Some(error),
+                }
+            }
+            if failure.is_some() {
+                // The source may not answer any more, and is not needed.
+                asked.clear();
+            } else if prepared.is_empty() && in_flight.len() < unanswered {
+                if let Some((reply, batch)) = asked.pop_front() {
+                    let found = source.take_reply(reply).and_then(stat_reply);
+                    match found.and_then(|found| self.links_to_make(source, &batch, found)) {
+                        Ok(requests) => prepared.extend(requests),
+                        Err(error) => failure = Some(error),
+                    }
+                    continue;
+                }
+            }
             let Some((reply, batch)) = in_flight.pop_front() else {
                 break;
             };
@@ -1000,6 +1083,17 @@ impl Planner<'_> {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Whether `follower` is a name of the file `published` already, as the
+    /// lookup of the destination found it. Like any unchanged file, it is
+    /// left alone then. A move, which removes the sources afterwards, still
+    /// looks at each once more.
+    fn is_linked(&self, follower: &Follower, published: Option<(u64, u64)>) -> bool {
+        published.is_some_and(|(device, _)| self.numbered_device == Some(device))
+            && follower.destination == published
+            && !follower.compare_before_link
+            && !self.opts.moving
     }
 
     fn check_hardlink_contents(
@@ -1037,45 +1131,35 @@ impl Planner<'_> {
         Ok(same)
     }
 
-    /// The link requests for `links`, after checking each follower's
-    /// source is still the representative's: each request with the links
-    /// it makes. A preview reports them instead.
+    /// The requests for `links`, each with the links it makes, after checking
+    /// that each follower's source is still the representative's: `found` is
+    /// what `ask_about_links` asked for.
     #[allow(clippy::type_complexity)]
-    fn prepare_link_batch<'a>(
+    fn links_to_make<'a>(
         &mut self,
         source: &mut dyn Conn,
-        links: &[(&'a ReadyGroup, &'a Follower)],
-    ) -> Result<Vec<(Vec<Op>, Vec<(&'a ReadyGroup, &'a Follower)>)>> {
-        let current = if self.opts.dry_run {
-            Vec::new()
-        } else {
-            let paths = links
-                .iter()
-                .flat_map(|(g, f)| [g.representative.src(), f.src.clone()])
-                .collect();
-            let references = links
-                .iter()
-                .flat_map(|(g, f)| [g.representative.source(), f.source.clone()])
-                .collect();
-            stat_many_registered(source, paths, Some(references), false)?
+        links: &[Link<'a>],
+        found: Vec<Option<Entry>>,
+    ) -> Result<Vec<(Vec<Op>, Vec<Link<'a>>)>> {
+        let mut found = found.into_iter();
+        let mut next = || {
+            found
+                .next()
+                .context("source returned an incomplete stat batch")
         };
         let mut operations = Vec::new();
         let mut pending = Vec::new();
-        for (index, &(group, follower)) in links.iter().enumerate() {
+        let (mut last, mut unchanged) = (None, false);
+        for &(group, follower) in links {
+            if is_next_group(&mut last, group) {
+                unchanged = group.representative.same_source(next()?.as_ref());
+            }
+            let current = next()?;
+            let same = unchanged && group.representative.same_source(current.as_ref());
             if !self.check_hardlink_contents(source, follower)? {
                 continue;
             }
-            if self.opts.dry_run {
-                self.preview_hardlink(follower, &group.representative.dst(), group.published);
-                continue;
-            }
-            if !group
-                .representative
-                .same_source(current[2 * index].as_ref())
-                || !group
-                    .representative
-                    .same_source(current[2 * index + 1].as_ref())
-            {
+            if !same {
                 self.hardlink_failure(
                     follower,
                     anyhow::anyhow!("source hardlink group changed during the copy"),
@@ -1121,6 +1205,11 @@ impl Planner<'_> {
     ) -> Result<()> {
         let errors = self.applied(response, links.len())?;
         for (&(group, follower), error) in links.iter().zip(errors) {
+            if error.is_none() {
+                // Its source was just the representative's (`same_source`).
+                let source = group.representative.source_identity();
+                super::source_removal::moved_file(self.progress, &follower.src, source);
+            }
             if self.kept_by_policy(&follower.dst, follower.condition, error.as_ref()) {
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 if !self.opts.quiet {
@@ -1251,6 +1340,70 @@ impl Planner<'_> {
             );
         }
     }
+}
+
+/// Tests count the names a request asks the source about, and the requests
+/// still unanswered when it is sent.
+#[cfg(debug_assertions)]
+fn record_question(what: &str, request: &Request, unanswered: usize) {
+    if let Request::StatMany { paths, .. } = request {
+        let _ = crate::fsops::record_test_event(
+            "SYQ_TEST_HARDLINK_EVENTS",
+            format_args!("{what} {} {unanswered}", paths.len()),
+        );
+    }
+}
+
+/// How many requests can await their replies on `conn`.
+fn requests_in_flight(conn: &dyn Conn) -> usize {
+    let most = super::directory_stream::REQUESTS_IN_FLIGHT;
+    conn.reply_queue().map_or(1, |replies| replies.min(most))
+}
+
+/// Take the next links, and ask what their sources are now: that of each
+/// representative, followed by those of the names to be linked to it.
+fn ask_about_links<'a>(
+    links: &mut std::iter::Peekable<impl Iterator<Item = Link<'a>>>,
+) -> (Request, Vec<Link<'a>>) {
+    let (mut paths, mut sources, mut batch) = (Vec::new(), Vec::new(), Vec::new());
+    // About what the question and its reply hold, and at most what the reply to
+    // the links does (`metadata_requests`), so that those fit one request.
+    let (mut asked, mut made, mut linked_to) = (0usize, 0usize, 0usize);
+    let mut last = None;
+    while let Some(&(group, follower)) = links.peek() {
+        let mut names = Vec::with_capacity(2);
+        if is_next_group(&mut last, group) {
+            names.push((group.representative.src(), group.representative.source()));
+            linked_to = crate::proto::failed_path_hint(&group.representative.dst());
+        }
+        names.push((follower.src.clone(), follower.source.clone()));
+        for (path, source) in &names {
+            asked = asked
+                .saturating_add(source_request_bytes(path, Some(source)))
+                .saturating_add(group.representative.reply_size());
+        }
+        made = made
+            .saturating_add(linked_to)
+            .saturating_add(crate::proto::failed_path_hint(&follower.dst));
+        let full = batch.len() >= LINKS_IN_REQUEST
+            || asked > SOURCE_BATCH_PATH_BYTES
+            || made > crate::proto::METADATA_REPLY_BYTES;
+        if full && !batch.is_empty() {
+            break;
+        }
+        for (path, source) in names {
+            paths.push(path);
+            sources.push(source);
+        }
+        batch.push((group, follower));
+        links.next();
+    }
+    let request = Request::StatMany {
+        paths,
+        sources: Some(sources),
+        follow: false,
+    };
+    (request, batch)
 }
 
 fn same_source(current: Option<&Entry>, expected: &impl ScannedFile) -> bool {

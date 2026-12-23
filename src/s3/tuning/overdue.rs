@@ -586,10 +586,17 @@ impl Permit {
     {
         loop {
             let attempt = self.attempt(true, length, 0);
+            let budget = &self.turn.budget;
+            let sent = budget.sends(false);
+            let sending = async {
+                let result = send(attempt.report()).await;
+                budget.answers(sent, matches!(result, Ok(Ok(_))));
+                result
+            };
             tokio::select! {
                 // An answer that is there comes first.
                 biased;
-                result = send(attempt.report()) => match result {
+                result = sending => match result {
                     // The connection was first to find that it is overdue.
                     Ok(Err(error)) if attempt.is_cut() && error.raw_response().is_none() => {}
                     Ok(Ok(_)) => {
