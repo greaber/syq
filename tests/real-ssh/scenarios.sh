@@ -321,8 +321,8 @@ receive_unattended() {
 }
 
 # continue_after_receiving
-# Unless this lab did so before: what the cases about receiving leave for every
-# case after them. They end with receiving and persistence off, except that the
+# Unless this lab did so before: what the cases about receiving, completion and
+# small pushes leave for every case after them. They end with receiving and persistence off, except that the
 # profile with one session per connection skips the ones that turn those off,
 # so there every later case runs with connections kept open.
 continue_after_receiving() {
