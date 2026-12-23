@@ -3242,6 +3242,8 @@ impl RemoteSpec {
         mut login: Command,
         redirect: impl Fn(&mut Command),
     ) -> Result<std::process::Child> {
+        // The command before may have succeeded while a signal was ending syq.
+        crate::process::termination::wait_if_terminating();
         let offered = self.offer_connection(connection, &login, None);
         let ending = crate::process::termination::is_terminating;
         self.connections
