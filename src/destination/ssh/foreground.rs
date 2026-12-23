@@ -216,6 +216,7 @@ pub(super) struct Login<'a> {
     pub(super) joins: Option<&'a Path>,
     /// Whether it may leave its master running.
     pub(super) leaves_master: bool,
+    pub(super) output: fn() -> Stdio,
 }
 
 /// Run `command`, which logs in, over a connection that syq makes if it can
@@ -301,6 +302,7 @@ fn run_session(
     let connections = crate::ssh_connect::Connections::default();
     let directory = login.as_ref().and_then(|_| offer_directory().ok());
     let offered = login
+        .as_ref()
         .zip(directory.as_ref())
         .and_then(|(login, directory)| {
             let directory = Some(directory.path());
@@ -319,8 +321,12 @@ fn run_session(
         return Ok(128 + signal);
     }
     let connects = offered.is_some();
+    let output = login.map(|login| login.output);
     let mut child = connections
         .start(offered, command, &ended, |command| {
+            if let Some(output) = output {
+                command.stdout(output());
+            }
             // OpenSSH passes these descriptors to its persistent master. Keep a
             // redirected caller's stderr private so an interrupted mux session
             // cannot hold an outer SSH command or pipeline open. Terminal

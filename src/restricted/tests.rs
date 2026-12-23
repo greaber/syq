@@ -2514,8 +2514,8 @@ fn a_destination_in_the_home_resolves_from_where_the_home_is() {
     );
 }
 
-/// syq's questions about ssh's configuration end up in the trace as well, but
-/// they are not why the login failed.
+/// What syq's questions about ssh's configuration and an ssh without a
+/// connection write to the trace is not why the login failed.
 #[cfg(debug_assertions)]
 #[test]
 fn a_management_login_gets_its_connection_from_syq_or_starts_again() {
@@ -2551,7 +2551,11 @@ connecttimeout none'
     exit
 fi
 echo "${offered:-no}" >> "$SYQ_TEST_LOGINS"
-[ "$offered" ] || echo 'ssh: the fixture is no server' >> "$trace"
+if [ "$offered" ]; then
+    echo 'no connection' >> "$trace"
+    exit "${SYQ_TEST_STATUS:-255}"
+fi
+echo 'ssh: the fixture is no server' >> "$trace"
 exit 255
 "#,
         0o700,
@@ -2573,6 +2577,12 @@ exit 255
     assert!(error.contains("(ssh: the fixture is no server)"), "{error}");
     let logins = fs::read_to_string(root.join("logins")).unwrap();
     assert_eq!(logins, "yes\nno\n");
+
+    // With another status than ssh's own, it does not start again.
+    std::env::set_var("SYQ_TEST_STATUS", "1");
+    let error = revoke_over_route(&target, EnrollmentRoute::Configured, id, &request).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("(no connection)"), "{error}");
 }
 
 #[test]

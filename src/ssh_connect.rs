@@ -147,6 +147,30 @@ impl Connections {
         offered
     }
 
+    /// As `offer`, for a login that has arguments of its own, so that it can
+    /// share no route. It does not wait for the others to find theirs.
+    pub(crate) fn offer_separately(
+        &self,
+        login: &Command,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(Command, Option<Offer>)> {
+        let directory = {
+            let mut known = self.known();
+            if known.left_to_ssh {
+                return None;
+            }
+            known.offered += 1;
+            let name = known.offered.to_string();
+            known.own_directory()?.join(name)
+        };
+        std::fs::create_dir(&directory).ok()?;
+        let offered = Self::default().offer(login, &[], Some(&directory), cancelled);
+        if offered.is_none() {
+            self.leave_to_ssh();
+        }
+        offered
+    }
+
     /// ssh connects by itself from now on.
     pub(crate) fn leave_to_ssh(&self) {
         self.known().left_to_ssh = true;
@@ -338,6 +362,13 @@ impl Connections {
 }
 
 impl Known {
+    fn own_directory(&mut self) -> Option<&Path> {
+        if self.directory.is_none() {
+            self.directory = crate::conn::private_ssh_directory(&std::env::temp_dir()).ok();
+        }
+        self.directory.as_ref().map(|own| own.path())
+    }
+
     /// The route for `login`, and a path for the socket to fetch it from. Only
     /// None inside if ssh has to ask about the host's key. The answer may save
     /// that for the next login.
@@ -351,12 +382,10 @@ impl Known {
         if self.left_to_ssh {
             return None;
         }
-        if directory.is_none() && self.directory.is_none() {
-            self.directory = crate::conn::private_ssh_directory(&std::env::temp_dir()).ok();
-        }
-        let directory = directory
-            .or(self.directory.as_ref().map(|own| own.path()))?
-            .to_owned();
+        let directory = match directory {
+            Some(directory) => directory.to_owned(),
+            None => self.own_directory()?.to_owned(),
+        };
         let direct = self.direct(login, &directory, program, cancelled)?;
         if direct.route.addresses.is_empty() && direct.route.look_up(cancelled).is_none() {
             return direct.route.key_name.is_some().then_some(None);

@@ -41,6 +41,7 @@ connecttimeout none''')
 if arguments[0] == '-V' or '-O' in arguments:
     sys.exit()
 log = open(os.environ['FAKE_RSH_LOG'], 'a')
+receives = ['to receive'] if '-R' in arguments else []
 if commands:
     assert arguments[:3] == ['-o', 'ProxyUseFdpass=yes', '-o'], arguments
     if 'FAKE_NO_FETCH' in os.environ:
@@ -61,11 +62,10 @@ if commands:
     assert helper.wait() == 0
     connection = socket.socket(fileno=descriptors[0])
     nodelay = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
-    print('syq connected to', connection.getpeername()[1], 'nodelay', nodelay, file=log, flush=True)
+    print('syq connected to', connection.getpeername()[1], 'nodelay', nodelay, *receives, file=log, flush=True)
 else:
     print('ssh connects', file=log, flush=True)
 if '-R' in arguments:
-    print('is the receiving connection', file=log, flush=True)
     os.write(1, b'\0\0\0\7"Ready"')
     signal.pause()
 os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
@@ -350,12 +350,8 @@ fn a_receiving_connection_is_such_a_connection() {
         env!("CARGO_BIN_EXE_syq"),
     ]);
     let log = logged(&t);
-    let receiving = log
-        .iter()
-        .position(|line| line == "is the receiving connection")
-        .unwrap();
-    let fast = format!("syq connected to {port} nodelay True");
-    assert_eq!(log[receiving - 1], fast, "{log:?}");
+    let receiving = format!("syq connected to {port} nodelay True to receive");
+    assert!(log.contains(&receiving), "{log:?}");
 }
 
 #[cfg(target_os = "linux")]

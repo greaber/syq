@@ -491,7 +491,7 @@ struct ManagementSession {
     stdout: std::io::BufReader<std::process::ChildStdout>,
     input: std::process::ChildStdin,
     trace_path: PathBuf,
-    _temporary: tempfile::TempDir,
+    _temporary: crate::private_broker::SignalCleanedDir,
     greeting: Greeting,
 }
 
@@ -517,7 +517,7 @@ fn open_session(
     id: EnrollmentId,
     action: ManagementAction,
 ) -> Result<ManagementSession> {
-    let temporary = crate::private_broker::private_temp_dir("syq-enroll-")?;
+    let temporary = crate::private_broker::SignalCleanedDir::new("syq-enroll-")?;
     let trace_path = temporary.path().join("ssh.log");
     let stage = stage_name(id)?;
     let remote = in_sh(&install_remote_command(&stage, action));
@@ -540,8 +540,6 @@ fn open_session(
     let directory = Some(temporary.path());
     let ending = crate::process::termination::is_terminating;
     let offered = connections.offer(&command, &[], directory, &ending);
-    // The questions about its configuration wrote there as well.
-    let _ = fs::remove_file(&trace_path);
     // In this process's group, the login gets this process's signals and
     // terminal and never needs the terminal handed over. A batch login
     // stays here so that the receiving service ends it with its setup
@@ -552,6 +550,9 @@ fn open_session(
     // authenticated.
     let mut group = connections
         .start(offered, &mut command, &ending, |command| {
+            // The questions about its configuration wrote there as well, and
+            // so did an ssh before this one.
+            let _ = fs::remove_file(&trace_path);
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

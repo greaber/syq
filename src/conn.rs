@@ -3670,7 +3670,7 @@ impl RemoteSpec {
             .and_then(|receiver| receiver.approving.as_ref());
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         let offered = if independent_approved {
-            self.connections.offer(&cmd, &[], None, &cancelled)
+            self.connections.offer_separately(&cmd, &cancelled)
         } else if self.local_process || answer_by.is_some() {
             None
         } else {

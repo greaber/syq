@@ -514,12 +514,11 @@ fn ensure(domain: &Domain, provider: &Provider) -> Result<Record> {
     for option in MASTER_OPTIONS {
         master.args(["-o", *option]);
     }
-    master
-        .args(endpoint_arguments(owner.record.endpoint()?))
-        .stdout(Stdio::null());
+    master.args(endpoint_arguments(owner.record.endpoint()?));
     let login = foreground::Login {
         joins: None,
         leaves_master: true,
+        output: Stdio::null,
     };
     anyhow::ensure!(
         foreground::run_login(&mut master, login, cancelled)? == 0,
