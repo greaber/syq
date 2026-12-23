@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 /// `answers` says otherwise. The remote command runs here.
 const SSH: &str = r#"#!/usr/bin/env python3
 import os, signal, socket, struct, subprocess, sys, time
+# As OpenSSH does.
+os.closerange(3, 256)
 arguments = sys.argv[1:]
 options, words, control = {}, [], None
 rest = iter(arguments)
@@ -183,6 +185,8 @@ stricthostkeychecking accept-new",
             .env("SYQ_NO_UPDATE_CHECK", "1")
             .env("SYQ_TEST_SSH_SCRIPT", "1")
             .env("SYQ_TEST_KEPT_LOGIN_SECONDS", "60")
+            // Most of these tests are about the login alone.
+            .env("SYQ_TEST_NO_KEPT_SESSION", "1")
             .env_remove("SSH_AUTH_SOCK")
             .env_remove("DISPLAY")
             .current_dir(self.t.path(""));
@@ -256,6 +260,378 @@ fn commands_in_a_loop_share_one_login() {
         assert!(logins.ends_with(&left[0]), "{left:?}");
         assert_eq!(fs::read_dir(logins).unwrap().count(), 1);
     }
+}
+
+/// How many sessions the ssh here has opened, and how many commands used one
+/// that was open.
+fn sessions(server: &Server) -> (usize, usize) {
+    let count = |log: &str, line: &str| {
+        let log = fs::read_to_string(server.t.path(log)).unwrap_or_default();
+        log.lines().filter(|found| found.trim() == line).count()
+    };
+    (count("ssh.log", "joins"), count("sessions", "used"))
+}
+
+/// The next command finds the remote syq running. It does not wait for one to
+/// start, and the one after it finds another.
+#[cfg(debug_assertions)]
+#[test]
+fn a_session_waits_for_the_next_command() {
+    let server = Server::new();
+    copy_keeping_sessions(&server, "first", "60", &[]);
+    let mut opened = 0;
+    for turn in 1..4 {
+        opened = wait_for_more_sessions(&server, opened);
+        copy_keeping_sessions(&server, &format!("copy{turn}"), "60", &[]);
+        assert_eq!(sessions(&server).1, turn);
+    }
+    // This one begins in another way, so it opens its own.
+    wait_for_more_sessions(&server, opened);
+    copy_keeping_sessions(&server, "uncompressed", "60", &["--no-compress"]);
+    assert_eq!(sessions(&server).1, 3);
+    let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+    assert_eq!(log.matches("logs in").count(), 1, "{log}");
+}
+
+/// The hello goes along with the command that starts a helper which syq has
+/// installed.
+#[cfg(debug_assertions)]
+#[test]
+fn an_installed_helper_waits_for_the_next_command() {
+    let server = Server::new();
+    let copy = |name: &str| {
+        let mut command = keeping_sessions(&server, name, "60", &["--syq-path", ""]);
+        let output = command.capture_output().unwrap();
+        assert_output_ok(&output);
+    };
+    copy("first");
+    // Installing it takes sessions as well.
+    wait_for("a session that waited", Duration::from_secs(30), || {
+        copy("next");
+        sessions(&server).1 > 0
+    });
+}
+
+/// A copy of more files has workers with sessions of their own, for which the
+/// server may have no room beside those that wait.
+#[cfg(debug_assertions)]
+#[test]
+fn sessions_that_wait_make_room_for_a_command_that_needs_several() {
+    let server = Server::new();
+    for i in 0..400 {
+        write(&server.t.path(&format!("many/{i}")), &prng(3000, i));
+    }
+    copy_keeping_sessions(&server, "first", "60", &[]);
+    wait_for_more_sessions(&server, 0);
+    let mut command = server.syq(&["cp", "--no-tcp", "--srcs-in"]);
+    let output = command
+        .arg(server.t.path("many"))
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .args(["--to", "server", "--into"])
+        .arg(server.t.path("copies"))
+        .env_remove("SYQ_TEST_NO_KEPT_SESSION")
+        .env("SYQ_TEST_KEPT_SESSIONS", server.t.path("sessions"))
+        .capture_output()
+        .unwrap();
+    assert_output_ok(&output);
+    let log = fs::read_to_string(server.t.path("sessions")).unwrap();
+    assert_eq!(log, "used\nmade room\n");
+}
+
+/// A copy of one file that leaves a session, for so long.
+fn keeping_sessions(server: &Server, name: &str, seconds: &str, extra: &[&str]) -> Command {
+    fs::create_dir_all(server.t.runtime()).unwrap();
+    write(&server.t.path("source"), b"payload");
+    let mut command = server.syq(&["cp", "--no-tcp"]);
+    // An empty path stands for the installed helper.
+    match extra {
+        ["--syq-path", ""] => {}
+        extra if extra.contains(&"--syq-path") => {
+            command.args(extra);
+        }
+        extra => {
+            command.args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
+            command.args(extra);
+        }
+    }
+    command
+        .arg(server.t.path("source"))
+        .args(["--to", "server", "--as"])
+        .arg(server.t.path(name))
+        .env("SYQ_TEST_KEPT_LOGIN_SECONDS", seconds)
+        .env_remove("SYQ_TEST_NO_KEPT_SESSION")
+        .env("SYQ_TEST_KEPT_SESSIONS", server.t.path("sessions"));
+    command
+}
+
+#[cfg(debug_assertions)]
+fn copy_keeping_sessions(server: &Server, name: &str, seconds: &str, extra: &[&str]) {
+    let output = keeping_sessions(server, name, seconds, extra)
+        .capture_output()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(fs::read(server.t.path(name)).unwrap(), b"payload");
+}
+
+/// If no command comes, the session, the process that keeps it and the login
+/// end together, and leave nothing.
+#[cfg(debug_assertions)]
+#[test]
+fn a_session_that_waits_ends_with_its_login() {
+    let server = Server::new();
+    copy_keeping_sessions(&server, "first", "2", &[]);
+    wait_for_more_sessions(&server, 0);
+    let log = server.t.path("ssh.log");
+    wait_for("the end of the login", Duration::from_secs(30), || {
+        fs::read_to_string(&log).unwrap().contains("is told to end")
+    });
+    let files = directory(&server).join("sessions");
+    wait_for("the end of the process", Duration::from_secs(30), || {
+        // macOS keeps them in `/tmp`, with those of other commands.
+        cfg!(target_os = "macos") || fs::read_dir(&files).unwrap().count() == 0
+    });
+    // The next command logs in, and leaves a session again.
+    copy_keeping_sessions(&server, "second", "60", &[]);
+    wait_for_more_sessions(&server, 1);
+    copy_keeping_sessions(&server, "third", "60", &[]);
+    assert_eq!(sessions(&server).1, 1);
+}
+
+/// A session that the command took ends with the login, too.
+#[cfg(debug_assertions)]
+#[test]
+fn an_interrupted_command_ends_the_login_of_a_session_that_waited() {
+    let server = Server::new();
+    remote_syq(&server, r#": >"$root/hanging"; exec sleep 20"#);
+    let program = ["--syq-path", &server.t.s("remote-syq")];
+    copy_keeping_sessions(&server, "first", "60", &program);
+    wait_for("the session", Duration::from_secs(30), || {
+        server.t.path("hanging").exists()
+    });
+    let mut syq = keeping_sessions(&server, "second", "60", &program)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn_guarded()
+        .unwrap();
+    // It has the login by then. macOS keeps those of other tests there as well.
+    let logins = directory(&server).join("logins");
+    if cfg!(target_os = "linux") {
+        wait_for("the login to be taken", Duration::from_secs(30), || {
+            fs::read_dir(&logins).unwrap().count() == 0
+        });
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    unsafe { libc::kill(-(syq.id() as i32), libc::SIGINT) };
+    assert!(!syq.wait().unwrap().success());
+    let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+    assert_eq!(log.matches("logs in").count(), 1, "{log}");
+    assert_eq!(log.lines().last().unwrap().trim(), "is told to end");
+}
+
+/// That a session answered once does not mean that the server can still be
+/// reached. The next command does not wait for long, and the one after it makes
+/// its own login.
+#[cfg(debug_assertions)]
+#[test]
+fn a_session_that_no_longer_answers_is_given_up() {
+    let server = Server::new();
+    remote_syq(&server, &greets(&server, "holds"));
+    let program = ["--syq-path", &server.t.s("remote-syq")];
+    copy_keeping_sessions(&server, "first", "60", &program);
+    wait_for("the session", Duration::from_secs(30), || {
+        server.t.path("greeted").exists()
+    });
+    let output = keeping_sessions(&server, "second", "60", &program)
+        .env("SYQ_TEST_ANSWER_SECONDS", "2")
+        .capture_output()
+        .unwrap();
+    assert!(!output.status.success());
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("the server does not answer"), "{errors}");
+    let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+    assert_eq!(log.matches("logs in").count(), 1, "{log}");
+    copy_keeping_sessions(&server, "third", "60", &program);
+    let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+    assert_eq!(log.matches("logs in").count(), 2, "{log}");
+}
+
+/// ssh sends some variables along with each session. A session that waits has
+/// those of the command before.
+#[cfg(debug_assertions)]
+#[test]
+fn a_session_is_used_only_with_the_same_variables() {
+    let server = Server::new();
+    server.configure("sendenv LANG LC_*\nsendenv WORK?");
+    let copy = |name: &str, variable: &str, value: &str| {
+        let output = keeping_sessions(&server, name, "60", &[])
+            .env(variable, value)
+            .capture_output()
+            .unwrap();
+        assert_output_ok(&output);
+        sessions(&server).1
+    };
+    let mut count = 0;
+    let mut opened_next = || {
+        count = wait_for_more_sessions(&server, count);
+    };
+    assert_eq!(copy("first", "WORK1", "a"), 0);
+    opened_next();
+    assert_eq!(copy("same", "WORK1", "a"), 1);
+    opened_next();
+    // ssh does not send this one.
+    assert_eq!(copy("other", "WORK", "b"), 1);
+    opened_next();
+    assert_eq!(copy("another", "WORK", "c"), 2);
+    opened_next();
+    assert_eq!(copy("changed", "WORK1", "b"), 2);
+    let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+    assert_eq!(log.matches("logs in").count(), 1, "{log}");
+}
+
+/// Wait until there are more than `count`, for a moment longer, and return how
+/// many there are.
+fn wait_for_more_sessions(server: &Server, count: usize) -> usize {
+    wait_for("a session", Duration::from_secs(30), || {
+        sessions(server).0 > count
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    sessions(server).0
+}
+
+/// The process that keeps sessions has nothing open that the command was given,
+/// such as a lock, or a pipe on which someone waits for the command's end.
+#[cfg(debug_assertions)]
+#[test]
+fn what_a_command_was_given_is_closed_when_it_ends() {
+    use std::os::unix::process::CommandExt as _;
+    let server = Server::new();
+    let (mut ours, theirs) = std::io::pipe().unwrap();
+    let theirs_fd = std::os::fd::AsRawFd::as_raw_fd(&theirs);
+    let mut command = keeping_sessions(&server, "first", "60", &[]);
+    // SAFETY: dup2 is async-signal-safe, and nothing else uses descriptor 9 in
+    // the child.
+    unsafe {
+        command.pre_exec(move || match libc::dup2(theirs_fd, 9) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    assert_output_ok(&command.capture_output().unwrap());
+    drop((command, theirs));
+    wait_for_more_sessions(&server, 0);
+    let started = Instant::now();
+    let mut nothing = Vec::new();
+    std::io::Read::read_to_end(&mut ours, &mut nothing).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// The process that keeps sessions does not end a login that a command has
+/// taken meanwhile, even if that did not ask it for a session.
+#[cfg(debug_assertions)]
+#[test]
+fn a_login_in_use_outlasts_the_process_that_keeps_sessions() {
+    let server = Server::new();
+    let script = format!(
+        "#!/bin/sh\n[ -e '{0}/slow' ] && sleep 5\nexec '{1}' \"$@\"\n",
+        server.t.s(""),
+        env!("CARGO_BIN_EXE_syq")
+    );
+    executable(&server.t.path("slow-syq"), script.as_bytes());
+    let program = ["--syq-path", &server.t.s("slow-syq")];
+    copy_keeping_sessions(&server, "first", "3", &program);
+    wait_for_more_sessions(&server, 0);
+    write(&server.t.path("slow"), b"");
+    let extra = [&program[..], &["--no-compress"]].concat();
+    copy_keeping_sessions(&server, "second", "3", &extra);
+    let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+    assert_eq!(log.matches("logs in").count(), 1, "{log}");
+    assert!(!log.contains("is told to end"), "{log}");
+}
+
+/// Runs syq and gives it the hello. Then it makes the file `greeted` once that is
+/// answered, and `holds` the session without giving syq anything else, or ends
+/// it.
+#[cfg(debug_assertions)]
+const GREETS: &str = r#"
+import os, select, subprocess, sys
+marker, then, *syq = sys.argv[1:]
+syq = subprocess.Popen(syq, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def relay(source, target, wait):
+    while select.select([source], [], [], wait)[0]:
+        read = os.read(source, 65536)
+        if not read:
+            break
+        os.write(target, read)
+        wait = 0.5
+relay(0, syq.stdin.fileno(), 30)
+relay(syq.stdout.fileno(), 1, 30)
+open(marker, 'w').close()
+while then == 'holds' and select.select([0], [], [], 30)[0] and os.read(0, 65536):
+    pass
+syq.stdin.close()
+syq.wait()
+"#;
+
+/// What `remote_syq` does with `GREETS`.
+#[cfg(debug_assertions)]
+fn greets(server: &Server, then: &str) -> String {
+    write(&server.t.path("greets.py"), GREETS.as_bytes());
+    format!(r#"exec python3 "$root/greets.py" "$root/greeted" {then} "$syq" "$@""#)
+}
+
+/// The remote syq, which does `second` instead when it is started for the
+/// second time. `$syq` is the real one.
+#[cfg(debug_assertions)]
+fn remote_syq(server: &Server, second: &str) {
+    let script = format!(
+        r#"#!/bin/sh
+root='{}' syq='{}'
+if mkdir "$root/run1" 2>/dev/null || ! mkdir "$root/run2" 2>/dev/null; then
+    exec "$syq" "$@"
+fi
+{second}
+"#,
+        server.t.s(""),
+        env!("CARGO_BIN_EXE_syq")
+    );
+    executable(&server.t.path("remote-syq"), script.as_bytes());
+}
+
+/// A session that ended while it waited, or that the server refused, is no
+/// trouble for the next command.
+#[cfg(debug_assertions)]
+#[test]
+fn a_command_opens_its_own_session_if_none_waits() {
+    // The first one ends at once, and the other one after it has greeted.
+    for done in ["run2", "greeted"] {
+        let server = Server::new();
+        let second = match done {
+            "run2" => "exit 1".to_owned(),
+            _ => greets(&server, "ends"),
+        };
+        remote_syq(&server, &second);
+        let program = ["--syq-path", &server.t.s("remote-syq")];
+        copy_keeping_sessions(&server, "first", "60", &program);
+        wait_for("the session", Duration::from_secs(30), || {
+            server.t.path(done).exists()
+        });
+        copy_keeping_sessions(&server, "second", "60", &program);
+        assert_eq!(sessions(&server).1, 0, "{done}");
+        let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+        assert_eq!(log.matches("logs in").count(), 1, "{log}");
+    }
+
+    let server = Server::new();
+    write(&server.t.path("answers"), b"n");
+    copy_keeping_sessions(&server, "first", "60", &[]);
+    let log = server.t.path("ssh.log");
+    wait_for("the refused session", Duration::from_secs(30), || {
+        fs::read_to_string(&log).unwrap().contains("cannot join")
+    });
+    fs::remove_file(server.t.path("answers")).unwrap();
+    copy_keeping_sessions(&server, "second", "60", &[]);
+    assert_eq!(sessions(&server).1, 0);
 }
 
 #[test]

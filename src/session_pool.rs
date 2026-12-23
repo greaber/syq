@@ -14,6 +14,12 @@
 //! attached to a live master with every authentication method disabled, so a
 //! dead master leaves the pool empty until the next foreground command shows
 //! the ordinary OpenSSH prompt or warning.
+//!
+//! Without persistence, a login goes on from each command to the next one for
+//! a few seconds (`conn::kept_login`), and a pool goes with it. Its socket moves
+//! each time, so such a pool has a link to it beside its own. A command tells
+//! the pool when it takes the login and when it leaves it. The pool ends when
+//! no command has come for those seconds, and so does the login.
 
 use crate::descriptor_broker::{receive_message, send_message};
 use crate::lock_file::LockFile;
@@ -30,19 +36,26 @@ use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SOCKET_SUFFIX: &[u8] = b".pool";
 const LOCK_SUFFIX: &[u8] = b".pool.lock";
+const LOGIN_SUFFIX: &[u8] = b".login";
 /// Spares kept ready per endpoint. One covers a person typing; a burst
 /// takes the in-flight spare, whose hello it then finishes itself.
 const DEPTH: usize = 1;
+/// And in a loop, whose commands can take no longer than opening one.
+const DEPTH_IN_LOOP: usize = 2;
+/// A command that comes this soon after the last one is part of a loop.
+const IN_LOOP: Duration = Duration::from_secs(1);
 /// Retire unused helper processes without closing the persistent SSH login.
 const IDLE: Duration = Duration::from_secs(300);
 /// A failed spare open (usually a dead master) is not retried sooner.
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5);
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a command waits for a pool that it wants nothing from.
+const BRIEFLY: Duration = Duration::from_millis(200);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: usize = 8192;
 
@@ -79,6 +92,30 @@ struct ClientRequest {
     /// without taking one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     in_use: bool,
+    /// Where the login of a pool that goes with it now waits for the next
+    /// command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waits: Option<PathBuf>,
+    /// Its command wants no session from here, but room for its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    make_room: bool,
+    /// What ssh sends with a session of this command (`kept_login::sent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<String>,
+}
+
+impl ClientRequest {
+    fn new() -> Self {
+        Self {
+            identity: crate::identity::build().to_string(),
+            program: None,
+            exit: false,
+            in_use: false,
+            waits: None,
+            make_room: false,
+            sent: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,9 +159,72 @@ fn lock_for_start(control: &Path) -> Result<Option<LockFile>> {
 /// off the critical path: the caller has just opened its own connection.
 /// Returns whether this call started a pool process.
 pub(crate) fn ensure(control: &Path, endpoint: &PoolEndpoint) -> bool {
-    if is_running(control) {
-        return false;
+    !is_running(control) && start(control, endpoint, None)
+}
+
+/// Where a new pool that goes with a login can have its link to that. A pool
+/// that is about to end may still remove its own.
+pub(crate) fn login_link(name: &Path, link: &str) -> PathBuf {
+    let mut suffix = b"-".to_vec();
+    suffix.extend_from_slice(link.as_bytes());
+    suffix.extend_from_slice(LOGIN_SUFFIX);
+    suffixed(name, &suffix)
+}
+
+/// The login of the pool `name` waits at `waits` for the next command from now
+/// on. Tell the pool, or start one that finds the login at `link`.
+pub(crate) fn wait(name: &Path, endpoint: &PoolEndpoint, sent: &str, waits: &Path, link: &Path) {
+    let request = ClientRequest {
+        waits: Some(waits.to_owned()),
+        ..ClientRequest::new()
+    };
+    let told = ask(name, &request, BRIEFLY);
+    if told.is_some_and(|(reply, _)| reply.status == "waiting") {
+        let _ = fs::remove_file(link);
+        return;
     }
+    let login = NewLogin { link, waits, sent };
+    if !start(name, endpoint, Some(login)) {
+        let _ = fs::remove_file(link);
+    }
+    if let Some(directory) = name.parent() {
+        clean(directory);
+    }
+}
+
+struct NewLogin<'a> {
+    link: &'a Path,
+    waits: &'a Path,
+    sent: &'a str,
+}
+
+/// The command that has the login of the pool `name` opens sessions of its own.
+/// Close the ones here, which could take their place: a server allows ten for
+/// each login unless it is told otherwise.
+pub(crate) fn make_room(name: &Path) {
+    let request = ClientRequest {
+        make_room: true,
+        ..ClientRequest::new()
+    };
+    ask(name, &request, BRIEFLY);
+}
+
+/// Remove what pools in `directory` left that did not end by themselves. No
+/// login goes on for as long as this.
+fn clean(directory: &Path) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let old = fs::symlink_metadata(entry.path())
+            .is_ok_and(|file| now.as_secs().abs_diff(file.ctime() as u64) > 600);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn start(control: &Path, endpoint: &PoolEndpoint, login: Option<NewLogin<'_>>) -> bool {
     let Ok(mut command) = crate::process::self_command() else {
         return false;
     };
@@ -143,8 +243,20 @@ pub(crate) fn ensure(control: &Path, endpoint: &PoolEndpoint) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(login) = login {
+        // It must not keep the user's directory in use.
+        command
+            .arg("--with-login")
+            .args([login.link, login.waits])
+            .arg(login.sent)
+            .current_dir("/");
+    }
     if endpoint.ignore_ssh_config {
         command.arg("--no-ssh-config");
+    }
+    // It must not keep open what this command was given, such as a lock.
+    if crate::destination::ssh::persistent::protect_keeper_inheritance(&mut command).is_err() {
+        return false;
     }
     let Ok(child) = crate::process::new_session(&mut command).spawn_guarded() else {
         return false;
@@ -154,22 +266,30 @@ pub(crate) fn ensure(control: &Path, endpoint: &PoolEndpoint) -> bool {
     true
 }
 
-/// Take a ready session for `program`, or nothing. Every failure is a
-/// reason to connect directly, never an error for the command.
-pub(crate) fn take(control: &Path, program: &str) -> Option<PooledSession> {
-    let mut stream =
-        crate::service::connect(&socket_path(control), CLIENT_IO_TIMEOUT, false).ok()?;
-    let request = ClientRequest {
-        identity: crate::identity::build().to_string(),
-        program: Some(program.to_string()),
-        exit: false,
-        in_use: false,
-    };
-    let mut line = serde_json::to_vec(&request).ok()?;
+/// Send a request to the pool at `control`, and return its reply.
+fn ask(
+    control: &Path,
+    request: &ClientRequest,
+    timeout: Duration,
+) -> Option<(PoolReply, Vec<File>)> {
+    let mut stream = crate::service::connect(&socket_path(control), timeout, false).ok()?;
+    let mut line = serde_json::to_vec(request).ok()?;
     line.push(b'\n');
     stream.write_all(&line).ok()?;
-    let (payload, mut descriptors) = receive_message(&stream, MAX_MESSAGE).ok()?;
-    let reply: PoolReply = serde_json::from_slice(&payload).ok()?;
+    let (payload, descriptors) = receive_message(&stream, MAX_MESSAGE).ok()?;
+    Some((serde_json::from_slice(&payload).ok()?, descriptors))
+}
+
+/// Take a ready session for `program`, or nothing. Every failure is a
+/// reason to connect directly, never an error for the command. A pool that goes
+/// with a login has to have `sent` the same.
+pub(crate) fn take(control: &Path, program: &str, sent: Option<&str>) -> Option<PooledSession> {
+    let request = ClientRequest {
+        program: Some(program.to_owned()),
+        sent: sent.map(str::to_owned),
+        ..ClientRequest::new()
+    };
+    let (reply, mut descriptors) = ask(control, &request, CLIENT_IO_TIMEOUT)?;
     if reply.status != "session" || reply.identity != crate::identity::build() {
         return None;
     }
@@ -199,21 +319,14 @@ pub(crate) fn sessions_in_use(control: &Path, timeout: Duration) -> Option<usize
         // A pool that starts meanwhile counts its spare as in use.
         return crate::persistence::mux_clients(control);
     }
-    let mut stream = crate::service::connect(&socket_path(control), timeout, false).ok()?;
     let request = ClientRequest {
-        identity: crate::identity::build().to_string(),
-        program: None,
-        exit: false,
         in_use: true,
+        ..ClientRequest::new()
     };
-    let mut line = serde_json::to_vec(&request).ok()?;
-    line.push(b'\n');
-    stream.write_all(&line).ok()?;
-    let (payload, descriptors) = receive_message(&stream, MAX_MESSAGE).ok()?;
+    let (reply, descriptors) = ask(control, &request, timeout)?;
     if !descriptors.is_empty() {
         return None;
     }
-    let reply: PoolReply = serde_json::from_slice(&payload).ok()?;
     (reply.status == "in_use").then_some(reply.in_use).flatten()
 }
 
@@ -235,10 +348,8 @@ pub(crate) fn stop(control: &Path) -> Result<()> {
         let mut stream =
             crate::service::connect(&socket_path(control), CLIENT_IO_TIMEOUT.min(left), false)?;
         let request = ClientRequest {
-            identity: crate::identity::build().to_string(),
-            program: None,
             exit: true,
-            in_use: false,
+            ..ClientRequest::new()
         };
         let mut line = serde_json::to_vec(&request)?;
         line.push(b'\n');
@@ -326,6 +437,28 @@ struct Pool {
     last_handoff: Instant,
     last_failure: Option<Instant>,
     idle: Duration,
+    login: Option<Login>,
+    /// The commands come right after each other.
+    in_loop: bool,
+    /// A command wanted room for its own sessions. So the next one gets none
+    /// opened beside it either.
+    crowded: bool,
+}
+
+/// The login of a pool that goes with it.
+struct Login {
+    /// This pool's own link to its socket.
+    path: PathBuf,
+    /// Where it waits for a command, which takes it by moving that.
+    waits: Option<PathBuf>,
+    /// What ssh sends with these sessions.
+    sent: String,
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 enum Verdict {
@@ -334,10 +467,23 @@ enum Verdict {
 }
 
 /// `syq --session-pool CONTROL USER HOST PORT PROGRAM`: the pool process.
+/// With `--with-login LINK WAITS SENT` after that, `CONTROL` only names the pool,
+/// and the others are the parts of its `Login`.
 pub(crate) fn run(argv: &[OsString]) -> Result<()> {
     let (argv, ignore_ssh_config) = match argv.split_last() {
         Some((last, rest)) if last == "--no-ssh-config" => (rest, true),
         _ => (argv, false),
+    };
+    let (argv, login) = match argv {
+        [rest @ .., option, link, waits, sent] if option == "--with-login" => {
+            let login = Login {
+                path: link.into(),
+                waits: Some(waits.into()),
+                sent: sent.to_string_lossy().into_owned(),
+            };
+            (rest, Some(login))
+        }
+        _ => (argv, None),
     };
     let [control, user, host, port, program] = argv else {
         bail!("session pool takes exactly control-socket, user, host, port, and program arguments");
@@ -365,9 +511,25 @@ pub(crate) fn run(argv: &[OsString]) -> Result<()> {
     let scope = control
         .parent()
         .context("control socket path has no parent")?;
-    crate::persistence::validate_scope(scope)?;
+    if login.is_none() {
+        crate::persistence::validate_scope(scope)?;
+    }
     let Some(lock) = lock_for_start(&control)? else {
-        // Another pool serves this endpoint.
+        // Another pool serves this endpoint. One that goes with a login may
+        // have been starting when the command told it where that waits.
+        for _ in 0..20 {
+            let Some(waits) = login.as_ref().and_then(|login| login.waits.clone()) else {
+                break;
+            };
+            let request = ClientRequest {
+                waits: Some(waits),
+                ..ClientRequest::new()
+            };
+            if ask(&control, &request, BRIEFLY).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         return Ok(());
     };
     let lock = PoolLock::new(&control, lock)?;
@@ -387,6 +549,13 @@ pub(crate) fn run(argv: &[OsString]) -> Result<()> {
     #[cfg(not(debug_assertions))]
     let idle = IDLE;
     let mut pool = Pool {
+        idle: match login {
+            Some(_) => crate::conn::login_kept(),
+            None => idle,
+        },
+        login,
+        in_loop: false,
+        crowded: false,
         endpoint,
         control,
         server,
@@ -395,15 +564,14 @@ pub(crate) fn run(argv: &[OsString]) -> Result<()> {
         handed: Vec::new(),
         last_handoff: Instant::now(),
         last_failure: None,
-        idle,
     };
     let result = pool.serve();
     pool.shutdown();
     result
 }
 
-fn retry_ready(last_failure: Option<Instant>, now: Instant) -> bool {
-    last_failure.is_none_or(|failure| now.duration_since(failure) >= RETRY_AFTER_FAILURE)
+fn retry_ready(last_failure: Option<Instant>, now: Instant, after: Duration) -> bool {
+    last_failure.is_none_or(|failure| now.duration_since(failure) >= after)
 }
 
 impl Pool {
@@ -434,11 +602,12 @@ impl Pool {
         {
             return Verdict::Exit;
         }
-        for index in (0..self.spares.len()).rev() {
-            if matches!(self.spares[index].child.try_wait(), Ok(Some(_))) {
-                self.spares.remove(index);
-                // An SSH process can start and then refuse the session.
-                self.last_failure = Some(Instant::now());
+        if self.drop_ended() {
+            // An SSH process can start and then refuse the session.
+            self.last_failure = Some(Instant::now());
+            let ready = |login: &Login| crate::persistence::socket_is_ready(&login.path);
+            if (self.login.as_ref()).is_some_and(|login| matches!(ready(login), Ok(false))) {
+                return Verdict::Exit;
             }
         }
         self.handed
@@ -451,7 +620,15 @@ impl Pool {
         if !self.server.is_bound() {
             return Verdict::Exit;
         }
-        if self.spares.len() < DEPTH && retry_ready(self.last_failure, Instant::now()) {
+        // Where a login may have one session, the last command's can still be
+        // ending.
+        let retry = match self.login {
+            Some(_) => HOUSEKEEPING / 2,
+            None => RETRY_AFTER_FAILURE,
+        };
+        while self.spares.len() < self.depth()
+            && retry_ready(self.last_failure, Instant::now(), retry)
+        {
             match self.open_spare() {
                 Ok(spare) => self.spares.push(spare),
                 Err(_) => self.last_failure = Some(Instant::now()),
@@ -471,11 +648,19 @@ impl Pool {
         if self.endpoint.ignore_ssh_config {
             command.args(["-F", "/dev/null"]);
         }
+        if self.login.is_some() {
+            // A command that finds the session closed opens its own.
+            command.arg("-q");
+        }
+        let master = self
+            .login
+            .as_ref()
+            .map_or(&self.control, |login| &login.path);
         command
             .arg("-o")
             .arg("ControlMaster=no")
             .arg("-S")
-            .arg(crate::persistence::openssh_control_path(&self.control))
+            .arg(crate::persistence::openssh_control_path(master))
             .args([
                 "-o",
                 "ProxyJump=none",
@@ -522,16 +707,18 @@ impl Pool {
     }
 
     fn open_spare(&self) -> Result<Spare> {
-        let live = self
-            .ssh()
-            .args(["-O", "check", "--"])
-            .arg(&self.endpoint.host)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status_guarded()
-            .context("check the SSH master")?;
-        if !live.success() {
+        let live = || {
+            self.ssh()
+                .args(["-O", "check", "--"])
+                .arg(&self.endpoint.host)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status_guarded()
+                .context("check the SSH master")
+        };
+        // A command has just used a login that goes on to the next one.
+        if self.login.is_none() && !live()?.success() {
             bail!("no live SSH master");
         }
         let mut child = self
@@ -584,24 +771,61 @@ impl Pool {
             return Verdict::Exit;
         }
         let Some(program) = request.program else {
-            self.reply(&stream, "none", &[]);
+            let mut status = "none";
+            if let Some(login) = self.login.as_mut().filter(|_| request.make_room) {
+                login.waits = None;
+                self.end_spares();
+                self.crowded = true;
+                #[cfg(debug_assertions)]
+                let _ = crate::fsops::record_test_event(
+                    "SYQ_TEST_KEPT_SESSIONS",
+                    format_args!("made room"),
+                );
+            }
+            if let (Some(_), Some(waits)) = (&self.login, &request.waits) {
+                // A pool that came too late can pass on a place that a command
+                // has taken it from since.
+                if fs::symlink_metadata(waits).is_err() {
+                    self.reply(&stream, "waiting", &[]);
+                    return Verdict::Continue;
+                }
+            }
+            if let (Some(login), Some(waits)) = (&mut self.login, request.waits) {
+                login.waits = Some(waits);
+                // What the server refused beside that command it may allow now.
+                self.drop_ended();
+                self.last_handoff = Instant::now();
+                self.last_failure = None;
+                status = "waiting";
+            }
+            self.reply(&stream, status, &[]);
             return Verdict::Continue;
         };
+        if let Some(login) = &mut self.login {
+            login.waits = None;
+            if request.sent.as_ref() != Some(&login.sent) {
+                // Every session from here sends what this process was given.
+                self.end_spares();
+                self.reply(&stream, "none", &[]);
+                return Verdict::Exit;
+            }
+            self.in_loop = self.last_handoff.elapsed() < IN_LOOP;
+        }
         if program != self.endpoint.program {
             // Serve what commands actually run; the spares opened for the
             // old command line are useless to them.
             self.endpoint.program = program;
-            for mut spare in self.spares.drain(..) {
-                let _ = spare.child.kill();
-                let _ = spare.child.wait();
-            }
-            self.reply(&stream, "none", &[]);
+            self.end_spares();
+            self.refuse(&stream);
             return Verdict::Continue;
         }
-        let Some(spare) = self.spares.pop() else {
-            self.reply(&stream, "none", &[]);
+        // One that has ended can still hold the reply to its hello.
+        self.drop_ended();
+        if self.spares.is_empty() {
+            self.refuse(&stream);
             return Verdict::Continue;
-        };
+        }
+        let spare = self.spares.remove(0);
         let Spare {
             child,
             stdin,
@@ -626,6 +850,12 @@ impl Pool {
         Verdict::Continue
     }
 
+    /// There is no session for this command, which opens its own now.
+    fn refuse(&mut self, stream: &UnixStream) {
+        self.in_loop = false;
+        self.reply(stream, "none", &[]);
+    }
+
     fn reply(&self, stream: &UnixStream, status: &str, descriptors: &[i32]) -> bool {
         self.reply_with(stream, status, descriptors, None)
     }
@@ -648,12 +878,67 @@ impl Pool {
         send_message(stream.as_raw_fd(), &payload, descriptors).is_ok()
     }
 
-    fn shutdown(&mut self) {
+    /// How many spares to keep now.
+    fn depth(&self) -> usize {
+        let Some(login) = &self.login else {
+            return DEPTH;
+        };
+        match (login.waits.is_some(), self.in_loop && !self.crowded) {
+            (_, true) => DEPTH_IN_LOOP,
+            (true, false) => DEPTH,
+            // Outside a loop the next one is opened once this command ends. It
+            // would take the place of a session of the command's own, and wait
+            // in vain if the command takes long.
+            (false, false) => 0,
+        }
+    }
+
+    /// Drop the spares whose sessions have ended, and say whether any had. The
+    /// server may have had no room for them beside those of a command.
+    fn drop_ended(&mut self) -> bool {
+        let before = self.spares.len();
+        self.spares.retain_mut(|spare| {
+            let ended = has_ended(spare);
+            if ended {
+                let _ = spare.child.kill();
+                let _ = spare.child.wait();
+            }
+            !ended
+        });
+        let ended = self.spares.len() < before;
+        self.crowded |= ended;
+        ended
+    }
+
+    fn end_spares(&mut self) {
         for mut spare in self.spares.drain(..) {
             let _ = spare.child.kill();
             let _ = spare.child.wait();
         }
     }
+
+    fn shutdown(&mut self) {
+        self.end_spares();
+        if let Some(login) = &self.login {
+            // It would only now begin to wait for the next command. One that has
+            // just come for it finds it gone, or has moved it already.
+            if (login.waits.as_ref()).is_some_and(|waits| fs::remove_file(waits).is_ok()) {
+                crate::conn::end_open_login(&login.path, Instant::now() + STOP_TIMEOUT);
+            }
+        }
+    }
+}
+
+/// Whether nothing can come from the session any more.
+fn has_ended(spare: &mut Spare) -> bool {
+    let mut output = libc::pollfd {
+        fd: spare.stdout.as_raw_fd(),
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for the duration of the call.
+    let closed = unsafe { libc::poll(&mut output, 1, 0) } > 0;
+    closed || matches!(spare.child.try_wait(), Ok(Some(_)))
 }
 
 /// Take a spare's pipes and send the hello on it. The taker reads the reply;
@@ -784,13 +1069,15 @@ mod tests {
     #[test]
     fn session_retry_waits_for_the_failure_backoff_boundary() {
         let failed = Instant::now();
-        assert!(retry_ready(None, failed));
-        assert!(!retry_ready(Some(failed), failed));
+        let after = RETRY_AFTER_FAILURE;
+        assert!(retry_ready(None, failed, after));
+        assert!(!retry_ready(Some(failed), failed, after));
         assert!(!retry_ready(
             Some(failed),
-            failed + RETRY_AFTER_FAILURE - Duration::from_nanos(1),
+            failed + after - Duration::from_nanos(1),
+            after,
         ));
-        assert!(retry_ready(Some(failed), failed + RETRY_AFTER_FAILURE));
+        assert!(retry_ready(Some(failed), failed + after, after));
     }
 
     #[test]
@@ -913,6 +1200,9 @@ mod tests {
         ]
         .map(Option::unwrap);
         let mut pool = Pool {
+            login: None,
+            in_loop: false,
+            crowded: false,
             endpoint: PoolEndpoint {
                 user: None,
                 host: "host.invalid".into(),
@@ -951,6 +1241,45 @@ mod tests {
         assert_eq!(ask(&mut pool), linux.then_some(1));
         assert_eq!(pool.spares.len(), 1);
         pool.shutdown();
+    }
+
+    /// Also for one that never asked for a session.
+    #[test]
+    fn no_session_is_opened_beside_a_command_that_needs_the_room() {
+        let temporary = crate::test_support::short_tempdir().unwrap();
+        let name = temporary.path().join("00112233aabbccdd");
+        let lock = PoolLock::new(&name, lock_for_start(&name).unwrap().unwrap()).unwrap();
+        let mut pool = Pool {
+            login: Some(Login {
+                path: temporary.path().join("link"),
+                waits: Some(temporary.path().join("waits")),
+                sent: String::new(),
+            }),
+            in_loop: false,
+            crowded: false,
+            endpoint: PoolEndpoint {
+                user: None,
+                host: "host.invalid".into(),
+                port: None,
+                program: "syq".into(),
+                ignore_ssh_config: true,
+            },
+            control: name.clone(),
+            server: crate::service::Server::bind(&socket_path(&name)).unwrap(),
+            _lock: lock,
+            spares: Vec::new(),
+            handed: Vec::new(),
+            last_handoff: Instant::now(),
+            last_failure: None,
+            idle: IDLE,
+        };
+        assert_eq!(pool.depth(), DEPTH);
+        let asking = std::thread::spawn(move || make_room(&name));
+        assert!(pool.server.wait(Some(CLIENT_IO_TIMEOUT)).unwrap());
+        let stream = pool.server.accept().unwrap().unwrap();
+        assert!(matches!(pool.handle_client(stream), Verdict::Continue));
+        asking.join().unwrap();
+        assert_eq!(pool.depth(), 0);
     }
 
     #[test]
@@ -1039,7 +1368,7 @@ mod tests {
             .unwrap();
             (input, output, errors)
         });
-        let session = take(&control, "syq --server").expect("pooled session");
+        let session = take(&control, "syq --server", None).expect("pooled session");
         let (mut input, mut output, mut errors) = server.join().unwrap();
         let PooledSession {
             mut stdin,
@@ -1075,7 +1404,7 @@ mod tests {
             done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         });
         let start = Instant::now();
-        let session = take(&control, "syq --server");
+        let session = take(&control, "syq --server", None);
         let elapsed = start.elapsed();
         done_tx.send(()).unwrap();
         server.join().unwrap();
@@ -1088,6 +1417,6 @@ mod tests {
     fn the_client_gets_nothing_from_an_absent_pool() {
         let temporary = crate::test_support::tempdir().unwrap();
         let control = temporary.path().join("cm-00112233aabbccdd");
-        assert!(take(&control, "syq --server").is_none());
+        assert!(take(&control, "syq --server", None).is_none());
     }
 }
