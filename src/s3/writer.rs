@@ -11,9 +11,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use tokio::sync::watch;
 use tokio::sync::{mpsc, oneshot, Semaphore};
+#[cfg(target_os = "linux")]
+use {
+    crate::progress::Progress,
+    tokio::sync::{watch, SemaphorePermit},
+};
 
 pub(super) const BUFFERED_CHUNK: usize = 128 * 1024;
 const QUEUE_BYTES: usize = 1024 * 1024;
@@ -86,25 +89,25 @@ impl Writer {
     }
     /// Have the disk write the file while it still arrives, if the copy would
     /// have to wait for that later. Nothing changes for small files, nor for
-    /// files that are written in blocks.
+    /// files that are written in blocks. Each part arrives in order.
     #[cfg(target_os = "linux")]
-    pub fn with_early_writes(self, progress: Arc<crate::progress::Progress>) -> Self {
+    pub fn with_early_writes(self, part_size: u64, progress: Arc<Progress>) -> Self {
         let medium = self.direct.is_none() && self.size >= SMALL;
         if medium && crate::fsops::on_local_disk(&self.file) {
-            self.early(progress)
+            self.early(part_size, progress, &MEDIUM_LOAD)
         } else {
             self
         }
     }
     #[cfg(target_os = "linux")]
-    fn early(mut self, progress: Arc<crate::progress::Progress>) -> Self {
-        let writeback = self.writeback.get_or_insert_default().clone();
+    fn early(mut self, part_size: u64, progress: Arc<Progress>, load: &'static DiskLoad) -> Self {
         self.early = Some(Early {
             progress,
-            writeback,
-            load: self.load,
+            writeback: self.writeback.get_or_insert_default().clone(),
+            load,
             file: self.file.clone(),
             size: self.size,
+            part_size,
         });
         self
     }
@@ -149,7 +152,8 @@ impl Writer {
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
                                     #[cfg(target_os = "linux")]
-                                    if let Some(early) = &early {
+                                    if let Some(early) = early.as_ref().filter(|_| error.is_none())
+                                    {
                                         early.arrived(offset, length);
                                     }
                                 }
@@ -161,7 +165,8 @@ impl Writer {
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
                                     #[cfg(target_os = "linux")]
-                                    if let Some(early) = &early {
+                                    if let Some(early) = early.as_ref().filter(|_| error.is_none())
+                                    {
                                         early.arrived(offset, length);
                                     }
                                 }
@@ -261,36 +266,42 @@ impl Writer {
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct Early {
-    progress: Arc<crate::progress::Progress>,
+    progress: Arc<Progress>,
     writeback: Arc<Writeback>,
     load: &'static DiskLoad,
     file: Arc<File>,
     size: u64,
+    part_size: u64,
 }
 #[cfg(target_os = "linux")]
 impl Early {
     /// These bytes of the file are in the page cache now.
     fn arrived(&self, offset: u64, length: u64) {
         self.load.count(Instant::now(), length, Done::Arrived);
-        let end = offset + length;
-        for piece in offset / PIECE..end.div_ceil(PIECE) {
-            let piece = piece * PIECE..self.size.min((piece + 1) * PIECE);
-            // A range arrives in order: with its end, a piece is complete.
-            let ready = piece.end <= end && piece.end - piece.start >= SMALL;
-            if ready && self.wanted(self.progress.bytes_left()) {
-                self.writeback.start(&self.file, self.load, piece);
+        let (mut start, end) = (offset, offset + length);
+        while start < end {
+            let part = start - start % self.part_size;
+            let first = start - (start - part) % PIECE;
+            let last = (first + PIECE).min(part + self.part_size).min(self.size);
+            // With its end, all of a piece has arrived.
+            if last <= end && last - first >= SMALL && self.wanted() {
+                // Without a turn, it waits for one until the download ends. The
+                // parts of a copy arrive in step, and many pieces at once.
+                let turn = PIECES.try_acquire().ok().map(|_permit| Turn { _permit });
+                self.writeback
+                    .start(&self.file, self.load, first..last, turn);
             }
+            start = last;
         }
     }
-    /// Only until Linux starts by itself, if the disk has nothing better to do
-    /// and is not fast. No copy has to wait for its last tenth.
-    fn wanted(&self, left: u64) -> bool {
+    /// Only until Linux starts by itself, and if the disk is not fast. No copy
+    /// has to wait for its last tenth.
+    fn wanted(&self) -> bool {
         static TENTH: OnceLock<u64> = OnceLock::new();
         let tenth = *TENTH.get_or_init(|| cache_room() / 5);
-        left > tenth
+        self.load.cached()
             && self.load.unwritten.load(Relaxed) < tenth
-            && self.load.cached()
-            && PIECES.available_permits() > 0
+            && self.progress.bytes_left() > tenth
     }
 }
 
@@ -379,7 +390,7 @@ impl Blocks<'_> {
         let kept = std::mem::take(&mut self.kept);
         #[cfg(target_os = "linux")]
         if let Some(writeback) = self.writer.writeback.as_ref().filter(|_| !kept.is_empty()) {
-            writeback.start(&self.writer.file, self.writer.load, kept);
+            writeback.start(&self.writer.file, self.writer.load, kept, None);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = kept;
@@ -412,8 +423,8 @@ const PIECE: u64 = 4 << 20;
 const SMALL: u64 = 1 << 20;
 
 /// Finds out whether data gets away faster through the page cache or directly
-/// to the disk. All downloads of a process count together, large ones from when
-/// the rest of the copy fits in the page cache, and except for small files.
+/// to the disk. All large downloads of a process count together, from when the
+/// rest of the copy fits in the page cache.
 ///
 /// They begin with the page cache. While data goes there, the disk is asked for
 /// it at once, and the time that it takes tells how much it could take. If that
@@ -422,6 +433,10 @@ const SMALL: u64 = 1 << 20;
 /// ranges wait for the disk. Trying it shows whether it is. To begin the other
 /// way would take longer: before the first write to the page cache of a file,
 /// all direct writes under way have to end.
+///
+/// Medium files always go to the page cache. For them, this finds out whether
+/// the disk is slow enough to be asked for them early, and looks again after a
+/// while if it is not.
 pub(super) struct DiskLoad {
     cached: AtomicBool,
     /// Ranges under way that can go either way.
@@ -429,14 +444,14 @@ pub(super) struct DiskLoad {
     /// Bytes that arrived in the page cache, without those that the disk wrote
     /// because it was asked to.
     unwritten: AtomicU64,
-    #[cfg(target_os = "linux")]
-    pieces: std::sync::Mutex<Pieces>,
     window: std::sync::Mutex<Window>,
     /// Nothing that happens changes the way.
     #[cfg(test)]
     settled: bool,
 }
 static DISK_LOAD: DiskLoad = DiskLoad::new();
+#[cfg(target_os = "linux")]
+static MEDIUM_LOAD: DiskLoad = DiskLoad::new();
 
 /// What happened to some bytes.
 #[derive(Clone, Copy)]
@@ -455,7 +470,8 @@ enum Done {
 struct Window {
     began: Option<Instant>,
     last: Option<Instant>,
-    /// Bytes that arrived in the page cache or that the disk took directly.
+    /// Bytes that arrived in the page cache or, while large files do not use
+    /// it, that the disk took directly.
     bytes: u64,
     /// How long the direct writes took, summed up.
     took: Duration,
@@ -483,8 +499,6 @@ impl DiskLoad {
             cached: AtomicBool::new(true),
             ranges: AtomicU32::new(0),
             unwritten: AtomicU64::new(0),
-            #[cfg(target_os = "linux")]
-            pieces: std::sync::Mutex::new(Pieces::NONE),
             window: std::sync::Mutex::new(Window::NEW),
             #[cfg(test)]
             settled: false,
@@ -497,8 +511,9 @@ impl DiskLoad {
     #[cfg(target_os = "linux")]
     fn write_out(&self, file: &File, piece: std::ops::Range<u64>) -> std::io::Result<()> {
         let bytes = piece.end - piece.start;
+        static NOW: std::sync::Mutex<Pieces> = std::sync::Mutex::new(Pieces::NONE);
         let change = |by| {
-            let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pieces = NOW.lock().unwrap_or_else(|e| e.into_inner());
             pieces.change(Instant::now(), by)
         };
         let (began, two_before) = change(1);
@@ -534,9 +549,10 @@ impl DiskLoad {
             self.unwritten.fetch_add(bytes, Relaxed);
         }
         let cached = self.cached();
+        // With twice as many as may write at a time, enough tell.
+        let ranges = self.ranges.load(Relaxed).min(32);
         match done {
-            // Medium files go to the page cache in any case.
-            Done::Arrived => window.bytes += bytes,
+            Done::Arrived if cached || ranges == 0 => window.bytes += bytes,
             #[cfg(any(target_os = "linux", test))]
             Done::Piece(took) if cached => window.piece(bytes, took),
             Done::Direct(took) if !cached => {
@@ -553,8 +569,6 @@ impl DiskLoad {
         if passed < Self::WINDOW {
             return;
         }
-        // With twice as many as may write at a time, enough tell.
-        let ranges = self.ranges.load(Relaxed).min(32);
         let next = window.decide(now, passed.as_secs_f64(), cached, ranges);
         if next != cached {
             self.cached.store(next, Relaxed);
@@ -663,14 +677,28 @@ struct Writeback {
     /// Set, or dropped with this, to write no more.
     stopped: watch::Sender<bool>,
 }
+/// One of [`PIECES`].
+#[cfg(target_os = "linux")]
+struct Turn {
+    _permit: SemaphorePermit<'static>,
+}
+/// A piece of a file, and its turn if it has one already.
+#[cfg(target_os = "linux")]
+type Piece = (std::ops::Range<u64>, Option<Turn>);
 #[cfg(target_os = "linux")]
 struct WritebackTask {
-    pieces: mpsc::UnboundedSender<std::ops::Range<u64>>,
+    pieces: mpsc::UnboundedSender<Piece>,
     done: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 #[cfg(target_os = "linux")]
 impl Writeback {
-    fn start(&self, file: &Arc<File>, load: &'static DiskLoad, piece: std::ops::Range<u64>) {
+    fn start(
+        &self,
+        file: &Arc<File>,
+        load: &'static DiskLoad,
+        piece: std::ops::Range<u64>,
+        turn: Option<Turn>,
+    ) {
         let mut task = self.task.lock().unwrap();
         // A range can still be dropped when the download has ended or, with the
         // runtime, when all of them have.
@@ -685,25 +713,30 @@ impl Writeback {
             WritebackTask { pieces, done }
         });
         // The task has ended only after an error, which `stop` returns.
-        let _ = task.pieces.send(piece);
+        let _ = task.pieces.send((piece, turn));
     }
     async fn run(
         file: Arc<File>,
         load: &'static DiskLoad,
-        pieces: mpsc::UnboundedReceiver<std::ops::Range<u64>>,
+        pieces: mpsc::UnboundedReceiver<Piece>,
         stopped: watch::Receiver<bool>,
     ) -> std::io::Result<()> {
         use futures_util::{stream, StreamExt, TryStreamExt};
         let pieces = stream::unfold(pieces, |mut pieces| async {
             pieces.recv().await.map(|piece| (piece, pieces))
         });
-        let write = |piece: std::ops::Range<u64>| {
+        let write = |(piece, turn): Piece| {
             let (file, mut stopped) = (file.clone(), stopped.clone());
             async move {
-                let turn = tokio::select! {
-                    biased;
-                    _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                    turn = PIECES.acquire() => turn.expect("never closed"),
+                let turn = match turn {
+                    Some(turn) => turn,
+                    None => tokio::select! {
+                        biased;
+                        _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
+                        turn = PIECES.acquire() => Turn {
+                            _permit: turn.expect("never closed"),
+                        },
+                    },
                 };
                 tokio::task::spawn_blocking(move || {
                     let _turn = turn;
@@ -712,9 +745,11 @@ impl Writeback {
                 .await?
             }
         };
+        // Without a limit here: a piece that has its turn may not wait behind
+        // others that wait for theirs.
         pieces
             .map(write)
-            .buffer_unordered(AT_A_TIME)
+            .buffer_unordered(usize::MAX)
             .try_collect()
             .await
     }
@@ -1296,7 +1331,7 @@ mod tests {
         writer.finish().await.unwrap();
     }
     /// The disk is asked for each piece of a medium file once its end arrives,
-    /// but not if the copy would not wait for it, or the disk is busy.
+    /// but not if the copy would not wait for it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_slow_disk_gets_the_pieces_of_a_file_that_still_arrives() {
@@ -1311,37 +1346,45 @@ mod tests {
         let done = tokio::spawn(async { Ok(()) });
         let writeback = Writeback::default();
         *writeback.task.lock().unwrap() = Some(WritebackTask { pieces, done });
-        let early = Early {
-            progress: crate::progress::Progress::new(false, false, None),
+        let mut early = Early {
+            progress: Progress::new(false, false, None),
             writeback: Arc::new(writeback),
             load: writer.load,
             file,
             size,
+            part_size: 8 * MIB,
         };
-        let left = |bytes| early.progress.bytes_total.store(bytes, Relaxed);
-        let mut arrived = |offset: u64, end: u64| {
+        let progress = early.progress.clone();
+        let left = |bytes| progress.bytes_total.store(bytes, Relaxed);
+        let mut asked_for = |early: &Early, offset: u64, end: u64| {
             early.arrived(offset, end - offset);
-            std::iter::from_fn(|| asked.try_recv().ok())
-                .map(|piece| (piece.start / MIB, piece.end.div_ceil(MIB)))
+            let pieces = std::iter::from_fn(|| asked.try_recv().ok());
+            pieces
+                .map(|(piece, _)| (piece.start / MIB, piece.end / MIB))
                 .collect::<Vec<_>>()
         };
+        let mut arrived = |offset, end| asked_for(&early, offset, end);
         left(u64::MAX);
         assert_eq!(arrived(0, 3 * MIB), []);
         assert_eq!(arrived(3 * MIB, 5 * MIB), [(0, 4)]);
-        // Another range of the file.
+        assert_eq!(arrived(5 * MIB, 7 * MIB), []);
+        // Another part of the file, and what is left of both.
         assert_eq!(arrived(8 * MIB, 12 * MIB), [(8, 12)]);
-        assert_eq!(arrived(0, size), [(0, 4), (4, 8), (8, 12)]);
+        assert_eq!(arrived(7 * MIB, 8 * MIB), [(4, 8)]);
+        assert_eq!(arrived(12 * MIB, size), []);
+        let mut everything = |early: &Early| asked_for(early, 0, 8 * MIB);
+        assert_eq!(everything(&early), [(0, 4), (4, 8)]);
         left(0);
-        assert_eq!(arrived(0, size), [], "Linux writes the rest by itself");
+        assert_eq!(everything(&early), [], "Linux writes the rest by itself");
         left(u64::MAX);
         early.load.unwritten.store(u64::MAX, Relaxed);
-        assert_eq!(arrived(0, size), [], "Linux has started by itself");
+        assert_eq!(everything(&early), [], "Linux has started by itself");
         early.load.unwritten.store(0, Relaxed);
-        let busy = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
-        assert_eq!(arrived(0, size), [], "the disk is busy");
-        drop(busy);
         early.load.cached.store(false, Relaxed);
-        assert_eq!(arrived(0, size), [], "the disk is fast");
+        assert_eq!(everything(&early), [], "the disk is fast");
+        early.load.cached.store(true, Relaxed);
+        // No piece contains anything of two parts.
+        early.part_size = 5 * MIB;
     }
     /// What happens in a tenth of a second.
     #[derive(Clone, Copy)]
@@ -1534,13 +1577,16 @@ mod tests {
         let dir = crate::test_support::tempdir().unwrap();
         let file = Arc::new(File::create(dir.path().join("output")).unwrap());
         let writer = Writer::with_readback(file, SMALL, true).unwrap();
-        let progress = crate::progress::Progress::new(false, false, None);
+        let progress = Progress::new(false, false, None);
         progress.bytes_total.store(u64::MAX, Relaxed);
-        let writer = writer.with_cache_room(0).early(progress);
+        let writer = writer.with_cache_room(0);
+        let load = writer.load;
+        let writer = writer.early(SMALL, progress, load);
         let writeback = writer.writeback.clone().unwrap();
         let (pieces, mut asked) = mpsc::unbounded_channel();
         let done = tokio::spawn(async move {
-            assert_eq!(asked.recv().await, Some(0..SMALL));
+            let (piece, turn): Piece = asked.recv().await.unwrap();
+            assert!(piece == (0..SMALL) && turn.is_some());
             Err(std::io::Error::from_raw_os_error(libc::EIO))
         });
         *writeback.task.lock().unwrap() = Some(WritebackTask { pieces, done });
@@ -1561,7 +1607,7 @@ mod tests {
         let file = Arc::new(File::create(dir.path().join("output")).unwrap());
         let writeback = Writeback::default();
         let start = |piece: u64| {
-            writeback.start(&file, &LOAD, piece * PIECE..(piece + 1) * PIECE);
+            writeback.start(&file, &LOAD, piece * PIECE..(piece + 1) * PIECE, None);
         };
         (0..3).for_each(start);
         let task = writeback.task.lock().unwrap().take().unwrap();
@@ -1569,7 +1615,7 @@ mod tests {
         task.done.await.unwrap().unwrap();
         let others = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
         (0..10).for_each(start);
-        // The task and the two pieces that wait each hold the file.
+        // The task and the pieces that wait each hold the file.
         while Arc::strong_count(&file) < 4 {
             tokio::task::yield_now().await;
         }
