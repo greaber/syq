@@ -4565,12 +4565,14 @@ impl FsOps {
                 if puts.iter().any(|p| p.flags & flags::REPORT_IDENTITY != 0) {
                     Ok(Response::PublishedBatch(results))
                 } else {
-                    Ok(Response::Applied(
-                        results
-                            .into_iter()
-                            .map(|r| r.map(|_| Applied::Done))
-                            .collect(),
-                    ))
+                    let results = results
+                        .into_iter()
+                        .map(|r| r.map(|_| Applied::Done))
+                        .collect();
+                    Ok(match self.directory_turns.take() {
+                        Some(turns) => Response::AppliedInTurns(results, turns),
+                        None => Response::Applied(results),
+                    })
                 }
             }
             Request::HashBlocks {
@@ -4785,7 +4787,10 @@ impl FsOps {
             (Request::CopyLocal { dst, inplace, .. }, Response::EndpointError(error)) => {
                 self.annotate_permission_failure(dst, if *inplace { 0o100 } else { 0o300 }, error)
             }
-            (Request::PutSmallBatch(puts), Response::Applied(results)) => {
+            (
+                Request::PutSmallBatch(puts),
+                Response::Applied(results) | Response::AppliedInTurns(results, _),
+            ) => {
                 for (put, result) in puts.iter().zip(results) {
                     if let Err(error) = result {
                         self.annotate_permission_failure(&put.path, 0o300, error);

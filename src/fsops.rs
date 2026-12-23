@@ -656,6 +656,9 @@ pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
     prepared_small_copy: Option<PreparedSmallCopy>,
     small_writers: OnceLock<Option<rayon::ThreadPool>>,
+    /// How the current batch's turns in directories went, if they are on a
+    /// network filesystem.
+    directory_turns: Option<crate::proto::DirectoryTurns>,
     /// The patch whose new data is arriving in pieces, between `PatchBegin`
     /// and `PatchEnd`.
     patch_stream: Option<Box<small_batch::PatchStream>>,
@@ -1135,6 +1138,7 @@ impl FsOps {
             inherited_acls: Default::default(),
             prepared_small_copy: None,
             small_writers: OnceLock::new(),
+            directory_turns: None,
             patch_stream: None,
             compared_files: Default::default(),
             operator_selection: None,

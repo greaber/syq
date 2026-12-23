@@ -8,6 +8,7 @@
 use super::*;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 mod stream;
 pub(super) use stream::PatchStream;
@@ -1788,6 +1789,7 @@ impl FsOps {
     ) -> Vec<SmallOutcome> {
         // In-place files look their directories up once per batch.
         self.inplace_parents.lock().unwrap().clear();
+        self.directory_turns = None;
         let results = self.put_small_sources_in_batch(puts, sources, built);
         self.inplace_parents.lock().unwrap().clear();
         results
@@ -1956,12 +1958,16 @@ impl FsOps {
         #[cfg(not(target_os = "macos"))]
         let turn = || root.mutation_turn(&directory).ok();
         let source = |index: usize| sources.get(index).and_then(Option::as_ref);
+        let mut turns = crate::proto::DirectoryTurns::default();
+        let mut asked = Instant::now();
         let mut stages = Vec::with_capacity(run.len());
         let mut retry = Vec::new();
         {
             // A turn only schedules. If it cannot be taken, the operations
             // themselves report what is wrong with the path.
             let _turn = turn();
+            turns.waited += asked.elapsed();
+            asked = Instant::now();
             let reuse_clone_staging = run.len() > 1;
             #[cfg(target_os = "macos")]
             let first_index = run[0].0;
@@ -2033,16 +2039,18 @@ impl FsOps {
                 }
             }
         }
+        turns.held += asked.elapsed();
         // Writing data and metadata needs no directory turn. On a network
         // filesystem each step waits a round trip, so the files of a run
         // are written on threads of their own: every worker's runs proceed
         // at once, as when each worker wrote its files in turn. Only this
         // thread records observations, so the whole phase, metadata
         // included, counts as writing.
-        let network = stages.first().is_some_and(|(_, stage)| {
-            stages.len() > 1 && on_network_file_system(&stage.file, stage.created.dev())
-        });
-        let pool = network
+        let network = stages
+            .first()
+            .is_some_and(|(_, stage)| on_network_file_system(&stage.file, stage.created.dev()));
+        let parallel = network && stages.len() > 1;
+        let pool = parallel
             .then(|| {
                 self.small_writers
                     .get_or_init(|| {
@@ -2051,7 +2059,7 @@ impl FsOps {
                     .as_ref()
             })
             .flatten();
-        let written: Vec<Result<()>> = if network {
+        let written: Vec<Result<()>> = if parallel {
             let writing = self
                 .operation
                 .span(crate::transfer_observations::Stage::DestinationWrite);
@@ -2081,6 +2089,7 @@ impl FsOps {
             },
         );
         let mut published = Vec::with_capacity(stages.len());
+        asked = Instant::now();
         {
             // Replacing files contends across the whole filesystem on some
             // filesystems, so a burst that replaces any waits for admission
@@ -2090,6 +2099,8 @@ impl FsOps {
                 .any(|(index, _)| puts[*index].replaces)
                 .then(|| root.replacement_turn());
             let _turn = turn();
+            turns.waited += asked.elapsed();
+            asked = Instant::now();
             // Reopen from the root at the start of publication. Only ordinary
             // renames borrow this handle. Leave its descriptor available if
             // any publication in the run needs to open its own parent.
@@ -2116,6 +2127,12 @@ impl FsOps {
                     Err(error) => results[index] = Err(wire_error(&error)),
                 }
             }
+        }
+        turns.held += asked.elapsed();
+        if network && !self.restricted_destination() {
+            let all = self.directory_turns.get_or_insert_default();
+            all.waited += turns.waited;
+            all.held += turns.held;
         }
         // Closing a file is a round trip on NFS too, so on a network
         // filesystem the files are finished and closed on threads as well.
@@ -5385,6 +5402,43 @@ mod tests {
                 expected,
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn a_batch_on_a_network_filesystem_tells_how_its_turns_went() {
+        use crate::process::CommandExt;
+        const NETWORK: &str = "SYQ_TEST_NETWORK_FILESYSTEM";
+        let network = std::env::var_os(NETWORK).is_some();
+        let temporary = crate::test_support::tempdir().unwrap();
+        fs::create_dir(temporary.path().join("directory")).unwrap();
+        let mut ops = receiver(temporary.path());
+        let puts = (0..3).map(|n| put(&format!("logical/directory/{n}"), b"data"));
+        let request = Request::PutSmallBatch(puts.collect());
+        let started = Instant::now();
+        let (results, turns) = match ops.handle(&request) {
+            Response::AppliedInTurns(results, turns) => (results, Some(turns)),
+            Response::Applied(results) => (results, None),
+            other => panic!("unexpected {other:?}"),
+        };
+        let elapsed = started.elapsed();
+        assert!(results.len() == 3 && results.iter().all(|result| result.is_ok()));
+        assert_eq!(turns.is_some(), network);
+        if let Some(turns) = turns {
+            assert!(!turns.held.is_zero(), "{turns:?}");
+            assert!(
+                turns.held + turns.waited <= elapsed,
+                "{turns:?} {elapsed:?}"
+            );
+        } else {
+            // The setting is a process's, so the other half has its own.
+            let name = "fsops::small_batch::tests::a_batch_on_a_network_filesystem_tells_how_its_turns_went";
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(NETWORK, "1")
+                .status_guarded()
+                .unwrap();
+            assert!(status.success());
         }
     }
 

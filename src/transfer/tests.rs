@@ -699,6 +699,8 @@ fn pipeline_worker(
         lent: None,
         cached_clone_staging: false,
         fast_batch_files: 1,
+        one_request: false,
+        answered: std::time::Instant::now(),
         batch_budget: WorkBudget::default(),
         sharing: None,
         range_budget: None,
@@ -3046,6 +3048,139 @@ fn same_machine_batches_reach_the_receiver_in_groups_idle_workers_can_take() {
         assert_eq!(worker.progress.files_done.load(Relaxed), 130);
         sched.complete_fast_batch(batch.len());
         assert!(sched.finished());
+    }
+}
+
+#[test]
+fn replies_tell_how_many_workers_a_directory_can_use() {
+    use std::time::{Duration, Instant};
+    // How long the receiver holds the directory, and how long before it had
+    // stood in line for that.
+    for (held, waits, all) in [
+        (Duration::from_secs(3600), Duration::ZERO, false),
+        (Duration::from_nanos(1), Duration::ZERO, true),
+        // Time in line does not speak for more workers.
+        (
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            false,
+        ),
+    ] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, false);
+        sched.release_preflighted_work();
+        for i in 0..80 {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(32),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            answer: Some(Box::new(move |request| {
+                let Request::PutSmallBatch(puts) = request else {
+                    panic!("unexpected request {request:?}")
+                };
+                let asked = Instant::now();
+                std::thread::sleep(waits);
+                let waited = asked.elapsed();
+                let turns = crate::proto::DirectoryTurns { waited, held };
+                Response::AppliedInTurns(vec![Ok(Applied::Done); puts.len()], turns)
+            })),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.block) = (true, 4 << 20);
+        worker.fast_batch_files = 8;
+        worker.process_item(sched.next()).unwrap();
+        assert_eq!(worker.progress.files_done.load(Relaxed), 8);
+        // The worker is done with its batch, so its place is free.
+        let taken = std::iter::from_fn(|| sched.try_next()).count();
+        assert_eq!(taken, if all { 72 } else { 1 }, "{held:?} {waits:?}");
+    }
+}
+
+#[test]
+fn a_batch_for_a_busy_directory_goes_in_one_request() {
+    for (reads_fast, expected) in [(true, vec![8]), (false, vec![1, 4, 3])] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, reads_fast);
+        sched.release_preflighted_work();
+        for i in 0..if reads_fast { 40 } else { 8 } {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        let endpoint = || {
+            Arc::new(Mutex::new(PipelineState {
+                synchronous: true,
+                auto_small_size: Some(32),
+                ..Default::default()
+            }))
+        };
+        let (src, dst) = (endpoint(), endpoint());
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.block) = (true, 4 << 20);
+        worker.fast_batch_files = 2048;
+        if reads_fast {
+            worker.gate = Gate::new(2);
+        }
+        // Elsewhere a slow request makes the next ones smaller.
+        worker.batch_budget.start_with_one_file();
+        worker.process_item(sched.next()).unwrap();
+        let sizes: Vec<usize> = (dst.lock().unwrap().requests.iter())
+            .filter_map(|request| match request {
+                Request::PutSmallBatch(puts) => Some(puts.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, expected, "reads_fast={reads_fast}");
+    }
+}
+
+#[test]
+fn only_whole_files_count_as_changes_to_their_directory() {
+    for (whole, room) in [(true, false), (false, true)] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, true);
+        sched.release_preflighted_work();
+        for i in 0..40 {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(32),
+            ..Default::default()
+        }));
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            answer: Some(Box::new({
+                let (sched, found) = (sched.clone(), found.clone());
+                move |request| {
+                    // Another worker looks for work meanwhile.
+                    let item = sched.try_next();
+                    found.lock().unwrap().push(item.is_some());
+                    item.into_iter()
+                        .for_each(|item| sched.return_unstarted(item));
+                    match request {
+                        Request::PutSmallBatch(puts) => {
+                            Response::Applied(vec![Ok(Applied::Done); puts.len()])
+                        }
+                        _ => Response::Err("denied".into()),
+                    }
+                }
+            })),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.block) = (true, 4 << 20);
+        if !whole {
+            opts.tuning.copy_path = Some(crate::transfer_tuning::CopyPath::Ranges);
+        }
+        worker.process_item(sched.next()).unwrap();
+        assert_eq!(found.lock().unwrap()[0], room, "whole={whole}");
     }
 }
 

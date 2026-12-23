@@ -110,6 +110,10 @@ pub(super) struct Worker {
     /// a reusable APFS clone staging directory until explicitly flushed.
     pub(super) cached_clone_staging: bool,
     pub(super) fast_batch_files: usize,
+    /// The current batch goes in one request, however long that takes.
+    pub(super) one_request: bool,
+    /// When the current batch began, or its last request was answered.
+    pub(super) answered: std::time::Instant,
     pub(super) batch_budget: WorkBudget,
     /// The small-file batch being copied, whose unread files others can take.
     pub(super) sharing: Option<crate::sched::FastBatchHandle>,
@@ -679,6 +683,7 @@ impl Worker {
                 }
                 let progress = self.progress.clone();
                 let _copying = progress.copying_interval();
+                let _directory = (self.sched.in_directory(idx)).filter(|_| self.copies_whole(idx));
                 if self.snapshot_candidate(idx) {
                     self.snapshot_batch(idx)?;
                 } else if self.previews_in_group(idx) {
@@ -705,6 +710,9 @@ impl Worker {
                         self.gate.active()
                     };
                     let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
+                    let share = self.sched.directory_batch(idx, peers);
+                    self.one_request = share.is_some();
+                    let target = share.map_or(target, |files| files.min(self.fast_batch_files));
                     // Share at most one normal write window across active
                     // workers, even at high rates. A larger first file
                     // still goes alone.
@@ -741,7 +749,9 @@ impl Worker {
                         }
                     });
                     self.sched.mark_fast(fast.len() - 1);
-                    self.copy_claimed(fast, slow, upload)?;
+                    let copied = self.copy_claimed(fast, slow, upload);
+                    self.one_request = false;
+                    copied?;
                 } else {
                     let res = if self.opts.dry_run {
                         self.preview_file(idx)
@@ -795,6 +805,16 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Whether a file taken from the queue is copied whole in a batch, rather
+    /// than compared first.
+    fn copies_whole(&self, idx: usize) -> bool {
+        !self.snapshot_candidate(idx)
+            && !self.previews_in_group(idx)
+            && !self.look_ahead_hash(idx)
+            && !self.compare_candidate(idx)
+            && self.fast_eligible(idx)
     }
 
     /// Copy files claimed together: `fast` as one batch, whose claims are
@@ -1128,11 +1148,26 @@ impl Worker {
         results: &mut [Option<SmallPutOutcome>],
         early: Option<&crate::conn::BatchProgress>,
     ) -> Result<bool> {
-        let response = self.dst.recv()?;
+        let mut turns = crate::proto::DirectoryTurns::default();
+        let response = match self.dst.recv()? {
+            Response::AppliedInTurns(results, told) => {
+                turns = told;
+                Response::Applied(results)
+            }
+            response => response,
+        };
         let completed = match early {
             Some(early) => early.consume()?,
             None => std::time::Instant::now(),
         };
+        if self.sched.spreads_over_directories() {
+            // The receiver takes this worker's requests one after another.
+            let took = completed.saturating_duration_since(self.answered);
+            self.answered = completed;
+            let busy = took.saturating_sub(turns.waited);
+            self.sched
+                .note_directory_turns(sent.len(), busy, turns.held);
+        }
         let valid = Self::record_small_batch_reply(&sent, response, results);
         // A valid reply can still report a full destination. Stop local
         // workers before refilling the window. Already issued writes drain
@@ -1483,7 +1518,7 @@ impl Worker {
 
     /// How many small files to claim for one request.
     fn claim_limit(&self) -> WorkSize {
-        let mut limit = if self.adaptive_batches() {
+        let mut limit = if self.adaptive_batches() && !self.one_request {
             self.batch_budget.limit()
         } else {
             WorkSize::UNLIMITED
@@ -1617,6 +1652,7 @@ impl Worker {
         // drained after another group's error is still safe to requeue.
         let mut results = (0..jobs.len()).map(|_| None).collect::<Vec<_>>();
         self.sharing = Some(shared.clone());
+        self.answered = std::time::Instant::now();
         let result = self.transfer_small_batches(&jobs, groups, &mut results);
         self.sharing = None;
         let owned = self.sched.finish_fast_groups(&shared);
