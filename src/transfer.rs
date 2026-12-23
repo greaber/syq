@@ -819,6 +819,11 @@ pub struct Opts {
     /// The devices of a move's sources on which another inode number is another
     /// file (`fsops::kind_numbers_files`).
     pub numbered_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
+    /// For a move between local paths, the devices of its ends that show what
+    /// they hold with no other device number, wherever they are mounted.
+    pub local_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
+    /// Files of a move that can be their own destinations (`Opts::moved_file`).
+    pub doubtful: Mutex<Vec<source_removal::Doubtful>>,
 }
 
 impl Opts {
@@ -3938,6 +3943,8 @@ fn run_transfer(
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
+        local_devices: Default::default(),
+        doubtful: Default::default(),
     };
     // A private upload control may become a destination worker. Its reader
     // is created before planning, so allow the full comparison queue in case
@@ -5708,6 +5715,21 @@ fn run_transfer(
     let destination_filesystem = initial_destination_filesystem
         .as_ref()
         .and_then(|info| info.filesystem.clone());
+    if opts.moving && opts.same_host {
+        let sources = source_roots.get().into_iter().flatten();
+        let filesystems = sources
+            .filter_map(|root| root.filesystem.as_ref())
+            .chain(destination_filesystem.as_ref());
+        // A network filesystem can show what is on another one here, and overlayfs
+        // shows what is in the directories that it consists of.
+        let local = filesystems.filter(|it| {
+            !it.network && it.kind != "overlay" && crate::fsops::kind_numbers_files(&it.kind)
+        });
+        let devices = local.map(|filesystem| filesystem.device).collect();
+        opts.local_devices
+            .set(devices)
+            .expect("devices of both ends set once");
+    }
     #[cfg(debug_assertions)]
     let test_two_second_mtimes = std::env::var_os("SYQ_TEST_TWO_SECOND_MTIMES").is_some();
     #[cfg(not(debug_assertions))]
@@ -7527,6 +7549,12 @@ fn run_transfer(
     if !aborted && scan_err.is_none() && !collision {
         if let Err(error) = st.complete_hardlinks(&mut *src_ctl) {
             progress.error(&format!("syq: hardlink preservation: {error:#}"));
+        }
+        if opts.moving {
+            if let Err(error) = opts.tell_of_doubtful_files(&progress, &mut *src_ctl, &mut *st.dst)
+            {
+                progress.error(&format!("syq: look at the moved files again: {error:#}"));
+            }
         }
     }
     sched.clear_finished_work();
