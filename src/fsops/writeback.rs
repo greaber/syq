@@ -11,6 +11,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 pub(super) const INTERVAL: u64 = 8 * MIB;
@@ -550,10 +551,24 @@ pub(crate) fn on_local_disk(file: &File) -> bool {
     disk && !refused()
 }
 
-/// Write part of a file to the disk and wait for that part.
-pub(crate) fn write_out(file: &File, offset: u64, len: u64) -> io::Result<()> {
+/// Write part of a file to the disk and wait for that part. Tells how long the
+/// disk took: without the time that this thread ran or waited for a processor,
+/// which can be most of it on a busy machine.
+pub(crate) fn write_out(file: &File, offset: u64, len: u64) -> io::Result<Duration> {
+    let processor = || {
+        let times = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        let times = times
+            .split_whitespace()
+            .take(2)
+            .flat_map(|time| time.parse::<u64>());
+        Duration::from_nanos(times.sum())
+    };
+    let (started, before) = (Instant::now(), processor());
     let flags = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-    sync_range(file, offset, len, flags)
+    sync_range(file, offset, len, flags)?;
+    Ok(started
+        .elapsed()
+        .saturating_sub(processor().saturating_sub(before)))
 }
 
 /// Any error that Linux has met while writing the file to the disk by itself
