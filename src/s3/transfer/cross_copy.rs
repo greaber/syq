@@ -64,7 +64,7 @@ impl Source {
         uploads: Arc<crate::s3::cancel::Cancellation>,
     ) -> Result<Self> {
         let control = Arc::<crate::s3::tuning::ControlSamples>::default();
-        let outage = Arc::new(crate::s3::outage::Outage::default());
+        let outage = Arc::new(crate::s3::outage::Outage::new(options.retries));
         let (client, note, _) = client::connect_authorized(
             &mut options,
             control.clone(),
