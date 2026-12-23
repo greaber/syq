@@ -215,6 +215,9 @@ struct Workers {
     ready: Arc<tokio::sync::Notify>,
     upload: bool,
     runtime: tokio::runtime::Handle,
+    /// Any worker may start ssh for as long as it runs, also once the input
+    /// has been read or has failed, or the copy was cancelled.
+    _not_inherited: Arc<Vec<Arc<fd::NotInherited>>>,
 }
 impl Workers {
     fn run(&self, id: usize, permit: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
@@ -533,9 +536,7 @@ pub(crate) async fn execute(
         .map(fd::Descriptor::metadata_file)
         .transpose()?
         .flatten();
-    // Any worker may start ssh until all have ended, also once the input has
-    // been read or has failed.
-    let _not_inherited: Vec<_> = input
+    let not_inherited: Vec<_> = input
         .iter()
         .chain(output.iter())
         .chain(commit.iter())
@@ -582,6 +583,7 @@ pub(crate) async fn execute(
         ready: ready.clone(),
         upload: input.is_some(),
         runtime: tokio::runtime::Handle::current(),
+        _not_inherited: Arc::new(not_inherited),
     };
     let mut tasks = tokio::task::JoinSet::new();
     // How many workers no longer care whether the stream drains.

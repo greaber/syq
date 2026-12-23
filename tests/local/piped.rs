@@ -1,5 +1,6 @@
 //! The SSH logins of a copy from or to a pipe.
 use super::*;
+use std::os::fd::AsRawFd;
 use std::process::ChildStdin;
 use std::time::{Duration, Instant};
 
@@ -208,12 +209,11 @@ fn others_log_in_while_the_producer_takes_its_time() {
 #[test]
 fn a_stream_that_one_worker_cannot_keep_up_with_gets_others() {
     let t = Tmp::new();
-    // In pieces of any size, and also if few bytes fit into the queue.
-    let small = ["--performance-tuning", "request-size=32K"];
-    for (piece, options) in [(5 << 20, &[][..]), (10_000, &[]), (5 << 20, &small)] {
+    // In pieces of any size.
+    for piece in [5 << 20, 10_000] {
         let data = prng(5 << 20, 4);
         let (input, go) = (data.clone(), go_at(&t, 9));
-        let mut log = upload(&t, options, "target", move |mut pipe| {
+        let mut log = upload(&t, &[], "target", move |mut pipe| {
             for piece in input.chunks(piece) {
                 pipe.write_all(piece).unwrap();
             }
@@ -230,15 +230,19 @@ fn a_stream_that_one_worker_cannot_keep_up_with_gets_others() {
 #[test]
 fn a_burst_that_ends_at_once_gets_other_workers() {
     let t = Tmp::new();
-    let data = prng(12 << 20, 6);
-    let (input, go) = (data.clone(), go_at(&t, 3));
-    let log = upload(&t, &[], "target", move |mut pipe| {
-        pipe.write_all(&input).unwrap();
-        drop(pipe);
-        go();
-    });
-    assert_eq!(read(&t.path("target")), data);
-    assert!(log.len() > 2, "{log:?}");
+    // With small requests, fewer bytes fit into the queue.
+    let small = ["--performance-tuning", "request-size=32K"];
+    for (size, options) in [(12 << 20, &[][..]), (1_200_000, &small)] {
+        let data = prng(size, 6);
+        let (input, go) = (data.clone(), go_at(&t, 3));
+        let log = upload(&t, options, "target", move |mut pipe| {
+            pipe.write_all(&input).unwrap();
+            drop(pipe);
+            go();
+        });
+        assert_eq!(read(&t.path("target")), data);
+        assert!(log.len() > 2, "{log:?}");
+    }
 }
 
 #[test]
@@ -302,8 +306,24 @@ fn no_ssh_inherits_an_input_that_failed() {
     let t = Tmp::new();
     write(&t.path("go"), b"");
     write(&t.path("fails-once"), b"");
-    let (mut input, other) = std::os::unix::net::UnixStream::pair().unwrap();
-    input.write_all(b"unread").unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let input = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (other, _) = listener.accept().unwrap();
+    // So that closing it resets the connection.
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let set = unsafe {
+        libc::setsockopt(
+            other.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            std::ptr::from_ref(&linger).cast(),
+            size_of_val(&linger) as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0);
     let place = ["--src-fd", "7", "--to", "server", "--as", &t.s("target")];
     let child = command(&t, &place)
         .env("SEVEN", "yes")
@@ -311,7 +331,6 @@ fn no_ssh_inherits_an_input_that_failed() {
         .start()
         .unwrap();
     wait_until("a worker that connects", || !t.path("fails-once").exists());
-    // Reading from a socket fails once its other end closes with data unread.
     drop(other);
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success(), "{output:?}");
