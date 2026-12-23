@@ -30,9 +30,9 @@ pub(crate) struct SshMultiplexer {
     /// This run's private login may come from the command before and go on to
     /// the next one.
     pub(super) kept: Option<kept_login::KeptLogin>,
-    /// Cached ControlMaster TCP socket metadata keyed by master PID so shared
-    /// channels avoid re-scanning `/proc`.
-    pub(super) master_socket: std::sync::Mutex<Option<(u32, super::SshTcpSocket)>>,
+    /// Cached ControlMaster TCP socket metadata captured during `Offer`
+    /// handoff so shared channels reuse it without scanning `/proc`.
+    pub(super) master_socket: std::sync::Mutex<Option<super::SshTcpSocket>>,
 }
 
 impl Drop for SshMultiplexer {
@@ -615,19 +615,11 @@ impl SshMultiplexer {
         self.reuse_for_workers.load(Ordering::Relaxed)
     }
 
-    pub(super) fn note_master_socket(&self, pid: u32, socket: super::SshTcpSocket) {
-        *self.master_socket.lock().unwrap() = Some((pid, socket));
+    pub(super) fn note_master_socket(&self, socket: super::SshTcpSocket) {
+        *self.master_socket.lock().unwrap() = Some(socket);
     }
 
     pub(super) fn master_tcp_socket(&self) -> Option<super::SshTcpSocket> {
-        let pid = super::ssh_socket::peer_pid(&self.path)?;
-        if let Some((cached_pid, socket)) = *self.master_socket.lock().unwrap() {
-            if cached_pid == pid {
-                return Some(socket);
-            }
-        }
-        let socket = super::ssh_socket::resolve_pid(pid)?;
-        self.note_master_socket(pid, socket);
-        Some(socket)
+        *self.master_socket.lock().unwrap()
     }
 }

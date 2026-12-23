@@ -173,7 +173,8 @@ fn tcp_info_to_stats(info: &libc::tcp_info, len: usize) -> TcpSocketStats {
         ecn_ce_delivered: field!(tcpi_delivered_ce, info.tcpi_delivered_ce.into()),
         bytes_delivered: field!(
             tcpi_bytes_received,
-            info.tcpi_bytes_acked + info.tcpi_bytes_received
+            info.tcpi_bytes_acked
+                .saturating_add(info.tcpi_bytes_received)
         ),
     }
 }

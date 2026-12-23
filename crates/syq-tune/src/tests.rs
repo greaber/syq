@@ -1983,6 +1983,7 @@ fn tcp_signal(
         segments_sent: Some(segments_sent),
         bytes_retransmitted: None,
         bytes_sent: None,
+        ..Default::default()
     }
 }
 
@@ -3407,22 +3408,50 @@ fn driver_interrupted_first_files_schedules_from_rolled_back_count_and_clears_re
     assert!(after.recheck_down.is_none());
 }
 
+fn bulk_ssh_signal(
+    rtt_us: u64,
+    min_rtt_us: u64,
+    bytes_delivered: u64,
+    window_ms: u64,
+    ecn_ce: u64,
+    retransmits: u64,
+) -> CongestionSignal {
+    CongestionSignal {
+        bytes_delivered: Some(bytes_delivered),
+        window_ms: Some(window_ms),
+        ..tcp_signal(rtt_us, min_rtt_us, 10_000, ecn_ce, retransmits)
+    }
+}
+
 #[test]
-fn standing_queue_congestion_checks_queue_delay_and_ecn_without_blocking_random_loss() {
-    // 1 ms LAN: 3 ms floor ignores normal sub-ms jitter.
-    assert!(!tcp_signal(3_500, 1_000, 10_000, 0, 0).standing_queue_congestion());
-    assert!(tcp_signal(4_000, 1_000, 10_000, 0, 0).standing_queue_congestion());
+fn standing_queue_congestion_checks_queue_delay_bulk_flight_and_ecn_without_false_positives() {
+    // 1 ms LAN with bulk traffic in flight (~200 MB/s across 8 sockets): 3 ms floor.
+    assert!(!bulk_ssh_signal(3_500, 1_000, 500_000_000, 2_500, 0, 0).standing_queue_congestion());
+    assert!(bulk_ssh_signal(4_000, 1_000, 500_000_000, 2_500, 0, 0).standing_queue_congestion());
 
-    // 24 ms WAN: 12.5% threshold is 3 ms (floor = 3 ms).
-    assert!(!tcp_signal(24_100, 24_000, 10_000, 0, 0).standing_queue_congestion());
-    assert!(!tcp_signal(26_900, 24_000, 10_000, 0, 0).standing_queue_congestion());
-    assert!(tcp_signal(27_000, 24_000, 10_000, 0, 0).standing_queue_congestion());
+    // 24 ms WAN with bulk traffic (~400 MB/s): 12.5% threshold is 3 ms.
+    assert!(
+        !bulk_ssh_signal(24_100, 24_000, 1_000_000_000, 2_500, 0, 0).standing_queue_congestion()
+    );
+    assert!(
+        !bulk_ssh_signal(26_900, 24_000, 1_000_000_000, 2_500, 0, 0).standing_queue_congestion()
+    );
+    assert!(bulk_ssh_signal(27_000, 24_000, 1_000_000_000, 2_500, 0, 0).standing_queue_congestion());
     // 24.72 ms WAN with +5.97 ms standing queue (measured on 4 Gbit/s SSH).
-    assert!(tcp_signal(30_688, 24_720, 10_000, 0, 0).standing_queue_congestion());
+    assert!(bulk_ssh_signal(30_688, 24_720, 680_000_000, 1_000, 0, 0).standing_queue_congestion());
 
-    // 80 ms WAN: 12.5% threshold is 10 ms.
-    assert!(!tcp_signal(89_000, 80_000, 10_000, 0, 0).standing_queue_congestion());
-    assert!(tcp_signal(90_000, 80_000, 10_000, 0, 0).standing_queue_congestion());
+    // 80 ms WAN with bulk traffic: 12.5% threshold is 10 ms.
+    assert!(!bulk_ssh_signal(89_000, 80_000, 500_000_000, 2_500, 0, 0).standing_queue_congestion());
+    assert!(bulk_ssh_signal(90_000, 80_000, 500_000_000, 2_500, 0, 0).standing_queue_congestion());
+
+    // Slow server storage / delayed-ACK request-reply on an idle link must NOT
+    // trigger standing queue congestion even with +9–15 ms apparent RTT delay.
+    // Reproduces: 2 ms RTT, 60 ms server open delay, 8 KB files (~250 KiB in 2.5 s).
+    assert!(!bulk_ssh_signal(11_200, 2_000, 250_000, 2_500, 0, 0).standing_queue_congestion());
+    // Reproduces: loopback request/reply (6.5 us min_rtt, 15.2 ms delayed ACK, ~1.4 MiB in 2.5 s).
+    assert!(!bulk_ssh_signal(15_200, 7, 1_400_000, 2_500, 0, 0).standing_queue_congestion());
+    // Missing bulk telemetry never suppresses growth on delay alone.
+    assert!(!tcp_signal(35_000, 24_000, 10_000, 0, 0).standing_queue_congestion());
 
     // ECN CE marks trip standing congestion even when AQM keeps queue low.
     assert!(tcp_signal(24_100, 24_000, 10_000, 15, 0).standing_queue_congestion());
@@ -3431,35 +3460,52 @@ fn standing_queue_congestion_checks_queue_delay_and_ecn_without_blocking_random_
 
     // Raw retransmits without queue or ECN do NOT block SSH expansion so
     // random-loss unsaturated WANs can still open more streams.
-    assert!(!tcp_signal(24_100, 24_000, 10_000, 0, 25).standing_queue_congestion());
+    assert!(!bulk_ssh_signal(24_100, 24_000, 500_000_000, 2_500, 0, 25).standing_queue_congestion());
 
     // Zero sockets never reports congestion.
     let empty = CongestionSignal {
         sockets: 0,
-        ..tcp_signal(35_000, 24_000, 10_000, 15, 0)
+        ..bulk_ssh_signal(35_000, 24_000, 500_000_000, 2_500, 15, 0)
     };
     assert!(!empty.standing_queue_congestion());
 }
 
 #[test]
-fn ssh_initial_and_hold_skip_upward_expansion_while_standing_queue_persists() {
-    let queued = tcp_signal(31_000, 24_000, 10_000, 0, 0);
-    let clean = tcp_signal(24_100, 24_000, 10_000, 0, 0);
-    let random_loss = tcp_signal(24_100, 24_000, 10_000, 0, 30);
+fn ssh_standing_queue_holds_without_locking_out_transient_bursts_explore_or_refine() {
+    let queued = bulk_ssh_signal(31_000, 24_000, 1_000_000_000, 2_500, 0, 0);
+    let clean = bulk_ssh_signal(24_100, 24_000, 1_000_000_000, 2_500, 0, 0);
+    let random_loss = bulk_ssh_signal(24_100, 24_000, 1_000_000_000, 2_500, 0, 30);
 
-    // Saturated SSH baseline settles directly in Hold without probing 8 -> 16.
-    let mut policy = Policy::new(8, 8, 64).with_transport(TransportProfile::Ssh);
-    assert_eq!(policy.observe_with_congestion(400.0, Some(queued)), 8);
-    assert_eq!(policy.state, State::Hold);
-    assert!(!policy.startup_doubling);
+    // A single transient queued baseline holds at 8 without disabling
+    // startup_doubling or imposing a 15 s lockout: the VERY NEXT clean window
+    // immediately doubles 8 -> 16.
+    let mut transient = Policy::new(8, MIN, 64).with_transport(TransportProfile::Ssh);
+    assert_eq!(transient.observe_with_congestion(400.0, Some(queued)), 8);
+    assert_eq!(transient.state, State::Hold);
+    assert!(transient.startup_doubling);
+    assert_eq!(transient.observe_with_congestion(400.0, Some(clean)), 16);
 
-    // Even once due[Up] elapses, persistent standing queue suppresses upward probes.
-    policy.advance_time(SAMPLE * (PROBE_EVERY + 1) as u32, SAMPLE);
-    assert_eq!(policy.observe_with_congestion(400.0, Some(queued)), 8);
-    assert_eq!(policy.state, State::Hold);
+    // Persistent standing queue keeps suppressing upward probes across ticks.
+    let mut persistent = Policy::new(8, 8, 64).with_transport(TransportProfile::Ssh);
+    assert_eq!(persistent.observe_with_congestion(400.0, Some(queued)), 8);
+    persistent.advance_time(SAMPLE * (PROBE_EVERY + 1) as u32, SAMPLE);
+    assert_eq!(persistent.observe_with_congestion(400.0, Some(queued)), 8);
+    assert_eq!(persistent.state, State::Hold);
+    assert_eq!(persistent.observe_with_congestion(400.0, Some(clean)), 16);
 
-    // Once the queue drains, the next Hold window resumes upward probing.
-    assert!(policy.observe_with_congestion(400.0, Some(clean)) > 8);
+    // State::Explore gain that saturates at 16 holds at 16 instead of proposing 32.
+    let mut explore = Policy::new(8, MIN, 64).with_transport(TransportProfile::Ssh);
+    assert_eq!(explore.observe_with_congestion(200.0, Some(clean)), 16);
+    explore.activated();
+    assert_eq!(explore.observe_with_congestion(350.0, Some(queued)), 16);
+    assert_eq!(explore.state, State::Hold);
+    // Once queue clears on the next window, it can still probe above 16.
+    assert_eq!(explore.observe_with_congestion(350.0, Some(clean)), 32);
+
+    // Cached/refined SSH copies (Policy::refine) keep the standing-queue guard.
+    let mut refined = Policy::refine(8, MIN, 64).with_transport(TransportProfile::Ssh);
+    assert_eq!(refined.observe_with_congestion(400.0, Some(queued)), 8);
+    assert_eq!(refined.state, State::Hold);
 
     // Random non-congestive loss (no standing queue/ECN) still doubles 8 -> 16.
     let mut lossy = Policy::new(8, MIN, 64).with_transport(TransportProfile::Ssh);
@@ -3498,6 +3544,7 @@ fn congested_ssh_skips_speculative_setup_while_clean_ssh_keeps_early_doubling() 
         origin: Instant,
         gate: Arc<Gate>,
         signal: CongestionSignal,
+        allows_short_ssh: bool,
         remaining_bytes: u64,
         rate_bps: f64,
         steps: AtomicUsize,
@@ -3569,7 +3616,7 @@ fn congested_ssh_skips_speculative_setup_while_clean_ssh_keeps_early_doubling() 
             }
         }
         fn allows_short_ssh_sample(&self) -> bool {
-            true
+            self.allows_short_ssh
         }
         fn sample_congestion(&self, _active: usize) -> Option<CongestionSignal> {
             Some(self.signal)
@@ -3579,11 +3626,21 @@ fn congested_ssh_skips_speculative_setup_while_clean_ssh_keeps_early_doubling() 
         }
     }
 
-    let clean = tcp_signal(24_100, 24_000, 10_000, 0, 0);
-    let congested = tcp_signal(31_000, 24_000, 10_000, 0, 0);
+    let clean = CongestionSignal {
+        bytes_delivered: Some(500_000_000),
+        ..tcp_signal(24_100, 24_000, 10_000, 0, 0)
+    };
+    let congested = CongestionSignal {
+        bytes_delivered: Some(500_000_000),
+        ..tcp_signal(31_000, 24_000, 10_000, 0, 0)
+    };
     // Remaining work (~6.5 s at 500 MB/s = 3.25 GiB) fits short_ssh_setup (5.5 s)
     // and prepared_ssh_score (5 s), but not a full 2.5 s baseline + 7.5 s probe.
-    let run_case = |signal: CongestionSignal| -> (Vec<usize>, usize) {
+    let run_case = |signal: CongestionSignal,
+                    allows_short_ssh: bool,
+                    remaining_bytes: u64,
+                    max_steps: usize|
+     -> (Vec<usize>, usize) {
         let origin = Instant::now();
         let gate = Gate::new(8);
         for id in 0..8 {
@@ -3595,10 +3652,11 @@ fn congested_ssh_skips_speculative_setup_while_clean_ssh_keeps_early_doubling() 
             origin,
             gate: gate.clone(),
             signal,
-            remaining_bytes: 3_250_000_000,
+            allows_short_ssh,
+            remaining_bytes,
             rate_bps: 500_000_000.0,
             steps: AtomicUsize::new(0),
-            max_steps: 12, // 3.0 s total simulated time
+            max_steps,
             aborted: AtomicBool::new(false),
         });
         let spawned = Mutex::new(Vec::new());
@@ -3617,18 +3675,24 @@ fn congested_ssh_skips_speculative_setup_while_clean_ssh_keeps_early_doubling() 
     };
 
     // Uncongested SSH with telemetry still speculatively opens 8..16 and doubles early.
-    let (clean_spawned, clean_peak) = run_case(clean);
+    let (clean_spawned, clean_peak) = run_case(clean, true, 3_250_000_000, 12);
     assert_eq!(clean_spawned, (8..16).collect::<Vec<_>>());
     assert_eq!(clean_peak, 16);
 
-    // Saturated SSH (standing queueing delay) skips speculative pre-connect and
-    // early doubling, so a medium copy never opens wasted connections.
-    let (cong_spawned, cong_peak) = run_case(congested);
+    // Saturated SSH (standing queueing delay with bulk flight) skips speculative
+    // pre-connect and early doubling, so a medium copy never opens wasted connections.
+    let (cong_spawned, cong_peak) = run_case(congested, true, 3_250_000_000, 12);
     assert!(
         cong_spawned.is_empty(),
         "congested SSH must not open speculative workers: {cong_spawned:?}"
     );
     assert_eq!(cong_peak, 8);
+
+    // Mixed TCP+SSH route (`allows_short_ssh_sample() == false`) must NOT apply
+    // the pure-SSH standing-queue veto: full-window baseline still advances 8 -> 16.
+    let (mixed_spawned, mixed_peak) = run_case(congested, false, 20_000_000_000, 20);
+    assert_eq!(mixed_spawned, (8..16).collect::<Vec<_>>());
+    assert_eq!(mixed_peak, 16);
 }
 
 #[test]

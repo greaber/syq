@@ -43,9 +43,9 @@ use bootstrap::*;
 pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use ssh_socket::resolve_pid_for_test;
-pub(crate) use ssh_socket::{DiagError, NetlinkDiag, SshTcpSocket};
+pub(crate) use ssh_socket::{
+    from_stream as ssh_socket_from_stream, DiagError, NetlinkDiag, SshTcpSocket,
+};
 pub(crate) use tcp_socket::*;
 pub(crate) use udp::{Replaceable, UdpRoute};
 
@@ -3918,9 +3918,10 @@ impl RemoteSpec {
         }
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
+        let mut offered_ssh_socket = None;
         if let Some(offer) = offer {
             let mut over = false;
-            let served = offer.serve(&output, &cancelled, || {
+            let (served, ssh_socket) = offer.serve_with_socket(&output, &cancelled, || {
                 let _ = child.kill();
                 // These may signal the child until the child is reaped.
                 drop((worker_setup.take(), approved_login.take()));
@@ -3938,15 +3939,32 @@ impl RemoteSpec {
                     setups,
                 );
             }
+            if served {
+                offered_ssh_socket = ssh_socket;
+                if ssh_connection == SshConnection::Control {
+                    if let (Some(mux), Some(socket)) = (&self.ssh_multiplexer, ssh_socket) {
+                        mux.note_master_socket(socket);
+                    }
+                }
+            }
         }
+        let multiplexed_ssh = matches!(
+            ssh_connection,
+            SshConnection::Worker | SshConnection::OptionalChannel
+        );
+        let ssh_socket = offered_ssh_socket
+            .or_else(|| {
+                multiplexed_ssh
+                    .then(|| self.ssh_multiplexer.as_ref()?.master_tcp_socket())
+                    .flatten()
+            })
+            .map(std::sync::Arc::new);
         let transport = Transport {
             child: Some(child),
             approved_login,
             worker_setup,
-            multiplexed_ssh: matches!(
-                ssh_connection,
-                SshConnection::Worker | SshConnection::OptionalChannel
-            ),
+            ssh_socket,
+            multiplexed_ssh,
             own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             admission,
             ..Transport::new(
@@ -4587,6 +4605,7 @@ struct Transport<R, W> {
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     worker_setup: Option<SetupWatch>,
     data_socket: Option<DataSocket>,
+    ssh_socket: Option<std::sync::Arc<SshTcpSocket>>,
     /// For one over UDP, or in place of one.
     udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
@@ -4610,6 +4629,7 @@ impl<R, W> Transport<R, W> {
             approved_login: None,
             worker_setup: None,
             data_socket: None,
+            ssh_socket: None,
             udp: None,
             named_socket: None,
             multiplexed_ssh: false,
@@ -4699,6 +4719,14 @@ impl RemoteSpec {
         };
         let udp = (transport.udp.zip(transport.data_socket.as_ref()))
             .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
+        let ssh_socket = if !self.local_process
+            && transport.data_socket.is_none()
+            && transport.named_socket.is_none()
+        {
+            transport.ssh_socket
+        } else {
+            None
+        };
         let conn = RemoteConn {
             batch_receipts,
             transport_stop: transport.pacing.as_ref().map(|p| p.scheduler.clone()),
@@ -4717,47 +4745,18 @@ impl RemoteSpec {
             write_stream: None,
             peer: None,
             data_socket: transport.data_socket,
-            ssh_socket: None,
+            ssh_socket,
             udp,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
             own_ssh: transport.own_ssh,
             detached: false,
         };
-        let is_control = matches!(role, ConnectionRole::Control);
-        let mut conn = finish(hello(conn, compress, transport.token, role))?;
+        let conn = finish(hello(conn, compress, transport.token, role))?;
         // Authenticate within the fixed handshake deadline even at tiny caps.
         handshake.store(false, std::sync::atomic::Ordering::Release);
         self.record_peer(&conn);
-        if !self.local_process && conn.data_socket.is_none() {
-            conn.ssh_socket = self.resolve_ssh_socket(&conn, is_control);
-        }
         Ok(conn)
-    }
-
-    fn resolve_ssh_socket(
-        &self,
-        conn: &RemoteConn,
-        is_control: bool,
-    ) -> Option<std::sync::Arc<SshTcpSocket>> {
-        if let Some(pid) = conn.child.as_ref().map(Child::id) {
-            if let Some(socket) = ssh_socket::resolve_pid(pid) {
-                if is_control && !conn.multiplexed_ssh {
-                    if let Some(mux) = &self.ssh_multiplexer {
-                        mux.note_master_socket(pid, socket);
-                    }
-                }
-                return Some(std::sync::Arc::new(socket));
-            }
-        }
-        if conn.multiplexed_ssh || is_control {
-            return self
-                .ssh_multiplexer
-                .as_ref()
-                .and_then(|mux| mux.master_tcp_socket())
-                .map(std::sync::Arc::new);
-        }
-        None
     }
 }
 

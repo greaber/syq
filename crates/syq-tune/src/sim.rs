@@ -208,6 +208,7 @@ impl CongestionModel {
                     segments_sent: Some(SEGMENTS_PER_WINDOW),
                     bytes_retransmitted: None,
                     bytes_sent: None,
+                    ..Default::default()
                 }
             }
             CongestionModel::EcnKnee {
@@ -235,6 +236,7 @@ impl CongestionModel {
                     segments_sent: Some(SEGMENTS_PER_WINDOW),
                     bytes_retransmitted: None,
                     bytes_sent: None,
+                    ..Default::default()
                 }
             }
             CongestionModel::LossyWan {
@@ -262,6 +264,7 @@ impl CongestionModel {
                     segments_sent: Some(SEGMENTS_PER_WINDOW),
                     bytes_retransmitted: None,
                     bytes_sent: None,
+                    ..Default::default()
                 }
             }
             CongestionModel::MildJitter {
@@ -281,6 +284,7 @@ impl CongestionModel {
                     segments_sent: Some(SEGMENTS_PER_WINDOW),
                     bytes_retransmitted: None,
                     bytes_sent: None,
+                    ..Default::default()
                 }
             }
         }

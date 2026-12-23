@@ -236,6 +236,11 @@ const QUEUE_DELAY_RATIO: f64 = 1.5;
 /// unsaturated links stay near 0 ms, while saturated links build >= 6–25+ ms.
 const STANDING_QUEUE_MIN_RTT_FRACTION: u64 = 8;
 const MIN_STANDING_QUEUE_DELAY_US: u64 = 3_000;
+/// Minimum delivered bytes per socket and estimated bytes in flight per socket
+/// (via Little's Law) before treating standing RTT inflation as bottleneck
+/// queueing rather than delayed ACKs on a slow request/reply server.
+const MIN_STANDING_DELIVERED_PER_SOCKET: u64 = 64 * 1024;
+const MIN_STANDING_IN_FLIGHT_PER_SOCKET: f64 = 16.0 * 1024.0;
 /// Minimum ECN CE marks in the probe window before checking rate surge.
 const MIN_ECN_CE_DELTA: u64 = 4;
 /// Minimum absolute increase in ECN CE mark fraction (0.1% of sent segments).
@@ -503,12 +508,51 @@ pub struct CongestionSignal {
     /// Bytes sent during this window (denominator for byte-retransmit fallback).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_sent: Option<u64>,
+    /// Total bytes delivered (acknowledged sent + received) during this window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_delivered: Option<u64>,
+    /// Elapsed milliseconds covered by this snapshot's byte/segment deltas.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_ms: Option<u64>,
 }
 
 impl CongestionSignal {
+    /// Stamp the elapsed window duration if not already recorded.
+    pub fn with_window(mut self, window: Duration) -> Self {
+        if self.window_ms.is_none() {
+            let ms = window.as_millis().min(u64::MAX as u128) as u64;
+            if ms > 0 {
+                self.window_ms = Some(ms);
+            }
+        }
+        self
+    }
+
+    /// Whether the active sockets moved enough bulk data in flight to trust
+    /// standing RTT inflation as network queueing rather than delayed ACKs
+    /// waiting on slow request/reply storage.
+    fn bulk_in_flight(self) -> bool {
+        let (Some(delivered), Some(window_ms), Some(rtt_us)) =
+            (self.bytes_delivered, self.window_ms, self.rtt_us)
+        else {
+            return false;
+        };
+        if self.sockets == 0 || window_ms == 0 || rtt_us == 0 {
+            return false;
+        }
+        if delivered < (self.sockets as u64).saturating_mul(MIN_STANDING_DELIVERED_PER_SOCKET) {
+            return false;
+        }
+        let window_s = window_ms as f64 / 1_000.0;
+        let rate_per_socket = delivered as f64 / (self.sockets as f64 * window_s);
+        let in_flight = rate_per_socket * (rtt_us as f64 / 1_000_000.0);
+        in_flight >= MIN_STANDING_IN_FLIGHT_PER_SOCKET
+    }
+
     /// Whether this single snapshot already shows standing bottleneck-queue
-    /// saturation (standing queueing delay >= max(3 ms, 12.5% of propagation
-    /// RTT) or ECN CE marks above the existing rate threshold).
+    /// saturation: either explicit ECN CE marks above the rate threshold, or
+    /// standing queueing delay >= max(3 ms, 12.5% of propagation RTT) backed by
+    /// sustained bulk traffic in flight.
     ///
     /// Raw retransmits without queueing delay or ECN CE are intentionally
     /// excluded so random non-congestive packet loss on an unsaturated WAN can
@@ -517,12 +561,13 @@ impl CongestionSignal {
         if self.sockets == 0 {
             return false;
         }
-        let queued = self.queueing_delay_us.is_some_and(|queue_us| {
-            let ref_min_rtt = self.min_rtt_us.unwrap_or(0);
-            let floor =
-                (ref_min_rtt / STANDING_QUEUE_MIN_RTT_FRACTION).max(MIN_STANDING_QUEUE_DELAY_US);
-            queue_us >= floor
-        });
+        let queued = self.bulk_in_flight()
+            && self.queueing_delay_us.is_some_and(|queue_us| {
+                let ref_min_rtt = self.min_rtt_us.unwrap_or(0);
+                let floor = (ref_min_rtt / STANDING_QUEUE_MIN_RTT_FRACTION)
+                    .max(MIN_STANDING_QUEUE_DELAY_US);
+                queue_us >= floor
+            });
         let ecn_ce = rate_surged(
             self.ecn_ce_delivered.map(|_| 0),
             self.ecn_ce_delivered,
@@ -658,6 +703,7 @@ pub fn assess_congestion(base: CongestionSignal, now: CongestionSignal) -> Conge
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[allow(clippy::large_enum_variant)]
 enum State {
     /// Waiting for the starting count's first useful measurement.
     Initial,
@@ -698,6 +744,11 @@ pub struct Policy {
     local_discovery: bool,
     /// Only SSH transfers starting with coarse search qualify for a faster ramp.
     ssh_discovery: bool,
+    /// Pure-SSH transfers suppress upward worker expansion when standing
+    /// bottleneck-queue congestion is already observed on active sockets.
+    /// Preserved across `Policy::refine` and `resource_limit`, and disabled
+    /// when direct TCP sockets participate on a mixed route.
+    ssh_standing_queue_guard: bool,
     require_gain: bool,
     /// Scores come from the first files only (`first_files`).
     first_files: bool,
@@ -778,6 +829,7 @@ impl Policy {
             startup_doubling: true,
             local_discovery: false,
             ssh_discovery: false,
+            ssh_standing_queue_guard: false,
             require_gain: false,
             first_files: false,
             state: State::Initial,
@@ -1004,7 +1056,17 @@ impl Policy {
         self.upward_max_backoff_ticks = profile.upward_max_backoff_ticks();
         self.local_discovery = profile == TransportProfile::Local && self.startup_doubling;
         self.ssh_discovery = profile == TransportProfile::Ssh && self.startup_doubling;
+        self.ssh_standing_queue_guard = profile == TransportProfile::Ssh;
         self
+    }
+
+    fn disable_ssh_standing_queue_guard(&mut self) {
+        self.ssh_standing_queue_guard = false;
+    }
+
+    fn ssh_standing_queue_blocks_up(&self, congestion: Option<CongestionSignal>) -> bool {
+        self.ssh_standing_queue_guard
+            && congestion.is_some_and(CongestionSignal::standing_queue_congestion)
     }
 
     pub fn upward_max_backoff_ticks(&self) -> usize {
@@ -1523,10 +1585,9 @@ impl Policy {
 
     fn begin_due_probe(&mut self, base: f64, congestion: Option<CongestionSignal>) {
         let down = self.due[Direction::Down.index()] <= self.tick && self.n > self.min;
-        let standing_queue = self.ssh_discovery
-            && congestion.is_some_and(CongestionSignal::standing_queue_congestion);
-        let up =
-            self.due[Direction::Up.index()] <= self.tick && self.n < self.max && !standing_queue;
+        let up = self.due[Direction::Up.index()] <= self.tick
+            && self.n < self.max
+            && !self.ssh_standing_queue_blocks_up(congestion);
         // Up is the deterministic tie-break. It is a prior, not an invariant:
         // a failed upward probe backs off independently, allowing down to win.
         let direction = match (down, up) {
@@ -1617,14 +1678,12 @@ impl Policy {
                 let may_drop = (self.remembered.as_ref()).is_some_and(|known| self.n > known.usual);
                 self.empty_start |= score == 0.0 && (self.n < self.max || may_drop);
                 if score > 0.0 {
-                    if self.ssh_discovery
-                        && congestion.is_some_and(CongestionSignal::standing_queue_congestion)
-                    {
+                    if self.ssh_standing_queue_blocks_up(congestion) {
                         // Active SSH sockets already fill the bottleneck queue;
-                        // hold here instead of opening extra connections that
-                        // cannot expand link capacity.
-                        self.startup_doubling = false;
-                        self.due[Direction::Up.index()] = self.tick + PROBE_EVERY;
+                        // hold here while keeping `startup_doubling` and
+                        // `due[Up] = tick` so a transient burst that clears on
+                        // the very next window immediately resumes doubling.
+                        self.due[Direction::Up.index()] = self.tick;
                         self.due[Direction::Down.index()] = self.tick + PROBE_EVERY;
                         self.state = State::Hold;
                     } else if !self.begin(Direction::Up, score, congestion) {
@@ -1708,9 +1767,15 @@ impl Policy {
                     self.fails[idx] = 0;
                     self.due[inverse] = self.due[inverse].max(self.tick + PROBE_EVERY);
                     self.state = State::Hold;
-                    // Success is direct evidence that there may be more gain
-                    // in the same direction, so continue immediately.
-                    self.begin(direction, score, congestion);
+                    if direction == Direction::Up && self.ssh_standing_queue_blocks_up(congestion) {
+                        // The new worker count already saturated the bottleneck
+                        // queue; hold here instead of opening another step.
+                        self.due[idx] = self.tick;
+                    } else {
+                        // Success is direct evidence that there may be more gain
+                        // in the same direction, so continue immediately.
+                        self.begin(direction, score, congestion);
+                    }
                 } else if skipped {
                     self.fails[idx] += 1;
                     self.set_candidate(STARTUP_STEP * from);
@@ -2233,6 +2298,8 @@ struct Observations {
     began: (Instant, (u64, u64)),
     /// The same for the current interval.
     start: Instant,
+    /// When the current congestion counter baseline was established.
+    congestion_start: Instant,
     last: (u64, u64),
     /// Where every interval of the evidence began, and what the last score was
     /// made of. A score can leave out the first intervals.
@@ -2252,6 +2319,7 @@ impl Observations {
         Self {
             began: (start, last),
             start,
+            congestion_start: start,
             last,
             begins: Vec::new(),
             scored: history::Speed {
@@ -2302,10 +2370,15 @@ impl Observations {
         let base = (active == policy.n).then(|| policy.probe_base()).flatten();
         let score = if let Some(rate) = rate.filter(|_| usable) {
             self.last_rate = Some(rate);
-            let standing_queue = || {
-                meter
-                    .peek_congestion(active)
-                    .is_some_and(CongestionSignal::standing_queue_congestion)
+            let congestion_window = end.duration_since(self.congestion_start);
+            let mut cached_standing_queue: Option<bool> = None;
+            let mut standing_queue = || {
+                *cached_standing_queue.get_or_insert_with(|| {
+                    meter
+                        .peek_congestion(active)
+                        .map(|signal| signal.with_window(congestion_window))
+                        .is_some_and(CongestionSignal::standing_queue_congestion)
+                })
             };
             let score = self
                 .evidence
@@ -2338,9 +2411,16 @@ impl Observations {
             self.evidence.clear();
             self.prepare_ssh = None;
             meter.reset_congestion();
+            self.congestion_start = end;
             None
         };
-        let congestion = score.as_ref().and_then(|_| meter.sample_congestion(active));
+        let congestion = score.as_ref().and_then(|_| {
+            let window = end.duration_since(self.congestion_start);
+            self.congestion_start = end;
+            meter
+                .sample_congestion(active)
+                .map(|signal| signal.with_window(window))
+        });
         if trace.recording() {
             let disposition = if !settled {
                 "active_workers_settling"
@@ -2447,6 +2527,9 @@ pub fn run_with_interval<S: WorkSource>(
             });
         }
         policy.advance_time(gate.since(policy_start), sample);
+        if !meter.allows_short_ssh_sample() {
+            policy.disable_ssh_standing_queue_guard();
+        }
         if sched.is_aborted() || sched.finished() {
             break;
         }
@@ -2458,6 +2541,7 @@ pub fn run_with_interval<S: WorkSource>(
             active = gate.active().min(gate.resource_limit());
             policy = Policy {
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
+                ssh_standing_queue_guard: policy.ssh_standing_queue_guard,
                 ..Policy::refine(active, MIN, gate.resource_limit())
             };
             meter.set_active(active);
@@ -2627,21 +2711,33 @@ pub fn run_with_interval<S: WorkSource>(
                         .last_rate
                         .map_or(0, |rate| (rate * lead.as_secs_f64()).ceil() as u64),
                 );
-        let speculate = !short_ssh_probe
+        let can_speculate = !short_ssh_probe
             && gate.ready_through(active)
-            && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT)
-            && !(meter.allows_short_ssh_sample()
-                && forecast.is_some()
-                && meter
-                    .peek_congestion(active)
-                    .is_some_and(CongestionSignal::standing_queue_congestion));
+            && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT);
         let mut plan = policy.connection_plan(
             &observations.evidence,
             sample,
             gate.since(observations.start),
             lead,
-            speculate,
+            can_speculate,
         );
+        if can_speculate
+            && plan.connect > policy.n
+            && policy.ssh_standing_queue_guard
+            && forecast.is_some()
+            && meter
+                .peek_congestion(active)
+                .map(|signal| signal.with_window(gate.since(observations.congestion_start)))
+                .is_some_and(CongestionSignal::standing_queue_congestion)
+        {
+            plan = policy.connection_plan(
+                &observations.evidence,
+                sample,
+                gate.since(observations.start),
+                lead,
+                false,
+            );
+        }
         // Ask for them until the measurement ends, so that a failed login is
         // tried again. The usual checks still decide whether to use them.
         if observations.prepare_ssh == Some(preparation_count) {

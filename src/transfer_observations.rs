@@ -407,13 +407,11 @@ struct TrackedSshSocket {
     socket: crate::conn::SshTcpSocket,
     owners: Vec<(usize, std::sync::Weak<crate::conn::SshTcpSocket>)>,
     previous: Option<crate::proto::TcpSocketStats>,
-    min_rtt_us: Option<u64>,
 }
 #[derive(Default)]
 struct TcpCongestionState {
     sockets: Vec<TrackedTcpSocket>,
     ssh_sockets: Vec<TrackedSshSocket>,
-    ssh_route_min_rtt_us: std::collections::HashMap<std::net::SocketAddr, u64>,
     ssh_diag: Option<crate::conn::NetlinkDiag>,
     ssh_diag_unsupported: bool,
 }
@@ -443,15 +441,57 @@ fn record_min_rtt(min_rtt: &mut Option<u64>, stats: &crate::proto::TcpSocketStat
     }
 }
 
-fn record_ssh_route_min_rtt(
-    routes: &mut std::collections::HashMap<std::net::SocketAddr, u64>,
-    peer: std::net::SocketAddr,
-    stats: &crate::proto::TcpSocketStats,
+fn socket_windowed_min_rtt(stats: &crate::proto::TcpSocketStats) -> Option<u64> {
+    stats
+        .min_rtt_us
+        .and_then(valid_min_rtt_us)
+        .or_else(|| stats.rtt_us.filter(|&v| v > 0))
+}
+
+fn median_u64(values: &mut [u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    Some(if values.len().is_multiple_of(2) {
+        values[mid - 1].midpoint(values[mid])
+    } else {
+        values[mid]
+    })
+}
+
+/// Apply the per-peer median of established sockets' windowed `tcpi_min_rtt`
+/// values so freshly opened probe sockets inherit the peer's current unloaded
+/// propagation RTT without clinging to an eternal minimum or a single ECMP
+/// outlier.
+fn apply_established_peer_min_rtt(
+    samples: &mut [(
+        crate::proto::TcpSocketStats,
+        Option<crate::proto::TcpSocketStats>,
+    )],
+    peers: &[std::net::SocketAddr],
 ) {
-    let mut min_rtt = routes.get(&peer).copied();
-    record_min_rtt(&mut min_rtt, stats);
-    if let Some(value) = min_rtt {
-        routes.insert(peer, value);
+    let mut by_peer: std::collections::HashMap<std::net::SocketAddr, Vec<u64>> =
+        std::collections::HashMap::new();
+    for ((stats, previous), peer) in samples.iter().zip(peers) {
+        if previous.is_some() {
+            if let Some(min_rtt) = socket_windowed_min_rtt(stats) {
+                by_peer.entry(*peer).or_default().push(min_rtt);
+            }
+        }
+    }
+    let medians: std::collections::HashMap<std::net::SocketAddr, u64> = by_peer
+        .into_iter()
+        .filter_map(|(peer, mut vals)| median_u64(&mut vals).map(|m| (peer, m)))
+        .collect();
+    for ((stats, _), peer) in samples.iter_mut().zip(peers) {
+        let own = socket_windowed_min_rtt(stats);
+        let peer_med = medians.get(peer).copied();
+        stats.min_rtt_us = match (own, peer_med) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
 }
 
@@ -488,14 +528,12 @@ fn reset_ssh_congestion_window(state: &mut TcpCongestionState) {
         if entry.owners.is_empty() {
             return false;
         }
-        let current = query_ssh_socket(state, &entry.socket);
-        if let Some(stats) = &current {
-            record_min_rtt(&mut entry.min_rtt_us, stats);
-            record_ssh_route_min_rtt(&mut state.ssh_route_min_rtt_us, entry.socket.peer(), stats);
-        }
-        entry.previous = current;
+        entry.previous = query_ssh_socket(state, &entry.socket);
         true
     });
+    if state.ssh_diag_unsupported {
+        sockets.clear();
+    }
     state.ssh_sockets = sockets;
 }
 
@@ -509,22 +547,24 @@ fn collect_ssh_socket_samples(
     )>,
 ) {
     let mut sockets = std::mem::take(&mut state.ssh_sockets);
-    let mut active_indices = Vec::new();
+    let mut active_peers = Vec::new();
     let start_len = out.len();
     sockets.retain_mut(|entry| {
         entry.owners.retain(|(_, w)| w.strong_count() > 0);
         if entry.owners.is_empty() {
             return false;
         }
+        let is_active = entry
+            .owners
+            .iter()
+            .any(|(worker_id, _)| *worker_id < active_workers);
+        // Peeks never advance baselines, so skip querying parked workers.
+        if !is_active && !advance_baseline {
+            return true;
+        }
         let current = query_ssh_socket(state, &entry.socket);
         let previous = match &current {
             Some(stats) => {
-                record_min_rtt(&mut entry.min_rtt_us, stats);
-                record_ssh_route_min_rtt(
-                    &mut state.ssh_route_min_rtt_us,
-                    entry.socket.peer(),
-                    stats,
-                );
                 if advance_baseline {
                     entry.previous.replace(stats.clone())
                 } else {
@@ -534,27 +574,17 @@ fn collect_ssh_socket_samples(
             None if advance_baseline => entry.previous.take(),
             None => entry.previous.clone(),
         };
-        if entry
-            .owners
-            .iter()
-            .any(|(worker_id, _)| *worker_id < active_workers)
-        {
+        if is_active {
             if let Some(stats) = current {
-                active_indices.push((entry.socket.peer(), entry.min_rtt_us));
+                active_peers.push(entry.socket.peer());
                 out.push((stats, previous));
             }
         }
         true
     });
-    // Use the lowest propagation RTT observed on any socket to the same SSH
-    // peer endpoint so newly opened connections during congestion do not mask
-    // standing queue delay with an inflated initial handshake RTT.
-    for ((stats, _), (peer, sock_min)) in out[start_len..].iter_mut().zip(active_indices) {
-        let route_min = state.ssh_route_min_rtt_us.get(&peer).copied();
-        stats.min_rtt_us = match (sock_min, route_min) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+    apply_established_peer_min_rtt(&mut out[start_len..], &active_peers);
+    if state.ssh_diag_unsupported {
+        sockets.clear();
     }
     state.ssh_sockets = sockets;
 }
@@ -599,11 +629,13 @@ fn aggregate_tcp_samples(
             let delta_segs_sent = difference(current.segments_sent, prev.segments_sent);
             let delta_segs_recv = difference(current.segments_received, prev.segments_received);
             let delta_bytes_sent = difference(current.bytes_sent, prev.bytes_sent);
+            let delta_bytes_delivered = difference(current.bytes_delivered, prev.bytes_delivered);
             had_traffic = delta_segs_sent.unwrap_or(0) > 0
                 || delta_segs_recv.unwrap_or(0) > 0
                 || delta_bytes_sent.unwrap_or(0) > 0;
             add_opt(&mut signal.segments_sent, delta_segs_sent);
             add_opt(&mut signal.bytes_sent, delta_bytes_sent);
+            add_opt(&mut signal.bytes_delivered, delta_bytes_delivered);
             add_opt(
                 &mut signal.retransmits,
                 difference(current.retransmissions, prev.retransmissions),
@@ -863,7 +895,9 @@ impl Observations {
 
     /// Register an SSH client TCP socket for Linux `sock_diag` congestion
     /// sampling. Multiple workers sharing one `ControlMaster` deduplicate onto
-    /// the same underlying socket entry.
+    /// the same underlying socket entry. Netlink initialization is deferred
+    /// until the auto-tuner actually resets or samples congestion, so
+    /// fixed-worker copies incur zero netlink work.
     pub(crate) fn register_ssh_socket(
         &self,
         worker_id: usize,
@@ -875,16 +909,8 @@ impl Observations {
         let key = *handle;
         let ptr = socket.as_ptr();
         let mut state = self.tcp_congestion.state.lock().unwrap();
-        let initial = query_ssh_socket(&mut state, &key);
         if state.ssh_diag_unsupported {
-            state.ssh_sockets.clear();
-            self.tcp_congestion
-                .has_ssh_sockets
-                .store(false, Ordering::Release);
             return;
-        }
-        if let Some(stats) = &initial {
-            record_ssh_route_min_rtt(&mut state.ssh_route_min_rtt_us, key.peer(), stats);
         }
         state.ssh_sockets.retain_mut(|entry| {
             entry.owners.retain(|(_, w)| w.strong_count() > 0);
@@ -904,22 +930,11 @@ impl Observations {
             } else {
                 existing.owners.push((worker_id, socket));
             }
-            if let Some(stats) = &initial {
-                record_min_rtt(&mut existing.min_rtt_us, stats);
-                if existing.previous.is_none() {
-                    existing.previous = initial;
-                }
-            }
         } else {
-            let mut min_rtt_us = None;
-            if let Some(stats) = &initial {
-                record_min_rtt(&mut min_rtt_us, stats);
-            }
             state.ssh_sockets.push(TrackedSshSocket {
                 socket: key,
                 owners: vec![(worker_id, socket)],
-                previous: initial,
-                min_rtt_us,
+                previous: None,
             });
         }
         self.tcp_congestion
@@ -1705,26 +1720,22 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 64];
-            let n = sock.read(&mut buf).unwrap();
-            sock.write_all(&buf[..n]).unwrap();
-            let n2 = sock.read(&mut buf).unwrap();
-            sock.write_all(&buf[..n2]).unwrap();
+            let mut buf = vec![0u8; 4096];
+            sock.read_exact(&mut buf[..32]).unwrap();
+            sock.write_all(&buf[..32]).unwrap();
+            sock.read_exact(&mut buf).unwrap();
+            sock.write_all(&buf).unwrap();
             // Keep the peer socket established until the tracker assertions finish.
             let _ = done_rx.recv();
         });
         let mut client = std::net::TcpStream::connect(addr).unwrap();
         client.write_all(&[1u8; 32]).unwrap();
-        let mut reply = [0u8; 32];
-        client.read_exact(&mut reply).unwrap();
+        let mut reply = vec![0u8; 4096];
+        client.read_exact(&mut reply[..32]).unwrap();
 
-        let Some(resolved) = crate::conn::resolve_pid_for_test(
-            client.local_addr().unwrap(),
-            client.peer_addr().unwrap(),
-        ) else {
-            // Skip gracefully on kernels without tcp_diag support.
-            client.write_all(&[2u8; 16]).unwrap();
-            let _ = client.read_exact(&mut reply[..16]);
+        let Some(resolved) = crate::conn::ssh_socket_from_stream(&client) else {
+            client.write_all(&[2u8; 4096]).unwrap();
+            let _ = client.read_exact(&mut reply);
             let _ = done_tx.send(());
             server.join().unwrap();
             return;
@@ -1740,23 +1751,37 @@ mod tests {
         assert!(!observations.tracks_tcp_sockets());
         assert!(observations.tracks_ssh_sockets());
 
-        // Generate traffic after registration so deltas are non-zero.
-        client.write_all(&[2u8; 16]).unwrap();
-        client.read_exact(&mut reply[..16]).unwrap();
+        // Seed the window baseline lazily (as Observations::new does).
+        observations.reset_congestion_window();
+        if !observations.tracks_ssh_sockets() {
+            // Kernel without preloaded tcp_diag degrades silently to disabled.
+            client.write_all(&[2u8; 4096]).unwrap();
+            let _ = client.read_exact(&mut reply);
+            let _ = done_tx.send(());
+            server.join().unwrap();
+            return;
+        }
+
+        // Generate traffic after baseline reset so deltas are non-zero.
+        client.write_all(&[2u8; 4096]).unwrap();
+        client.read_exact(&mut reply).unwrap();
 
         // Both workers share one underlying TCP socket: deduplicated to 1 socket.
         let peeked = observations.peek_congestion(2).unwrap();
         assert_eq!(peeked.sockets, 1);
         assert!(peeked.segments_sent.unwrap_or(0) > 0);
+        assert!(peeked.bytes_delivered.unwrap_or(0) >= 4096);
 
         // Peek must NOT advance the baseline, so sample_congestion still sees the same delta.
         let sampled = observations.sample_congestion(2).unwrap();
         assert_eq!(sampled.sockets, 1);
         assert!(sampled.segments_sent.unwrap_or(0) >= peeked.segments_sent.unwrap_or(0));
+        assert!(sampled.bytes_delivered.unwrap_or(0) >= peeked.bytes_delivered.unwrap_or(0));
 
-        // After sample_congestion advances the baseline, a subsequent idle sample sees 0 delta.
+        // After sample_congestion advances the baseline, an idle follow-up sees
+        // strictly less delivered data (tolerant of a stray delayed ACK).
         let idle = observations.sample_congestion(2).unwrap();
-        assert_eq!(idle.segments_sent, Some(0));
+        assert!(idle.bytes_delivered.unwrap_or(0) < sampled.bytes_delivered.unwrap_or(0));
 
         // Dropping worker 0 leaves worker 1 active; active_workers == 1 hides worker 1.
         drop(owner0);
@@ -1773,32 +1798,46 @@ mod tests {
     }
 
     #[test]
-    fn ssh_route_min_rtt_propagates_only_within_the_same_peer_endpoint() {
-        let mut routes = std::collections::HashMap::new();
+    fn established_peer_median_min_rtt_propagates_to_new_sockets_without_outlier_or_route_wedge() {
         let peer_a: std::net::SocketAddr = "192.0.2.10:22".parse().unwrap();
         let peer_b: std::net::SocketAddr = "192.0.2.20:22".parse().unwrap();
-
-        let unloaded = crate::proto::TcpSocketStats {
-            rtt_us: Some(24_100),
-            min_rtt_us: Some(24_000),
+        let stat = |min_rtt_us: u64, rtt_us: u64| crate::proto::TcpSocketStats {
+            min_rtt_us: Some(min_rtt_us),
+            rtt_us: Some(rtt_us),
             ..Default::default()
         };
-        let queued_late = crate::proto::TcpSocketStats {
-            rtt_us: Some(32_000),
-            min_rtt_us: Some(31_500),
-            ..Default::default()
-        };
-        let other_host = crate::proto::TcpSocketStats {
-            rtt_us: Some(60_000),
-            min_rtt_us: Some(58_000),
-            ..Default::default()
-        };
+        let prev = Some(stat(24_000, 24_000));
 
-        record_ssh_route_min_rtt(&mut routes, peer_a, &unloaded);
-        record_ssh_route_min_rtt(&mut routes, peer_a, &queued_late);
-        record_ssh_route_min_rtt(&mut routes, peer_b, &other_host);
+        // 3 established sockets to peer_a (including 1 ECMP outlier at 15 ms,
+        // median = 24 ms), 1 freshly joined queued socket at 32 ms, and 1
+        // established socket on a different host peer_b at 60 ms.
+        let mut samples = vec![
+            (stat(15_000, 15_500), prev.clone()),
+            (stat(24_000, 31_000), prev.clone()),
+            (stat(24_000, 31_000), prev.clone()),
+            (stat(32_000, 32_500), None),
+            (stat(60_000, 61_000), prev.clone()),
+        ];
+        let peers = [peer_a, peer_a, peer_a, peer_a, peer_b];
+        apply_established_peer_min_rtt(&mut samples, &peers);
+        // ECMP outlier stays at its own 15 ms; normal sockets stay at 24 ms
+        // (NOT dragged down to 15 ms!); new socket inherits peer_a's 24 ms median;
+        // peer_b is isolated at 60 ms.
+        assert_eq!(samples[0].0.min_rtt_us, Some(15_000));
+        assert_eq!(samples[1].0.min_rtt_us, Some(24_000));
+        assert_eq!(samples[2].0.min_rtt_us, Some(24_000));
+        assert_eq!(samples[3].0.min_rtt_us, Some(24_000));
+        assert_eq!(samples[4].0.min_rtt_us, Some(60_000));
 
-        assert_eq!(routes.get(&peer_a), Some(&24_000));
-        assert_eq!(routes.get(&peer_b), Some(&58_000));
+        // When Linux's windowed tcpi_min_rtt slides up after a route shift to
+        // 35 ms on all established sockets, the computed baseline shifts cleanly
+        // to 35 ms (no eternal global minimum wedge).
+        let mut shifted = vec![
+            (stat(35_000, 35_200), prev.clone()),
+            (stat(35_000, 35_400), prev),
+        ];
+        apply_established_peer_min_rtt(&mut shifted, &[peer_a, peer_a]);
+        assert_eq!(shifted[0].0.min_rtt_us, Some(35_000));
+        assert_eq!(shifted[1].0.min_rtt_us, Some(35_000));
     }
 }

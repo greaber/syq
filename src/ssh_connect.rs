@@ -203,21 +203,34 @@ impl Offer {
     /// Wait until the ssh whose standard output is `output` asks for its
     /// connection, connect, and hand it over. If this is false, that ssh has
     /// ended or `end` has ended it, and there is no connection.
+    #[cfg(test)]
     pub(crate) fn serve(
         self,
         output: &impl AsFd,
         cancelled: &dyn Fn() -> bool,
         end: impl FnOnce(),
     ) -> bool {
+        self.serve_with_socket(output, cancelled, end).0
+    }
+
+    /// Same as `serve`, also returning the handed-over TCP socket's diagnostic
+    /// identity (`(local, peer, SO_COOKIE)`) on Linux without retaining the fd.
+    pub(crate) fn serve_with_socket(
+        self,
+        output: &impl AsFd,
+        cancelled: &dyn Fn() -> bool,
+        end: impl FnOnce(),
+    ) -> (bool, Option<crate::conn::SshTcpSocket>) {
         // ssh sends no output before it has logged in, only its end.
         let mut ended = || cancelled() || wait(output.as_fd().as_raw_fd(), libc::POLLIN, 0);
         let asking = self.request(&mut ended);
-        let served = self.hand_over(asking.as_ref(), &mut ended);
-        if !served {
+        let handed = self.hand_over(asking.as_ref(), &mut ended);
+        if handed.is_none() {
             // Before `asking` closes, on which ssh would complain.
             end();
+            return (false, None);
         }
-        served
+        (true, handed.flatten())
     }
 
     /// The connection of the process that asks. None if ssh has `ended` before.
@@ -232,12 +245,18 @@ impl Offer {
     }
 
     /// Connect for the process that asks, unless ssh has `ended`.
-    fn hand_over(&self, asking: Option<&UnixStream>, ended: &mut dyn FnMut() -> bool) -> bool {
-        asking.is_some_and(|asking| {
-            self.route.connect(ended).is_some_and(|connection| {
+    fn hand_over(
+        &self,
+        asking: Option<&UnixStream>,
+        ended: &mut dyn FnMut() -> bool,
+    ) -> Option<Option<crate::conn::SshTcpSocket>> {
+        asking.and_then(|asking| {
+            self.route.connect(ended).and_then(|connection| {
+                let socket = crate::conn::ssh_socket_from_stream(&connection);
                 let descriptors = [connection.as_raw_fd()];
                 crate::descriptor_broker::send_message(asking.as_raw_fd(), &[0], &descriptors)
-                    .is_ok()
+                    .ok()
+                    .map(|_| socket)
             })
         })
     }
@@ -349,7 +368,7 @@ impl Connections {
             let deadline = Instant::now() + REQUEST;
             let mut ended = || cancelled() || ssh.has_ended();
             let asking = offer.request(&mut || ended() || Instant::now() >= deadline);
-            if offer.hand_over(asking.as_ref(), &mut ended) {
+            if offer.hand_over(asking.as_ref(), &mut ended).is_some() {
                 return Ok(ssh);
             }
             let status = ssh.end();
