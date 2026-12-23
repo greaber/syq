@@ -1,43 +1,41 @@
-//! Comparison reads share the S3 client's resolver, retries and adaptive
-//! admission. No object data is staged on the coordinator's filesystem.
+//! The S3 side of a comparison: list a tree in path order, and answer what the
+//! comparison then asks about its objects. The requests for that are those of
+//! `transfer::comparison`. No object data is staged on this machine's disks.
 use super::{
-    client, find,
+    admission, client, find,
     listing::{
         self,
         engine::{self, Entry as Object, Store},
     },
     local,
-    tuning::Budget,
+    transfer::comparison::Reader,
 };
 use crate::{
-    diff::{Entry, File, Mode, Operand, Value},
+    diff::{Entry, File, Mode, Operand, Rows, Value},
     expression::{Facts, Policy},
-    hashing::{Digest, HashAlgorithm},
+    hashing::HashAlgorithm,
 };
 use anyhow::{ensure, Context, Result};
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{stream, StreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{atomic::AtomicBool, Arc},
+    sync::Arc,
 };
-use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, oneshot};
 
-struct Storage {
-    runtime: Arc<Runtime>,
-    client: aws_sdk_s3::Client,
-    bucket: String,
-    budget: Arc<Budget>,
-    retries: u32,
-    // Permits count MiB reserved for in-flight range bodies across the scan.
-    range_memory: tokio::sync::Semaphore,
-    checksum_unsupported: AtomicBool,
-    provider_checksums: bool,
-}
+/// Entries found by the listing that may wait for their selection.
+const FOUND: usize = 1024;
+/// The most entries that a scan sends together.
+const BATCH: usize = 256;
+/// Questions that may wait for a request.
+const QUESTIONS: usize = 256;
 
+/// An object as it was listed, and as a request has described it if the
+/// selection needed one.
 #[derive(Clone)]
 pub(crate) struct Stored {
-    storage: Arc<Storage>,
     object: Object,
+    known: Option<client::Object>,
 }
 
 impl std::fmt::Debug for Stored {
@@ -46,241 +44,58 @@ impl std::fmt::Debug for Stored {
     }
 }
 
-// A mixed filesystem/S3 comparison has exactly one object-store runtime.
-// Poll the batch together; its shared adaptive budget admits each request.
-pub(crate) fn metadata(queries: &[&Stored]) -> Result<Vec<Value>> {
-    let Some(first) = queries.first() else {
-        return Ok(Vec::new());
-    };
-    first
-        .storage
-        .runtime
-        .block_on(futures_util::future::try_join_all(queries.iter().map(
-            |stored| stored.inspect(Mode::Metadata, HashAlgorithm::Blake3, false),
-        )))
+pub(crate) struct Question {
+    stored: Box<Stored>,
+    digest: bool,
+    answer: oneshot::Sender<Result<Value>>,
 }
 
-const MIB: u64 = 1 << 20;
-const RANGE_MEMORY_MIB: u32 = 256;
+/// Asks about the objects that a scan has listed.
+pub(crate) struct Questions(mpsc::Sender<Question>);
 
-struct Ranges {
-    part: u64,
-    window: usize,
-    memory_mib: u32,
+pub(crate) fn questions() -> (Questions, mpsc::Receiver<Question>) {
+    let (send, receive) = mpsc::channel(QUESTIONS);
+    (Questions(send), receive)
 }
-impl Ranges {
-    fn new(size: u64, requests: usize) -> Self {
-        let lanes = requests.clamp(1, 32);
-        // Keep smaller objects divisible, then amortize large GETs over 8 MiB.
-        let part = if size.div_ceil(lanes as u64) >= 16 * MIB {
-            8 * MIB
-        } else {
-            4 * MIB
+
+impl Questions {
+    /// Ask what an object is, and for its digest as well if a `digest` is
+    /// wanted. The answer comes while the caller goes on.
+    pub(crate) fn ask(&self, stored: Box<Stored>, digest: bool) -> Result<Answer> {
+        let (answer, receive) = oneshot::channel();
+        let question = Question {
+            stored,
+            digest,
+            answer,
         };
-        let memory_limit = u64::from(RANGE_MEMORY_MIB) * MIB / part;
-        let window = size
-            .div_ceil(part)
-            .clamp(1, (lanes as u64).min(memory_limit)) as usize;
-        let memory_mib = size.min(part * window as u64).div_ceil(MIB) as u32;
-        Self {
-            part,
-            window,
-            memory_mib,
-        }
+        let sent = self.0.blocking_send(question);
+        sent.ok().context("the S3 comparison ended")?;
+        Ok(Answer(receive))
+    }
+}
+
+pub(crate) struct Answer(oneshot::Receiver<Result<Value>>);
+
+impl Answer {
+    pub(crate) fn wait(self) -> Result<Value> {
+        self.0.blocking_recv().context("the S3 comparison ended")?
     }
 }
 
 impl Stored {
-    async fn inspect(&self, mode: Mode, algo: HashAlgorithm, rehash: bool) -> Result<Value> {
-        let s = &self.storage;
-        let size = self.object.size;
-        let ask = mode == Mode::Content
-            && !rehash
-            && algo == HashAlgorithm::Sha256
-            && s.provider_checksums;
-        let ranges = Ranges::new(size, s.budget.limit());
-        // Reserve the entire ordered window before starting any GET. A later
-        // range cannot hold the last permit needed by an earlier range.
-        let reserve = || s.range_memory.acquire_many(ranges.memory_mib);
-        let mut reservation = None;
-        let part_size = ranges.part;
-        // A body read gives us the metadata and the bytes of the very same
-        // version. HEAD is useful only when its answer can avoid that read
-        // (metadata-only checks, or objects larger than a single GET range).
-        let (info, first) = if !rehash && (mode != Mode::Content || size > part_size) {
-            let slot = s.budget.acquire().await;
-            let head = client::head_with_checksums(
-                &s.client,
-                &s.bucket,
-                &self.object.key,
-                ask.then_some(&s.checksum_unsupported),
-            );
-            let info = slot.run(head).await?.with_context(|| {
-                format!("object disappeared after listing: {:?}", self.object.key)
-            })?;
-            (info, None)
-        } else {
-            reservation = Some(reserve().await?);
-            let (info, bytes) = self.range(0, size.min(part_size), None).await?;
-            (info.context("first S3 range lacks metadata")?, Some(bytes))
-        };
-        ensure!(
-            info.size == size && Some(&info.etag) == self.object.etag.as_ref(),
-            "S3 object changed after listing: {:?}",
-            self.object.key
-        );
-        let mtime = info
-            .metadata
-            .as_ref()
-            .map(|m| (m.mtime, m.nsec))
-            .or(self.object.last_modified);
-        if info.kind() == client::ObjectKind::Symlink {
-            ensure!(size <= 1 << 20, "S3 symlink target is too large");
-            let target = match first {
-                Some(bytes) => bytes,
-                None => self.range(0, size, info.version.as_deref()).await?.1,
-            };
+    async fn answer(self, reader: &Reader, digest: bool) -> Result<Value> {
+        let listed = self.object;
+        let found = reader.describe(&listed, self.known, digest).await?;
+        if let Some(target) = found.target {
             return Ok(Value::Symlink { target });
         }
-        let provider_digest = if ask { info.checksums.sha256 } else { None };
-        let stored_digest = info
-            .metadata
-            .as_ref()
-            .filter(|m| m.hash_algorithm == algo)
-            .and_then(|m| m.hash.as_deref());
-        let digest = if mode != Mode::Content {
-            None
-        } else if let Some(value) = provider_digest {
-            Some(value)
-        } else if let Some(value) = stored_digest.filter(|_| !rehash) {
-            Some(value.to_ascii_lowercase())
-        } else {
-            let _reservation = match reservation {
-                Some(permit) => permit,
-                None => reserve().await?,
-            };
-            let mut hasher = algo.hasher();
-            let pool = crate::hashing::comparison_pool()?;
-            let mut update = |bytes: &[u8]| match &mut hasher {
-                crate::hashing::Hasher::Blake3(h) if bytes.len() >= 1 << 20 => {
-                    pool.install(|| {
-                        h.update_rayon(bytes);
-                    });
-                }
-                h => h.update(bytes),
-            };
-            let start = u64::from(first.is_some());
-            if let Some(bytes) = first {
-                update(&bytes);
-            }
-            let ranges = stream::iter(start..size.div_ceil(part_size).max(1))
-                .map(|part| {
-                    let offset = part * part_size;
-                    self.range(
-                        offset,
-                        (size - offset).min(part_size),
-                        info.version.as_deref(),
-                    )
-                })
-                .buffered(ranges.window);
-            tokio::pin!(ranges);
-            while let Some((_, bytes)) = ranges.try_next().await? {
-                update(&bytes);
-            }
-            Some(Digest::from_hash(algo, &hasher.finalize()).value)
-        };
+        let metadata = found.object.metadata;
         Ok(Value::File(File {
-            size,
-            mtime,
-            etag: Some(info.etag),
-            digest,
+            size: found.object.size,
+            mtime: metadata.map(|m| (m.mtime, m.nsec)).or(listed.last_modified),
+            etag: Some(found.object.etag),
+            digest: found.digest,
         }))
-    }
-
-    async fn range(
-        &self,
-        offset: u64,
-        len: u64,
-        version: Option<&str>,
-    ) -> Result<(Option<client::Object>, Vec<u8>)> {
-        let s = &self.storage;
-        let expected_etag = self
-            .object
-            .etag
-            .as_deref()
-            .context("S3 listing omitted ETag")?;
-        let mut slot = s.budget.acquire().await;
-        let size = self.object.size;
-        let ranged = len != size;
-        let range = ranged.then(|| format!("bytes={offset}-{}", offset + len - 1));
-        let expected_range = ranged.then(|| format!("bytes {offset}-{}/{size}", offset + len - 1));
-        let mut attempt = 0;
-        loop {
-            let send = s
-                .client
-                .get_object()
-                .bucket(&s.bucket)
-                .key(&self.object.key)
-                .set_version_id(version.map(str::to_owned))
-                .set_range(range.clone())
-                .customize()
-                .config_override(client::without_sdk_retries())
-                .send();
-            let mut reply = match slot.run(send).await {
-                Ok(reply) => reply,
-                Err(error) if attempt < s.retries && super::transfer::retryable(&error) => {
-                    slot.back_off(super::retry::error_delay(attempt, &error))
-                        .await;
-                    attempt += 1;
-                    continue;
-                }
-                Err(error) => return Err(client::get_error(error)),
-            };
-            ensure!(
-                reply.content_length() == Some(len as i64)
-                    && reply.content_range() == expected_range.as_deref()
-                    && reply.e_tag() == Some(expected_etag),
-                "S3 GET returned a different object or range: {:?}",
-                self.object.key
-            );
-            client::check_version(version, reply.version_id())?;
-            let object = (offset == 0)
-                .then(|| client::from_get(&self.object.key, size, len, version, &reply))
-                .transpose()?;
-            let mut bytes = Vec::with_capacity(len as usize);
-            let mut retry_error = None;
-            loop {
-                match client::body_read(reply.body.try_next()).await {
-                    Ok(Ok(Some(chunk))) => {
-                        ensure!(
-                            chunk.len() <= len as usize - bytes.len(),
-                            "oversized S3 response"
-                        );
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    Ok(Ok(None)) => break,
-                    Ok(Err(error)) => {
-                        retry_error = Some(anyhow::Error::from(error));
-                        break;
-                    }
-                    Err(stalled) => {
-                        retry_error = Some(anyhow::anyhow!("{stalled}: {:?}", self.object.key));
-                        break;
-                    }
-                }
-            }
-            if retry_error.is_none() && bytes.len() as u64 == len {
-                slot.completed(len);
-                return Ok((object, bytes));
-            }
-            let failure = retry_error
-                .unwrap_or_else(|| anyhow::anyhow!("truncated S3 GET: {:?}", self.object.key));
-            if attempt >= s.retries {
-                return Err(failure);
-            }
-            slot.back_off(super::retry::delay(attempt, false)).await;
-            attempt += 1;
-        }
     }
 }
 
@@ -306,24 +121,28 @@ impl Store for Complete<'_> {
     }
 }
 
+/// A path in the tree, with its object unless it is a directory.
+type Found = (Vec<u8>, Option<Object>);
+
 struct Scan<'a> {
-    storage: Arc<Storage>,
-    mode: Mode,
-    algorithm: HashAlgorithm,
-    rehash: bool,
+    reader: Arc<Reader>,
+    /// Whether the comparison may ask about the objects.
+    asks: bool,
     policy: &'a Policy,
     ignore: Option<ignore::gitignore::Gitignore>,
 }
 
 impl Scan<'_> {
-    async fn row(&self, path: Vec<u8>, object: Option<Object>) -> Result<Option<Entry>> {
+    /// The entry for what the listing found, unless the selection leaves it
+    /// out.
+    async fn row(&self, (path, object): Found) -> Result<Option<Entry>> {
         let directory = object.is_none();
         let ignored = |path: &[u8]| {
             self.ignore
                 .as_ref()
                 .is_some_and(|g| crate::scan::path_is_ignored(g, path, directory))
         };
-        let Some(object) = object else {
+        let Some(o) = object else {
             if ignored(&path) {
                 return Ok(None);
             }
@@ -333,11 +152,6 @@ impl Scan<'_> {
                 storage: None,
             }));
         };
-        let stored = Stored {
-            storage: self.storage.clone(),
-            object,
-        };
-        let o = &stored.object;
         let selected = if path.is_empty() {
             o.key.rsplit('/').next().unwrap_or("").as_bytes()
         } else {
@@ -352,44 +166,28 @@ impl Scan<'_> {
             directory_marker: false,
             last_modified: o.last_modified,
         };
-        match self.policy.selects_known(facts, selected)? {
+        let known = match self.policy.selects_known(facts, selected)? {
             Some(false) => return Ok(None),
             None => {
-                let slot = self.storage.budget.acquire().await;
-                let info = slot
-                    .run(client::head(
-                        &self.storage.client,
-                        &self.storage.bucket,
-                        &o.key,
-                    ))
-                    .await?
-                    .context("object disappeared after listing")?;
-                ensure!(
-                    info.size == o.size && Some(&info.etag) == o.etag.as_ref(),
-                    "object changed after listing"
-                );
-                if !self.policy.selects(&info.expression_file(), selected)? {
+                let object = self.reader.head(&o).await?;
+                if !self.policy.selects(&object.expression_file(), selected)? {
                     return Ok(None);
                 }
+                Some(object)
             }
-            Some(true) => {}
-        }
-        let value = if self.mode == Mode::Content {
-            stored
-                .inspect(self.mode, self.algorithm, self.rehash)
-                .await?
-        } else {
-            Value::File(File {
-                size: o.size,
-                mtime: o.last_modified,
-                etag: Some(o.etag.clone().context("S3 listing omitted ETag")?),
-                digest: None,
-            })
+            Some(true) => None,
         };
+        let value = Value::File(File {
+            size: o.size,
+            mtime: o.last_modified,
+            etag: Some(o.etag.clone().context("S3 listing omitted ETag")?),
+            digest: None,
+        });
+        let storage = self.asks.then(|| Box::new(Stored { object: o, known }));
         Ok(Some(Entry {
             path,
             value,
-            storage: (self.mode == Mode::Metadata).then(|| Box::new(stored)),
+            storage,
         }))
     }
 
@@ -400,7 +198,7 @@ impl Scan<'_> {
         objects: Vec<Object>,
         more: bool,
         state: &mut Order,
-        send: &mut impl FnMut(Entry) -> Result<()>,
+        found: &mpsc::Sender<Found>,
     ) -> Result<()> {
         let mut rows: BTreeMap<Vec<u8>, Option<Object>> = BTreeMap::new();
         let mut last = None;
@@ -484,14 +282,8 @@ impl Scan<'_> {
         if last.is_some() {
             state.after = last;
         }
-        let results = stream::iter(rows)
-            .map(|(path, o)| self.row(path, o))
-            .buffered(16);
-        tokio::pin!(results);
-        while let Some(result) = results.try_next().await? {
-            if let Some(row) = result {
-                send(row)?;
-            }
+        for row in rows {
+            found.send(row).await.context("comparison ended")?;
         }
         Ok(())
     }
@@ -503,95 +295,23 @@ struct Order {
     files: BTreeSet<String>,
 }
 
-pub(crate) fn scan(
-    operand: &Operand,
-    mode: Mode,
-    algorithm: HashAlgorithm,
-    rehash: bool,
-    mut send: impl FnMut(Entry) -> Result<()>,
-) -> Result<()> {
-    let runtime = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()?,
-    );
-    let args = &operand.args;
-    let mut options = args.storage.options.clone().context("missing S3 options")?;
-    let base = local::key_path(crate::native_find::root_display(
-        args.native.source_cwd.as_deref().unwrap_or(b"."),
-    ))?;
-    let path = &args.native.locations[0].path;
-    runtime.block_on(async {
-        let outage = Arc::<super::outage::Outage>::default();
-        let budget = Arc::new(Budget::new(None, Some(64)).retries(options.retries));
-        let (client, note, _) = client::connect_authorized(
-            &mut options,
-            Arc::default(),
-            Arc::default(),
-            None,
-            Some(outage),
-        )
-        .await?;
-        if let Some(note) = note {
-            crate::output::diagnostic!("syq: {note}");
-        }
-        let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), &options.bucket);
-        let store = listing::S3 {
-            client: client.clone(),
-            bucket: options.bucket.as_str().into(),
-            divides,
-        };
-        let scan = Scan {
-            mode,
-            algorithm,
-            rehash,
-            policy: &args.selection.expressions,
-            ignore: crate::scan::build_ignore(&args.selection.ignore_lines)?,
-            storage: Arc::new(Storage {
-                runtime: runtime.clone(),
-                client,
-                bucket: options.bucket.clone(),
-                budget,
-                retries: options.retries,
-                range_memory: tokio::sync::Semaphore::new(RANGE_MEMORY_MIB as usize),
-                checksum_unsupported: Default::default(),
-                provider_checksums: options
-                    .endpoint
-                    .as_deref()
-                    .is_none_or(listing::aws_endpoint),
-            }),
-        };
-        if !base.is_empty() && crate::native_find::root_display(path).is_empty() {
-            ensure!(
-                find::holds_keys(&store, &format!("{base}/")).await?,
-                "no objects in S3 base directory {base:?}"
-            );
-        }
-        let prefix = match find::resolve(&store, &base, path).await? {
-            find::Root::Object { entry, .. } => {
-                ensure!(
-                    !operand.directory,
-                    "expected an S3 directory at {}",
-                    String::from_utf8_lossy(path)
-                );
-                if let Some(row) = scan.row(Vec::new(), Some(entry)).await? {
-                    send(row)?;
-                }
-                return Ok(());
-            }
-            find::Root::Directory { prefix, .. } => prefix,
-        };
-        if let Some(root) = scan.row(Vec::new(), None).await? {
-            send(root)?;
-        }
-        let mut state = Order::default();
+/// The listing of a prefix, page by page in key order.
+enum Pages {
+    /// One page, which is all there is.
+    All(Option<Vec<Object>>),
+    /// The token of the next page, if there is another.
+    Following(Option<Option<String>>),
+    Divided(ordered::Pages),
+}
+
+impl Pages {
+    async fn start(store: &listing::S3, prefix: &str) -> Result<Self> {
         if store.slash_only() {
             // AWS directory buckets explicitly return unordered pages.
             let mut all = Vec::new();
             engine::enumerate_prefix(
-                &Complete(&store),
-                &prefix,
+                &Complete(store),
+                prefix,
                 client::LISTING_REQUESTS,
                 None,
                 |o| {
@@ -601,61 +321,148 @@ pub(crate) fn scan(
             )
             .await?;
             all.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-            return scan
-                .page(&store, &prefix, all, false, &mut state, &mut send)
-                .await;
+            return Ok(Self::All(Some(all)));
         }
-        if !divides {
+        if !store.divides {
             // Without a documented order, StartAfter shards could omit keys
             // outside their intervals. Follow every continuation and check it.
-            let mut token = None;
-            loop {
-                let page =
-                    engine::read(&Complete(&store), &prefix, false, token.as_deref()).await?;
-                token = page.next;
-                scan.page(
-                    &store,
-                    &prefix,
-                    page.entries,
-                    token.is_some(),
-                    &mut state,
-                    &mut send,
-                )
-                .await?;
-                if token.is_none() {
-                    return Ok(());
-                }
-            }
+            return Ok(Self::Following(Some(None)));
         }
-        let mut pages = ordered::pages(&store, &prefix).await?;
-        while let Some((objects, more)) = pages.next().await? {
-            scan.page(&store, &prefix, objects, more, &mut state, &mut send)
-                .await?;
-        }
-        Ok(())
-    })
-}
-mod ordered;
+        Ok(Self::Divided(ordered::pages(store, prefix).await?))
+    }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn large_object_ranges_follow_request_and_memory_limits() {
-        let small = Ranges::new(9 * MIB, 32);
-        assert_eq!(
-            (small.part, small.window, small.memory_mib),
-            (4 * MIB, 3, 9)
-        );
-        for n in [2, 16, 32, 64] {
-            let large = Ranges::new(8 << 30, n);
-            assert_eq!(large.part, 8 * MIB);
-            assert_eq!(large.window, n.min(32));
-            assert!(large.memory_mib <= RANGE_MEMORY_MIB);
-            assert_eq!(
-                large.memory_mib as u64 * MIB,
-                large.part * large.window as u64
-            );
+    /// The next page, and whether others may follow.
+    async fn next(
+        &mut self,
+        store: &listing::S3,
+        prefix: &str,
+    ) -> Result<Option<(Vec<Object>, bool)>> {
+        match self {
+            Self::All(objects) => Ok(objects.take().map(|objects| (objects, false))),
+            Self::Following(token) => {
+                let Some(from) = token.take() else {
+                    return Ok(None);
+                };
+                let page = engine::read(&Complete(store), prefix, false, from.as_deref()).await?;
+                *token = page.next.map(Some);
+                Ok(Some((page.entries, token.is_some())))
+            }
+            Self::Divided(pages) => pages.next().await,
         }
     }
 }
+
+/// Send the entries of the tree at `operand` to `rows`, and answer
+/// `questions` about them until nobody can ask any more.
+pub(crate) fn scan(
+    operand: &Operand,
+    mode: Mode,
+    algorithm: HashAlgorithm,
+    rehash: bool,
+    rows: &Rows,
+    questions: mpsc::Receiver<Question>,
+) -> Result<()> {
+    let args = &operand.args;
+    let base = local::key_path(crate::native_find::root_display(
+        args.native.source_cwd.as_deref().unwrap_or(b"."),
+    ))?;
+    let path = &args.native.locations[0].path;
+    super::runtime()?.block_on(async {
+        let mut connection = args.clone();
+        // It is for the other tree, which is on an SSH server.
+        connection.auth_from = Default::default();
+        let (reader, note) = Reader::connect(connection, algorithm, rehash).await?;
+        if let Some(note) = note {
+            crate::output::diagnostic!("syq: {note}");
+        }
+        let reader = Arc::new(reader);
+        let store = reader.store();
+        let scan = Scan {
+            reader: reader.clone(),
+            asks: matches!(mode, Mode::Metadata | Mode::Content),
+            policy: &args.selection.expressions,
+            ignore: crate::scan::build_ignore(&args.selection.ignore_lines)?,
+        };
+        if !base.is_empty() && crate::native_find::root_display(path).is_empty() {
+            ensure!(
+                find::holds_keys(&store, &format!("{base}/")).await?,
+                "no objects in S3 base directory {base:?}"
+            );
+        }
+        let (root, prefix, mut pages) = match find::resolve(&store, &base, path).await? {
+            find::Root::Object { entry, .. } => {
+                ensure!(
+                    !operand.directory,
+                    "expected an S3 directory at {}",
+                    String::from_utf8_lossy(path)
+                );
+                (Some(entry), String::new(), Pages::All(None))
+            }
+            find::Root::Directory { prefix, .. } => {
+                let pages = Pages::start(&store, &prefix).await?;
+                (None, prefix, pages)
+            }
+        };
+        let mut page = pages.next(&store, &prefix).await?;
+        let first = page.iter().flat_map(|(objects, _)| objects);
+        let sizes = root.iter().chain(first).map(|object| object.size);
+        let workers = reader.workers(sizes, mode == Mode::Content)?;
+
+        let lookups = workers.objects.clamp(1, FOUND);
+
+        // Listing, selecting and answering all go on at the same time.
+        let (found, mut listed) = mpsc::channel(FOUND);
+        let list = async {
+            let found = found;
+            let root = (Vec::new(), root);
+            found.send(root).await.context("comparison ended")?;
+            let mut state = Order::default();
+            while let Some((objects, more)) = page {
+                scan.page(&store, &prefix, objects, more, &mut state, &found)
+                    .await?;
+                page = pages.next(&store, &prefix).await?;
+            }
+            Ok(())
+        };
+        let select = async {
+            let mut entries = stream::poll_fn(|cx| listed.poll_recv(cx))
+                .map(|found| scan.row(found))
+                .buffered(lookups)
+                .ready_chunks(BATCH);
+            while let Some(batch) = entries.next().await {
+                let batch = batch.into_iter().filter_map(Result::transpose);
+                let batch = batch.collect::<Result<Vec<_>>>()?;
+                rows.send(Ok(Some(batch)))
+                    .await
+                    .context("comparison ended")?;
+            }
+            Ok(())
+        };
+        let entries = async {
+            let ended = tokio::select! {
+                ended = async { tokio::try_join!(list, select) } => ended.map(|_| None),
+                () = rows.closed() => return,
+            };
+            let _ = rows.send(ended).await;
+        };
+        let answers = admission::parallel_stream(questions, Vec::new(), workers, |question| {
+            let reader = reader.clone();
+            async move {
+                let Question {
+                    stored,
+                    digest,
+                    mut answer,
+                } = question;
+                let value = tokio::select! {
+                    value = stored.answer(&reader, digest) => value,
+                    // Nobody waits for it any more.
+                    () = answer.closed() => return Ok(()),
+                };
+                let _ = answer.send(value);
+                Ok(())
+            }
+        });
+        tokio::join!(entries, answers).1
+    })
+}
+mod ordered;

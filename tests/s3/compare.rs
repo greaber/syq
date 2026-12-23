@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const LENGTH: usize = (9 << 20) + 17;
@@ -13,7 +14,14 @@ pub(super) fn serve(
     target: &str,
     headers: &HashMap<String, String>,
     gate: &(AtomicBool, AtomicBool),
+    requests: &AtomicUsize,
 ) {
+    if fault.starts_with("compare-many-") {
+        return serve_many(socket, method, target, requests);
+    }
+    if fault.starts_with("compare-needless") {
+        return serve_needless(socket, fault, method, target);
+    }
     if let Some(side) = fault.strip_prefix("compare-prefix-") {
         let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
         let credential = format!("Credential={side}-key/");
@@ -107,6 +115,10 @@ pub(super) fn serve(
         "compare-wide-ranges" => (24 << 20) + 17,
         _ => LENGTH,
     };
+    if fault == "compare-wide-ranges" && (method == "HEAD" || target.contains("list-type=2")) {
+        // Objects of an endpoint nearby are read in fewer, larger ranges.
+        thread::sleep(Duration::from_millis(10));
+    }
     if target.contains("list-type=2") {
         let continued = target.contains("continuation-token=");
         let page = if matches!(fault, "compare-out-of-order" | "compare-page-stream") && !continued
@@ -115,7 +127,7 @@ pub(super) fn serve(
         } else {
             "<IsTruncated>false</IsTruncated>"
         };
-        if fault == "compare-page-stream" && continued && !gate.1.load(Ordering::SeqCst) {
+        if fault == "compare-page-stream" && continued && !concurrent_request(&gate.1) {
             return reply(socket, 503, &[], b"first page was not consumed", false);
         }
         let keys: &[&str] = match fault {
@@ -177,13 +189,16 @@ pub(super) fn serve(
     if fault == "compare-kind" {
         return reply(socket, 200, &fields, b"target", false);
     }
-    let (a, b) = headers["range"]
+    let Some(range) = headers.get("range") else {
+        return reply(socket, 200, &fields, &data(0, length), false);
+    };
+    let (a, b) = range
         .strip_prefix("bytes=")
         .unwrap()
         .split_once('-')
         .unwrap();
     let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap());
-    assert!(a <= b && b < length && b - a < 4 << 20);
+    assert!(a <= b && b < length && b - a < 8 << 20);
     if fault == "compare-wide-ranges" {
         if a >= 5 * (4 << 20) {
             gate.1.store(true, Ordering::SeqCst);
@@ -201,6 +216,111 @@ pub(super) fn serve(
         },
     ));
     reply(socket, 206, &fields, &data(a, b + 1), false)
+}
+
+const MANY: usize = 300;
+
+/// Objects that syq uploaded, on a distant endpoint. None is answered before
+/// more than 100 have been asked about, and none can be downloaded.
+fn serve_many(socket: &mut TcpStream, method: &str, target: &str, requests: &AtomicUsize) {
+    let size = 100 << 10;
+    if target.contains("list-type=2") {
+        thread::sleep(Duration::from_millis(30));
+        let entries = (0..MANY).map(|i| format!(r#"<Contents><Key>f{i:03}</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"many"</ETag><Size>{size}</Size></Contents>"#)).collect::<String>();
+        let listing = format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>{entries}</ListBucketResult>"
+        );
+        return reply(socket, 200, &[], listing.as_bytes(), false);
+    }
+    if method != "HEAD" {
+        return reply(socket, 500, &[], b"unexpected GET", false);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while requests.load(Ordering::SeqCst) < 110 {
+        if std::time::Instant::now() >= deadline {
+            return reply(socket, 500, &[], b"", true);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let name = target.split('?').next().unwrap().rsplit('/').next();
+    let digest = blake3::hash(name.unwrap().as_bytes()).to_hex().to_string();
+    let mut fields = syq_metadata("file", Some(&digest));
+    fields.push(("ETag".into(), "\"many\"".into()));
+    fields.push(("Content-Length".into(), size.to_string()));
+    reply(socket, 200, &fields, b"", true)
+}
+
+fn syq_metadata(kind: &str, digest: Option<&str>) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = [
+        ("format", "1"),
+        ("kind", kind),
+        ("mode", "420"),
+        ("uid", "0"),
+        ("gid", "0"),
+        ("mtime", "100"),
+        ("mtime-nsec", "0"),
+    ]
+    .map(|(name, value)| (format!("x-amz-meta-syq-{name}"), value.into()))
+    .into();
+    if let Some(digest) = digest {
+        fields.push(("x-amz-meta-syq-blake3".into(), digest.into()));
+    }
+    fields
+}
+
+/// Refuses every request that cannot matter to `needless_tree`. With
+/// `-failing`, it cannot read the one object whose contents do either.
+fn serve_needless(socket: &mut TcpStream, fault: &str, method: &str, target: &str) {
+    if target.contains("list-type=2") {
+        let entries = [("extra", 5), ("length", 5), ("link", 6), ("same", 5), ("z", 5)].map(|(key, size)| format!(r#"<Contents><Key>{key}</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>{size}</Size></Contents>"#)).concat();
+        let listing = format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>{entries}</ListBucketResult>"
+        );
+        return reply(socket, 200, &[], listing.as_bytes(), false);
+    }
+    let key = target.split('?').next().unwrap().rsplit('/').next();
+    let (kind, size) = match key.unwrap() {
+        "length" => ("file", 5),
+        "link" => ("symlink", 6),
+        "same" => ("file", 5),
+        key => {
+            let error = format!("needless {method} of {key}");
+            return reply(socket, 500, &[], error.as_bytes(), method == "HEAD");
+        }
+    };
+    let mut fields = syq_metadata(kind, None);
+    fields.push(("ETag".into(), "\"object\"".into()));
+    if method == "HEAD" {
+        fields.push(("Content-Length".into(), size.to_string()));
+        return reply(socket, 200, &fields, b"", true);
+    }
+    match key.unwrap() {
+        "same" if fault != "compare-needless-failing" => {
+            reply(socket, 200, &fields, b"hello", false)
+        }
+        "link" => reply(socket, 200, &fields, b"target", false),
+        key => reply(
+            socket,
+            500,
+            &[],
+            format!("needless GET of {key}").as_bytes(),
+            false,
+        ),
+    }
+}
+
+/// A tree beside the objects of `serve_needless`: only `same` can have equal
+/// contents, and only a request tells that `link` is a symlink.
+fn needless_tree(tree: &Path) {
+    std::fs::create_dir_all(tree.join("z")).unwrap();
+    for (name, contents) in [
+        ("length", "another length"),
+        ("link", "no link"),
+        ("same", "hello"),
+        ("missing", "here"),
+    ] {
+        std::fs::write(tree.join(name), contents).unwrap();
+    }
 }
 
 // Keep the first response pending until its independently scheduled peer
@@ -473,7 +593,7 @@ fn custom_endpoint_out_of_order_across_pages_is_an_error() {
 }
 
 #[test]
-fn custom_endpoint_hashes_a_page_before_requesting_the_next() {
+fn custom_endpoint_hashes_a_page_before_the_listing_ends() {
     let dir = test_support::tempdir().unwrap();
     let s = Server::start("compare-page-stream");
     invoke(
@@ -665,4 +785,83 @@ fn small_objects_skip_head_while_large_stored_hashes_skip_get() {
     assert!(large.gate.0.load(Ordering::SeqCst) && !large.gate.1.load(Ordering::SeqCst));
     let manifest = std::fs::read_to_string(dir.path().join("large.ndjson")).unwrap();
     assert!(manifest.contains(&"0".repeat(64)));
+}
+
+/// As many objects are looked up at once as a copy checks, and a stored digest
+/// needs no download.
+#[test]
+fn many_stored_digests_are_read_at_once_without_downloads() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-many-stored");
+    let create = ["manifest", "create", "digests", "--on", "s3://bucket"];
+    invoke(&s, dir.path(), &create, 0);
+    let manifest = std::fs::read_to_string(dir.path().join("digests")).unwrap();
+    // The header, the root and the end besides the objects.
+    let lines: Vec<_> = manifest.lines().collect();
+    assert_eq!(lines.len(), MANY + 3);
+    for (i, line) in lines[2..MANY + 2].iter().enumerate() {
+        let name = format!("f{i:03}");
+        let digest = blake3::hash(name.as_bytes()).to_hex().to_string();
+        assert!(line.contains(&name) && line.contains(&digest), "{line}");
+    }
+}
+
+#[test]
+fn objects_are_read_only_where_their_contents_matter() {
+    let dir = test_support::tempdir().unwrap();
+    needless_tree(&dir.path().join("tree"));
+    let s = Server::start("compare-needless");
+    let diff = [
+        "diff",
+        "--compare",
+        "hash",
+        "tree",
+        "--to",
+        "s3://bucket",
+        ".",
+    ];
+    let out = invoke(&s, dir.path(), &diff, 1);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "only-right\textra\nmodified\tlength\nkind-changed\tlink\nonly-left\tmissing\nkind-changed\tz\n"
+    );
+    let created = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["manifest", "create", "digests", "tree"])
+        .current_dir(dir.path())
+        .capture_output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let verify = ["manifest", "verify", "digests", "--on", "s3://bucket"];
+    let out = invoke(&s, dir.path(), &verify, 1);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "extra\textra\nsize-mismatch\tlength\nkind-changed\tlink\nmissing\tmissing\nkind-changed\tz\n"
+    );
+    // An object that cannot be read is an error, whatever else differs.
+    let s = Server::start("compare-needless-failing");
+    let out = invoke(&s, dir.path(), &diff, 2);
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        error.contains("same") || error.contains("S3 GET"),
+        "{error}"
+    );
+}
+
+/// SHA-256 has to take the ranges in order. They are read side by side all
+/// the same.
+#[test]
+fn a_digest_in_order_reads_ranges_side_by_side() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare-wide-ranges");
+    let create = ["manifest", "create", "--compare", "sha256", "--on"];
+    invoke(
+        &s,
+        dir.path(),
+        &[&create[..], &["s3://bucket", "digest", "."]].concat(),
+        0,
+    );
+    let manifest = std::fs::read_to_string(dir.path().join("digest")).unwrap();
+    let digest = Sha256::digest(data(0, (24 << 20) + 17));
+    let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(manifest.contains(&digest));
 }
