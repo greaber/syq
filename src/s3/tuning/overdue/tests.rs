@@ -488,9 +488,10 @@ async fn the_last_slow_uploads_have_a_second_try() {
     last.run(1.0).await;
     assert_eq!(last.last(true), [0, 1, 2]);
     // One is done, and the next has its turn.
-    drop(SecondTry(last.budget.clone()));
+    last.requests.remove(1);
+    last.left.store(4 * 64 * MIB, Relaxed);
     last.run(1.0).await;
-    assert_eq!(last.last(true), [0, 1, 2, 3]);
+    assert_eq!(last.last(true), [0, 1, 2]);
 
     // These need only two more seconds. A second try would not be much faster.
     let mut last = copy(18 * MIB).await;
@@ -585,9 +586,7 @@ async fn the_second_try_counts_once_it_has_sent_all() {
                 Ok(result)
             }
         });
-        copy.budget.state.lock().unwrap().overdue.second_tries = 1;
         let result = result.await.unwrap();
-        assert_eq!(copy.budget.state.lock().unwrap().overdue.second_tries, 0);
         result.map_err(|error| *error.raw_response().unwrap())
     };
     assert_eq!(
@@ -1193,10 +1192,10 @@ async fn copy(parts: usize, upload: bool, follow: bool) -> (f64, usize) {
             while done + moved < PART && !attempt.is_overdue() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 if attempt.is_late() {
-                    // Its second try shares the path with nobody. It connects first.
-                    let (_, late) = second.get_or_insert_with(|| {
+                    // Its second try connects, and then has the path nearly to itself.
+                    let late = second.get_or_insert_with(|| {
                         sent.fetch_add(1, Relaxed);
-                        (SecondTry(budget.clone()), Instant::now())
+                        Instant::now()
                     });
                     if late.elapsed() > Duration::from_millis(60) {
                         break;

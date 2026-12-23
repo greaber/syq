@@ -110,8 +110,6 @@ pub(super) struct Overdue {
     peak: usize,
     /// Seconds until the rest of the copy is done at that rate.
     end: f64,
-    /// The second tries in flight.
-    second_tries: usize,
 }
 
 /// Where a copy stands. Times are in seconds, and rates in bytes per second.
@@ -323,7 +321,6 @@ impl Overdue {
         *self = Self {
             moving: std::mem::take(&mut self.moving),
             watched: self.watched,
-            second_tries: self.second_tries,
             ..Self::default()
         };
         self.begin();
@@ -382,11 +379,13 @@ impl Overdue {
         let now = at.saturating_duration_since(began).as_secs_f64();
         let flight = self.moving.len();
         let (mut total, mut flying, mut there) = (self.moved, 0, 0);
+        let mut second_tries = 0;
         for moving in &self.moving {
-            let bytes = moving.progress().bytes;
-            total += bytes;
+            let progress = moving.progress();
+            total += progress.bytes;
             flying += moving.size;
-            there += moving.done + bytes;
+            there += moving.done + progress.bytes;
+            second_tries += usize::from(progress.second_try);
         }
         let least = LEAST.max(LEAST_ROUNDS * round);
         let span = (self.end / 8.0).clamp(least, least.max(MOST));
@@ -440,9 +439,9 @@ impl Overdue {
             usual: usual.max(1.0),
         };
         let room = self.rate - lately.unwrap_or(self.rate);
-        let slots = self.second_tries < SECOND_TRIES && active + self.second_tries < limit;
+        let slots = second_tries < SECOND_TRIES && active + second_tries < limit;
         if begun && slots && room > ROOM * self.rate {
-            self.try_twice(at, pace, room / (self.second_tries + 1) as f64);
+            self.try_twice(at, pace, room / (second_tries + 1) as f64);
         }
         let mut overdue: Vec<_> = self
             .moving
@@ -479,7 +478,6 @@ impl Overdue {
             return;
         }
         self.vain = vain;
-        self.second_tries += 1;
         let mut progress = moving.progress();
         progress.second_try = true;
         moving.late.notify_one();
@@ -697,7 +695,6 @@ impl Permit {
             () = attempt.overdue() => return None,
             () = attempt.late() => {}
         }
-        let _second_try = SecondTry(budget.clone());
         // It takes kilobytes, which other uploads do not need.
         let mut second = Box::pin(SECOND_TRY.scope((), send(attempt.report_second())));
         // What becomes of the first one counts, unless the second one has sent all.
@@ -754,13 +751,6 @@ tokio::task_local! {
 /// connection, and no slot.
 pub(in crate::s3) fn is_second_try() -> bool {
     SECOND_TRY.try_with(|()| ()).is_ok()
-}
-/// Counts a second try while it is in flight.
-struct SecondTry(Arc<Budget>);
-impl Drop for SecondTry {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().overdue.second_tries -= 1;
-    }
 }
 
 /// One attempt at a request, which reports what it moves if it is a long one.
