@@ -565,7 +565,10 @@ class ParallelRunnerTests(unittest.TestCase):
                         "                             script_path=__file__, batch_size=1,\n"
                         "                             grace_seconds=0.3))\n"
                     )
+                    cancel_env = dict(os.environ)
+                    cancel_env.pop("SYQ_TOOLING_RUNNER_OWNS_PGROUP", None)
                     proc = subprocess.Popen([sys.executable, str(cancel_fixture)],
+                                            env=cancel_env,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     alive_pids = set()
                     try:
@@ -597,6 +600,113 @@ class ParallelRunnerTests(unittest.TestCase):
                                 os.kill(pid, signal.SIGKILL)
                             except ProcessLookupError:
                                 pass
+
+            # 3) Empty discovery returns exit code 5 (matching Python unittest).
+            empty_fixture = root / "fixture_empty.py"
+            empty_fixture.write_text(
+                "import importlib.util, sys\n"
+                f"sys.path.insert(0, {str(SCRIPTS.parent / 'tests/tooling')!r})\n"
+                f"spec = importlib.util.spec_from_file_location('tb', {str(bench_path)!r})\n"
+                "tb = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(tb)\n"
+                "sys.exit(tb.run_parallel(module=sys.modules[__name__], script_path=__file__))\n"
+            )
+            empty_result = subprocess.run([sys.executable, str(empty_fixture)],
+                                          capture_output=True, text=True, timeout=15)
+            self.assertEqual(empty_result.returncode, 5, empty_result.stdout + empty_result.stderr)
+            self.assertIn("NO TESTS RAN", empty_result.stderr)
+
+    def test_nested_double_interrupt_kills_sigterm_ignoring_benchmark_worker(self):
+        bench_path = SCRIPTS.parent / "tests/tooling/test-try-benchmark.py"
+        with tempfile.TemporaryDirectory(prefix="syq-nested-cancel-") as temporary:
+            root = Path(temporary)
+            markers = root / "markers"
+            markers.mkdir()
+            grandchild_pid = str(markers / "grandchild.pid")
+            grandchild_code = (
+                "import os, pathlib, signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"pathlib.Path({grandchild_pid!r}).write_text(str(os.getpid())); "
+                "time.sleep(30)"
+            )
+            (root / "test-try-benchmark.py").write_text(
+                "import importlib.util, os, pathlib, signal, subprocess, sys, unittest\n"
+                f"sys.path.insert(0, {str(SCRIPTS.parent / 'tests/tooling')!r})\n"
+                f"spec = importlib.util.spec_from_file_location('tb', {str(bench_path)!r})\n"
+                "tb = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(tb)\n"
+                f"MARKERS = pathlib.Path({str(markers)!r})\n"
+                "class StubbornSuite(unittest.TestCase):\n"
+                "    def test_stubborn(self):\n"
+                "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"        child = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
+                "        (MARKERS / 'worker.pid').write_text(str(os.getpid()))\n"
+                "        child.wait()\n"
+                "if __name__ == '__main__':\n"
+                "    if os.environ.get('_SYQ_TRY_BENCHMARK_WORKER') == '1':\n"
+                "        sys.exit(tb.run_worker(sys.argv[1:], module=sys.modules[__name__]))\n"
+                "    sys.exit(tb.run_parallel(max_workers=2, module=sys.modules[__name__],\n"
+                "                             script_path=__file__, batch_size=1))\n"
+            )
+            (root / "test-other.py").write_text("import time; time.sleep(30)\n")
+            proc = subprocess.Popen(
+                [sys.executable, "-c", self._runner_driver(root, jobs=2)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            alive_pids = set()
+            try:
+                alive_pids.update(self._wait_for_pidfiles(
+                    proc, [markers / "worker.pid", markers / "grandchild.pid"],
+                ))
+                started = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                time.sleep(0.1)
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+                self.assertLess(time.monotonic() - started, 5.0)
+                self.assertEqual(proc.returncode, 128 + signal.SIGTERM, out + err)
+                self._wait_pids_dead(alive_pids)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                for pid in list(alive_pids):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_try_benchmark_sigint_cleans_all_scratch_dirs_in_tmpdir(self):
+        bench_path = SCRIPTS.parent / "tests/tooling/test-try-benchmark.py"
+        with tempfile.TemporaryDirectory(prefix="syq-bench-tmpdir-") as temporary:
+            tmpdir = Path(temporary)
+            env = dict(os.environ, TMPDIR=str(tmpdir), SYQ_TOOLING_INNER_JOBS="2")
+            env.pop("SYQ_TOOLING_RUNNER_OWNS_PGROUP", None)
+            proc = subprocess.Popen(
+                [sys.executable, str(bench_path)],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15
+                saw_scratch = False
+                while time.monotonic() < deadline:
+                    if list(tmpdir.rglob("syq-benchmark-test-*")):
+                        saw_scratch = True
+                        break
+                    if proc.poll() is not None:
+                        out, err = proc.communicate()
+                        self.fail(f"test-try-benchmark exited early ({proc.returncode}): {out}{err}")
+                    time.sleep(0.05)
+                self.assertTrue(saw_scratch, "no syq-benchmark-test-* directory appeared")
+                proc.send_signal(signal.SIGINT)
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 128 + signal.SIGINT, out + err)
+                self.assertEqual(list(tmpdir.iterdir()), [],
+                                 f"scratch directories leaked in TMPDIR: {list(tmpdir.rglob('*'))}")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
     def test_parallel_progress_and_launch_error_handling(self):
         with tempfile.TemporaryDirectory(prefix="syq-tooling-progress-") as temporary:

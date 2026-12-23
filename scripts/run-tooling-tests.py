@@ -44,8 +44,19 @@ PRIORITY_TESTS = (
 PRIORITY_RANK = {name: index for index, name in enumerate(PRIORITY_TESTS)}
 
 
+def available_cpus():
+    if hasattr(os, "process_cpu_count"):
+        return os.process_cpu_count() or os.cpu_count() or 2
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return len(os.sched_getaffinity(0)) or os.cpu_count() or 2
+        except OSError:
+            pass
+    return os.cpu_count() or 2
+
+
 def default_jobs():
-    return min(8, max(2, os.cpu_count() or 2))
+    return min(8, max(2, available_cpus()))
 
 
 def positive_int(value):
@@ -191,7 +202,7 @@ def signal_group(pgid, signum):
         try:
             os.kill(pgid, signum)
             return True
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             return False
 
 
@@ -417,10 +428,10 @@ def _run_parallel(tests, root, env, jobs):
     max_jobs = min(jobs, len(tests))
     print(f"Running {len(tests)} tooling tests with up to {max_jobs} parallel jobs", flush=True)
     launch_index = 0
-    with _ProcessGroupSignals() as signals:
-        try:
-            with tempfile.TemporaryDirectory(prefix="syq-tooling-logs-") as log_root:
-                log_dir = Path(log_root)
+    with tempfile.TemporaryDirectory(prefix="syq-tooling-logs-") as log_root:
+        log_dir = Path(log_root)
+        with _ProcessGroupSignals() as signals:
+            try:
                 while running or (waiting and not signals.received) or (signals.received and signals.active_pgids):
                     progressed = False
                     while waiting and len(running) < max_jobs and not signals.received:
@@ -513,8 +524,8 @@ def _run_parallel(tests, root, env, jobs):
                             running or (waiting and not signals.received)
                             or (signals.received and signals.active_pgids)):
                         time.sleep(0.05)
-        finally:
-            signals.force_cleanup([child for child, *_ in running])
+            finally:
+                signals.force_cleanup([child for child, *_ in running])
 
     if signals.received:
         raise SystemExit(128 + signals.received[0])
@@ -535,7 +546,13 @@ def inner_jobs_for(jobs, test_count):
 def run_tests(tests, root, jobs=None):
     # Tests launch many short-lived Python processes. Keep their import cache
     # enabled and inside ignored target/, independent of the caller's shell.
-    env = dict(os.environ, PYTHONPYCACHEPREFIX=str((root / "target/python-cache").resolve()))
+    # Also inform nested parallel test runners that this runner already owns
+    # their process group via start_new_session=True.
+    env = dict(
+        os.environ,
+        PYTHONPYCACHEPREFIX=str((root / "target/python-cache").resolve()),
+        SYQ_TOOLING_RUNNER_OWNS_PGROUP="1",
+    )
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     if jobs is None:
         jobs = default_jobs()

@@ -822,8 +822,8 @@ class BenchmarkTests(unittest.TestCase):
                 pass
 
 
-SHUTDOWN_GRACE_SECONDS = 5.0
-POST_KILL_WAIT_SECONDS = 2.0
+SHUTDOWN_GRACE_SECONDS = 2.0
+POST_KILL_WAIT_SECONDS = 1.0
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 SLOW_TESTS = (
@@ -838,6 +838,17 @@ SLOW_TESTS = (
     'test_piped_script_reads_answers_from_terminal',
     'test_local_both_and_rotation',
 )
+
+
+def available_cpus():
+    if hasattr(os, 'process_cpu_count'):
+        return os.process_cpu_count() or os.cpu_count() or 2
+    if hasattr(os, 'sched_getaffinity'):
+        try:
+            return len(os.sched_getaffinity(0)) or os.cpu_count() or 2
+        except OSError:
+            pass
+    return os.cpu_count() or 2
 
 
 def configured_inner_jobs():
@@ -876,8 +887,16 @@ def _signal_group(pgid, signum):
         try:
             os.kill(pgid, signum)
             return True
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             return False
+
+
+def _signal_pid(pid, signum):
+    try:
+        os.kill(pid, signum)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
 
 
 def run_worker(args, module=None):
@@ -911,8 +930,9 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
     grace = SHUTDOWN_GRACE_SECONDS if grace_seconds is None else grace_seconds
     names = discover_test_names(target_module)
     if not names:
-        print('Ran 0 tests in 0.000s\n\nOK', file=sys.stderr)
-        return 0
+        print('----------------------------------------------------------------------\n'
+              'Ran 0 tests in 0.000s\n\nNO TESTS RAN', file=sys.stderr)
+        return 5
 
     slow_rank = {name: idx for idx, name in enumerate(SLOW_TESTS)}
     slow = sorted(
@@ -925,15 +945,20 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
     for index in range(0, len(rest), max(1, batch_size)):
         batches.append(rest[index:index + max(1, batch_size)])
 
-    default_workers = min(8, max(2, os.cpu_count() or 2))
+    default_workers = min(8, max(2, available_cpus()))
     limit = default_workers if max_workers is None else max(1, max_workers)
     workers = max(1, min(limit, len(batches)))
+    # When scripts/run-tooling-tests.py already owns our process group, keep
+    # workers in this same group so a parent SIGKILL stops workers and
+    # descendants atomically instead of orphaning session-isolated children.
+    own_sessions = os.environ.get('SYQ_TOOLING_RUNNER_OWNS_PGROUP') != '1'
+    signal_target = _signal_group if own_sessions else _signal_pid
     base_env = dict(os.environ, _SYQ_TRY_BENCHMARK_WORKER='1')
     started = time.monotonic()
 
     waiting = list(batches)
-    running = []  # (proc, batch, log_path, report_path)
-    active_pgids = set()
+    running = []  # (proc, batch, log_path, report_path, worker_tmp)
+    active_ids = set()  # pgids when own_sessions else child pids
     received = []
     shutdown_deadline = None
     escalated = False
@@ -941,25 +966,26 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
     signaled = {}
     KILL = float('inf')
 
-    def notify_groups():
+    def notify_workers():
         count = len(received)
         if not count:
             return
         if escalated:
-            for pgid in list(active_pgids):
-                if signaled.get(pgid, 0) < KILL:
-                    signaled[pgid] = KILL
-                    if not _signal_group(pgid, signal.SIGKILL):
-                        active_pgids.discard(pgid)
-                        signaled.pop(pgid, None)
+            for target_id in list(active_ids):
+                if signaled.get(target_id, 0) < KILL:
+                    signaled[target_id] = KILL
+                    if not signal_target(target_id, signal.SIGKILL):
+                        active_ids.discard(target_id)
+                        signaled.pop(target_id, None)
             return
-        for pgid in list(active_pgids):
-            prev = signaled.get(pgid, 0)
+        signum = received[0]
+        for target_id in list(active_ids):
+            prev = signaled.get(target_id, 0)
             if prev < count:
-                signaled[pgid] = max(prev, count)
-                if not _signal_group(pgid, signal.SIGTERM):
-                    active_pgids.discard(pgid)
-                    signaled.pop(pgid, None)
+                signaled[target_id] = max(prev, count)
+                if not signal_target(target_id, signum):
+                    active_ids.discard(target_id)
+                    signaled.pop(target_id, None)
 
     def receive(signum, frame):
         nonlocal shutdown_deadline, escalated, post_kill_deadline
@@ -970,7 +996,7 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
         if len(received) >= 2 and not escalated:
             escalated = True
             post_kill_deadline = now + POST_KILL_WAIT_SECONDS
-        notify_groups()
+        notify_workers()
 
     previous = {sig: signal.getsignal(sig) for sig in SIGNALS}
     for sig in SIGNALS:
@@ -985,44 +1011,52 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
     worker_failures = []
     launch_index = 0
 
-    try:
-        with tempfile.TemporaryDirectory(prefix='syq-try-benchmark-workers-') as work:
-            work_dir = Path(work)
-            while running or (waiting and not received) or (received and active_pgids):
+    # Keep TemporaryDirectory outside try/finally so every worker is stopped and
+    # reaped before work_dir (and each worker's scoped TMPDIR) is removed.
+    with tempfile.TemporaryDirectory(prefix='syq-bench-') as work:
+        work_dir = Path(work)
+        try:
+            while running or (waiting and not received) or (received and active_ids):
                 progressed = False
                 while waiting and len(running) < workers and not received:
                     batch = waiting.pop(0)
                     launch_index += 1
                     log_path = work_dir / f'{launch_index:03d}.log'
                     report_path = work_dir / f'{launch_index:03d}.json'
+                    worker_tmp = work_dir / f't{launch_index}'
+                    worker_tmp.mkdir()
                     cmd = [sys.executable, target_script]
                     if verbosity > 1:
                         cmd.append('-v')
                     cmd.extend(batch)
-                    worker_env = dict(base_env, _SYQ_TRY_BENCHMARK_REPORT=str(report_path))
+                    worker_env = dict(
+                        base_env,
+                        _SYQ_TRY_BENCHMARK_REPORT=str(report_path),
+                        TMPDIR=str(worker_tmp),
+                    )
                     with open(log_path, 'wb') as log_file:
                         proc = subprocess.Popen(
                             cmd,
                             env=worker_env,
                             stdout=log_file,
                             stderr=subprocess.STDOUT,
-                            start_new_session=True,
+                            start_new_session=own_sessions,
                         )
-                    running.append((proc, batch, log_path, report_path))
-                    active_pgids.add(proc.pid)
+                    running.append((proc, batch, log_path, report_path, worker_tmp))
+                    active_ids.add(proc.pid)
                     progressed = True
                     if received:
-                        notify_groups()
+                        notify_workers()
 
                 for entry in running[:]:
-                    proc, batch, log_path, report_path = entry
+                    proc, batch, log_path, report_path, worker_tmp = entry
                     status = proc.poll()
                     if status is None:
                         continue
                     running.remove(entry)
                     progressed = True
-                    if not received:
-                        active_pgids.discard(proc.pid)
+                    if not received or not own_sessions:
+                        active_ids.discard(proc.pid)
                         signaled.pop(proc.pid, None)
                     output = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
                     log_path.unlink(missing_ok=True)
@@ -1033,6 +1067,8 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                         except ValueError:
                             report = None
                         report_path.unlink(missing_ok=True)
+                    if not received:
+                        shutil.rmtree(worker_tmp, ignore_errors=True)
                     if received:
                         continue
                     if report is None:
@@ -1071,52 +1107,52 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                     if not escalated and shutdown_deadline is not None and now >= shutdown_deadline:
                         escalated = True
                         post_kill_deadline = now + POST_KILL_WAIT_SECONDS
-                        notify_groups()
-                    for pgid in list(active_pgids):
-                        if pgid not in running_pids and not _signal_group(pgid, 0):
-                            active_pgids.discard(pgid)
-                            signaled.pop(pgid, None)
+                        notify_workers()
+                    for target_id in list(active_ids):
+                        if target_id not in running_pids and not signal_target(target_id, 0):
+                            active_ids.discard(target_id)
+                            signaled.pop(target_id, None)
                     if escalated and not running_pids and post_kill_deadline is not None and now >= post_kill_deadline:
                         break
 
                 if not progressed and (
-                        running or (waiting and not received) or (received and active_pgids)):
+                        running or (waiting and not received) or (received and active_ids)):
                     time.sleep(0.05)
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        if running or active_pgids:
-            pgids = set(active_pgids) | {proc.pid for proc, *_ in running}
-            if escalated:
-                for pgid in list(pgids):
-                    _signal_group(pgid, signal.SIGKILL)
-                for proc, *_ in running:
-                    proc.wait()
-            else:
-                for pgid in list(pgids):
-                    if not _signal_group(pgid, signal.SIGTERM):
-                        pgids.discard(pgid)
-                deadline = time.monotonic() + grace
-                remaining = [proc for proc, *_ in running]
-                while remaining or pgids:
-                    for proc in remaining[:]:
-                        if proc.poll() is not None:
-                            remaining.remove(proc)
-                    pgids = {pgid for pgid in pgids if _signal_group(pgid, 0)}
-                    if not remaining and not pgids:
-                        break
-                    if time.monotonic() >= deadline:
-                        for pgid in list(pgids):
-                            _signal_group(pgid, signal.SIGKILL)
-                        for proc in remaining:
-                            proc.wait()
-                        kill_end = time.monotonic() + POST_KILL_WAIT_SECONDS
-                        while pgids and time.monotonic() < kill_end:
-                            pgids = {pgid for pgid in pgids if _signal_group(pgid, 0)}
-                            if pgids:
-                                time.sleep(0.05)
-                        break
-                    time.sleep(0.05)
+        finally:
+            if running or active_ids:
+                targets = set(active_ids) | {proc.pid for proc, *_ in running}
+                if escalated:
+                    for target_id in list(targets):
+                        signal_target(target_id, signal.SIGKILL)
+                    for proc, *_ in running:
+                        proc.wait()
+                else:
+                    for target_id in list(targets):
+                        if not signal_target(target_id, signal.SIGTERM):
+                            targets.discard(target_id)
+                    deadline = time.monotonic() + grace
+                    remaining = [proc for proc, *_ in running]
+                    while remaining or targets:
+                        for proc in remaining[:]:
+                            if proc.poll() is not None:
+                                remaining.remove(proc)
+                        targets = {tid for tid in targets if signal_target(tid, 0)}
+                        if not remaining and not targets:
+                            break
+                        if time.monotonic() >= deadline:
+                            for target_id in list(targets):
+                                signal_target(target_id, signal.SIGKILL)
+                            for proc in remaining:
+                                proc.wait()
+                            kill_end = time.monotonic() + POST_KILL_WAIT_SECONDS
+                            while targets and time.monotonic() < kill_end:
+                                targets = {tid for tid in targets if signal_target(tid, 0)}
+                                if targets:
+                                    time.sleep(0.05)
+                            break
+                        time.sleep(0.05)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
     if received:
         raise SystemExit(128 + received[0])
