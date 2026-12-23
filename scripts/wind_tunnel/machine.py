@@ -356,7 +356,7 @@ class Tunnel:
         # many run at once.
         self.jobs = jobs or (max(2, os.cpu_count() // 8) if real
                              else min(8, max(2, os.cpu_count() // 6)))
-        require("cargo", "unshare" if real else "chrt")
+        require("cargo", "setpriv", "unshare" if real else "chrt")
         if not real:
             require_guest_visible(WORK, "wind-tunnel cache")
         self.program, self.preload = guest()
@@ -409,7 +409,11 @@ class Tunnel:
             with open(directory / "console", "wb") as console, self.lock:
                 if self.stopping:
                     raise ToolError("stopped")
-                process = subprocess.Popen(self._command(directory, copy), stdout=console,
+                # Nobody would stop the machine if this process were killed.
+                # This is not part of `_command` because it changes no result,
+                # and what that says decides which cached results still count.
+                process = subprocess.Popen(["setpriv", "--pdeathsig", "KILL",
+                                            *self._command(directory, copy)], stdout=console,
                                            stderr=console, stdin=subprocess.DEVNULL,
                                            start_new_session=True)
                 self.processes.add(process)
