@@ -685,6 +685,8 @@ fn pipeline_worker(
         source_removals: None,
         moving: false,
         numbered_devices: Default::default(),
+        cards: Default::default(),
+        numbered_destination: Default::default(),
         local_devices: Default::default(),
         doubtful: Default::default(),
         inplace_update: false,
@@ -819,6 +821,114 @@ fn a_move_tells_two_local_filesystems_apart() {
     }
 }
 
+/// A file for which something was at its destination already can be that itself.
+/// Otherwise, only a file on a memory card is also known by its looks, and only if
+/// what is there is not on the same card.
+#[test]
+fn a_move_judges_what_can_be_its_own_destination() {
+    use super::source_removal::{Doubtful, Verdict};
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let source = Entry {
+        dev: 7,
+        ino: 42,
+        ctime: 1_700_000_001,
+        mtime: 1_600_000_000,
+        mtime_nsec: 5,
+        ..pipeline_job(b"source", 4096).entry.to_entry()
+    };
+    let looks = Some((source.size, (source.mtime, source.mtime_nsec)));
+    let another = Entry {
+        dev: 8,
+        ctime: source.ctime + 1,
+        ..source.clone()
+    };
+    let same_device = Entry {
+        dev: 7,
+        ino: 9,
+        ..another.clone()
+    };
+    // As exFAT does it.
+    let renumbered = Entry {
+        ino: 43,
+        ctime: source.mtime,
+        ctime_nsec: source.mtime_nsec,
+        ..source.clone()
+    };
+    let changed = Entry {
+        size: source.size + 1,
+        ..source.clone()
+    };
+    let on_another_device = |entry: &Entry| Entry {
+        dev: 8,
+        ..entry.clone()
+    };
+    for card in [true, false] {
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.moving, opts.same_host) = (true, false);
+        let cards = card.then_some(7).into_iter();
+        opts.cards = cards.collect::<std::collections::HashSet<_>>().into();
+        // Nothing is certain yet of what has the number of what was there, nor of
+        // anything on a card.
+        let from = pipeline_job(b"source", 4096).data.source();
+        for (found, doubtful) in [
+            (None, false),
+            (Some((8, 42)), true),
+            (Some((8, 9)), card),
+            (Some((7, 9)), card),
+        ] {
+            let ends = || (from.clone(), b"there".to_vec());
+            let identity = ScannedFile::identity(&source);
+            opts.moved_file(
+                &worker.progress,
+                b"source".to_vec(),
+                ends,
+                identity,
+                looks,
+                found,
+            );
+            let files = std::mem::take(&mut *opts.doubtful.lock().unwrap());
+            assert_eq!(files.len(), usize::from(doubtful), "{card} {found:?}");
+        }
+        let file = Doubtful {
+            path: b"source".to_vec(),
+            source: from.clone(),
+            destination: b"there".to_vec(),
+            copied: ScannedFile::identity(&source),
+            looks,
+        };
+        let known = Verdict::Another(looks.filter(|_| card));
+        let by_number = Verdict::Another(None);
+        for (now, there, verdict) in [
+            (&source, &on_another_device(&source), &Verdict::Itself),
+            (&source, &another, &known),
+            (&source, &same_device, &by_number),
+            (&changed, &another, &Verdict::Changed),
+            (
+                &renumbered,
+                &on_another_device(&renumbered),
+                &Verdict::Itself,
+            ),
+            (
+                &renumbered,
+                &another,
+                if card { &known } else { &Verdict::Changed },
+            ),
+        ] {
+            assert_eq!(
+                opts.judge(&file, now, there),
+                *verdict,
+                "{card} {now:?} {there:?}"
+            );
+        }
+        // A server can have a disk with the number of the card.
+        opts.numbered_destination.set(7).unwrap();
+        assert_eq!(opts.judge(&file, &source, &same_device), known, "{card}");
+        opts.numbered_destination = Default::default();
+    }
+}
+
 /// A move removes the file that it has read. If that was renamed in the
 /// meantime, another file may have been read in its place.
 #[test]
@@ -833,10 +943,20 @@ fn a_move_takes_a_source_that_was_renamed_for_a_changed_one() {
         ctime_nsec: 9,
         ..pipeline_job(b"source", 4096).entry.to_entry()
     };
-    for (moving, numbered) in [(false, false), (true, false), (true, true)] {
+    for (moving, numbered, card) in [
+        (false, false, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         opts.moving = moving;
-        // Some filesystems, such as exFAT, can number a file anew.
+        // Some filesystems can number a file anew, such as exFAT and SSHFS.
+        opts.cards = card
+            .then_some(7)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .into();
         opts.numbered_devices = [if numbered { 7 } else { 6 }]
             .into_iter()
             .collect::<std::collections::HashSet<_>>()
@@ -852,7 +972,7 @@ fn a_move_takes_a_source_that_was_renamed_for_a_changed_one() {
             // As exFAT does it, which keeps no change time.
             (
                 |e| (e.ino, e.ctime, e.ctime_nsec) = (e.ino + 1, e.mtime, e.mtime_nsec),
-                numbered,
+                moving && !card,
             ),
             (
                 |e| (e.ctime, e.ctime_nsec) = (e.mtime, e.mtime_nsec),

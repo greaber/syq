@@ -682,7 +682,8 @@ struct DirectoryJob {
     /// Something beneath it is kept, so it stays too.
     descendant_kept: AtomicBool,
     emptied: Mutex<Emptied>,
-    /// `fs_caps::renumbers_files`, for a dry run.
+    /// `fs_caps::renumbers_files`. A directory takes it over from the one that it
+    /// is in, if both are on one device.
     renumbers: OnceLock<bool>,
 }
 
@@ -723,9 +724,17 @@ impl DirectoryJob {
         identity: Identity,
         looks: Looks,
     ) -> NativeRemoveOutcome {
+        would_remove(
+            self.selector,
+            label,
+            identity,
+            self.renumbers().then_some(looks),
+        )
+    }
+
+    fn renumbers(&self) -> bool {
         let renumbers = || syq_rooted::fs_caps::renumbers_files(&self.directory);
-        let looks = self.renumbers.get_or_init(renumbers).then_some(looks);
-        would_remove(self.selector, label, identity, looks)
+        *self.renumbers.get_or_init(renumbers)
     }
 }
 
@@ -1438,6 +1447,12 @@ fn open_found(
         Err(error) => return Err(error.into()),
     };
     require_same_identity(found, identity_from_file(&directory)?, "directory")?;
+    let above = parent.removal.as_ref().map(|above| above.identity.dev);
+    let renumbers = if above == Some(found.dev) {
+        parent.renumbers().into()
+    } else {
+        OnceLock::new()
+    };
     Ok(Some(Arc::new(DirectoryJob {
         selector: parent.selector,
         partials_only: parent.partials_only,
@@ -1456,7 +1471,7 @@ fn open_found(
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         emptied: Mutex::default(),
-        renumbers: OnceLock::new(),
+        renumbers,
     })))
 }
 

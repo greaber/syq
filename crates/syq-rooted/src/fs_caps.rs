@@ -1055,6 +1055,12 @@ pub fn kind_numbers_files(kind: &str) -> bool {
     )
 }
 
+/// Whether a filesystem of this reported kind is that of a memory card or USB
+/// stick, FAT or exFAT, which has no inode numbers.
+pub fn kind_is_card(kind: &str) -> bool {
+    renumbered_in_this_test() || matches!(kind, FAT_KIND | "msdos" | "exfat")
+}
+
 /// Whether the filesystem that `file` is on is known to give a file another inode
 /// number once nobody has it open. FAT and exFAT have none, so Linux makes one up
 /// whenever it reads a file's entry, and macOS does for an empty file. FUSE numbers
@@ -1071,7 +1077,9 @@ pub fn renumbers_files(file: &File) -> bool {
     });
     #[cfg(target_os = "macos")]
     return file_system_of(file).is_ok_and(|system| {
-        matches!(system.kind(), b"msdos" | b"exfat" | b"macfuse" | b"osxfuse")
+        // Each FUSE filesystem can add a name of its own.
+        let fuse = |name: &[u8]| name.starts_with(b"macfuse") || name.starts_with(b"osxfuse");
+        matches!(system.kind(), b"msdos" | b"exfat") || fuse(system.kind())
     });
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
