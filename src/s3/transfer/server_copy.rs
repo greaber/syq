@@ -761,8 +761,9 @@ impl Engine {
                 old_head,
                 Desired {
                     head: desired_head,
-                    // Backblaze B2 refuses a header for tags, even an empty one.
-                    tags: selected_tags.filter(|_| tags_differ),
+                    // Backblaze B2 refuses a header for tags, even an empty
+                    // one. No object there has any.
+                    tags: selected_tags.filter(|_| !self.options.is_backblaze()),
                 },
                 self.part_size(source.size),
                 self.copy_request_limit(source.size),
