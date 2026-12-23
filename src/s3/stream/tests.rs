@@ -233,20 +233,27 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
     let mut options = args.storage.options.unwrap();
     options.endpoint = Some(endpoint);
     options.part_size = 8; // The independent fixture accepts tiny multipart parts.
-    options.concurrency = 2;
+    (options.concurrency, options.automatic_concurrency) = (2, false);
+    options.automatic_part_size = false;
     // Uploads retry in syq's own loop; fail the 500 fixture key at once.
     options.retries = 0;
     let session = Session {
         authorization: None,
         client,
-        options,
+        options: options.clone(),
         cancellation: Arc::default(),
-        parts: Arc::new(tokio::sync::Semaphore::new(2)),
-        requests: tokio::sync::Semaphore::new(controls.s3_requests.unwrap()).into(),
+        window: Arc::new(Window::new(
+            &options,
+            3,
+            usize::MAX,
+            controls.s3_requests,
+            controls.s3_request_limit,
+        )),
         objects: tokio::sync::Semaphore::new(3).into(),
         bandwidth: None,
         content_md5: Default::default(),
     };
+    let free = session.window.free();
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(
             copy(&session, "a", input(b"abcdefghijklmnopqrstuvw"), true, None),
@@ -309,7 +316,7 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
     assert!(state.parts.is_empty());
     assert_eq!(state.aborted, 2);
     assert_eq!(maximum.load(Relaxed), 1);
-    assert_eq!(session.parts.available_permits(), 2);
+    assert_eq!(session.window.free(), free);
     server.abort();
 }
 
@@ -426,8 +433,7 @@ async fn accept_existing_retries_stalled_comparison_body() {
             client: client.clone(),
             options: options.clone(),
             cancellation: Arc::default(),
-            parts: Arc::new(tokio::sync::Semaphore::new(2)),
-            requests: tokio::sync::Semaphore::new(2).into(),
+            window: Arc::new(Window::new(&options, 1, 1, None, None)),
             objects: tokio::sync::Semaphore::new(2).into(),
             bandwidth: None,
             content_md5: Default::default(),
@@ -460,4 +466,288 @@ async fn accept_existing_retries_stalled_comparison_body() {
             );
         }
     }
+}
+
+/// What requests to a `Service` have done.
+#[derive(Debug, Default)]
+struct Seen {
+    asked: AtomicUsize,
+    active: AtomicUsize,
+    most: AtomicUsize,
+    refused: AtomicUsize,
+    parts: Mutex<BTreeMap<usize, Vec<u8>>>,
+}
+/// A service that takes `each` for a request, or if they share a path, for each
+/// one after the other.
+#[derive(Clone, Debug)]
+struct Service {
+    object: Arc<Vec<u8>>,
+    each: Duration,
+    path: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// It refuses more requests at once.
+    accepts: usize,
+    seen: Arc<Seen>,
+}
+impl aws_smithy_runtime_api::client::http::HttpConnector for Service {
+    fn call(
+        &self,
+        request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+        use aws_smithy_runtime_api::client::{
+            http::HttpConnectorFuture, orchestrator::HttpResponse,
+        };
+        use aws_smithy_types::body::SdkBody;
+        let service = self.clone();
+        HttpConnectorFuture::new(async move {
+            let reply = |body: Vec<u8>, headers: &[(&'static str, String)]| {
+                let mut reply = HttpResponse::new(200.try_into().unwrap(), SdkBody::from(body));
+                for (name, value) in headers {
+                    reply.headers_mut().insert(*name, value.clone());
+                }
+                Ok(reply)
+            };
+            let etag = ("etag", "\"fixture\"".to_owned());
+            let uri = url::Url::parse(request.uri()).unwrap();
+            let query: BTreeMap<_, _> = uri.query_pairs().into_owned().collect();
+            let part = query.get("partNumber").map(|n| n.parse().unwrap());
+            match request.method() {
+                "HEAD" => {
+                    let length = service.object.len().to_string();
+                    return reply(Vec::new(), &[etag, ("content-length", length)]);
+                }
+                "POST" if query.contains_key("uploads") => {
+                    return reply(b"<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>".to_vec(), &[]);
+                }
+                "POST" => {
+                    return reply(b"<CompleteMultipartUploadResult><ETag>\"fixture\"</ETag></CompleteMultipartUploadResult>".to_vec(), &[]);
+                }
+                _ => {}
+            }
+            let seen = &service.seen;
+            seen.asked.fetch_add(1, Relaxed);
+            let active = seen.active.fetch_add(1, Relaxed) + 1;
+            if active > service.accepts {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                seen.active.fetch_sub(1, Relaxed);
+                seen.refused.fetch_add(1, Relaxed);
+                // As the interceptor of a real client does.
+                super::super::tuning::attempted(Some(503), Duration::ZERO);
+                let body = SdkBody::from("<Error><Code>SlowDown</Code></Error>");
+                return Ok(HttpResponse::new(503.try_into().unwrap(), body));
+            }
+            seen.most.fetch_max(active, Relaxed);
+            {
+                let _turn = match &service.path {
+                    Some(path) => Some(path.lock().await),
+                    None => None,
+                };
+                tokio::time::sleep(service.each).await;
+            }
+            seen.active.fetch_sub(1, Relaxed);
+            super::super::tuning::attempted(Some(200), Duration::ZERO);
+            if let Some(number) = part {
+                let body = request.body().bytes().unwrap().to_vec();
+                seen.parts.lock().unwrap().insert(number, body);
+                return reply(Vec::new(), &[etag]);
+            }
+            let range = request.headers().get("range").unwrap();
+            let (start, end) = range["bytes=".len()..].split_once('-').unwrap();
+            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            let body = service.object[start..=end].to_vec();
+            let range = format!("bytes {start}-{end}/{}", service.object.len());
+            let length = body.len().to_string();
+            reply(
+                body,
+                &[etag, ("content-range", range), ("content-length", length)],
+            )
+        })
+    }
+}
+fn service(parts: usize, part: usize, each: Duration, path: bool) -> (Service, Session) {
+    let object: Vec<u8> = (0..parts * part - 5).map(|i| (i / 977) as u8).collect();
+    let service = Service {
+        object: Arc::new(object),
+        each,
+        path: path.then(Arc::default),
+        accepts: usize::MAX,
+        seen: Arc::default(),
+    };
+    let session = session(&service, part);
+    (service, session)
+}
+fn session(service: &Service, part: usize) -> Session {
+    let client = super::super::upload_send::tests::client(
+        service.clone(),
+        aws_sdk_s3::config::Credentials::new("a", "b", None, None, "fixture"),
+    );
+    let mut options = arguments(false).storage.options.unwrap();
+    (options.part_size, options.automatic_part_size) = (part as u64, false);
+    Session {
+        authorization: None,
+        client,
+        window: Arc::new(Window::new(&options, 1, 1, None, None)),
+        options,
+        cancellation: Arc::default(),
+        objects: tokio::sync::Semaphore::new(1).into(),
+        bandwidth: None,
+        content_md5: Default::default(),
+    }
+}
+
+/// Where each connection is slow, a stream uses many. On a path that one part
+/// after the other fills, it goes back to about as many as it started with.
+#[tokio::test(start_paused = true)]
+async fn a_stream_uses_as_many_requests_as_pay() {
+    use std::io::Read;
+    const PART: usize = 4096;
+    for upload in [false, true] {
+        for path in [false, true] {
+            let each = Duration::from_millis(if path { 10 } else { 200 });
+            let (service, session) = service(1500, PART, each, path);
+            let mut file = input(if upload { &service.object } else { b"" });
+            let other = file.try_clone().unwrap();
+            copy(&session, "object", other, upload, None).await.unwrap();
+            let most = service.seen.most.load(Relaxed);
+            let limit = session.window.requests.limit();
+            if path {
+                assert!(most <= 16, "{most} at once, {upload}");
+                assert!(limit <= 9, "{limit} at the end, {upload}");
+            } else {
+                assert!(most > 48, "{most} at once, {upload}");
+            }
+            let mut got = Vec::new();
+            if upload {
+                let parts = std::mem::take(&mut *service.seen.parts.lock().unwrap());
+                assert!(parts.keys().copied().eq(1..=1500));
+                let (last, all) = (&parts[&1500], parts.values().rev().skip(1));
+                assert!(last.len() < PART && all.into_iter().all(|part| part.len() == PART));
+                got = parts.into_values().flatten().collect();
+            } else {
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.read_to_end(&mut got).unwrap();
+            }
+            assert!(got == *service.object, "{upload} {path}");
+        }
+    }
+}
+
+/// A service that refuses some of the requests gets fewer, and all the parts.
+#[tokio::test(start_paused = true)]
+async fn a_stream_makes_do_with_the_requests_that_are_accepted() {
+    use std::io::Read;
+    for upload in [false, true] {
+        let (service, _) = service(1500, 4096, Duration::from_millis(200), false);
+        let service = Service {
+            accepts: 12,
+            ..service
+        };
+        let session = session(&service, 4096);
+        let mut file = input(if upload { &service.object } else { b"" });
+        let other = file.try_clone().unwrap();
+        copy(&session, "object", other, upload, None).await.unwrap();
+        let refused = service.seen.refused.load(Relaxed);
+        assert!((1..300).contains(&refused), "{refused} refused, {upload}");
+        let mut got = Vec::new();
+        if upload {
+            let parts = std::mem::take(&mut *service.seen.parts.lock().unwrap());
+            got = parts.into_values().flatten().collect();
+        } else {
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.read_to_end(&mut got).unwrap();
+        }
+        assert!(got == *service.object, "{upload}");
+    }
+}
+
+/// Objects of many sizes go through the same few buffers.
+#[tokio::test(start_paused = true)]
+async fn small_downloads_of_any_size_reuse_buffers() {
+    let (_, first) = service(1, 4096, Duration::from_millis(1), false);
+    for size in 1..50 {
+        let (service, mut session) = service(1, size * 1000, Duration::from_millis(1), false);
+        (
+            session.options.part_size,
+            session.options.automatic_part_size,
+        ) = (16 << 20, true);
+        session.window = first.window.clone();
+        let output = tempfile::tempfile().unwrap();
+        let other = output.try_clone().unwrap();
+        copy(&session, "object", other, false, None).await.unwrap();
+        assert_eq!(
+            output.metadata().unwrap().len(),
+            service.object.len() as u64
+        );
+        assert_eq!(first.window.left(), 1);
+    }
+}
+
+/// The client of a stream tells the request limit that a service refuses.
+#[tokio::test]
+async fn a_refusal_lowers_the_request_limit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let reply = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            socket.write_all(reply).await.unwrap();
+        }
+    });
+    let args = arguments(false);
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let mut options = args.storage.options.unwrap();
+    options.endpoint = Some(endpoint);
+    options.region = Some("us-east-1".into());
+    options.retries = 0;
+    // Nothing from the environment, as for any prefix but `s3`.
+    options.prefix = "fixture".into();
+    options.credentials = Some(super::super::prefix::Credentials {
+        access_key_id: "fixture".into(),
+        secret_access_key: "fixture".into(),
+        session_token: None,
+    });
+    let session = Session::connect(options, &controls, 1, 1, None)
+        .await
+        .unwrap();
+    assert_eq!(session.window.requests.limit(), 8);
+    let output = tempfile::tempfile().unwrap();
+    let copied = copy(&session, "object", output, false, None).await;
+    assert!(copied.is_err());
+    let limit = session.window.requests.limit();
+    assert!(limit < 8, "{limit} after a refusal");
+    server.abort();
+}
+
+/// Parts that a reader leaves waiting take memory, so few more are asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_stalls_stops_a_stream_from_asking_for_more() {
+    use std::{io::Read, os::fd::OwnedFd};
+    // One part is more than the pipe holds, even after it was enlarged.
+    let (service, session) = service(24, 2 << 20, Duration::from_millis(5), false);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let writer = File::from(OwnedFd::from(writer));
+    let read = async {
+        // It asks for ten if they come in order, and else for as many as a slow
+        // one may hold up.
+        while service.seen.asked.load(Relaxed) < 10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let asked = service.seen.asked.load(Relaxed);
+        let got = tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).unwrap();
+            got
+        });
+        (asked, got.await.unwrap())
+    };
+    let copied = copy(&session, "object", writer, false, None);
+    let (copied, (asked, got)) = tokio::join!(copied, read);
+    copied.unwrap();
+    assert!(got == *service.object);
+    assert!((10..=16).contains(&asked), "{asked} asked for");
 }

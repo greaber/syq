@@ -145,18 +145,22 @@ impl State {
         self.recorded.store(value.is_some(), Relaxed);
         Ok(value)
     }
-    pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
+    /// Returns whether the record now says `value`. If not, it says what it did
+    /// before.
+    pub fn save<T: Serialize>(&self, value: &T) -> Result<bool> {
         self.begin();
-        if let Some(state) = self
+        let Some(state) = self
             .persistent
             .get()
             .filter(|_| self.writable.load(Relaxed))
-        {
-            if self.optional(state.save(value))?.is_some() {
-                self.recorded.store(true, Relaxed);
-            }
+        else {
+            return Ok(false);
+        };
+        let saved = self.optional(state.save(value))?.is_some();
+        if saved {
+            self.recorded.store(true, Relaxed);
         }
-        Ok(())
+        Ok(saved)
     }
     /// Get ready to add parts to the record that was loaded as `value`. If an
     /// earlier version wrote it, or its end is broken, it is saved again. So it
@@ -169,7 +173,7 @@ impl State {
         if ready {
             Ok(())
         } else {
-            self.save(value)
+            self.save(value).map(drop)
         }
     }
     /// Add a finished part to the map that ends the record. It replaces one of
@@ -528,10 +532,10 @@ mod tests {
         first.add(2, &"two").unwrap();
         drop(first);
         // The other does not replace what is left.
+        assert!(!save_second());
         let record = json!({"parts": {"0": "zero", "2": "two"}});
         let rerun = reopen(&cache, b"download").unwrap();
         assert_eq!(rerun.load().unwrap(), Some(record));
-        assert!(!save_second());
         rerun.clear().unwrap();
         drop(rerun);
         assert!(open().unwrap().is_put_off());
