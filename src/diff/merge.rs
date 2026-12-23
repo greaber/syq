@@ -148,14 +148,14 @@ impl Asked {
             _ => None,
         }
     }
-    fn wait(self, digests: &mut Option<Digests>) -> Result<Entry> {
+    fn wait(self, digests: &mut Option<Digests>, ended: &dyn Fn() -> bool) -> Result<Entry> {
         let mut entry = self.entry;
         match self.answer {
             None => {}
             Some(Pending::Object(answer)) => entry.value = answer.wait()?,
             Some(Pending::File) => {
                 if let Value::File(file) = &mut entry.value {
-                    file.digest = Some(next_digest(digests)?);
+                    file.digest = Some(next_digest(digests, ended)?);
                 }
             }
         }
@@ -163,9 +163,9 @@ impl Asked {
     }
 }
 
-fn next_digest(digests: &mut Option<Digests>) -> Result<String> {
+fn next_digest(digests: &mut Option<Digests>, ended: &dyn Fn() -> bool) -> Result<String> {
     let digests = digests.as_mut().context("no digests were asked for")?;
-    digests.next()
+    digests.next(ended)
 }
 
 /// What the merge has found at a path.
@@ -220,7 +220,10 @@ impl Sides<'_> {
                 (Some(a), Some(b)) => a.path.cmp(&b.path),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
-                (None, None) => return self.flush(),
+                (None, None) => {
+                    self.askers.iter_mut().for_each(Asker::finish);
+                    return self.flush();
+                }
             };
             let left = a.take_if(|_| order != Ordering::Greater);
             let right = b.take_if(|_| order != Ordering::Less);
@@ -320,21 +323,24 @@ pub(super) fn compare(
                 // Before the scans hear that nobody reads them any more.
                 merged.inspect_err(|_| _ = failed.set(Half::Merging))
             })?;
+        // After a failed merge, nobody needs the digests that were asked for.
+        let ended = || failed.get().is_some();
         let mut settle = || -> Result<u64> {
             let mut count = 0;
             for found in found.by_ref() {
+                ensure!(!ended(), "comparison ended");
                 let (change, path) = match found {
                     Found::Change(change, path) => (Some(change), path),
                     Found::Pair(pair) => {
                         let [a, b] = *pair;
                         let [of_a, of_b] = &mut digests;
-                        let (a, b) = (a.wait(of_a)?, b.wait(of_b)?);
+                        let (a, b) = (a.wait(of_a, &ended)?, b.wait(of_b, &ended)?);
                         (difference(&a.value, &b.value, mode)?, a.path)
                     }
                     Found::Files(path, [a, b]) => {
                         let [of_a, of_b] = &mut digests;
-                        let a = a.map_or_else(|| next_digest(of_a), Ok)?;
-                        let b = b.map_or_else(|| next_digest(of_b), Ok)?;
+                        let a = a.map_or_else(|| next_digest(of_a, &ended), Ok)?;
+                        let b = b.map_or_else(|| next_digest(of_b, &ended), Ok)?;
                         ((a != b).then_some(Change::Hash), path)
                     }
                 };
@@ -428,7 +434,7 @@ pub(super) fn with_digests<'scope>(
             return None;
         }
         let entry = match receive.next() {
-            Some(Ok(Some(asked))) => asked.wait(&mut None),
+            Some(Ok(Some(asked))) => asked.wait(&mut None, &|| false),
             Some(Ok(None)) => {
                 done = true;
                 return None;
@@ -512,9 +518,14 @@ mod tests {
                 });
                 (count.unwrap(), changes)
             });
-            for (wanted, _) in [(of_left, "left"), (of_right, "right")] {
-                let asked: Vec<bool> = wanted.iter().flatten().collect();
-                assert!(asked.len() == FILES && asked.iter().all(|asked| *asked));
+            for wanted in [of_left, of_right] {
+                let mut lists: Vec<Vec<bool>> = wanted.iter().collect();
+                assert_eq!(
+                    lists.pop(),
+                    Some(Vec::new()),
+                    "nothing says that this was all"
+                );
+                assert_eq!(lists.concat(), vec![true; FILES]);
             }
             to_left.send(Ok(vec![[1; 32]; FILES])).unwrap();
             let mut digests = vec![[1; 32]; FILES];
@@ -570,5 +581,55 @@ mod tests {
             drop(asked);
             assert!(merging.join().unwrap());
         });
+    }
+
+    /// Digests that were asked for do not matter any more once a listing fails.
+    #[test]
+    fn a_failed_listing_ends_the_wait_for_digests() {
+        use super::super::{endpoint::LOCAL_WINDOW, reading::Requests, reading::Source};
+        use super::super::{File, HashAlgorithm};
+        use std::sync::mpsc;
+        let tree = |fails: bool| {
+            let (rows, receive) = tokio::sync::mpsc::channel(2);
+            let (want, wanted) = mpsc::channel();
+            let (hashed, digests) = mpsc::channel();
+            let row = |index: usize| Entry {
+                path: format!("{index:04}").into_bytes(),
+                value: Value::File(File {
+                    size: 1,
+                    mtime: None,
+                    etag: None,
+                    digest: None,
+                }),
+                storage: None,
+            };
+            rows.blocking_send(Ok(Some((0..2000).map(row).collect())))
+                .unwrap();
+            let end = if fails {
+                Err(anyhow!("disk on fire"))
+            } else {
+                Ok(None)
+            };
+            rows.blocking_send(end).unwrap();
+            let reading = Reading {
+                entries: Entries::new(Source::Scan(receive, None)),
+                asker: Asker::Files(Requests::new(want, LOCAL_WINDOW)),
+                digests: Some(Digests::new(digests, HashAlgorithm::Blake3)),
+                wanted: None,
+            };
+            (reading, wanted, hashed)
+        };
+        let ((left, wanted, _to_left), (right, _right, _to_right)) = (tree(false), tree(true));
+        let compared = std::thread::spawn(move || {
+            compare(left, right, Mode::Content, |_, _| Ok(())).map_err(|error| error.to_string())
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !compared.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(compared.is_finished(), "waited for digests");
+        assert_eq!(compared.join().unwrap(), Err("disk on fire".into()));
+        // Nor does the scan hear that this was all, so it gives up.
+        assert!(wanted.iter().all(|wanted| !wanted.is_empty()));
     }
 }

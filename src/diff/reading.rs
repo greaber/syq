@@ -1,14 +1,14 @@
 //! A tree as the merge reads it: its entries in path order, and what else the
 //! merge asks about them.
-use super::{manifest, Entry};
+use super::{endpoint::ATTENTION, manifest, Entry};
 use crate::{
     hashing::{Digest, HashAlgorithm},
     proto::ContentDigest,
     s3::compare::Questions,
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use std::{
-    sync::mpsc::{Receiver, Sender},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender},
     task::Poll,
 };
 use tokio::sync::{
@@ -46,6 +46,14 @@ impl Asker {
     pub(super) fn flush(&mut self) {
         if let Self::Files(requests) = self {
             requests.flush();
+        }
+    }
+    /// Say that all is asked. A scan that does not hear this has nobody to work
+    /// for any more.
+    pub(super) fn finish(&mut self) {
+        if let Self::Files(requests) = self {
+            requests.flush();
+            let _ = requests.send.send(Vec::new());
         }
     }
 }
@@ -193,17 +201,21 @@ impl Digests {
             algorithm,
         }
     }
-    pub(super) fn next(&mut self) -> Result<String> {
+    /// The next digest, unless the comparison has `ended` before it comes.
+    pub(super) fn next(&mut self, ended: &dyn Fn() -> bool) -> Result<String> {
         loop {
+            ensure!(!ended(), "comparison ended");
             if let Some(hash) = self.batch.next() {
                 return Ok(Digest::from_hash(self.algorithm, &hash).value);
             }
-            let received = self.receive.recv();
-            self.batch = received
-                .context("comparison scan ended early")??
-                .into_iter();
+            self.batch = match self.receive.recv_timeout(ATTENTION) {
+                Ok(batch) => batch?.into_iter(),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => bail!("comparison scan ended early"),
+            };
         }
     }
+
     /// Wait for the scan to end, which can still fail after the last digest.
     pub(super) fn finish(mut self) -> Result<()> {
         if self.batch.next().is_none() {
@@ -230,7 +242,7 @@ mod tests {
             }
             drop(send);
             let mut digests = Digests::new(receive, HashAlgorithm::Blake3);
-            assert_eq!(digests.next().unwrap(), "01".repeat(32));
+            assert_eq!(digests.next(&|| false).unwrap(), "01".repeat(32));
             digests.finish().map_err(|error| error.to_string())
         };
         let one = || Ok(vec![[1; 32]]);

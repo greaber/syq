@@ -36,8 +36,8 @@ Choose the comparison with `--compare`.
 | `blake3,rehash` or `hash,rehash`, `sha256,rehash` | Sizes and content digests match after reading current object bytes, even if an object has a stored digest. |
 
 With a digest, syq reads a file's contents only if the other side has a file of
-the same size. An S3 object is read to compare it with a symlink of its size as
-well. Without `rehash`, syq does not download an object of more than 1 MiB that
+the same size, as which an S3 object counts even if it holds a symlink. An S3
+object is also read to compare it with a symlink of its size. Without `rehash`, syq does not download an object of more than 1 MiB that
 has a stored digest to use. It makes as many requests at once as a copy would.
 
 Between two buckets, the default comparison needs only their listings. It

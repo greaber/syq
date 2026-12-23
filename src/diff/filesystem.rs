@@ -21,11 +21,12 @@ pub(super) struct Requests<'a> {
 /// to its window and to what it was asked for.
 #[derive(Default)]
 pub(super) struct Ahead {
-    /// The sizes of the rows without a decision, and their sum.
+    /// The sizes of the rows without a decision, and of those whose digests were
+    /// asked for and have not come.
     rows: VecDeque<usize>,
+    asked: VecDeque<usize>,
+    /// What all of them take.
     size: usize,
-    /// The digests that were asked for and have not come.
-    digests: usize,
 }
 
 impl Ahead {
@@ -36,12 +37,20 @@ impl Ahead {
         Ok(())
     }
     pub(super) fn decided(&mut self, wanted: &[bool]) {
-        self.size -= self.rows.drain(..wanted.len()).sum::<usize>();
-        self.digests += wanted.iter().filter(|wanted| **wanted).count();
+        for (size, wanted) in self.rows.drain(..wanted.len()).zip(wanted) {
+            if *wanted {
+                self.asked.push_back(size);
+            } else {
+                self.size -= size;
+            }
+        }
     }
     pub(super) fn hashed(&mut self, digests: usize) -> Result<()> {
-        let left = self.digests.checked_sub(digests).filter(|_| digests > 0);
-        self.digests = left.context("not the digests that were asked for")?;
+        ensure!(
+            (1..=self.asked.len()).contains(&digests),
+            "not the digests that were asked for"
+        );
+        self.size -= self.asked.drain(..digests).sum::<usize>();
         Ok(())
     }
 }
@@ -99,12 +108,14 @@ pub(super) fn scan(
     let ahead = &Mutex::new(Ahead::default());
     let mut wants = move |wait| {
         Ok(match wanted.recv_timeout(wait) {
+            Ok(wanted) if wanted.is_empty() => Wanted::End,
             Ok(wanted) => {
                 ahead.lock().unwrap().decided(&wanted);
                 Wanted::Rows(wanted)
             }
             Err(RecvTimeoutError::Timeout) => Wanted::Nothing,
-            Err(RecvTimeoutError::Disconnected) => Wanted::End,
+            // The merge has failed, and all that was asked for is in vain.
+            Err(RecvTimeoutError::Disconnected) => bail!("comparison ended"),
         })
     };
     ctl.read_tree(tree, &mut wants, &mut |reply| {
@@ -186,11 +197,17 @@ mod tests {
         ahead.sent(&[row(807), row(807)], 3500).unwrap();
         ahead.sent(&[row(807)], 3500).unwrap();
         ahead.decided(&[true, false]);
-        ahead.sent(&[row(807), row(807)], 3500).unwrap();
+        // The digest is still to come, so just the other one has made room.
+        ahead.sent(&[row(807)], 3500).unwrap();
         // Few rows with long paths take as much room as many others.
         assert!(ahead.sent(&[row(807)], 3500).is_err());
+        let mut ahead = Ahead::default();
+        ahead.sent(&[row(807), row(807), row(807)], 3500).unwrap();
+        ahead.decided(&[true, false, true]);
         assert!(ahead.hashed(0).is_err());
-        assert!(ahead.hashed(2).is_err());
+        assert!(ahead.hashed(3).is_err());
+        ahead.hashed(1).unwrap();
+        ahead.sent(&[row(807), row(807)], 3500).unwrap();
         ahead.hashed(1).unwrap();
         assert!(ahead.hashed(1).is_err());
     }

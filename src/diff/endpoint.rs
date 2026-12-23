@@ -54,7 +54,7 @@ pub(crate) enum Wanted {
     Rows(Vec<bool>),
     /// Nothing for now.
     Nothing,
-    /// It has decided about all rows, or has no use for the others.
+    /// It has decided about all rows.
     End,
 }
 
@@ -88,7 +88,7 @@ const SMALL: u64 = 64 << 10;
 pub(super) const SMALL_FILES: usize = 32;
 
 /// How often a wait for digests looks whether they are still wanted.
-const ATTENTION: Duration = Duration::from_millis(100);
+pub(super) const ATTENTION: Duration = Duration::from_millis(100);
 
 /// Pass the selected entries of `tree` to `sink` in path order. This ends
 /// early, with an error, once `abandoned` says that nobody waits for them.
