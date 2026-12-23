@@ -943,6 +943,7 @@ class Simulator(unittest.TestCase):
 class Machines(unittest.TestCase):
     @unittest.skipUnless(shutil.which("setpriv"), "the wind tunnel needs Linux")
     def test_none_outlives_a_run_that_was_killed(self):
+        """Neither one that runs already nor one that is only just starting."""
         code = """
 import sys, threading
 from pathlib import Path
@@ -952,7 +953,7 @@ machine.WORK = Path(sys.argv[2])
 tunnel = object.__new__(machine.Tunnel)
 tunnel.__dict__.update(real=True, preload="", processes=set(), stopping=False, lock=threading.Lock())
 tunnel._command = lambda *_: ["sh", "-c", 'echo $$ > "$0.new"; mv "$0.new" "$0"; exec sleep 300',
-                              sys.argv[2] + "/pid"]
+                              sys.argv[2] + "/running"]
 tunnel._run(machine.Copy(machine.Build("x", "", Path("x")), situations.cases({"files": 10}, 1, 8)))
 """
         def until(condition):
@@ -967,16 +968,30 @@ tunnel._run(machine.Copy(machine.Build("x", "", Path("x")), situations.cases({"f
             except (FileNotFoundError, ProcessLookupError):
                 return True
             return stat.rpartition(")")[2].split()[0] == "Z"
-        with tempfile.TemporaryDirectory() as directory:
-            pid = Path(directory, "pid")
-            with subprocess.Popen([sys.executable, "-c", code, str(support.SCRIPTS),
-                                   directory]) as run:
-                try:
-                    until(lambda: pid.exists() or run.poll() is not None)
-                finally:
-                    run.kill()
-            machine_pid = pid.read_text(encoding="ascii").strip()
-            until(lambda: ended(machine_pid))
+        for when in ("running", "starting"):
+            with self.subTest(when), tempfile.TemporaryDirectory() as directory:
+                pid, go_on = Path(directory, when), Path(directory, "go-on")
+                # Holds the start back before the system is told to end it.
+                slow = Path(directory, "bin", "setpriv")
+                slow.parent.mkdir()
+                slow.write_text(f"""#!/bin/sh
+echo $$ > '{directory}/starting.new'; mv '{directory}/starting.new' '{directory}/starting'
+while [ ! -e '{go_on}' ]; do sleep 0.01; done
+exec '{shutil.which("setpriv")}' "$@"
+""", encoding="utf-8")
+                slow.chmod(0o755)
+                if when == "running":
+                    go_on.touch()
+                path = f"{slow.parent}{os.pathsep}{os.environ['PATH']}"
+                with subprocess.Popen([sys.executable, "-c", code, str(support.SCRIPTS), directory],
+                                      env=os.environ | {"PATH": path}) as run:
+                    try:
+                        until(lambda: pid.exists() or run.poll() is not None)
+                    finally:
+                        run.kill()
+                go_on.touch()
+                machine_pid = pid.read_text(encoding="ascii").strip()
+                until(lambda: ended(machine_pid))
 
 
 class Builds(unittest.TestCase):
