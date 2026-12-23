@@ -34,8 +34,9 @@
 //!   they do. Then the limit goes on by a quarter at a time.
 //! - If they take longer, the path is full, or the service has become slower since the first
 //!   ones. So the limit goes back by such a step for a look. If as many are answered per
-//!   second as before, the others only waited in line, and the limit stays there.
-//!   Otherwise, this is how long a usual request takes now, and the limit goes on.
+//!   second as before, the others only waited in line. Then the limit stays there, or goes
+//!   back further if they still do. If fewer are answered, there was room for as many. This
+//!   is how long a usual request takes now then, unless it takes less than before the step.
 //!
 //! The usual measurements go on from there if the connections do not tell what one costs, or
 //! if the service refuses a request. How many it takes sets the limit then.
@@ -85,9 +86,6 @@ const FEW: f64 = 0.2;
 /// least. As much fewer answers per second show that there was room for more.
 const ENOUGH: usize = 128;
 const VARIES: f64 = 0.1;
-/// If so many times as many are in flight as are answered while a usual one waits, a path
-/// drops most of them, even if half of the last ones took no longer.
-const LOST: f64 = 3.0;
 /// The next step if there is room, or the one back for a look.
 const MORE: f64 = 1.25;
 /// How many times in a row answers take longer before the first look, or before the next one if
@@ -145,6 +143,20 @@ impl Default for Kind {
             first: Group::new(LEAST, 0),
             last: Group::new(ENOUGH, 0),
         }
+    }
+}
+impl Kind {
+    /// How long a usual one takes, or longer if that is not known. The first ones may have had
+    /// to wait behind others, or for a service that was not awake. So later ones tell if they
+    /// clearly take less.
+    fn usual(&mut self, now: Instant) -> (f64, Option<f64>) {
+        let (first, last) = (self.first.half(now), self.last.half(now));
+        let less = last.0 < (1.0 - VARIES) * first.0;
+        if less && first.1.and(last.1).is_some() {
+            self.first = self.last.clone();
+            return last;
+        }
+        first
     }
 }
 /// So many requests that are sent one after another.
@@ -257,8 +269,8 @@ impl Opening {
         // What a usual request is like now.
         let part = self.part;
         let usual = |(check, upload): (f64, f64)| check + part * (upload - check);
-        let wait = |kind: &Kind| kind.first.half(now).0.max(self.round);
-        let waits = (wait(&self.checks), wait(&self.uploads));
+        let firsts = (self.checks.usual(now), self.uploads.usual(now));
+        let waits = (firsts.0 .0.max(self.round), firsts.1 .0.max(self.round));
         let wait = usual(waits);
         let Some(costs) = self.costs else {
             let Some(Cost { path, spaced, all }) = cost else {
@@ -290,36 +302,48 @@ impl Opening {
             self.shown = self.shown.max(back as f64);
         }
         let checks = self.checking;
-        let (ends, others) = match checks {
-            true => (&self.checks, waits.1),
-            false => (&self.uploads, waits.0),
+        let (ends, first, others) = match checks {
+            true => (&self.checks, firsts.0, waits.1),
+            false => (&self.uploads, firsts.1, waits.0),
         };
         let request = usual(costs);
         let (fit, limit) = (wait / request, before as f64);
         let left = self.files.saturating_sub(ends.done) as f64;
-        let (first, last) = (ends.first.half(now), ends.last.half(now));
+        let last = ends.last.half(now);
         let since = (now - changed).as_secs_f64();
+        // It is one more at least.
+        let more = |limit: f64| (MORE * limit).max(limit + 1.0);
         if let Some(back) = self.back {
             // Those that were sent before the step are answered first.
             if since <= back.took {
                 self.look_anew();
                 return before;
             }
-            let (_, Some(pace)) = last else {
+            let (takes, Some(pace)) = last else {
                 return before;
             };
             self.back = None;
             if pace > (1.0 - VARIES) * back.pace {
-                // The path is full. So no more fit, whatever they seem to cost.
-                let times = (fit / limit).max(1.0);
+                // The path is full. So no more fit than take about as long as usual,
+                // whatever they seem to cost.
+                let after = limit * (MORE * first.0 / takes).min(1.0);
+                let after = after.max(1.0).floor();
+                let times = (fit / after).max(1.0);
                 self.costs = Some((costs.0 * times, costs.1 * times));
-                (self.shown, self.patience) = (limit, PATIENT);
+                (self.shown, self.patience) = (after, PATIENT);
+                self.look_anew();
+                return after as usize;
+            }
+            if takes < (1.0 - VARIES) * back.took {
+                // Some had to wait in line, but not all the time. So as many are right.
+                self.shown = self.shown.max(back.limit as f64);
             } else {
+                // There is room for more, and this is how long a usual one takes now.
                 let kind = self.kind(checks);
                 kind.first = kind.last.clone();
-                self.shown = self.shown.max(back.limit as f64);
-                self.patience *= 2;
+                self.shown = self.shown.max(more(back.limit as f64));
             }
+            self.patience *= 2;
             self.look_anew();
             return before;
         }
@@ -350,15 +374,10 @@ impl Opening {
         let ((usual, Some(_)), (took, Some(pace))) = (first, last) else {
             return before;
         };
-        if took < (1.0 - VARIES) * usual {
-            // The first ones have waited behind others.
-            let kind = self.kind(checks);
-            kind.first = kind.last.clone();
-        }
         self.look_anew();
-        if took <= (1.0 + VARIES) * usual && limit <= LOST * pace * wait {
+        if took <= (1.0 + VARIES) * usual {
             self.longer = 0;
-            self.shown = self.shown.max(MORE * limit);
+            self.shown = self.shown.max(more(limit));
             return before;
         }
         self.longer += 1;

@@ -31,6 +31,10 @@ struct Service {
     /// The connections that were opened ahead are ready one after another once the copy
     /// has started, instead of before.
     late: bool,
+    /// One of so many answers takes four seconds longer.
+    hangs: Option<usize>,
+    /// Some files are ten times as large as others.
+    mixed: bool,
 }
 /// What each file takes. A check costs as much as a connection, and is answered after 10
 /// ms.
@@ -94,6 +98,11 @@ async fn upload(budget: &Arc<Budget>, files: usize, service: Service) -> f64 {
             let later = service.later.filter(|(from, _)| file >= *from);
             let answer = later.map_or(service.answer, |(_, answer)| answer);
             let answer = answer * if service.varies { varies } else { 1.0 };
+            let hangs = service.hangs.is_some_and(|of| file % of == 0);
+            let answer = answer + if hangs { 4.0 } else { 0.0 };
+            // The largest come together now and then.
+            let size = [0.2, 0.3, 0.5, 0.8, 1.2, 2.0, 2.0][(file / 40 * 3 + file) % 7];
+            let request = service.request * if service.mixed { size } else { 1.0 };
             let send = move |cost, answer| {
                 let (path, free, coming) = (path.clone(), free.clone(), coming.clone());
                 async move {
@@ -132,7 +141,7 @@ async fn upload(budget: &Arc<Budget>, files: usize, service: Service) -> f64 {
                 if needs != Check {
                     let permit = budget.acquire().await;
                     let sent = permit.upload(SIZE, None, |_| async {
-                        send(service.request, answer).await;
+                        send(request, answer).await;
                         Ok(Ok::<_, SdkError<(), HttpResponse>>(()))
                     });
                     sent.await.unwrap().unwrap();
@@ -274,6 +283,8 @@ const FREE: Service = Service {
     queue: 9.0,
     slower: 1.0,
     late: false,
+    hangs: None,
+    mixed: false,
 };
 
 /// Some services take much longer for a new connection than for a file. The first uploads
@@ -358,20 +369,15 @@ async fn long_copies_adapt_to_what_changes() {
     }
     // The first checks wait behind uploads that the service takes long for. That is not how
     // long a usual one takes.
-    for (files, uploads, answer, cost, queue, times, most) in [
-        (8000, 500, 0.9, 0.0018, 0.3, 1.0, 1.2),
-        (30_000, 8000, 0.2, 0.00018, 0.1, 3.0, 1.4),
-    ] {
-        let service = Service {
-            answer,
-            needs: First(uploads),
-            cost,
-            request: 1.25 * cost,
-            queue,
-            ..FREE
-        };
-        slow.extend(lags(files, service, times * cost, most).await);
-    }
+    let service = Service {
+        answer: 0.9,
+        needs: First(2000),
+        cost: 0.00036,
+        request: 0.00045,
+        queue: 0.1,
+        ..FREE
+    };
+    slow.extend(lags(30_000, service, 2.0 * service.cost, 1.2).await);
     assert!(slow.is_empty(), "{slow:#?}");
 }
 
@@ -395,6 +401,44 @@ async fn the_number_does_not_run_away_on_a_full_path() {
         let (_, limit) = opened(15_000, service, cost).await;
         assert!(limit <= most, "{limit}: {service:?}");
     }
+}
+
+/// How many are answered per second and how long they take vary, and the first ones may take
+/// much longer than others. A step back finds what is right nevertheless.
+#[tokio::test(start_paused = true)]
+async fn a_step_back_is_not_misled() {
+    let line = |cost, request, queue| Service {
+        cost,
+        request,
+        queue,
+        ..FREE
+    };
+    let mut slow = Vec::new();
+    // Some requests hang, and take up most of the connections.
+    let (round, answer, hangs) = (0.02, 0.005, Some(25));
+    let service = Service {
+        round,
+        answer,
+        hangs,
+        ..line(0.00018, 0.000225, 0.05)
+    };
+    slow.extend(lags(30_000, service, service.cost, 1.3).await);
+    // The service was not awake at first.
+    let (answer, later) = (0.15, Some((LEAST, 0.03)));
+    let service = Service {
+        answer,
+        later,
+        ..line(0.00036, 0.00045, 0.15)
+    };
+    slow.extend(lags(10_000, service, service.cost, 1.15).await);
+    // Files of different sizes, most of which take more of the path than a connection.
+    let mixed = true;
+    let service = Service {
+        mixed,
+        ..line(0.00018, 0.00047, 0.15)
+    };
+    slow.extend(lags(15_000, service, service.cost, 1.2).await);
+    assert!(slow.is_empty(), "{slow:#?}");
 }
 
 /// The usual measurements go on if the connections never tell, for which it waits five
@@ -713,10 +757,9 @@ fn the_number_grows_while_answers_take_no_longer() {
     assert_eq!(some(&[&[0.04, 9.0, 9.0]]), 200);
     // All files are done before a new connection is open.
     assert_eq!(limit(&[&[0.04]], 400, 0.0002, 200), 200);
-    // Less than a third of those in flight are answered while one waits. So the path drops
-    // many, however long half of them take.
-    let limits = [1660.0, 1670.0].map(|pace| Copy::new(200, 4096).after(&(1.0, pace)));
-    assert_eq!(limits, [200, 250]);
+    // It is one more at least.
+    let few = |steps: &[&[f64]]| limit(steps, 10_000, 0.04, 1);
+    assert_eq!((few(&[&[0.04]]), few(&[&[0.04], &[0.04]])), (2, 3));
 }
 
 /// A service that refuses too many requests does so before it usually answers.
@@ -808,18 +851,32 @@ fn a_step_back_tells_whether_the_path_is_full() {
     let twice = [longer, longer, full, longer, longer, full, longer];
     let expected = [200, 160, 160, 160, 128, 128, 128];
     assert_eq!(limits(200, &twice), expected);
-    // Fewer are answered. So there was room for as many, and a usual one takes longer now.
-    // Then more fit. The next step back is later.
+    // Those still take twice as long. So the limit goes back to as many as take no longer
+    // than usual, and a quarter more. One is left at least.
+    let queued = |times| (times, 4501.0);
+    assert_eq!(limits(200, &[longer, longer, queued(2.0)]), [200, 160, 100]);
+    assert_eq!(limits(200, &[longer, longer, queued(999.0)]), [200, 160, 1]);
+    // If they take less than the first ones did, those had waited. So others take longer.
+    let less = [longer, longer, (0.8, 4501.0), usual, usual];
+    assert_eq!(limits(200, &less), [200, 160, 160, 160, 128]);
+    // Fewer are answered. So there was room for more, and a usual one takes longer now. The
+    // next step back is later.
     let (room, longer_still) = ((1.2, 4499.0), (1.4, 5000.0));
     let slower = [longer, longer, room, (1.3, 5000.0), longer_still];
-    assert_eq!(limits(200, &slower)[2..], [240, 300, 300]);
-    assert_eq!(limits(300, &slower[..3]), [300, 240, 300]);
+    assert_eq!(limits(200, &slower)[2..], [250, 312, 312]);
+    assert_eq!(limits(1, &[longer, longer, (1.2, 0.0)]).len(), 3);
     let mut later = vec![longer, longer, room];
     later.extend([longer_still; 4]);
     // The one after that is soon again if the path is full.
     later.extend([full, longer_still, longer_still]);
-    let expected = [240, 240, 240, 240, 192, 192, 192, 153];
+    let expected = [250, 250, 250, 250, 200, 200, 200, 160];
     assert_eq!(limits(200, &later)[2..], expected);
+    // Fewer are answered, but sooner. So as many as before are right, and usual ones take no
+    // longer. The next step back is later, too.
+    let sooner = (1.07, 4499.0);
+    let mut right = vec![longer, longer, sooner];
+    right.extend([longer; 4]);
+    assert_eq!(limits(200, &right)[2..], [200, 200, 200, 200, 160]);
 }
 
 /// If the path is full, requests cost more than they seemed to, of whatever kind.
