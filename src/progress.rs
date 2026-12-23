@@ -57,6 +57,8 @@ pub struct Progress {
     pub bytes_unchanged: AtomicU64,
     /// The part of `bytes_unchanged` that belongs to files left unchanged.
     pub(crate) bytes_in_unchanged_files: AtomicU64,
+    /// Planned S3 downloads that a rule left out once their turn came.
+    pub(crate) bytes_skipped: AtomicU64,
     pub files_total: AtomicU64,
     // Confirmed completion for display/results. Tuned transfers normally use
     // add_files; fast batches confirm directly after earlier acknowledgment credit.
@@ -274,6 +276,7 @@ impl Progress {
             tuning_transport: AtomicBool::new(false),
             bytes_unchanged: AtomicU64::new(0),
             bytes_in_unchanged_files: AtomicU64::new(0),
+            bytes_skipped: AtomicU64::new(0),
             files_total: AtomicU64::new(0),
             files_done: AtomicU64::new(0),
             tuning_files: AtomicU64::new(0),
@@ -448,12 +451,13 @@ impl Progress {
             .saturating_sub(self.bytes_in_unchanged_files.load(Relaxed))
     }
 
-    /// Planned bytes neither copied nor found unchanged so far.
+    /// Planned bytes neither copied, found unchanged nor skipped so far.
     pub(crate) fn bytes_left(&self) -> u64 {
         self.bytes_total
             .load(Relaxed)
             .saturating_sub(self.bytes_done.load(Relaxed))
             .saturating_sub(self.bytes_unchanged.load(Relaxed))
+            .saturating_sub(self.bytes_skipped.load(Relaxed))
     }
 
     pub fn add_bytes(&self, n: u64) {

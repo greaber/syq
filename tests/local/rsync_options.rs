@@ -897,6 +897,46 @@ fn excluded_named_sources_are_not_walked() {
     assert_eq!(files(&t.path("dst")), ["keep/file"]);
 }
 
+/// Several sources are scanned in one go, but not those the rules exclude,
+/// wherever they are among the others.
+#[cfg(debug_assertions)]
+#[test]
+fn excluded_sources_among_others_are_not_read() {
+    let t = Tmp::new();
+    let names = ["first", "skipped", "file", "last"];
+    for name in names {
+        let inner = if name == "file" { "" } else { "/inner" };
+        write(&t.path(&format!("src/{name}{inner}")), name.as_bytes());
+    }
+    for name in ["skipped", "last"] {
+        write(&t.path(&format!("src/{name}/in-{name}/file")), b"deep");
+    }
+    write(&t.path("continue"), b"");
+    for (name, reads) in [("skipped", false), ("last", true)] {
+        let read = t.path(&format!("read-{name}"));
+        let mut command = compat_command();
+        // A rule for directories also has a file looked at before it is copied.
+        command.args(["-a", "--exclude=/skipped", "--exclude=/file/"]);
+        command.args(names.map(|name| t.s(&format!("src/{name}"))));
+        let out = command
+            .arg(t.s(&format!("dst-{name}/")))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", format!("in-{name}"))
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &read)
+            .env(
+                "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+                t.path("continue"),
+            )
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(read.exists(), reads);
+        assert_eq!(
+            files(&t.path(&format!("dst-{name}"))),
+            ["file", "first/inner", "last/in-last/file", "last/inner"]
+        );
+    }
+}
+
 #[test]
 fn remove_source_files_keeps_a_file_pushed_onto_itself() {
     let t = Tmp::new();

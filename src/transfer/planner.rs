@@ -707,13 +707,18 @@ impl Planner<'_> {
         Some(idx)
     }
 
+    /// As for a single upload, directory modes must not depend on the control
+    /// connection a worker uses.
+    pub(super) fn can_lend_small_copy_control(&self) -> bool {
+        self.directory_restorations.is_empty() && !self.sched.outgrew_control()
+    }
+
     /// Called after planning a small copy with one remote side, whose files
     /// each fit in a batch: let worker zero copy them over the connection
     /// that planned them. False means that workers need their own, as when
     /// one has begun to connect.
     pub(super) fn lend_small_copy_control(&mut self, source: &mut PlannerControl) -> bool {
-        // As for a single upload, directory modes must not depend on it.
-        if !self.directory_restorations.is_empty() || !self.sched.plan_fits_control() {
+        if !self.can_lend_small_copy_control() || !self.sched.plan_fits_control() {
             return false;
         }
         let opts = self.opts;
@@ -921,6 +926,16 @@ impl Planner<'_> {
         ))
     }
 
+    /// Whether the filter rules leave out the source `src_root` itself, if it
+    /// is a directory or if it is not. Rsync applies them to one given without
+    /// a trailing slash too; the translated patterns cover only what is below.
+    pub(super) fn filter_excludes(&self, src_root: &[u8], contents: bool, directory: bool) -> bool {
+        let rules = self.opts.rsync_filter.as_ref().filter(|_| !contents);
+        let name = crate::cli::native_basename(src_root);
+        let excludes = rules.zip(name);
+        excludes.is_some_and(|(rules, name)| rules.excludes_top_level(name, directory))
+    }
+
     pub(super) fn scan_source(
         &mut self,
         src: &mut dyn Conn,
@@ -947,32 +962,28 @@ impl Planner<'_> {
         // A source given without a trailing slash that the filter rules
         // exclude is settled from its own entry, so nothing below it is read:
         // an excluded tree costs no walk and reports no scan errors.
-        if let (false, Some(rules), Some(name)) = (
-            contents,
-            self.opts.rsync_filter.clone(),
-            crate::cli::native_basename(src_root),
-        ) {
-            if rules.excludes_top_level(name, true) || rules.excludes_top_level(name, false) {
-                let root = stat_many_registered(
-                    src,
-                    vec![src_root.to_vec()],
-                    Some(vec![source.clone()]),
-                    follow_root,
-                )?
-                .pop()
-                .flatten()
-                .filter(|root| rules.excludes_top_level(name, root.kind == Kind::Dir));
-                if let Some(root) = root {
-                    let (mapping, skip) = self.settle_source_root(
-                        &root,
-                        src_root,
-                        (contents, selection),
-                        &destination,
-                        &mut sub,
-                    )?;
-                    anyhow::ensure!(skip, "an excluded source root was not skipped");
-                    return Ok(mapping);
-                }
+        if self.filter_excludes(src_root, contents, true)
+            || self.filter_excludes(src_root, contents, false)
+        {
+            let root = stat_many_registered(
+                src,
+                vec![src_root.to_vec()],
+                Some(vec![source.clone()]),
+                follow_root,
+            )?
+            .pop()
+            .flatten()
+            .filter(|root| self.filter_excludes(src_root, contents, root.kind == Kind::Dir));
+            if let Some(root) = root {
+                let (mapping, skip) = self.settle_source_root(
+                    &root,
+                    src_root,
+                    (contents, selection),
+                    &destination,
+                    &mut sub,
+                )?;
+                anyhow::ensure!(skip, "an excluded source root was not skipped");
+                return Ok(mapping);
             }
         }
         scan_into_planner(
@@ -1075,16 +1086,10 @@ impl Planner<'_> {
                 }
             },
         };
-        // Rsync applies its filter rules to a source given without a
-        // trailing slash too; the translated patterns cover only what is
-        // below it.
-        let excluded = match &self.opts.rsync_filter {
-            Some(rules) => {
-                !contents
-                    && crate::cli::native_basename(src_root)
-                        .is_some_and(|name| rules.excludes_top_level(name, root.kind == Kind::Dir))
-            }
-            None => root.kind != Kind::Dir && self.selected_file_is_ignored(src_root)?,
+        let excluded = if self.opts.rsync_filter.is_some() {
+            self.filter_excludes(src_root, contents, root.kind == Kind::Dir)
+        } else {
+            root.kind != Kind::Dir && self.selected_file_is_ignored(src_root)?
         };
         if excluded {
             self.progress.paths_ignored.fetch_add(1, Relaxed);
@@ -2541,8 +2546,7 @@ impl Planner<'_> {
 
     fn can_replay_plain(&self) -> bool {
         let opts = self.opts;
-        opts.dst_remote
-            && !opts.dry_run
+        !opts.dry_run
             && self.buffer.is_none()
             && self.container_access.is_none()
             && self.dst.requests_sent().is_some()

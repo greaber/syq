@@ -111,6 +111,14 @@ impl Capacity {
         *BYTES.get_or_init(linux::memory)
     }
 
+    /// All the memory available now, if known. The startup sample stops at
+    /// what the estimates below can use, and does not see the limits of the
+    /// first version of cgroups.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn available_memory() -> Option<u64> {
+        linux::available_memory()
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) const COMPACT_BYTES: u64 = (COMPACT_MIB as u64) << 20;
 
@@ -388,7 +396,7 @@ mod linux {
 
     #[cfg(test)]
     fn headroom(host_bytes: Option<u64>, hierarchy: Option<(PathBuf, PathBuf)>) -> Capacity {
-        let (bytes, tasks) = limits(host_bytes, hierarchy, true);
+        let (bytes, tasks) = limits(host_bytes, hierarchy, MAXIMUM, true);
         Capacity::estimate(bytes, tasks)
     }
 
@@ -403,14 +411,16 @@ mod linux {
             .min()
     }
 
+    // Beyond the full-window ceiling extra memory no longer changes any
+    // of our estimates.
+    const MAXIMUM: u64 = 2 * ((UNLIMITED as u64 * FULL_MIB as u64 + CONTROL_MIB) << 20);
+
     fn limits(
         host_bytes: Option<u64>,
         hierarchy: Option<(PathBuf, PathBuf)>,
+        maximum: u64,
         count_tasks: bool,
     ) -> (u64, u64) {
-        // Beyond the full-window ceiling extra memory no longer
-        // changes any of our estimates.
-        let maximum = 2 * ((u64::from(UNLIMITED) * FULL_MIB as u64 + CONTROL_MIB) << 20);
         let mut bytes = host_bytes.unwrap_or(u64::MAX).min(maximum);
         let mut tasks = u64::MAX;
         if let Some((leaf, mount)) = hierarchy {
@@ -524,13 +534,38 @@ mod linux {
 
     pub(super) fn current() -> (Capacity, u64) {
         let (bytes, hierarchy) = resources();
-        let (bytes, tasks) = limits(bytes, hierarchy, true);
+        let (bytes, tasks) = limits(bytes, hierarchy, MAXIMUM, true);
         (Capacity::estimate(bytes, tasks), bytes)
     }
 
     pub(super) fn memory() -> u64 {
         let (bytes, hierarchy) = resources();
-        limits(bytes, hierarchy, false).0
+        limits(bytes, hierarchy, MAXIMUM, false).0
+    }
+
+    pub(super) fn available_memory() -> Option<u64> {
+        let membership = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        if in_old_memory_cgroup(&membership) {
+            return None;
+        }
+        let (bytes, hierarchy) = resources();
+        available_within(bytes, hierarchy)
+    }
+
+    /// Whether a memory controller of cgroup v1 can limit this process. Its
+    /// path does not tell: a container can see its own limit as the root.
+    fn in_old_memory_cgroup(membership: &str) -> bool {
+        membership
+            .lines()
+            .filter_map(|line| line.split(':').nth(1))
+            .any(|controllers| controllers.split(',').any(|name| name == "memory"))
+    }
+
+    fn available_within(
+        host_bytes: Option<u64>,
+        hierarchy: Option<(PathBuf, PathBuf)>,
+    ) -> Option<u64> {
+        Some(limits(host_bytes, hierarchy, u64::MAX, false).0).filter(|&bytes| bytes != u64::MAX)
     }
 
     fn available(meminfo: &str) -> Option<u64> {
@@ -650,6 +685,39 @@ mod linux {
     #[cfg(test)]
     fn sample(files: &[PathBuf], meminfo: &str, max_cache: u64) -> (Option<u64>, Option<u64>) {
         write_sample(files, meminfo, max_cache, u64::MAX)
+    }
+
+    #[test]
+    fn available_memory_is_what_the_host_and_every_limit_leave_without_a_ceiling() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let child = tree.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let hierarchy = || Some((child.clone(), tree.path().to_owned()));
+        let host = Some(2 * MAXIMUM);
+        assert_eq!(available_within(None, None), None);
+        assert_eq!(available_within(host, None), host);
+        assert_eq!(available_within(host, hierarchy()), host);
+        fs::write(tree.path().join("memory.max"), "8192").unwrap();
+        fs::write(tree.path().join("memory.current"), "2048").unwrap();
+        assert_eq!(available_within(host, hierarchy()), Some(6144));
+        fs::write(child.join("memory.max"), "4096").unwrap();
+        fs::write(child.join("memory.current"), "3072").unwrap();
+        fs::write(
+            child.join("memory.stat"),
+            "inactive_file 1024\nfile_dirty 512",
+        )
+        .unwrap();
+        assert_eq!(available_within(host, hierarchy()), Some(1536));
+        assert_eq!(available_within(Some(1000), hierarchy()), Some(1000));
+        for (membership, limited) in [
+            ("0::/user.slice", false),
+            ("4:memory:/\n0::/user.slice", true),
+            ("5:cpu,cpuacct:/a\n4:memory:/docker/1f\n0::/", true),
+            ("3:hugetlb,memory:/a:b", true),
+            ("3:name=memory:/a", false),
+        ] {
+            assert_eq!(in_old_memory_cgroup(membership), limited, "{membership}");
+        }
     }
 
     #[test]
