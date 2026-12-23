@@ -1161,3 +1161,105 @@ async fn incomplete_lookahead_delimiter_page_falls_back_to_held_listing() {
         "incomplete lookahead must not prune: {pruned:?}"
     );
 }
+
+/// The directories directly under the last of a tree's levels, following
+/// single ones down.
+fn guess(keys: &[String], root: &str) -> Expected {
+    let mut levels = vec![root.to_owned()];
+    loop {
+        let level = levels.last().unwrap();
+        let children: BTreeSet<_> = keys
+            .iter()
+            .filter_map(|key| directory(level, key))
+            .map(str::to_owned)
+            .collect();
+        if children.len() != 1 || levels.len() == 4 {
+            return Expected {
+                levels,
+                children: children.into_iter().collect(),
+                keys: keys.len(),
+            };
+        }
+        levels.extend(children);
+    }
+}
+
+/// However wrong it is, a guess gives every key once or nothing at all.
+#[tokio::test]
+async fn an_expected_listing_is_complete_or_refused() {
+    let mut complete = 0;
+    for order in ORDERS {
+        for (name, keys) in trees() {
+            let exact_guess = guess(&keys, "");
+            let half = |keep: usize| {
+                let children = exact_guess.children.iter().enumerate();
+                let kept = children.filter(|(i, _)| i % 2 == keep);
+                kept.map(|(_, child)| child.clone()).collect::<Vec<_>>()
+            };
+            let last = exact_guess.levels.last().unwrap().clone();
+            let gone = (0..5).map(|i| format!("{last}gone{i}/"));
+            let guesses = [
+                exact_guess.children.clone(),
+                half(0),
+                half(1),
+                exact_guess
+                    .children
+                    .iter()
+                    .cloned()
+                    .chain(gone.clone())
+                    .collect(),
+                gone.collect(),
+                Vec::new(),
+            ];
+            for (at, children) in guesses.into_iter().enumerate() {
+                for drops in [false, true] {
+                    let mut store = Fake::new(keys.clone(), order);
+                    store.drops = drops;
+                    let guess = Expected {
+                        levels: exact_guess.levels.clone(),
+                        children: children.clone(),
+                        keys: keys.len().max(1000),
+                    };
+                    let case = format!("{name} {order:?} guess {at} {drops}");
+                    let found = list_expected(&store, guess, 32).await.unwrap();
+                    if let Some(found) = found {
+                        complete += 1;
+                        exact(found.into_iter().map(|e| e.key).collect(), &keys, &case);
+                    }
+                    assert!(store.peak.get() <= 32, "{case}");
+                }
+            }
+        }
+    }
+    assert!(complete > 100, "{complete}");
+}
+
+#[tokio::test]
+async fn an_expected_tree_is_listed_in_one_round() {
+    let keys: Vec<_> = tree(8, 250).map(|key| format!("data/{key}")).collect();
+    let store = Fake::new(keys.clone(), Order::R2);
+    let found = list_expected(&store, guess(&keys, ""), 32).await.unwrap();
+    assert_eq!(found.unwrap().len(), keys.len());
+    // A page for each level, and one for each directory.
+    assert_eq!(store.calls.borrow().len(), 11);
+    assert_eq!(store.peak.get(), 11);
+    // A directory nobody expected is listed after them.
+    let more: Vec<_> = (0..3).map(|i| format!("data/new/{i}")).collect();
+    let all = [keys.clone(), more].concat();
+    let store = Fake::new(all.clone(), Order::R2);
+    let found = list_expected(&store, guess(&keys, ""), 32).await.unwrap();
+    assert_eq!(found.unwrap().len(), all.len());
+    assert_eq!(store.calls.borrow().len(), 12);
+}
+
+#[tokio::test]
+async fn a_policy_that_refuses_a_part_leaves_it_to_the_ordinary_listing() {
+    let keys: Vec<_> = tree(8, 250).collect();
+    let mut store = Fake::new(keys.clone(), Order::Bytes);
+    store.refuse_delimiter = true;
+    let found = list_expected(&store, guess(&keys, ""), 32).await;
+    assert!(found.unwrap().is_none());
+    store.refuse_delimiter = false;
+    store.only = Some(String::new());
+    assert!(list_expected(&store, guess(&keys, ""), 32).await.is_err());
+}

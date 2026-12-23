@@ -554,23 +554,37 @@ fn an_upload_notices_what_changed_on_either_side() {
     // The same contents at another time are compared, and need nothing.
     set_time(&store.path("tree/00004"), 1_600_000_000);
     let again = store.upload(&[]);
-    assert_eq!(asked(&again, "HEAD"), 4, "{again:?}");
+    // Only about the two that were replaced.
+    assert_eq!(asked(&again, "HEAD"), 2, "{again:?}");
     assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
     assert_eq!(asked(&again, "COPY"), 0, "{again:?}");
     assert_eq!(store.stored("backup/tree/00008", "syq-mtime"), "1700000008");
 }
 
-/// The page that shows most files unchanged is the only listing.
+/// The page that shows most files unchanged also shows that the objects of
+/// changed ones are those last seen, so nothing else is asked about them.
 #[test]
-fn a_few_changed_files_need_no_second_listing() {
+fn changed_files_are_uploaded_without_asking_first() {
     let store = uploaded(100);
+    // Five of another size, five of the same.
     for i in 0..10 {
-        std::fs::write(store.path(&format!("tree/{i:05}")), "changed").unwrap();
+        let contents = if i < 5 { "changed" } else { "CONTENTS 9" };
+        std::fs::write(store.path(&format!("tree/{i:05}")), contents).unwrap();
     }
+    // The same contents at another time are compared, and need nothing.
+    set_time(&store.path("tree/00020"), 1_600_000_000);
     let again = store.upload(&[]);
     assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
-    assert_eq!(asked(&again, "HEAD"), 10, "{again:?}");
+    assert_eq!(asked(&again, "HEAD"), 0, "{again:?}");
     assert_eq!(asked(&again, "PUT"), 10, "{again:?}");
+    only_lists(&store.upload(&[]));
+    // With its time asked for, the object is.
+    store.wait(60);
+    store.upload(&TIMES);
+    set_time(&store.path("tree/00020"), 1_600_000_001);
+    let again = store.upload(&TIMES);
+    assert_eq!(asked(&again, "COPY"), 1, "{again:?}");
+    assert_eq!(store.stored("backup/tree/00020", "syq-mtime"), "1600000001");
 }
 
 /// A tool can change a file and set its old time again.
@@ -812,6 +826,48 @@ fn objects_named_one_by_one_leave_no_records() {
     args.extend(names.chain(["--into", "copies"]));
     assert_eq!(asked(&store.cp(&args), "LIST"), 0);
     assert!(!store.path("cache/syq/s3-seen").exists());
+}
+
+/// The directories an earlier download created show where to list, all at
+/// once. What has changed since is found all the same.
+#[test]
+fn a_rerun_of_a_download_lists_its_directories_at_once() {
+    let store = Store::new();
+    for (directory, count) in [("a", 300), ("b", 300), ("c/deep", 10)] {
+        let directory = store.path("tree").join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        for i in 0..count {
+            std::fs::write(directory.join(format!("{i:05}")), "contents").unwrap();
+        }
+    }
+    store.upload(&[]);
+    store.wait(10);
+    store.download();
+    store.state.slow.store(50, Ordering::Relaxed);
+    store.state.most.store(0, Ordering::Relaxed);
+    let again = store.download();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (1, 0));
+    // The directory's own page and one for each below it, beside the HEAD.
+    assert_eq!(asked(&again, "LIST"), 4, "{again:?}");
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 5);
+    let mut objects = store.state.objects.lock().unwrap();
+    let object = objects["backup/tree/a/00001"].clone();
+    objects.insert("backup/tree/new/one".into(), object.clone());
+    objects.insert("backup/tree/beside".into(), object);
+    objects.retain(|key, _| !key.starts_with("backup/tree/b/"));
+    drop(objects);
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--srcs-in",
+        "backup/tree",
+        "--into",
+        "out",
+    ];
+    let again = store.cp(&[&args[..], &["--prune"]].concat());
+    assert_eq!(asked(&again, "GET"), 2, "{again:?}");
+    assert!(store.path("out/new/one").exists() && store.path("out/beside").exists());
+    assert!(store.path("out/a/00001").exists() && !store.path("out/b/00001").exists());
 }
 
 /// Objects from other tools have no stored time: a download gives them their

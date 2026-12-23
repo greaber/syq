@@ -305,7 +305,7 @@ with one HEAD request for the bucket itself.
   `--only-existing`, any `--if-exists` other than `update`, `syq mv`,
   `--auth-from` and copies between buckets don't use what syq remembers. To
   make one copy check every object, delete `~/.cache/syq/s3-seen/`, which
-  holds 64 bytes per object.
+  holds 96 bytes per object.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.

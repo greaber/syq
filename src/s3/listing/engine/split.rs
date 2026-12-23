@@ -425,6 +425,104 @@ fn each(children: Vec<String>) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// Where a caller expects the keys under a prefix to be, such as from an
+/// earlier copy of it.
+pub(in crate::s3) struct Expected {
+    /// The prefix, and below it the directory that is all it is expected to
+    /// hold, and so on. Each ends in a slash, unless it is empty.
+    pub levels: Vec<String>,
+    /// The directories expected in the last of them.
+    pub children: Vec<String>,
+    pub keys: usize,
+}
+
+/// Keys on each page of an expected listing, at the least. A connection starts
+/// out slowly, so small pages arrive sooner over a long distance.
+const EXPECTED_KEYS: usize = 250;
+
+/// List everything under the first of `expected`'s levels at once, rather than
+/// find its directories first. `None` when that cannot give a complete listing:
+/// the ordinary one then finds out what is there.
+///
+/// The delimiter page of each level names all that is in it, as for any split,
+/// so an expected directory that is gone costs a request, and one that was not
+/// expected is listed afterwards.
+pub(in crate::s3) async fn list_expected(
+    store: &impl Store,
+    mut expected: Expected,
+    concurrency: usize,
+) -> Result<Option<Vec<Entry>>> {
+    expected.children.sort_unstable();
+    expected.children.dedup();
+    let Some(last) = expected.levels.last().filter(|_| !store.slash_only()) else {
+        return Ok(None);
+    };
+    let most = concurrency
+        .saturating_sub(expected.levels.len())
+        .min(LISTINGS);
+    let target = expected.keys.div_ceil(EXPECTED_KEYS).min(most);
+    if target < 2 {
+        return Ok(None);
+    }
+    let pruned = vec![false; expected.children.len()];
+    let Some(groups) = group(&expected.children, &pruned, last.len(), target, most) else {
+        return Ok(None);
+    };
+    if groups.len() < 2 {
+        return Ok(None);
+    }
+    let whole = async |prefix: String| {
+        let (mut entries, mut token) = (Vec::new(), None);
+        loop {
+            let page = read(store, &prefix, false, token.as_deref()).await?;
+            entries.extend(page.entries);
+            token = page.next;
+            if token.is_none() {
+                return Ok::<_, anyhow::Error>(entries);
+            }
+        }
+    };
+    let probes = expected.levels.iter().map(|level| probe(store, level));
+    let probes = futures_util::future::try_join_all(probes);
+    let listings = groups.iter().map(|(prefix, _)| whole(prefix.clone()));
+    let listings = futures_util::future::try_join_all(listings);
+    let (levels, listed) = futures_util::future::try_join(probes, listings).await?;
+    let Some(levels) = levels.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    // A group also returns objects beside its directories, which their
+    // level's own page has.
+    let mut entries: Vec<Entry> = listed
+        .into_iter()
+        .flatten()
+        .filter(|entry| directory(last, &entry.key).is_some())
+        .collect();
+    let bottom = &levels[levels.len() - 1];
+    if !agrees(last, &entries, bottom) {
+        return Ok(None);
+    }
+    // As for the groups themselves, no store reads what follows the start of
+    // a name as a part of another character.
+    let covered = |child: &String| {
+        expected.levels.contains(child)
+            || groups.iter().any(|(prefix, _)| {
+                child == prefix
+                    || child.starts_with(prefix) && child.as_bytes()[prefix.len()].is_ascii()
+            })
+    };
+    let missed = levels.iter().flat_map(|level| &level.prefixes);
+    let missed: Vec<_> = missed.filter(|child| !covered(child)).cloned().collect();
+    if missed.len() > most {
+        return Ok(None);
+    }
+    let missed = futures_util::future::try_join_all(missed.into_iter().map(whole)).await?;
+    entries.extend(missed.into_iter().flatten());
+    entries.extend(levels.into_iter().flat_map(|level| level.entries));
+    entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    entries.dedup_by(|a, b| a.key == b.key);
+    Ok(Some(entries))
+}
+
 struct Lister<'a, F> {
     pattern: Option<&'a Pattern>,
     prune: Option<&'a Prune<'a>>,

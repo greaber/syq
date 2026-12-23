@@ -21,6 +21,7 @@
 //! written, a copy asks about each object as it otherwise would.
 use super::client::{Metadata, Object, ObjectKind};
 use super::state;
+use crate::hashing::HashAlgorithm;
 use crate::rooted::{RelativePath, Root};
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -46,8 +47,8 @@ const KEEP_DAYS: u16 = 90;
 /// Fewer objects than this are not worth a listing, which costs about as
 /// much as this many HEAD requests.
 pub(super) const FEW: usize = 12;
-const MAGIC: &[u8; 16] = b"syq s3 seen v1\n\0";
-const RECORD: usize = 64;
+const MAGIC: &[u8; 16] = b"syq s3 seen v2\n\0";
+const RECORD: usize = 96;
 
 const SAME: u8 = 1;
 const CHANGED: u8 = 2;
@@ -89,6 +90,8 @@ struct Record {
     kind: ObjectKind,
     /// Whether the object has metadata stored by syq.
     stored: bool,
+    /// The BLAKE3 hash stored with it.
+    hash: Option<[u8; 32]>,
 }
 impl Record {
     fn new(
@@ -111,6 +114,9 @@ impl Record {
             span,
             kind: stored.map_or(ObjectKind::File, |m| m.kind),
             stored: stored.is_some(),
+            hash: stored
+                .filter(|m| m.hash_algorithm == HashAlgorithm::Blake3)
+                .and_then(|m| Some(*blake3::Hash::from_hex(m.hash.as_deref()?).ok()?.as_bytes())),
         }
     }
     /// Whether a listed object is still the one recorded.
@@ -123,8 +129,8 @@ impl Record {
             && tag(etag) == self.tag
     }
     /// The object as the request described it, without what only a request
-    /// can tell: its ETag, version, and stored hash or checksums. It can show
-    /// that nothing needs copying, and nothing else.
+    /// can tell: its ETag, version, and checksums. It can show whether the
+    /// object needs replacing, and nothing else.
     fn object(&self, key: &str) -> Object {
         Object {
             key: key.to_owned(),
@@ -138,8 +144,10 @@ impl Record {
                 gid: self.gid,
                 mtime: self.mtime,
                 nsec: self.nsec,
-                hash: None,
-                hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
+                hash: self
+                    .hash
+                    .map(|hash| blake3::Hash::from_bytes(hash).to_hex().to_string()),
+                hash_algorithm: HashAlgorithm::Blake3,
             }),
             checksums: Default::default(),
             mtime: self.modified,
@@ -151,6 +159,8 @@ impl Record {
     }
     fn encode(&self) -> [u8; RECORD] {
         let mut out = [0; RECORD];
+        let flags =
+            self.kind as u8 | u8::from(self.stored) << 7 | u8::from(self.hash.is_some()) << 6;
         let mut rest = &mut out[..];
         for field in [
             &self.key[..],
@@ -163,7 +173,8 @@ impl Record {
             &self.modified.to_le_bytes(),
             &self.mtime.to_le_bytes(),
             &self.day.to_le_bytes(),
-            &[self.span, self.kind as u8 | u8::from(self.stored) << 7],
+            &[self.span, flags],
+            &self.hash.unwrap_or_default(),
         ] {
             rest.write_all(field).expect("the fields fill a record");
         }
@@ -184,12 +195,13 @@ impl Record {
             mtime: time(52),
             day: u16::from_le_bytes(bytes[60..62].try_into().unwrap()),
             span: bytes[62],
-            kind: match bytes[63] & 0x7f {
+            kind: match bytes[63] & 0x3f {
                 0 => ObjectKind::File,
                 1 => ObjectKind::Dir,
                 _ => ObjectKind::Symlink,
             },
             stored: bytes[63] >> 7 != 0,
+            hash: (bytes[63] >> 6 & 1 != 0).then(|| bytes[64..].try_into().unwrap()),
         }
     }
 }
@@ -359,6 +371,10 @@ impl Seen {
             old,
             learned: Mutex::default(),
         }
+    }
+    /// How many objects are remembered.
+    pub fn known(&self) -> usize {
+        self.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -532,8 +548,8 @@ mod tests {
             gid: 2,
             mtime,
             nsec: 3,
-            hash: None,
-            hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
+            hash: (mtime > 0).then(|| blake3::hash(b"data").to_hex().to_string()),
+            hash_algorithm: HashAlgorithm::Blake3,
         }
     }
     fn object(key: &str, etag: &str, modified: i64) -> Object {

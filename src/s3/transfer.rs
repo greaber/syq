@@ -286,6 +286,11 @@ impl Download {
         self.mapping.as_ref().and_then(|m| m.metadata)
     }
 }
+/// What was read of a source directory before its turn in the plan.
+enum Early {
+    Page(super::listing::engine::Page),
+    Whole(client::Listing),
+}
 struct DownloadPlan {
     jobs: Vec<Download>,
     prune: super::prune::Plan,
@@ -914,7 +919,9 @@ impl Engine {
                 mut prune,
                 service_times,
                 single_object: _,
-            } = self.download_plan(&destination.prefix).await?;
+            } = self
+                .download_plan(&destination.prefix, Some(&destination.root))
+                .await?;
             self.authorize_downloads(&mut plan).await?;
             self.finish_authorization().await?;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
@@ -1714,7 +1721,7 @@ impl Engine {
         source: Source,
         (object, head): (
             &Object,
-            &aws_sdk_s3::operation::head_object::HeadObjectOutput,
+            Option<&aws_sdk_s3::operation::head_object::HeadObjectOutput>,
         ),
         refresh_head: bool,
         basis: MatchBasis,
@@ -1756,7 +1763,10 @@ impl Engine {
             }
             (&current, &refreshed)
         } else {
-            (object, head)
+            (
+                object,
+                head.context("metadata of the destination is missing")?,
+            )
         };
         let mut metadata = object.metadata_or_plain();
         if flags & crate::proto::flags::TIMES != 0 {
@@ -1877,7 +1887,8 @@ impl Engine {
         let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
         // reports a key absent (`discovery::listed`).
-        let head = if listed == Listed::Absent {
+        let remembered = self.remembered_upload(&source);
+        let head = if listed == Listed::Absent || remembered.is_some() {
             None
         } else {
             // A check is a request like any other: the request limit bounds
@@ -1903,10 +1914,9 @@ impl Engine {
         let existing = head
             .as_ref()
             .map(|head| client::from_head(&source.key, head))
-            .transpose()?;
-        if let Some(object) = &existing {
-            self.learn(object, clock);
-        }
+            .transpose()?
+            .inspect(|object| self.learn(object, clock))
+            .or(remembered);
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
@@ -1992,7 +2002,7 @@ impl Engine {
             return self
                 .prepare_accepted_upload(
                     source,
-                    (existing.as_ref().unwrap(), head.as_ref().unwrap()),
+                    (existing.as_ref().unwrap(), head.as_ref()),
                     false,
                     basis,
                 )
@@ -2185,7 +2195,7 @@ impl Engine {
             return self
                 .prepare_accepted_upload(
                     source,
-                    (existing.as_ref().unwrap(), head.as_ref().unwrap()),
+                    (existing.as_ref().unwrap(), head.as_ref()),
                     true,
                     basis,
                 )
@@ -2876,7 +2886,13 @@ impl Engine {
         })
     }
 
-    async fn download_plan(&self, destination_prefix: &str) -> Result<DownloadPlan> {
+    /// Plan a copy from the objects it names. A download gives its
+    /// `destination`, which shows where to look for them again.
+    async fn download_plan(
+        &self,
+        destination_prefix: &str,
+        destination: Option<&Root>,
+    ) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
         let count = self.args.native.locations.len() - 1;
         let base = local::key_path(
@@ -3031,8 +3047,12 @@ impl Engine {
         if locations.len() == 1 {
             self.recall_downloads(&base, locations);
         }
-        let list = async |prefix: &str, first| {
+        let list = async |prefix: &str, path: &str, first: Option<_>| {
             self.recall_downloads(&base, locations);
+            let expected = match first {
+                None => self.expected_objects(prefix, path, destination),
+                Some(_) => None,
+            };
             client::list_limited(
                 self.source_client(),
                 self.source_endpoint(),
@@ -3045,6 +3065,7 @@ impl Engine {
                     slots: None,
                     first,
                     seen: self.seen.get(),
+                    expected,
                 },
             )
             .await
@@ -3060,36 +3081,36 @@ impl Engine {
                     check_prefix(&selector.0),
                     super::listing::engine::read(store, &path, false, None)
                 )?;
-                return Ok((selector, None, None, Some(first)));
+                return Ok((selector, None, None, Some(Early::Page(first))));
             }
             let mut copy_source = None;
             let mut exact = None;
-            let mut first = None;
+            let mut listed = None;
             if !selector.0.is_empty() && !prefix {
                 // A download compares the exact source with an existing
                 // file; a server copy reads its checksums later if needed.
                 let ask_checksums =
                     !self.options.route.between_buckets() && self.uses_provider_checksums();
                 let head = self.source_head(&selector.0, ask_checksums);
-                // An earlier copy found a directory of this name.
                 let path = prefix_for(&selector.0);
-                let maybe = selector.2 != SourceSelection::File;
-                let page = async {
-                    match maybe {
-                        true => self.expected_page(&path, locations).await,
+                let expected =
+                    selector.2 != SourceSelection::File && self.expects_directory(locations);
+                let listing = async {
+                    match expected {
+                        true => list(&path, &selector.1, None).await.ok(),
                         false => None,
                     }
                 };
-                let mut source = match select(pin!(head), pin!(page)).await {
-                    Either::Left((source, page)) => {
+                let mut source = match select(pin!(head), pin!(listing)).await {
+                    Either::Left((source, listing)) => {
                         // An object, or a failure, decides by itself.
                         if matches!(source, Ok(None)) {
-                            first = page.await;
+                            listed = listing.await;
                         }
                         source?
                     }
-                    Either::Right((page, head)) => {
-                        first = page;
+                    Either::Right((listing, head)) => {
+                        listed = listing;
                         head.await?
                     }
                 };
@@ -3103,7 +3124,7 @@ impl Engine {
                     exact = source.map(|(object, _)| object);
                 }
             }
-            Ok::<_, anyhow::Error>((selector, exact, copy_source, first))
+            Ok::<_, anyhow::Error>((selector, exact, copy_source, listed.map(Early::Whole)))
         });
         let selectors = if ahead.is_some() {
             directory_checks(checks, pairs).left_stream()
@@ -3117,8 +3138,13 @@ impl Engine {
                 (key, path, selection, declared_kind, expected_hash, metadata),
                 exact,
                 mut copy_source,
-                mut first,
+                early,
             ) = selector?;
+            let (first, early) = match early {
+                Some(Early::Page(page)) => (Some(page), None),
+                Some(Early::Whole(listing)) => (None, Some(listing)),
+                None => (None, None),
+            };
             let expression_root = if self.args.selection.expressions.active() {
                 key.clone()
             } else {
@@ -3127,15 +3153,16 @@ impl Engine {
             let contents = selection == SourceSelection::Contents;
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
-                if let Some(first) = first.take() {
-                    Some(list(&prefix, Some(first)).await?)
+                if let Some(first) = first {
+                    Some(list(&prefix, &path, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
-                    let ((), listed) = tokio::try_join!(check_prefix(&key), list(&prefix, None))?;
+                    let ((), listed) =
+                        tokio::try_join!(check_prefix(&key), list(&prefix, &path, None))?;
                     Some(listed)
                 }
             } else {
-                None
+                early
             };
             let from_listing = self.args.mapping.input.is_none() && exact.is_none();
             if from_listing && selection != SourceSelection::File {
@@ -3197,7 +3224,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, first.take()).await?,
+                        None => list(&prefix, &path, None).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");

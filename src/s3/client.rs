@@ -1578,6 +1578,8 @@ pub(super) struct ListOptions<'a> {
     pub first: Option<super::listing::engine::Page>,
     /// Told of each listed object.
     pub seen: Option<&'a super::seen::Seen>,
+    /// Where the objects are expected to be.
+    pub expected: Option<super::listing::engine::split::Expected>,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1604,6 +1606,7 @@ pub(super) async fn list_limited(
         slots,
         first,
         seen,
+        mut expected,
     } = options;
     use super::listing::{
         self,
@@ -1691,6 +1694,24 @@ pub(super) async fn list_limited(
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
         let mut objects = ListingObjects::new(retain_times);
+        // Whatever goes wrong with this shortcut, the listing below reports
+        // or gets around.
+        if let Some(expected) = expected.take().filter(|_| matcher.is_none()) {
+            let found = engine::split::list_expected(&store, expected, concurrency).await;
+            if let Ok(Some(found)) = found {
+                for entry in found {
+                    if let Some(seen) = seen {
+                        seen.listed(&entry);
+                    }
+                    objects.push(entry.key, entry.size, entry.last_modified);
+                }
+                return Ok(Listing {
+                    found: !objects.is_empty(),
+                    objects,
+                    excluded: 0,
+                });
+            }
+        }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
         let outcome = engine::enumerate_prefix(
