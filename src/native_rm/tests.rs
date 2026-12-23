@@ -622,7 +622,7 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
             }
         })
         .collect();
-    let contents = Contents::new(&parent, &Arc::new(names), entries, None);
+    let contents = Contents::new(parent.clone(), Arc::new(names), entries, None);
     let (sender, receiver) = mpsc::sync_channel(1);
     let (events, _outcomes) = mpsc::channel();
     let pool = Arc::new(Pool {
@@ -741,7 +741,7 @@ fn retirement_pauses_inline_scanning_before_the_directory_finishes() {
     });
     // Hold the one slot that will remain admitted after the reduction.
     let retained = pool.enter();
-    pool.submit(Task::Scan(scan_job(temp.path())));
+    assert!(pool.submit(Task::Scan(scan_job(temp.path()))).is_ok());
     let (entered, entering) = mpsc::channel();
     let (resume, resumed) = mpsc::channel();
     let resumed = Mutex::new(resumed);
@@ -826,7 +826,7 @@ fn reduced_scans_finish_with_idle_workers_waiting_on_the_queue() {
                 resumed.lock().unwrap().recv().unwrap();
             }
         }));
-        pool.submit(Task::Scan(scan_job(&path)));
+        assert!(pool.submit(Task::Scan(scan_job(&path))).is_ok());
     }
     let receiver = Arc::new(Mutex::new(receiver));
     let threads: Vec<_> = (0..4)
@@ -1189,24 +1189,25 @@ fn a_worker_reports_what_it_removed_before_another_can_finish_the_directory() {
     // Two workers empty the directory. Both are still at it when the first
     // is through with its part, and it keeps its report open afterwards.
     job.remaining.store(2, Ordering::SeqCst);
-    let mut first = Report::new(&pool);
-    first.push(removed(b"by the first"));
+    let mut first = Worker::new(&pool);
+    first.report(removed(b"by the first"));
     assert!(sent.try_recv().is_err(), "outcomes are sent together");
-    part_done(&mut first, job.clone());
+    parts_done(&mut first, job.clone(), 1);
     let outcomes = sent.try_recv().unwrap().unwrap().unwrap();
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].path, b"by the first");
     // The last one can report the directory along with what it removed.
-    let mut last = Report::new(&pool);
-    last.push(removed(b"by the last"));
-    part_done(&mut last, job);
+    let mut last = Worker::new(&pool);
+    last.report(removed(b"by the last"));
+    parts_done(&mut last, job, 1);
     assert!(sent.try_recv().is_err());
     drop(last);
     assert_eq!(sent.try_recv().unwrap().unwrap().unwrap().len(), 1);
 }
 
 /// An entry that turns up in a directory after it was emptied is found when
-/// the directory is read again, from its beginning, and goes as well.
+/// the directory is read again, from its beginning, and goes as well. That is
+/// reported before the directory is.
 #[test]
 fn a_directory_that_fills_again_is_emptied_again() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -1250,6 +1251,8 @@ fn a_directory_that_fills_again_is_emptied_again() {
         };
         assert_eq!(removed(path), [Some(attempts)]);
         assert_eq!(removed(late), [Some(1); 2]);
+        let last = |path: &[u8]| outcomes.iter().rposition(|outcome| outcome.path == path);
+        assert!(last(late) < last(path));
     }
 }
 
@@ -1260,18 +1263,18 @@ fn a_worker_reports_what_it_removed_before_it_pauses() {
     let (pool, _queued, sent) = pool_of(1, 1);
     pool.active.store(2, Ordering::SeqCst);
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            let mut report = Report::new(&pool);
+        let thread = scope.spawn(|| {
+            let mut worker = Worker::new(&pool);
             let disposition = NativeRemoveDisposition::Removed;
             let outcome = removal_outcome(0, b"file".to_vec(), Kind::File, disposition, Some(1));
-            report.push(outcome);
-            assert!(report.goes_on());
+            worker.report(outcome);
+            assert!(worker.goes_on());
         });
         let outcomes = sent.recv_timeout(Duration::from_secs(5));
         let paused = wait_for_removal_state(&pool, || pool.waiting.load(Ordering::SeqCst) == 1);
-        let still_paused = !worker.is_finished();
+        let still_paused = !thread.is_finished();
         pool.set_limit(2);
-        worker.join().unwrap();
+        thread.join().unwrap();
         assert_eq!(outcomes.unwrap().unwrap().unwrap().len(), 1);
         assert!(paused && still_paused);
     });
@@ -1305,7 +1308,7 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
     parent.remaining.store(4, Ordering::SeqCst);
     parent.emptied.lock().unwrap().workers = DIRECTORY_REMOVERS;
 
-    let mut report = Report::new(&pool);
+    let mut worker = Worker::new(&pool);
     let inside = removal_outcome(
         0,
         b"a/file".to_vec(),
@@ -1313,9 +1316,9 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
         NativeRemoveDisposition::Removed,
         Some(1),
     );
-    report.push(inside);
-    part_done(&mut report, found(b"a"));
-    part_done(&mut report, found(b"b"));
+    worker.report(inside);
+    parts_done(&mut worker, found(b"a"), 1);
+    parts_done(&mut worker, found(b"b"), 1);
     assert!(exists("a") && exists("b"));
     assert_eq!(parent.remaining.load(Ordering::SeqCst), 4);
     // Whoever removes "a" now reports it, so what was in it has been sent.
@@ -1329,54 +1332,22 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
     let too_many = found(b"d");
     parent.emptied.lock().unwrap().waiting.clear();
     parent.remaining.store(2, Ordering::SeqCst);
-    part_done(&mut report, too_many);
+    parts_done(&mut worker, too_many, 1);
     assert!(!exists("d"));
     assert_eq!(parent.remaining.load(Ordering::SeqCst), 1);
 
     // One of the others is through with its own, and the next takes them all.
     waiting.store(0, Ordering::SeqCst);
     parent.remaining.store(4, Ordering::SeqCst);
-    part_done(&mut report, found(b"a"));
-    part_done(&mut report, found(b"b"));
+    parts_done(&mut worker, found(b"a"), 1);
+    parts_done(&mut worker, found(b"b"), 1);
     parent.emptied.lock().unwrap().workers = DIRECTORY_REMOVERS - 1;
-    part_done(&mut report, found(b"c"));
+    parts_done(&mut worker, found(b"c"), 1);
     assert!(!exists("a") && !exists("b") && !exists("c"));
     assert_eq!(parent.remaining.load(Ordering::SeqCst), 1);
     let emptied = parent.emptied.lock().unwrap();
     assert!(emptied.waiting.is_empty());
     assert_eq!(emptied.workers, DIRECTORY_REMOVERS - 1);
-}
-
-/// A directory that fills again can be emptied by another worker, which then
-/// reports it. Here the queue is always full, so that the same worker does it
-/// at once, before it is through with the first time.
-#[test]
-fn a_directory_that_fills_again_is_reported_after_what_was_in_it_before() {
-    let temp = crate::test_support::tempdir().unwrap();
-    let sub = temp.path().join("sub");
-    fs::create_dir(&sub).unwrap();
-    for i in 0..5 {
-        fs::write(sub.join(format!("f{i}")), b"x").unwrap();
-    }
-    let (pool, _queued, sent) = pool_of(0, 1);
-    let once = AtomicBool::new(false);
-    let _hook = hook_unlinks_in(temp.path(), move |_| {
-        if !once.swap(true, Ordering::SeqCst) {
-            fs::write(sub.join("late"), b"x").unwrap();
-        }
-    });
-    process_task(&pool, Task::Scan(scan_job(temp.path())));
-    let mut paths: Vec<_> = sent
-        .try_iter()
-        .filter_map(Result::unwrap)
-        .flatten()
-        .map(|outcome| String::from_utf8(outcome.path).unwrap())
-        .collect();
-    paths[..5].sort();
-    assert_eq!(
-        paths,
-        ["sub/f0", "sub/f1", "sub/f2", "sub/f3", "sub/f4", "sub/late", "sub"]
-    );
 }
 
 /// What was found in a directory, to be removed.
@@ -1392,7 +1363,7 @@ fn found_in(job: &Arc<DirectoryJob>) -> Arc<Contents> {
         )
         .unwrap(),
     });
-    Contents::new(job, &names, entries.collect(), None)
+    Contents::new(job.clone(), names.clone(), entries.collect(), None)
 }
 
 /// Small files leave a directory one at a time, so a few workers do for them.
@@ -1542,7 +1513,8 @@ fn a_large_file_is_checked_again_after_asking_others_to_join() {
         let worker = scope.spawn(|| process_task(&pool, Task::Contents(contents.clone())));
         // It leaves the small file to them once it has looked at the large one.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while *contents.left.lock().unwrap() != [1..2] {
+        let left = || -> usize { contents.left.lock().unwrap().iter().map(Range::len).sum() };
+        while left() != 1 {
             assert!(Instant::now() < deadline, "the small file is not left");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1578,10 +1550,10 @@ fn nothing_else_is_removed_between_checking_and_removing_a_large_file() {
         order.lock().unwrap().push(name.to_owned());
     });
     let workers = contents.clone();
-    work_through(&mut Report::new(&pool), contents);
+    work_through(&mut Worker::new(&pool), contents);
     assert_eq!(*removed.lock().unwrap(), listed);
     // Those that could not join are not waited for.
-    assert_eq!(job.remaining.load(Ordering::SeqCst), 1);
+    assert_eq!(job.remaining.load(Ordering::SeqCst), 0);
     assert_eq!(workers.workers.load(Ordering::SeqCst), 0);
 }
 

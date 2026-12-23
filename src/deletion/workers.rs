@@ -36,17 +36,14 @@ pub(crate) struct Pool<T: Work> {
 }
 
 impl<T: Work> Pool<T> {
-    /// Queue a task, or run it here and now if there is no room for it.
-    pub(crate) fn submit(self: &Arc<Self>, task: T) {
+    /// Queue a task, or return it if there is no room for it.
+    pub(crate) fn submit(&self, task: T) -> Result<(), T> {
         let pending = {
             let mut pending = self.pending.lock().unwrap();
             *pending += 1;
             *pending
         };
-        if let Err(task) = self.queue(task, pending) {
-            task.run(self);
-            self.task_done();
-        }
+        self.queue(task, pending)
     }
 
     /// Queue a task that this worker could do itself, unless the others have
@@ -60,15 +57,10 @@ impl<T: Work> Pool<T> {
             *pending += 1;
             *pending
         };
-        let queued = self.queue(task, pending).is_ok();
-        if !queued {
-            self.task_done();
-        }
-        queued
+        self.queue(task, pending).is_ok()
     }
 
-    /// Queue a task that is counted as pending, or return it if there is no
-    /// room for it.
+    /// Queue a task that was counted as pending.
     fn queue(&self, task: T, pending: usize) -> Result<(), T> {
         let queued = self
             .sender
@@ -87,6 +79,7 @@ impl<T: Work> Pool<T> {
                 Ok(())
             }
             Err(mpsc::TrySendError::Full(task) | mpsc::TrySendError::Disconnected(task)) => {
+                self.task_done();
                 Err(task)
             }
         }
@@ -162,7 +155,7 @@ impl<T: Work> Pool<T> {
         parked
     }
 
-    /// A scan may keep executing inline work while the queue is full. Let
+    /// A scan may go on with work that the queue has no room for. Let
     /// excess workers pause in that scan, retaining its existing state. Any
     /// worker can resume when another releases capacity; worker IDs cannot
     /// decide admission because a parked scan still needs to finish.

@@ -481,6 +481,7 @@ struct Emptied {
 }
 
 /// An entry found in a directory.
+#[derive(Clone, Copy)]
 struct Found {
     /// Where its name, which ends in a NUL, starts among the names found.
     name: usize,
@@ -511,14 +512,14 @@ struct LookUp {
 
 impl Contents {
     fn new(
-        job: &Arc<DirectoryJob>,
-        names: &Arc<Vec<u8>>,
+        job: Arc<DirectoryJob>,
+        names: Arc<Vec<u8>>,
         entries: Vec<Found>,
         look_up: Option<LookUp>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            job: job.clone(),
-            names: names.clone(),
+            job,
+            names,
             left: Mutex::new(std::iter::once(0..entries.len()).collect()),
             entries,
             workers: AtomicUsize::new(1),
@@ -591,6 +592,26 @@ fn found_name<'a>(names: &'a [u8], entry: &Found) -> &'a CStr {
     CStr::from_bytes_until_nul(&names[entry.name..]).expect("a found name ends in a NUL")
 }
 
+/// Directories found in one, which are to be emptied.
+struct Directories {
+    parent: Arc<DirectoryJob>,
+    names: Arc<Vec<u8>>,
+    found: std::vec::IntoIter<Found>,
+}
+
+impl Iterator for Directories {
+    type Item = Task;
+
+    fn next(&mut self) -> Option<Task> {
+        let found = self.found.next()?;
+        Some(Task::Directory {
+            parent: self.parent.clone(),
+            name: found_name(&self.names, &found).to_owned(),
+            identity: found.identity,
+        })
+    }
+}
+
 enum Task {
     /// Remove a selected entry that is not a directory.
     Leaf(PinnedLeaf),
@@ -602,7 +623,10 @@ enum Task {
         name: CString,
         identity: Identity,
     },
-    /// Help with a directory's entries.
+    /// Do that with all of these, some of which others may do. This one is
+    /// never queued.
+    Directories(Directories),
+    /// Look up or remove a directory's entries, along with others.
     Contents(Arc<Contents>),
 }
 
@@ -624,23 +648,28 @@ impl crate::deletion::workers::Work for Task {
     }
 }
 
-/// The outcomes one task has not sent to the coordinator yet.
-struct Report<'a> {
+/// What a worker keeps to itself while it is at a task.
+struct Worker<'a> {
     pool: &'a Arc<Pool>,
+    /// Outcomes that were not sent to the coordinator yet.
     outcomes: Vec<NativeRemoveOutcome>,
     since: Instant,
+    /// What it goes on to do itself, the next one last. Doing that where it
+    /// turns up would nest as deep as the tree is.
+    later: Vec<Task>,
 }
 
-impl<'a> Report<'a> {
+impl<'a> Worker<'a> {
     fn new(pool: &'a Arc<Pool>) -> Self {
         Self {
             pool,
             outcomes: Vec::new(),
             since: Instant::now(),
+            later: Vec::new(),
         }
     }
 
-    fn push(&mut self, outcome: NativeRemoveOutcome) {
+    fn report(&mut self, outcome: NativeRemoveOutcome) {
         if self.outcomes.is_empty() {
             self.since = Instant::now();
         }
@@ -667,7 +696,7 @@ impl<'a> Report<'a> {
     }
 }
 
-impl Drop for Report<'_> {
+impl Drop for Worker<'_> {
     fn drop(&mut self) {
         self.send();
     }
@@ -916,17 +945,25 @@ pub(crate) fn remove_listed(
 }
 
 fn process_task(pool: &Arc<Pool>, task: Task) {
-    let mut report = Report::new(pool);
-    let report = &mut report;
+    let mut worker = Worker::new(pool);
+    let mut next = Some(task);
+    while let Some(task) = next {
+        do_task(&mut worker, task);
+        next = worker.later.pop();
+    }
+}
+
+fn do_task(worker: &mut Worker, task: Task) {
+    let pool = worker.pool;
     if pool.is_cancelled() {
-        // Only count it as done, so that the removal can end.
-        match task {
+        // Only count it as done.
+        return match task {
             Task::Leaf(_) => {}
-            Task::Scan(job) => part_done(report, job),
-            Task::Directory { parent, .. } => part_done(report, parent),
-            Task::Contents(contents) => part_done(report, contents.job.clone()),
-        }
-        return;
+            Task::Scan(job) => parts_done(worker, job, 1),
+            Task::Directory { parent, .. } => parts_done(worker, parent, 1),
+            Task::Directories(rest) => parts_done(worker, rest.parent, rest.found.len()),
+            Task::Contents(contents) => parts_done(worker, contents.job.clone(), 1),
+        };
     }
     match task {
         Task::Leaf(leaf) => {
@@ -938,27 +975,36 @@ fn process_task(pool: &Arc<Pool>, task: Task) {
             let removed = remove_entry(pool, parent.file(), &name, |current, _| {
                 require_same_identity(identity, current, "removal target").map(|()| true)
             });
-            report.push(leaf_outcome(leaf.selector, leaf.label, identity, removed));
+            worker.report(leaf_outcome(leaf.selector, leaf.label, identity, removed));
         }
-        Task::Scan(job) => empty_directory(report, job),
+        Task::Scan(job) => empty_directory(worker, job),
         Task::Directory {
             parent,
             name,
             identity,
         } => match enter_directory(&parent, name, identity) {
-            Ok(Some(job)) => empty_directory(report, job),
-            Ok(None) => part_done(report, parent),
+            Ok(Some(job)) => empty_directory(worker, job),
+            Ok(None) => parts_done(worker, parent, 1),
             Err(outcome) => {
                 parent.descendant_failed.store(true, Ordering::SeqCst);
-                report.push(*outcome);
-                part_done(report, parent);
+                worker.report(*outcome);
+                parts_done(worker, parent, 1);
             }
         },
-        Task::Contents(contents) => {
-            let job = contents.job.clone();
-            work_through(report, contents);
-            part_done(report, job);
+        Task::Directories(mut rest) => {
+            while let Some(task) = rest.next() {
+                if let Err(task) = pool.submit(task) {
+                    // This worker does that one itself. What is in it comes
+                    // before the rest, so that few directories are open.
+                    if !rest.found.as_slice().is_empty() {
+                        worker.later.push(Task::Directories(rest));
+                    }
+                    worker.later.push(task);
+                    break;
+                }
+            }
         }
+        Task::Contents(contents) => work_through(worker, contents),
     }
 }
 
@@ -1079,12 +1125,12 @@ fn remove_entry(
     unlink_checked(parent, name, false, check).map(Some)
 }
 
-/// Empty a directory that is open, as one part of its removal.
-fn empty_directory(report: &mut Report, job: Arc<DirectoryJob>) {
-    if !report.goes_on() {
-        return part_done(report, job);
+/// Empty a directory that is open. This is one part of its removal.
+fn empty_directory(worker: &mut Worker, job: Arc<DirectoryJob>) {
+    if !worker.goes_on() {
+        return parts_done(worker, job, 1);
     }
-    match read_directory(&job, report.pool.dry_run) {
+    match read_directory(&job, worker.pool.dry_run) {
         Ok(Listing {
             names,
             found,
@@ -1092,107 +1138,106 @@ fn empty_directory(report: &mut Report, job: Arc<DirectoryJob>) {
         }) => {
             let names = Arc::new(names);
             if unknown.is_empty() {
-                remove_found(report, &job, &names, found);
-            } else {
-                let look_up = LookUp {
-                    left: AtomicUsize::new(unknown.len()),
-                    found: Mutex::new(found),
-                };
-                work_through(report, Contents::new(&job, &names, unknown, Some(look_up)));
+                return remove_found(worker, job, names, found);
             }
-            part_done(report, job);
+            let look_up = LookUp {
+                left: AtomicUsize::new(unknown.len()),
+                found: Mutex::new(found),
+            };
+            work_through(worker, Contents::new(job, names, unknown, Some(look_up)));
         }
         Err(error) => {
             let attempts = job.retries.load(Ordering::SeqCst) as u64 + 1;
             let (label, kind) = (job.label.clone(), Some(Kind::Dir));
-            report.push(failed_outcome(job.selector, label, kind, attempts, error));
-            finish_parent(report, &job, true);
+            worker.report(failed_outcome(job.selector, label, kind, attempts, error));
+            finish_parent(worker, &job, true);
         }
     }
 }
 
-/// Hand out the directories among the entries found, and remove the others.
+/// Go on with a directory now that it is known what is in it: hand out the
+/// directories, and remove the others. The part of its removal that found
+/// them goes on in these.
 fn remove_found(
-    report: &mut Report,
-    job: &Arc<DirectoryJob>,
-    names: &Arc<Vec<u8>>,
+    worker: &mut Worker,
+    job: Arc<DirectoryJob>,
+    names: Arc<Vec<u8>>,
     mut entries: Vec<Found>,
 ) {
-    let pool = report.pool;
-    let (mut seen, mut goes_on) = (0, true);
+    let mut directories = Vec::new();
     entries.retain(|entry| {
-        // Check at bounded intervals. Reading shared admission state for
-        // every name adds cache traffic to scanning.
-        if seen % TURN_ENTRIES == 0 {
-            goes_on = report.goes_on();
-        }
-        seen += 1;
-        if !goes_on {
-            return false;
-        }
-        let (name, identity) = (found_name(names, entry), entry.identity);
+        let identity = entry.identity;
         if let Some(listed) = &job.shared.listed {
-            let label = join_label(&job.label, name.to_bytes());
+            let label = join_label(&job.label, found_name(&names, entry).to_bytes());
             if !listed.holds(identity, &label) {
                 job.descendant_kept.store(true, Ordering::SeqCst);
-                report.push(kept_outcome(job.selector, label, identity.kind()));
+                worker.report(kept_outcome(job.selector, label, identity.kind()));
                 return false;
             }
         }
         if identity.is_dir() {
-            job.remaining.fetch_add(1, Ordering::SeqCst);
-            pool.submit(Task::Directory {
-                parent: job.clone(),
-                name: name.to_owned(),
-                identity,
-            });
+            directories.push(*entry);
         }
         !identity.is_dir()
     });
+    let parts = directories.len() + usize::from(!entries.is_empty());
+    if parts == 0 {
+        return parts_done(worker, job, 1);
+    }
+    job.remaining.fetch_add(parts - 1, Ordering::SeqCst);
     if !entries.is_empty() {
-        work_through(report, Contents::new(job, names, entries, None));
+        let contents = Contents::new(job.clone(), names.clone(), entries, None);
+        worker.later.push(Task::Contents(contents));
+    }
+    if !directories.is_empty() {
+        worker.later.push(Task::Directories(Directories {
+            parent: job,
+            names,
+            found: directories.into_iter(),
+        }));
     }
 }
 
 /// Look up or remove what is left of a directory's entries, a few at a time,
 /// and have idle workers join in when enough is left to be worth it. Whoever
-/// looks up the last one goes on to remove what was found.
-fn work_through(report: &mut Report, contents: Arc<Contents>) {
-    while report.goes_on() {
+/// looks up the last one goes on with what was found. This is one part of the
+/// directory's removal.
+fn work_through(worker: &mut Worker, contents: Arc<Contents>) {
+    while worker.goes_on() {
         let Some(taken) = contents.take() else {
             break;
         };
         let began = Instant::now();
         let done = match &contents.look_up {
             Some(look_up) => {
-                let done = look_up_entries(report, &contents, look_up, taken, began);
+                let done = look_up_entries(worker, &contents, look_up, taken, began);
                 if look_up.left.fetch_sub(done, Ordering::SeqCst) == done {
                     // That was the last of them.
                     let found = std::mem::take(&mut *look_up.found.lock().unwrap());
                     let (job, names) = (contents.job.clone(), contents.names.clone());
-                    drop(contents);
-                    return remove_found(report, &job, &names, found);
+                    return remove_found(worker, job, names, found);
                 }
                 done
             }
             None => {
-                let (done, stepped_out) = remove_entries(report, &contents, taken, began);
+                let (done, stepped_out) = remove_entries(worker, &contents, taken, began);
                 if stepped_out && !contents.step_in() {
                     // Enough others are on what is left.
-                    return;
+                    return parts_done(worker, contents.job.clone(), 1);
                 }
                 done
             }
         };
-        contents.share(report.pool, began.elapsed() / done as u32);
+        contents.share(worker.pool, began.elapsed() / done as u32);
     }
     contents.step_out();
+    parts_done(worker, contents.job.clone(), 1);
 }
 
 /// Look up entries until the turn that `began` is over, and leave out those
 /// that are gone. Returns how many were looked up.
 fn look_up_entries(
-    report: &mut Report,
+    worker: &mut Worker,
     contents: &Contents,
     look_up: &LookUp,
     mut taken: Range<usize>,
@@ -1218,7 +1263,7 @@ fn look_up_entries(
             Err(error) => {
                 job.descendant_failed.store(true, Ordering::SeqCst);
                 let label = join_label(&job.label, name.to_bytes());
-                report.push(failed_outcome(job.selector, label, None, 1, error.into()));
+                worker.report(failed_outcome(job.selector, label, None, 1, error.into()));
             }
         }
         done += 1;
@@ -1258,12 +1303,12 @@ fn still_to_go(
 /// over. Returns how many were done, and whether the last was a large file, for
 /// which this worker stepped out.
 fn remove_entries(
-    report: &mut Report,
+    worker: &mut Worker,
     contents: &Arc<Contents>,
     mut taken: Range<usize>,
     began: Instant,
 ) -> (usize, bool) {
-    let pool = report.pool;
+    let pool = worker.pool;
     let job = &contents.job;
     let mut done = 0;
     let mut large = false;
@@ -1283,7 +1328,7 @@ fn remove_entries(
             // Neither the other entries nor what is there to report need wait
             // until it is freed. Asking others to join takes a moment, so what
             // has the name is checked again.
-            report.send();
+            worker.send();
             contents.give_back(std::mem::take(&mut taken));
             contents.step_out();
             contents.share(pool, TURN);
@@ -1297,7 +1342,7 @@ fn remove_entries(
             Ok(_) => {}
         }
         let label = join_label(&job.label, name.to_bytes());
-        report.push(leaf_outcome(job.selector, label, identity, removed));
+        worker.report(leaf_outcome(job.selector, label, identity, removed));
         done += 1;
         if pool.is_cancelled() || began.elapsed() >= TURN {
             contents.give_back(std::mem::take(&mut taken));
@@ -1306,27 +1351,27 @@ fn remove_entries(
     (done, large)
 }
 
-/// One part of a directory's removal is done: its scan, a helper, or a
-/// directory in it. After the last, remove the directory itself, which is
-/// a part of its parent's removal in turn.
-fn part_done(report: &mut Report, job: Arc<DirectoryJob>) {
-    let mut done = Some((job, 1));
+/// Parts of a directory's removal are done: finding what is in it, what a
+/// worker did about its entries, or a directory in it. After the last, remove
+/// the directory itself, which is a part of its parent's removal in turn.
+fn parts_done(worker: &mut Worker, job: Arc<DirectoryJob>, parts: usize) {
+    let mut done = Some((job, parts));
     while let Some((job, parts)) = done {
         if job.remaining.load(Ordering::SeqCst) != parts {
             // Another worker may finish it: what was in a directory is
             // reported before the directory.
-            report.send();
+            worker.send();
         }
         if job.remaining.fetch_sub(parts, Ordering::SeqCst) != parts {
             return;
         }
         done = match job.parent.clone() {
             Some(parent) => {
-                let parts = remove_emptied(report, &parent, job);
+                let parts = remove_emptied(worker, &parent, job);
                 (parts != 0).then_some((parent, parts))
             }
             None => {
-                finish_directory(report, job);
+                finish_directory(worker, job);
                 None
             }
         };
@@ -1339,7 +1384,7 @@ fn part_done(report: &mut Report, job: Arc<DirectoryJob>) {
 /// once a few remove what is empty, the others leave it to them, unless too
 /// many are waiting. Returns how many are gone.
 fn remove_emptied(
-    report: &mut Report,
+    worker: &mut Worker,
     parent: &Arc<DirectoryJob>,
     mut job: Arc<DirectoryJob>,
 ) -> usize {
@@ -1353,7 +1398,7 @@ fn remove_emptied(
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)
                 .is_ok()
         {
-            report.send();
+            worker.send();
             emptied.waiting.push(job);
             return 0;
         }
@@ -1361,7 +1406,7 @@ fn remove_emptied(
     }
     let mut gone = 0;
     loop {
-        gone += usize::from(finish_directory(report, job));
+        gone += usize::from(finish_directory(worker, job));
         let mut emptied = parent.emptied.lock().unwrap();
         let Some(next) = emptied.waiting.pop() else {
             emptied.workers -= 1;
@@ -1372,19 +1417,19 @@ fn remove_emptied(
     }
 }
 
-fn finish_parent(report: &mut Report, job: &DirectoryJob, failed: bool) {
+fn finish_parent(worker: &mut Worker, job: &DirectoryJob, failed: bool) {
     if let Some(parent) = &job.parent {
         if failed {
             parent.descendant_failed.store(true, Ordering::SeqCst);
         }
-        part_done(report, parent.clone());
+        parts_done(worker, parent.clone(), 1);
     }
 }
 
 /// Remove a directory once all its parts are done, unless it stays. Returns
 /// false if something was added to it since: then it is emptied again.
-fn finish_directory(report: &mut Report, job: Arc<DirectoryJob>) -> bool {
-    let pool = report.pool;
+fn finish_directory(worker: &mut Worker, job: Arc<DirectoryJob>) -> bool {
+    let pool = worker.pool;
     if pool.is_cancelled() {
         return true;
     }
@@ -1403,7 +1448,7 @@ fn finish_directory(report: &mut Report, job: Arc<DirectoryJob>) -> bool {
             RemovePinnedOutcome::AlreadyAbsent => NativeRemoveDisposition::AlreadyAbsent,
             RemovePinnedOutcome::Kept => unreachable!("a directory is kept before this"),
         };
-        report.push(match removed {
+        worker.report(match removed {
             None => would_remove(job.selector, label, removal.identity),
             Some(Ok(outcome)) => removal_outcome(
                 job.selector,
@@ -1414,11 +1459,9 @@ fn finish_directory(report: &mut Report, job: Arc<DirectoryJob>) -> bool {
             ),
             Some(Err(error)) => {
                 if is_directory_not_empty(&error) && !failed && attempts <= RMDIR_RETRIES as u64 {
-                    // Another worker may empty it and report it.
-                    report.send();
                     job.retries.fetch_add(1, Ordering::SeqCst);
                     job.remaining.store(1, Ordering::SeqCst);
-                    pool.submit(Task::Scan(job));
+                    worker.later.push(Task::Scan(job));
                     return false;
                 }
                 failed = true;
