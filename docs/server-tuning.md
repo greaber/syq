@@ -31,10 +31,17 @@ stops getting through, except that a stream from `--src-fd` or to `--as-fd`
 fails, as it does when its TCP connection breaks. Where UDP is blocked, copies
 use TCP, and say so if the sender's TCP is one that loss slows down.
 
-`--no-udp` keeps data on TCP. If a distant copy is slower than it should be,
-compare the two. TCP can be faster where a network limits UDP to a low speed,
-on servers with several fast network cards, of which UDP uses only one, and on
-fast routes without loss when the sender runs short of CPU time.
+Some networks limit UDP to a low speed. When something seems to hold a copy back,
+one or two of its connections try TCP. If that is faster, the whole copy changes
+to TCP and says so. If TCP soon falls behind, as it can where packets are lost,
+the copy changes back. Over long distances all this can take ten seconds or more,
+and a minute or more if the files have a few megabytes each. Every copy starts
+anew, so if you see that message often for a server, use `--no-udp`, which keeps
+data on TCP from the start. Streams from `--src-fd` or to `--as-fd` don't change.
+
+TCP can also be faster on servers with several fast network cards, of which UDP
+uses only one, and on fast routes without loss when the sender runs short of CPU
+time. If a distant copy is slower than it should be, compare it with `--no-udp`.
 
 [Restricted copies](remote-to-remote.md) between servers, and copies to or from
 your laptop through a [receiving connection](receive.md), never use UDP.

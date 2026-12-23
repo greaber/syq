@@ -219,6 +219,107 @@ fn a_copy_uses_tcp_where_udp_does_not_get_through() {
     }
 }
 
+/// Workers move from UDP to TCP to find out which is faster, and back if it is
+/// UDP, in the middle of large files too.
+#[test]
+fn a_copy_tries_tcp_when_udp_seems_held_back() {
+    for (pull, faster) in [(false, "udp"), (true, "tcp")] {
+        let t = Tmp::new();
+        tree(&t);
+        let out = command(&t, pull)
+            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+            .args(["--performance-tuning", "request-size=256K"])
+            .env("SYQ_TEST_UDP_HELD_BACK", faster)
+            .env("SYQ_DEBUG", "1")
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_copied(&t);
+        let log = stderr_of(&out);
+        assert!(log.contains("127.0.0.1: data connection via tcp"), "{log}");
+        assert_eq!(changed_to_tcp(&log), faster == "tcp", "{log}");
+        for trouble in ["dropped", "UDP failed", "setup failed", "retrying"] {
+            assert!(!log.contains(trouble), "{log}");
+        }
+    }
+}
+
+/// What a copy said when it had tried TCP: whether it changed to it. TCP
+/// carried something then.
+fn changed_to_tcp(log: &str) -> bool {
+    let said = log.lines().find(|line| line.contains("UDP reached"));
+    let said = said.unwrap_or_else(|| panic!("no comparison: {log}"));
+    assert!(!said.contains(" 0 B/s"), "{said}");
+    said.contains("sending file data over TCP now")
+}
+
+/// With two workers, each copies half of the file.
+#[test]
+fn a_worker_hands_back_the_rest_of_a_large_file_to_try_tcp() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let data = prng(64 << 20, 14);
+        write(&t.path("src/file"), &data);
+        let out = command(&t, pull)
+            .args(["--no-compress", "--resource-limits", "bandwidth=16M"])
+            .args(["--performance-tuning", "workers=2"])
+            .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        assert!(changed_to_tcp(&stderr_of(&out)));
+    }
+}
+
+/// Workers finish the small files they are sending before they move, three
+/// requests at once here. Sent a second time, those that were already created
+/// would look like files that were there before.
+#[test]
+fn small_files_are_sent_once_when_a_copy_tries_tcp() {
+    for faster in ["udp", "tcp"] {
+        let t = Tmp::new();
+        for n in 0..640 {
+            write(&t.path(&format!("src/{n}")), &prng(40_000, n));
+        }
+        let out = command(&t, false)
+            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+            .args(["--performance-tuning", "workers=4,batch-files=60"])
+            .args(["--if-exists=error"])
+            .env("SYQ_TEST_UDP_HELD_BACK", faster)
+            .env("SYQ_DEBUG", "1")
+            .args(paths(&t, false))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(changed_to_tcp(&stderr_of(&out)), faster == "tcp");
+        for n in 0..640 {
+            assert_eq!(read(&t.path(&format!("dst/{n}"))), prng(40_000, n));
+        }
+    }
+}
+
+/// A stream cannot go on over another connection.
+#[test]
+fn a_stream_stays_with_udp() {
+    let t = Tmp::new();
+    let data = prng(10 << 20, 13);
+    write(&t.path("src/file"), &data);
+    let out = command(&t, true)
+        .args(["--no-compress", "--resource-limits", "bandwidth=10M"])
+        .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+        .args([t.s("src/file"), "--as-fd".into(), "1".into()])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(out.stdout == data);
+    let log = stderr_of(&out);
+    assert!(log.contains("ready (Udp)"), "{log}");
+    assert!(!log.contains("over TCP"), "{log}");
+}
+
 #[test]
 fn choosing_how_tcp_works_means_tcp() {
     for option in [

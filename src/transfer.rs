@@ -48,6 +48,7 @@ mod previews;
 mod publication;
 mod small_compare;
 mod source_removal;
+mod spelling;
 mod summary;
 pub(crate) use summary::print_transfer_summary;
 mod work_budget;
@@ -2404,6 +2405,9 @@ fn attempt_small_copy(
             }
             return Ok(SmallCopy::Declined);
         }
+        Response::SmallCopyRefused(error) => {
+            return Err(endpoint_error(error).context("create destination directory"));
+        }
         Response::EndpointError(error) => {
             if debug() {
                 crate::output::diagnostic!("syq: small copy declined: {}", error.message);
@@ -4566,6 +4570,11 @@ fn run_transfer(
                             {
                                 spec.set_ssh_multiplexing(false);
                             }
+                            worker.src.detach();
+                            worker.dst.detach();
+                            gate.mark_warming(id);
+                        }
+                        Ok(()) if worker.is_outdated() => {
                             worker.src.detach();
                             worker.dst.detach();
                             gate.mark_warming(id);
