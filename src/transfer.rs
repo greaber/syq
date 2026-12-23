@@ -1306,6 +1306,8 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                     && !args.no_bootstrap,
                 restricted_grant,
                 ssh_multiplexer,
+                no_udp_option: (!args.no_udp)
+                    .then(|| interface_option(args, "--no-udp", "--syq-no-udp")),
                 quiet: args.quiet,
                 receiver_host: args
                     .receiver
@@ -7509,7 +7511,7 @@ fn run_transfer(
         } else if transport_setup.get().is_none() {
             "\n  tcp statistics: unavailable (no data was sent)".to_owned()
         } else {
-            format_tcp_stats(&transport_stats.lock().unwrap(), has_ssh_data)
+            format_connection_stats(&transport_stats.lock().unwrap(), has_ssh_data)
         };
         print_statistics(&opts, &progress, &connections, &tcp_stats);
     }
@@ -8811,6 +8813,7 @@ fn remote_data_transport(spec: &RemoteSpec) -> &'static str {
     match spec.data_transport() {
         DataTransport::EncryptedTcp => "encrypted TCP",
         DataTransport::UnencryptedTcp => "unencrypted TCP",
+        DataTransport::Udp => "encrypted UDP",
         DataTransport::Ssh => "ssh",
     }
 }

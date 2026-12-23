@@ -177,12 +177,15 @@ pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
     };
     let transport = spec.data_transport();
     match transport {
-        DataTransport::EncryptedTcp | DataTransport::UnencryptedTcp => {
-            let name = if transport == DataTransport::EncryptedTcp {
-                "encrypted TCP"
-            } else {
-                "unencrypted TCP"
+        DataTransport::EncryptedTcp | DataTransport::UnencryptedTcp | DataTransport::Udp => {
+            let name = match transport {
+                DataTransport::Udp => "encrypted UDP",
+                DataTransport::EncryptedTcp => "encrypted TCP",
+                _ => "unencrypted TCP",
             };
+            if let Some(udp) = spec.udp_description() {
+                crate::output::diagnostic!("  {udp}");
+            }
             crate::output::diagnostic!(
                 "  transport: {name} {route_state} (reachability preflight passed)"
             );
@@ -277,6 +280,68 @@ pub(super) fn print_transport_diagnostics(
     }
 }
 
+fn milliseconds(value: Option<u64>) -> String {
+    value.map_or_else(
+        || "unavailable".into(),
+        |value| format!("{:.2} ms", value as f64 / 1000.0),
+    )
+}
+
+/// `amount`, and what part of `sent` it is.
+fn loss(amount: Option<u64>, sent: Option<u64>) -> String {
+    match amount {
+        None => "unavailable".into(),
+        Some(amount) => match sent {
+            Some(sent) if sent > 0 => format!(
+                "{} ({:.3}% of sent)",
+                commas(amount),
+                amount as f64 * 100.0 / sent as f64
+            ),
+            _ => format!("{} (percentage unavailable)", commas(amount)),
+        },
+    }
+}
+
+/// The `--stats` lines for data connections.
+pub(super) fn format_connection_stats(pairs: &[TcpPairStats], has_ssh_data: bool) -> String {
+    let (udp, tcp): (Vec<TcpPairStats>, Vec<TcpPairStats>) =
+        pairs.iter().cloned().partition(|pair| {
+            let ends = [&pair.local, &pair.peer];
+            ends.into_iter().flatten().any(TcpSocketStats::is_udp)
+        });
+    let mut output = format_udp_stats(&udp);
+    if udp.is_empty() || !tcp.is_empty() {
+        output.push_str(&format_tcp_stats(&tcp, has_ssh_data));
+    }
+    output
+}
+
+fn format_udp_stats(pairs: &[TcpPairStats]) -> String {
+    let ends: Vec<&TcpSocketStats> = pairs
+        .iter()
+        .flat_map(|pair| [&pair.local, &pair.peer].into_iter().flatten())
+        .collect();
+    if ends.is_empty() {
+        return String::new();
+    }
+    let sum = |field: fn(&TcpSocketStats) -> Option<u64>| -> Option<u64> {
+        ends.iter().copied().map(field).sum()
+    };
+    // An end that only receives may not know it.
+    let known: Vec<u64> = ends.iter().filter_map(|stats| stats.rtt_us).collect();
+    let average_rtt = known.iter().sum::<u64>().checked_div(known.len() as u64);
+    let shortest = ends.iter().filter_map(|stats| stats.min_rtt_us).min();
+    format!(
+        "\n  udp connection lifetimes sampled: {} ({} ends)\n  udp packets sent again: {}, {} bytes\n  udp RTT: current average {}, minimum {}",
+        pairs.len(),
+        ends.len(),
+        loss(sum(|stats| stats.retransmissions), sum(|stats| stats.segments_sent)),
+        loss(sum(|stats| stats.bytes_retransmitted), sum(|stats| stats.bytes_sent)),
+        milliseconds(average_rtt),
+        milliseconds(shortest),
+    )
+}
+
 pub(super) fn format_tcp_stats(pairs: &[TcpPairStats], has_ssh_data: bool) -> String {
     let sockets: Vec<&TcpSocketStats> = pairs
         .iter()
@@ -314,17 +379,6 @@ pub(super) fn format_tcp_stats(pairs: &[TcpPairStats], has_ssh_data: bool) -> St
     let average_rtt =
         values(|stats| stats.rtt_us).map(|rtts| rtts.iter().sum::<u64>() / rtts.len() as u64);
     let min_rtt = values(|stats| stats.min_rtt_us).and_then(|rtts| rtts.into_iter().min());
-    let loss = |amount: Option<u64>, sent: Option<u64>| match amount {
-        None => "unavailable".into(),
-        Some(amount) => match sent {
-            Some(sent) if sent > 0 => format!(
-                "{} ({:.3}% of sent)",
-                commas(amount),
-                amount as f64 * 100.0 / sent as f64
-            ),
-            _ => format!("{} (percentage unavailable)", commas(amount)),
-        },
-    };
     let average_congestion_window = values(|stats| stats.send_cwnd_bytes)
         .map(|windows| windows.iter().sum::<u64>() / windows.len() as u64);
     let delivery_rate = sum(|stats| stats.delivery_rate);
@@ -368,8 +422,8 @@ pub(super) fn format_tcp_stats(pairs: &[TcpPairStats], has_ssh_data: bool) -> St
         congestion_control,
         loss(retransmissions, segments_sent),
         loss(bytes_retransmitted, bytes_sent),
-        average_rtt.map_or_else(|| "unavailable".into(), |value| format!("{:.2} ms", value as f64 / 1000.0)),
-        min_rtt.map_or_else(|| "unavailable".into(), |value| format!("{:.2} ms", value as f64 / 1000.0)),
+        milliseconds(average_rtt),
+        milliseconds(min_rtt),
         average_congestion_window.map_or_else(|| "unavailable".into(), human),
         delivery_rate.map_or_else(|| "unavailable".into(), |value| format!("{}/s", human(value))),
         limited_percent(receive_limited),

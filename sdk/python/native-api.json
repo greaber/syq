@@ -95,7 +95,8 @@
         "as-fd",
         "link-dest",
         "dedupe",
-        "inplace"
+        "inplace",
+        "no-udp"
       ],
       "follow_up": []
     },

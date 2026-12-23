@@ -4688,6 +4688,7 @@ impl FsOps {
             | Request::FinishDestinationResults
             | Request::Shutdown
             | Request::TcpListen { .. }
+            | Request::UdpListen { .. }
             | Request::ReadStream(_)
             | Request::WriteStreamFence
             | Request::ShrinkReadStream { .. }

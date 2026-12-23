@@ -72,18 +72,18 @@ Your results will depend on your machines and connection.</figcaption>
 syq cp -vv --stats data --to server --into /backup
 ```
 
-`-vv` shows whether the data travels over TCP or SSH and the connections syq
-opens. `--stats` adds totals, TCP statistics, how syq's parallel workers spent
-their time, and CPU time. These help locate a delay but don't prove its cause.
+`-vv` shows whether the data travels over UDP, TCP or SSH and the connections
+syq opens. `--stats` adds totals, network statistics, how syq's parallel workers
+spent their time, and CPU time. These help locate a delay but don't prove its cause.
 To see how they change during the copy, add `--results run.ndjson` and see
 [performance measurements](performance-measurements.md).
 
 | Symptom | Try |
 |---|---|
-| Data falls back to SSH | Check [Make TCP reachable](server-tuning.md#make-tcp-reachable) |
+| Data falls back to SSH, or to TCP over a long distance | Check [Make TCP and UDP reachable](server-tuning.md#make-tcp-and-udp-reachable) |
 | Many short commands spend time logging in | `syq persist on` |
 | CPU is saturated on a fast link | Compare with `--no-compress` |
-| A long-distance path suffers loss | Investigate [Test congestion control](server-tuning.md#test-congestion-control) |
+| A long-distance path suffers loss | Let UDP through, or [test congestion control](server-tuning.md#test-congestion-control) |
 
 Compare the same workload and direction using empty test destinations.
 A second copy into the same destination may just measure skipping existing files.
@@ -111,10 +111,13 @@ directory works like any local path.
 ## Other options
 
 Remote copies send file data over encrypted TCP on a port in `47600–47699`
-when the server's port is reachable, and through SSH otherwise; see
-[Make TCP reachable](server-tuning.md#make-tcp-reachable). `--no-tcp` uses SSH
-without trying TCP, `--tcp-ports LO-HI` chooses another port range, and on
-Linux `--tcp-congestion ALGO` selects a congestion control algorithm.
+when the server's port is reachable, and through SSH otherwise. When a round
+trip takes 8 ms or more, they use encrypted UDP on a port in the same range where
+it gets through; see
+[Make TCP and UDP reachable](server-tuning.md#make-tcp-and-udp-reachable).
+`--no-tcp` uses SSH without trying the others, `--no-udp` keeps data on TCP,
+`--tcp-ports LO-HI` chooses another port range, and on Linux
+`--tcp-congestion ALGO` selects a congestion control algorithm for TCP.
 `--no-tcp-encryption` turns off encryption and authentication of the data; use
 it only on a trusted network.
 

@@ -3345,6 +3345,7 @@ impl RestrictedAuthority {
             Request::Hello { .. }
                 | Request::Scan { .. }
                 | Request::TcpListen { .. }
+                | Request::UdpListen { .. }
                 | Request::TransportStats
                 | Request::WriteStreamFence
                 | Request::DestinationResults { .. }
@@ -3472,6 +3473,9 @@ impl RestrictedAuthority {
                     .append(*offset, data, *finish)?;
             }
 
+            Request::UdpListen { .. } => {
+                bail!("a signed grant does not authorize data connections over UDP");
+            }
             Request::TcpListen {
                 key,
                 token,
