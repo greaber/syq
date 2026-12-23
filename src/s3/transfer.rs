@@ -2269,8 +2269,9 @@ impl Engine {
         );
         if same_contents {
             if source.kind() == ObjectKind::File {
-                let object = asked.as_ref().or(existing.as_ref()).unwrap();
-                self.found_same(object, &source.meta);
+                let reported = existing.as_ref().filter(|_| head.is_some());
+                let reported = asked.as_ref().or(reported);
+                self.found_same(&source.key, reported, &source.meta);
             }
             return self
                 .prepare_accepted_upload(
@@ -4077,7 +4078,7 @@ impl Engine {
                 // It could be another file than the one seen before.
                 let same = |hashed: &Hashed| hashed.state == FileState::from(&m);
                 if !same_time && checked.as_ref().is_some_and(same) {
-                    self.found_same(&object, &m);
+                    self.found_same(&object.key, Some(&object), &m);
                 }
             }
         }
