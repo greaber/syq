@@ -7651,6 +7651,15 @@ fn lookups_keep_their_order_and_go_to_the_pool_once_they_take_a_while() {
             assert!(alone < 4, "{alone}");
         }
     }
+    // Many that take no time do not keep a few slow ones after them together.
+    let found = look_up_each(0..1000, |item: usize| {
+        if item >= 900 {
+            std::thread::sleep(POOL_START);
+        }
+        std::thread::current().id()
+    });
+    let slow: std::collections::HashSet<_> = found[900..].iter().collect();
+    assert!(slow.len() > 2, "{}", slow.len());
     // One, or none, stays here.
     assert_eq!(look_up_each([7], |item| item), [7]);
     assert!(look_up_each([0; 0], |item| item).is_empty());

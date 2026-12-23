@@ -1949,8 +1949,22 @@ impl FsOps {
             independent_workers,
             held,
         )?;
+        // Resolve all of them first. Reading the target of a symlink can change
+        // the access time that another of its names is to be copied with.
+        let pinned = match self.pinned_sources.take() {
+            Some(pinned) => pinned,
+            None => {
+                let selector = SourceSelections::new(
+                    base,
+                    self.source_outer_root.as_deref(),
+                    symlink_policy,
+                    selections,
+                )?;
+                look_up_each(0..selections.len(), |index| selector.resolve(index))
+            }
+        };
         let record_symlink_atime = self.inode_preservation.atimes;
-        let inspect = |pinned: Result<crate::rooted::PinnedPath>| -> Result<_> {
+        let inspected = look_up_each(pinned, |pinned| -> Result<_> {
             let source = PinnedSource::new(pinned?, record_symlink_atime)?;
             let directory_mode = if source.relative.is_empty() {
                 Some(source.directory.metadata()?.mode() & 0o777)
@@ -1967,21 +1981,7 @@ impl FsOps {
                     directory_mode,
                 ),
             ))
-        };
-        let inspected: Vec<Result<_>> = match self.pinned_sources.take() {
-            Some(pinned) => pinned.into_iter().map(inspect).collect(),
-            None => {
-                let selector = SourceSelections::new(
-                    base,
-                    self.source_outer_root.as_deref(),
-                    symlink_policy,
-                    selections,
-                )?;
-                look_up_each(0..selections.len(), |index| {
-                    inspect(selector.resolve(index))
-                })
-            }
-        };
+        });
         let (handles, registrations): (Vec<_>, Vec<_>) = inspected
             .into_iter()
             .collect::<Result<Vec<_>>>()?
@@ -3883,7 +3883,8 @@ pub(crate) fn look_up_from<T: Sync, R: Send>(
 
 /// `f`, which looks an item up, for each of `items`, in order. When that takes
 /// a while, the metadata pool does the rest. A thread takes on at least as many
-/// as take `LOOKUP_SHARE`, so that few wake for little.
+/// as take `LOOKUP_SHARE`, so that few wake for little, unless that is most of
+/// the rest: those before can have been cached.
 pub(crate) fn look_up_each<T: Send, R: Send>(
     items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     f: impl Fn(T) -> R + Sync,
@@ -3907,10 +3908,11 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
         return results;
     };
     let each = started.elapsed().as_nanos() / results.len() as u128;
-    let share = LOOKUP_SHARE.as_nanos() / each.max(1);
+    let share = (LOOKUP_SHARE.as_nanos() / each.max(1)) as usize;
     use rayon::prelude::*;
     let rest: Vec<T> = items.collect();
-    let rest = rest.into_par_iter().with_min_len(share.max(1) as usize);
+    let share = share.min(rest.len() / 8).max(1);
+    let rest = rest.into_par_iter().with_min_len(share);
     pool.install(|| results.par_extend(rest.map(&f)));
     results
 }

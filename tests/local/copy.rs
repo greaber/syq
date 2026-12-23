@@ -1190,6 +1190,36 @@ fn named_local_sources_share_their_requests() {
     }
 }
 
+/// Both names of a symlink are copied with the access time it had, although
+/// looking at the first can move it.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_of_one_symlink_keep_its_access_time() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("src")).unwrap();
+    let names = ["one", "two"];
+    std::os::unix::fs::symlink("target", t.path("src/one")).unwrap();
+    fs::hard_link(t.path("src/one"), t.path("src/two")).unwrap();
+    set_mtime(&t.path("src/one"), 1_000_000_000);
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--copy-metadata=mtime,atimes"])
+        .args([
+            "--src-non-dir",
+            &t.s("src/one"),
+            "--src-non-dir",
+            &t.s("src/two"),
+        ])
+        .args(["--into", &t.s("dst")])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let times = names.map(|name| {
+        let copied = fs::symlink_metadata(t.path(&format!("dst/{name}"))).unwrap();
+        (copied.atime(), copied.mtime())
+    });
+    assert_eq!(times, [(1_000_000_000, 1_000_000_000); 2]);
+}
+
 /// Local sources are looked up together. What is wrong with them is still
 /// reported in the order they were given.
 #[cfg(debug_assertions)]
