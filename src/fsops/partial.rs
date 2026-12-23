@@ -5971,8 +5971,6 @@ impl SmallSourceRead for DifferingRead {
     }
 }
 
-/// A small source read's result, which carries the source metadata
-/// rechecked after every file in its batch was read.
 /// `run` for each item. A failure is that item's alone.
 fn per_file<I, T>(
     items: &[I],
@@ -5985,6 +5983,8 @@ fn per_file<I, T>(
         .collect()
 }
 
+/// A small source read's result, which carries the source metadata
+/// rechecked after every file in its batch was read.
 trait SmallSourceResult {
     fn set_source(&mut self, source: Option<Entry>);
 }

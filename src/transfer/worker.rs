@@ -785,7 +785,7 @@ impl Worker {
 
     /// Copy files claimed together: `fast` as one batch, whose claims are
     /// marked as such, then each of `slow` on its own.
-    pub(super) fn copy_claimed(
+    fn copy_claimed(
         &mut self,
         mut fast: Vec<usize>,
         slow: Vec<usize>,
@@ -795,10 +795,8 @@ impl Worker {
             let fast_result = self.fast_batch(&mut fast);
             // A slower neighbour can start its own upload below.
             drop(upload);
-            // Local batches have already returned just the files
-            // without replies. Remote batches retry as a whole.
             let requeue = fast_result.is_err() && self.transport_dead();
-            if requeue && !self.opts.same_host {
+            if requeue && !self.keeps_confirmed() {
                 for &i in &fast {
                     self.sched.requeue(i);
                 }
@@ -854,6 +852,17 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Whether a batch keeps the files that were confirmed before a
+    /// connection failed, even if a peer aborts before the retry, and queues
+    /// only those without replies again. The receiver is on this machine,
+    /// so the lost connection is the source's, and every file sent has been
+    /// answered. Copied again, a file could look like one that its
+    /// existing-file policy keeps. A batch for a remote receiver is retried
+    /// as a whole.
+    fn keeps_confirmed(&self) -> bool {
+        self.transport_dead() && (self.opts.same_host || !self.opts.dst_remote)
     }
 
     /// Small files are sent without a per-file protocol round trip. The
@@ -951,6 +960,20 @@ impl Worker {
         job.compare_per_file
             || self.opts.protects_existing_contents()
             || (self.opts.hardlinks && job.entry.nlink > 1)
+    }
+
+    /// Whether `job` is a hardlink representative that is kept for its size
+    /// and time once its other metadata is changed in place, as the planner
+    /// does for other files (`try_expected_match`).
+    pub(super) fn keeps_unread(&self, job: &FileJobData, existing: &Destination) -> bool {
+        self.opts.hardlinks
+            && job.entry.nlink > 1
+            && !job.replace
+            && !job.compared
+            && self.opts.trusts_size_and_time()
+            && self
+                .opts
+                .metadata_matches(job.rel_bytes(), &job.entry, existing)
     }
 
     /// Whether to compare a file with its destination before copying it:
@@ -1544,9 +1567,7 @@ impl Worker {
             .fold((0, 0), |(bytes, files), (job, _)| {
                 (bytes + job.entry.size, files + 1)
             });
-        // Keep confirmed local replies on disconnect, even if a peer
-        // aborts before the retry. Only files without replies go back.
-        if result.is_err() && !(self.opts.same_host && self.transport_dead()) {
+        if result.is_err() && !self.keeps_confirmed() {
             self.progress.bytes_done.fetch_sub(credited, Relaxed);
             self.progress.undo_tuning_files(credited_files);
             return result;
@@ -2395,7 +2416,7 @@ impl Worker {
         if reply == SnapshotReply::NeedsHash {
             let response = self.src.call(self.snapshot_hash_request(job))?;
             let Some(hash) = self.snapshot_source_hash(job, response)? else {
-                return Ok(SnapshotReply::Unused);
+                return Ok(UNUSED);
             };
             plan.hash = Some(hash);
             reply = self.snapshot_request(Request::TrySnapshot {
@@ -2407,13 +2428,13 @@ impl Worker {
                 "receiver asked again for the source hash"
             );
         }
-        if reply != SnapshotReply::Ready {
+        if !matches!(reply, SnapshotReply::Ready { .. }) {
             return Ok(reply);
         }
         let request = super::publication::source_recheck_request(std::slice::from_ref(job));
         let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
         if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
-            return Ok(SnapshotReply::Unused);
+            return Ok(UNUSED);
         }
         self.publish_snapshot(job)
     }
@@ -4613,11 +4634,12 @@ impl Worker {
     }
 }
 
-/// Where snapshot directories hold `job`'s file: its path in the copy's
-/// destination, or, for a file copied to an exact name, that name.
 /// What a failed request about snapshot files is reported as.
 const SNAPSHOT_REQUEST: &str = "snapshot basis";
+const UNUSED: SnapshotReply = SnapshotReply::Unused { partials: false };
 
+/// Where snapshot directories hold `job`'s file: its path in the copy's
+/// destination, or, for a file copied to an exact name, that name.
 fn snapshot_lookup(job: &WorkerJob) -> PathBytes {
     if job.rel_bytes().is_empty() {
         let dst = job.dst();

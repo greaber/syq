@@ -23,8 +23,6 @@ enum Probe {
     Ready,
     /// Copy it: there is no snapshot file to link.
     Copy,
-    /// It needs its own look at the destination, as for an earlier partial.
-    Alone,
     /// Linked, failed or skipped.
     Settled,
 }
@@ -32,13 +30,15 @@ enum Probe {
 struct Claimed {
     idx: usize,
     probe: Probe,
+    /// Earlier copies may have left partials of it.
+    partials: bool,
     /// The source's hash, where a link needs equal contents.
     hash: Option<Digest>,
 }
 
 impl Worker {
     /// Whether to look the file up together with others. One whose existing
-    /// destination is compared before looking for a snapshot file, or is
+    /// destination may be kept without looking for a snapshot file, or is
     /// replaced for its metadata, keeps the per-file path.
     pub(in crate::transfer) fn snapshot_candidate(&self, idx: usize) -> bool {
         if !self.opts.snapshots.enabled()
@@ -58,8 +58,11 @@ impl Worker {
                 job.target_condition,
                 TargetCondition::MatchesFingerprint { .. }
             )
-            && (jobs.destination(idx).is_none()
-                || !(self.opts.checksum || self.opts.protects_existing_contents()))
+            && jobs.destination(idx).is_none_or(|existing| {
+                !self.opts.checksum
+                    && !self.opts.protects_existing_contents()
+                    && !self.keeps_unread(job, existing)
+            })
             && !job.inplace
             && !job.compare_per_file
             && !job.replace
@@ -105,49 +108,63 @@ impl Worker {
             .map(|idx| Claimed {
                 idx,
                 probe: Probe::Lookup,
+                partials: false,
                 hash: None,
             })
             .collect();
         // No later request on these connections may come between holding a
         // snapshot file and linking it.
         let mut result = self.settle_publications(true);
-        for group in files.chunks_mut(crate::proto::MAX_HELD_SNAPSHOTS) {
-            if result.is_err() || self.stopping() {
-                break;
+        let (mut fast, mut bytes) = (Vec::new(), 0u64);
+        let mut files = files.as_mut_slice();
+        while !files.is_empty() {
+            let group = files.len().min(crate::proto::MAX_HELD_SNAPSHOTS);
+            let (group, rest) = std::mem::take(&mut files).split_at_mut(group);
+            files = rest;
+            if result.is_ok() && !self.stopping() {
+                result = self.link_snapshots(group);
             }
-            result = self.link_snapshots(group);
-        }
-
-        let go_on = result.is_ok() && !self.stopping();
-        let (mut fast, mut alone) = (Vec::new(), Vec::new());
-        let (mut done, mut bytes) = (0, 0u64);
-        for Claimed { idx, probe, .. } in files {
-            match probe {
-                Probe::Alone if go_on => {
-                    alone.push(idx);
-                    continue;
+            let go_on = result.is_ok() && !self.stopping();
+            let mut done = 0;
+            for file in group {
+                let idx = file.idx;
+                if file.partials && matches!(file.probe, Probe::Copy | Probe::Ready) {
+                    // To resume from them or remove them it needs a look at
+                    // the destination of its own.
+                    self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
                 }
                 // Under a bandwidth limit the size of a batch depends on it.
-                Probe::Copy if go_on && self.bwlimit.is_none() && self.fast_eligible(idx) => {
+                if matches!(file.probe, Probe::Copy)
+                    && go_on
+                    && self.bwlimit.is_none()
+                    && self.fast_eligible(idx)
+                {
                     let size = self.job(idx).entry.size;
                     if fast.is_empty() || bytes.saturating_add(size) <= batch_bytes {
                         bytes += size;
                         fast.push(idx);
                         continue;
                     }
+                }
+                // Any worker copies the others, or looks up those that have
+                // not been.
+                if !matches!(file.probe, Probe::Settled) {
                     self.sched.requeue(idx);
                 }
-                Probe::Settled => {}
-                // Another worker, or this one, copies the file its own way,
-                // or looks it up if that has not been done.
-                _ => self.sched.requeue(idx),
+                done += 1;
             }
-            done += 1;
+            let ends = files.is_empty() && fast.is_empty();
+            self.sched.leave_fast_batch(done, ends);
         }
-        self.sched
-            .leave_fast_batch(done, alone.len(), fast.is_empty());
+        if result.is_err() && !fast.is_empty() {
+            for &idx in &fast {
+                self.sched.requeue(idx);
+            }
+            self.sched.complete_fast_batch(fast.len());
+            return result;
+        }
         result?;
-        self.copy_claimed(fast, alone, None)
+        self.copy_claimed(fast, Vec::new(), None)
     }
 
     /// Whether to start nothing further: the copy failed, or the tuner
@@ -165,9 +182,9 @@ impl Worker {
                 .filter(|file| matches!(file.probe, Probe::Lookup));
             self.look_up(unknown.map(|file| (file, None)).collect(), &mut first)?;
 
-            // The names of one file are linked in turn, by whichever worker
-            // holds its reservation, from choosing the file through linking
-            // it. Look the file up again under the reservation.
+            // The names of one snapshot file are linked in turn, by whichever
+            // worker holds its reservation, from choosing the file through
+            // linking it. Look it up again under the reservation.
             let mut held = Vec::new();
             let mut reserved = Vec::new();
             let mut contended = None;
@@ -221,7 +238,8 @@ impl Worker {
         first: &mut bool,
     ) -> Result<()> {
         let mut ready = !*first;
-        while !files.is_empty() && !self.stopping() {
+        let mut full = false;
+        while !files.is_empty() && !full && !self.stopping() {
             let mut lookups = Vec::new();
             let mut bytes = 0usize;
             for (file, reserved) in &files {
@@ -233,7 +251,10 @@ impl Worker {
                     plan,
                     reserved: *reserved,
                 };
-                bytes = bytes.saturating_add(lookup.size_hint());
+                // The reply can name every file in an error.
+                bytes = bytes
+                    .saturating_add(lookup.size_hint())
+                    .saturating_add(crate::proto::failed_small_file_hint(&lookup.path));
                 if bytes > SOURCE_BATCH_PATH_BYTES && !lookups.is_empty() {
                     break;
                 }
@@ -247,20 +268,26 @@ impl Worker {
             let replies = self.snapshot_requests(request, count)?;
             for ((file, reserved), reply) in files.drain(..count).zip(replies) {
                 file.probe = match reply {
-                    Ok(SnapshotReply::Ready) => {
+                    Ok(SnapshotReply::Ready { partials }) => {
                         ready = true;
+                        file.partials = partials;
                         self.looked_up(file.idx);
                         Probe::Ready
                     }
-                    Ok(SnapshotReply::Unused) => {
+                    Ok(SnapshotReply::Unused { partials }) => {
+                        file.partials = partials;
                         self.looked_up(file.idx);
                         Probe::Copy
                     }
-                    Ok(SnapshotReply::TryAlone) => Probe::Alone,
                     Ok(SnapshotReply::NeedsHash) if file.hash.is_none() => Probe::NeedsHash,
-                    Ok(SnapshotReply::Shared(key)) if reserved.is_none() => Probe::Shared(key),
+                    // Another than the one reserved, once that one turned out
+                    // to have other contents.
+                    Ok(SnapshotReply::Shared(key)) if reserved != Some(key) => Probe::Shared(key),
                     // Its turn comes once the files held now are linked.
-                    Ok(SnapshotReply::Full) if ready => continue,
+                    Ok(SnapshotReply::Full) if ready => {
+                        full = true;
+                        continue;
+                    }
                     Ok(other) => bail!("unexpected snapshot lookup reply {other:?}"),
                     Err(error) => {
                         self.file_error(file.idx, error)?;
@@ -288,6 +315,9 @@ impl Worker {
             .filter(|file| matches!(file.probe, Probe::NeedsHash))
             .collect();
         for files in files.chunks_mut(window) {
+            if self.stopping() {
+                break;
+            }
             let mut pending = Vec::with_capacity(files.len());
             for file in files.iter() {
                 let request = self.snapshot_hash_request(&self.job(file.idx));
@@ -330,11 +360,13 @@ impl Worker {
                 continue;
             }
             let job = self.job(file.idx);
-            // The reply carries the metadata that the copy preserves.
+            // The source's reply carries the metadata that the copy
+            // preserves, and the receiver's can name every file in an error.
             let metadata = job.entry.inode_metadata.as_ref();
             let size = job_source_request_bytes(&job)
                 .saturating_add(256)
-                .saturating_add(metadata.map_or(0, |metadata| metadata.size_hint()));
+                .saturating_add(metadata.map_or(0, |metadata| metadata.size_hint()))
+                .max(crate::proto::failed_small_file_hint(&job.dst()));
             bytes = bytes.saturating_add(size);
             if bytes > SOURCE_BATCH_PATH_BYTES {
                 bytes = size;
@@ -355,16 +387,17 @@ impl Worker {
             // A broken connection ends this worker. Read the replies of the
             // requests already sent even after the copy is aborted.
             let response = self.src.take_reply(reply)?;
-            if self.sched.is_aborted() {
-                continue;
-            }
             let found = match source_recheck_reply(response, jobs.len()) {
                 Ok(entries) => entries.into_iter().map(Ok).collect(),
                 Err(error) if jobs.len() == 1 => vec![Err(error)],
+                Err(_) if self.sched.is_aborted() => continue,
                 // One source that cannot be checked fails the request. Ask
                 // for each, to learn which.
                 Err(_) => self.recheck_each(&jobs)?,
             };
+            if self.sched.is_aborted() {
+                continue;
+            }
             let mut unchanged = Vec::new();
             for ((file, job), found) in files.into_iter().zip(jobs).zip(found) {
                 match found {
@@ -447,7 +480,7 @@ impl Worker {
                 self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
                 Ok(true)
             }
-            SnapshotReply::Unused => Ok(false),
+            SnapshotReply::Unused { .. } => Ok(false),
             other => bail!("unexpected snapshot reply {other:?}"),
         }
     }

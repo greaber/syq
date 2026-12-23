@@ -147,7 +147,7 @@ impl ExtraHeld {
         static LIMIT: OnceLock<usize> = OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
             let descriptors = nofile_limits().map_or(0, |limits| limits.rlim_cur);
-            (descriptors.saturating_sub(4096) / 8) as usize
+            usize::try_from(descriptors.saturating_sub(4096) / 8).unwrap_or(usize::MAX)
         });
         EXTRA_HELD
             .fetch_update(Relaxed, Relaxed, |held| (held < limit).then_some(held + 1))
@@ -184,6 +184,20 @@ impl PendingLink {
     }
 }
 
+/// Whether other workers may be linking other names of a snapshot file.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// They may not: the worker looks up and links one file at a time.
+    Alone,
+    /// Tell the worker the identity of a file with this many links or more,
+    /// to reserve it.
+    Discover(u64),
+    /// The worker holds this file reserved.
+    Reserved((u64, u64)),
+    /// It did, but the contents were not the source's. Go on to the next.
+    Rejected,
+}
+
 /// What a same-name snapshot file offers.
 enum Candidate {
     /// Coordinate with workers linking another name before validating it.
@@ -214,7 +228,7 @@ impl FsOps {
         // Whatever stops the link, the file is copied instead.
         let unused = |raised: u8| {
             notice(pending.passed_over | raised);
-            Ok(SnapshotReply::Unused)
+            Ok(SnapshotReply::Unused { partials: false })
         };
         // The source was rechecked while we kept this exact candidate open.
         // Fall back to copying if the candidate changed during that round trip.
@@ -277,34 +291,36 @@ impl FsOps {
             .context("snapshot lookup requires a configured local receiver")?;
         let target = self.destination_mutation_target(path)?;
         let mut extra = None;
+        let mut partials = false;
         if ahead {
-            // A miss can be copied with others only if there is nothing to
-            // resume or clean up. An unknown scan proves nothing.
-            if self.descriptor_session.partials.contains(&target) != Some(false)
+            // An unknown scan does not show that there are none.
+            partials = self.descriptor_session.partials.contains(&target) != Some(false);
+            let held = self.snapshot_links.len();
+            if held >= MAX_HELD_SNAPSHOTS
                 || self.snapshot_links.iter().any(|link| link.targets(&target))
             {
-                return Ok(SnapshotReply::TryAlone);
-            }
-            if self.snapshot_links.len() >= MAX_HELD_SNAPSHOTS {
                 return Ok(SnapshotReply::Full);
             }
-            if self.snapshot_links.len() >= FD_CACHE_MAX {
-                extra = ExtraHeld::take();
-                if extra.is_none() {
-                    return Ok(SnapshotReply::Full);
-                }
-            } else {
+            if held < FD_CACHE_MAX {
                 // Charge the held files to this connection's existing
                 // descriptor cache. No range reads or writes interleave with
                 // a group.
                 self.make_cache_room();
+            } else {
+                extra = ExtraHeld::take();
+                if extra.is_none() {
+                    return Ok(SnapshotReply::Full);
+                }
             }
         }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
-        // With overlapping snapshot roots even a single name can be
-        // reached by two different relative paths.
-        let reserve_from_nlink =
-            (ahead && reserved.is_none()).then_some(if snapshots.roots.len() > 1 { 1 } else { 2 });
+        let mut turn = match reserved {
+            Some(identity) => Turn::Reserved(identity),
+            // With overlapping snapshot roots even a single name can be
+            // reached by two different relative paths.
+            None if ahead => Turn::Discover(if snapshots.roots.len() > 1 { 1 } else { 2 }),
+            None => Turn::Alone,
+        };
         // Notices for directories passed over, raised only if no later one
         // gives the link.
         let mut passed_over = 0;
@@ -319,19 +335,12 @@ impl FsOps {
                     &mut file,
                     plan,
                     &mut passed_over,
-                    reserve_from_nlink,
+                    &mut turn,
                 ) {
                     Ok(Some(Candidate::Shared(key))) => {
                         return Ok(SnapshotReply::Shared(key));
                     }
                     Ok(Some(Candidate::Link(checked))) => {
-                        let key = (checked.dev, checked.ino);
-                        if reserved.is_some_and(|expected| key != expected) {
-                            // The old name changed while waiting for a peer.
-                            // Do not link the replacement.
-                            notice(passed_over);
-                            return Ok(SnapshotReply::Unused);
-                        }
                         self.snapshot_links.push(PendingLink {
                             _extra: extra,
                             root,
@@ -347,7 +356,7 @@ impl FsOps {
                                 .is_some_and(|m| m.atime.is_some()),
                             passed_over,
                         });
-                        return Ok(SnapshotReply::Ready);
+                        return Ok(SnapshotReply::Ready { partials });
                     }
                     // Asked again with the hash, the lookup raises them again.
                     Ok(Some(Candidate::NeedsHash)) => {
@@ -358,7 +367,7 @@ impl FsOps {
             }
         }
         notice(passed_over);
-        Ok(SnapshotReply::Unused)
+        Ok(SnapshotReply::Unused { partials })
     }
 
     fn match_snapshot(
@@ -368,7 +377,7 @@ impl FsOps {
         file: &mut File,
         plan: &SnapshotPlan,
         passed_over: &mut u8,
-        reserve_from_nlink: Option<u64>,
+        turn: &mut Turn,
     ) -> Result<Option<Candidate>> {
         let metadata = file.metadata()?;
         let before = root_metadata_from_std(&metadata)?;
@@ -418,20 +427,37 @@ impl FsOps {
         {
             return Ok(None);
         }
-        if plan.hash_required {
-            let Some(hash) = &plan.hash else {
-                return Ok(Some(Candidate::NeedsHash));
-            };
+        if plan.hash_required && plan.hash.is_none() {
+            return Ok(Some(Candidate::NeedsHash));
+        }
+        let identity = (before.dev, before.ino);
+        match *turn {
+            // This is only discovery: a peer may already have linked the
+            // file while we inspected its metadata. Repeat the entire
+            // lookup under the reservation before holding a donor, and
+            // read the contents only then.
+            Turn::Discover(links) if before.nlink >= links => {
+                return Ok(Some(Candidate::Shared(identity)));
+            }
+            Turn::Rejected => return Ok(Some(Candidate::Shared(identity))),
+            // Another file, at a name that changed since or in a directory
+            // already ruled out. Never link it in place of the reserved one.
+            Turn::Reserved(reserved) if reserved != identity => return Ok(None),
+            _ => {}
+        }
+        if let (true, Some(hash)) = (plan.hash_required, &plan.hash) {
+            #[cfg(debug_assertions)]
+            record_test_event(
+                "SYQ_TEST_SNAPSHOT_READS",
+                format_args!("{}", String::from_utf8_lossy(target.relative.as_bytes())),
+            )?;
             crate::inode_metadata::prepare_read(file, self.inode_preservation.open_noatime);
             if hash.verify_reader(file).is_err() {
+                if let Turn::Reserved(_) = *turn {
+                    *turn = Turn::Rejected;
+                }
                 return Ok(None);
             }
-        }
-        // A peer may already have linked the same inode while we inspected
-        // its metadata. This is only discovery. Repeat the entire lookup and
-        // both metadata checks under the reservation before holding a donor.
-        if reserve_from_nlink.is_some_and(|minimum| before.nlink >= minimum) {
-            return Ok(Some(Candidate::Shared((before.dev, before.ino))));
         }
         let after = root_metadata_from_std(&file.metadata()?)?;
         if !before.same_except_access_time(after)

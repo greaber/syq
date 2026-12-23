@@ -389,6 +389,151 @@ fn snapshot_pull_checks_sources_in_groups_over_ssh_and_tcp() {
     assert_eq!(checks[..2], [16, 16], "{checks:?}");
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_compares_the_contents_of_each_snapshot_file_once() {
+    let tree = Tmp::new();
+    for name in [
+        "one-name", "alias-1", "alias-2", "wrong", "second", "neither",
+    ] {
+        fixture(&tree, &format!("src/{name}"), b"good");
+    }
+    for name in ["one-name", "alias-1"] {
+        fixture(&tree, &format!("old/{name}"), b"good");
+    }
+    fs::hard_link(tree.path("old/alias-1"), tree.path("old/alias-2")).unwrap();
+    // The size and time match, but not the contents. One has other names.
+    for name in ["wrong", "second", "neither"] {
+        fixture(&tree, &format!("old/{name}"), b"evil");
+    }
+    fs::hard_link(tree.path("old/wrong"), tree.path("old/wrong-2")).unwrap();
+    fixture(&tree, "older/second", b"good");
+    fixture(&tree, "older/neither", b"evil");
+    let linked = [
+        ("one-name", "old/one-name"),
+        ("alias-1", "old/alias-1"),
+        ("alias-2", "old/alias-1"),
+    ];
+    for older in [false, true] {
+        let (dst, reads) = (format!("dst-{older}"), tree.path(&format!("reads-{older}")));
+        let mut command = ssh_pull_command(&tree, "--link-dest=old");
+        if older {
+            command.arg("--link-dest=older");
+        }
+        let output = command
+            .args(["--compare=hash", "--performance-tuning=workers=1"])
+            .arg("--srcs-in")
+            .arg(tree.path("src"))
+            .args(["--into", &dst])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_SNAPSHOT_READS", &reads)
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        for (name, donor) in linked
+            .into_iter()
+            .chain(older.then_some(("second", "older/second")))
+        {
+            assert_eq!(inode(&tree, &format!("{dst}/{name}")), inode(&tree, donor));
+        }
+        for name in ["wrong", "second", "neither"] {
+            let copied = format!("{dst}/{name}");
+            assert_eq!(read(&tree.path(&copied)), b"good", "{copied}");
+            assert_ne!(inode(&tree, &copied), inode(&tree, &format!("old/{name}")));
+            assert_eq!(read(&tree.path(&format!("old/{name}"))), b"evil");
+        }
+        let mut read: Vec<_> = fs::read_to_string(&reads)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        read.sort_unstable();
+        // One read in each directory that has a candidate.
+        let expected: &[&str] = if older {
+            &[
+                "alias-1", "alias-2", "neither", "neither", "one-name", "second", "second", "wrong",
+            ]
+        } else {
+            &[
+                "alias-1", "alias-2", "neither", "one-name", "second", "wrong",
+            ]
+        };
+        assert_eq!(read, expected);
+    }
+}
+
+#[test]
+fn snapshot_pull_repairs_a_hardlinked_file_instead_of_replacing_it() {
+    // The existing file needs only another mode. The snapshot has the same
+    // file in that mode, but the existing one is kept.
+    let tree = Tmp::new();
+    for path in ["src/a", "old/a", "dst/a"] {
+        fixture(&tree, path, b"good");
+        fs::set_permissions(tree.path(path), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fs::hard_link(tree.path("src/a"), tree.path("src/b")).unwrap();
+    fs::set_permissions(tree.path("dst/a"), fs::Permissions::from_mode(0o600)).unwrap();
+    let kept = inode(&tree, "dst/a");
+    let output = ssh_pull_command(&tree, "--link-dest=old")
+        .arg("--copy-metadata=hardlinks,permissions")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst"])
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    for name in ["dst/a", "dst/b"] {
+        assert_eq!(inode(&tree, name), kept);
+        assert_eq!(tree.path(name).metadata().unwrap().mode() & 0o777, 0o644);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_that_reconnects_does_not_copy_its_own_files_again() {
+    // Two files that travel in separate groups of one batch. The connection
+    // is lost with the second, after the first has been published. Copied
+    // again, the first would look like a file that was there before.
+    for options in [&["--link-dest=old"][..], &[]] {
+        for policy in ["--if-exists=keep", "--if-exists=error"] {
+            let tree = Tmp::new();
+            fs::create_dir(tree.path("old")).unwrap();
+            for name in ["a", "b"] {
+                fixture(
+                    &tree,
+                    &format!("src/{name}"),
+                    &prng(768 << 10, name.len() as u64),
+                );
+            }
+            let drop = tree.path("dropped");
+            let output = pull_command(&tree, &["--no-tcp", "--from", "host"])
+                .args(options)
+                .args([
+                    policy,
+                    "--performance-tuning=workers=1",
+                    "--results=results",
+                ])
+                .arg("--srcs-in")
+                .arg(tree.path("src"))
+                .args(["--into", "dst"])
+                .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+                .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
+                .env("SYQ_TEST_DROP_AFTER_REQUEST", "read-small-batch")
+                .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "2")
+                .env("SYQ_TEST_DROP_MARKER", &drop)
+                .run()
+                .unwrap();
+            assert_output_ok(&output);
+            assert!(drop.exists(), "{output:?}");
+            assert_same_tree(&tree.path("src"), &tree.path("dst"));
+            let results = fs::read_to_string(tree.path("results")).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(results.lines().last().unwrap()).unwrap();
+            assert_eq!(last["files_transferred"], 2, "{options:?} {policy}: {last}");
+        }
+    }
+}
+
 #[test]
 fn link_dest_finds_files_of_a_copy_placed_with_as() {
     let tree = Tmp::new();

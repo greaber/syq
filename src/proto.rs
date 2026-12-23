@@ -1868,14 +1868,17 @@ pub struct SnapshotPlan {
 /// What `TrySnapshot`, `TrySnapshots` or `PublishSnapshots` found.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotReply {
-    /// Nothing to use: the file is copied as usual.
-    Unused,
+    /// Nothing to use: the file is copied as usual. With `partials`, which
+    /// only `TrySnapshots` tells, earlier copies may have left partials of
+    /// it to resume from or remove.
+    Unused { partials: bool },
     /// A same-name file passed every check but its contents: ask again with
     /// the source's hash.
     NeedsHash,
     /// A matching file is held open: check the source again, then
-    /// `PublishSnapshots`.
-    Ready,
+    /// `PublishSnapshots`. `partials` is as for `Unused`, for a file that is
+    /// copied after all.
+    Ready { partials: bool },
     /// The name now links to this inode. Partials earlier copies left for it
     /// remain beside it when `partials_remain`.
     Linked {
@@ -1883,9 +1886,8 @@ pub enum SnapshotReply {
         ino: u64,
         partials_remain: bool,
     },
-    /// Try this file individually once the other candidates have settled.
-    TryAlone,
-    /// Recheck this potentially shared donor after reserving its identity.
+    /// Look this file up again after reserving the identity of its donor,
+    /// which other names may share. Its contents are not compared before.
     Shared((u64, u64)),
     /// The receiver holds as many candidates open as it may. Ask again once
     /// some of them are published.

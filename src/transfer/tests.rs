@@ -12765,9 +12765,9 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
         answer: Some(Box::new(|request| match request {
             Request::TrySnapshots { files, .. } => look_ups(&files, |file| {
                 if file.path[0] < b'c' {
-                    SnapshotReply::Ready
+                    SnapshotReply::Ready { partials: false }
                 } else {
-                    SnapshotReply::Unused
+                    SnapshotReply::Unused { partials: false }
                 }
             }),
             Request::PublishSnapshots(links) => linked(&links),
@@ -12852,7 +12852,7 @@ fn snapshot_pull_links_what_the_receiver_can_hold_before_looking_further() {
                     return SnapshotReply::Full;
                 }
                 held += 1;
-                SnapshotReply::Ready
+                SnapshotReply::Ready { partials: false }
             }))
         }
         Request::PublishSnapshots(links) => {
@@ -12897,8 +12897,8 @@ fn snapshot_pull_compares_contents_before_the_last_source_check() {
             assert!(file.plan.hash_required);
             match (file.path[0], &file.plan.hash) {
                 (b'a' | b'b', None) => SnapshotReply::NeedsHash,
-                (b'a', Some(_)) => SnapshotReply::Ready,
-                _ => SnapshotReply::Unused,
+                (b'a', Some(_)) => SnapshotReply::Ready { partials: false },
+                _ => SnapshotReply::Unused { partials: false },
             }
         })),
         _ => None,
@@ -13017,11 +13017,11 @@ fn snapshot_pull_parking_during_discovery_keeps_link_eligibility() {
     answer_instead(&dst, |request| match request {
         Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
             match (file.path[0], file.reserved) {
-                (b'c'.., _) => SnapshotReply::Unused,
+                (b'c'.., _) => SnapshotReply::Unused { partials: false },
                 (name, None) => SnapshotReply::Shared((1, name.into())),
                 (name, reserved) => {
                     assert_eq!(reserved, Some((1, name.into())));
-                    SnapshotReply::Ready
+                    SnapshotReply::Ready { partials: false }
                 }
             }
         })),
@@ -13048,7 +13048,7 @@ fn snapshot_pull_links_names_of_one_file_in_turn() {
     answer_instead(&dst, |request| match request {
         Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
             if file.reserved == Some((1, 2)) {
-                SnapshotReply::Ready
+                SnapshotReply::Ready { partials: false }
             } else {
                 SnapshotReply::Shared((1, 2))
             }
@@ -13067,6 +13067,84 @@ fn snapshot_pull_links_names_of_one_file_in_turn() {
         assert_eq!(pair[0].replace("look up", "link"), pair[1]);
     }
     assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+}
+
+#[test]
+fn snapshot_pull_tries_the_next_directory_when_a_reserved_file_has_other_contents() {
+    // The name is found in two directories. Only the second file has the
+    // contents, which show once it is reserved.
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(1);
+    let mut asked = Vec::new();
+    answer_instead(&dst, move |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
+            asked.push(file.reserved);
+            match asked[..] {
+                [None] => SnapshotReply::Shared((1, 7)),
+                [_, Some((1, 7))] => SnapshotReply::Shared((1, 8)),
+                [.., Some((1, 8))] => SnapshotReply::Ready { partials: false },
+                ref other => panic!("unexpected lookups {other:?}"),
+            }
+        })),
+        _ => None,
+    });
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(snapshot_requests(&src), ["check a"]);
+    assert_eq!(
+        snapshot_requests(&dst),
+        ["look up a", "look up a", "look up a", "link a"]
+    );
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 512);
+}
+
+#[test]
+fn snapshot_pull_leaves_a_miss_with_earlier_partials_to_a_look_of_its_own() {
+    // `a` has a match and `c` has none, but both have partials.
+    let (sched, _, dst, mut worker) = snapshot_pull_fixture(4);
+    answer_instead(&dst, |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
+            let partials = matches!(file.path[0], b'a' | b'c');
+            if file.path[0] < b'c' {
+                SnapshotReply::Ready { partials }
+            } else {
+                SnapshotReply::Unused { partials }
+            }
+        })),
+        _ => None,
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(
+        snapshot_requests(&dst),
+        ["look up abcd", "link ab", "write d"]
+    );
+    let Item::File(idx) = sched.next() else {
+        panic!("the file with partials is queued")
+    };
+    let job = worker.job(idx);
+    assert!(job.src()[0] == b'c' && job.compare_per_file);
+    assert!(!worker.snapshot_candidate(idx) && !worker.fast_eligible(idx));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+}
+
+#[test]
+fn snapshot_pull_aborted_while_checks_are_repeated_links_nothing() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    answer_instead(&src, |request| match request {
+        Request::StatMany { paths, .. } if paths.len() > 1 => {
+            Some(Response::Err("cannot stat source".into()))
+        }
+        _ => None,
+    });
+    {
+        let mut src = src.lock().unwrap();
+        src.abort_on_receive = Some(sched.clone());
+        src.abort_receive_number = Some(3);
+    }
+    worker.process_item(sched.next()).unwrap();
+    assert!(sched.is_aborted());
+    assert_eq!(snapshot_requests(&src), ["check ab", "check a", "check b"]);
+    assert_eq!(snapshot_requests(&dst), ["look up ab"]);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
 }
 
 #[test]
@@ -13112,6 +13190,33 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         |o| o.dry_run = true,
     ] {
         assert!(!candidate(set));
+    }
+    // An existing file that is kept for its size and time, or may be once it
+    // has been compared, is not looked up first.
+    for (set, expected) in [
+        ((|_| {}) as fn(&mut Opts), true),
+        (
+            |o| {
+                o.hardlinks = true;
+                o.flags = flags::TIMES;
+            },
+            false,
+        ),
+        (|o| o.checksum = true, false),
+    ] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        let mut job = pipeline_job(b"a", 512);
+        job.data.entry.nlink = 2;
+        job.dst_entry = Some(job.data.entry.to_entry());
+        sched.push_file(job);
+        let (_, src, dst, _) = snapshot_pull_fixture(0);
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = true;
+        opts.dst_remote = false;
+        opts.snapshots.link_dest.push("previous".into());
+        set(opts);
+        assert_eq!(worker.snapshot_candidate(0), expected);
     }
     // A file is copied with others once it has been looked up, except that
     // `--dedupe` still has to share its contents when it is finished.

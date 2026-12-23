@@ -589,8 +589,9 @@ impl Jobs {
     }
 
     /// Record that a snapshot file was chosen for job `idx`, or that there
-    /// is none. The copy never chooses again: a file whose choice does not
-    /// become a link is copied, also after a lost connection.
+    /// is none. If the choice does not become a link, the file is copied,
+    /// also after a lost connection. Only a source that changes meanwhile is
+    /// looked up again.
     pub fn looked_up_snapshot(&mut self, idx: usize) {
         mark(&mut self.snapshots_looked_up, idx);
     }
@@ -2148,14 +2149,14 @@ impl Sched {
         None
     }
 
-    /// End the claim on files of a fast batch before the batch itself: `done`
-    /// are finished, failed or queued again, and `probes` go on one by one.
-    /// `ends` the batch when it has no other files.
-    pub fn leave_fast_batch(&self, done: usize, probes: usize, ends: bool) {
+    /// End the claim on `done` files of a fast batch, which are finished,
+    /// failed or queued again, before the batch itself. It `ends` too when
+    /// it has no other files.
+    pub fn leave_fast_batch(&self, done: usize, ends: bool) {
         let mut g = self.inner.lock().unwrap();
-        debug_assert!(g.probing >= done && g.fast_probing >= done + probes && g.fast_batches > 0);
+        debug_assert!(g.probing >= done && g.fast_probing >= done && g.fast_batches > 0);
         g.probing -= done;
-        g.fast_probing -= done + probes;
+        g.fast_probing -= done;
         g.fast_batches -= usize::from(ends);
         self.wake_takers(g, 0);
     }
