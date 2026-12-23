@@ -236,6 +236,10 @@ impl Opening {
             false => &mut self.uploads,
         }
     }
+    /// How many have been answered.
+    fn answers(&self) -> usize {
+        self.checks.done + self.uploads.done
+    }
     /// The limit from `now` on, after it was `before` since it `changed`. It is `most` at
     /// most. `cost` is that of a connection.
     fn next(
@@ -361,7 +365,7 @@ impl Opening {
         self.kind(checks).sent += 1;
         let all = (self.checks.sent + self.uploads.sent).min(ENOUGH) as f64;
         self.part += (f64::from(u8::from(!checks)) - self.part) / all;
-        let answers = self.checks.done + self.uploads.done;
+        let answers = self.answers();
         let kind = self.kind(checks);
         Sent {
             at,
@@ -374,7 +378,7 @@ impl Opening {
     fn answered(&mut self, now: Instant, sent: Sent, done: bool) {
         let took = done.then(|| (now - sent.at).as_secs_f64());
         self.kind(sent.checks).done += usize::from(done);
-        let answers = self.checks.done + self.uploads.done;
+        let answers = self.answers();
         let kind = self.kind(sent.checks);
         kind.first.answered(sent.first, took, answers);
         kind.last.answered(sent.last, took, answers);
