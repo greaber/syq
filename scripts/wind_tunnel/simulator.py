@@ -36,11 +36,13 @@ OWN = tuner_cases.simulated({})
 SMALL, SETUP = 500, 250_000
 # Cases that belong with the known situations. In order: a count remembered from
 # faster storage, and back on that storage; one from slower storage, and the
-# copy after that; slow writes; capacity that opens up or stops late, or that
-# goes away for good. None is from the suite that `tuner_cases` holds out for
-# independent checks. Its own `stale-high` is missing because it is unsteady:
-# the same build takes up to twice as long by chance.
+# copy after that; one from a first copy that storage interrupted, and one from
+# a first copy on storage that served more; slow writes; capacity that opens up
+# or stops late, or that goes away for good. None is from the suite that
+# `tuner_cases` holds out for independent checks. Its own `stale-high` is missing
+# because it is unsteady: the same build takes up to twice as long by chance.
 KNOWN = ("random-468,random-410", "random-468,random-410,random-468", "stale-low/2", "stale-low/3",
+         "first-paused-then-update", "first-stale-high",
          "balanced-short", "both-slow", "random-4375", "random-4617", "random-5015", "random-4840")
 
 

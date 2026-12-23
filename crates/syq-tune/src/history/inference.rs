@@ -407,8 +407,10 @@ pub(super) fn starting_count(
                 if profile == crate::TransportProfile::Local {
                     local.push((run, evidence.clone()));
                 }
+                let found_limit = evidence.searches.found_limit();
                 pooled.push_run(run, decay, evidence);
-                if pooled.runs.len() == 32 {
+                // Older runs would still ask for more than storage serves now.
+                if found_limit || pooled.runs.len() == 32 {
                     break;
                 }
             }
@@ -609,6 +611,15 @@ impl Searches {
         self.doubted = false;
         self.current.insert(workers);
         self.scores.insert(workers, rate);
+    }
+
+    /// Whether more workers than the best count were slower.
+    fn found_limit(&self) -> bool {
+        let best = self.scores.iter().max_by(|a, b| a.1.total_cmp(b.1));
+        best.is_some_and(|(&workers, &rate)| {
+            let more = self.scores.range(workers + 1..).next();
+            more.is_some_and(|(_, &more)| more < rate * (1.0 - crate::NEAR_BEST_TOLERANCE))
+        })
     }
 }
 
@@ -1669,6 +1680,36 @@ mod tests {
             let first = if complete { COMPLETE } else { 1 };
             assert_eq!(stored, [vec![first; 4], vec![1; 6]].concat());
         }
+    }
+
+    #[test]
+    fn a_run_that_found_a_limit_does_not_need_older_ones() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let key = super::super::tests::key("a");
+        let learn = |scores: &[(usize, f64)]| {
+            let writer = super::super::tests::recorder(&path);
+            writer.context(&key);
+            writer.event("start", json!({"automatic":true}));
+            writer.event("learning_context", context()["data"].clone());
+            for &(workers, rate) in scores {
+                let mut data = observation(workers, rate, true)["data"].clone();
+                data["seconds"] = json!(0.3);
+                data["complete"] = json!(true);
+                writer.event("observation", data);
+            }
+            writer.complete(true, json!({}));
+            let hint = writer.starting_count(&key, false, 32, crate::TransportProfile::Local);
+            hint.unwrap().workers
+        };
+        let fast = [(32, 100.), (64, 190.), (128, 360.), (256, 650.)];
+        assert_eq!([learn(&fast), learn(&fast)], [256, 256]);
+        // Storage serves less now. Nobody tried more than 64 workers on it.
+        assert_eq!(learn(&[(32, 90.), (64, 60.), (16, 50.)]), 32);
+        assert_eq!(learn(&[(32, 90.), (64, 100.), (128, 70.)]), 64);
+        // A run that found no limit only adds to what others know.
+        assert_eq!(learn(&[(32, 90.), (64, 170.)]), 64);
+        assert_eq!([learn(&fast), learn(&fast[..2])], [256, 256]);
     }
 
     #[test]

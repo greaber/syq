@@ -583,6 +583,27 @@ fn a_first_copy_soon_gives_up_workers_when_storage_serves_far_less() {
 }
 
 #[test]
+fn a_copy_on_storage_that_became_tight_teaches_its_own_count() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("history.sqlite");
+    let copy = |files, read_slots, new| {
+        let spec = Spec {
+            read_us: 20_000,
+            contention_pct: 60,
+            read_slots,
+            new,
+            ..first_copy(files)
+        };
+        run(&spec, 1, 0, 256, Some(&path)).learned
+    };
+    copy(4096, 0, true);
+    // It gives up 256 workers, and finds that 32 are best.
+    assert_eq!(copy(32768, 32, true), Some(256));
+    // Too short to show that by themselves, updates start with that.
+    assert_eq!([(); 3].map(|()| copy(4096, 32, false)), [Some(32); 3]);
+}
+
+#[test]
 fn a_pause_or_a_change_during_a_copy_teaches_the_right_count() {
     let long = |from: f64, seconds: f64| {
         let at = |time: f64| (time * 1e6) as u64;
@@ -598,9 +619,11 @@ fn a_pause_or_a_change_during_a_copy_teaches_the_right_count() {
         ..first_copy(files)
     };
     for (first, workers) in [
-        // A pause during the trial with 256 workers, or with 128.
+        // A pause during the trial with 256 workers, or with 128, or with 64
+        // in a short copy.
         (paused(60000, long(0.45, 0.5)), 256),
         (paused(60000, long(0.3, 2.)), 256),
+        (paused(4000, long(0.2, 0.5)), 256),
         // During the first repeated search, and between two.
         (paused(80000, long(2.7, 0.6)), 256),
         (paused(60000, long(3., 3.)), 256),

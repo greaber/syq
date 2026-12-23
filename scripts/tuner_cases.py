@@ -44,6 +44,7 @@ def suite(name, samples, first_seed):
     interrupted = local(read_us=130_000, jitter_pct=10)
     # Nothing at the destination yet.
     first = local(4096, read_us=60_000, new=True)
+    crowds = first | {"read_us": 20_000, "contention_pct": 60}
     recovery = {
         "limited": [bottleneck],
         "reopened": [bottleneck | {"change": [4_500_000, 128]}],
@@ -83,6 +84,12 @@ def suite(name, samples, first_seed):
             "first-crowded": [first | {"read_slots": 8, "contention_pct": 60}],
             "first-few": [first | {"files": 300, "read_slots": 2, "contention_pct": 60}],
             "first-then-update": [first, first | {"new": False}],
+            # Storage pauses while the first copy tries more workers.
+            "first-paused-then-update": [first | {"files": 30_000, "stalls": [[250_000, 750_000]]},
+                                         first | {"new": False}],
+            # The next copies find storage that serves less.
+            "first-stale-high": [crowds, crowds | {"files": 32_768, "read_slots": 32},
+                                 crowds | {"new": False, "read_slots": 32}],
             "repeat": [fast, fast],
             "stale-high": [fast, constrained, constrained],
             "stale-low": [constrained, fast, fast],
