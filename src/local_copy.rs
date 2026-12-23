@@ -3,7 +3,6 @@
 use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 
 /// Try the exact planned range before scheduling any physical source reads.
 /// Both descriptors have already passed the local copy's identity checks.
@@ -31,43 +30,48 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 /// is equal. After a difference, the rest of that 16 MiB is left as it is.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
     const MAX_RANGE: u64 = 16 << 20;
-    let donor = source.metadata()?;
-    let length = length.min(donor.len());
-    // The kernel shares whole blocks, of at most 64 KiB.
-    let block = donor.blksize().clamp(4 << 10, 64 << 10);
+    let length = length.min(source.metadata()?.len());
+    if length == 0 {
+        return Ok(0);
+    }
+    // No filesystem shares a single byte, so this is refused as invalid. Any
+    // other error means that these two files cannot share, and then nothing
+    // should be read for them.
+    match share_range(source, destination, 1, 1) {
+        Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => return Err(error),
+        _ => {}
+    }
     let mut off = 0;
     let mut shared = 0;
-    let mut next = block;
+    let mut next = ADVICE_BYTES;
     let mut looked = 0;
     while off < length {
         let end = length.min((off / MAX_RANGE + 1) * MAX_RANGE);
         // Look once for each of these ranges, and only after the kernel has
-        // compared a block, which shows that it can share between these two
-        // files. Places on different filesystems would say nothing about each
-        // other.
+        // compared something, which shows that both files are on one
+        // filesystem. Otherwise places on disk say nothing about each other.
         if off > 0 && looked < end {
             looked = end;
             if share_extents(source, destination, off, end - off) {
                 shared += end - off;
                 off = end;
-                next = block;
+                next = ADVICE_BYTES;
                 continue;
             }
         }
-        // What is read past a difference is wasted, so read nothing ahead for
-        // the first block, and then at most four times as much as has matched.
+        // What is read past a difference is wasted, so start small. A first
+        // range of less than this saves no time: it is one read either way,
+        // and each further call costs more than it can save.
         let n = next.min(end - off);
-        if next > block {
-            read_ahead(source, off, n);
-            read_ahead(destination, off, n);
-        }
+        read_ahead(source, off, n);
+        read_ahead(destination, off, n);
         if let Some(bytes) = share_range(source, destination, off, n)? {
             off += bytes;
             shared += bytes;
             next = (next * 4).min(MAX_RANGE);
         } else {
             off = end;
-            next = block;
+            next = ADVICE_BYTES;
         }
     }
     Ok(shared)
@@ -297,18 +301,9 @@ mod tests {
             }
             result => result.unwrap() as usize,
         };
-        // Ranges grow fourfold from one block until one holds a difference.
-        // The rest of that 16 MiB is not compared.
-        let block = (donor.metadata().unwrap().blksize() as usize).clamp(4 * KIB, 64 * KIB);
-        let before = |difference| {
-            let (mut off, mut next) = (0, block);
-            while off + next <= difference {
-                off += next;
-                next *= 4;
-            }
-            off
-        };
-        assert_eq!(shared, before(MIB) + before(4 * MIB) + 17 * MIB);
+        // The differences are met after 128 + 512 KiB, and after that and
+        // 2 MiB. The rest of their 16 MiB is not compared.
+        assert_eq!(shared, 640 * KIB + (2 * MIB + 640 * KIB) + 17 * MIB);
         for (file, expected) in [(&donor, &bytes), (&target, &changed)] {
             let mut held = vec![0; expected.len()];
             file.read_exact_at(&mut held, 0).unwrap();
@@ -330,13 +325,17 @@ mod tests {
         .take(size as usize)
         .collect();
         donor.write_all_at(&bytes, 0).unwrap();
-        // ZFS clones files but does not support FIDEDUPERANGE.
-        let unsupported = |e: std::io::Error| e.raw_os_error() == Some(libc::EOPNOTSUPP);
-        if !try_clone(&donor, &target, size)
-            || dedupe(&donor, &target, size).is_err_and(unsupported)
-        {
-            eprintln!("skipped: filesystem cannot clone and share");
+        if !try_clone(&donor, &target, size) {
+            eprintln!("skipped: filesystem cannot clone");
             return;
+        }
+        // ZFS clones files but does not support FIDEDUPERANGE.
+        match dedupe(&donor, &target, size) {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) => {
+                eprintln!("skipped: filesystem does not support FIDEDUPERANGE: {error}");
+                return;
+            }
+            result => assert_eq!(result.unwrap(), size),
         }
         donor.sync_all().unwrap();
         assert!(share_extents(&donor, &target, 0, size));
