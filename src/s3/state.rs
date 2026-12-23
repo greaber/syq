@@ -250,8 +250,10 @@ fn read_record(root: &Root, path: &RelativePath) -> Result<Option<(File, Vec<u8>
 const END: &[u8] = b"\n}}";
 
 /// What a record says without the part that was being added when syq was
-/// killed, the machine stopped or the disk was full.
+/// killed, the machine stopped or the disk was full. A machine that stopped
+/// can leave zeros where more was written.
 fn without_last_part<T: DeserializeOwned>(text: &[u8]) -> Option<T> {
+    let text = text.split(|&byte| byte == 0).next()?;
     let end = text.iter().rposition(|&byte| byte == b'\n')?;
     serde_json::from_slice(&[&text[..end], END].concat()).ok()
 }
@@ -472,11 +474,8 @@ mod tests {
         // Each part ends with a line break, and so does what comes before them.
         assert_eq!(lines(&text), 4);
         for length in (0..=text.len()).filter(|&length| lines(&text[..length]) > 0) {
-            // A machine that stopped can leave zeros where more was written.
-            for zeros in [0, 7] {
-                let mut left = text[..length].to_vec();
-                left.resize(length + zeros, 0);
-                std::fs::write(&path, left).unwrap();
+            for rest in ["", "\0\0", "\0\0,\"8\":{\"etag\":\"\"}\n}}"] {
+                std::fs::write(&path, [&text[..length], rest.as_bytes()].concat()).unwrap();
                 let parts = |state: &State| {
                     let record: Value = state.load().unwrap().unwrap();
                     record["parts"].as_object().unwrap().len()
