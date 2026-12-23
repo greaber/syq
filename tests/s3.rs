@@ -3110,8 +3110,68 @@ fn s3_quick_multipart_download_creates_no_recovery_record() {
     assert_nothing_to_resume(temp.path());
 }
 
-/// Once it has one, a rerun goes on with the finished parts even if syq was
-/// killed, and removes the partial file.
+/// Whatever ends syq, other than a kill, first gives it the time to keep the
+/// parts that are there: also a terminal that closes.
+#[test]
+fn s3_interrupted_multipart_download_keeps_its_finished_parts() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let server = Server::start("second-range-held-once");
+        let temp = crate::test_support::tempdir().unwrap();
+        let copy = || {
+            let mut command = server.command(temp.path());
+            command.args(["--s3-endpoint", &server.address]).args([
+                "--from",
+                "s3://bucket",
+                "data",
+                "--as",
+                "download",
+            ]);
+            command
+        };
+        let mut interrupted = copy()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_guarded()
+            .unwrap();
+        let first_part_is_there = || {
+            let mut entries = std::fs::read_dir(temp.path()).unwrap();
+            let partial = entries.find_map(|entry| {
+                let path = entry.unwrap().path();
+                path.extension()
+                    .is_some_and(|e| e == "partial")
+                    .then_some(path)
+            });
+            let bytes = partial.and_then(|path| std::fs::read(path).ok());
+            bytes.is_some_and(|bytes| {
+                bytes.len() == SIZE && bytes[..5 << 20].iter().all(|&byte| byte == b'x')
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !first_part_is_there() || !server.gate.0.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "no part arrived");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert!(!temp.path().join("cache/syq/s3").exists());
+        assert_eq!(unsafe { libc::kill(interrupted.id() as i32, signal) }, 0);
+        // It ends by itself, not by the signal.
+        let status = interrupted.wait().unwrap();
+        assert!(status.code().is_some_and(|code| code != 0), "{status}");
+        let (_, record) = recovery_record(temp.path());
+        let parts = record["parts"].as_object().unwrap();
+        assert_eq!(parts.keys().collect::<Vec<_>>(), ["0"], "{signal}");
+        // From now on, the server refuses the part that is there.
+        server.gate.1.store(true, Ordering::SeqCst);
+        let rerun = copy().capture_output().unwrap();
+        assert!(rerun.status.success(), "{}", output_text(&rerun));
+        let downloaded = temp.path().join("download");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), vec![b'x'; SIZE]);
+        assert!(!first_part_is_there());
+    }
+}
+
+/// Once it has a record, a rerun goes on with the finished parts even if syq
+/// was killed, and removes the partial file.
 #[cfg(debug_assertions)]
 #[test]
 fn s3_killed_multipart_download_goes_on_with_its_recorded_parts() {

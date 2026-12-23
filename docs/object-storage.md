@@ -326,10 +326,9 @@ with one HEAD request for the bucket itself.
   download needs room for a second copy of its `.syq-s3-*.partial` file; to
   start over instead, remove the partial or run
   [`syq clean-partials`](commands/clean-partials.md) on the destination. That
-  also removes what is left of objects that start over because syq was
-  killed, for example with `kill -9`, within 10 seconds of requesting them.
-  If you abandon an upload, remove its unfinished parts with provider tools
-  or a lifecycle rule.
+  also removes what a killed copy leaves of small objects, and of others it
+  had begun in the last 10 seconds, all of which start over. If you abandon an
+  upload, remove its unfinished parts with provider tools or a lifecycle rule.
 
 <a id="copy-between-buckets-or-prefixes"></a>
 

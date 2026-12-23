@@ -65,13 +65,15 @@ impl State {
         self.later.lock().unwrap().is_some()
     }
     /// Take the lock of a record that was put off. If another copy of the same
-    /// object has it, this one goes on without a record.
+    /// object has it, or has left a record since, this one goes on without.
     fn begin(&self) {
         let Some((path, identity)) = self.later.lock().unwrap().take() else {
             return;
         };
-        match PersistentState::open(path, &identity) {
-            Ok(state) => {
+        let opened = PersistentState::open(path, &identity);
+        match opened.and_then(|state| Ok((state.is_there()?, state))) {
+            Ok((true, _)) => {}
+            Ok((false, state)) => {
                 self.writable.store(true, Relaxed);
                 let _ = self.persistent.set(state);
             }
@@ -396,6 +398,9 @@ impl PersistentState {
     fn path(&self) -> Result<RelativePath> {
         RelativePath::new(format!("{}.json", self.name).as_bytes())
     }
+    fn is_there(&self) -> Result<bool> {
+        Ok(self.root.metadata_optional(&self.path()?)?.is_some())
+    }
     pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
         let Some((file, text)) = read_record(&self.root, &self.path()?, true)? else {
             return Ok(None);
@@ -506,7 +511,7 @@ mod tests {
 
         // Of two copies of the same object, the one that saves first has a
         // record. The other goes on without one.
-        let second = open().unwrap();
+        let (second, third) = (open().unwrap(), open().unwrap());
         first.save(&json!({"parts": {"0": "zero"}})).unwrap();
         assert!(!first.is_put_off() && first.has_record());
         second.save(&json!({"parts": {}})).unwrap();
@@ -518,6 +523,9 @@ mod tests {
         first.add(2, &"two").unwrap();
         drop(first);
         let record = json!({"parts": {"0": "zero", "2": "two"}});
+        // Nor does one that started before replace what is left then.
+        third.save(&json!({"parts": {}})).unwrap();
+        assert!(!third.has_record());
         let rerun = reopen(&cache, b"download").unwrap();
         assert_eq!(rerun.load().unwrap(), Some(record));
         rerun.clear().unwrap();

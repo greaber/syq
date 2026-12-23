@@ -639,6 +639,7 @@ impl Engine {
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, terminate) = &mut *signals;
+        let mut hang_up = crate::process::signals::hang_up()?;
         tokio::pin!(work);
         let outage = self.outage.clone();
         let source_outage = self.source.as_ref().map(|source| source.outage.clone());
@@ -656,6 +657,7 @@ impl Engine {
             }),
             _ = sigint.recv() => Some("interrupted"),
             _ = terminate.recv() => Some("terminated"),
+            _ = hang_up.recv() => Some("terminated by a hang-up"),
             _ = outage.stopped() => None,
             _ = source_stopped => None,
         };
@@ -4241,13 +4243,14 @@ impl Engine {
             range_size
         };
         let record = Arc::new(Mutex::new(record));
-        // Without a part, as when there is no room for the object or it can be
-        // found but not read, there is no progress for a rerun to keep.
+        // The partial file stays only with a record that names it.
         let keep = |record: &DownloadState| {
             if state.is_put_off() && state.save(record).is_ok() && state.has_record() {
                 cleanup.disarm();
             }
         };
+        // Without a part, as when there is no room for the object or it can be
+        // found but not read, there is no progress for a rerun to keep.
         let abandon = |record: &DownloadState| {
             if !record.parts.is_empty() {
                 keep(record);
@@ -4394,14 +4397,16 @@ impl Engine {
                 }
             })
             .collect::<Vec<Result<_>>>();
-        let keep_later = async {
-            tokio::time::sleep(worth_keeping()).await;
-            keep(&*record.lock().await);
-        };
-        tokio::pin!(copying, keep_later);
-        let copied = match select(copying, keep_later).await {
-            Either::Left((copied, _)) => copied,
-            Either::Right(((), copying)) => copying.await,
+        let copied = {
+            let keep_later = async {
+                tokio::time::sleep(worth_keeping()).await;
+                keep(&*record.lock().await);
+            };
+            tokio::pin!(copying, keep_later);
+            match select(copying, keep_later).await {
+                Either::Left((copied, _)) => copied,
+                Either::Right(((), copying)) => copying.await,
+            }
         };
         let copied = copied.into_iter().collect::<Result<Vec<_>>>();
         let flushed = output.finish().await;
