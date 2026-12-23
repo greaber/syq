@@ -775,6 +775,8 @@ impl Planner<'_> {
                     break;
                 };
                 let request = self.representative_sources(groups);
+                #[cfg(debug_assertions)]
+                record_question("recheck", &request, asked.len());
                 asked.push_back((source.send_pending(request)?, groups));
             }
             let Some((reply, groups)) = asked.pop_front() else {
@@ -1013,13 +1015,6 @@ impl Planner<'_> {
         // link.
         let mut failure = None;
         loop {
-            while failure.is_none() && asked.len() < questions && links.peek().is_some() {
-                let (request, batch) = ask_about_links(&mut links);
-                match source.send_pending(request) {
-                    Ok(reply) => asked.push_back((reply, batch)),
-                    Err(error) => failure = Some(error),
-                }
-            }
             while failure.is_none() && in_flight.len() < unanswered && !prepared.is_empty() {
                 // The destination root is checked once, before the first
                 // link, as before the final directory metadata.
@@ -1040,6 +1035,15 @@ impl Planner<'_> {
                 );
                 match self.dst.send_pending(Request::Apply { ops }) {
                     Ok(reply) => in_flight.push_back((reply, batch)),
+                    Err(error) => failure = Some(error),
+                }
+            }
+            while failure.is_none() && asked.len() < questions && links.peek().is_some() {
+                let (request, batch) = ask_about_links(&mut links);
+                #[cfg(debug_assertions)]
+                record_question("sources", &request, asked.len());
+                match source.send_pending(request) {
+                    Ok(reply) => asked.push_back((reply, batch)),
                     Err(error) => failure = Some(error),
                 }
             }
@@ -1320,6 +1324,18 @@ impl Planner<'_> {
                 listing,
             );
         }
+    }
+}
+
+/// Tests count the names a request asks the source about, and the requests
+/// still unanswered when it is sent.
+#[cfg(debug_assertions)]
+fn record_question(what: &str, request: &Request, unanswered: usize) {
+    if let Request::StatMany { paths, .. } = request {
+        let _ = crate::fsops::record_test_event(
+            "SYQ_TEST_HARDLINK_EVENTS",
+            format_args!("{what} {} {unanswered}", paths.len()),
+        );
     }
 }
 
