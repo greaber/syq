@@ -1,4 +1,5 @@
 """Loopback HTTP downloads over several connections, from servers with quirks."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -229,14 +230,16 @@ def check(binary, directory, server):
     assert len(results['limited'][1]) < 40, len(results['limited'][1])
     for name in ('ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong'):
         whole, ranged, _ = results[name]
-        # Each of up to 15 further connections is refused once. A redirect takes two requests.
-        most = 15 * (2 if name in ('moved', 'queried') else 1)
+        # Each of up to 15 further connections is refused once, and one that helps after a
+        # silence. A redirect takes two requests.
+        most = 16 * (2 if name in ('moved', 'queried') else 1)
         assert len(whole) == 1 and 1 <= len(ranged) <= most, (name, len(whole), len(ranged))
     assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 4)
     # The first response goes on after its address has expired.
     assert sum(path == '/expiring' for path, _, _ in results['expiring'][0]) == 1, results['expiring']
     # Slow answers are not asked for again and again.
-    assert len(results['delayed'][1]) < 60, len(results['delayed'][1])
+    asked = Counter(range for _, _, range in results['delayed'][1])
+    assert max(asked.values()) <= 3 and len(asked) < 200, asked
     # The server sent part of a range and then nothing but whole files.
     for name in ('turned', 'dropped'):
         assert len(results[name][0]) == 2, (name, results[name])

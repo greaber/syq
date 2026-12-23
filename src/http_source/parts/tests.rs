@@ -553,6 +553,15 @@ fn connections_to_begin_with_have_to_pay() {
     assert_eq!(try_out(16, 32 * MIB), 16);
     assert_eq!(try_out(3, 6 * MIB), 3);
     assert_eq!(try_out(2, 4 * MIB), 2);
+    // It is not the link that holds this back.
+    let (mut plan, start) = plan(1 << 30, 8);
+    assert!(plan.go_on(&(0..1), start));
+    plan.arrived(FIRST, 0..256 * MIB, true, start + Duration::from_secs(1));
+    plan.joined(start + Duration::from_secs(1));
+    plan.follow_trial(start + Duration::from_secs(1));
+    plan.done = 256 * MIB;
+    plan.try_out(start + Duration::from_secs(2));
+    assert_eq!(plan.limit, 8);
     // Not all of them were at work all the time.
     assert_eq!(try_out(16, 10 * MIB), 16);
 }

@@ -82,6 +82,8 @@ const LONGEST: Duration = Duration::from_secs(60);
 /// to see its speed before others join it. For later ones that would only make
 /// a part that has just begun look slow.
 const FLUSH: Duration = Duration::from_millis(20);
+/// Bytes a second that show little about the link any more.
+const FAST: f64 = 200e6;
 /// The least time that shows what several connections reach together.
 const TRIED: Duration = Duration::from_millis(100);
 /// What can have arrived without being seen, since TLS holds back a record
@@ -548,7 +550,9 @@ impl Plan {
         // slower than it is. Where each connection is limited and the link has
         // room for all of them, this was 5 to 14 with 16 connections.
         let most = self.limit as f64 * 0.8;
-        if ratio < most.min(2.5) {
+        if together >= FAST {
+            // A processor can hold back each connection.
+        } else if ratio < most.min(2.5) {
             self.limit = 1;
         } else if ratio < most.min(4.5) {
             // Three may be right. If not, more can be tried again.
