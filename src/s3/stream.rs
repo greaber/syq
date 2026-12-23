@@ -420,9 +420,13 @@ async fn execute(
     if result.is_err() {
         cancelled.store(true, Relaxed);
         if let Some(id) = upload_id {
-            // Without a slot, for which it could wait behind other streams'
-            // requests that the service refuses.
-            let abort = super::cancel::abort_upload(client, &plan.options.bucket, &plan.key, &id);
+            let abort = async {
+                // It could wait long behind other streams' requests that the
+                // service refuses. Then it goes without a slot.
+                let slot = plan.session.window.requests.acquire();
+                let _slot = tokio::time::timeout(Duration::from_secs(2), slot).await;
+                super::cancel::abort_upload(client, &plan.options.bucket, &plan.key, &id).await
+            };
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(5), abort).await,
                 Ok(Ok(_))

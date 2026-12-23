@@ -15,12 +15,19 @@ fn options(upload: bool) -> Options {
 fn window(options: &Options, streams: usize) -> Arc<Window> {
     Arc::new(Window::new(options, streams, None, None))
 }
-/// How many parts a download asks for before any arrives.
+/// How many parts a stream asks for before any is done.
+fn count(share: &Share, may: impl Fn(usize) -> bool) -> usize {
+    let mut asked = Vec::new();
+    while may(asked.len()) {
+        asked.push(share.ask(async {}));
+    }
+    asked.len()
+}
 fn asked(share: &Share) -> usize {
-    (0..).find(|asked| !share.may_ask(*asked, 0, 0)).unwrap()
+    count(share, |asked| share.may_ask(asked, 0, 0))
 }
 fn read(share: &Share) -> usize {
-    (0..).find(|sending| !share.may_read(*sending)).unwrap()
+    count(share, |asked| share.may_read(asked))
 }
 
 #[test]
