@@ -789,6 +789,7 @@ impl<'a> Local<'a> {
             let existing = exists
                 .then(|| crate::rooted::metadata_at(nearest.as_raw_fd(), &target_name).ok())
                 .flatten();
+            // Whether to rename it, and which entry that replaces, if any.
             let replaces = match existing {
                 _ if source.dev != device => None,
                 None if exact && existence == Existence::Existing => None,
@@ -1175,7 +1176,7 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
         )
         .context("open the destination directory")?;
     }
-    let profile = crate::fsops::profile(&directory);
+    let profile = syq_rooted::fs_caps::profile(&directory);
     let mut renamer = Renamer {
         directory,
         no_replace: true,
@@ -1188,7 +1189,13 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
     let strict = plan.strict && plan.renames.iter().any(|rename| !rename.directory);
     let mut replaced = 0;
     for (index, rename) in plan.renames.iter().enumerate() {
-        let error = match renamer.rename(rename, index, strict) {
+        // A signal ends the move only once it has passed it on to a copy's
+        // processes, if some sources were copied first.
+        let renamed = match signals::received() {
+            Some(_) => Err(io::Error::other("interrupted")),
+            None => renamer.rename(rename, index, strict),
+        };
+        let error = match renamed {
             Ok(replaces) => {
                 replaced += usize::from(replaces);
                 show("renamed", rename, replaces);

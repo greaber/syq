@@ -1309,3 +1309,48 @@ fn mv_loses_nothing_when_a_destination_changes_before_the_rename() {
         }
     }
 }
+
+/// A signal during the renames that follow a partial copy stops them, and
+/// removes no source.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_stops_renaming_after_a_signal() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let t = Tmp::new();
+    write(&t.path("first"), b"first");
+    write(&t.path("second"), b"second");
+    write(&t.path("tree/a"), b"a");
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    let (ready, go) = (t.path("ready"), t.path("continue"));
+    let mut command = verb(&t, &["mv", "first", "second", "tree", "--into", "dest"]);
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut child = command
+        .env("SYQ_TEST_HOLD_MOVE_RENAME", "0")
+        .env("SYQ_TEST_MOVE_RENAME_READY_FILE", &ready)
+        .env("SYQ_TEST_MOVE_RENAME_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "rename");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    release_confinement_barrier(&go);
+    let output = child.wait_with_output().unwrap();
+
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{stderr}");
+    assert!(
+        stderr.contains("still where they were: second; "),
+        "{stderr}"
+    );
+    assert_eq!(read(&t.path("dest/first")), b"first");
+    assert_eq!(read(&t.path("second")), b"second");
+    assert_eq!(read(&t.path("tree/a")), b"a");
+    assert_eq!(read(&t.path("dest/tree/a")), b"a");
+}
