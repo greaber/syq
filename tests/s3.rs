@@ -3656,6 +3656,57 @@ fn s3_stale_recovery_record_leaves_another_file_at_its_partial_name() {
     assert_eq!(std::fs::read(&partial).unwrap(), b"someone else's");
 }
 
+/// A resumed download needs a record of its new partial. If that cannot be
+/// saved, it goes on, and should it fail as well, it leaves what the first one
+/// left.
+#[test]
+fn s3_resume_that_cannot_be_recorded_keeps_the_earlier_progress() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root writes to directories whatever their mode");
+        return;
+    }
+    // The whole file never matches its hash.
+    let server = Server::start("corrupt");
+    let temp = crate::test_support::tempdir().unwrap();
+    let left_behind = || {
+        let output = server.cp(
+            temp.path(),
+            &[
+                "--integrity-checking=transfer=blake3",
+                "--from",
+                "s3://bucket",
+                "data",
+                "--as",
+                "download",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        let names = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        (names, recovery_record(temp.path()).1)
+    };
+    let first = left_behind();
+    let partial = &first.0[0];
+    assert!(partial.ends_with(".partial"), "{first:?}");
+    assert_eq!(first.0, [partial.as_str(), "cache"]);
+    assert!(first.1["partial"].as_str().unwrap().ends_with(partial));
+    let cache = temp.path().join("cache/syq/s3");
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(left_behind));
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(second.unwrap(), first);
+    // So the next one still has both parts.
+    server.requests.store(0, Ordering::Relaxed);
+    let third = left_behind();
+    assert_ne!(third.0, first.0);
+    assert_eq!(third.1["parts"], first.1["parts"]);
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+}
+
 /// A recorded partial that cannot be read is reported and removed, and the
 /// object is downloaded again.
 #[test]

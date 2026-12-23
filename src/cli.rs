@@ -2688,17 +2688,12 @@ fn parse_descriptor_copy(
         bail!("descriptor copies require a local path, SSH host, or S3 bucket; receiving machines (@NAME) are not supported");
     }
     let s3_endpoint = endpoint.filter(|s| crate::s3::prefix::is_storage(s));
-    let mut s3 = crate::s3::Options::parse(
+    let s3 = crate::s3::Options::parse(
         parsed.s3,
         if as_fd.is_some() { s3_endpoint } else { None },
         if upload { s3_endpoint } else { None },
         matches,
     )?;
-    if let Some(options) = &mut s3 {
-        if options.automatic_concurrency {
-            options.concurrency = 4;
-        }
-    }
     let path = path.map(OsStringExt::into_vec);
     if path
         .as_ref()
