@@ -8,7 +8,7 @@ use aws_sdk_s3::{
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
@@ -75,8 +75,18 @@ impl Deleter<'_> {
         mut finished: impl FnMut(&T, std::result::Result<u64, Failure>),
     ) -> Result<()> {
         let mut tuning = crate::deletion::Control::new(self.concurrency);
-        let mut batches = items.chunks(if self.individual { 1 } else { 1000 });
         let unsupported = &AtomicBool::new(false);
+        // Items not sent yet. Those from batches that the endpoint refused
+        // wait in `refused`, one by one, and go first.
+        let mut rest = items;
+        let mut refused: VecDeque<&[T]> = VecDeque::new();
+        let size = || {
+            if self.individual || unsupported.load(Relaxed) {
+                1
+            } else {
+                1000
+            }
+        };
         let mut pending = FuturesUnordered::new();
         let mut failure = None;
         let mut interval = tokio::time::interval(crate::deletion::SAMPLE);
@@ -88,11 +98,18 @@ impl Deleter<'_> {
         let mut old_pending = 0usize;
         loop {
             while failure.is_none() && pending.len() < tuning.limit() {
-                let Some(batch) = batches.next() else { break };
+                if refused.is_empty() && rest.is_empty() {
+                    break;
+                }
                 if let Err(error) = check() {
                     failure = Some(error);
                     break;
                 }
+                let batch = refused.pop_front().unwrap_or_else(|| {
+                    let (batch, others) = rest.split_at(size().min(rest.len()));
+                    rest = others;
+                    batch
+                });
                 let targets: Vec<_> = batch.iter().map(&identify).collect();
                 let prepared = generation;
                 pending.push(async move {
@@ -115,9 +132,13 @@ impl Deleter<'_> {
                     if prepared != generation {
                         old_pending -= 1;
                     }
-                    for (item, outcome) in batch.iter().zip(outcomes) {
+                    for (one, outcome) in batch.chunks(1).zip(outcomes) {
+                        let Some(outcome) = outcome else {
+                            refused.push_back(one);
+                            continue;
+                        };
                         if outcome.is_ok() { completed += 1; }
-                        finished(item, outcome);
+                        finished(&one[0], outcome);
                     }
                     if old_pending > 0 {
                         completed = 0;
@@ -126,8 +147,9 @@ impl Deleter<'_> {
                 }
                 _ = interval.tick(), if self.concurrency.automatic && failure.is_none() => {
                     let before = tuning.limit();
+                    let waiting = refused.len() + rest.len().div_ceil(size());
                     let limit = tuning.observe(completed, sampled.elapsed(),
-                        old_pending == 0 && pending.len() >= before && batches.len() >= before);
+                        old_pending == 0 && pending.len() >= before && waiting >= before);
                     completed = 0;
                     sampled = tokio::time::Instant::now();
                     if limit != before {
@@ -140,29 +162,24 @@ impl Deleter<'_> {
         failure.map_or(Ok(()), Err)
     }
 
+    /// The outcome for each of `targets`, or `None` for those to delete one by
+    /// one, since the endpoint does not take batches.
     async fn batch(
         &self,
         targets: &[Target],
         check: &impl Fn() -> Result<()>,
         unsupported: &AtomicBool,
-    ) -> (Vec<Outcome>, Option<anyhow::Error>) {
-        let (mut outcomes, cancelled) = self.batch_once(targets, check, unsupported).await;
-        if cancelled.is_some() {
-            return (outcomes, cancelled);
-        }
+    ) -> (Vec<Option<Outcome>>, Option<anyhow::Error>) {
+        let mut outcomes = self.batch_once(targets, unsupported).await;
         // The SDK retries request-level failures. Errors carried inside an HTTP
         // success need their own bounded retries; never resend successful keys.
         for attempt in 2..=u64::from(self.retries) + 1 {
+            let failed = |outcome: &Option<Outcome>| outcome.as_ref()?.as_ref().err().cloned();
             let retry: Vec<_> = outcomes
                 .iter()
                 .enumerate()
-                .filter_map(|(i, outcome)| {
-                    outcome
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| error.bulk_retry)
-                        .then_some(i)
-                })
+                .filter_map(|(i, outcome)| Some((i, failed(outcome)?)))
+                .filter(|(_, error)| error.bulk_retry)
                 .collect();
             if retry.is_empty() {
                 break;
@@ -170,26 +187,20 @@ impl Deleter<'_> {
             if let Err(error) = check() {
                 return (outcomes, Some(error));
             }
-            let throttled = retry.iter().any(|&i| {
-                outcomes[i]
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.throttled)
-            });
+            let throttled = retry.iter().any(|(_, error)| error.throttled);
             tokio::time::sleep(super::retry::delay((attempt - 2) as u32, throttled)).await;
             if let Err(error) = check() {
                 return (outcomes, Some(error));
             }
-            let selected: Vec<_> = retry.iter().map(|&i| targets[i].clone()).collect();
-            let (retried, cancelled) = self.batch_once(&selected, check, unsupported).await;
-            for (index, result) in retry.into_iter().zip(retried) {
-                outcomes[index] = result.map(|_| attempt).map_err(|mut error| {
-                    error.attempts = attempt;
-                    error
+            let selected: Vec<_> = retry.iter().map(|(i, _)| targets[*i].clone()).collect();
+            let retried = self.batch_once(&selected, unsupported).await;
+            for ((index, _), result) in retry.into_iter().zip(retried) {
+                outcomes[index] = result.map(|result| {
+                    result.map(|_| attempt).map_err(|mut error| {
+                        error.attempts = attempt;
+                        error
+                    })
                 });
-            }
-            if cancelled.is_some() {
-                return (outcomes, cancelled);
             }
         }
         (outcomes, None)
@@ -198,30 +209,20 @@ impl Deleter<'_> {
     async fn batch_once(
         &self,
         targets: &[Target],
-        check: &impl Fn() -> Result<()>,
         unsupported: &AtomicBool,
-    ) -> (Vec<Outcome>, Option<anyhow::Error>) {
-        if self.individual {
-            return (vec![self.delete_one(&targets[0]).await], None);
-        }
-        if !unsupported.load(Relaxed) {
-            if let Some(results) = self.delete_many(targets).await {
-                return (results, None);
+    ) -> Vec<Option<Outcome>> {
+        if self.individual || unsupported.load(Relaxed) {
+            if let [target] = targets {
+                return vec![Some(self.delete_one(target).await)];
             }
-            if !unsupported.swap(true, Relaxed) {
-                crate::output::diagnostic!(
-                    "S3 DeleteObjects returned HTTP 501; deleting objects individually"
-                );
-            }
+        } else if let Some(results) = self.delete_many(targets).await {
+            return results.into_iter().map(Some).collect();
+        } else if !unsupported.swap(true, Relaxed) {
+            crate::output::diagnostic!(
+                "S3 DeleteObjects returned HTTP 501; deleting objects individually"
+            );
         }
-        let mut results = Vec::with_capacity(targets.len());
-        for target in targets {
-            if let Err(error) = check() {
-                return (results, Some(error));
-            }
-            results.push(self.delete_one(target).await);
-        }
-        (results, None)
+        vec![None; targets.len()]
     }
 
     async fn delete_one(&self, target: &Target) -> Outcome {

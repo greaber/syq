@@ -529,3 +529,79 @@ async fn only_http_501_falls_back_to_individual_versioned_deletes() {
         }
     }
 }
+
+/// Refuses batches, and takes 20 ms for each single deletion.
+#[derive(Clone, Debug)]
+struct OnlySingle(Delayed, Arc<AtomicUsize>);
+impl HttpConnector for OnlySingle {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        if request.method() != "POST" {
+            return self.0.call(request);
+        }
+        self.1.fetch_add(1, Relaxed);
+        HttpConnectorFuture::new(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok(HttpResponse::new(501.try_into().unwrap(), SdkBody::empty()))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_batches_are_deleted_one_by_one_as_many_at_a_time_as_the_limit_allows() {
+    let items: Vec<_> = (0..3500).collect();
+    for (automatic, cancel_after) in [(true, None), (false, None), (false, Some(200))] {
+        let (counts, batches) = (Arc::new(Counts::default()), Arc::new(AtomicUsize::new(0)));
+        let client = bulk_client(OnlySingle(Delayed(counts.clone(), None), batches.clone()));
+        let deleter = Deleter {
+            client: &client,
+            bucket: "bucket",
+            individual: false,
+            retries: 2,
+            concurrency: crate::deletion::Concurrency {
+                initial: 2,
+                maximum: if automatic { 64 } else { 2 },
+                automatic,
+                startup_doubling: true,
+            },
+        };
+        let mut finished = vec![0; items.len()];
+        let done = std::cell::Cell::new(0);
+        let started = tokio::time::Instant::now();
+        let result = deleter
+            .run(
+                &items,
+                identify,
+                || {
+                    anyhow::ensure!(cancel_after.is_none_or(|n| done.get() < n), "cancelled");
+                    Ok(())
+                },
+                |n, result| {
+                    assert!(result.is_ok(), "{result:?}");
+                    finished[*n] += 1;
+                    done.set(done.get() + 1);
+                },
+            )
+            .await;
+        // The batches that were under way when the first was refused.
+        assert_eq!(batches.load(Relaxed), 2);
+        let peak = counts.peak.load(Relaxed);
+        assert_eq!(counts.calls.load(Relaxed), done.get());
+        if let Some(n) = cancel_after {
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+            // Only what was already sent still finishes.
+            assert!((n..n + 2).contains(&done.get()), "{}", done.get());
+            assert!(finished.iter().all(|times| *times <= 1));
+            continue;
+        }
+        result.unwrap();
+        assert!(finished.iter().all(|times| *times == 1));
+        let rounds = started.elapsed().as_millis() / 20;
+        if automatic {
+            assert!((17..=64).contains(&peak), "{peak}");
+            assert!(rounds < 700, "{rounds}");
+        } else {
+            assert_eq!(peak, 2);
+            assert_eq!(rounds, 1750 + 1);
+        }
+    }
+}
