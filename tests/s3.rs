@@ -9027,6 +9027,8 @@ fn parallel_listing_failure_stops_copy_and_removal_before_mutation() {
                 "tree",
                 "--into",
                 "out",
+                // A download that deletes nothing begins before it is listed.
+                "--prune",
             ]);
         } else {
             process.args(["--on", "s3://bucket", "--srcs-in", "tree"]);
