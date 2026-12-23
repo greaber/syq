@@ -1206,7 +1206,6 @@ pub struct Preparation {
 
 pub use syq_proto::payload::SparseExtent;
 
-/// Validate sparse extents against their declared logical length `len`.
 const PAGE: u64 = 4096;
 
 /// Whether the gaps between and around `extents`, in a range of `len` bytes,
@@ -1245,6 +1244,7 @@ pub(crate) fn whole_page_extents(len: u64, extents: &[SparseExtent]) -> Vec<Spar
     pages
 }
 
+/// Validate sparse extents against their declared logical length `len`.
 pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {
     if u64::from(len) > MAX_READ_BYTES {
         return Err(io::Error::new(
