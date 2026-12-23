@@ -907,7 +907,8 @@ fn prepare_checked_endpoint(
         );
     }
 
-    if !socket_is_live(&socket) {
+    // In this order: where there was none, another command may be making one.
+    if socket.symlink_metadata().is_ok() && !socket_is_live(&socket) {
         remove_control_socket(&socket)?;
     }
     Ok(socket)
