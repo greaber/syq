@@ -852,10 +852,10 @@ fn a_step_back_tells_whether_the_path_is_full() {
     let expected = [200, 160, 160, 160, 128, 128, 128];
     assert_eq!(limits(200, &twice), expected);
     // Those still take twice as long. So the limit goes back to as many as take no longer
-    // than usual, and a quarter more. One is left at least.
+    // than usual, and a quarter more, but no further than by half at once.
     let queued = |times| (times, 4501.0);
     assert_eq!(limits(200, &[longer, longer, queued(2.0)]), [200, 160, 100]);
-    assert_eq!(limits(200, &[longer, longer, queued(999.0)]), [200, 160, 1]);
+    assert_eq!(limits(200, &[longer, longer, queued(9.0)]), [200, 160, 80]);
     // If they take less than the first ones did, those had waited. So others take longer.
     let less = [longer, longer, (0.8, 4501.0), usual, usual];
     assert_eq!(limits(200, &less), [200, 160, 160, 160, 128]);
@@ -864,7 +864,7 @@ fn a_step_back_tells_whether_the_path_is_full() {
     let (room, longer_still) = ((1.2, 4499.0), (1.4, 5000.0));
     let slower = [longer, longer, room, (1.3, 5000.0), longer_still];
     assert_eq!(limits(200, &slower)[2..], [250, 312, 312]);
-    assert_eq!(limits(1, &[longer, longer, (1.2, 0.0)]).len(), 3);
+    assert_eq!(limits(300, &slower[..3]), [300, 240, 375]);
     let mut later = vec![longer, longer, room];
     later.extend([longer_still; 4]);
     // The one after that is soon again if the path is full.
@@ -883,21 +883,22 @@ fn a_step_back_tells_whether_the_path_is_full() {
 /// If the path is full, requests cost more than they seemed to, of whatever kind.
 #[test]
 fn a_full_path_puts_the_costs_right() {
-    let (longer, full) = ((1.2, 5000.0), (1.2, 4501.0));
+    let longer = (1.2, 5000.0);
     // Later, only checks come.
-    let later = |limit| {
+    let fit = |limit, times| {
         let mut copy = Copy::new(limit, 4096);
-        for second in [longer, longer, full] {
+        for second in [longer, longer, (times, 4501.0)] {
             copy.after(&second);
         }
         let now = copy.now;
         (0..2000).for_each(|_| _ = copy.opening.sent(now, true));
         copy.opening.shown = 0.0;
-        copy.limit = 100;
+        copy.limit = 90;
         copy.goes_on(1.0)
     };
+    assert_eq!((fit(200, 1.2), fit(200, 2.0)), (160, 100));
     // They do not cost less if more were in flight than seemed to fit.
-    assert_eq!((later(200), later(300)), (160, 200));
+    assert_eq!(fit(300, 1.2), 200);
 }
 
 /// What was sent before the step back does not count, and neither does what others show.

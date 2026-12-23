@@ -320,8 +320,9 @@ impl Opening {
             self.back = None;
             if pace > (1.0 - VARIES) * back.pace {
                 // The path is full. So no more fit than take about as long as usual,
-                // whatever they seem to cost.
-                let after = limit * (MORE * first.0 / takes).min(1.0);
+                // whatever they seem to cost. A few may have taken longer by chance, so it
+                // is no less than half as many at once.
+                let after = limit * (MORE * first.0 / takes).clamp(0.5, 1.0);
                 let after = after.max(1.0).floor();
                 let times = (fit / after).max(1.0);
                 self.costs = Some((costs.0 * times, costs.1 * times));
