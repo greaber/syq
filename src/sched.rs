@@ -291,8 +291,7 @@ pub struct FileJobData {
     /// whole instead of comparing it again.
     pub compared: bool,
     /// Compare this file individually to resume an earlier partial or to
-    /// write an in-place edit too large for the grouped reply. Also used to
-    /// continue a snapshot miss without selecting another donor on retry.
+    /// write an in-place edit too large for the grouped reply.
     pub compare_per_file: bool,
     /// The existing destination must be replaced even if its contents
     /// match: the receiver will not change its metadata in place
