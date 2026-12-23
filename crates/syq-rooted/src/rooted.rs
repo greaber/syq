@@ -327,6 +327,13 @@ impl std::error::Error for LinkUnavailable {}
 /// An existing directory opened once as the authority boundary.
 pub struct Root {
     directory: File,
+    /// Directories on the way to a destination that was missing when this
+    /// root was opened, the shorter path first, and whether the last of them
+    /// must be new.
+    awaited: Vec<AwaitedDirectory>,
+    awaited_must_be_new: bool,
+    /// Held while one of them is created and opened.
+    awaiting: Mutex<()>,
     identity: RootIdentity,
     /// Different for each opened root, which `identity` is not: bind mounts
     /// of one directory share it, and can show different entries below.
@@ -362,6 +369,13 @@ pub struct Root {
     pub test_name_limit: std::sync::atomic::AtomicUsize,
     #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
     pub test_name_queries: std::sync::atomic::AtomicUsize,
+}
+
+/// A directory beneath a root that stays open from when it is created, so
+/// that its name can no longer lead anywhere else.
+struct AwaitedDirectory {
+    path: Vec<u8>,
+    directory: OnceLock<File>,
 }
 
 impl Root {
@@ -421,6 +435,9 @@ impl Root {
         static INSTANCES: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             directory,
+            awaited: Vec::new(),
+            awaited_must_be_new: false,
+            awaiting: Mutex::new(()),
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             #[cfg(target_os = "linux")]
             partial_name_limits: OnceLock::new(),
@@ -443,6 +460,73 @@ impl Root {
                 ino: metadata.ino(),
             },
         })
+    }
+
+    /// `from_directory` for a destination at `path` beneath it that does not
+    /// exist yet. Once the directory at `path` or the one that holds it is
+    /// created, it stays open, and everything in it is reached through it.
+    /// If it `must_be_new`, a directory that another program creates at
+    /// `path` is refused.
+    pub fn from_nearest_directory(
+        directory: File,
+        path: &RelativePath,
+        must_be_new: bool,
+    ) -> Result<Self> {
+        let mut root = Self::from_directory(directory)?;
+        let (parents, _) = path.leaf()?;
+        root.awaited = [parents, &path.bytes]
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .map(|path| AwaitedDirectory {
+                path: path.to_vec(),
+                directory: OnceLock::new(),
+            })
+            .collect();
+        root.awaited_must_be_new = must_be_new;
+        Ok(root)
+    }
+
+    /// The nearest directory above or at `path` that is open already, and
+    /// the path from there.
+    fn nearest<'p>(&self, path: &'p [u8]) -> (&File, &'p [u8]) {
+        for awaited in self.awaited.iter().rev() {
+            if let (Some(rest), Some(directory)) =
+                (beneath_or_at(path, &awaited.path), awaited.directory.get())
+            {
+                return (directory, rest);
+            }
+        }
+        (&self.directory, path)
+    }
+
+    /// The awaited directory at `path`, if it is open.
+    fn opened_at(&self, path: &RelativePath) -> Option<&File> {
+        let (directory, rest) = self.nearest(&path.bytes);
+        (rest.is_empty() && !path.is_empty()).then_some(directory)
+    }
+
+    /// Create and open each awaited directory above or at `path`. Says
+    /// whether the last of them was created just now.
+    fn open_awaited(&self, path: &[u8], mode_for: &mut dyn FnMut(&[u8]) -> u32) -> Result<bool> {
+        let mut created = false;
+        for (index, awaited) in self.awaited.iter().enumerate() {
+            if beneath_or_at(path, &awaited.path).is_none() || awaited.directory.get().is_some() {
+                continue;
+            }
+            let _turn = self.awaiting.lock().unwrap();
+            if awaited.directory.get().is_some() {
+                continue;
+            }
+            let (start, rest) = self.nearest(&awaited.path);
+            let directory;
+            (directory, created) = create_components(start, &awaited.path, rest, mode_for)?;
+            if !created && self.awaited_must_be_new && index + 1 == self.awaited.len() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                    .context("another program created the destination, which has to be new");
+            }
+            let _ = awaited.directory.set(directory);
+        }
+        Ok(created)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -867,7 +951,8 @@ impl Root {
     /// Open the root or a descendant directory without following any
     /// descendant symlink.
     pub fn open_directory(&self, path: &RelativePath) -> Result<File> {
-        open_directory_components(&self.directory, &path.bytes)
+        let (start, rest) = self.nearest(&path.bytes);
+        open_directory_components(start, rest)
             .with_context(|| format!("open confined directory {}", path.label()))
     }
 
@@ -945,6 +1030,11 @@ impl Root {
     }
 
     pub fn open_metadata(&self, path: &RelativePath) -> Result<File> {
+        if let Some(directory) = self.opened_at(path) {
+            return directory
+                .try_clone()
+                .context("duplicate confined directory metadata handle");
+        }
         if path.is_empty() {
             // The root is already selected and pinned. Reopening it through
             // "." requires search permission, including when this handle is
@@ -966,7 +1056,7 @@ impl Root {
         path: &RelativePath,
         held: &mut Option<HeldParent>,
     ) -> Result<File> {
-        if path.is_empty() {
+        if path.is_empty() || self.opened_at(path).is_some() {
             return self.open_metadata(path);
         }
         let (parents, leaf) = path.leaf()?;
@@ -987,11 +1077,17 @@ impl Root {
         #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
         self.check_test_name_limit(path)?;
         path.leaf()?;
+        if let Some(directory) = self.opened_at(path) {
+            return open_at(directory.as_raw_fd(), c".", flags, mode).map_err(Into::into);
+        }
         #[cfg(target_os = "linux")]
-        match open_components_openat2(&self.directory, &path.bytes, flags, mode) {
-            Ok(file) => return Ok(file),
-            Err(error) if expected_open_failure(&error) => return Err(error.into()),
-            Err(_) => {}
+        {
+            let (start, rest) = self.nearest(&path.bytes);
+            match open_components_openat2(start, rest, flags, mode) {
+                Ok(file) => return Ok(file),
+                Err(error) if expected_open_failure(&error) => return Err(error.into()),
+                Err(_) => {}
+            }
         }
         let parent = self.resolve_parent(path)?;
         open_at(parent.directory.as_raw_fd(), &parent.leaf, flags, mode).map_err(Into::into)
@@ -1613,6 +1709,19 @@ impl Root {
     /// Create exactly one directory. Parents must already exist and be real
     /// directories beneath this root.
     pub fn create_directory(&self, path: &RelativePath, mode: u32) -> Result<()> {
+        if self
+            .awaited
+            .iter()
+            .any(|awaited| awaited.path == path.bytes)
+        {
+            let created = self.open_awaited(&path.bytes, &mut |_| mode)?;
+            return if created {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                    .with_context(|| format!("create confined directory {}", path.label()))
+            };
+        }
         self.resolve_parent(path)?
             .create_directory(mode)
             .with_context(|| format!("create confined directory {}", path.label()))
@@ -1670,60 +1779,17 @@ impl Root {
         }
         #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
         self.check_test_name_limit(path)?;
-        if let Ok(directory) = open_directory_components_fast(&self.directory, parents) {
-            return Ok(ResolvedParent {
-                directory: DirectoryHandle::Owned(directory),
-                leaf: component_cstring(leaf),
-            });
-        }
-        let mut directory = self.directory.try_clone().context("duplicate root fd")?;
-        let mut end = 0;
-        for component in parents.split(|&b| b == b'/') {
-            end += component.len() + usize::from(end != 0);
-            match open_directory_at(&directory, component) {
-                Ok(child) => {
-                    directory = child;
-                    continue;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("resolve confined parent for {}", path.label()));
-                }
+        self.open_awaited(parents, mode_for)
+            .with_context(|| format!("create confined parent for {}", path.label()))?;
+        let (start, rest) = self.nearest(parents);
+        let directory = match open_directory_components_fast(start, rest) {
+            Ok(directory) => directory,
+            Err(_) => {
+                create_components(start, parents, rest, mode_for)
+                    .with_context(|| format!("resolve confined parent for {}", path.label()))?
+                    .0
             }
-            let mode = mode_for(&parents[..end]);
-            let component = component_cstring(component);
-            let mut created = false;
-            loop {
-                let result = unsafe {
-                    libc::mkdirat(
-                        directory.as_raw_fd(),
-                        component.as_ptr(),
-                        (mode & 0o777) as libc::mode_t,
-                    )
-                };
-                if result == 0 {
-                    created = true;
-                    break;
-                }
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error)
-                        .with_context(|| format!("create confined parent for {}", path.label()));
-                }
-                break;
-            }
-            let child = open_directory_at(&directory, component.as_bytes())
-                .with_context(|| format!("open created confined parent for {}", path.label()))?;
-            if created {
-                check_created_directory(&directory, &child)
-                    .with_context(|| format!("create confined parent for {}", path.label()))?;
-            }
-            directory = child;
-        }
+        };
         Ok(ResolvedParent {
             directory: DirectoryHandle::Owned(directory),
             leaf: component_cstring(leaf),
@@ -1733,6 +1799,9 @@ impl Root {
     pub fn metadata(&self, path: &RelativePath) -> Result<RootMetadata> {
         if path.is_empty() {
             return root_metadata_from_std(&self.directory.metadata()?);
+        }
+        if let Some(directory) = self.opened_at(path) {
+            return root_metadata_from_std(&directory.metadata()?);
         }
         let parent = self.resolve_parent(path)?;
         metadata_at(parent.directory.as_raw_fd(), &parent.leaf)
@@ -1781,19 +1850,21 @@ impl Root {
 
     /// The directory `path` is in.
     pub fn parent_directory(&self, path: &RelativePath) -> Result<File> {
-        let (parents, _) = path.leaf()?;
-        open_directory_components(&self.directory, parents)
-            .with_context(|| format!("resolve confined parent for {}", path.label()))
+        self.open_parent(path)
     }
 
     /// The permission bits a file created at `path` may have: its
     /// directory's default ACL's, when it has one, and otherwise those the
     /// umask leaves.
     pub fn creation_permissions(&self, path: &RelativePath) -> Result<u32> {
+        crate::inode_metadata::default_permissions(&self.open_parent(path)?)
+    }
+
+    fn open_parent(&self, path: &RelativePath) -> Result<File> {
         let (parents, _) = path.leaf()?;
-        let directory = open_directory_components(&self.directory, parents)
-            .with_context(|| format!("resolve confined parent for {}", path.label()))?;
-        crate::inode_metadata::default_permissions(&directory)
+        let (start, rest) = self.nearest(parents);
+        open_directory_components(start, rest)
+            .with_context(|| format!("resolve confined parent for {}", path.label()))
     }
 
     fn hold_parent<'a, 'p>(
@@ -1812,8 +1883,7 @@ impl Root {
             *held = Some(HeldParent {
                 root,
                 components: parents.to_vec(),
-                directory: open_directory_components(&self.directory, parents)
-                    .with_context(|| format!("resolve confined parent for {}", path.label()))?,
+                directory: self.open_parent(path)?,
                 permitted: None,
             });
         }
@@ -1821,7 +1891,7 @@ impl Root {
     }
 
     pub fn metadata_optional(&self, path: &RelativePath) -> Result<Option<RootMetadata>> {
-        if path.is_empty() {
+        if path.is_empty() || self.opened_at(path).is_some() {
             return self.metadata(path).map(Some);
         }
         let parent = self.resolve_parent(path)?;
@@ -3563,10 +3633,7 @@ impl Root {
         let directory = if parents.is_empty() {
             DirectoryHandle::Borrowed(&self.directory)
         } else {
-            DirectoryHandle::Owned(
-                open_directory_components(&self.directory, parents)
-                    .with_context(|| format!("resolve confined parent for {}", path.label()))?,
-            )
+            DirectoryHandle::Owned(self.open_parent(path)?)
         };
         Ok(ResolvedParent {
             directory,
@@ -4206,6 +4273,60 @@ fn open_directory_components(parent: &File, path: &[u8]) -> io::Result<File> {
     {
         open_directory_components_one_at_a_time(parent, path)
     }
+}
+
+/// The rest of `path` beneath `directory`, empty if they are the same.
+fn beneath_or_at<'p>(path: &'p [u8], directory: &[u8]) -> Option<&'p [u8]> {
+    match path.strip_prefix(directory)? {
+        [] => Some(&[]),
+        [b'/', rest @ ..] => Some(rest),
+        _ => None,
+    }
+}
+
+/// Open the directory `rest` beneath `start`, creating what is missing of
+/// it. `path`, which ends with `rest`, is how `mode_for` knows it. Says
+/// whether the last component was created here.
+fn create_components(
+    start: &File,
+    path: &[u8],
+    rest: &[u8],
+    mode_for: &mut dyn FnMut(&[u8]) -> u32,
+) -> Result<(File, bool)> {
+    let mut directory = start.try_clone().context("duplicate directory fd")?;
+    let mut end = path.len() - rest.len();
+    let mut created = false;
+    for component in rest.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
+        end += component.len() + usize::from(end != 0 && path[end - 1] != b'/');
+        created = false;
+        match open_directory_at(&directory, component) {
+            Ok(child) => {
+                directory = child;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("open a directory on the way"),
+        }
+        let mode = mode_for(&path[..end]);
+        let name = component_cstring(component);
+        match retry_zero(|| unsafe {
+            libc::mkdirat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                (mode & 0o777) as libc::mode_t,
+            )
+        }) {
+            Ok(()) => created = true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("create a directory on the way"),
+        }
+        let child = open_directory_at(&directory, component).context("open a new directory")?;
+        if created {
+            check_created_directory(&directory, &child)?;
+        }
+        directory = child;
+    }
+    Ok((directory, created))
 }
 
 fn open_directory_components_one_at_a_time(parent: &File, path: &[u8]) -> io::Result<File> {

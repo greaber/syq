@@ -3625,6 +3625,89 @@ fn a_created_directory_shows_the_owner_that_new_files_show() {
     check_created_directory(&parent, &new).unwrap();
 }
 
+/// Every way to reach what is in a destination that was missing goes through
+/// the directory that was created for it, whatever its name leads to by then.
+#[test]
+fn a_new_destination_stays_the_directory_that_was_created() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let at = |name: &str| directory.path().join(name);
+    let path = |name: &str| RelativePath::new(name.as_bytes()).unwrap();
+    let open = |new| {
+        let nearest = File::open(directory.path()).unwrap();
+        Root::from_nearest_directory(nearest, &path("a/new"), new).unwrap()
+    };
+    let root = open(true);
+    // Until it exists, it is looked for by its name.
+    assert!(root.metadata_optional(&path("a")).unwrap().is_none());
+    assert!(root.open_directory(&path("a/new")).is_err());
+    let mut made = Vec::new();
+    root.create_missing_parents_with(&path("a/new/sub/file"), &mut |parent| {
+        made.push(String::from_utf8(parent.to_vec()).unwrap());
+        0o755
+    })
+    .unwrap();
+    assert_eq!(made, ["a", "a/new", "a/new/sub"]);
+    fs::write(at("a/new/sub/kept"), b"kept").unwrap();
+
+    // Another tree takes the place of the first one, and of only its last
+    // directory.
+    fs::rename(at("a"), at("moved")).unwrap();
+    fs::create_dir_all(at("a/new/sub")).unwrap();
+    fs::write(at("a/new/sub/other"), b"other").unwrap();
+    let ours = fs::metadata(at("moved/new")).unwrap().ino();
+    assert_eq!(root.metadata(&path("a/new")).unwrap().ino, ours);
+    let found = root.metadata_optional(&path("a/new")).unwrap().unwrap();
+    assert_eq!(found.ino, ours);
+    for file in [
+        root.open_directory(&path("a/new")).unwrap(),
+        root.open_metadata(&path("a/new")).unwrap(),
+        root.open_directory_for_metadata(&path("a/new")).unwrap(),
+        root.parent_directory(&path("a/new/x")).unwrap(),
+    ] {
+        assert_eq!(file.metadata().unwrap().ino(), ours);
+    }
+    let names = root.read_directory(&path("a/new/sub")).unwrap();
+    assert_eq!(names, [b"kept".to_vec()]);
+    assert!(root.open_regular_read(&path("a/new/sub/other")).is_err());
+    root.open_regular_read(&path("a/new/sub/kept")).unwrap();
+    root.create_missing_parents(&path("a/new/deep/er/file"), 0o755)
+        .unwrap();
+    root.create_directory(&path("a/new/made"), 0o755).unwrap();
+    drop(root.create_file(&path("a/new/sub/file"), 0o644).unwrap());
+    let mut held = None;
+    root.open_metadata_held(&path("a/new/sub/file"), &mut held)
+        .unwrap();
+    root.rename(&path("a/new/sub/file"), &path("a/new/made/file"))
+        .unwrap();
+    root.unlink(&path("a/new/sub/kept")).unwrap();
+    assert!(at("moved/new/deep/er").is_dir() && at("moved/new/made/file").exists());
+    assert_eq!(fs::read_dir(at("a/new")).unwrap().count(), 1);
+    // A name that only starts like it is another one.
+    root.create_directory(&path("a/newer"), 0o755).unwrap();
+    assert!(at("moved/newer").is_dir());
+
+    // One that another program creates first is taken, unless it must be new.
+    for (new, name) in [(false, "one"), (true, "two")] {
+        let nearest = File::open(directory.path()).unwrap();
+        let root = Root::from_nearest_directory(nearest, &path(name), new).unwrap();
+        fs::create_dir(at(name)).unwrap();
+        let created = root.create_missing_parents(&path(&format!("{name}/file")), 0o755);
+        assert_eq!(created.is_err(), new, "{name}");
+        assert_eq!(root.opened_at(&path(name)).is_some(), !new);
+        let again = root.create_directory(&path(name), 0o755).unwrap_err();
+        assert!(again
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<io::Error>())
+            .any(|error| error.kind() == io::ErrorKind::AlreadyExists));
+    }
+    // It can be created by itself, and only once.
+    let nearest = File::open(directory.path()).unwrap();
+    let root = Root::from_nearest_directory(nearest, &path("three"), true).unwrap();
+    root.create_directory(&path("three"), 0o700).unwrap();
+    assert!(root.opened_at(&path("three")).is_some());
+    assert!(root.create_directory(&path("three"), 0o700).is_err());
+}
+
 /// A matched replacement whose target is gone or another file before the
 /// exchange changes nothing, and says so: its condition was not met.
 #[test]

@@ -222,11 +222,9 @@ impl FileSession {
                 PinnedPath::Missing(missing) => {
                     let (parent, components) = missing.into_parts();
                     let path = components.into_iter().collect::<Vec<_>>().join(&b'/');
-                    (
-                        Root::from_directory(parent)?,
-                        RelativePath::new(&path)?,
-                        None,
-                    )
+                    let path = RelativePath::new(&path)?;
+                    let root = Root::from_nearest_directory(parent, &path, false)?;
+                    (root, path, None)
                 }
                 _ => bail!("stream destination must be a regular file or an absent path"),
             };
