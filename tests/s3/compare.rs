@@ -190,6 +190,9 @@ pub(super) fn serve(
         return reply(socket, 200, &fields, b"target", false);
     }
     let Some(range) = headers.get("range") else {
+        if fault == "compare-bad-range" {
+            fields.push(("Content-Range".into(), "bytes 0-5/6".into()));
+        }
         return reply(socket, 200, &fields, &data(0, length), false);
     };
     let (a, b) = range
