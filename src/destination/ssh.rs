@@ -201,13 +201,13 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
     }
     command.args(request.ssh_arguments(&request.destination)?);
     // Native auth executes once: a failing command must never run again through a laptop.
-    if control.is_some() {
+    let login = foreground::Login {
+        joins: control.as_deref(),
         // A newly created native master also inherits redirected stderr. Do
         // not let it keep the caller's outer SSH connection or pipeline open.
-        foreground::run_cached(&mut command, || false)
-    } else {
-        foreground::run(&mut command, || false)
-    }
+        leaves_master: control.is_some(),
+    };
+    foreground::run_login(&mut command, login, || false)
 }
 
 /// A known_hosts lookup label is not a network endpoint. In particular,

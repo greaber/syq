@@ -63,6 +63,9 @@ struct State {
     made: Duration,
     /// Another command's login did not work, so this one makes its own.
     own_only: bool,
+    /// The `key` of this command's login that ended, if the next one like it
+    /// can stay.
+    ended: Option<String>,
 }
 
 impl KeptLogin {
@@ -96,6 +99,26 @@ impl KeptLogin {
         state.key = key;
         state.made = taken.as_ref().map_or_else(now, |login| login.made);
         taken.is_some()
+    }
+
+    /// This command makes a login for `key` that ends with what it is for.
+    pub(super) fn note(&self, key: Option<String>) {
+        let mut state = self.state();
+        state.ended = key;
+        state.key = None;
+    }
+
+    /// Whether the login for `key` that this command makes now is like the
+    /// one in `note`. Then it can stay.
+    pub(super) fn keep_if_noted(&self, key: impl FnOnce() -> Option<String>) -> bool {
+        let Some(ended) = self.state().ended.take() else {
+            return false;
+        };
+        let key = key().filter(|key| *key == ended);
+        let mut state = self.state();
+        state.made = now();
+        state.key = key;
+        state.key.is_some()
     }
 
     fn claim(&self, key: &str, socket: &Path) -> Option<Waiting> {
@@ -711,6 +734,27 @@ rekeylimit 0 0
 streamlocalbindmask 0177
 syslogfacility USER
 ";
+
+    #[test]
+    fn a_login_like_the_one_that_ended_can_stay() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let login = KeptLogin::new(directory.path());
+        let key = |key: &str| Some(key.to_owned());
+        assert!(!login.keep_if_noted(|| key("one")));
+        // Whatever this command had before is over.
+        assert!(!login.take(key("before"), &directory.path().join("socket")));
+        assert!(!login.options().is_empty());
+        login.note(key("one"));
+        assert!(login.options().is_empty());
+        assert!(!login.keep_if_noted(|| key("another")));
+        assert!(login.options().is_empty());
+        login.note(key("one"));
+        assert!(login.keep_if_noted(|| key("one")));
+        assert!(!login.options().is_empty());
+        login.note(None);
+        assert!(!login.keep_if_noted(|| None));
+        assert!(login.options().is_empty());
+    }
 
     /// Also whatever this system's ssh prints by default.
     #[test]

@@ -43,6 +43,7 @@ mod hardlinks;
 mod itemize;
 mod metadata_report;
 mod planner;
+mod previews;
 mod publication;
 mod small_compare;
 mod source_removal;
@@ -1333,6 +1334,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                     && !args.no_bootstrap,
                 restricted_grant,
                 ssh_multiplexer,
+                connections: Default::default(),
                 no_udp_option: (!args.no_udp)
                     .then(|| interface_option(args, "--no-udp", "--syq-no-udp")),
                 quiet: args.quiet,
