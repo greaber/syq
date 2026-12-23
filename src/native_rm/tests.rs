@@ -1924,7 +1924,10 @@ fn what_is_gone_before_its_turn_is_not_reported() {
         });
         process_task(&pool, directory);
         process_task(&pool, Task::Contents(contents));
-        assert!(queued.try_recv().is_err());
+        // If that took long, another was asked to join in.
+        for task in std::iter::from_fn(|| queued.try_recv().ok()) {
+            process_task(&pool, task);
+        }
         let outcomes = sent.try_iter().filter_map(Result::unwrap).flatten();
         let mut reported: Vec<_> = outcomes
             .map(|outcome| (outcome.path, outcome.disposition))
