@@ -4163,10 +4163,24 @@ impl Engine {
             let admitted = crate::fsops::SeedAccess::new(&file).admits(&donor);
             (old, admitted.then_some(donor))
         });
-        if let Some((old, None)) = &donor {
-            state.save(&record)?;
-            remove_partial(root, old)?;
-        }
+        // Once the record names the new partial, the earlier one can go. If the
+        // cache cannot be written, the record still names the earlier one, which
+        // then stays for a rerun until the file is published.
+        let mut earlier = None;
+        let mut replace = |record: &DownloadState, old: DownloadState| -> Result<()> {
+            if state.save(record)? {
+                return remove_partial(root, &old);
+            }
+            earlier = Some(old);
+            Ok(())
+        };
+        let donor = match donor {
+            Some((old, None)) => {
+                replace(&record, old)?;
+                None
+            }
+            donor => donor,
+        };
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
             let part_size = old.part_size;
@@ -4221,15 +4235,14 @@ impl Engine {
                 record.parts.insert(index, hash);
                 seeded.insert(index);
             }
-            state.save(&record)?;
-            remove_partial(root, &old)?;
+            replace(&record, old)?;
         }
         let cleanup = PartialCleanup::new(
             root,
             RelativePath::new(record.partial.as_bytes())?,
             (record.dev, record.ino),
         );
-        if state.has_record() {
+        if state.has_record() && earlier.is_none() {
             cleanup.disarm();
         }
         let range_algorithm = record.hash_algorithm;
@@ -4245,7 +4258,7 @@ impl Engine {
         let record = Arc::new(Mutex::new(record));
         // The partial file stays only with a record that names it.
         let keep = |record: &DownloadState| {
-            if state.is_put_off() && state.save(record).is_ok() && state.has_record() {
+            if state.is_put_off() && state.save(record).is_ok_and(|saved| saved) {
                 cleanup.disarm();
             }
         };
@@ -4254,7 +4267,7 @@ impl Engine {
         let abandon = |record: &DownloadState| {
             if !record.parts.is_empty() {
                 keep(record);
-            } else if remove_partial(root, record).is_ok() {
+            } else if remove_partial(root, record).is_ok() && earlier.is_none() {
                 let _ = state.clear();
             }
         };
@@ -4487,6 +4500,9 @@ impl Engine {
             return Err(error);
         }
         cleanup.disarm();
+        if let Some(old) = &earlier {
+            remove_partial(root, old)?;
+        }
         state.clear()?;
         Ok(downloaded(object.size))
     }
