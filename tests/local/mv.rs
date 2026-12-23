@@ -1113,6 +1113,13 @@ fn mv_keeps_both_sources_that_would_become_one_entry() {
             "$2" mv a/File b/file --into d && echo moved
             cat d/File b/file
         done
+        [ "$1" = native ] && exit
+        # A source on another mount is copied, with those after it. That copy
+        # must not write the second name onto the first either.
+        rm -rf d; mkdir d real bound; chattr +F d; mount --bind real bound
+        echo one >a/File; echo x >bound/x; echo two >b/file
+        "$2" mv a/File bound/x b/file --into d && echo moved
+        cat d/File bound/x b/file
     "#;
     let mut command = if native {
         let mut command = Command::new("sh");
@@ -1142,7 +1149,11 @@ fn mv_keeps_both_sources_that_would_become_one_entry() {
         eprintln!("skipped: no filesystem that ignores case: {output:?}");
         return;
     }
-    assert_eq!(stdout, "one\ntwo\nold\none\ntwo\n".repeat(2), "{output:?}");
+    let mut expected = "one\ntwo\nold\none\ntwo\n".repeat(2);
+    if !native {
+        expected.push_str("one\nx\ntwo\n");
+    }
+    assert_eq!(stdout, expected, "{output:?}");
 }
 
 /// A failure after some sources moved names those and the ones that did
@@ -1353,4 +1364,264 @@ fn mv_stops_renaming_after_a_signal() {
     assert_eq!(read(&t.path("second")), b"second");
     assert_eq!(read(&t.path("tree/a")), b"a");
     assert_eq!(read(&t.path("dest/tree/a")), b"a");
+}
+
+/// Sources that hold one another are copied, so that each arrives whole.
+#[test]
+fn mv_moves_a_source_and_what_it_holds_to_both_places() {
+    for existing in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        write(&t.path("s/a"), b"a");
+        fs::create_dir(t.path("dest")).unwrap();
+        if existing {
+            write(&t.path("dest/file"), b"old");
+            write(&t.path("dest/a"), b"old");
+        }
+        for args in [
+            &["mv", "tree", "tree/file", "--into", "dest"][..],
+            &["mv", "--src-dir", "s", "--srcs-in", "s", "--into", "dest"][..],
+        ] {
+            // The removal reports what it finds gone with the other source.
+            verb(&t, args).run().unwrap();
+        }
+        for (path, contents) in [
+            ("dest/tree/file", b"file" as &[u8]),
+            ("dest/file", b"file"),
+            ("dest/s/a", b"a"),
+            ("dest/a", b"a"),
+        ] {
+            assert_eq!(read(&t.path(path)), contents, "{path}");
+        }
+        assert!(!t.path("tree").exists() && !t.path("s/a").exists());
+    }
+}
+
+/// A special file replaces an existing file only when the options ask for
+/// special files, as a copy does.
+#[test]
+fn mv_keeps_a_file_that_a_named_pipe_would_replace() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("s")).unwrap();
+    let pipe = std::ffi::CString::new(t.path("s/status").into_os_string().into_vec()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    write(&t.path("dest/status"), b"kept");
+    let args = ["mv", "--srcs-in", "s", "--into", "dest"];
+    let output = verb(&t, &args).run().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(read(&t.path("dest/status")), b"kept");
+    assert!(t.path("s/status").exists());
+
+    let output = verb(&t, &[&args[..], &["--copy-metadata=specials"]].concat())
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert!(!t.path("s/status").exists());
+    assert!(!fs::metadata(t.path("dest/status")).unwrap().is_file());
+}
+
+/// `--srcs-in` with metadata options also sets the destination directory's
+/// metadata, which a copy of only some entries would not.
+#[test]
+fn mv_sets_the_destination_metadata_that_options_ask_for() {
+    for clash in ["tree", "file"] {
+        let t = Tmp::new();
+        write(&t.path("s/file"), b"file");
+        write(&t.path("s/tree/a"), b"a");
+        if clash == "tree" {
+            fs::create_dir_all(t.path("dest/tree")).unwrap();
+        } else {
+            write(&t.path("dest/file"), b"old");
+        }
+        fs::set_permissions(t.path("s"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(t.path("dest"), fs::Permissions::from_mode(0o755)).unwrap();
+        let output = verb(
+            &t,
+            &[
+                "mv",
+                "--srcs-in",
+                "s",
+                "--into",
+                "dest",
+                "--copy-metadata=permissions",
+            ],
+        )
+        .run()
+        .unwrap();
+        assert_output_ok(&output);
+        let mode = fs::metadata(t.path("dest")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{clash}");
+        assert_eq!(read(&t.path("dest/file")), b"file");
+    }
+}
+
+/// An existing file that already matches needs no rename: the source goes
+/// even where the destination directory denies one.
+#[test]
+fn mv_removes_a_source_that_a_read_only_directory_already_holds() {
+    let t = Tmp::new();
+    write(&t.path("file"), b"same");
+    write(&t.path("dest/file"), b"same");
+    fs::set_permissions(t.path("dest"), fs::Permissions::from_mode(0o555)).unwrap();
+    let output = verb(&t, &["mv", "file", "--into", "dest"]).run().unwrap();
+    fs::set_permissions(t.path("dest"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("dest/file")), b"same");
+    assert!(!t.path("file").exists());
+}
+
+/// A source on another mount of the filesystem cannot be renamed. It is
+/// copied, wherever it stands among the sources.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_copies_a_source_on_another_mount_and_renames_the_others() {
+    for (sources, options) in [
+        (&["first", "bound/file", "last"][..], &[][..]),
+        (&["bound/file", "tree", "last"][..], &[][..]),
+        (
+            &["first", "bound/file", "tree"][..],
+            &["--if-exists=error"][..],
+        ),
+    ] {
+        let t = Tmp::new();
+        for source in ["first", "real/file", "last", "tree/a"] {
+            write(&t.path(source), source.as_bytes());
+        }
+        fs::create_dir(t.path("bound")).unwrap();
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        if options.is_empty() {
+            write(&t.path("dest/first"), b"old");
+        }
+        let first = inode(&t.path("first"));
+        let args = [&["mv"], sources, &["--into", "dest"], options].concat();
+        let Some(output) = super::data_safety::syq_with_mounts(&t, &[("real", "bound")], &args)
+        else {
+            return;
+        };
+        assert_output_ok(&output);
+        for source in sources {
+            let name = Path::new(source).file_name().unwrap();
+            let there = t.path("dest").join(name);
+            match *source {
+                "tree" => assert_eq!(read(&there.join("a")), b"tree/a"),
+                "bound/file" => assert_eq!(read(&there), b"real/file"),
+                _ => assert_eq!(read(&there), source.as_bytes()),
+            }
+        }
+        if sources[0] == "first" {
+            assert_eq!(inode(&t.path("dest/first")), first);
+        }
+        assert!(!t.path("real/file").exists());
+    }
+}
+
+/// Where no-replace renames are refused, options that forbid replacing a
+/// file still allow a move whose first part is a merge, and `--as-new`
+/// keeps an empty directory that appears meanwhile.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_strict_options_where_no_replace_renames_are_refused() {
+    let t = Tmp::new();
+    write(&t.path("tree/new"), b"new");
+    write(&t.path("separate"), b"separate");
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    let output = verb(
+        &t,
+        &[
+            "mv",
+            "tree",
+            "separate",
+            "--into",
+            "dest",
+            "--if-exists=error",
+        ],
+    )
+    .env("SYQ_TEST_NO_RENAME_NOREPLACE", "1")
+    .run()
+    .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("dest/tree/new")), b"new");
+    assert_eq!(read(&t.path("dest/separate")), b"separate");
+    assert!(!t.path("tree").exists() && !t.path("separate").exists());
+
+    write(&t.path("source/a"), b"a");
+    let (ready, go) = (t.path("ready"), t.path("continue"));
+    let mut child = verb(&t, &["mv", "source", "--as-new", "target"])
+        .env("SYQ_TEST_NO_RENAME_NOREPLACE", "1")
+        .env("SYQ_TEST_HOLD_MOVE_RENAME", "0")
+        .env("SYQ_TEST_MOVE_RENAME_READY_FILE", &ready)
+        .env("SYQ_TEST_MOVE_RENAME_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "rename");
+    fs::create_dir(t.path("target")).unwrap();
+    let target = inode(&t.path("target"));
+    release_confinement_barrier(&go);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(inode(&t.path("target")), target);
+    assert!(listing(&t.path("target")).is_empty());
+    assert_eq!(read(&t.path("source/a")), b"a");
+}
+
+/// While a directory is merged, a waiting source is replaced, or the
+/// destination's symlink is turned elsewhere. Then nothing is renamed or
+/// removed, and a source added meanwhile stays.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_renames_nothing_that_changed_while_a_directory_was_merged() {
+    for change in ["replaced", "gone", "destination"] {
+        let t = Tmp::new();
+        write(&t.path("s/pending"), b"pending");
+        write(&t.path("s/tree/a"), b"a");
+        fs::create_dir_all(t.path("s/tree/later")).unwrap();
+        fs::create_dir_all(t.path("one/tree")).unwrap();
+        fs::create_dir_all(t.path("two/tree")).unwrap();
+        write(&t.path("one/added"), b"kept");
+        std::os::unix::fs::symlink("one", t.path("dest")).unwrap();
+        let (ready, go) = (t.path("ready"), t.path("continue"));
+        let mut child = verb(
+            &t,
+            &["mv", "--srcs-in", "s", "--into", "dest", "--follow-dst"],
+        )
+        .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "source scan of later");
+        write(&t.path("s/added"), b"added");
+        match change {
+            "destination" => {
+                fs::remove_file(t.path("dest")).unwrap();
+                std::os::unix::fs::symlink("two", t.path("dest")).unwrap();
+            }
+            _ => fs::rename(t.path("s/pending"), t.path("elsewhere")).unwrap(),
+        }
+        if change == "replaced" {
+            write(&t.path("s/pending/new"), b"new data");
+        }
+        release_confinement_barrier(&go);
+        let output = child.wait_with_output().unwrap();
+
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(1), "{change}: {stderr}");
+        assert!(
+            stderr.contains("sources copied before that have not been removed"),
+            "{change}: {stderr}"
+        );
+        assert_eq!(read(&t.path("s/added")), b"added", "{change}");
+        assert_eq!(read(&t.path("one/added")), b"kept", "{change}");
+        assert_eq!(read(&t.path("s/tree/a")), b"a", "{change}");
+        match change {
+            "replaced" => assert_eq!(read(&t.path("s/pending/new")), b"new data"),
+            "gone" => assert!(!t.path("s/pending").exists()),
+            _ => assert_eq!(read(&t.path("s/pending")), b"pending"),
+        }
+        assert!(!t.path("one/pending").exists() && !t.path("two/pending").exists());
+    }
 }

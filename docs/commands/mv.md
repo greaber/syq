@@ -26,8 +26,8 @@ syq mv --from s3://bucket --src-dir runs/42 --into results -nv
 
 Syq renames each source that is on the same local filesystem as the
 destination. A rename takes no time, needs no extra space, and keeps
-everything about the entry, including its inode. It replaces an existing
-file or symlink at the destination name. The replaced file's owner,
+everything about the entry, including its inode. A file or symlink replaces
+an existing file at the destination name. The replaced file's owner,
 permissions, and other attributes go with it, and the moved file keeps its
 own. `-v` and `--dry-run` show what is replaced.
 
@@ -38,13 +38,15 @@ Syq copies a source and then removes it when a rename can't do the job:
   directories are merged;
 - a file with its name exists, and you use `--if-exists=error`,
   `--if-exists=error-if-different`, or `--in-place=update`;
+- it is a special file, such as a named pipe, and its name exists;
 - you use `--as-new`, `--if-exists=error`, or
-  `--if-exists=error-if-different` to move files on NFS, Lustre, SSHFS, or
-  another filesystem whose renames can't promise to leave an existing file
-  alone.
+  `--if-exists=error-if-different` to move files on a filesystem that has no
+  rename that leaves existing files alone, such as NFS, Lustre, or SSHFS;
+- one source holds another, as in `syq mv tree tree/file --into dest`.
 
 If some sources need copying and others don't, syq copies first and renames
-the others once that copy has succeeded. If a rename fails after others
+the others once that copy has succeeded. With `--copy-metadata` or
+`--widen-dirs` it copies all of them instead. If a rename fails after others
 succeeded, syq says which sources moved and which are still in place.
 
 The copy works as `syq cp` would, and the removal as

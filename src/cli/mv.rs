@@ -101,6 +101,12 @@ impl Request {
         self.matches.get_one::<String>("from").map(String::as_str)
     }
 
+    /// Whether the options ask for metadata, which a copy sets and a rename
+    /// keeps as it is.
+    pub(crate) fn asks_for_metadata(&self) -> bool {
+        self.matches.value_source("copy_metadata") == Some(ValueSource::CommandLine)
+    }
+
     /// The arguments for the same move of `sources` alone.
     pub(crate) fn arguments_for(&self, sources: &[Location]) -> Vec<OsString> {
         let options: Vec<(&str, &str)> = self
