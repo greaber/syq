@@ -3,6 +3,7 @@
 use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 
 /// Try the exact planned range before scheduling any physical source reads.
 /// Both descriptors have already passed the local copy's identity checks.
@@ -26,11 +27,23 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 }
 
 /// Share the regions of `destination` that equal `source`, and return how
-/// many bytes it found shared or shared itself. The kernel alone decides what
-/// is equal. After a difference, the rest of that 16 MiB is left as it is.
+/// many bytes it found shared or shared itself. `length` is that of
+/// `destination`. The kernel alone decides what is equal. After a difference,
+/// the rest of that 16 MiB is left as it is.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
+    // OCFS2 shares whole clusters, of up to 1 MiB, even if the range that was
+    // compared ends inside one. So each range ends at a multiple of that, or
+    // where both files end.
+    const FIRST: u64 = 1 << 20;
     const MAX_RANGE: u64 = 16 << 20;
-    let length = length.min(source.metadata()?.len());
+    let donor = source.metadata()?;
+    let length = if donor.len() == length {
+        length
+    } else {
+        // OCFS2 gives the size of a cluster here, others that of a block.
+        let common = length.min(donor.len());
+        common - common % donor.blksize().max(1)
+    };
     if length == 0 {
         return Ok(0);
     }
@@ -43,7 +56,7 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     }
     let mut off = 0;
     let mut shared = 0;
-    let mut next = ADVICE_BYTES;
+    let mut next = FIRST;
     let mut looked = 0;
     while off < length {
         let end = length.min((off / MAX_RANGE + 1) * MAX_RANGE);
@@ -55,13 +68,12 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
             if share_extents(source, destination, off, end - off) {
                 shared += end - off;
                 off = end;
-                next = ADVICE_BYTES;
+                next = FIRST;
                 continue;
             }
         }
-        // What is read past a difference is wasted, so start small. A first
-        // range of less than this saves no time: it is one read either way,
-        // and each further call costs more than it can save.
+        // What is read past a difference is wasted, so start small. But each
+        // call also waits until its part of a new file is on disk.
         let n = next.min(end - off);
         read_ahead(source, off, n);
         read_ahead(destination, off, n);
@@ -71,7 +83,7 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
             next = (next * 4).min(MAX_RANGE);
         } else {
             off = end;
-            next = ADVICE_BYTES;
+            next = FIRST;
         }
     }
     Ok(shared)
@@ -282,61 +294,92 @@ mod tests {
         assert_eq!(original, [37]);
     }
 
+    /// The bytes that `dedupe` shared, or None where the filesystem cannot.
+    fn shared(result: std::io::Result<u64>) -> Option<u64> {
+        match result {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) => {
+                eprintln!("skipped: filesystem does not support FIDEDUPERANGE: {error}");
+                None
+            }
+            result => Some(result.unwrap()),
+        }
+    }
+
+    /// Bytes that do not compress. Btrfs does not give the exact place of
+    /// compressed data.
+    fn noise(size: usize) -> Vec<u8> {
+        let mut state = 1u64;
+        std::iter::repeat_with(|| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .take(size)
+        .collect()
+    }
+
+    fn holds(file: &File, expected: &[u8]) -> bool {
+        let mut held = vec![0; expected.len()];
+        file.read_exact_at(&mut held, 0).unwrap();
+        held == expected
+    }
+
     #[test]
     fn dedupe_shares_up_to_a_difference_and_from_the_next_range() {
-        const KIB: usize = 1 << 10;
         const MIB: usize = 1 << 20;
         let tree = crate::test_support::tempdir().unwrap();
         let (donor, target) = (create(&tree, "donor"), create(&tree, "target"));
-        let bytes: Vec<u8> = (0..49 * MIB).map(|i| (i ^ (i >> 9)) as u8).collect();
+        let bytes = noise(49 * MIB);
         let mut changed = bytes.clone();
         changed[MIB] ^= 1;
-        changed[20 * MIB] ^= 1;
+        changed[22 * MIB] ^= 1;
         donor.write_all_at(&bytes, 0).unwrap();
         target.write_all_at(&changed, 0).unwrap();
-        let shared = match dedupe(&donor, &target, bytes.len() as u64) {
-            Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) => {
-                eprintln!("skipped: filesystem does not support FIDEDUPERANGE: {error}");
-                return;
-            }
-            result => result.unwrap() as usize,
+        let Some(shared) = shared(dedupe(&donor, &target, bytes.len() as u64)) else {
+            return;
         };
-        // The differences are met after 128 + 512 KiB, and after that and
-        // 2 MiB. The rest of their 16 MiB is not compared.
-        assert_eq!(shared, 640 * KIB + (2 * MIB + 640 * KIB) + 17 * MIB);
-        for (file, expected) in [(&donor, &bytes), (&target, &changed)] {
-            let mut held = vec![0; expected.len()];
-            file.read_exact_at(&mut held, 0).unwrap();
-            assert!(&held == expected);
+        // The differences are met after 1 MiB, and after 1 + 4 MiB. The rest
+        // of their 16 MiB is not compared.
+        assert_eq!(shared as usize, (1 + 5 + 17) * MIB);
+        assert!(holds(&donor, &bytes));
+        assert!(holds(&target, &changed));
+    }
+
+    #[test]
+    fn dedupe_shares_only_whole_blocks_of_files_of_different_lengths() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let (short, long) = (create(&tree, "short"), create(&tree, "long"));
+        let block = short.metadata().unwrap().blksize();
+        let bytes = noise(3 * block as usize);
+        let start = &bytes[..2 * block as usize + 1];
+        short.write_all_at(start, 0).unwrap();
+        long.write_all_at(&bytes, 0).unwrap();
+        for (donor, target, length) in [(&long, &short, start.len()), (&short, &long, bytes.len())]
+        {
+            let Some(shared) = shared(dedupe(donor, target, length as u64)) else {
+                return;
+            };
+            assert_eq!(shared, 2 * block);
         }
+        assert!(holds(&short, start));
+        assert!(holds(&long, &bytes));
     }
 
     #[test]
     fn clones_share_their_extents_until_one_is_written() {
         let tree = crate::test_support::tempdir().unwrap();
         let (donor, target) = (create(&tree, "donor"), create(&tree, "target"));
-        let size = 256 << 10;
-        // Btrfs does not give the exact place of compressed data.
-        let mut state = 1u64;
-        let bytes: Vec<u8> = std::iter::repeat_with(|| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (state >> 56) as u8
-        })
-        .take(size as usize)
-        .collect();
+        let size = 2 << 20;
+        let bytes = noise(size as usize);
         donor.write_all_at(&bytes, 0).unwrap();
         if !try_clone(&donor, &target, size) {
             eprintln!("skipped: filesystem cannot clone");
             return;
         }
         // ZFS clones files but does not support FIDEDUPERANGE.
-        match dedupe(&donor, &target, size) {
-            Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) => {
-                eprintln!("skipped: filesystem does not support FIDEDUPERANGE: {error}");
-                return;
-            }
-            result => assert_eq!(result.unwrap(), size),
-        }
+        let Some(whole) = shared(dedupe(&donor, &target, size)) else {
+            return;
+        };
+        assert_eq!(whole, size);
         donor.sync_all().unwrap();
         assert!(share_extents(&donor, &target, 0, size));
         target.write_all_at(&[!bytes[8]], 8).unwrap();
