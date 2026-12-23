@@ -5,6 +5,7 @@ Usage: mv-fixture.py SYQ CASE. Needs no credentials, packages or remote
 services. The bucket keeps whole objects in memory and answers the requests
 these commands make; scripts/test-s3.py covers a real S3 server.
 """
+import collections
 import hashlib
 import http.server
 import os
@@ -30,6 +31,8 @@ META = {}
 UPLOADS = {}
 # A key whose first download adds another object: (key, data).
 ON_GET = {}
+# How often each key's metadata was asked for.
+HEADS = collections.Counter()
 LOCK = threading.Lock()
 
 
@@ -60,6 +63,7 @@ class Handler(fake_s3.Handler):
     def do_HEAD(self):
         key, _ = self.target()
         with LOCK:
+            HEADS[key] += 1
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
         if data is None:
@@ -262,6 +266,16 @@ def mv_case(s3):
     assert not Path(TEMP, 'grown', 'growing', 'added').exists()
     assert b'kept 1 entry added to the sources during the copy' in result.stderr, result.stderr
     assert b'growing/added' in result.stderr, result.stderr
+    # A named key is asked for once by the removal and once by the copy. What
+    # was created beneath it since was not selected, and stays.
+    HEADS.clear()
+    names = [f'named/{i}' for i in range(40)]
+    OBJECTS.update({name: name.encode() for name in names})
+    ON_GET['named/0'] = ('named/0/beneath', b'beneath')
+    run(['mv', '--from', 's3://bucket', *s3, '--src-non-dirs', *names, '--into', 'named'])
+    assert all(Path(TEMP, name).read_bytes() == name.encode() for name in names)
+    assert [key for key in OBJECTS if key.startswith('named/')] == ['named/0/beneath'], OBJECTS.keys()
+    assert HEADS == {name: 2 for name in names}, HEADS
     # A named S3 source must say whether it is a prefix, and overlapping keys
     # in one bucket are refused, before anything is copied.
     OBJECTS['keep/x'] = b'x'

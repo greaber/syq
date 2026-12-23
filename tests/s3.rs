@@ -1358,6 +1358,21 @@ fn serve(
         }
         return;
     }
+    if fault == "remove-late-refusal" {
+        // The first key's answer comes last. No other request may follow.
+        assert_eq!(method, "HEAD");
+        if first.contains("/bucket/k00 ") {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while requests.load(Ordering::SeqCst) < 32 && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            thread::sleep(Duration::from_millis(200));
+            reply(&mut socket, 403, &[], b"", true);
+        } else {
+            reply(&mut socket, 503, &[], b"", true);
+        }
+        return;
+    }
     if fault == "remove-head-throttle" {
         assert_eq!(method, "HEAD");
         if requests.load(Ordering::Relaxed) == 1 {
@@ -5568,6 +5583,30 @@ fn s3_remove_retries_bodyless_head_throttling_without_decoding_copy_metadata() {
         .unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+}
+
+/// Keys are looked up side by side, and one that fails late is still the
+/// error if it comes first on the command line, even once so many others
+/// have failed that a copy would stop.
+#[test]
+fn s3_remove_reports_the_first_selector_that_fails_and_deletes_nothing() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("remove-late-refusal");
+    let output = server
+        .command_for(temp.path(), "rm")
+        .args(["--s3-endpoint", &server.address, "--s3-retries", "0"])
+        .args(["--on", "s3://bucket", "--results", "results.ndjson"])
+        .args((0..40).map(|i| format!("k{i:02}")))
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert!(text.contains("resolve S3 removal key"), "{text}");
+    assert!(text.contains("403") && !text.contains("503"), "{text}");
+    assert!(server.requests.load(Ordering::SeqCst) >= 32);
+    let records = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
+    assert!(!records.contains("selection_result"), "{records}");
+    assert!(!records.contains("removal_result"), "{records}");
 }
 
 #[test]

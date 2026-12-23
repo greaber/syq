@@ -1,5 +1,5 @@
 //! Explicit S3 removal. Resolve every selector before issuing any DELETE.
-use super::{client, delete, local};
+use super::{client, delete, local, tuning};
 use crate::{
     cli::{Args, Location, SourceSelection},
     progress::Progress,
@@ -13,8 +13,9 @@ use aws_smithy_runtime_api::{
     http::NonUtf8HeaderHandling,
 };
 use aws_smithy_types::config_bag::ConfigBag;
+use futures_util::{stream, StreamExt};
 use std::collections::HashSet;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{atomic::Ordering::Relaxed, Arc};
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct RemoveFlags {
@@ -72,25 +73,31 @@ impl Entry {
     }
 }
 
-async fn versions(client: &Client, bucket: &str, prefix: &str, exact: bool) -> Result<Vec<Entry>> {
+async fn versions(
+    client: &Client,
+    requests: &Arc<tuning::Budget>,
+    bucket: &str,
+    prefix: &str,
+    exact: bool,
+) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut key_marker = None;
     let mut version_marker = None;
     let mut seen = HashSet::new();
     loop {
-        let output = client
+        let page = client
             .list_object_versions()
             .bucket(bucket)
             .prefix(prefix)
             .set_delimiter(exact.then(|| "/".to_owned()))
             .set_key_marker(key_marker)
             .set_version_id_marker(version_marker)
-            .send()
-            .await
-            .map_err(|e| {
-                let message = client::failure("list S3 versions", &e);
-                anyhow::Error::new(e.into_service_error()).context(message)
-            })?;
+            .send();
+        let slot = requests.acquire().await;
+        let output = slot.run(page).await.map_err(|e| {
+            let message = client::failure("list S3 versions", &e);
+            anyhow::Error::new(e.into_service_error()).context(message)
+        })?;
         let mut past_exact = false;
         for (key, version, marker) in output
             .versions()
@@ -226,33 +233,72 @@ pub(super) fn selector_key(base: &str, location: &Location, exact_version: bool)
     Ok(key)
 }
 
-async fn plan(
-    args: &Args,
-    client: &Client,
-    endpoint: Option<&str>,
-    progress: &Progress,
-    summary: &mut RmResultRecord,
-) -> Result<Vec<Entry>> {
-    let bucket = &args.storage.options.as_ref().unwrap().bucket;
-    let base = local::key_path(
-        args.native
-            .rm_root
-            .as_deref()
-            .or(args.native.rm_cwd.as_deref())
-            .unwrap_or(b"."),
-    )?;
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    for (index, location) in args.native.locations.iter().enumerate() {
+/// Looks up what the selectors select, within one limit on the requests in
+/// flight.
+struct Lookup<'a> {
+    args: &'a Args,
+    client: &'a Client,
+    endpoint: Option<&'a str>,
+    /// The bucket key that selectors are relative to.
+    base: String,
+    requests: Arc<tuning::Budget>,
+    /// What the selectors of a move selected before its copy.
+    listed: Option<&'a HashSet<String>>,
+}
+
+/// What one selector selects.
+struct Resolved {
+    exists: bool,
+    kind: &'static str,
+    entries: Vec<Entry>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(
+        args: &'a Args,
+        client: &'a Client,
+        endpoint: Option<&'a str>,
+        listed: Option<&'a HashSet<String>>,
+    ) -> Result<Self> {
+        let base = local::key_path(
+            args.native
+                .rm_root
+                .as_deref()
+                .or(args.native.rm_cwd.as_deref())
+                .unwrap_or(b"."),
+        )?;
+        let limit = crate::deletion::Concurrency::s3(args);
+        let requests = tuning::Budget::new(
+            (!limit.automatic).then_some(limit.maximum),
+            Some(limit.maximum),
+        )
+        .retries(args.storage.options.as_ref().unwrap().retries);
+        // Each request in flight has a connection of its own.
+        let descriptors = tuning::small_object_capacity(1).unwrap_or(1);
+        requests.configure(tuning::INITIAL_REQUESTS, descriptors, false);
+        Ok(Self {
+            args,
+            client,
+            endpoint,
+            base,
+            requests: Arc::new(requests),
+            listed,
+        })
+    }
+
+    async fn resolve(&self, location: &Location) -> Result<Resolved> {
+        let Self { args, client, .. } = *self;
+        let options = args.storage.options.as_ref().unwrap();
+        let bucket = &options.bucket;
         let exact_version = args.storage.remove.s3_version_id.as_deref();
-        let key = selector_key(&base, location, exact_version.is_some())?;
+        let key = selector_key(&self.base, location, exact_version.is_some())?;
         let directory = matches!(
             location.selection,
             SourceSelection::Directory | SourceSelection::Contents
         );
         let use_versions = args.storage.remove.s3_all_versions || exact_version.is_some();
         let mut listed = if use_versions && !key.is_empty() && !directory {
-            versions(client, bucket, &key, true).await?
+            versions(client, &self.requests, bucket, &key, true).await?
         } else {
             Vec::new()
         };
@@ -266,18 +312,24 @@ async fn plan(
                 listed.iter().any(|e| {
                     e.key == key && exact_version.is_none_or(|id| e.version.as_deref() == Some(id))
                 })
+            } else if self.listed.is_some_and(|listed| listed.contains(&key)) {
+                // The object existed before the move's copy, so it is what
+                // the selector names, whatever its key is a prefix of now.
+                true
             } else {
-                present(client, bucket, &key).await?
+                let slot = self.requests.acquire().await;
+                slot.run(present(client, bucket, &key)).await?
             };
         if use_versions && exact_version.is_none() && !exact {
-            listed.extend(versions(client, bucket, &prefix, false).await?);
+            listed.extend(versions(client, &self.requests, bucket, &prefix, false).await?);
         }
-        let is_tree = directory;
         if !directory && !exact && exact_version.is_none() {
             let has_children = if use_versions {
                 listed.iter().any(|e| e.key.starts_with(&prefix))
             } else {
-                client::prefix_exists(client, bucket, &prefix).await?
+                let slot = self.requests.acquire().await;
+                slot.run(client::prefix_exists(client, bucket, &prefix))
+                    .await?
             };
             anyhow::ensure!(
                 !has_children,
@@ -285,14 +337,18 @@ async fn plan(
             );
         }
         let exists;
-        if is_tree {
+        if directory {
             if !use_versions {
-                listed = client::list(
+                listed = client::list_limited(
                     client,
-                    endpoint,
+                    self.endpoint,
                     bucket,
                     &prefix,
-                    args.storage.options.as_ref().unwrap().concurrency,
+                    options.concurrency.min(self.requests.capacity()),
+                    client::ListOptions {
+                        requests: Some(&self.requests),
+                        ..Default::default()
+                    },
                 )
                 .await?
                 .into_objects()
@@ -329,6 +385,38 @@ async fn plan(
                 });
             }
         }
+        Ok(Resolved {
+            exists,
+            kind: if directory || key.ends_with('/') {
+                "dir"
+            } else {
+                "file"
+            },
+            entries: listed,
+        })
+    }
+}
+
+/// Everything the selectors select. They are looked up side by side, but
+/// recorded in command-line order, up to the first that fails.
+async fn plan(
+    lookup: &Lookup<'_>,
+    progress: &Progress,
+    summary: &mut RmResultRecord,
+) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let locations = &lookup.args.native.locations;
+    let resolved = stream::iter(locations)
+        .map(|location| lookup.resolve(location))
+        .buffered(lookup.requests.capacity());
+    let mut resolved = std::pin::pin!(resolved.enumerate());
+    while let Some((index, resolved)) = resolved.next().await {
+        let Resolved {
+            exists,
+            kind,
+            entries: selected,
+        } = resolved?;
         if exists {
             summary.selectors_resolved += 1;
         } else {
@@ -337,16 +425,12 @@ async fn plan(
         if let Some(writer) = progress.results_writer() {
             writer.emit_selection_result(&SelectionResultRecord {
                 selector: index as u64,
-                path: &location.path,
+                path: &locations[index].path,
                 status: if exists { "resolved" } else { "missing" },
-                kind: exists.then_some(if is_tree || key.ends_with('/') {
-                    "dir"
-                } else {
-                    "file"
-                }),
+                kind: exists.then_some(kind),
             });
         }
-        for mut entry in listed {
+        for mut entry in selected {
             if seen.insert((entry.key.clone(), entry.version.clone())) {
                 entry.selector = index as u64;
                 entries.push(entry);
@@ -437,12 +521,17 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
         .build()?;
     let keys = runtime.block_on(async {
         let mut options = args.storage.options.clone().unwrap();
-        let control = std::sync::Arc::<super::tuning::ControlSamples>::default();
-        let uploads = std::sync::Arc::new(super::cancel::Cancellation::default());
+        let control = Arc::<super::tuning::ControlSamples>::default();
+        let uploads = Arc::new(super::cancel::Cancellation::default());
         let authorization = super::authorization::connect(args, &options).await?;
-        let (client, _, _) =
-            client::connect_authorized(&mut options, control, uploads, authorization.clone(), None)
-                .await?;
+        let (client, _, _) = client::connect_authorized(
+            &mut options,
+            control,
+            uploads,
+            authorization.clone(),
+            Some(Default::default()),
+        )
+        .await?;
         let progress = Progress::new(false, false, args.output.width);
         let mut summary = RmResultRecord {
             status: crate::results::Status::Success,
@@ -458,14 +547,8 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
             errors: 0,
             elapsed_ms: 0,
         };
-        let entries = plan(
-            args,
-            &client,
-            options.endpoint.as_deref(),
-            &progress,
-            &mut summary,
-        )
-        .await?;
+        let lookup = Lookup::new(args, &client, options.endpoint.as_deref(), None)?;
+        let entries = plan(&lookup, &progress, &mut summary).await?;
         if let Some(authorization) = &authorization {
             authorization.finish().await?;
         }
@@ -510,7 +593,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
         args.progress,
         args.output.width,
     );
-    std::sync::Arc::get_mut(&mut progress).unwrap().rm = true;
+    Arc::get_mut(&mut progress).unwrap().rm = true;
     if let Some(writer) = writer {
         progress.set_results(writer);
     }
@@ -536,24 +619,20 @@ pub(super) fn run(args: Args) -> Result<i32> {
     let result = runtime.block_on(async {
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let deleting = std::cell::Cell::new(false);
-        let outage = std::sync::Arc::new(super::outage::Outage::default());
+        let planned = tokio::sync::Notify::new();
+        let outage = Arc::new(super::outage::Outage::default());
         let work = async {
             let mut options = args.storage.options.clone().unwrap();
-            let control = std::sync::Arc::<super::tuning::ControlSamples>::default();
-            let uploads = std::sync::Arc::new(super::cancel::Cancellation::default());
+            let control = Arc::<super::tuning::ControlSamples>::default();
+            let uploads = Arc::new(super::cancel::Cancellation::default());
             let authorization = super::authorization::connect(&args, &options).await?;
             let (client, note, _) = client::connect_authorized(&mut options, control.clone(), uploads, authorization.clone(), Some(outage.clone())).await?;
             if let Some(note) = note.filter(|_| args.verbose > 0 && !args.quiet) {
                 progress.println(&note);
             }
-            let mut entries = plan(
-                &args,
-                &client,
-                options.endpoint.as_deref(),
-                &progress,
-                &mut summary,
-            )
-            .await?;
+            let endpoint = options.endpoint.as_deref();
+            let lookup = Lookup::new(&args, &client, endpoint, listed.as_ref())?;
+            let mut entries = plan(&lookup, &progress, &mut summary).await?;
             if let Some(listed) = &listed {
                 let (remove, new) = split_listed(entries, listed);
                 entries = remove;
@@ -608,6 +687,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 // Once deletion starts, drain requests already sent so their
                 // outcomes are recorded before exiting.
                 deleting.set(true);
+                planned.notify_one();
                 let split = entries.partition_point(|e| !e.marker);
                 let (data, markers) = entries.split_at(split);
                 deleter
@@ -661,7 +741,12 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 }
                 bail!("S3 removal terminated");
             },
-            _ = outage.stopped() => {
+            // The first selector that cannot be looked up ends planning, with
+            // an error of its own.
+            _ = async {
+                planned.notified().await;
+                outage.stopped().await;
+            } => {
                 cancelled.store(true, Relaxed);
                 if deleting.get() {
                     let _ = work.await;
