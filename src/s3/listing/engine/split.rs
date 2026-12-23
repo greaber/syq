@@ -519,7 +519,7 @@ impl Expected {
     /// Whether these directories hold at least half of `keys`.
     pub fn hold(&self, keys: &[String]) -> bool {
         let known = |key: &&String| self.children.iter().any(|child| key.starts_with(child));
-        keys.iter().filter(known).count() * 2 >= keys.len()
+        !keys.is_empty() && keys.iter().filter(known).count() * 2 >= keys.len()
     }
     /// The same places under another prefix.
     pub fn moved(&self, prefix: &str) -> Self {
@@ -649,17 +649,18 @@ pub(in crate::s3) fn goes_ahead(store: &impl Store, concurrency: usize) -> bool 
 /// in fewer rounds than an ordinary listing, but with more requests: ask what
 /// is in it beside its first page, and then for each directory's first page.
 /// Where that is of no use, emits nothing and returns the first page, for an
-/// ordinary listing to go on from.
+/// ordinary listing to go on from. Starts with no more than `width` requests at
+/// once, and goes on with `concurrency`.
 pub(in crate::s3) async fn list_ahead(
     store: &impl Store,
     prefix: &str,
-    concurrency: usize,
+    (width, concurrency): (usize, usize),
     told: impl Fn(Expected),
     emit: &mut impl FnMut(Entry) -> Result<()>,
 ) -> Result<Option<Page>> {
     use futures_util::future::{select, Either};
     use std::pin::pin;
-    let most = concurrency.min(LISTINGS).saturating_sub(2);
+    let most = width.min(LISTINGS).saturating_sub(2);
     let store = &Decided(store);
     let apart = async {
         let level = probe(store, prefix).await?;

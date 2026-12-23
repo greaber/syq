@@ -1619,8 +1619,8 @@ pub(super) struct ListOptions<'a> {
     /// Whether the prefix probably holds several directories, as when an
     /// earlier copy made one here.
     pub again: bool,
-    /// Whether another listing goes on at the same time. Then one that knows
-    /// where to look at once sends half as many requests.
+    /// Whether another listing goes on at the same time. Then one that looks in
+    /// several places at once starts with half as many requests.
     pub beside: bool,
     /// Whether a page has to say whether it is the last, because the copy goes
     /// by what the listing leaves out.
@@ -1790,7 +1790,7 @@ pub(super) async fn list_limited(
             };
             let noted = plan.is_some();
             let listed = match plan.take() {
-                Some(plan) => engine::split::list_expected(&store, plan, width, &mut emit)
+                Some(plan) => engine::split::list_expected(&store, plan, concurrency, &mut emit)
                     .await
                     .map(|()| None),
                 None => {
@@ -1800,7 +1800,8 @@ pub(super) async fn list_limited(
                             seen.expect(place);
                         }
                     };
-                    engine::split::list_ahead(&store, prefix, width, told, &mut emit).await
+                    engine::split::list_ahead(&store, prefix, (width, concurrency), told, &mut emit)
+                        .await
                 }
             };
             match listed {
@@ -1823,10 +1824,10 @@ pub(super) async fn list_limited(
                 Err(_) => {
                     fallback = store.discovery_denied.load(Relaxed);
                     places = None;
+                    forget();
                     if let Some(seen) = seen {
                         seen.found(prefix, None);
                     }
-                    forget();
                 }
             }
             objects = ListingObjects::new(retain_times);

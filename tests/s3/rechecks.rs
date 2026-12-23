@@ -1739,9 +1739,7 @@ fn a_few_objects_in_directories_take_a_page_of_each_side() {
     }
     store.upload(&[]);
     store.wait(10);
-    let from = ["--srcs-in", "backup/tree"];
-    let markers = ["--s3-directory-markers", "none"];
-    let copy = || store.between(&[&from[..], &markers].concat());
+    let copy = || store.between(&["--srcs-in", "backup/tree"]);
     copy();
     let again = [copy(), copy()];
     for counts in &again {

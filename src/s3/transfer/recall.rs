@@ -574,6 +574,8 @@ impl Engine {
             let shown = seen.shown();
             if shown > 4 * sources.shown() + FAR_MORE {
                 seen.forget_unknown();
+                // The next copy looks at a few keys first.
+                seen.found(&self.copies_prefix()?, None);
                 break Ok(());
             }
             if let Some(planned) = planned.as_ref().filter(|_| shown >= enough.max(1)) {
@@ -611,7 +613,11 @@ impl Engine {
         }
         let mut keys: Vec<_> = plan.iter().map(copy_destination_key).collect();
         keys.sort_unstable();
-        let store = self.destination_pages(PAGE).store;
+        let (endpoint, bucket) = (self.options.endpoint.as_deref(), &self.options.bucket);
+        let store = listing::S3 {
+            divides: listing::lists_in_byte_order(endpoint, bucket),
+            ..self.destination_pages(PAGE).store
+        };
         let prefix = self.copies_prefix()?;
         let places = Expected::new(&store, &prefix, keys.len(), |at| &keys[at]);
         Ok(places.or_else(|| Some(Expected::somewhere(&prefix, keys.len()))))
