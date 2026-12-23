@@ -38,8 +38,10 @@ Choose the comparison with `--compare`.
 To compare digests, syq reads the files that both sides have in the same size.
 The contents of other files can't change the result. If a server or bucket is
 involved, syq starts before it knows which files those are, and may read up to
-64 MiB of others on each side. A file that can't be read is an error only if its
-contents had to be compared.
+64 MiB of others on each side.
+
+A file that can't be read is an error only if the other side has one of the same
+size. An S3 object counts as a file here, even if it holds a symlink.
 
 From S3, syq downloads objects of more than 1 MiB only if they have no stored
 digest to use, or if you add `rehash`.

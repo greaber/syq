@@ -115,7 +115,7 @@ named endpoints and their credentials.
 
 Syq reads the files that the manifest has with the same size. On a server, it
 may also read up to 64 MiB of others. A file that can't be read is an error only
-if its contents had to be compared.
+if the manifest has it with the same size.
 
 Verification reports `missing`, `extra`, `size-mismatch`, `hash-mismatch`,
 `kind-changed`, or `modified` for a changed symlink target. Use `--json` for

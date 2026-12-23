@@ -645,7 +645,12 @@ impl Batch {
                 // The reader waits for every digest, so a panic is one too.
                 let digest = catch_unwind(AssertUnwindSafe(|| {
                     wanted()?;
-                    hash(entry, &mut |_, _| wanted())
+                    hash(entry, &mut |_, read| {
+                        // One that grows could go on for ever, and was not to be
+                        // read any further than this.
+                        ensure!(read <= entry.size, "file changed while hashing");
+                        wanted()
+                    })
                 }))
                 .unwrap_or_else(|_| Err(anyhow!("hashing thread panicked")))
                 .with_context(|| format!("hash {}", super::display(&entry.path)));
@@ -952,6 +957,44 @@ mod tests {
         assert!(read.contains(&b"f000".to_vec()));
         for unread in [&b"f041"[..], b"f199"] {
             assert!(!read.contains(&unread.to_vec()));
+        }
+    }
+
+    /// A file that grows while it is read is left at the size it was listed with.
+    #[test]
+    fn a_growing_file_is_not_read_to_its_end() {
+        let root = crate::test_support::tempdir().unwrap();
+        fs::write(root.path().join("log"), vec![0; 5 << 20]).unwrap();
+        let entries = || {
+            let rows = rows(root.path(), |tree| tree.digest = None).unwrap();
+            rows.into_iter().map(|(entry, _)| entry).collect::<Vec<_>>()
+        };
+        let file = fs::File::open(root.path().join("log")).unwrap();
+        for unasked in [false, true] {
+            let batch = match unasked {
+                false => Batch::new(entries()),
+                true => Batch::unasked(entries(), vec![1]),
+            };
+            let batch = Arc::new(batch);
+            let read = AtomicUsize::new(0);
+            for job in batch.jobs(1) {
+                let grows = |_: &Entry, check: &mut dyn FnMut(&fs::File, u64) -> Result<()>| {
+                    for part in 0..100 {
+                        read.store(part, Relaxed);
+                        check(&file, (part as u64) << 20)?;
+                    }
+                    Ok([0; 32])
+                };
+                batch.record(job, || false, grows);
+            }
+            assert_eq!(read.load(Relaxed), 6);
+            let rows = batch.rows(&|| false);
+            if unasked {
+                assert!(rows.unwrap().iter().all(|(_, digest)| digest.is_none()));
+            } else {
+                let error = format!("{:#}", rows.unwrap_err());
+                assert_eq!(error, "hash log: file changed while hashing");
+            }
         }
     }
 
