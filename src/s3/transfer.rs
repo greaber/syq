@@ -92,6 +92,8 @@ impl DirectoryTime {
     }
 }
 
+type Unmarked = std::sync::Mutex<HashSet<Vec<u8>>>;
+
 /// The directories of one download.
 struct Directories {
     /// Only for reporting a requested marker time. A child write can
@@ -104,22 +106,22 @@ struct Directories {
     metadata: Mutex<Vec<MarkerMetadata>>,
     /// Planned directory markers. A marker's metadata reaches its directory
     /// only at the end, so whichever job creates that directory creates it
-    /// private until then. That holds this lock, so it happens either before
-    /// the marker is known or after.
+    /// private until then.
     markers: RwLock<HashSet<Vec<u8>>>,
     /// Marker directories this download created, recorded before creating
     /// them so a marker job never mistakes one for an existing directory. Lock
-    /// after `markers`.
+    /// before `markers`.
     created: std::sync::Mutex<HashSet<Vec<u8>>>,
-    /// The others it created, where markers can still turn up.
-    unmarked: Option<std::sync::Mutex<HashSet<Vec<u8>>>>,
+    /// The others, as long as markers can still turn up. Held for reading while
+    /// any directory is created. Lock before `created`.
+    unmarked: RwLock<Option<Unmarked>>,
     /// The markers that have been copied, or left out on purpose.
     settled: std::sync::Mutex<HashSet<Vec<u8>>>,
 }
 
 impl Directories {
     /// Before anything is planned (`expect`). With `early`, the copy may begin
-    /// before everything is.
+    /// before everything is (`all_known`).
     fn new(args: &Args, report: bool, early: bool) -> Self {
         Self {
             original_times: Default::default(),
@@ -128,7 +130,7 @@ impl Directories {
             metadata: Mutex::new(Vec::new()),
             markers: Default::default(),
             created: Default::default(),
-            unmarked: early.then(Default::default),
+            unmarked: RwLock::new(early.then(Default::default)),
             settled: Default::default(),
         }
     }
@@ -154,13 +156,19 @@ impl Directories {
         }
         let path = RelativePath::new(job.path.as_bytes())?;
         let key = directory_key(&path);
-        let mut markers = self.markers.write().unwrap();
-        markers.insert(key.clone());
-        let unmarked = self.unmarked.as_ref();
-        if unmarked.is_some_and(|unmarked| unmarked.lock().unwrap().remove(&key)) {
-            self.created.lock().unwrap().insert(key);
-            // Creating it may have failed.
+        let late = {
+            let unmarked = self.unmarked.read().unwrap();
+            let _created = self.created.lock().unwrap();
+            self.markers.write().unwrap().insert(key.clone());
+            let known = |unmarked: &Unmarked| unmarked.lock().unwrap().contains(&key);
+            unmarked.as_ref().is_some_and(known)
+        };
+        if late {
+            // Whoever was creating it is done after this.
+            let _none = self.unmarked.write().unwrap();
+            // That may have failed.
             if pruning::metadata_optional(root, &path)?.is_some_and(|m| m.is_dir()) {
+                self.created.lock().unwrap().insert(key);
                 let directory = root.open_directory(&path)?;
                 // It keeps what it has inherited.
                 let inherited = directory.metadata()?.mode() & 0o7000;
@@ -168,6 +176,11 @@ impl Directories {
             }
         }
         Ok(())
+    }
+
+    /// Everything is planned, so no other marker can turn up.
+    fn all_known(&self) {
+        *self.unmarked.write().unwrap() = None;
     }
 
     fn has_marker(&self, path: &[u8]) -> bool {
@@ -221,14 +234,15 @@ impl Directories {
         }
     }
 
-    /// The creation mode for a missing directory at `path`, by the `markers`
-    /// that are known.
-    fn creation_mode(&self, markers: &HashSet<Vec<u8>>, path: &[u8]) -> u32 {
-        if markers.contains(path) {
-            self.created.lock().unwrap().insert(path.to_vec());
+    /// The creation mode for a missing directory at `path`, which gets created
+    /// while `unmarked` is held.
+    fn creation_mode(&self, unmarked: &Option<Unmarked>, path: &[u8]) -> u32 {
+        let mut created = self.created.lock().unwrap();
+        if self.has_marker(path) {
+            created.insert(path.to_vec());
             return 0o700;
         }
-        if let Some(unmarked) = &self.unmarked {
+        if let Some(unmarked) = unmarked {
             unmarked.lock().unwrap().insert(path.to_vec());
         }
         0o777
@@ -248,17 +262,16 @@ impl Directories {
     /// ask for others, and those that stay private, since their markers have
     /// not been read and may ask for that.
     fn by_marker(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-        let markers = self.markers.read().unwrap();
         let settled = self.settled.lock().unwrap();
         let created = self.created.lock().unwrap();
-        let known = |path: &Vec<u8>| !markers.contains(path) || settled.contains(path);
+        let known = |path: &Vec<u8>| !self.has_marker(path) || settled.contains(path);
         created.iter().cloned().partition(known)
     }
 
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
         self.before_write(root, path);
-        let markers = self.markers.read().unwrap();
-        root.create_missing_parents_with(path, &mut |parent| self.creation_mode(&markers, parent))
+        let unmarked = self.unmarked.read().unwrap();
+        root.create_missing_parents_with(path, &mut |parent| self.creation_mode(&unmarked, parent))
     }
 }
 
@@ -1062,6 +1075,9 @@ impl Engine {
             self.progress.scan_done.store(whole, Relaxed);
             for job in &plan {
                 directories.expect(&destination.root, job, &self.args)?;
+            }
+            if whole {
+                directories.all_known();
             }
             let overlaps = self.copies_during_lookups();
             if self.authorization.is_some() {
@@ -4224,9 +4240,8 @@ impl Engine {
                     // Private until finish_directories applies the marker's
                     // metadata, which it always does for a new directory.
                     directories.create_missing_parents(root, &path)?;
-                    let key = directory_key(&path);
-                    let mode =
-                        directories.creation_mode(&directories.markers.read().unwrap(), &key);
+                    // Its marker is known.
+                    let mode = directories.creation_mode(&None, &directory_key(&path));
                     match root.create_directory(&path, mode) {
                         Ok(()) => {
                             self.progress.directories_created.fetch_add(1, Relaxed);

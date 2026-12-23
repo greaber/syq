@@ -17,8 +17,8 @@
 //! Only a download of one prefix begins so. Of several sources, one that is
 //! missing ends the copy before it has begun. Pruning needs the whole plan, and
 //! so does signing the requests for another machine. A preview has nothing to
-//! begin. A condition on the time of a directory needs the one from before
-//! anything was copied into it.
+//! begin. A condition on the destination (`--copy-if`) can ask for what copying
+//! into a directory changes, such as its time.
 use super::{fast::Mix, *};
 use crate::s3::{client::is_directory_marker, listing::engine::Entry};
 use std::future::Future;
@@ -246,7 +246,7 @@ impl Engine {
             && self.authorization.is_none()
             && !self.args.delete
             && !self.args.dry_run
-            && !self.args.selection.expressions.uses_destination_mtime()
+            && self.args.selection.expressions.update.is_none()
     }
 
     /// Wait until the copy can begin: for the whole plan, or for its first
@@ -291,6 +291,7 @@ impl Engine {
         for job in plan.jobs {
             start.send(self, (job, service_times.next().flatten()))?;
         }
+        start.directories.all_known();
         // However many the last page showed.
         start.fit(self);
         self.progress.scan_done.store(true, Relaxed);

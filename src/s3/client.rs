@@ -1896,15 +1896,16 @@ pub(super) async fn list_limited(
     // all there is has no use for this.
     let goes_on = first.as_ref().is_none_or(|page| page.next.is_some());
     let mut places = seen.filter(|_| matcher.is_none() && goes_on);
-    // A listing in parts can reach what is in a directory before its marker.
-    let divides = listing::lists_in_byte_order(endpoint, bucket);
-    let each = each.filter(|_| listing::lists_in_key_order(bucket) && !divides);
+    let inner = listing::S3 {
+        client: client.clone(),
+        bucket: bucket.into(),
+        divides: listing::lists_in_byte_order(endpoint, bucket),
+    };
+    // A listing in parts, and any of a directory bucket, can reach what is in a
+    // directory before its marker.
+    let each = each.filter(|_| !inner.divides && !inner.slash_only());
     let store = Checked {
-        inner: listing::S3 {
-            client: client.clone(),
-            bucket: bucket.into(),
-            divides,
-        },
+        inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),

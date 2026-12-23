@@ -147,9 +147,8 @@ up to about a quarter more on large trees) for lower latency.
 A download of one prefix starts with the first objects that the service lists,
 usually a thousand, while syq lists the rest. If the listing then fails, or
 shows a name that no file can have, the download stops with an error and keeps
-the files it has copied. Downloads from AWS, and those of several sources, with
-`--prune` or `--auth-from`, or with a `--copy-if` condition on `dst.mtime`, list
-everything first.
+the files it has copied. Downloads from AWS buckets, and those of several
+sources or with `--prune`, `--copy-if` or `--auth-from`, list everything first.
 
 When a bucket policy allows listing only the requested prefix and denies
 narrower prefixes, copies and removals fall back to a sequential listing.

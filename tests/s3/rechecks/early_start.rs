@@ -502,12 +502,12 @@ fn a_request_limit_holds_for_a_listing_beside_copies() {
 }
 
 /// Pruning needs the whole plan, several sources are all looked up first, and a
-/// preview begins nothing. A condition can ask for the time of a directory, which
-/// changes with what is copied into it.
+/// preview begins nothing. A condition can ask for what copying into a directory
+/// changes.
 #[test]
 fn other_downloads_list_everything_first() {
-    let newer = "--copy-if=not dst.exists or src.mtime > dst.mtime";
-    for options in [&["--prune"][..], &["other"], &["--dry-run"], &[newer]] {
+    let links = "--copy-if=not dst.exists or dst.nlink = 2";
+    for options in [&["--prune"][..], &["other"], &["--dry-run"], &[links]] {
         let store = listed(&[&KEYS[..], &["other/k"]].concat(), 3);
         let args = [
             &["--from", "s3://bucket", "d"][..],
