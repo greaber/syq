@@ -1,3 +1,4 @@
+use super::spelling::spelling;
 use super::*;
 
 /// A control connection. The planner alone uses it during the scan and
@@ -610,17 +611,6 @@ pub(super) fn lookup_prune_aliases(
 
 pub(super) fn path_is_inside(path: &[u8], root: &[u8]) -> bool {
     path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/'))
-}
-
-/// `name` in a spelling that is the same for all names that only differ from it
-/// in case. There is none if a file system could take it for yet another name:
-/// with letters composed in another way, as a short name, without its end, or
-/// by what a Windows server makes of a character.
-fn spelling(name: &[u8]) -> Option<PathBytes> {
-    let plain =
-        |byte: &u8| byte.is_ascii_alphanumeric() || b" !#$%&'()+,-.;=@[]^_`{}".contains(byte);
-    let clear = name.iter().all(plain) && !matches!(name.last(), None | Some(b'.' | b' '));
-    clear.then(|| name.to_ascii_lowercase())
 }
 
 /// How many of these sources lead to entries of their own at the destination,
