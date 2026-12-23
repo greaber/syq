@@ -971,7 +971,10 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     let kept = || {
         use std::os::unix::fs::MetadataExt as _;
         let entry = std::fs::read_dir(store.path("cache/syq/s3-seen")).unwrap();
-        let files = entry.map(|entry| entry.unwrap().metadata().unwrap().ino());
+        let files = entry.map(|entry| {
+            let file = entry.unwrap().metadata().unwrap();
+            (file.ino(), file.mtime(), file.mtime_nsec())
+        });
         files.collect::<Vec<_>>()
     };
     let before = kept();
@@ -981,8 +984,8 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
         assert_eq!(asked(&store.cp(&limited), "GET"), 0);
         let most = store.state.most.swap(0, Ordering::Relaxed);
         assert!(most <= limit, "{most} of {limit}");
+        assert_eq!(kept(), before, "nothing new was worth writing");
     }
-    assert_eq!(kept(), before, "nothing new was worth writing");
     store.cp(&download);
     let log = store.state.log.lock().unwrap().join("\n");
     assert!(!log.contains("private"), "{log}");

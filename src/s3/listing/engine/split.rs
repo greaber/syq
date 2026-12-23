@@ -48,8 +48,7 @@ use crate::s3::listing::pattern::Pattern;
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
-    ops::Bound,
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -213,13 +212,12 @@ async fn probe(store: &impl Store, prefix: &str) -> Result<Option<Page>> {
 /// every key under `level` that the held page shows: each object is on the
 /// delimiter page, and each directory is one of its common prefixes.
 fn agrees<'a>(level: &str, held: impl IntoIterator<Item = &'a Entry>, delimited: &Page) -> bool {
-    let objects: std::collections::HashSet<&str> = delimited
+    let objects: HashSet<&str> = delimited
         .entries
         .iter()
         .map(|entry| entry.key.as_str())
         .collect();
-    let children: std::collections::HashSet<&str> =
-        delimited.prefixes.iter().map(String::as_str).collect();
+    let children: HashSet<&str> = delimited.prefixes.iter().map(String::as_str).collect();
     held.into_iter().all(|entry| {
         let Some(rest) = entry.key.strip_prefix(level) else {
             return true;
@@ -570,11 +568,11 @@ impl<S: Store> Store for Decided<'_, S> {
 }
 
 /// List everything under the prefix of `plan`, without finding its directories
-/// first: ask for the delimiter page of each level and the first
-/// page of each group of directories at the same time. When these do not show
-/// where every key is, a later page does not say whether it is the last, or a
-/// directory they name turns out empty, it fails. An ordinary listing can still succeed then, and what this one
-/// emitted does not count.
+/// first: ask for the delimiter page of each level and the first page of each
+/// group of directories at the same time. It fails when these do not show
+/// where every key is, when a page does not say whether it is the last, or
+/// when a directory that a page names turns out empty. An ordinary listing can
+/// still succeed then, and what this one emitted does not count.
 ///
 /// The delimiter pages name all that is in their directories, as for any
 /// split. So a directory that is gone costs at most a request, and one that
@@ -651,18 +649,8 @@ pub(in crate::s3) async fn list_expected(
     }
     let others = group(&names, &covered, last.len(), most, most).context("too many others")?;
 
-    // What a page names as a directory holds something. Its own listing may have
-    // been sent too early to show that, or by a server that does not know yet.
-    let mut awaited: BTreeSet<_> = names.iter().chain(&beside).cloned().collect();
-    let mut emit = |entry: Entry| {
-        let up_to = (Bound::Unbounded, Bound::Included(entry.key.as_str()));
-        let before = awaited.range::<str, _>(up_to).next_back();
-        if let Some(name) = before.filter(|name| entry.key.starts_with(*name)).cloned() {
-            awaited.remove(&name);
-        }
-        emit(entry)
-    };
-    let mut lister = Lister::new(None, None, true, concurrency, &mut emit);
+    let mut lister = Lister::new(None, None, true, concurrency, emit);
+    lister.awaited = Some(names.into_iter().collect());
     for level in levels {
         lister.keys += level.entries.len();
         lister.report(level.entries)?;
@@ -674,8 +662,11 @@ pub(in crate::s3) async fn list_expected(
     lister.start(others, last.len());
     let beside = beside.into_iter().map(|child| (child, Vec::new()));
     lister.start(beside.collect(), 0);
-    drain(store, lister, concurrency).await?;
-    ensure!(awaited.is_empty(), "a directory seems empty");
+    let lister = drain(store, lister, concurrency).await?;
+    ensure!(
+        lister.awaited.is_none_or(|awaited| awaited.is_empty()),
+        "a directory seems empty"
+    );
     Ok(())
 }
 
@@ -695,6 +686,10 @@ struct Lister<'a, F> {
     held: usize,
     /// Listings that splits started and whose first page has not returned.
     unproven: usize,
+    /// Directories that a delimiter page named, until a key in them is
+    /// reported, if the caller asks about any that seem empty. The listing of
+    /// one can come from a server that does not know of it yet.
+    awaited: Option<HashSet<String>>,
     pruned: Vec<String>,
     pending: VecDeque<Task>,
     splits: usize,
@@ -720,6 +715,7 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
             keys: 0,
             held: 0,
             unproven: 0,
+            awaited: None,
             pruned: Vec::new(),
             pending: VecDeque::new(),
             splits: 0,
@@ -730,6 +726,11 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
 
     fn report(&mut self, entries: Vec<Entry>) -> Result<()> {
         for entry in entries {
+            if let Some(awaited) = self.awaited.as_mut().filter(|names| !names.is_empty()) {
+                for (slash, _) in entry.key.match_indices('/') {
+                    awaited.remove(&entry.key[..=slash]);
+                }
+            }
             if self
                 .pattern
                 .is_none_or(|pattern| pattern.matches(&entry.key))
@@ -971,6 +972,12 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
     fn start(&mut self, groups: Vec<(String, Vec<String>)>, above: usize) {
         self.unproven += groups.len();
         for (prefix, children) in groups {
+            if let Some(awaited) = &mut self.awaited {
+                match children.len() {
+                    0 | 1 => drop(awaited.insert(prefix.clone())),
+                    _ => awaited.extend(children.iter().cloned()),
+                }
+            }
             let mut node = Node::new(prefix, true);
             node.unproven = true;
             if children.len() > 1 {
