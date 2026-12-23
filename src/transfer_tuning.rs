@@ -129,6 +129,10 @@ impl TransferTuning {
         }
         Ok(())
     }
+    pub fn sets_request_size(self) -> bool {
+        self.request_size.is_some()
+    }
+
     /// Stream frames have no ordinary request-credit window. Bound their
     /// default payload separately without changing range selection or hashes.
     pub fn streaming_request_size(

@@ -24,7 +24,7 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 |---|---|---|
 | `workers` | Automatic | 1 through 65536 filesystem workers, fewer when there is less work |
 | `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB, rounded down to a multiple of 64 KiB. Larger blocks can use more memory per worker |
-| `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges and 2 MiB for streaming | 512 bytes through 64 MiB |
+| `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges, 2 MiB for streaming, and 512 KiB for streaming over UDP | 512 bytes through 64 MiB |
 | `pipeline-depth` | Normally 4. Automatic for uploads, large comparisons and copies with limited memory | 1 through 64 outstanding range requests per endpoint per worker |
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |

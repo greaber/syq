@@ -37,6 +37,15 @@ impl DataSocket {
         }
     }
 
+    /// End both directions, and lose what is still on its way.
+    pub(crate) fn abort(&self) {
+        match self {
+            // The peer's next segment is refused once this end is closed.
+            Self::Tcp(_) => self.shutdown(),
+            Self::Udp(stream) => stream.abort(),
+        }
+    }
+
     /// The peer has authenticated, so reads and writes may take any time.
     pub(crate) fn end_handshake(&self) -> std::io::Result<()> {
         match self {
@@ -102,6 +111,7 @@ fn udp_stats(stream: &udp::Stream) -> TcpSocketStats {
         retransmissions: Some(report.counters.packets_resent),
         rtt_us: known(report.round_trip),
         min_rtt_us: known(report.shortest_round_trip),
+        bytes_delivered: Some(report.counters.bytes_delivered),
         ..TcpSocketStats::default()
     }
 }

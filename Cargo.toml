@@ -121,6 +121,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 tower-service = "0.3"
 url = "2"
 percent-encoding = "2"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 socket2.workspace = true
 anyhow.workspace = true
 clap.workspace = true

@@ -401,12 +401,18 @@ Post-merge checks select affected areas: native changes run Linux formatting,
 linting, and unit tests, plus directly edited integration-test targets; SDK changes select the corresponding language checks;
 rsync compatibility changes run Linux conformance. Explicit macOS source,
 or test changes select the Apple Silicon suite. Workflow changes select workflow
-lint and orchestration fixtures, without selecting product suites. Tooling
+lint and orchestration fixtures, without selecting product suites in `ci.yml`. Tooling
 changes select their owning test scripts where mapped in `scripts/ci-scope.py`;
 unmapped tooling retains the broad tooling checks. Cargo package identity is
 checked for packaging inputs and full runs, rather than every tooling edit.
 Matching automatic jobs cancel superseded work only when their selected checks
 match.
+
+Apart from `ci.yml`, `after-merge.yml` runs the S3 suite and the core real-SSH
+suite in both SSH profiles when a push to `master` changes the code, these
+suites, or the workflows that run them. One run goes at a time. The last to
+arrive waits for it and replaces any other that waits. These runs are not
+release evidence.
 
 At 02:17 UTC each day, `ci.yml`, `rsync-compat.yml`, and `macos.yml` run their
 full suites if test inputs differ from their last successful nightly run.
