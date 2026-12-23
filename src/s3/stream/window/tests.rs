@@ -20,7 +20,7 @@ fn with_requests(
     fixed: Option<usize>,
     ceiling: Option<usize>,
 ) -> Window {
-    Window::with_memory(options, streams, fixed, ceiling, PLENTY)
+    Window::with_memory(options, streams, streams, fixed, ceiling, PLENTY)
 }
 fn window(options: &Options, streams: usize) -> Arc<Window> {
     Arc::new(with_requests(options, streams, None, None))
@@ -156,7 +156,7 @@ fn settings_of_the_user_keep_their_meaning() {
     ] {
         let options = options(upload);
         assert_eq!(memory(&options, streams, streams, MIB), least * MIB);
-        let window = Window::with_memory(&options, streams, None, None, MIB);
+        let window = Window::with_memory(&options, streams, streams, None, None, MIB);
         let own = window.own.available_permits();
         assert_eq!(own, if streams == 1 { 0 } else { streams });
     }
@@ -291,7 +291,12 @@ async fn a_part_that_outlives_its_stream_keeps_its_room() {
 async fn the_last_streams_get_the_rooms_of_the_others() {
     use futures_util::FutureExt;
     let options = options(false);
-    let window = Arc::new(Window::with_memory(&options, 32, None, None, 512 * MIB));
+    let with = |streams, in_all, available| {
+        Arc::new(Window::with_memory(
+            &options, streams, in_all, None, None, available,
+        ))
+    };
+    let window = with(32, 34, 512 * MIB);
     let parts = |share: &Share| {
         // Tokio would pretend after so many that there is none, for others' sake.
         let room = || tokio::task::unconstrained(share.room(4 * MIB)).now_or_never();
@@ -299,30 +304,30 @@ async fn the_last_streams_get_the_rooms_of_the_others() {
         rooms.map(|room| room.unwrap()).collect::<Vec<_>>().len()
     };
     let last = window.enter();
-    assert_eq!(parts(&last), 1 + 3);
-    window.still_to_run(40);
+    for _ in 0..2 {
+        assert_eq!(parts(&last), 1 + 3);
+        drop(Ends(window.clone()));
+    }
     assert_eq!(parts(&last), 1 + 3);
     // Something still uses the room of a stream that has ended.
     let ended = window.enter();
     let used = ended.room(4 * MIB).now_or_never().unwrap().unwrap();
     drop(ended);
-    window.still_to_run(0);
+    (0..31).for_each(|_| drop(Ends(window.clone())));
     // All of it is half of the available memory again.
     assert_eq!(window.free(), (256 - 8) * MIB);
     drop(used);
-    window.still_to_run(0);
-    assert_eq!(window.free(), 256 * MIB);
-    assert_eq!(parts(&last), 64);
+    assert_eq!(parts(&last), 1 + 62);
 
-    // With plenty, the last stream gets all that a mapping can use.
-    let window = self::window(&options, 4);
-    window.still_to_run(1);
-    assert_eq!(window.free(), (1024 - 8) * MIB);
+    // Where only one runs, no room is kept for others that could.
+    for (streams, available, free) in [(32, 256, 128), (128, 256, 128), (4, 1 << 20, 1024)] {
+        assert_eq!(with(streams, 1, available * MIB).free(), free * MIB);
+    }
 
     // Parts that the user made small take no more room than they need.
     let mut small = self::options(true);
     (small.part_size, small.automatic_part_size) = (5 * MIB, false);
     small.concurrency = 2;
-    let window = Window::with_memory(&small, 4, None, None, 80 * MIB);
+    let window = Window::with_memory(&small, 4, 4, None, None, 80 * MIB);
     assert_eq!(window.free(), (40 - 4 * 5) * MIB);
 }

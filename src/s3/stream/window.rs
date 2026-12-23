@@ -128,31 +128,36 @@ struct Division {
     options: Options,
     streams: usize,
     available: u64,
+    /// The streams that have not ended yet.
+    left: usize,
     /// The rooms that streams have for themselves, and what all share.
     rooms: usize,
     shared: u64,
 }
 impl Window {
-    /// `streams` can run at once. `fixed` is a number of requests the user set,
+    /// `streams` can run at once, of so many `in_all`. `fixed` is a number of requests the user set,
     /// `ceiling` one the user capped.
     pub fn new(
         options: &Options,
         streams: usize,
+        in_all: usize,
         fixed: Option<usize>,
         ceiling: Option<usize>,
     ) -> Self {
-        Self::with_memory(options, streams, fixed, ceiling, initial_memory())
+        Self::with_memory(options, streams, in_all, fixed, ceiling, initial_memory())
     }
     fn with_memory(
         options: &Options,
         streams: usize,
+        in_all: usize,
         fixed: Option<usize>,
         ceiling: Option<usize>,
         available: u64,
     ) -> Self {
         let fixed = fixed.map(|fixed| fixed.min(ceiling.unwrap_or(usize::MAX)));
         let requests = Budget::new(fixed, ceiling).retries(options.retries);
-        let memory = memory(options, streams, streams, available);
+        let run = streams.min(in_all);
+        let memory = memory(options, streams, run, available);
         // Within one service, streams can go both ways.
         let part = part_size_of(options, options.route != Route::Upload);
         // Streams start with a number of parts that the user set.
@@ -164,9 +169,9 @@ impl Window {
             most.min((memory / part) as usize),
             false,
         );
-        let all = own(options, streams);
-        let (rooms, shared) = if streams > 1 && all < memory {
-            (streams, memory - all)
+        let all = own(options, run);
+        let (rooms, shared) = if run > 1 && all < memory {
+            (run, memory - all)
         } else {
             (0, memory)
         };
@@ -178,6 +183,7 @@ impl Window {
                 options: options.clone(),
                 streams,
                 available,
+                left: in_all,
                 rooms,
                 shared,
             }),
@@ -187,13 +193,15 @@ impl Window {
             buffers: Mutex::default(),
         }
     }
-    /// No more than `streams` can still run, those that do included. The others'
-    /// rooms are for all of them now.
-    pub fn still_to_run(&self, streams: usize) {
+    /// A stream has ended. When fewer are left than have rooms for themselves, the
+    /// others' rooms are for all of them.
+    fn ended(&self) {
         let mut now = self.division.lock().unwrap();
-        // Something may still use one of a stream that has ended. The next call
-        // gets it.
-        let given = self.own.forget_permits(now.rooms.saturating_sub(streams));
+        now.left = now.left.saturating_sub(1);
+        // Something may still use a room of a stream that has ended. The next one
+        // that ends gives it away.
+        let spare = now.rooms.saturating_sub(now.left);
+        let given = self.own.forget_permits(spare);
         if given == 0 {
             return;
         }
@@ -228,6 +236,14 @@ impl Window {
     /// The bytes that are left for all streams.
     pub fn free(&self) -> u64 {
         self.memory.available_permits() as u64 * UNIT
+    }
+}
+
+/// Tells the window that a stream has ended.
+pub(super) struct Ends(pub Arc<Window>);
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.ended();
     }
 }
 

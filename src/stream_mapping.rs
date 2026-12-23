@@ -227,8 +227,6 @@ fn run_callback_phase(
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, term) = &mut *signals;
-        let mut left = entries.len();
-        shared.sessions.still_to_run(left);
         let entries = stream::iter(entries)
             .map(|entry| run_callback(args, entry, &shared, &progress, cancelled.clone()))
             .buffer_unordered(args.streams.concurrency);
@@ -251,8 +249,6 @@ fn run_callback_phase(
             let Some((controls, success)) = next else {
                 break;
             };
-            left -= 1;
-            shared.sessions.still_to_run(left);
             let skipped = success && controls.report.skipped();
             let totals = &mut totals.0;
             totals.files_transferred += u64::from(success && !skipped);
@@ -465,6 +461,19 @@ impl Sessions {
     ) -> Result<()> {
         let source = &args.native.locations[0];
         let destination = args.native.locations.last().unwrap();
+        // What goes between two callbacks, or to files, takes nothing of what
+        // the streams with storage share.
+        let stored = |location: &Location| {
+            let host = location.host.as_deref();
+            host.is_some_and(crate::s3::prefix::is_storage)
+        };
+        let streams = (manifest.callbacks.iter())
+            .filter(|e| match (e.src.path(), e.dst.path()) {
+                (Some(_), _) => stored(source),
+                (None, Some(_)) => stored(destination),
+                (None, None) => false,
+            })
+            .count();
         for location in [source, destination] {
             let needed = if std::ptr::eq(location, source) {
                 manifest.callbacks.iter().any(|e| e.src.path().is_some())
@@ -475,11 +484,7 @@ impl Sessions {
                 continue;
             }
             let id = identity(location);
-            if location
-                .host
-                .as_deref()
-                .is_some_and(crate::s3::prefix::is_storage)
-            {
+            if stored(location) {
                 if self.objects.contains_key(&id) {
                     continue;
                 }
@@ -500,6 +505,7 @@ impl Sessions {
                     options,
                     &controls,
                     args.streams.concurrency,
+                    streams,
                     args.storage.authorization.clone(),
                 )
                 .await?;
@@ -597,14 +603,6 @@ impl Sessions {
         Ok(())
     }
 
-    /// No more than `entries` can still run.
-    fn still_to_run(&self, entries: usize) {
-        // Sessions with storage share what they hold.
-        if let Some(session) = self.objects.values().next() {
-            session.still_to_run(entries);
-        }
-    }
-
     async fn cleanup_storage(&self, args: &Args) {
         let prepared = std::mem::take(&mut *self.prepared.lock().unwrap());
         let Some(session) = self
@@ -669,6 +667,7 @@ impl Sessions {
             join(base.unwrap_or(b"."), path)
         };
         if let Some(session) = self.objects.get(&identity(&location)) {
+            let _ended = session.ends();
             let key = crate::s3::stream::source_key(path, base)?;
             let prepared = self
                 .prepared

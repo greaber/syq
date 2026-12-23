@@ -245,6 +245,7 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
         window: Arc::new(Window::new(
             &options,
             3,
+            usize::MAX,
             controls.s3_requests,
             controls.s3_request_limit,
         )),
@@ -432,7 +433,7 @@ async fn accept_existing_retries_stalled_comparison_body() {
             client: client.clone(),
             options: options.clone(),
             cancellation: Arc::default(),
-            window: Arc::new(Window::new(&options, 1, None, None)),
+            window: Arc::new(Window::new(&options, 1, 1, None, None)),
             objects: tokio::sync::Semaphore::new(2).into(),
             bandwidth: None,
             content_md5: Default::default(),
@@ -584,7 +585,7 @@ fn session(service: &Service, part: usize) -> Session {
     Session {
         authorization: None,
         client,
-        window: Arc::new(Window::new(&options, 1, None, None)),
+        window: Arc::new(Window::new(&options, 1, 1, None, None)),
         options,
         cancellation: Arc::default(),
         objects: tokio::sync::Semaphore::new(1).into(),
@@ -709,7 +710,9 @@ async fn a_refusal_lowers_the_request_limit() {
         secret_access_key: "fixture".into(),
         session_token: None,
     });
-    let session = Session::connect(options, &controls, 1, None).await.unwrap();
+    let session = Session::connect(options, &controls, 1, 1, None)
+        .await
+        .unwrap();
     assert_eq!(session.window.requests.limit(), 8);
     let output = tempfile::tempfile().unwrap();
     let copied = copy(&session, "object", output, false, None).await;

@@ -43,11 +43,12 @@ pub(crate) struct Session {
     content_md5: std::sync::atomic::AtomicBool,
 }
 impl Session {
-    /// `streams` can run at once.
+    /// `streams` can run at once, of so many `in_all`.
     pub(crate) async fn connect(
         mut options: Options,
         controls: &crate::descriptor_copy::controls::Controls,
         streams: usize,
+        in_all: usize,
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
         let cancellation = Arc::new(super::cancel::Cancellation::default());
@@ -72,6 +73,7 @@ impl Session {
             window: Arc::new(Window::new(
                 &options,
                 streams,
+                in_all,
                 controls.s3_requests,
                 controls.s3_request_limit,
             )),
@@ -86,9 +88,9 @@ impl Session {
         self.window = other.window.clone();
         self.objects = other.objects.clone();
     }
-    /// No more than `streams` can still run in all sessions that share admission.
-    pub(crate) fn still_to_run(&self, streams: usize) {
-        self.window.still_to_run(streams);
+    /// One of the streams `in_all` has ended once this is dropped.
+    pub(crate) fn ends(&self) -> impl Drop + use<> {
+        window::Ends(self.window.clone())
     }
     pub(crate) async fn check_container(
         &self,
@@ -271,7 +273,7 @@ pub(crate) fn run(
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let session = tokio::select! {
-            value = Session::connect(options, controls, 1, authorization.clone()) => value?,
+            value = Session::connect(options, controls, 1, 1, authorization.clone()) => value?,
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let plan = Plan {
