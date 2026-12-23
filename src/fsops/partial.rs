@@ -556,6 +556,24 @@ impl FsOps {
         meta: &Meta,
         flags: u8,
     ) -> Result<Option<(File, fs::Metadata)>> {
+        // Another connection, or another process, may be taking old contents
+        // over into a file with such a name.
+        if self.whole_unit_writes
+            && target
+                .relative
+                .to_path_buf()
+                .file_name()
+                .is_some_and(is_partial_name)
+        {
+            return Err(vouch::replace_required(
+                &target.label,
+                UPDATE_IN_PLACE,
+                (
+                    ReplaceReason::NotWritable,
+                    "its name is one that syq gives files it is still writing",
+                ),
+            ));
+        }
         let open = || target.root.open_regular_read_write_known(&target.relative);
         let error = match open() {
             Ok(opened) => return Ok(Some(opened)),
@@ -1532,7 +1550,9 @@ impl FsOps {
         // how much of them it may keep.
         let old_len = match &input {
             Some(donor) => donor.metadata()?.len(),
-            None => basis_size.unwrap_or(0),
+            // Not what it was before it was held.
+            None if basis_size.is_some() => output.metadata()?.len(),
+            None => 0,
         };
         let reusable = reusable_len(old_len, len);
         // Another process can change the donor all the same.

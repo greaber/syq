@@ -11688,7 +11688,7 @@ fn copies_through_a_restricted_receiver_keep_to_whole_units() {
             std::fs::write(&source, &new).unwrap();
             std::fs::write(&target, &old).unwrap();
             if leftover {
-                let partial = root.join("target/.file.syq-tmp.0123456789abcdef");
+                let partial = root.join("target/.file.syq-tmp.abcdefghijklmnop");
                 std::fs::write(&partial, &old).unwrap();
                 std::fs::set_permissions(&partial, PermissionsExt::from_mode(0o600)).unwrap();
             }

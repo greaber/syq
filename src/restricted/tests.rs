@@ -16962,3 +16962,62 @@ fn an_older_in_place_update_leaves_a_newer_one_its_length() {
     run(finalize([2; 16])).unwrap();
     assert!(fs::read(&path).unwrap() == vec![1; 2 * UNIT]);
 }
+
+/// A sender updates none of syq's unfinished files in place by its own name,
+/// where the stage of another file may be taking over old contents. A file of
+/// the sender's with such a name is replaced instead.
+#[test]
+fn an_unfinished_file_is_not_updated_in_place_by_its_name() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let path = target.join(".file.syq-tmp.abcdefghijklmnop");
+    fs::write(&path, b"old!").unwrap();
+    let authority = in_place_update_test_authority_for(&root, 100);
+    let mut ops = authority.test_ops();
+    let mut run = |mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        response
+    };
+    let response = run(Request::Prepare {
+        path: path_bytes(&path),
+        size: 4,
+        inplace: true,
+        copy_id: [7; 16],
+        mode: 0o600,
+        flags: 0,
+        acl: false,
+        scanned: proto::ScannedDestination::Unknown,
+        attempt: 0,
+        create_if_missing: true,
+        group: None,
+        update: Some(Box::new(proto::InPlaceUpdate {
+            meta: plain_meta(),
+            flags: 0,
+            only: None,
+        })),
+    });
+    let proto::Response::EndpointError(error) = response else {
+        panic!("unexpected response {response:?}");
+    };
+    assert_eq!(
+        error.io_kind,
+        Some(proto::WireIoKind::ReplaceRequired(
+            proto::ReplaceReason::NotWritable
+        ))
+    );
+    let before = fs::metadata(&path).unwrap().ino();
+    let mut patch = small_patch(&path, 4, proto::MIN_HASH_BLOCK_BYTES, vec![None], b"new!");
+    patch.update_in_place = true;
+    let response = run(Request::PatchSmallBatch(vec![patch]));
+    let proto::Response::PatchedBatch(outcome) = response else {
+        panic!("no patch outcome: {response:?}");
+    };
+    let patched = outcome[0].as_ref().unwrap();
+    assert_eq!(patched.replaced, Some(proto::ReplaceReason::NotWritable));
+    assert_eq!(fs::read(&path).unwrap(), b"new!");
+    assert_ne!(fs::metadata(&path).unwrap().ino(), before);
+}

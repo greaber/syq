@@ -1575,6 +1575,8 @@ impl FsOps {
         let file = &stage.file;
         let copied = self.seed_patch_stage(source, stage)?;
         if !copied {
+            let length = self.stage_length(stage)?;
+            let taking = || length.as_ref().map(|length| length.alone());
             file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
             #[cfg(target_os = "linux")]
@@ -1587,6 +1589,7 @@ impl FsOps {
                     let bytes = buf.len() as u64;
                     if bytes >= HASH_CHUNK_BYTES || end == patch.len {
                         let offset = end - bytes;
+                        let _taking = taking();
                         match unobserved {
                             None => observed_write(&self.operation, file, buf, offset, false),
                             Some(total) => write_data(file, buf, offset, false).inspect(|()| {
@@ -1603,6 +1606,7 @@ impl FsOps {
                 return Ok(());
             }
             let data = self.assemble(Some(&source.old), patch)?;
+            let _taking = taking();
             match unobserved {
                 None => observed_write(&self.operation, file, &data, 0, self.sparse),
                 Some(bytes) => write_data(file, &data, 0, self.sparse).inspect(|()| {
@@ -1641,6 +1645,15 @@ impl FsOps {
             }
         }
         Ok(())
+    }
+
+    /// The length of a patch's stage. What writes old contents into it holds
+    /// the length alone: the stage has a name that other connections can find.
+    fn stage_length(
+        &self,
+        stage: &SmallStage,
+    ) -> io::Result<Option<Arc<crate::write_gate::Length>>> {
+        self.guarded_length(&stage.file, Some(&stage.created))
     }
 
     /// Seed a patch's stage from the file it replaces, cloned or copied in
@@ -1719,9 +1732,7 @@ impl FsOps {
             let patch = source.patch;
             let len = reusable_len(source.basis.len, patch.len);
             let target = self.writeback_target(stage);
-            // Another connection that knows the stage's name and updates it
-            // in place waits while it takes old contents.
-            let length = self.guarded_length(&stage.file, None)?;
+            let length = self.stage_length(stage)?;
             let taking = || length.as_ref().map(|length| length.alone());
             // Preserve a whole-file offload on NFS. The copy still accounts
             // for writes if it needs the client's buffered path instead.
@@ -2492,8 +2503,12 @@ impl FsOps {
             self.operation
                 .span(crate::transfer_observations::Stage::DestinationWrite)
         });
+        // Assembled contents can be the old file's in part.
+        let length = self.stage_length(stage)?;
+        let taking = length.as_ref().map(|length| length.alone());
         write_data(&stage.file, data, 0, self.sparse)
             .with_context(|| format!("write {}", stage.label.display()))?;
+        drop(taking);
         let bytes = data.len() as u64;
         if let Some(writing) = writing {
             writing.bytes(bytes);
