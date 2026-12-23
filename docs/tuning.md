@@ -220,8 +220,9 @@ connection, syq can give two workers separate parts of the file to compare
 from the start. This helps when the first worker would otherwise read too
 far ahead for the second to take a share.
 
-Commands that follow each other within five seconds can share a login. To reuse
-connections for longer, see [Keep connections open](persistence.md).
+Commands that follow each other within five seconds can share a login, and find
+syq already running on the server. To reuse connections for longer, see
+[Keep connections open](persistence.md).
 
 ## Inspect tuning history
 
