@@ -194,7 +194,7 @@ enum Turn {
     Discover(u64),
     /// The worker holds this file reserved.
     Reserved((u64, u64)),
-    /// It did, but the contents were not the source's. Go on to the next.
+    /// It does, but the file does not match after all. Go on to the next.
     Rejected((u64, u64)),
 }
 
@@ -330,23 +330,16 @@ impl FsOps {
             let Some(mut file) = open_donor(root, &lookup) else {
                 continue;
             };
+            let is_one_of = |file: &File, identities: &[(u64, u64)]| {
+                file.metadata()
+                    .is_ok_and(|m| identities.contains(&(m.dev(), m.ino())))
+            };
             // Directories often hold the same file.
-            if !ruled_out.is_empty()
-                && file
-                    .metadata()
-                    .is_ok_and(|m| ruled_out.contains(&(m.dev(), m.ino())))
-            {
+            if !ruled_out.is_empty() && is_one_of(&file, ruled_out) {
                 continue;
             }
             if self.owned.is_none() {
-                match self.match_snapshot(
-                    root,
-                    &target,
-                    &mut file,
-                    plan,
-                    &mut passed_over,
-                    &mut turn,
-                ) {
+                match self.match_snapshot(root, &target, &mut file, plan, &mut passed_over, turn) {
                     Ok(Some(Candidate::Shared(key))) => {
                         return Ok(SnapshotReply::Shared(key));
                     }
@@ -372,7 +365,16 @@ impl FsOps {
                     Ok(Some(Candidate::NeedsHash)) => {
                         return Ok(SnapshotReply::NeedsHash);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) | Err(_) => {
+                        // Its contents, its access time or a change since can
+                        // speak against the file that was reserved. The next
+                        // directory can still have another.
+                        if let Turn::Reserved(identity) = turn {
+                            if is_one_of(&file, &[identity]) {
+                                turn = Turn::Rejected(identity);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -387,7 +389,7 @@ impl FsOps {
         file: &mut File,
         plan: &SnapshotPlan,
         passed_over: &mut u8,
-        turn: &mut Turn,
+        turn: Turn,
     ) -> Result<Option<Candidate>> {
         let metadata = file.metadata()?;
         let before = root_metadata_from_std(&metadata)?;
@@ -441,7 +443,7 @@ impl FsOps {
             return Ok(Some(Candidate::NeedsHash));
         }
         let identity = (before.dev, before.ino);
-        match *turn {
+        match turn {
             // This is only discovery: a peer may already have linked the
             // file while we inspected its metadata. Repeat the entire
             // lookup under the reservation before holding a donor, and
@@ -466,9 +468,6 @@ impl FsOps {
             )?;
             crate::inode_metadata::prepare_read(file, self.inode_preservation.open_noatime);
             if hash.verify_reader(file).is_err() {
-                if let Turn::Reserved(_) = *turn {
-                    *turn = Turn::Rejected(identity);
-                }
                 return Ok(None);
             }
         }

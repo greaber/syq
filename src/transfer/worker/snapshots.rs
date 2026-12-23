@@ -23,7 +23,7 @@ enum Probe {
     Ready,
     /// Copy it: there is no snapshot file to link.
     Copy,
-    /// Linked, failed or skipped.
+    /// Linked, failed, skipped or queued to be copied.
     Settled,
 }
 
@@ -32,7 +32,7 @@ struct Claimed {
     probe: Probe,
     /// Earlier copies may have left partials of it.
     partials: bool,
-    /// Snapshot files whose contents were not the source's.
+    /// Snapshot files that were reserved for it and did not match after all.
     ruled_out: Vec<(u64, u64)>,
     /// The source's hash, where a link needs equal contents.
     hash: Option<Digest>,
@@ -124,18 +124,26 @@ impl Worker {
             let group = files.len().min(crate::proto::MAX_HELD_SNAPSHOTS);
             let (group, rest) = std::mem::take(&mut files).split_at_mut(group);
             files = rest;
-            if result.is_ok() && !self.stopping() {
-                result = self.link_snapshots(group);
+            let mut passes = 0;
+            while result.is_ok() && !self.stopping() {
+                match self.link_snapshots(group) {
+                    Ok(true) => passes += 1,
+                    Ok(false) => break,
+                    Err(error) => result = Err(error),
+                }
+                // Comparing contents takes two passes. Many names of one
+                // snapshot file, or few descriptors, can take far more, each
+                // a round trip. Let others copy what has no match meanwhile.
+                if passes >= 2 {
+                    self.queue_misses(&mut fast, group);
+                    bytes = 0;
+                }
             }
             let go_on = result.is_ok() && !self.stopping();
             let mut done = 0;
             for file in group {
                 let idx = file.idx;
-                if file.partials && matches!(file.probe, Probe::Copy) {
-                    // To resume from them or remove them it needs a look at
-                    // the destination of its own.
-                    self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
-                }
+                self.keep_partials_in_mind(file);
                 // Under a bandwidth limit the size of a batch depends on it.
                 if matches!(file.probe, Probe::Copy)
                     && go_on
@@ -171,66 +179,94 @@ impl Worker {
         self.copy_claimed(fast, Vec::new(), None)
     }
 
+    /// Queue the files known to have no match for any worker: `fast`, which
+    /// leaves the batch, and those of `group`, which stays claimed.
+    fn queue_misses(&self, fast: &mut Vec<usize>, group: &mut [Claimed]) {
+        if !fast.is_empty() {
+            let done = fast.len();
+            for idx in fast.drain(..) {
+                self.sched.requeue(idx);
+            }
+            self.sched.leave_fast_batch(done, false);
+        }
+        for file in group {
+            if matches!(file.probe, Probe::Copy) {
+                self.keep_partials_in_mind(file);
+                self.sched.requeue(file.idx);
+                file.probe = Probe::Settled;
+            }
+        }
+    }
+
+    /// A file without a match that may have earlier partials needs a look at
+    /// the destination of its own, to resume from them or remove them.
+    fn keep_partials_in_mind(&self, file: &Claimed) {
+        if file.partials && matches!(file.probe, Probe::Copy) {
+            self.sched.jobs.lock().unwrap()[file.idx].compare_per_file = true;
+        }
+    }
+
     /// Whether to start nothing further: the copy failed, or the tuner
     /// parked this worker.
     fn stopping(&self) -> bool {
         self.sched.is_aborted() || !self.gate.allowed(self.id)
     }
 
-    /// Look `files` up, and link those that match.
-    fn link_snapshots(&mut self, files: &mut [Claimed]) -> Result<()> {
-        loop {
-            let mut first = true;
-            let unknown = files
-                .iter_mut()
-                .filter(|file| matches!(file.probe, Probe::Lookup));
-            self.look_up(unknown.map(|file| (file, None)).collect(), &mut first)?;
+    /// Look `files` up, and link those that match, in one pass that waits for
+    /// at most one check of the sources. Returns whether some need another
+    /// pass: they wait for a name of the same snapshot file or for others to
+    /// be linked first, or their contents are still to be compared.
+    fn link_snapshots(&mut self, files: &mut [Claimed]) -> Result<bool> {
+        let mut first = true;
+        let unknown = files
+            .iter_mut()
+            .filter(|file| matches!(file.probe, Probe::Lookup));
+        self.look_up(unknown.map(|file| (file, None)).collect(), &mut first)?;
 
-            // The names of one snapshot file are linked in turn, by whichever
-            // worker holds its reservation, from choosing the file through
-            // linking it. Look it up again under the reservation.
-            let mut held = Vec::new();
-            let mut reserved = Vec::new();
-            let mut contended = None;
-            let ready = files.iter().any(|file| matches!(file.probe, Probe::Ready));
-            for file in files.iter_mut() {
-                let Probe::Shared(key) = file.probe else {
-                    continue;
-                };
-                if self.stopping() {
-                    break;
-                }
-                match self.sched.reserve_donor(key, false) {
-                    Some(guard) => {
-                        held.push(guard);
-                        reserved.push((file, Some(key)));
-                    }
-                    None if contended.is_none() => contended = Some((file, key)),
-                    None => {}
-                }
+        // The names of one snapshot file are linked in turn, by whichever
+        // worker holds its reservation, from choosing the file through
+        // linking it. Look it up again under the reservation.
+        let mut held = Vec::new();
+        let mut reserved = Vec::new();
+        let mut contended = None;
+        let ready = files.iter().any(|file| matches!(file.probe, Probe::Ready));
+        for file in files.iter_mut() {
+            let Probe::Shared(key) = file.probe else {
+                continue;
+            };
+            if self.stopping() {
+                break;
             }
-            // Wait for another worker only while holding nothing.
-            if let (Some((file, key)), true, false) = (contended, held.is_empty(), ready) {
-                if let Some(guard) = self.sched.reserve_donor(key, true) {
+            match self.sched.reserve_donor(key, false) {
+                Some(guard) => {
                     held.push(guard);
                     reserved.push((file, Some(key)));
                 }
+                None if contended.is_none() => contended = Some((file, key)),
+                None => {}
             }
-            self.look_up(reserved, &mut first)?;
+        }
+        // Wait for another worker only while holding nothing.
+        if let (Some((file, key)), true, false) = (contended, held.is_empty(), ready) {
+            if let Some(guard) = self.sched.reserve_donor(key, true) {
+                held.push(guard);
+                reserved.push((file, Some(key)));
+            }
+        }
+        self.look_up(reserved, &mut first)?;
 
-            self.recheck_links(files)?;
-            drop(held);
-            let unfinished = files.iter().any(|file| {
-                matches!(
-                    file.probe,
-                    Probe::Lookup | Probe::Shared(_) | Probe::NeedsHash
-                )
-            });
-            if !unfinished || self.stopping() {
-                return Ok(());
-            }
+        self.recheck_links(files)?;
+        drop(held);
+        let unfinished = files.iter().any(|file| {
+            matches!(
+                file.probe,
+                Probe::Lookup | Probe::Shared(_) | Probe::NeedsHash
+            )
+        });
+        if unfinished && !self.stopping() {
             self.hash_sources(files)?;
         }
+        Ok(unfinished)
     }
 
     /// Look files up, with the reservations held for them. The receiver

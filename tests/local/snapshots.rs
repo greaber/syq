@@ -469,6 +469,32 @@ fn snapshot_pull_compares_the_contents_of_each_snapshot_file_once() {
 }
 
 #[test]
+fn snapshot_pull_goes_on_past_a_file_that_differs_only_in_its_access_time() {
+    for compare in [&["--compare=hash"][..], &[]] {
+        let tree = Tmp::new();
+        for (path, accessed) in [
+            ("src/item", TIME + 10),
+            ("new/item", TIME + 20),
+            ("old/item", TIME + 10),
+        ] {
+            fixture(&tree, path, b"good");
+            set_atime(&tree.path(path), accessed);
+        }
+        let output = ssh_pull_command(&tree, "--link-dest=new")
+            .arg("--link-dest=old")
+            .args(["--copy-metadata=mtime,permissions,atimes", "--open-noatime"])
+            .args(compare)
+            .arg("--srcs-in")
+            .arg(tree.path("src"))
+            .args(["--into", "dst"])
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_eq!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
+    }
+}
+
+#[test]
 fn snapshot_pull_repairs_a_hardlinked_file_instead_of_replacing_it() {
     // The existing file needs only another mode. The snapshot has the same
     // file in that mode, but the existing one is kept.
