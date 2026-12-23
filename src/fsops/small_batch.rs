@@ -716,7 +716,7 @@ pub(crate) fn reproduces_basis(patch: &SmallPatch) -> bool {
 fn reuses_own_end(patch: &SmallPatch, len: u64) -> Result<()> {
     anyhow::ensure!(
         patch.reuse.last().is_none_or(Option::is_none)
-            || patch.len.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+            || !ends_short(patch.len, patch.block)
             || (len == patch.len && patch.basis.is_none_or(|basis| basis.len == len)),
         "the destination changed after it was compared"
     );
@@ -1678,7 +1678,7 @@ impl FsOps {
     /// reused from its stage.
     fn seed_patch_stage(&self, source: &PatchSource<'_>, stage: &SmallStage) -> Result<bool> {
         let patch = source.patch;
-        if stage.cloned {
+        if stage.cloned && self.whole_unit_writes {
             // It is the whole old file, before any new block is written.
             shorten(&stage.file, patch.len)?;
         }
@@ -1721,8 +1721,7 @@ impl FsOps {
     /// cloned where the filesystem can, or else copied with
     /// copy_file_range, keeping the file's holes. A stage taking a copy of
     /// a dense file is allocated first, as a partial seeded from one is.
-    /// Try a clone up to the new length, or as much of it as is whole units
-    /// (`reusable_len`), which also aligns it.
+    /// Try a clone up to the new length, rounded to 64 KiB for alignment.
     /// On a paced device, copy only reused blocks after a refused clone.
     /// Leave other whole-file copies intact, including NFS server offload.
     /// With `check`, read back each chunk while it is still in cache.
@@ -1735,7 +1734,17 @@ impl FsOps {
         #[cfg(target_os = "linux")]
         {
             let patch = source.patch;
-            let len = reusable_len(source.basis.len, patch.len);
+            // The blocks an ordinary patch reuses can end past the last whole
+            // unit. Nothing hashes its stage.
+            let len = if self.whole_unit_writes {
+                reusable_len(source.basis.len, patch.len)
+            } else {
+                let reusable = patch
+                    .len
+                    .div_ceil(MIN_HASH_BLOCK_BYTES)
+                    .saturating_mul(MIN_HASH_BLOCK_BYTES);
+                source.basis.len.min(reusable)
+            };
             let target = self.writeback_target(stage);
             let length = self.stage_length(stage)?;
             let taking = || length.as_ref().map(|length| length.alone());
@@ -3094,7 +3103,7 @@ mod tests {
     fn a_shorter_file_copies_only_the_blocks_it_can_reuse() {
         // A patch for a file shorter than the one it replaces, as with an
         // explicit block-reuse strategy, copies or clones the old file only
-        // up to the last whole unit of the new one.
+        // up to the new length, rounded up to a whole block.
         let block = MIN_HASH_BLOCK_BYTES;
         for cloning in [true, false] {
             let temporary = crate::test_support::tempdir().unwrap();
@@ -3127,7 +3136,7 @@ mod tests {
             );
             assert_eq!(
                 super::super::basis_copy::SEEDED.get(),
-                20 * block,
+                21 * block,
                 "cloning {cloning}"
             );
         }

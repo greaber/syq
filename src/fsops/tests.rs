@@ -12285,3 +12285,79 @@ fn seeding_from_a_growing_file_hashes_what_the_stage_keeps() {
         }
     }
 }
+
+/// The same for an ordinary receiver, whose stage takes blocks from another
+/// copy's growing partial, or from a file that something appends to.
+#[cfg(debug_assertions)]
+#[test]
+fn seeded_hashes_match_the_stage_when_the_donor_grows() {
+    const UNIT: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
+    // (old length, new length, what another process appends meanwhile)
+    let mut wrong = Vec::new();
+    for (name, old_len, len, ranges) in [
+        ("grown partial", UNIT + 9, 4 * UNIT, None),
+        (
+            "same end, final",
+            3 * UNIT + 9,
+            3 * UNIT + 9,
+            Some(vec![(0u64, (3 * UNIT + 9) as u64)]),
+        ),
+    ] {
+        let dir = crate::test_support::tempdir().unwrap();
+        let new: Vec<u8> = (0..4 * UNIT).map(|at| (at % 251 + 1) as u8).collect();
+        let path = dir.path().join("file");
+        let donor = if ranges.is_none() {
+            dir.path().join(".file.syq-tmp.abcdefghijklmnop")
+        } else {
+            path.clone()
+        };
+        fs::write(&donor, &new[..old_len]).unwrap();
+        fs::set_permissions(&donor, fs::Permissions::from_mode(0o600)).unwrap();
+        let (ready, go) = (dir.path().join("ready"), dir.path().join("go"));
+        std::env::set_var("SYQ_TEST_REUSE_READY_FILE", &ready);
+        std::env::set_var("SYQ_TEST_REUSE_CONTINUE_FILE", &go);
+        let id = [3; 16];
+        let basis = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The first block has been read and hashed by now.
+                while !ready.exists() {
+                    std::thread::yield_now();
+                }
+                let mut file = File::options().append(true).open(&donor).unwrap();
+                std::io::Write::write_all(&mut file, &new[old_len..]).unwrap();
+                File::create(&go).unwrap();
+            });
+            let mut ops = destination_ops(dir.path());
+            ops.seed_basis(
+                PartialTarget {
+                    path: b"file",
+                    id: &id,
+                },
+                len as u64,
+                if ranges.is_some() {
+                    4 * UNIT as u64
+                } else {
+                    UNIT as u64
+                },
+                ranges.as_deref(),
+                0,
+            )
+            .unwrap()
+        });
+        let stage = fs::read(partial_path(&path, &id).unwrap()).unwrap();
+        let block = if ranges.is_some() { 4 * UNIT } else { UNIT };
+        let bad = stage
+            .chunks(block)
+            .zip(&basis.hashes)
+            .filter(|(held, hash)| content_digest(held) != **hash)
+            .count();
+        eprintln!(
+            "{name}: {} hashes, {bad} not what the stage holds",
+            basis.hashes.len()
+        );
+        if bad != 0 {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

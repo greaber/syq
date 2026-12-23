@@ -563,7 +563,10 @@ impl FsOps {
                 .relative
                 .to_path_buf()
                 .file_name()
-                .is_some_and(is_partial_name)
+                .is_some_and(|name| {
+                    // Filesystems can ignore case.
+                    is_partial_name(OsStr::from_bytes(&name.as_bytes().to_ascii_lowercase()))
+                })
         {
             return Err(vouch::replace_required(
                 &target.label,
@@ -1555,8 +1558,13 @@ impl FsOps {
             None => 0,
         };
         let reusable = reusable_len(old_len, len);
-        // Another process can change the donor all the same.
-        let donor = input.as_ref().map(File::try_clone).transpose()?;
+        // Another process can change the donor all the same. A sender that may
+        // read what the destination holds learns nothing from that.
+        let donor = input
+            .as_ref()
+            .filter(|_| self.whole_unit_writes)
+            .map(File::try_clone)
+            .transpose()?;
         let donor_changed = || -> io::Result<bool> {
             match &donor {
                 Some(donor) => Ok(donor.metadata()?.len() != old_len),
