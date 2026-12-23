@@ -853,14 +853,14 @@ fn native_rm_named_directories_are_rejected_before_any_mutation_locally_and_remo
 }
 
 /// A tree nested beyond the longest path a system call takes: `depth`
-/// directories named with 255 bytes, each opened from the one above, and
-/// `files` files in the deepest.
+/// directories named `name`, each opened from the one above, and `files`
+/// files in the deepest.
 #[cfg(target_os = "linux")]
-fn deep_tree(top: &Path, depth: usize, files: usize) {
+fn deep_tree(top: &Path, name: &[u8], depth: usize, files: usize) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     fs::create_dir(top).unwrap();
-    let name = std::ffi::CString::new(vec![b'a'; 255]).unwrap();
+    let name = std::ffi::CString::new(name).unwrap();
     let open = |at: i32, name: &std::ffi::CStr| {
         let fd = unsafe { libc::openat(at, name.as_ptr(), libc::O_DIRECTORY | libc::O_CLOEXEC) };
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
@@ -900,7 +900,7 @@ fn a_remote_removal_reports_each_entry_of_a_tree_nested_beyond_any_path() {
     // message that holds it, and every entry's removal is reported.
     let t = Tmp::new();
     let ssh = fake_ssh(&t);
-    deep_tree(&t.path("deep"), 170, 400);
+    deep_tree(&t.path("deep"), &[b'a'; 255], 170, 400);
     let output = Command::new(env!("CARGO_BIN_EXE_syq"))
         .args(["rm", "--cwd", &t.s(""), "--src-dir", "deep", "-q"])
         .args(["--results", &t.s("results.ndjson")])
@@ -973,4 +973,47 @@ fn a_remote_removal_reports_selectors_whose_traces_together_exceed_a_message() {
         (&result["status"], &result["selectors_missing"]),
         (&serde_json::json!("success"), &serde_json::json!(16))
     );
+}
+
+/// Workers can empty small directories faster than their parent lets go of
+/// them. Those that wait for that are open, so only so many may, and fewer
+/// where fewer descriptors are allowed.
+#[test]
+fn removing_many_small_directories_needs_few_descriptors() {
+    for (limit, directories, inside) in [(512, 3000, ""), (128, 1500, "in/")] {
+        let t = Tmp::new();
+        for i in 0..directories {
+            write(&t.path(&format!("tree/d{i}/{inside}file")), b"x");
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["rm", "--src-dir", "tree"])
+            .current_dir(t.path(""));
+        set_child_nofile_limit(&mut command, limit);
+        assert_output_ok(&command.run().unwrap());
+        assert!(!t.path("tree").exists());
+    }
+}
+
+/// A worker does itself what there is no room for in the queue, which one
+/// worker alone never empties. The stack that takes must not grow with the
+/// depth of the tree, so a small one is enough for this.
+#[cfg(target_os = "linux")]
+#[test]
+fn removing_a_deep_tree_takes_no_more_stack_than_a_flat_one() {
+    let t = Tmp::new();
+    fs::create_dir(t.path("tree")).unwrap();
+    // The queue holds four of these.
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        deep_tree(&t.path(&format!("tree/{name}")), b"d", 3000, 1);
+    }
+    deep_tree(&t.path("tree/g"), b"d", 10_000, 1);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(["rm", "--performance-tuning", "workers=1"])
+        .args(["--src-dir", "tree"])
+        .env("RUST_MIN_STACK", "262144")
+        .current_dir(t.path(""));
+    assert_output_ok(&command.run().unwrap());
+    assert!(!t.path("tree").exists());
 }

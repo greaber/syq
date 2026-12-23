@@ -10,8 +10,15 @@ pub(crate) trait Work: Send + Sized + 'static {
     type Outcome: Send;
     const THREAD_NAME: Option<&'static str> = None;
     fn run(self, pool: &Arc<Pool<Self>>);
+    /// How many entries an outcome is about.
+    fn count(_: &Self::Outcome) -> usize {
+        1
+    }
     fn completed(outcome: &Self::Outcome) -> u64;
 }
+
+/// The coordinator hands on outcomes about this many entries at a time.
+const BATCH: usize = 200;
 
 pub(crate) struct Pool<T: Work> {
     pub(crate) sender: Mutex<Option<mpsc::SyncSender<T>>>,
@@ -20,6 +27,8 @@ pub(crate) struct Pool<T: Work> {
     pub(crate) dry_run: bool,
     pub(crate) cancelled: AtomicBool,
     pub(crate) limit: AtomicUsize,
+    /// Threads started so far. They are started as tasks wait for one.
+    pub(crate) threads: AtomicUsize,
     pub(crate) active: AtomicUsize,
     pub(crate) parked: Mutex<()>,
     pub(crate) waiting: AtomicUsize,
@@ -27,23 +36,53 @@ pub(crate) struct Pool<T: Work> {
 }
 
 impl<T: Work> Pool<T> {
-    pub(crate) fn submit(self: &Arc<Self>, task: T) {
-        *self.pending.lock().unwrap() += 1;
+    /// Queue a task, or return it if there is no room for it.
+    pub(crate) fn submit(&self, task: T) -> Result<(), T> {
+        let pending = {
+            let mut pending = self.pending.lock().unwrap();
+            *pending += 1;
+            *pending
+        };
+        self.queue(task, pending)
+    }
+
+    /// Queue a task that this worker could do itself, or return it if the
+    /// others have enough to do.
+    pub(crate) fn offer(&self, task: T) -> Result<(), T> {
+        let pending = {
+            let mut pending = self.pending.lock().unwrap();
+            if !self.too_few(*pending) {
+                return Err(task);
+            }
+            *pending += 1;
+            *pending
+        };
+        self.queue(task, pending)
+    }
+
+    /// Queue a task that was counted as pending.
+    fn queue(&self, task: T, pending: usize) -> Result<(), T> {
         let queued = self
             .sender
             .lock()
             .unwrap()
             .as_ref()
-            .map(|sender| sender.try_send(task));
+            .expect("native removal submitted work after shutdown")
+            .try_send(task);
         match queued {
-            Some(Ok(())) => return,
-            Some(Err(mpsc::TrySendError::Full(task)))
-            | Some(Err(mpsc::TrySendError::Disconnected(task))) => {
-                task.run(self);
+            Ok(()) => {
+                let threads = self.threads.load(Ordering::Relaxed);
+                if threads < pending.min(self.limit.load(Ordering::Relaxed)) {
+                    // The coordinator starts threads: wake it.
+                    let _ = self.events.send(Ok(None));
+                }
+                Ok(())
             }
-            None => unreachable!("native removal submitted work after shutdown"),
+            Err(mpsc::TrySendError::Full(task) | mpsc::TrySendError::Disconnected(task)) => {
+                self.task_done();
+                Err(task)
+            }
         }
-        self.task_done();
     }
 
     pub(crate) fn task_done(&self) {
@@ -116,28 +155,41 @@ impl<T: Work> Pool<T> {
         parked
     }
 
-    /// A scan may keep executing inline work while the queue is full. Let
+    /// A scan may go on with work that the queue has no room for. Let
     /// excess workers pause in that scan, retaining its existing state. Any
     /// worker can resume when another releases capacity; worker IDs cannot
     /// decide admission because a parked scan still needs to finish.
     /// Call only while active and without a directory mutation permit.
     pub(crate) fn retire_excess(&self) {
-        if self.active.load(Ordering::Relaxed) <= self.limit.load(Ordering::Relaxed) {
+        if !self.has_excess() {
             return;
         }
         let parked = self.parked.lock().unwrap();
-        if self.active.load(Ordering::Relaxed) > self.limit.load(Ordering::Relaxed)
-            && !self.is_cancelled()
-        {
+        if self.has_excess() && !self.is_cancelled() {
             self.active.fetch_sub(1, Ordering::SeqCst);
             let _parked = self.wait_for_capacity(parked);
         }
     }
 
-    pub(crate) fn backlogged(&self) -> bool {
+    pub(crate) fn has_excess(&self) -> bool {
+        self.active.load(Ordering::Relaxed) > self.limit.load(Ordering::Relaxed)
+    }
+
+    /// Whether it takes more pending tasks to keep every worker busy and to tell
+    /// whether more of them would be faster.
+    fn too_few(&self, pending: usize) -> bool {
         let limit = self.limit.load(Ordering::Relaxed);
-        *self.pending.lock().unwrap() >= limit + limit.min(16)
-            && self.active.load(Ordering::Relaxed) <= limit
+        pending < limit + limit.min(16)
+    }
+
+    /// Whether the workers have too little to do.
+    pub(crate) fn runs_dry(&self) -> bool {
+        self.too_few(*self.pending.lock().unwrap())
+    }
+
+    pub(crate) fn backlogged(&self) -> bool {
+        !self.runs_dry()
+            && self.active.load(Ordering::Relaxed) <= self.limit.load(Ordering::Relaxed)
     }
 
     pub(crate) fn cancel(&self) {
@@ -204,8 +256,7 @@ pub(crate) fn emit<T: Work>(
     batch: &mut Vec<T::Outcome>,
     sink: &mut dyn FnMut(Vec<T::Outcome>) -> Result<()>,
 ) -> Result<()> {
-    let ready = std::mem::replace(batch, Vec::with_capacity(200));
-    if let Err(error) = sink(ready) {
+    if let Err(error) = sink(std::mem::take(batch)) {
         pool.cancel();
         return Err(error);
     }
@@ -235,6 +286,7 @@ impl<T: Work> Executor<T> {
                 dry_run,
                 cancelled: AtomicBool::new(false),
                 limit: AtomicUsize::new(concurrency.initial),
+                threads: AtomicUsize::new(0),
                 active: AtomicUsize::new(0),
                 parked: Mutex::new(()),
                 waiting: AtomicUsize::new(0),
@@ -248,8 +300,14 @@ impl<T: Work> Executor<T> {
         }
     }
 
-    fn spawn_to(&mut self, limit: usize) {
-        while self.threads.len() < limit {
+    /// Start threads for the tasks there are, up to the limit.
+    fn spawn_wanted(&mut self) {
+        let limit = self.pool.limit.load(Ordering::Relaxed);
+        if self.threads.len() >= limit {
+            return;
+        }
+        let wanted = limit.min(*self.pool.pending.lock().unwrap());
+        while self.threads.len() < wanted {
             let pool = self.pool.clone();
             let receiver = self.receiver.clone();
             let mut builder = std::thread::Builder::new();
@@ -271,6 +329,9 @@ impl<T: Work> Executor<T> {
                     .expect("start removal worker"),
             );
         }
+        self.pool
+            .threads
+            .store(self.threads.len(), Ordering::Relaxed);
     }
 
     pub(crate) fn run(
@@ -285,16 +346,16 @@ impl<T: Work> Executor<T> {
             return Ok(());
         }
         self.pool.set_limit(self.control.limit());
-        let mut start_workers = true;
         let mut next = tasks.next();
-        let mut batch = Vec::with_capacity(200);
+        let mut batch = Vec::new();
+        let mut entries = 0;
         let mut error = None;
         let mut last_emit = Instant::now();
         let mut sampled = Instant::now();
         let mut completed = 0;
         loop {
-            // The coordinator never takes the workers' inline fallback: it
-            // must keep draining outcomes and detecting a disconnected client.
+            // The coordinator does no task itself: it must keep draining
+            // outcomes and detecting a disconnected client.
             while let Some(task) = next.take() {
                 *self.pool.pending.lock().unwrap() += 1;
                 let sent = self
@@ -315,12 +376,8 @@ impl<T: Work> Executor<T> {
                     Err(mpsc::TrySendError::Disconnected(_)) => unreachable!(),
                 }
             }
-            if start_workers {
-                // Seed the bounded queue first, as recursive removal did before
-                // sharing this executor. New threads need not park before work.
-                self.spawn_to(self.control.limit());
-                start_workers = false;
-            }
+            // Tasks are queued first: a new thread finds one waiting.
+            self.spawn_wanted();
             if next.is_none() && self.pool.is_done() {
                 break;
             }
@@ -333,6 +390,7 @@ impl<T: Work> Executor<T> {
                 Ok(Ok(Some(event))) => {
                     completed += T::completed(&event);
                     if error.is_none() {
+                        entries += T::count(&event);
                         batch.push(event);
                     }
                 }
@@ -352,13 +410,12 @@ impl<T: Work> Executor<T> {
                 );
                 if limit != self.pool.limit.load(Ordering::Relaxed) {
                     self.pool.set_limit(limit);
-                    self.spawn_to(limit);
                 }
                 sampled = Instant::now();
                 completed = 0;
             }
             if error.is_none()
-                && (batch.len() >= 200
+                && (entries >= BATCH
                     || (!batch.is_empty() && last_emit.elapsed() >= Duration::from_millis(100))
                     || last_emit.elapsed() >= Duration::from_secs(1))
             {
@@ -367,6 +424,7 @@ impl<T: Work> Executor<T> {
                     next = None;
                     error = Some(failure);
                 }
+                entries = 0;
                 last_emit = Instant::now();
             }
         }
@@ -384,13 +442,15 @@ impl<T: Work> Executor<T> {
             };
             completed += T::completed(&event);
             if error.is_none() {
+                entries += T::count(&event);
                 batch.push(event);
             }
-            if error.is_none() && batch.len() >= 200 {
+            if error.is_none() && entries >= BATCH {
                 if let Err(failure) = emit(&self.pool, &mut batch, sink) {
                     self.pool.cancel();
                     error = Some(failure);
                 }
+                entries = 0;
             }
         }
         if error.is_none() && !batch.is_empty() {
@@ -428,6 +488,76 @@ mod tests {
         }
         fn completed(_: &()) -> u64 {
             0
+        }
+    }
+
+    /// Waits for as many others as were asked for to run at the same time.
+    struct Meets(Arc<std::sync::Barrier>);
+    impl Work for Meets {
+        type Outcome = ();
+        fn run(self, _: &Arc<Pool<Self>>) {
+            self.0.wait();
+        }
+        fn completed(_: &()) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn threads_are_started_only_for_tasks_that_wait_for_one() {
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut executor = Executor::new(Concurrency::filesystem(8), false);
+            let mut started = Vec::new();
+            for tasks in [1, 3, 2, 8] {
+                // Each round ends only if all its tasks run at once.
+                let all = Arc::new(std::sync::Barrier::new(tasks));
+                let round = (0..tasks).map(|_| Meets(all.clone()));
+                executor.run(round, false, &mut |_| Ok(())).unwrap();
+                started.push(executor.threads.len());
+            }
+            done.send(started).unwrap();
+        });
+        let started = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("tasks waited for a thread that was not started");
+        assert_eq!(started, [1, 3, 3, 8]);
+    }
+
+    /// Reports this many entries as one outcome.
+    struct Entries(usize);
+    impl Work for Entries {
+        type Outcome = Vec<()>;
+        fn run(self, pool: &Arc<Pool<Self>>) {
+            pool.outcome(vec![(); self.0]);
+        }
+        fn count(outcome: &Vec<()>) -> usize {
+            outcome.len()
+        }
+        fn completed(outcome: &Vec<()>) -> u64 {
+            outcome.len() as u64
+        }
+    }
+
+    #[test]
+    fn outcomes_are_handed_on_by_how_many_entries_they_are_about() {
+        // Each hand-over is a message where the removal runs elsewhere.
+        for each in [1, 6, 64, 1000] {
+            let mut executor = Executor::new(Concurrency::filesystem(2), false);
+            let mut handed = Vec::new();
+            let began = Instant::now();
+            let tasks = (0..12_000 / each).map(|_| Entries(each));
+            let mut sink = |outcomes: Vec<Vec<()>>| {
+                handed.push(outcomes.iter().map(Vec::len).sum::<usize>());
+                Ok(())
+            };
+            executor.run(tasks, false, &mut sink).unwrap();
+            assert_eq!(handed.iter().sum::<usize>(), 12_000 / each * each);
+            assert!(handed.iter().all(|&entries| entries < BATCH + each));
+            // What waits for 100 ms goes on its own.
+            let early = began.elapsed().as_millis() / 100 + 1;
+            let full = handed.iter().filter(|&&entries| entries >= BATCH).count();
+            assert!((handed.len() - full) as u128 <= early, "{each}: {handed:?}");
         }
     }
 

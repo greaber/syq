@@ -246,7 +246,8 @@ fn double_verbose_dry_run_reports_tcp_without_extra_connection() {
         .arg("--rsync-path")
         .arg(env!("CARGO_BIN_EXE_syq"))
         .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
-        .args(["--dry-run", "-vv", "-a"])
+        // A busy machine can seem to be far from itself.
+        .args(["--syq-no-udp", "--dry-run", "-vv", "-a"])
         .arg(t.s("src"))
         .arg(&remote)
         .arg("--no-progress")
@@ -377,7 +378,8 @@ fn double_verbose_dry_run_reports_ipv6_arrival_address_as_reachable() {
         .arg("--rsync-path")
         .arg(env!("CARGO_BIN_EXE_syq"))
         .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
-        .args(["--dry-run", "-vv", "-a"])
+        // A busy machine can seem to be far from itself.
+        .args(["--syq-no-udp", "--dry-run", "-vv", "-a"])
         .arg(t.s("src"))
         .arg(&remote)
         .arg("--no-progress")

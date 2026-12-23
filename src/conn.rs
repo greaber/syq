@@ -2449,6 +2449,8 @@ pub(crate) struct WorkerSetups {
     closed: std::sync::atomic::AtomicBool,
     /// The copy's round trip to its remote endpoint, once measured.
     round_trip: std::sync::OnceLock<std::time::Duration>,
+    #[cfg(test)]
+    patience: std::sync::OnceLock<std::time::Duration>,
 }
 
 #[derive(Default)]
@@ -2456,6 +2458,8 @@ struct SetupState {
     next: u64,
     /// A thread will terminate the logins that outlast `login_patience`.
     ending: bool,
+    #[cfg(test)]
+    ending_rounds: u64,
     /// Unreaped login processes and whether each leads its own process group;
     /// None for one that is about to start.
     logins: std::collections::HashMap<u64, Option<(libc::pid_t, bool)>>,
@@ -2501,6 +2505,19 @@ impl WorkerSetups {
         let _ = self.round_trip.set(time);
     }
 
+    #[cfg(test)]
+    fn set_patience(&self, patience: std::time::Duration) {
+        let _ = self.patience.set(patience);
+    }
+
+    fn patience(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(&patience) = self.patience.get() {
+            return patience;
+        }
+        login_patience(self.round_trip.get().copied().unwrap_or_default())
+    }
+
     /// The copy has ended, so the setups under way cannot be used: wake
     /// their waits, and end the logins that do not finish soon.
     pub(crate) fn cancel(self: &std::sync::Arc<Self>) {
@@ -2515,7 +2532,7 @@ impl WorkerSetups {
         if state.logins.is_empty() || state.ending {
             return;
         }
-        let patience = login_patience(self.round_trip.get().copied().unwrap_or_default());
+        let patience = self.patience();
         let setups = self.clone();
         state.ending = std::thread::Builder::new()
             .name("syq-end-logins".into())
@@ -2529,6 +2546,10 @@ impl WorkerSetups {
                     state.end_logins();
                 }
                 state.ending = false;
+                #[cfg(test)]
+                {
+                    state.ending_rounds += 1;
+                }
                 drop(state);
                 setups.wake.notify_all();
             })

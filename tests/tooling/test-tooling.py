@@ -51,5 +51,14 @@ class ForwardSignalsTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
 
 
+    def test_timeout_terminates_and_reaps_child(self):
+        children = tooling.ForwardSignals()
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            children.run("sleep", "30", timeout=0.2)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIsNone(children.child)
+
+
 if __name__ == "__main__":
     unittest.main()

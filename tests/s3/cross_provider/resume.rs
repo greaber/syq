@@ -27,7 +27,27 @@ pub(super) fn big_copy(temp: &Path, source: &Store, destination: &Store) -> Comm
     command
 }
 
-/// Interrupt a copy of the large object once the destination has its first
+/// Whether a copy has recorded its first part as written, and has begun to read the
+/// second.
+fn recorded_first_part(temp: &Path, source: &Store) -> bool {
+    let recorded = |database: &std::path::PathBuf| -> rusqlite::Result<u32> {
+        let read_only = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let database = rusqlite::Connection::open_with_flags(database, read_only)?;
+        database.busy_timeout(Duration::ZERO)?;
+        database.query_row("SELECT count(*) FROM parts", [], |row| row.get(0))
+    };
+    let second = |request: &Request| {
+        let range = request.headers.get("range");
+        range.is_some_and(|range| range.starts_with(&format!("bytes={PART}-")))
+    };
+    // By then, the database is set up. Reading it earlier could get in the way of that.
+    source.log().iter().any(second)
+        && databases(temp)
+            .iter()
+            .any(|database| recorded(database) == Ok(1))
+}
+
+/// Interrupt a copy of the large object once it has recorded its first
 /// part, while the read of the second waits out a throttle. Returns what the
 /// copy wrote to standard error.
 fn interrupt_after_first_part(
@@ -42,17 +62,7 @@ fn interrupt_after_first_part(
             .env("SYQ_S3_RETRIES", "src=3|dst=0")
             .args(options),
         temp,
-        || {
-            destination
-                .log()
-                .iter()
-                .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
-                && source.log().iter().any(|r| {
-                    r.headers
-                        .get("range")
-                        .is_some_and(|range| range.starts_with("bytes=5242880-"))
-                })
-        },
+        || recorded_first_part(temp, source),
     );
     assert!(!status.success(), "{text}");
     assert!(stopped < Duration::from_secs(8), "{stopped:?}");
@@ -179,11 +189,7 @@ fn keeps_its_automatic_part_size(gone: bool) {
     let (status, text, _) = interrupt(
         copy().env("SYQ_S3_RETRIES", "src=3|dst=0"),
         temp.path(),
-        || {
-            let state = destination.state.lock().unwrap();
-            let mut uploads = state.uploads.values();
-            uploads.any(|upload| upload.parts.contains_key(&1))
-        },
+        || recorded_first_part(temp.path(), &source),
     );
     assert!(!status.success(), "{text}");
     source.faults.lock().unwrap().throttle_range_from = None;
