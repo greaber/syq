@@ -41,6 +41,7 @@ mod completion;
 mod completion_details;
 mod compression;
 mod conn;
+mod connect;
 mod copy_policy;
 mod delegation;
 mod deletion;
