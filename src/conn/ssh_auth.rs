@@ -30,12 +30,10 @@ pub(crate) struct Diagnosis {
     pub(crate) names_marker: bool,
 }
 
-/// Pass `stderr` through live and report what it showed once it closes. When
-/// syq `connects` for this ssh, leave out what ssh adds to a failure to.
+/// Pass `stderr` through live and report what it showed once it closes.
 pub(crate) fn capture(
     mut stderr: ChildStderr,
     marker: Option<&'static str>,
-    connects: bool,
 ) -> std::io::Result<Receiver<Option<Diagnosis>>> {
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
@@ -43,31 +41,23 @@ pub(crate) fn capture(
         // Successful persistent SSH connections may keep this pipe open; nobody
         // waits for the reader after a successful helper handshake.
         let mut tail = Vec::new();
-        let mut show = |output: &[u8]| {
-            let _ = std::io::stderr().write_all(output);
-            tail.extend_from_slice(output);
-            if tail.len() > 8192 {
-                tail.drain(..tail.len() - 8192);
-            }
-        };
-        let mut filter = connects.then(crate::ssh_connect::WithoutAftermath::default);
         let mut chunk = [0; 4096];
         loop {
             match stderr.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(count) => match &mut filter {
-                    Some(filter) => show(&filter.pass(&chunk[..count])),
-                    None => show(&chunk[..count]),
-                },
+                Ok(count) => {
+                    let _ = std::io::stderr().write_all(&chunk[..count]);
+                    tail.extend_from_slice(&chunk[..count]);
+                    if tail.len() > 8192 {
+                        tail.drain(..tail.len() - 8192);
+                    }
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     let _ = send.send(None);
                     return;
                 }
             }
-        }
-        if let Some(filter) = filter {
-            show(&filter.finish());
         }
         let names_marker =
             marker.is_some_and(|marker| String::from_utf8_lossy(&tail).contains(marker));
@@ -206,7 +196,7 @@ mod tests {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let diagnosis = capture(child.stderr.take().unwrap(), marker, false)
+            let diagnosis = capture(child.stderr.take().unwrap(), marker)
                 .unwrap()
                 .recv()
                 .unwrap()

@@ -19,6 +19,7 @@ addressfamily any
 canonicalizehostname false
 checkhostip no
 nohostauthenticationforlocalhost no
+permitlocalcommand no
 tcpkeepalive true
 connectionattempts 1
 connecttimeout none
@@ -28,15 +29,12 @@ prefix = 'ProxyCommand='
 commands = [argument[len(prefix):] for argument in arguments if argument.startswith(prefix)]
 log = open(os.environ['FAKE_RSH_LOG'], 'a')
 if commands:
-    assert 'ProxyUseFdpass=yes' in arguments
+    assert arguments[:3] == ['-o', 'ProxyUseFdpass=yes', '-o'], arguments
     ours, theirs = socket.socketpair()
-    helper = subprocess.Popen(['/bin/sh', '-c', 'exec ' + commands[0]], stdin=theirs, stdout=theirs)
+    helper = subprocess.Popen([os.environ['SHELL'], '-c', 'exec ' + commands[0]], stdin=theirs, stdout=theirs)
     theirs.close()
     data, descriptors, _, _ = socket.recv_fds(ours, 1, 1)
-    if not descriptors:
-        sys.stderr.write('mm_receive_fd: recvmsg: expected received 1 got 0\r\n')
-        sys.stderr.write('proxy dialer did not pass back a connection\r\n')
-        sys.exit(255)
+    assert descriptors, 'no connection'
     assert helper.wait() == 0
     connection = socket.socket(fileno=descriptors[0])
     nodelay = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
@@ -51,8 +49,11 @@ os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
     ssh
 }
 
+/// Copies a file with a user's shell that prints something as it starts.
 fn copy(t: &Tmp, ssh: &Path) -> Output {
     write(&t.path("source"), b"payload");
+    let shell = t.path("bin/shell");
+    executable(&shell, b"#!/bin/sh\necho welcome\nexec /bin/sh \"$@\"\n");
     Command::new(env!("CARGO_BIN_EXE_syq"))
         .args(["cp", "source", "--to", "server", "--as"])
         .arg(t.path("copy"))
@@ -61,7 +62,7 @@ fn copy(t: &Tmp, ssh: &Path) -> Output {
         .env("HOME", t.path(""))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_RUNTIME_DIR", t.runtime())
-        .env("SHELL", "/bin/sh")
+        .env("SHELL", shell)
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("SYQ_NO_UPDATE_CHECK", "1")
         .current_dir(t.path(""))
@@ -88,39 +89,33 @@ fn a_login_uses_the_connection_syq_opened_with_nagle_off() {
 #[test]
 fn a_configured_proxy_is_left_to_ssh() {
     let t = Tmp::new();
-    let ssh = fake_ssh(&t, 9, "proxyjump bastion");
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let ssh = fake_ssh(&t, port, "proxyjump bastion");
     assert_output_ok(&copy(&t, &ssh));
     assert_eq!(fs::read(t.path("copy")).unwrap(), b"payload");
     let log = fs::read_to_string(t.path("rsh.log")).unwrap();
     assert!(log.lines().all(|line| line == "ssh connects"), "{log}");
 }
 
+/// ssh then tries for itself, and says what is wrong.
 #[test]
-fn a_refused_connection_is_reported_as_ssh_reports_it() {
+fn a_host_that_refuses_is_left_to_ssh() {
     let t = Tmp::new();
     let port = {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         server.local_addr().unwrap().port()
     };
-    let output = copy(&t, &fake_ssh(&t, port, ""));
-    assert!(!output.status.success());
-    let stderr = stderr_of(&output);
-    assert_eq!(
-        stderr.lines().next(),
-        Some(format!("ssh: connect to host 127.0.0.1 port {port}: Connection refused").as_str()),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("mm_receive_fd"), "{stderr}");
-    assert!(!stderr.contains("proxy dialer"), "{stderr}");
+    assert_output_ok(&copy(&t, &fake_ssh(&t, port, "")));
+    let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+    assert!(log.lines().all(|line| line == "ssh connects"), "{log}");
 }
 
-/// A connection attempt can last minutes, and nobody waits for it once ssh
-/// has ended.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_connection_attempt_ends_with_the_ssh_it_is_for() {
-    use std::os::fd::{AsRawFd as _, OwnedFd};
-    use std::os::unix::net::UnixStream;
+fn a_host_that_does_not_answer_is_soon_left_to_ssh() {
+    use std::os::fd::AsRawFd as _;
+    let t = Tmp::new();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     // Nobody accepts, so with a short queue later attempts get no answer.
@@ -131,28 +126,9 @@ fn a_connection_attempt_ends_with_the_ssh_it_is_for() {
     {
         queued.push(connection);
     }
-    let (ssh, output) = UnixStream::pair().unwrap();
-    let mut attempt = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .args(["--ssh-connect", "0", "yes", "server"])
-        .args([address.port().to_string(), address.ip().to_string()])
-        .stdin(Stdio::null())
-        .stdout(OwnedFd::from(output))
-        .spawn_guarded()
-        .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(attempt.try_wait().unwrap().is_none(), "still connecting");
-    drop(ssh);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = attempt.try_wait().unwrap() {
-            break status;
-        }
-        if std::time::Instant::now() > deadline {
-            attempt.kill().unwrap();
-            attempt.wait().unwrap();
-            panic!("the attempt outlived ssh");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    assert_eq!(status.code(), Some(255));
+    let started = std::time::Instant::now();
+    assert_output_ok(&copy(&t, &fake_ssh(&t, address.port(), "")));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+    assert!(log.lines().all(|line| line == "ssh connects"), "{log}");
 }

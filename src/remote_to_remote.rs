@@ -2930,7 +2930,6 @@ fn run_coordinated(
         let diagnosis = crate::conn::ssh_auth::capture(
             child.stderr.take().context("receiver errors missing")?,
             approving.map(|(named, _)| *named),
-            false,
         )
         .context("start SSH stderr reader")?;
         let mut input = child.stdin.take().context("receiver input missing")?;
