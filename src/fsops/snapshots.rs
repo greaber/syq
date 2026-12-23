@@ -584,10 +584,10 @@ fn attributes_either_way(
         let mut names = attributes.iter().map(|(name, _)| name);
         names.any(|name| name.starts_with(b"system."))
     });
-    if depends && mode != PRIVATE_PARTIAL_MODE && probe(PRIVATE_PARTIAL_MODE) != attributes {
-        return (None, true);
-    }
-    (attributes, depends)
+    let either_way = !depends
+        || mode == PRIVATE_PARTIAL_MODE
+        || attributes.is_some() && probe(PRIVATE_PARTIAL_MODE) == attributes;
+    (attributes.filter(|_| either_way), depends)
 }
 
 /// Where snapshot directories hold `target`: `lookup`, its path in the

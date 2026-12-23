@@ -6,6 +6,7 @@ protocol. tests/real-ssh additionally exercises real syq over real OpenSSH.
 """
 from support import SCRIPTS
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -100,6 +102,14 @@ exec /bin/sh -c "$*"
 '''
 
 
+REQUIRED_TOOLS = (
+    'bash', 'rsync', 'openssl', 'dd', 'split', 'cksum', 'cmp',
+    'awk', 'mktemp', 'mkdir', 'rm', 'cat', 'ps', 'sleep', 'sed',
+    'cp', 'mv', 'python3', 'sh', 'perl', 'df',
+)
+HOST_TOOLS = {name: shutil.which(name) for name in REQUIRED_TOOLS}
+
+
 class BenchmarkTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='syq-benchmark-test-')
@@ -117,20 +127,19 @@ class BenchmarkTests(unittest.TestCase):
         self.sentinel.write_text('existing user data')
         # Do not accidentally discover a developer's installed syq during the
         # missing-install test. All other commands use the host's real tools.
-        for name in ['bash', 'rsync', 'openssl', 'dd', 'split', 'cksum', 'cmp',
-                     'awk', 'mktemp', 'mkdir', 'rm', 'cat', 'ps', 'sleep', 'sed',
-                     'cp', 'mv', 'python3', 'sh', 'perl', 'df']:
-            executable = shutil.which(name)
+        for name in REQUIRED_TOOLS:
+            executable = HOST_TOOLS[name]
             if executable is None:
                 self.fail(f'Missing test prerequisite: {name}')
             (self.bin / name).symlink_to(executable)
         self.env = dict(os.environ, PATH=str(self.bin),
                         SYQ_BENCHMARK_TEST_SMALL_FIXTURES='1')
 
-    def invoke(self, *args, env=None):
+    def invoke(self, *args, env=None, scratch=None):
+        target = scratch or self.scratch
         return subprocess.run(
-            ['/bin/bash', str(SCRIPT), '--yes', '--mode', 'local', '--source-dir', str(self.scratch),
-             '--dest-dir', str(self.scratch), '--rounds', '1', '--workload', 'large', '--size', 'quick', *args],
+            ['/bin/bash', str(SCRIPT), '--yes', '--mode', 'local', '--source-dir', str(target),
+             '--dest-dir', str(target), '--rounds', '1', '--workload', 'large', '--size', 'quick', *args],
             env=env or self.env, capture_output=True, text=True, timeout=60,
         )
 
@@ -439,18 +448,34 @@ class BenchmarkTests(unittest.TestCase):
         self.assert_clean()
 
     def test_auto_sizes_with_syq_for_each_direction(self):
-        for mode in ['local', 'push', 'pull']:
+        def run_mode(mode):
+            scratch = self.root / f"scratch-{mode} with 'quotes' and $dollar"
+            scratch.mkdir()
+            sentinel = scratch / 'keep-me'
+            sentinel.write_text('existing user data')
+            result = self.invoke('--mode', mode, '--host', 'test-host',
+                                 '--workload', 'small', '--size', 'auto',
+                                 env=dict(self.env, BENCH_TEST_GROW='1',
+                                          SYQ_BENCHMARK_TEST_SMALL_FIXTURES='0'),
+                                 scratch=scratch)
+            return mode, scratch, sentinel, result
+
+        inner = configured_inner_jobs()
+        mode_workers = 1 if inner == 1 else min(3, inner) if inner is not None else 3
+        if mode_workers <= 1:
+            results = [run_mode(mode) for mode in ['local', 'push', 'pull']]
+        else:
+            with ThreadPoolExecutor(max_workers=mode_workers) as pool:
+                results = list(pool.map(run_mode, ['local', 'push', 'pull']))
+        for mode, scratch, sentinel, result in results:
             with self.subTest(mode=mode):
-                result = self.invoke('--mode', mode, '--host', 'test-host',
-                                     '--workload', 'small', '--size', 'auto',
-                                     env=dict(self.env, BENCH_TEST_GROW='1',
-                                              SYQ_BENCHMARK_TEST_SMALL_FIXTURES='0'))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('Generating 2048 files', result.stdout)
                 self.assertEqual(result.stdout.count('Verified sizing copy'), 2)
                 self.assertIn('small: 16777216 bytes per trial', result.stdout)
                 self.assertEqual(result.stdout.count('trial 1/1'), 3 if mode == 'local' else 2)
-                self.assert_clean()
+                self.assertEqual(sentinel.read_text(), 'existing user data')
+                self.assertEqual(list(scratch.iterdir()), [sentinel])
 
     def test_auto_rejects_missing_timing_with_fixed_size_recovery(self):
         result = self.invoke('--size', 'auto', '--workload', 'small',
@@ -797,5 +822,377 @@ class BenchmarkTests(unittest.TestCase):
                 pass
 
 
+SHUTDOWN_GRACE_SECONDS = 2.0
+POST_KILL_WAIT_SECONDS = 1.0
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+SLOW_TESTS = (
+    'test_auto_sizes_with_syq_for_each_direction',
+    'test_short_warmup_stops_at_limit_and_keeps_scored_size',
+    'test_remote_interruption_stops_child_and_cleans',
+    'test_warmup_can_be_skipped_and_manual_tuning_skips_it',
+    'test_auto_stops_at_available_space',
+    'test_warmup_precedes_scored_copies_in_both_directions',
+    'test_persistence_off_ignores_and_preserves_user_policy_and_runtime',
+    'test_push_and_pull_quoted_paths',
+    'test_piped_script_reads_answers_from_terminal',
+    'test_local_both_and_rotation',
+)
+
+
+def available_cpus():
+    if hasattr(os, 'process_cpu_count'):
+        return os.process_cpu_count() or os.cpu_count() or 2
+    if hasattr(os, 'sched_getaffinity'):
+        try:
+            return len(os.sched_getaffinity(0)) or os.cpu_count() or 2
+        except OSError:
+            pass
+    return os.cpu_count() or 2
+
+
+def configured_inner_jobs():
+    raw = os.environ.get('SYQ_TOOLING_INNER_JOBS')
+    if raw is None or not raw.strip():
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return None
+    return max(1, parsed)
+
+
+def discover_test_names(module):
+    suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+    names = []
+
+    def walk(item):
+        if isinstance(item, unittest.TestSuite):
+            for child in item:
+                walk(child)
+        else:
+            names.append(f'{item.__class__.__name__}.{item._testMethodName}')
+
+    walk(suite)
+    return names
+
+
+def _signal_group(pgid, signum):
+    try:
+        os.killpg(pgid, signum)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        try:
+            os.kill(pgid, signum)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+
+def _signal_pid(pid, signum):
+    try:
+        os.kill(pid, signum)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def run_worker(args, module=None):
+    report_path = os.environ.get('_SYQ_TRY_BENCHMARK_REPORT')
+    if not report_path:
+        unittest.main()
+        return 0
+    verbosity = 2 if any(a in ('-v', '--verbose') for a in args) else 1
+    names = [a for a in args if a not in ('-v', '--verbose')]
+    target_module = sys.modules[__name__] if module is None else module
+    suite = unittest.defaultTestLoader.loadTestsFromNames(names, module=target_module)
+    runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=verbosity)
+    result = runner.run(suite)
+    report = {
+        'tests_run': result.testsRun,
+        'skipped': [[test.id(), reason] for test, reason in result.skipped],
+        'failures': [[test.id(), tb] for test, tb in result.failures],
+        'errors': [[test.id(), tb] for test, tb in result.errors],
+        'expected_failures': [[test.id(), tb] for test, tb in result.expectedFailures],
+        'unexpected_successes': [test.id() for test in result.unexpectedSuccesses],
+        'was_successful': result.wasSuccessful(),
+    }
+    Path(report_path).write_text(json.dumps(report))
+    return 0 if result.wasSuccessful() else 1
+
+
+def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
+                 batch_size=3, grace_seconds=None):
+    target_module = sys.modules[__name__] if module is None else module
+    target_script = os.path.abspath(__file__) if script_path is None else str(script_path)
+    grace = SHUTDOWN_GRACE_SECONDS if grace_seconds is None else grace_seconds
+    names = discover_test_names(target_module)
+    if not names:
+        print('----------------------------------------------------------------------\n'
+              'Ran 0 tests in 0.000s\n\nNO TESTS RAN', file=sys.stderr)
+        return 5
+
+    slow_rank = {name: idx for idx, name in enumerate(SLOW_TESTS)}
+    slow = sorted(
+        (name for name in names if name.rsplit('.', 1)[-1] in slow_rank),
+        key=lambda name: slow_rank[name.rsplit('.', 1)[-1]],
+    )
+    slow_set = set(slow)
+    rest = [name for name in names if name not in slow_set]
+    batches = [[name] for name in slow]
+    for index in range(0, len(rest), max(1, batch_size)):
+        batches.append(rest[index:index + max(1, batch_size)])
+
+    default_workers = min(8, max(2, available_cpus()))
+    limit = default_workers if max_workers is None else max(1, max_workers)
+    workers = max(1, min(limit, len(batches)))
+    # When scripts/run-tooling-tests.py already owns our process group, keep
+    # workers in this same group so a parent SIGKILL stops workers and
+    # descendants atomically instead of orphaning session-isolated children.
+    own_sessions = os.environ.get('SYQ_TOOLING_RUNNER_OWNS_PGROUP') != '1'
+    signal_target = _signal_group if own_sessions else _signal_pid
+    base_env = dict(os.environ, _SYQ_TRY_BENCHMARK_WORKER='1')
+    started = time.monotonic()
+
+    waiting = list(batches)
+    running = []  # (proc, batch, log_path, report_path, worker_tmp)
+    active_ids = set()  # pgids when own_sessions else child pids
+    received = []
+    shutdown_deadline = None
+    escalated = False
+    post_kill_deadline = None
+    signaled = {}
+    KILL = float('inf')
+
+    def notify_workers():
+        count = len(received)
+        if not count:
+            return
+        if escalated:
+            for target_id in list(active_ids):
+                if signaled.get(target_id, 0) < KILL:
+                    signaled[target_id] = KILL
+                    if not signal_target(target_id, signal.SIGKILL):
+                        active_ids.discard(target_id)
+                        signaled.pop(target_id, None)
+            return
+        signum = received[0]
+        for target_id in list(active_ids):
+            prev = signaled.get(target_id, 0)
+            if prev < count:
+                signaled[target_id] = max(prev, count)
+                if not signal_target(target_id, signum):
+                    active_ids.discard(target_id)
+                    signaled.pop(target_id, None)
+
+    def receive(signum, frame):
+        nonlocal shutdown_deadline, escalated, post_kill_deadline
+        received.append(signum)
+        now = time.monotonic()
+        if shutdown_deadline is None:
+            shutdown_deadline = now + grace
+        if len(received) >= 2 and not escalated:
+            escalated = True
+            post_kill_deadline = now + POST_KILL_WAIT_SECONDS
+        notify_workers()
+
+    previous = {sig: signal.getsignal(sig) for sig in SIGNALS}
+    for sig in SIGNALS:
+        signal.signal(sig, receive)
+
+    total_run = 0
+    total_skipped = []
+    total_failures = []
+    total_errors = []
+    total_expected_failures = []
+    total_unexpected_successes = []
+    worker_failures = []
+    launch_index = 0
+
+    # Keep TemporaryDirectory outside try/finally so every worker is stopped and
+    # reaped before work_dir (and each worker's scoped TMPDIR) is removed.
+    with tempfile.TemporaryDirectory(prefix='syq-bench-') as work:
+        work_dir = Path(work)
+        try:
+            while running or (waiting and not received) or (received and active_ids):
+                progressed = False
+                while waiting and len(running) < workers and not received:
+                    batch = waiting.pop(0)
+                    launch_index += 1
+                    log_path = work_dir / f'{launch_index:03d}.log'
+                    report_path = work_dir / f'{launch_index:03d}.json'
+                    worker_tmp = work_dir / f't{launch_index}'
+                    worker_tmp.mkdir()
+                    cmd = [sys.executable, target_script]
+                    if verbosity > 1:
+                        cmd.append('-v')
+                    cmd.extend(batch)
+                    worker_env = dict(
+                        base_env,
+                        _SYQ_TRY_BENCHMARK_REPORT=str(report_path),
+                        TMPDIR=str(worker_tmp),
+                    )
+                    with open(log_path, 'wb') as log_file:
+                        proc = subprocess.Popen(
+                            cmd,
+                            env=worker_env,
+                            stdout=log_file,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=own_sessions,
+                        )
+                    running.append((proc, batch, log_path, report_path, worker_tmp))
+                    active_ids.add(proc.pid)
+                    progressed = True
+                    if received:
+                        notify_workers()
+
+                for entry in running[:]:
+                    proc, batch, log_path, report_path, worker_tmp = entry
+                    status = proc.poll()
+                    if status is None:
+                        continue
+                    running.remove(entry)
+                    progressed = True
+                    if not received or not own_sessions:
+                        active_ids.discard(proc.pid)
+                        signaled.pop(proc.pid, None)
+                    output = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
+                    log_path.unlink(missing_ok=True)
+                    report = None
+                    if report_path.exists():
+                        try:
+                            report = json.loads(report_path.read_text())
+                        except ValueError:
+                            report = None
+                        report_path.unlink(missing_ok=True)
+                    if not received:
+                        shutil.rmtree(worker_tmp, ignore_errors=True)
+                    if received:
+                        continue
+                    if report is None:
+                        worker_failures.append((batch, status, output))
+                        print('E' * len(batch), end='', file=sys.stderr, flush=True)
+                        continue
+                    total_run += report['tests_run']
+                    total_skipped.extend(report['skipped'])
+                    total_failures.extend(report['failures'])
+                    total_errors.extend(report['errors'])
+                    total_expected_failures.extend(report['expected_failures'])
+                    total_unexpected_successes.extend(report['unexpected_successes'])
+                    if not report['was_successful'] or status != 0:
+                        worker_failures.append((batch, status, output))
+                    if verbosity > 1:
+                        for line in output.splitlines():
+                            if ' ... ' in line:
+                                print(line, file=sys.stderr, flush=True)
+                    else:
+                        chars = (
+                            'F' * len(report['failures'])
+                            + 'E' * len(report['errors'])
+                            + 's' * len(report['skipped'])
+                            + 'x' * len(report['expected_failures'])
+                            + 'u' * len(report['unexpected_successes'])
+                        )
+                        passed = max(0, report['tests_run'] - len(report['skipped'])
+                                     - len(report['failures']) - len(report['errors'])
+                                     - len(report['expected_failures'])
+                                     - len(report['unexpected_successes']))
+                        print('.' * passed + chars, end='', file=sys.stderr, flush=True)
+
+                running_pids = {proc.pid for proc, *_ in running}
+                if received:
+                    now = time.monotonic()
+                    if not escalated and shutdown_deadline is not None and now >= shutdown_deadline:
+                        escalated = True
+                        post_kill_deadline = now + POST_KILL_WAIT_SECONDS
+                        notify_workers()
+                    for target_id in list(active_ids):
+                        if target_id not in running_pids and not signal_target(target_id, 0):
+                            active_ids.discard(target_id)
+                            signaled.pop(target_id, None)
+                    if escalated and not running_pids and post_kill_deadline is not None and now >= post_kill_deadline:
+                        break
+
+                if not progressed and (
+                        running or (waiting and not received) or (received and active_ids)):
+                    time.sleep(0.05)
+        finally:
+            if running or active_ids:
+                targets = set(active_ids) | {proc.pid for proc, *_ in running}
+                if escalated:
+                    for target_id in list(targets):
+                        signal_target(target_id, signal.SIGKILL)
+                    for proc, *_ in running:
+                        proc.wait()
+                else:
+                    for target_id in list(targets):
+                        if not signal_target(target_id, signal.SIGTERM):
+                            targets.discard(target_id)
+                    deadline = time.monotonic() + grace
+                    remaining = [proc for proc, *_ in running]
+                    while remaining or targets:
+                        for proc in remaining[:]:
+                            if proc.poll() is not None:
+                                remaining.remove(proc)
+                        targets = {tid for tid in targets if signal_target(tid, 0)}
+                        if not remaining and not targets:
+                            break
+                        if time.monotonic() >= deadline:
+                            for target_id in list(targets):
+                                signal_target(target_id, signal.SIGKILL)
+                            for proc in remaining:
+                                proc.wait()
+                            kill_end = time.monotonic() + POST_KILL_WAIT_SECONDS
+                            while targets and time.monotonic() < kill_end:
+                                targets = {tid for tid in targets if signal_target(tid, 0)}
+                                if targets:
+                                    time.sleep(0.05)
+                            break
+                        time.sleep(0.05)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+    if received:
+        raise SystemExit(128 + received[0])
+
+    if verbosity <= 1:
+        print(file=sys.stderr)
+    for batch, status, output in worker_failures:
+        print(f"\n--- {', '.join(batch)} (exit {status}) ---", file=sys.stderr)
+        if output:
+            print(output, end='' if output.endswith('\n') else '\n', file=sys.stderr)
+    elapsed = time.monotonic() - started
+    print(f'----------------------------------------------------------------------\n'
+          f'Ran {total_run} tests in {elapsed:.3f}s\n', file=sys.stderr)
+    infos = []
+    if total_failures:
+        infos.append(f'failures={len(total_failures)}')
+    if total_errors:
+        infos.append(f'errors={len(total_errors)}')
+    if total_skipped:
+        infos.append(f'skipped={len(total_skipped)}')
+    if total_expected_failures:
+        infos.append(f'expected failures={len(total_expected_failures)}')
+    if total_unexpected_successes:
+        infos.append(f'unexpected successes={len(total_unexpected_successes)}')
+    failed = bool(total_failures or total_errors or total_unexpected_successes or worker_failures)
+    if failed:
+        if not infos:
+            infos.append(f'failed batches={len(worker_failures)}')
+        print(f"FAILED ({', '.join(infos)})", file=sys.stderr)
+        return 1
+    suffix = f" ({', '.join(infos)})" if infos else ''
+    print(f'OK{suffix}', file=sys.stderr)
+    return 0
+
+
 if __name__ == '__main__':
+    args = sys.argv[1:]
+    if os.environ.get('_SYQ_TRY_BENCHMARK_WORKER') == '1':
+        sys.exit(run_worker(args))
+    inner = configured_inner_jobs()
+    if inner != 1 and all(a in ('-v', '--verbose') for a in args):
+        sys.exit(run_parallel(verbosity=2 if args else 1, max_workers=inner))
     unittest.main()

@@ -70,9 +70,9 @@ fn wall_clock() -> (u64, u32) {
 
 impl Node {
     /// Note a change made by a request that finishes now.
-    fn change(&mut self) {
-        self.changed = wall_clock();
-        self.touched = now();
+    fn change(&mut self, wall: (u64, u32), monotonic: u64) {
+        self.changed = wall;
+        self.touched = monotonic;
     }
 }
 
@@ -164,6 +164,12 @@ struct Volume {
     model: Option<Clock>,
     started: u64,
     clock: u64,
+    /// In virtual time no clock ticks during a FUSE wakeup batch, so timestamps
+    /// and relative deadlines can reuse one `clock_gettime` sample per wakeup.
+    /// In real time (`native`), fresh clocks preserve accurate deadlines.
+    virtual_time: bool,
+    monotonic: u64,
+    wall: Option<(u64, u32)>,
     pending: HashMap<u64, Request>,
     /// Requests so far that may be about a new name, to tell them apart.
     named: u64,
@@ -173,7 +179,7 @@ struct Volume {
 type Reply = Result<Vec<u8>, i32>;
 
 impl Volume {
-    fn new(device: OwnedFd, tree: Tree, disk: Option<u64>) -> Self {
+    fn new(device: OwnedFd, tree: Tree, disk: Option<u64>, virtual_time: bool) -> Self {
         Self {
             device,
             tree,
@@ -181,10 +187,24 @@ impl Volume {
             model: None,
             started: 0,
             clock: 0,
+            virtual_time,
+            monotonic: 0,
+            wall: None,
             pending: HashMap::new(),
             named: 0,
             load: Load::default(),
         }
+    }
+
+    fn timestamps(&mut self) -> ((u64, u32), u64) {
+        if !self.virtual_time {
+            return (wall_clock(), now());
+        }
+        let wall = *self.wall.get_or_insert_with(wall_clock);
+        if self.monotonic == 0 {
+            self.monotonic = now();
+        }
+        (wall, self.monotonic)
     }
 
     fn attributes(&self, id: u64) -> Result<Vec<u8>, i32> {
@@ -322,8 +342,9 @@ impl Volume {
     }
 
     fn touch(&mut self, directory: u64) {
+        let (wall, monotonic) = self.timestamps();
         if let Some(node) = self.tree.nodes.get_mut(&directory) {
-            node.change();
+            node.change(wall, monotonic);
             node.modified = node.changed;
         }
     }
@@ -333,8 +354,9 @@ impl Volume {
         if children.get(name).is_some() {
             return Err(libc::EEXIST);
         }
-        let mut node = Node::new(body, mode, wall_clock());
-        node.change();
+        let (wall, monotonic) = self.timestamps();
+        let mut node = Node::new(body, mode, wall);
+        node.change(wall, monotonic);
         let id = self.tree.put(parent, name, node);
         self.touch(parent);
         Ok(id)
@@ -352,9 +374,10 @@ impl Volume {
             _ => {}
         }
         self.tree.children(parent).unwrap().remove(name);
+        let (wall, monotonic) = self.timestamps();
         let node = self.tree.nodes.get_mut(&id).unwrap();
         node.links = node.links.saturating_sub(1);
-        node.change();
+        node.change(wall, monotonic);
         self.touch(parent);
         Ok(())
     }
@@ -378,7 +401,12 @@ impl Volume {
             self.tree.children(from).unwrap().remove(names.0);
         }
         (self.tree.children(to).ok_or(libc::ENOTDIR)?).insert(names.1, moved);
-        self.tree.nodes.get_mut(&moved).unwrap().change();
+        let (wall, monotonic) = self.timestamps();
+        self.tree
+            .nodes
+            .get_mut(&moved)
+            .unwrap()
+            .change(wall, monotonic);
         self.touch(from);
         self.touch(to);
         Ok(Vec::new())
@@ -387,6 +415,7 @@ impl Volume {
     fn set_attributes(&mut self, request: &Request) -> Reply {
         let valid = request.u32(0);
         let set = |bit: u32| valid & (1 << bit) != 0;
+        let (wall, monotonic) = self.timestamps();
         let node = (self.tree.nodes.get_mut(&request.node)).ok_or(libc::ENOENT)?;
         if set(0) {
             node.mode = (node.mode & libc::S_IFMT) | (request.u32(68) & 0o7777);
@@ -402,14 +431,14 @@ impl Volume {
                 return Err(libc::EISDIR);
             };
             content.bytes().resize(request.u64(16) as usize, 0);
-            node.modified = wall_clock();
+            node.modified = wall;
         }
         if set(8) {
-            node.modified = wall_clock();
+            node.modified = wall;
         } else if set(5) {
             node.modified = (request.u64(40), request.u32(60));
         }
-        node.change();
+        node.change(wall, monotonic);
         self.attribute_reply(request.node)
     }
 
@@ -523,9 +552,10 @@ impl Volume {
                 if self.child(node, name).is_ok() {
                     return Err(libc::EEXIST);
                 }
+                let (wall, monotonic) = self.timestamps();
                 let linked = self.tree.nodes.get_mut(&target).ok_or(libc::ENOENT)?;
                 linked.links += 1;
-                linked.change();
+                linked.change(wall, monotonic);
                 self.tree.children(node).unwrap().insert(name, target);
                 self.touch(node);
                 self.entry(target)
@@ -556,6 +586,7 @@ impl Volume {
             },
             op::WRITE => {
                 let (offset, data) = (request.u64(8) as usize, &request.body[40..]);
+                let (wall, monotonic) = self.timestamps();
                 let file = self.tree.nodes.get_mut(&node).ok_or(libc::ENOENT)?;
                 let Body::File(content) = &mut file.body else {
                     return Err(libc::EISDIR);
@@ -565,7 +596,7 @@ impl Volume {
                     bytes.resize(offset + data.len(), 0);
                 }
                 bytes[offset..offset + data.len()].copy_from_slice(data);
-                file.change();
+                file.change(wall, monotonic);
                 file.modified = file.changed;
                 let mut out = (data.len() as u32).to_le_bytes().to_vec();
                 out.extend([0; 4]);
@@ -606,9 +637,14 @@ impl Volume {
         unsafe { libc::write(self.device.as_raw_fd(), out.as_ptr().cast(), out.len()) };
     }
 
-    /// Answer what is due and return when something next is.
+    /// Answer what is due and return when something next is (absolute monotonic
+    /// nanoseconds).
     fn settle(&mut self) -> Option<u64> {
-        let at = now().saturating_sub(self.started);
+        self.model.as_ref()?;
+        let current = now();
+        self.monotonic = current;
+        self.wall = None;
+        let at = current.saturating_sub(self.started);
         let model = self.model.as_mut()?;
         let mut finished = Vec::new();
         self.load.request_nanoseconds += (at - self.clock) * model.outstanding() as u64;
@@ -620,6 +656,43 @@ impl Volume {
             self.reply(unique, &request);
         }
         next.map(|next| next + self.started)
+    }
+
+    /// Virtual-time helper: settle and return relative nanoseconds until the
+    /// next event without taking a second `clock_gettime` sample.
+    fn settle_wait(&mut self) -> Option<u64> {
+        let next = self.settle()?;
+        Some(next.saturating_sub(self.monotonic))
+    }
+
+    fn begin_batch(&mut self) {
+        if self.model.is_some() {
+            self.settle();
+        } else if self.virtual_time {
+            self.monotonic = now();
+            self.wall = None;
+        }
+    }
+
+    /// Answer anything due immediately at `self.clock` after accepting a batch,
+    /// and return how many nanoseconds until the next scheduled completion.
+    fn next_wait(&mut self) -> Option<u64> {
+        loop {
+            let model = self.model.as_mut()?;
+            let next = model.next(self.clock)?;
+            if next > self.clock {
+                return Some(next - self.clock);
+            }
+            let mut finished = Vec::new();
+            model.advance(self.clock, self.clock, |_, id| finished.push(id));
+            if finished.is_empty() {
+                return Some(0);
+            }
+            for unique in finished {
+                let request = self.pending.remove(&unique).expect("a pending request");
+                self.reply(unique, &request);
+            }
+        }
     }
 
     fn accept(&mut self, message: &[u8]) {
@@ -676,7 +749,7 @@ fn check(result: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 impl Mounted {
-    pub fn new(path: &Path, tree: Tree, disk: Option<u64>) -> io::Result<Self> {
+    pub fn new(path: &Path, tree: Tree, disk: Option<u64>, virtual_time: bool) -> io::Result<Self> {
         std::fs::create_dir_all(path)?;
         // SAFETY: plain system calls on valid strings; the new descriptors
         // are owned from here.
@@ -704,11 +777,11 @@ impl Mounted {
                 options.as_ptr().cast(),
             )
         })?;
-        let volume = Arc::new(Mutex::new(Volume::new(device, tree, disk)));
+        let volume = Arc::new(Mutex::new(Volume::new(device, tree, disk, virtual_time)));
         let wake = Arc::new(wake);
         let server = {
             let (volume, wake) = (volume.clone(), wake.clone());
-            std::thread::spawn(move || serve(&volume, &wake))
+            std::thread::spawn(move || serve(&volume, &wake, virtual_time))
         };
         Ok(Self {
             path: path.to_owned(),
@@ -763,6 +836,10 @@ impl Mounted {
             })
             .collect()
     }
+
+    pub fn verify(&self, files: &FileSet, version: u64) -> (u64, u64) {
+        self.volume.lock().unwrap().tree.verify(files, version)
+    }
 }
 
 impl Drop for Mounted {
@@ -773,12 +850,19 @@ impl Drop for Mounted {
     }
 }
 
-fn serve(volume: &Mutex<Volume>, wake: &OwnedFd) {
+fn serve(volume: &Mutex<Volume>, wake: &OwnedFd, virtual_time: bool) {
     let device = volume.lock().unwrap().device.as_raw_fd();
     let mut buffer = vec![0u8; PAYLOAD + 64 * 1024];
+    let mut wait = if virtual_time {
+        volume.lock().unwrap().settle_wait()
+    } else {
+        None
+    };
     loop {
-        let next = volume.lock().unwrap().settle();
-        let wait = next.map(|at| at.saturating_sub(now()));
+        if !virtual_time {
+            let next = volume.lock().unwrap().settle();
+            wait = next.map(|at| at.saturating_sub(now()));
+        }
         let time = wait.map(|wait| libc::timespec {
             tv_sec: (wait / 1_000_000_000) as libc::time_t,
             tv_nsec: (wait % 1_000_000_000) as libc::c_long,
@@ -801,10 +885,13 @@ fn serve(volume: &Mutex<Volume>, wake: &OwnedFd) {
             }
         }
         if ready[0].revents == 0 {
+            if virtual_time {
+                wait = volume.lock().unwrap().settle_wait();
+            }
             continue;
         }
         let mut volume = volume.lock().unwrap();
-        volume.settle();
+        volume.begin_batch();
         loop {
             // SAFETY: the buffer is writable for its length.
             let count = unsafe { libc::read(device, buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -818,6 +905,9 @@ fn serve(volume: &Mutex<Volume>, wake: &OwnedFd) {
             }
             volume.accept(&buffer[..count as usize]);
         }
+        if virtual_time {
+            wait = volume.next_wait();
+        }
     }
 }
 
@@ -830,7 +920,7 @@ mod tests {
         let mut tree = Tree::new();
         tree.fill(&FileSet::new(&[(2, 1)], 64, 1), 0);
         let device = std::fs::File::open("/dev/null").unwrap().into();
-        let mut volume = Volume::new(device, tree, None);
+        let mut volume = Volume::new(device, tree, None, true);
         let mut file = |opcode, body: &[u8]| {
             let body = body.to_vec();
             let request = Request {
@@ -859,7 +949,7 @@ mod tests {
         let mut tree = Tree::new();
         tree.fill(&files, 1);
         let device = std::fs::File::open("/dev/null").unwrap().into();
-        let mut volume = Volume::new(device, tree, None);
+        let mut volume = Volume::new(device, tree, None, true);
         let mut cost = |opcode, node, body: &[u8]| {
             let body = body.to_vec();
             (volume.ruled(&Request { opcode, node, body }))

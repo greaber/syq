@@ -152,9 +152,8 @@ pub fn proc_fd_path(file: &impl AsRawFd) -> String {
     format!("{PROC_FD_DIRECTORY}/{}", file.as_raw_fd())
 }
 
-/// Have a network filesystem ask its server for the attributes of `file` now,
-/// for later stats to find. A local one has nothing to ask. Nor can a kernel
-/// before Linux 4.11 be told to, or a sandbox that does not know `statx`.
+/// Have a network filesystem ask its server for the attributes of the regular
+/// file `file` now, for later stats to find. A local one has nothing to ask.
 #[cfg(target_os = "linux")]
 pub fn refresh_attributes(file: &File) -> io::Result<()> {
     let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
@@ -168,10 +167,9 @@ pub fn refresh_attributes(file: &File) -> io::Result<()> {
             stat.as_mut_ptr(),
         )
     });
-    match asked {
-        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => Ok(()),
-        asked => asked,
-    }
+    // So does opening it to be read, where there is no such call: before Linux
+    // 4.11, and in a sandbox that does not know it.
+    asked.or_else(|_| File::open(proc_fd_path(file)).map(drop))
 }
 
 /// macOS has no call for it, and asks when a file is opened.

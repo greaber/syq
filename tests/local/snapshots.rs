@@ -973,6 +973,44 @@ fn a_snapshot_file_is_linked_although_its_other_names_come_and_go() {
     }
 }
 
+/// A snapshot file that changes while it is held, contents and all, is not
+/// linked by a worker that takes the file over either, which looks for a
+/// match afresh, though size and time still match.
+#[cfg(debug_assertions)]
+#[test]
+fn a_changed_snapshot_file_is_compared_after_a_reconnect() {
+    for existing in [false, true] {
+        let tree = Tmp::new();
+        fixture(&tree, "src/file", b"good");
+        fixture(&tree, "old/file", b"good");
+        if existing {
+            fixture(&tree, "dst/file", b"existing");
+        }
+        let (ready, go) = (tree.path("ready"), tree.path("continue"));
+        let dropped = tree.path("dropped");
+        let mut child = ssh_pull_command(&tree, "--link-dest=old")
+            .arg("--srcs-in")
+            .arg(tree.path("src"))
+            .args(["--into", "dst", "--performance-tuning=workers=1"])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_SNAPSHOT_HELD_FILE", &ready)
+            .env("SYQ_TEST_SNAPSHOT_LINK_FILE", &go)
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "file-hash")
+            .env("SYQ_TEST_DROP_MARKER", &dropped)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "held snapshot file");
+        fixture(&tree, "old/file", b"evil");
+        release_confinement_barrier(&go);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert!(dropped.exists(), "existing={existing}");
+        assert_eq!(read(&tree.path("dst/file")), b"good", "existing={existing}");
+        assert_ne!(inode(&tree, "dst/file"), inode(&tree, "old/file"));
+    }
+}
+
 /// Linking a file needs no permission to read it, as leaving an unchanged one
 /// alone does not. Comparing its contents does.
 #[cfg(target_os = "linux")]

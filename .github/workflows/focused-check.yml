@@ -70,8 +70,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ inputs.runner == 'macos-intel' && 'ci-macos_intel-fast-v2' || inputs.runner == 'macos' && 'macos-suite-v2' || 'ci-rust-v2' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ inputs.runner == 'macos-intel' && 'ci-macos_intel-fast-v3' || inputs.runner == 'macos' && 'macos-suite-v3' || 'ci-rust-v3' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-${{ inputs.runner == 'macos-intel' && 'ci-macos_intel-fast-v3' || inputs.runner == 'macos' && 'macos-suite-v3' || 'ci-rust-v3' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-${{ inputs.runner == 'macos-intel' && 'ci-macos_intel-fast-v2' || inputs.runner == 'macos' && 'macos-suite-v2' || 'ci-rust-v2' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Install the pinned Rust test runner
         if: inputs.cargo_cache

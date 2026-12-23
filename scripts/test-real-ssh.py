@@ -45,6 +45,41 @@ NEW_GROUP = "# The cases from here on run in another lab."
 FINAL_CHECKS = "# Final checks after every selected case."
 # The entrypoint runs these checks as root before the scenarios.
 ROOT_SECURITY = "privileged copies keep root security checks"
+# Measured relative weights (seconds) for longest-first parallel scheduling so
+# slow labs start immediately instead of trailing alone at the end. Keyed by
+# case name so --case/--skip-case subsets still weight remaining work accurately.
+HEAVY_CASE_WEIGHTS = {
+    "forward copies authorized through the return connection": 210,
+    "copies between two other servers run on the enrolled source": 170,
+    "remote commands run through the return connection": 150,
+    "servers copy files from the laptop it approves": 125,
+    "login keys sign restricted copies": 120,
+    "copies between a server and a bucket signed by the invoking machine": 120,
+    "storage authorization through the return connection": 110,
+    "privileged copies keep root security checks": 100,
+    "restricted copies refuse an SSH control-plane destination": 95,
+    "native tools reuse laptop-approved account connections": 80,
+    "return heartbeat timeout reconnects without toggling persistence": 70,
+    "restricted SSH worker handshake, revocation, and resume": 70,
+    "a copy refused by a receiver of another build updates it on the next copy": 70,
+    "destination coordinator with the reversed constrained-agent edge": 70,
+    "hardlinks survive SSH and TCP copies, updates, reruns, and pulls": 45,
+}
+
+
+def default_jobs(cpu_count=None):
+    """Default parallel lab count; oversubscribes small hosts because SSH labs
+    spend most of their time waiting on I/O, timers, and bandwidth limits."""
+    cpus = os.cpu_count() if cpu_count is None else cpu_count
+    return min(6, max(2, (cpus or 2) * 3 // 2))
+
+
+def schedule_groups(groups):
+    """Order groups longest-first (preserving file order on ties) for parallel runs."""
+    def weight(group):
+        known = [HEAVY_CASE_WEIGHTS[name] for name in group if name in HEAVY_CASE_WEIGHTS]
+        return max(known) if known else 5 * len(group)
+    return sorted(groups, key=weight, reverse=True)
 
 
 class Die(Exception):
@@ -113,7 +148,7 @@ def run_groups(groups, jobs, profile, image, state, earlier):
     """Run each group of cases with this script in a lab of its own, `jobs` at a
     time. Each group's output goes to a file in `state` and is printed when it
     ends. `earlier` handled signals until now."""
-    waiting = list(groups)
+    waiting = schedule_groups(groups)
     running = []
     failed = []
     received = []
@@ -217,7 +252,7 @@ def lab():
     image = None
     includes = []
     skips = []
-    jobs = min(6, max(2, os.cpu_count() or 2))
+    jobs = default_jobs()
     arguments = sys.argv[1:]
     if arguments == ["--list-cases"]:
         return list_cases()

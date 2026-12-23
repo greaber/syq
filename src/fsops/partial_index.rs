@@ -50,6 +50,8 @@ struct Cache {
     clock: u64,
     last_revisit: u64,
     scans: usize,
+    #[cfg(test)]
+    limits: Option<(usize, usize)>,
 }
 
 // Beyond this many, ask again: 19 MiB at most.
@@ -61,6 +63,29 @@ const WITHOUT_MAX: usize = 1 << 20;
 const LARGE_LISTING_TURN: usize = 8;
 
 impl Cache {
+    fn max_directories(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.limits
+                .map_or(PARTIAL_DIRECTORY_CACHE_MAX, |(directories, _)| directories)
+        }
+        #[cfg(not(test))]
+        {
+            PARTIAL_DIRECTORY_CACHE_MAX
+        }
+    }
+
+    fn max_names(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.limits.map_or(PARTIAL_CACHE_NAMES, |(_, names)| names)
+        }
+        #[cfg(not(test))]
+        {
+            PARTIAL_CACHE_NAMES
+        }
+    }
+
     fn listing(&mut self, key: &Directory) -> Listing {
         if self
             .without
@@ -81,13 +106,14 @@ impl Cache {
             return entry.listing.clone();
         }
         self.scans += 1;
-        let full = self.directories.len() == PARTIAL_DIRECTORY_CACHE_MAX;
-        let large =
-            self.scans.is_multiple_of(LARGE_LISTING_TURN) && self.names() > PARTIAL_CACHE_NAMES;
+        let max_directories = self.max_directories();
+        let max_names = self.max_names();
+        let full = self.directories.len() == max_directories;
+        let large = self.scans.is_multiple_of(LARGE_LISTING_TURN) && self.names() > max_names;
         let turn = if large {
             LARGE_LISTING_TURN
         } else {
-            PARTIAL_DIRECTORY_CACHE_MAX
+            max_directories
         };
         // Periodically rotate an idle listing so that old directories
         // cannot stay pinned through a long run of misses. Above the name
@@ -270,6 +296,22 @@ impl PartialDirectories {
     pub(super) fn size(&self) -> (usize, usize) {
         let cache = self.0.lock().unwrap();
         (cache.directories.len(), cache.names())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_limits_for_test(&self, max_directories: usize, max_names: usize) {
+        let mut cache = self.0.lock().unwrap();
+        assert!(
+            cache.directories.is_empty() && cache.scans == 0,
+            "partial cache limits must be configured before any scan"
+        );
+        cache.limits = Some((max_directories, max_names));
+    }
+
+    #[cfg(test)]
+    pub(super) fn limits(&self) -> (usize, usize) {
+        let cache = self.0.lock().unwrap();
+        (cache.max_directories(), cache.max_names())
     }
 }
 

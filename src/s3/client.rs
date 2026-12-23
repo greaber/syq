@@ -227,7 +227,12 @@ impl Intercept for ObserveOutage {
             Some(429 | 503) => response.and_then(super::retry::server_delay),
             _ => None,
         };
-        super::tuning::attempted(status, wait.unwrap_or_default());
+        let wait = wait.unwrap_or_default();
+        super::tuning::attempted(status, wait);
+        // An answer that begins with 200 can end with an error.
+        let accepted = context.output_or_error().is_some_and(|r| r.is_ok());
+        let refused = matches!(status, Some(429 | 503)).then_some(wait);
+        super::tuning::Peers::attempted(accepted, refused);
         Ok(())
     }
     fn read_after_execution(
@@ -758,6 +763,15 @@ pub(super) type DiscoveredRegion = std::sync::Arc<std::sync::OnceLock<String>>;
 
 type Connection = (Client, Option<String>, Option<DiscoveredRegion>);
 
+/// True when the resolved S3 endpoint uses plain HTTP. Unlike
+/// `checksum::plain_http`, this inspects the real scheme regardless of test
+/// overrides so plain-HTTP endpoints never pay to load system TLS roots.
+fn is_plain_http_endpoint(endpoint: Option<&str>) -> bool {
+    endpoint
+        .and_then(|url| url::Url::parse(url).ok())
+        .is_some_and(|url| url.scheme() == "http")
+}
+
 async fn connect_with(
     options: &mut Options,
     shared: aws_types::SdkConfig,
@@ -767,8 +781,41 @@ async fn connect_with(
     outage: Option<std::sync::Arc<super::outage::Outage>>,
     fixed_region: bool,
 ) -> Result<Connection> {
+    // Let the SDK resolve configured endpoints so its environment and profile
+    // ignore settings apply. Record the endpoint actually used for recovery.
+    let endpoint = options
+        .endpoint
+        .clone()
+        .or_else(|| {
+            shared.service_config().and_then(|service| {
+                service.load_config(
+                    aws_types::service_config::ServiceConfigKey::builder()
+                        .service_id("S3")
+                        .env("AWS_ENDPOINT_URL")
+                        .profile("endpoint_url")
+                        .build()
+                        .expect("all service configuration key fields are set"),
+                )
+            })
+        })
+        .or_else(|| shared.endpoint_url().map(str::to_owned));
+    options.endpoint = endpoint.clone();
+    if let Some(endpoint) = &endpoint {
+        super::validate_endpoint(endpoint)?;
+    }
+
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
-    let transport = transport::http_client_for(options.short_of_memory);
+    // Pre-warm system TLS roots before the first request on HTTPS endpoints so
+    // root loading neither blocks a Tokio worker nor inflates ControlLatency,
+    // while plain-HTTP endpoints avoid loading system roots altogether.
+    let transport = if is_plain_http_endpoint(endpoint.as_deref()) {
+        transport::http_client_for(options.short_of_memory)
+    } else {
+        let tls = tokio::task::spawn_blocking(crate::tls::client_config)
+            .await
+            .context("load system TLS roots")?;
+        transport::http_client_with_tls(tls, options.short_of_memory)
+    };
     let transport = super::cancel::client(transport, uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
@@ -799,28 +846,7 @@ async fn connect_with(
     if let Some(outage) = outage {
         config = config.interceptor(ObserveOutage(outage));
     }
-
-    // Let the SDK resolve configured endpoints so its environment and profile
-    // ignore settings apply. Record the endpoint actually used for recovery.
-    let endpoint = options
-        .endpoint
-        .clone()
-        .or_else(|| {
-            shared.service_config().and_then(|service| {
-                service.load_config(
-                    aws_types::service_config::ServiceConfigKey::builder()
-                        .service_id("S3")
-                        .env("AWS_ENDPOINT_URL")
-                        .profile("endpoint_url")
-                        .build()
-                        .expect("all service configuration key fields are set"),
-                )
-            })
-        })
-        .or_else(|| shared.endpoint_url().map(str::to_owned));
-    options.endpoint = endpoint.clone();
     if let Some(endpoint) = endpoint {
-        super::validate_endpoint(&endpoint)?;
         config = config.endpoint_url(endpoint).force_path_style(true);
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)
@@ -2555,6 +2581,98 @@ mod tests {
         assert!(looks_up_region(None, None));
         assert!(!looks_up_region(Some("eu-central-1"), None));
         assert!(!looks_up_region(None, Some("https://storage.example")));
+    }
+
+    #[test]
+    fn plain_http_endpoint_detection_matches_actual_scheme() {
+        assert!(is_plain_http_endpoint(Some("http://127.0.0.1:9000")));
+        assert!(is_plain_http_endpoint(Some("HTTP://storage.example:8080")));
+        assert!(!is_plain_http_endpoint(Some("https://storage.example")));
+        assert!(!is_plain_http_endpoint(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_with_prewarms_tls_for_https_and_skips_it_for_plain_http() {
+        use crate::process::CommandExt as _;
+        const CHILD: &str = "SYQ_TEST_S3_CONNECT_TLS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(!crate::tls::roots_loaded());
+            let shared = aws_types::SdkConfig::builder()
+                .behavior_version(aws_config::BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .build();
+            let mut plain = Options::for_bucket(
+                "bucket".into(),
+                crate::s3::prefix::Service {
+                    prefix: "s3".into(),
+                    endpoint: Some("http://127.0.0.1:1".into()),
+                    region: Some("us-east-1".into()),
+                    ..Default::default()
+                },
+            );
+            connect_with(
+                &mut plain,
+                shared.clone(),
+                std::sync::Arc::default(),
+                std::sync::Arc::default(),
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !crate::tls::roots_loaded(),
+                "plain HTTP endpoint must not load TLS roots even with SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS"
+            );
+
+            let mut https = Options::for_bucket(
+                "bucket".into(),
+                crate::s3::prefix::Service {
+                    prefix: "s3".into(),
+                    endpoint: Some("https://127.0.0.1:1".into()),
+                    region: Some("us-east-1".into()),
+                    ..Default::default()
+                },
+            );
+            connect_with(
+                &mut https,
+                shared,
+                std::sync::Arc::default(),
+                std::sync::Arc::default(),
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(
+                crate::tls::roots_loaded(),
+                "HTTPS endpoint must pre-warm TLS roots before the first request"
+            );
+            return;
+        }
+        let temp = crate::test_support::tempdir().unwrap();
+        let empty = temp.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "s3::client::tests::connect_with_prewarms_tls_for_https_and_skips_it_for_plain_http",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS", "1")
+            .env("SSL_CERT_FILE", &empty)
+            .env_remove("SSL_CERT_DIR")
+            .capture_output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]
