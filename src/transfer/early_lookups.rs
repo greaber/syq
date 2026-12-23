@@ -243,11 +243,11 @@ impl Planner<'_> {
     }
 
     /// Requests sent to the destination other than batch lookups: any of
-    /// them may have changed what a lookup sent before it saw.
+    /// them may have changed what a lookup sent before it saw. Those of a
+    /// preview do not count.
     pub(super) fn other_requests(&self) -> u64 {
-        self.dst
-            .requests_sent()
-            .map_or(0, |sent| sent.wrapping_sub(self.early_lookups.sent))
+        let sent = self.dst.requests_sent().filter(|_| !self.opts.dry_run);
+        sent.map_or(0, |sent| sent.wrapping_sub(self.early_lookups.sent))
     }
 
     pub(super) fn count_batch_lookup(&mut self) {
@@ -323,15 +323,12 @@ impl Planner<'_> {
             return;
         }
         let ahead = self.early_lookups.quiet_run;
-        let strict_metadata = self.opts.expressions.update.is_some();
         let after = self.other_requests();
         for early in self.early_lookups.shown.iter_mut().take(ahead) {
             if early.reply.is_some() || (early.directories.is_empty() && early.others.is_empty()) {
                 continue;
             }
-            let Some(request) =
-                Request::plan_batch(&early.directories, &early.others, strict_metadata)
-            else {
+            let Some(request) = batch_lookup(self.opts, &early.directories, &early.others) else {
                 continue;
             };
             // A failure to send is reported by the batch's lookup in turn.
