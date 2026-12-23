@@ -36,8 +36,9 @@ When syq uploads a file to S3, it usually stores a hash of the contents in the
 object's metadata. S3 takes metadata only at the start of an upload, so syq
 then has to read the whole file before it can send any of it. To save time,
 `syq cp` sends large local files over HTTPS while it reads them, and stores no
-hash with them unless it had to compare the file first. Large files are those
-sent in several parts: usually over 16 MiB, or over 8 MiB on Tigris.
+hash with them unless it compared the file with a stored hash first. Large
+files are those sent in several parts: usually over 16 MiB, or over 8 MiB on
+Tigris.
 
 To store a hash with large files too, upload them with
 `--integrity-checking transfer=blake3`. `--compare hash` and
@@ -47,7 +48,8 @@ object that is already there and unchanged.
 In copies between local files and S3, when sizes match but timestamps differ,
 syq compares the local file with the stored hash, if the object has one,
 instead of copying it. For an object without one, it uses a full-object
-checksum that S3 reports, and copies the file again if there is none. With
+checksum that S3 reports, or else the MD5 that the ETag of an object uploaded
+in one piece usually is. If there is none, it copies the file again. With
 `--compare hash`, it compares every file whose size matches, downloading any
 object without a stored BLAKE3 hash. For large objects, that can take hundreds
 of requests and a few hundred megabytes of memory. It counts toward a
