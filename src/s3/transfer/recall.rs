@@ -41,7 +41,7 @@ use std::{
     os::{fd::AsRawFd as _, unix::fs::MetadataExt as _},
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         Arc,
     },
     time::Duration,
@@ -162,7 +162,7 @@ impl Engine {
             return Ok(false);
         }
         keys.sort_unstable();
-        let Some(error) = self.read_pages(&keys, seen).await? else {
+        let Some(error) = self.read_pages(&keys, &**seen).await? else {
             return Ok(true);
         };
         self.progress.warning(&format!(
@@ -172,7 +172,7 @@ impl Engine {
     }
     /// Read the pages of the destination that would show `keys`, which are
     /// sorted. Returns why not, if they could not be read.
-    async fn read_pages(&self, keys: &[&str], seen: &Seen) -> Result<Option<String>> {
+    async fn read_pages(&self, keys: &[&str], notes: &impl Notes) -> Result<Option<String>> {
         let prefix = &self.destination_prefixes()?[0];
         let requests = self
             .destination_listing_concurrency()
@@ -184,7 +184,7 @@ impl Engine {
             store.most = PAGE;
         }
         let limits = (store.most, requests, &*self.cancelled);
-        let read = read(&store, prefix, keys, seen, limits).await;
+        let read = read(&store, prefix, keys, notes, limits).await;
         let failure = read.as_ref().err().map(|error| format!("{error:#}"));
         self.optional_listing(read)?;
         Ok(failure)
@@ -396,19 +396,54 @@ impl Engine {
     /// that shows which are absent goes on if many are left. Returns whether the
     /// first few are.
     pub(super) async fn compare_plan(&self, plan: &[impl Compared]) -> Result<bool> {
-        let (Some(discovery), Some(seen)) = (self.discovery.get(), self.seen.get()) else {
+        let Some(discovery) = self.discovery.get() else {
             return Ok(false);
         };
-        let Some(sample) = discovery.sample() else {
+        let Some((shown, planned)) = discovery.sample() else {
             return Ok(false);
         };
-        let copied = self.looks_copied(plan, sample);
-        let left = match copied {
-            true => self.compare_pages(plan, seen).await?,
-            false => plan.len(),
+        let mut copied = false;
+        let left = match self.seen.get() {
+            // What is there is enough to know.
+            _ if self.args.ignore_existing => match mostly_there(plan.len(), shown, planned) {
+                true => self.find_existing(plan, discovery).await?,
+                false => plan.len(),
+            },
+            Some(seen) if self.looks_copied(plan, (shown, planned)) => {
+                copied = true;
+                self.compare_pages(plan, seen).await?
+            }
+            _ => plan.len(),
         };
         discovery.follow(left >= discovery::BACKGROUND_KEYS);
         Ok(copied)
+    }
+    /// List where the objects of `plan`, which is in key order, would be, and
+    /// tell `discovery` which are there, until most are not. Returns how many
+    /// no page has shown.
+    async fn find_existing(
+        &self,
+        plan: &[impl Compared],
+        discovery: &discovery::Discovery,
+    ) -> Result<usize> {
+        let mut left = plan.len();
+        for (stage, plan) in plan.chunks(STAGE).enumerate() {
+            let keys: Vec<_> = plan.iter().map(|planned| planned.key()).collect();
+            let keys: Vec<_> = keys.iter().map(|key| key.as_ref()).collect();
+            let existing = Existing {
+                discovery,
+                first: stage * STAGE,
+                keys: &keys,
+                found: AtomicUsize::new(0),
+            };
+            let failed = self.read_pages(&keys, &existing).await?.is_some();
+            let found = existing.found.into_inner();
+            left -= found;
+            if failed || found * 2 < keys.len() {
+                break;
+            }
+        }
+        Ok(left)
     }
     /// Whether the first few objects of the destination are copies of what is
     /// planned: of so many that a page showed, these positions.
@@ -1013,6 +1048,44 @@ pub(super) fn holds_files(destination: Option<&Arc<super::Destination>>, path: &
     destination.is_some_and(|destination| empty(&destination.root).is_ok_and(|empty| !empty))
 }
 
+/// Whether nearly all of so many planned objects seem to be there: of the first
+/// few that a page has `shown`, these are at `planned` positions. Pages come one
+/// round trip before the requests about what they leave out. All of these at once
+/// are sooner answered if there are fewer than a page holds, or many are left.
+fn mostly_there(plan: usize, shown: usize, planned: &[usize]) -> bool {
+    let passed = planned.last().map_or(0, |last| last + 1);
+    plan >= PAGE && planned.len() * 2 >= shown && planned.len() * 10 > passed * 9
+}
+
+/// What takes note of the objects that pages show.
+trait Notes {
+    /// Whether that tells something about the object of a planned key.
+    fn note(&self, entry: &listing::engine::Entry) -> bool;
+}
+impl Notes for Seen {
+    fn note(&self, entry: &listing::engine::Entry) -> bool {
+        self.listed(entry) || self.unknown(&entry.key).is_some()
+    }
+}
+/// The part of a plan that a copy with `--if-exists=keep` looks for.
+struct Existing<'a> {
+    discovery: &'a discovery::Discovery,
+    /// The position of the first of `keys` in the plan.
+    first: usize,
+    keys: &'a [&'a str],
+    found: AtomicUsize,
+}
+impl Notes for Existing<'_> {
+    fn note(&self, entry: &listing::engine::Entry) -> bool {
+        let at = self.keys.binary_search(&entry.key.as_str());
+        if let Ok(at) = at {
+            let new = self.discovery.shows(self.first + at, entry.size);
+            self.found.fetch_add(new.into(), Relaxed);
+        }
+        at.is_ok()
+    }
+}
+
 /// Pages of at most so many keys.
 struct Pages {
     store: listing::S3,
@@ -1043,18 +1116,18 @@ fn page_size(keys: usize, requests: usize) -> usize {
 }
 
 /// Read the pages under `prefix` that would show `keys`, which are sorted,
-/// and note in `seen` what they do show. Sends `requests` at a time
+/// and tell `notes` what they do show. Sends `requests` at a time
 /// for `most` keys each, until told to `stop`.
 async fn read(
     store: &impl Store,
     prefix: &str,
     keys: &[&str],
-    seen: &Seen,
+    notes: &impl Notes,
     (most, requests, stop): (usize, usize, &AtomicBool),
 ) -> Result<()> {
     // These list in no useful order, and refuse to start after a key.
     if store.slash_only() {
-        return walk(store, prefix, None, keys, seen, (most, stop)).await;
+        return walk(store, prefix, None, keys, notes, (most, stop)).await;
     }
     let room = most / ROOM;
     let pages = keys.len().saturating_sub(room).div_ceil(most - room);
@@ -1065,7 +1138,7 @@ async fn read(
                 prefix,
                 Some(predecessor(keys[0])),
                 keys,
-                seen,
+                notes,
                 (most, stop),
             )
         })
@@ -1080,7 +1153,7 @@ async fn walk(
     prefix: &str,
     after: Option<String>,
     keys: &[&str],
-    seen: &Seen,
+    notes: &impl Notes,
     (most, stop): (usize, &AtomicBool),
 ) -> Result<()> {
     let mut missing = keys.len();
@@ -1093,9 +1166,9 @@ async fn walk(
         let page = Page::shown(page)?;
         let mut found = 0;
         for entry in &page.entries {
-            let same = seen.listed(entry);
+            let tells = notes.note(entry);
             let expected = keys.binary_search(&entry.key.as_str()).is_ok();
-            found += usize::from(expected && (same || seen.unknown(&entry.key).is_some()));
+            found += usize::from(expected && tells);
         }
         missing = missing.saturating_sub(found);
         // Where a listing starts after a key, it goes on in some order.

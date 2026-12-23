@@ -723,7 +723,8 @@ impl Discovery {
         let bucket = options.bucket.as_str();
         let divides = listing::lists_in_byte_order(options.endpoint.as_deref(), bucket);
         if listing::lists_in_key_order(bucket) && !divides {
-            return Self::start_unordered(client, bucket, segments, keys, progress).await;
+            let keeps = args.ignore_existing;
+            return Self::start_unordered(client, bucket, segments, keys, keeps, progress).await;
         }
         let decisions = Arc::new(Decisions::new(keys.len()));
         let listings = segments.len().min(LISTINGS);
@@ -794,12 +795,15 @@ impl Discovery {
     /// (`trusts_absence`); in another order only a complete listing does.
     /// So each prefix is listed whole, within the pages the copy would
     /// otherwise wait for, while the copy goes on: a key the listing has not
-    /// decided by the time the copy reaches it gets a HEAD.
+    /// decided by the time the copy reaches it gets a HEAD. A copy that `keeps`
+    /// what exists first looks whether that is what it plans
+    /// ([`Self::sample`]).
     async fn start_unordered(
         client: aws_sdk_s3::Client,
         bucket: &str,
         segments: Vec<Segment>,
         mut keys: Keys,
+        keeps: bool,
         progress: Arc<Progress>,
     ) -> Result<Self> {
         let sampled = keys.first.take();
@@ -821,7 +825,8 @@ impl Discovery {
         // A few keys arrive as soon as one does, and show whether the files
         // of the plan are there.
         let compares = walk.keys.seen.as_ref().is_some_and(|seen| seen.compares());
-        let (first, asked) = match (sampled, compares) {
+        let samples = compares || keeps;
+        let (first, asked) = match (sampled, samples) {
             (Some(page), _) => (Ok(page), SAMPLE),
             (None, true) => {
                 let page = store.request(&prefix, false, None, None, SAMPLE as i32);
@@ -882,7 +887,7 @@ impl Discovery {
             sample,
         };
         // Objects that can be compared with the plan's files are listed first.
-        if !compares {
+        if !samples {
             discovery.follow(true);
         }
         Ok(discovery)
@@ -899,6 +904,12 @@ impl Discovery {
         let later = self.later.lock().unwrap().take();
         let task = later.and_then(|start| start(more));
         self.tasks.lock().unwrap().extend(task);
+    }
+
+    /// Note that a page read elsewhere shows an object at the key at plan position
+    /// `index`. Returns whether none did before.
+    pub(super) fn shows(&self, index: usize, size: u64) -> bool {
+        self.decisions.sizes[index].swap(size, Relaxed) == UNKNOWN
     }
 
     /// How far the listing that decides the key at plan position `index` has

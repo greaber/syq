@@ -1893,6 +1893,86 @@ fn the_order_in_which_sources_are_named_does_not_matter() {
     }
 }
 
+/// An upload that keeps what exists reads the pages where that would be.
+#[test]
+fn an_upload_asks_about_no_object_that_it_keeps() {
+    for (count, reversed) in [(1000, false), (2100, false), (2100, true)] {
+        let store = Store::listing(reversed);
+        store.files(count);
+        store.upload(&[]);
+        let keep = |options: &[&str]| {
+            store.forget();
+            let counts = store.upload(&[&["--if-exists=keep"][..], options].concat());
+            let sent = (asked(&counts, "HEAD"), asked(&counts, "PUT"));
+            (sent, asked(&counts, "LIST"))
+        };
+        let (sent, lists) = keep(&[]);
+        assert!(lists <= 1 + 2 * count.div_ceil(250), "{count} {lists}");
+        // In another order, pages show what is there all the same, if not
+        // everything.
+        assert_eq!(sent.1, 0);
+        assert!(sent.0 == 0 || (reversed && sent.0 < count), "{sent:?}");
+        // New files are asked about, and files that changed are not.
+        for i in count..count + 20 {
+            std::fs::write(store.path(&format!("tree/{i:05}")), "new").unwrap();
+        }
+        std::fs::write(store.path("tree/00003"), "changed").unwrap();
+        let (sent, _) = keep(&[]);
+        assert_eq!(sent.1, 20, "{count} {reversed}");
+        assert!(sent.0 >= 20 && (reversed || sent.0 == 20), "{sent:?}");
+        let kept = store.state.objects.lock().unwrap()["backup/tree/00003"].clone();
+        assert_eq!(kept.bytes, b"contents 3");
+        // Pruning lists everything once more, after that.
+        std::fs::remove_file(store.path("tree/00004")).unwrap();
+        std::fs::write(store.path("tree/last"), "new").unwrap();
+        let (sent, _) = keep(&["--prune", "--dry-run"]);
+        assert_eq!(sent.1, 0, "{count} {reversed}");
+        assert!(sent.0 == 1 || (reversed && sent.0 < count), "{sent:?}");
+        let log = store.state.log.lock().unwrap();
+        assert_eq!(log.last().unwrap(), "LIST backup/tree/*");
+        let said = store.said.lock().unwrap();
+        assert!(said.contains("Would upload 1 object"), "{said}");
+        assert!(said.contains("1 deletion planned"), "{said}");
+    }
+}
+
+/// Where most files are missing, much else is there, or there are few files, an
+/// upload that keeps what exists reads two pages at the most.
+#[test]
+fn an_upload_that_keeps_little_does_not_look_for_it() {
+    for (count, every, others) in [(1000, 2, 0), (1000, 1000, 30_000), (100, 1, 30_000)] {
+        let store = Store::new();
+        store.files(count);
+        store.upload(&[]);
+        let mut objects = store.state.objects.lock().unwrap();
+        let other = objects["backup/tree/00001"].clone();
+        let mut index = 0;
+        objects.retain(|_, _| {
+            index += 1;
+            (index - 1) % every == 0
+        });
+        for i in 0..others {
+            objects.insert(format!("backup/tree/0/{i:05}"), other.clone());
+        }
+        drop(objects);
+        let counts = store.upload(&["--if-exists=keep"]);
+        let case = format!("{count} {every} {others} {counts:?}");
+        // With two short requests before, one of which shows whether the
+        // destination is empty.
+        assert!(asked(&counts, "LIST") <= 4, "{case}");
+        let missing = count - count.div_ceil(every);
+        assert_eq!(asked(&counts, "PUT"), missing, "{case}");
+        let heads = asked(&counts, "HEAD");
+        assert!((missing..=count).contains(&heads), "{case}");
+    }
+    // And without permission to list, each file is asked about.
+    let store = uploaded(1000);
+    store.state.unlisted.store(true, Ordering::Relaxed);
+    let counts = store.upload(&["--if-exists=keep"]);
+    let sent = (asked(&counts, "HEAD"), asked(&counts, "PUT"));
+    assert_eq!(sent, (1000, 0), "{counts:?}");
+}
+
 /// Where listings would take longer than the requests that they spare, or are
 /// refused, a copy that goes by what exists soon does without.
 #[test]

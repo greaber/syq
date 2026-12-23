@@ -553,6 +553,61 @@ fn an_object_that_changed_after_the_listing_is_compared_as_it_is() {
     }
 }
 
+/// The same for an upload, where only a checksum tells that they are the same.
+#[test]
+fn an_upload_compares_an_object_as_it_is_after_the_listing() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("tree")).unwrap();
+    let names: Vec<_> = (0..80).map(|i| format!("tree/f{i:03}")).collect();
+    let mut old = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let body = format!("contents {i:03}");
+        std::fs::write(temp.path().join(name), &body).unwrap();
+        let old_body = if i == 3 {
+            "older and longer".into()
+        } else {
+            body
+        };
+        old.push(("backup", name.as_str(), old_body));
+    }
+    let old: Vec<Seed<'_>> = old
+        .iter()
+        .map(|(bucket, name, body)| (*bucket, *name, body.as_bytes(), &[][..]))
+        .collect();
+    for (documented, more) in [
+        ("0", "--no-progress"),
+        ("1", "--no-progress"),
+        ("1", "--prune"),
+    ] {
+        let destination = Store::start("destination-key", &old);
+        {
+            let mut faults = destination.faults.lock().unwrap();
+            faults.report_checksums = true;
+            let change = |state: &mut State| {
+                let id = ("backup".to_owned(), "tree/f003".to_owned());
+                let object = state.objects.get_mut(&id).unwrap();
+                object.body = b"contents 003".to_vec();
+                // As after an upload in parts.
+                object.etag = "\"0123-2\"".into();
+            };
+            faults.after_listing = Some((&["tree/f003"], change));
+        }
+        let mut command = syq(temp.path());
+        configure(&mut command, &destination, &destination);
+        let output = command
+            .env("SYQ_TEST_S3_DIVIDE_LISTINGS", documented)
+            .args(["cp", "--srcs-in", "tree", "--to", "dst://backup"])
+            .args(["--into", "tree", "--s3-directory-markers", "none"])
+            .args(["--only-existing", more])
+            .capture_output()
+            .unwrap();
+        let case = format!("{documented} {more}\n{}", output_text(&output));
+        assert!(output.status.success(), "{case}");
+        assert!(case.contains("80 matched"), "{case}");
+        assert!(!destination.log().iter().any(Request::writes), "{case}");
+    }
+}
+
 /// A service that names the only directory of the destination, although it was
 /// asked for the objects, does not show that there are none.
 #[test]

@@ -1667,17 +1667,21 @@ impl Engine {
         }
         if self.args.existing || self.args.ignore_existing {
             // These policies work with object-only permissions. Use listing
-            // as an optional shortcut for a large plan.
-            if self.authorization.is_none() && !self.args.delete {
+            // as an optional shortcut for a large plan. An upload that prunes
+            // still lists the destination for that once it is done.
+            let prunes = self.args.delete;
+            let upload = self.options.route == Route::Upload;
+            if self.authorization.is_none() && (upload || !prunes) {
                 let prefixes = self.destination_prefixes()?;
                 let prefix = prefixes[0].as_str();
-                let walks = self.options.route == Route::Upload
+                let walks = upload
                     && super::listing::lists_in_key_order(&self.options.bucket)
                     && plan.len() >= discovery::KEYS_PER_PAGE;
                 // The listing that follows the plan already shows keys absent
                 // to --only-existing, which skips them, but a key it shows
                 // absent still gets a HEAD under --if-exists=keep.
-                let probes = (self.args.ignore_existing || !walks)
+                let probes = !prunes
+                    && (self.args.ignore_existing || !walks)
                     && self.trusts_empty()
                     // A copy between buckets may have found objects there.
                     && self.sampled.lock().unwrap().is_none()
@@ -2132,6 +2136,11 @@ impl Engine {
                 &self.args,
             )));
         }
+        // What is there may have another size by the time that this asks.
+        let listed = match listed {
+            Listed::Present(_) if self.args.existing => Listed::Unknown,
+            listed => listed,
+        };
         let mut clock = i64::MIN;
         let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
