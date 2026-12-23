@@ -52,6 +52,8 @@ pub(super) const FEW: usize = 12;
 /// The largest file whose contents are compared with an ETag. Hashing it takes
 /// less time than a request about it takes this machine and the service.
 const COMPARED: u64 = 256 << 10;
+/// Listed objects to keep for that at the most, which take up to 100 MB.
+const UNKNOWN: usize = 1 << 20;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;
 const MAGIC: &[u8; 16] = b"syq s3 seen v2\n\0";
@@ -496,7 +498,10 @@ impl Seen {
         if !same && entry.size <= COMPARED && self.compares.load(Relaxed) {
             if let Some(listed) = Listed::new(entry) {
                 let mut unknown = self.unknown.lock().unwrap();
-                unknown.insert(key_id(&entry.key), listed);
+                let id = key_id(&entry.key);
+                if unknown.len() < UNKNOWN || unknown.contains_key(&id) {
+                    unknown.insert(id, listed);
+                }
             }
         }
         same

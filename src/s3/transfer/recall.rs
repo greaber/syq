@@ -427,7 +427,8 @@ fn has_contents(file: &File, listed: &Listed) -> Option<bool> {
     Some(bytes.len() == size && md5::Md5::digest(&bytes)[..] == listed.md5)
 }
 
-/// Whether the first `size` bytes of `file` are in the page cache.
+/// Whether the first `size` bytes of `file` are in the page cache. Linux says
+/// that they are if this user neither owns nor may write the file.
 fn in_memory(file: &File, size: usize) -> bool {
     if size == 0 {
         return true;

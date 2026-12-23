@@ -734,7 +734,7 @@ async fn list_rest(
 
     let start = last.len();
     let mut lister = Lister::new(None, None, true, concurrency, emit);
-    lister.awaited = Some(names.into_iter().collect());
+    lister.awaited = Some(names.into_iter().chain(beside.iter().cloned()).collect());
     for (_, level) in levels {
         lister.keys += level.entries.len();
         lister.report(level.entries)?;
@@ -770,7 +770,7 @@ struct Lister<'a, F> {
     held: usize,
     /// Listings that splits started and whose first page has not returned.
     unproven: usize,
-    /// Directories that a delimiter page named, until a key in them is
+    /// Every directory that a delimiter page has named, until a key in it is
     /// reported, if the caller asks about any that seem empty. The listing of
     /// one can come from a server that does not know of it yet.
     awaited: Option<HashSet<String>>,
@@ -987,6 +987,9 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
         let mut names = delimited.prefixes;
         names.sort_unstable();
         names.dedup();
+        if let Some(awaited) = &mut self.awaited {
+            awaited.extend(names.iter().cloned());
+        }
         let pruned: Vec<bool> = names.iter().map(|child| self.pruned(child)).collect();
         let kept: Vec<String> = names
             .iter()
@@ -1056,12 +1059,6 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
     fn start(&mut self, groups: Vec<(String, Vec<String>)>, above: usize) {
         self.unproven += groups.len();
         for (prefix, children) in groups {
-            if let Some(awaited) = &mut self.awaited {
-                match children.len() {
-                    0 | 1 => drop(awaited.insert(prefix.clone())),
-                    _ => awaited.extend(children.iter().cloned()),
-                }
-            }
             let mut node = Node::new(prefix, true);
             node.unproven = true;
             if children.len() > 1 {

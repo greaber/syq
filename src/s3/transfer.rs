@@ -3107,7 +3107,7 @@ impl Engine {
                     slots: None,
                     first,
                     seen: self.seen.get().map(Arc::as_ref),
-                    // With records, it is known that there are no several.
+                    // With records but no note, there were not several.
                     again: here && self.seen.get().is_some_and(|seen| seen.is_empty()),
                 },
             )
