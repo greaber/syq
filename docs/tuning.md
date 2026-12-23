@@ -70,9 +70,10 @@ syq cp data --to s3://backups --into archive \
   --performance-tuning s3-objects=4,s3-parts-per-object=8,s3-requests=16
 ```
 
-The request count includes checks for whether an object needs copying.
-Other metadata requests count only for individual objects in copies between
-buckets. Each request in flight has an HTTP/1.1 connection of its own, also
+The request count includes checks for whether an object needs copying, and the
+requests that look up the sources you name, on the command line or in a
+mapping. Other metadata requests count only for individual objects in copies
+between buckets. Each request in flight has an HTTP/1.1 connection of its own, also
 with services that offer HTTP/2. Idle connections don't count.
 
 So uploading thousands of small files can open thousands of connections at

@@ -1676,6 +1676,88 @@ fn explicit_download_directories_share_the_first_listing_round() {
     }
 }
 
+/// Names that could be an object's or a directory's are looked up together,
+/// and what is a directory is listed together with the others, in every
+/// direction.
+#[test]
+fn several_names_are_looked_up_and_listed_side_by_side() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let bucket = Bucket::start(
+        &[
+            ("left/a", "a"),
+            ("left/b", "b"),
+            ("object", "o"),
+            ("right/c", "c"),
+        ],
+        Faults {
+            wait_for_pair: true,
+            ..Default::default()
+        },
+    );
+    let download = ["--into", "restore"];
+    let within = ["--to", "s3://other", "--into", "copy"];
+    // The first source is listed in its own way where a copy between buckets
+    // plans as it lists.
+    for first in ["left", "--src-dir=left"] {
+        for (destination, ordered) in [
+            (&download[..], false),
+            (&download[..], true),
+            (&within[..], false),
+            (&within[..], true),
+        ] {
+            let mut args = vec!["cp", "--dry-run", "-v", "--from", "s3://bucket", first];
+            args.extend(["--src", "right", "--src", "object"]);
+            args.extend(destination);
+            let output = bucket.run(temp.path(), &args, ordered);
+            let requests = bucket.take();
+            let case = format!("{args:?} {ordered} {requests:?} {}", output_text(&output));
+            assert!(output.status.success(), "{case}");
+            for name in ["left", "object", "right"] {
+                let asked = requests.iter().filter(|r| **r == format!("HEAD {name}"));
+                assert!(asked.count() >= 1, "{case}");
+            }
+            let mut pages = lists(&requests);
+            pages.retain(|page| !page.contains("copy") && !page.contains("restore"));
+            pages.sort_unstable();
+            assert_eq!(pages, ["LIST left/", "LIST right/"], "{case}");
+            for key in ["left/a", "left/b", "object", "right/c"] {
+                assert!(output_text(&output).contains(key), "{key}: {case}");
+            }
+        }
+    }
+}
+
+/// Whichever answer comes first, the first source that fails is the one that
+/// is reported, and nothing is copied.
+#[test]
+fn the_first_of_several_names_to_fail_is_reported() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let bucket = Bucket::start(
+        &[("a/1", "a"), ("b/2", "b"), ("c", "object")],
+        Faults::default(),
+    );
+    for ordered in [false, true] {
+        for destination in [
+            &["--into", "restore"][..],
+            &["--to", "s3://other", "--into", "copy"],
+        ] {
+            let mut args = vec!["cp", "--from", "s3://bucket", "a", "gone", "b"];
+            args.extend(["lost", "c"]);
+            args.extend(destination);
+            let output = bucket.run(temp.path(), &args, ordered);
+            let requests = bucket.take();
+            let text = output_text(&output);
+            assert!(!output.status.success(), "{text}");
+            assert!(
+                text.contains("\"gone\" contains no objects"),
+                "{text} {requests:?}"
+            );
+            assert!(!text.contains("lost"), "{text}");
+            assert!(!temp.path().join("restore/a").exists());
+        }
+    }
+}
+
 #[test]
 fn a_conflicting_directory_stops_the_whole_download_before_file_reads() {
     let temp = crate::test_support::tempdir().unwrap();

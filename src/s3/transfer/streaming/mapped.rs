@@ -15,7 +15,7 @@
 //! mapping can be older than the objects it names, so an object found with
 //! another size than its entry gave, or not found, is looked up and copied
 //! as it is now ([`Engine::copy_object`]). Every other entry is looked up
-//! when it is planned, [`LOOKUPS`] of them at a time.
+//! ahead of its turn in the plan, within the limit on the source's requests.
 //!
 //! The mapping is checked before anything is copied as far as that takes
 //! bounded memory. A named regular file is read through once first ([`Checks`]).
@@ -63,8 +63,6 @@ fn window() -> usize {
 const HELD_BYTES: u64 = 64 << 20;
 /// Entries read ahead of the plan.
 const READ_AHEAD: usize = 256;
-/// Entries whose source objects are looked up at a time, ahead of the plan.
-const LOOKUPS: usize = 32;
 /// Objects refused, with none copied or found unchanged, at which the copy
 /// stops ([`Refusals`]).
 const REFUSALS: usize = 32;
@@ -503,6 +501,8 @@ impl Engine {
                 let _ = lines.blocking_send(ended);
             })
             .context("start the mapping reader")?;
+        // Before the copy sizes the limit for its first jobs.
+        let lookups = configure_lookups(self.source_requests());
         let (sender, receiver) = mpsc::channel(QUEUE);
         let started = Arc::new(Started::default());
         let mut planner = Planner::new(self.clone(), sender, target.clone())?;
@@ -518,7 +518,7 @@ impl Engine {
             held: None,
         };
         let planned = async {
-            let result = mapping.plan(&mut planner, entries).await;
+            let result = mapping.plan(&mut planner, entries, lookups).await;
             // After a failed plan, the jobs still queued do not begin.
             let begun = result.is_err() && started.close();
             // Closing the queue lets the workers finish.
@@ -564,7 +564,12 @@ impl Engine {
     /// Learn what an entry's source is: from the entry itself when it gives
     /// the object's size and no kind to check, and otherwise from a HEAD,
     /// of the key or of the directory marker of that name.
-    async fn resolve(&self, base: &str, target: &str, read: Result<Read>) -> Result<Resolved> {
+    async fn resolve(
+        self: Arc<Self>,
+        roots: Arc<(String, String)>,
+        read: Result<Read>,
+    ) -> Result<Resolved> {
+        let (base, target) = &*roots;
         let (line, entry) = match read? {
             Read::Total(total) => return Ok(Resolved::Total(total)),
             Read::End => return Ok(Resolved::End),
@@ -676,9 +681,10 @@ impl Mapping {
         &mut self,
         planner: &mut Planner,
         entries: mpsc::Receiver<Result<Read>>,
+        lookups: usize,
     ) -> Result<()> {
         let engine = self.engine.clone();
-        let (base, target) = (self.base.clone(), self.target.clone());
+        let roots = Arc::new((self.base.clone(), self.target.clone()));
         let reads = stream::unfold(entries, |mut entries| {
             let engine = &engine;
             async move {
@@ -688,9 +694,11 @@ impl Mapping {
                     .map(|read| (read, entries))
             }
         });
-        let resolved = reads
-            .map(|read| engine.resolve(&base, &target, read))
-            .buffered(LOOKUPS);
+        let resolved = crate::s3::admission::in_order(
+            reads.map(|read| engine.clone().resolve(roots.clone(), read)),
+            engine.source_requests().clone(),
+            lookups,
+        );
         let mut resolved = std::pin::pin!(resolved);
         let mut ended = false;
         while let Some(resolved) = resolved.next().await {
