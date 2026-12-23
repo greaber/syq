@@ -5,6 +5,7 @@ pub(in crate::s3) mod comparison;
 mod cross_copy;
 mod directory_permissions;
 mod discovery;
+mod early_start;
 mod fast;
 mod pruning;
 mod recall;
@@ -42,12 +43,13 @@ use aws_sdk_s3::{
     Client,
 };
 use discovery::{Discovery, Listed};
+use early_start::{Contents, EarlyStart, Planned};
 use futures_util::{
     future::{select, Either},
     stream, StreamExt, TryStreamExt,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
@@ -90,11 +92,14 @@ impl DirectoryTime {
     }
 }
 
+type Unmarked = std::sync::Mutex<HashSet<Vec<u8>>>;
+
 /// The directories of one download.
 struct Directories {
     /// Only for reporting a requested marker time. A child write can
     /// populate this even when no pruning took place.
-    original_times: HashMap<Vec<u8>, OnceLock<Option<DirectoryTime>>>,
+    original_times: RwLock<HashMap<Vec<u8>, OnceLock<Option<DirectoryTime>>>>,
+    reports_times: bool,
     /// For --copy-if, only the parents of successful early deletions.
     pruned_times: OnceLock<HashMap<Vec<u8>, DirectoryTime>>,
     /// Marker metadata, applied once the descendants are written.
@@ -102,44 +107,91 @@ struct Directories {
     /// Planned directory markers. A marker's metadata reaches its directory
     /// only at the end, so whichever job creates that directory creates it
     /// private until then.
-    markers: HashSet<Vec<u8>>,
+    markers: RwLock<HashSet<Vec<u8>>>,
     /// Marker directories this download created, recorded before creating
-    /// them so a marker job never mistakes one for an existing directory.
+    /// them so a marker job never mistakes one for an existing directory. Lock
+    /// before `markers`.
     created: std::sync::Mutex<HashSet<Vec<u8>>>,
+    /// The others, as long as markers can still turn up. Held for reading while
+    /// any directory is created. Lock before `created`.
+    unmarked: RwLock<Option<Unmarked>>,
     /// The markers that have been copied, or left out on purpose.
     settled: std::sync::Mutex<HashSet<Vec<u8>>>,
 }
 
 impl Directories {
-    fn new(plan: &[Download], args: &Args, report: bool) -> Result<Self> {
-        let mut markers = HashSet::new();
-        let mut original_times = HashMap::new();
-        for job in plan.iter().filter(|job| job.kind == ObjectKind::Dir) {
-            if !args.dry_run
-                && report
-                && (args.copy_policy.copy_mtime_metadata
-                    || job.metadata().is_some_and(|m| m.mtime.is_some()))
-            {
-                original_times.insert(job.path.as_bytes().to_vec(), OnceLock::new());
-            }
-            if !job.path.is_empty() {
-                markers.insert(directory_key(&RelativePath::new(job.path.as_bytes())?));
-            }
-        }
-        Ok(Self {
-            original_times,
+    /// Before anything is planned (`expect`). With `early`, the copy may begin
+    /// before everything is (`all_known`).
+    fn new(args: &Args, report: bool, early: bool) -> Self {
+        Self {
+            original_times: Default::default(),
+            reports_times: report && !args.dry_run,
             pruned_times: OnceLock::new(),
             metadata: Mutex::new(Vec::new()),
-            markers,
+            markers: Default::default(),
             created: Default::default(),
+            unmarked: RwLock::new(early.then(Default::default)),
             settled: Default::default(),
-        })
+        }
+    }
+
+    /// Note a planned `job`, before anything that is planned later is copied.
+    /// A marker can come after what is in its directory, if that is not listed
+    /// in byte order or the marker's key ends in several slashes. If this
+    /// download has already created the directory then, it is private from here
+    /// on, and new to its marker like others.
+    fn expect(&self, root: &Root, job: &Download, args: &Args) -> Result<()> {
+        if job.kind != ObjectKind::Dir {
+            return Ok(());
+        }
+        if self.reports_times
+            && (args.copy_policy.copy_mtime_metadata
+                || job.metadata().is_some_and(|m| m.mtime.is_some()))
+        {
+            let mut times = self.original_times.write().unwrap();
+            times.entry(job.path.as_bytes().to_vec()).or_default();
+        }
+        if job.path.is_empty() {
+            return Ok(());
+        }
+        let path = RelativePath::new(job.path.as_bytes())?;
+        let key = directory_key(&path);
+        let late = {
+            let unmarked = self.unmarked.read().unwrap();
+            let _created = self.created.lock().unwrap();
+            self.markers.write().unwrap().insert(key.clone());
+            let known = |unmarked: &Unmarked| unmarked.lock().unwrap().contains(&key);
+            unmarked.as_ref().is_some_and(known)
+        };
+        if late {
+            // Whoever was creating it is done after this.
+            let _none = self.unmarked.write().unwrap();
+            // That may have failed.
+            if pruning::metadata_optional(root, &path)?.is_some_and(|m| m.is_dir()) {
+                self.created.lock().unwrap().insert(key);
+                let directory = root.open_directory(&path)?;
+                // It keeps what it has inherited.
+                let inherited = directory.metadata()?.mode() & 0o7000;
+                crate::fsops::set_mode_handle(&directory, inherited | 0o700)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything is planned, so no other marker can turn up.
+    fn all_known(&self) {
+        *self.unmarked.write().unwrap() = None;
+    }
+
+    fn has_marker(&self, path: &[u8]) -> bool {
+        self.markers.read().unwrap().contains(path)
     }
 
     /// Reuse the directory lookup from the prune walk or the marker itself.
     /// Early pruning may be the first operation to change a directory.
     fn observe_time(&self, path: &[u8], current: crate::rooted::RootMetadata) -> (i64, u32) {
-        self.original_times
+        let times = self.original_times.read().unwrap();
+        times
             .get(path)
             .and_then(|first| first.get_or_init(|| Some(current.into())).as_ref())
             .and_then(|saved| saved.for_directory(current))
@@ -158,7 +210,8 @@ impl Directories {
     /// runs. Only then take one local observation per unobserved ancestor.
     /// A display lookup cannot fail the copy.
     fn before_write(&self, root: &Root, path: &RelativePath) {
-        if self.original_times.is_empty() || path.is_empty() {
+        let times = self.original_times.read().unwrap();
+        if times.is_empty() || path.is_empty() {
             return;
         }
         let bytes = path.as_bytes();
@@ -169,7 +222,7 @@ impl Directories {
                 .filter_map(|(i, &b)| (b == b'/').then_some(i)),
         ) {
             let parent = &bytes[..end];
-            if let Some(first) = self.original_times.get(parent) {
+            if let Some(first) = times.get(parent) {
                 first.get_or_init(|| {
                     let relative = RelativePath::new(parent).ok()?;
                     root.metadata(&relative)
@@ -181,13 +234,18 @@ impl Directories {
         }
     }
 
-    /// The creation mode for a missing directory at `path`.
-    fn creation_mode(&self, path: &[u8]) -> u32 {
-        if !self.markers.contains(path) {
-            return 0o777;
+    /// The creation mode for a missing directory at `path`, which gets created
+    /// while `unmarked` is held.
+    fn creation_mode(&self, unmarked: &Option<Unmarked>, path: &[u8]) -> u32 {
+        let mut created = self.created.lock().unwrap();
+        if self.has_marker(path) {
+            created.insert(path.to_vec());
+            return 0o700;
         }
-        self.created.lock().unwrap().insert(path.to_vec());
-        0o700
+        if let Some(unmarked) = unmarked {
+            unmarked.lock().unwrap().insert(path.to_vec());
+        }
+        0o777
     }
 
     fn created(&self, path: &[u8]) -> bool {
@@ -206,13 +264,14 @@ impl Directories {
     fn by_marker(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         let settled = self.settled.lock().unwrap();
         let created = self.created.lock().unwrap();
-        let known = |path: &Vec<u8>| !self.markers.contains(path) || settled.contains(path);
+        let known = |path: &Vec<u8>| !self.has_marker(path) || settled.contains(path);
         created.iter().cloned().partition(known)
     }
 
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
         self.before_write(root, path);
-        root.create_missing_parents_with(path, &mut |parent| self.creation_mode(parent))
+        let unmarked = self.unmarked.read().unwrap();
+        root.create_missing_parents_with(path, &mut |parent| self.creation_mode(&unmarked, parent))
     }
 }
 
@@ -321,6 +380,7 @@ enum Early {
     Page(Page),
     Whole(client::Listing),
 }
+#[derive(Default)]
 struct DownloadPlan {
     jobs: Vec<Download>,
     prune: super::prune::Plan,
@@ -328,6 +388,9 @@ struct DownloadPlan {
     // do not retain an extra timestamp per object.
     service_times: Vec<Option<(i64, u32)>>,
     single_object: Option<bool>,
+    /// What may have had objects copied already, while the plan was made. The
+    /// plan holds the others.
+    start: Option<EarlyStart>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct UploadState {
@@ -580,9 +643,13 @@ impl Engine {
             && args.transfer.bwlimit_bytes == 0
         {
             let progress = progress.clone();
-            engine
-                .tuning
-                .follow_requests(move || (progress.bytes_left(), progress.files_left()));
+            engine.tuning.follow_requests(move || {
+                match progress.scan_done.load(Relaxed) {
+                    true => (progress.bytes_left(), progress.files_left()),
+                    // Nobody knows how much is still to come.
+                    false => (u64::MAX, u64::MAX),
+                }
+            });
         }
         super::diagnostics::elapsed(setup, "client_setup", 0);
         Ok(Arc::new(engine))
@@ -985,22 +1052,35 @@ impl Engine {
             }
             let destination = Arc::new(Destination::open(&self.args)?);
             let _ = self.display().local_prefix.set(destination.prefix.clone());
+            let report = !self.args.quiet || self.progress.results_writer().is_some();
+            let early = self.may_begin_early();
+            let directories = Arc::new(Directories::new(&self.args, report, early));
+            let (start, mut arriving) = early
+                .then(|| EarlyStart::new(&destination, &directories))
+                .unzip();
+            // A plan in the making takes much state.
+            let planning = self.download_plan(&destination.prefix, Some(&destination), start);
+            let mut planning = Box::pin(planning);
+            // This is all of the plan, unless the copy begins while it is made.
+            let (whole, plan) = self.begin(&mut planning, &mut arriving).await?;
             let DownloadPlan {
                 jobs: mut plan,
                 mut prune,
                 mut service_times,
-                single_object: _,
-            } = self
-                .download_plan(&destination.prefix, Some(&destination))
-                .await?;
+                ..
+            } = plan;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
-            self.progress.scan_done.store(true, Relaxed);
-            let report = !self.args.quiet || self.progress.results_writer().is_some();
-            let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
+            self.progress.scan_done.store(whole, Relaxed);
+            if whole {
+                for job in &plan {
+                    directories.expect(&destination.root, job, &self.args)?;
+                }
+                directories.all_known();
+            }
             let overlaps = self.copies_during_lookups();
             if self.authorization.is_some() {
                 // Each object is looked up first, and shows its time itself.
@@ -1038,13 +1118,13 @@ impl Engine {
                     .await?;
                 }
                 let mut service_times = service_times.into_iter();
-                let local_limit = if let [job] = &plan[..] {
-                    self.local_download_limit(job.size, super::tuning::initial_memory())
-                } else {
-                    None
+                let local_limit = match &plan[..] {
+                    [job] if whole => {
+                        self.local_download_limit(job.size, super::tuning::initial_memory())
+                    }
+                    _ => None,
                 };
-                let copy = |mut job: Download| {
-                    let service_time = service_times.next().flatten();
+                let mut copy = |(mut job, service_time): Planned| {
                     let engine = self.clone();
                     let dst = destination.clone();
                     let dirs = directories.clone();
@@ -1124,24 +1204,34 @@ impl Engine {
                         Ok(())
                     }
                 };
+                let mut timed = |job| (job, service_times.next().flatten());
+                let mut end_if_failed = |result: Result<()>| {
+                    if result.is_err() && !self.cancelled.load(Relaxed) {
+                        // The rest cannot be copied, which ends the copy. The
+                        // directories it has filled are done.
+                        finishes = true;
+                        self.cancel();
+                    }
+                    result
+                };
                 if overlaps {
                     let (ready, signed) = tokio::sync::mpsc::channel(plan.len().max(1));
-                    let signing = async {
-                        let result = self.authorize_downloads(plan, ready).await;
-                        if result.is_err() && !self.cancelled.load(Relaxed) {
-                            // The rest cannot be signed for, which ends the
-                            // copy. The directories it has filled are done.
-                            finishes = true;
-                            self.cancel();
-                        }
-                        result
-                    };
+                    let signing =
+                        async { end_if_failed(self.authorize_downloads(plan, ready).await) };
+                    let copy = |job| copy((job, None));
                     let copying =
                         super::admission::parallel_stream(signed, Vec::new(), workers, copy);
                     let (signing, copying) = tokio::join!(signing, copying);
                     signing.and(copying)?;
+                } else if let Some(arriving) = arriving.filter(|_| !whole) {
+                    let planning = async { end_if_failed(self.plan_rest(planning).await) };
+                    let first = plan.into_iter().map(timed).collect();
+                    let copying =
+                        super::admission::parallel_stream(arriving.jobs, first, workers, copy);
+                    let (planning, copying) = tokio::join!(planning, copying);
+                    early_start::ended(planning, copying)?;
                 } else {
-                    parallel(plan, workers, copy).await?;
+                    parallel(plan, workers, |job| copy(timed(job))).await?;
                 }
                 finishes = true;
                 self.progress.finish_transfer();
@@ -3121,7 +3211,7 @@ impl Engine {
 
     /// Everything under a source prefix, from its `first` page on where that has
     /// been read. `here` tells whether a download goes to a directory that has
-    /// something in it.
+    /// something in it. `each` is given the objects as they are listed.
     async fn list_source(
         &self,
         base: &str,
@@ -3129,6 +3219,7 @@ impl Engine {
         prefix: &str,
         first: Option<Page>,
         here: bool,
+        each: Option<&mut client::Each<'_>>,
     ) -> Result<client::Listing> {
         let locations = &self.args.native.locations;
         let sources = &locations[..locations.len() - 1];
@@ -3143,6 +3234,9 @@ impl Engine {
         // is listed.
         let both = self.lists_both();
         let requests = (sources.len() > 1 || both).then(|| self.source_requests());
+        // Copies that begin meanwhile need not make room, unless the user limits
+        // the requests.
+        let limited = each.is_some() && self.request_limits() != (None, None);
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
@@ -3171,17 +3265,21 @@ impl Engine {
                         && self.seen.get().is_some_and(|seen| seen.is_empty())),
                 beside: both,
                 decided: false,
+                each: each.map(|each| each as _),
+                beside_copies: limited.then(|| self.source_requests()),
             },
         )
         .await
     }
 
     /// Plan a copy from the objects it names. A download gives its
-    /// `destination`, which can show that it has been there before.
+    /// `destination`, which can show that it has been there before. With a `start`,
+    /// objects can be copied before all are planned.
     async fn download_plan(
         self: &Arc<Self>,
         destination_prefix: &str,
         destination: Option<&Arc<Destination>>,
+        start: Option<EarlyStart>,
     ) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
         let count = self.args.native.locations.len() - 1;
@@ -3306,9 +3404,9 @@ impl Engine {
         if locations.len() == 1 {
             self.recall_downloads(&base, locations);
         }
-        let list = async |prefix: &str, path: &str, first| {
+        let list = async |prefix: &str, path: &str, first, each: Option<&mut client::Each<'_>>| {
             let here = recall::holds_files(destination, path);
-            self.list_source(&base, matcher.as_deref(), prefix, first, here)
+            self.list_source(&base, matcher.as_deref(), prefix, first, here, each)
                 .await
         };
         // Look up several names side by side, and read the first page of each
@@ -3328,13 +3426,19 @@ impl Engine {
         } else {
             DIRECTORIES_AHEAD.min(lookup_room())
         };
+        let alone = start.is_some();
+        let mut early = start;
+        let mut start = None;
+        let target: Arc<str> = destination_prefix.into();
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
-            let destination = destination.cloned();
+            let (destination, target) = (destination.cloned(), target.clone());
+            let start = early.take();
             async move {
                 engine.check_cancelled()?;
                 let selector = selector?;
                 let (key, selection) = (&selector.0, selector.2);
+                let mut start = start.filter(|start| start.replaces_nothing(&selector.1));
                 let bucket = engine.options.route.source_bucket();
                 let bucket = bucket.unwrap_or(&engine.options.bucket);
                 let path = prefix_for(key);
@@ -3354,7 +3458,7 @@ impl Engine {
                         let page = engine.first_page(bucket, &path);
                         early = Some(Early::Page(tokio::try_join!(checked, page)?.1));
                     }
-                    return Ok((selector, None, None, early));
+                    return Ok((selector, None, None, early, start));
                 }
                 let mut copy_source = None;
                 let mut exact = None;
@@ -3365,19 +3469,36 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let head = engine.source_head(key, ask_checksums);
-                    let here = maybe && recall::holds_files(destination.as_ref(), &selector.1);
+                    let here = maybe
+                        && start.is_none()
+                        && recall::holds_files(destination.as_ref(), &selector.1);
                     let expected = maybe && engine.expects_directory(sources, here);
+                    let confirmed = start.as_mut().filter(|_| expected);
+                    let confirmed = confirmed.map(EarlyStart::confirmation);
+                    let contents = Contents::new(&engine, selection, &path, &selector.1);
+                    let mut each = start.as_mut().map(|start| {
+                        |entry: &_| start.plan(&engine, &contents, (key, &target), entry)
+                    });
                     let listing = async {
                         match expected {
                             true => {
                                 let matcher = matcher.as_deref();
-                                let list = engine.list_source(&base, matcher, &path, None, here);
+                                let each = each.as_mut().map(|each| each as &mut client::Each<'_>);
+                                let list =
+                                    engine.list_source(&base, matcher, &path, None, here, each);
                                 // Listing takes much state, which the other
                                 // lookups have no use for.
                                 Some(Box::pin(list).await)
                             }
                             false => None,
                         }
+                    };
+                    let head = async {
+                        let source = head.await?;
+                        if let Some(confirmed) = confirmed.filter(|_| source.is_none()) {
+                            confirmed();
+                        }
+                        anyhow::Ok(source)
                     };
                     let (mut source, listed) = match select(pin!(head), pin!(listing)).await {
                         // An object, or a failure, decides by itself.
@@ -3410,12 +3531,19 @@ impl Engine {
                 if maybe && exact.is_none() && ahead() {
                     early = Some(Early::Page(engine.first_page(bucket, &path).await?));
                 }
-                Ok::<_, anyhow::Error>((selector, exact, copy_source, early))
+                // What a listing showed beneath the name of an object is not copied.
+                let start = start.filter(|_| exact.is_none());
+                Ok::<_, anyhow::Error>((selector, exact, copy_source, early, start))
             }
         });
-        let requests = self.source_requests().clone();
-        let lookups = stream::iter(lookups.map(Either::Right));
-        let selectors = super::admission::in_order(lookups, requests, most);
+        let selectors = if alone {
+            // What is listed is copied from this task, which then has whole pages.
+            stream::iter(lookups).then(Box::pin).left_stream()
+        } else {
+            let requests = self.source_requests().clone();
+            let lookups = stream::iter(lookups.map(Either::Right));
+            super::admission::in_order(lookups, requests, most).right_stream()
+        };
         tokio::pin!(selectors);
         while let Some(selector) = selectors.next().await {
             self.check_cancelled()?;
@@ -3424,7 +3552,9 @@ impl Engine {
                 exact,
                 mut copy_source,
                 early,
+                started,
             ) = selector?;
+            start = start.or(started);
             let (mut first, early) = match early {
                 Some(Early::Page(page)) => (Some(page), None),
                 Some(Early::Whole(listing)) => (None, Some(listing)),
@@ -3437,15 +3567,29 @@ impl Engine {
             };
             let contents = selection == SourceSelection::Contents;
             let prefix = prefix_for(&key);
+            let listing = Contents::new(self, selection, &prefix, &path);
+            let mut confirmed = start.as_mut().map(EarlyStart::confirmation);
+            let mut confirm = || {
+                if let Some(confirmed) = confirmed.take() {
+                    confirmed();
+                }
+            };
+            let mut each = start.as_mut().map(|start| {
+                |entry: &_| start.plan(self, &listing, (&key, destination_prefix), entry)
+            });
+            let mut each = each.as_mut().map(|each| each as &mut client::Each<'_>);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
                 if let Some(first) = first.take() {
-                    Some(list(&prefix, &path, Some(first)).await?)
+                    Some(list(&prefix, &path, Some(first), None).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
-                    let ((), listed) = tokio::try_join!(
-                        self.check_prefix(source_bucket, &key),
-                        list(&prefix, &path, None)
-                    )?;
+                    let check = async {
+                        self.check_prefix(source_bucket, &key).await?;
+                        confirm();
+                        Ok(())
+                    };
+                    let each = each.as_deref_mut();
+                    let ((), listed) = tokio::try_join!(check, list(&prefix, &path, None, each))?;
                     Some(listed)
                 }
             } else {
@@ -3514,7 +3658,10 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, &path, first.take()).await?,
+                        None => {
+                            confirm();
+                            list(&prefix, &path, first.take(), each).await?
+                        }
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -3536,52 +3683,31 @@ impl Engine {
                     if self.args.delete {
                         prune.scope(path.as_bytes());
                     }
-                    let found = &mut found;
+                    let (found, prefix, listing) = (&mut found, &prefix, &listing);
                     Box::new(listed.into_entries().filter_map(
                         move |(object, size, service_time)| {
                             // The prefix's own marker is not among its contents.
-                            if tells_sources && !(contents && object == prefix) {
+                            if tells_sources && !(contents && object == *prefix) {
                                 found.push(crate::native_rm::object_key(&object));
                             }
-                            (|| {
-                                let suffix = object.strip_prefix(&prefix).context(
-                                    "S3 listing returned a key outside the requested prefix",
-                                )?;
-                                let directory = client::is_directory_marker(&object, size);
-                                if suffix.is_empty()
-                                    && (contents
-                                        || (directory
-                                            && self.options.route.between_buckets()
-                                            && path.is_empty()))
-                                {
-                                    return Ok(None);
-                                }
-                                let suffix = if directory {
-                                    suffix.trim_end_matches('/')
-                                } else {
-                                    suffix
-                                };
-                                let suffix = local::key_path(suffix.as_bytes())
-                                    .with_context(|| format!("S3 source key {object:?}"))?;
+                            let placed = listing.place(&object, size).transpose()?;
+                            Some(placed.map(|(path, directory)| {
                                 let kind = if directory {
                                     ObjectKind::Dir
                                 } else {
                                     ObjectKind::File
                                 };
-                                Ok(Some((
-                                    object,
-                                    size,
-                                    local::join(&path, &suffix),
-                                    kind,
-                                    directory,
-                                    service_time,
-                                    None,
-                                )))
-                            })()
-                            .transpose()
+                                (object, size, path, kind, directory, service_time, None)
+                            }))
                         },
                     ))
                 };
+            if let Some(start) = &mut start {
+                claims = std::mem::take(&mut start.claims);
+                self.progress
+                    .files_excluded
+                    .fetch_add(std::mem::take(&mut start.excluded), Relaxed);
+            }
             for object in objects {
                 let (key, size, path, kind, directory, service_time, source_object) = object?;
                 if !from_listing && selection::ignores_named(matcher.as_deref(), &key, directory) {
@@ -3714,6 +3840,7 @@ impl Engine {
             prune,
             service_times,
             single_object,
+            start,
         })
     }
 
@@ -4127,7 +4254,8 @@ impl Engine {
                     // Private until finish_directories applies the marker's
                     // metadata, which it always does for a new directory.
                     directories.create_missing_parents(root, &path)?;
-                    let mode = directories.creation_mode(&directory_key(&path));
+                    // Its marker is known.
+                    let mode = directories.creation_mode(&None, &directory_key(&path));
                     match root.create_directory(&path, mode) {
                         Ok(()) => {
                             self.progress.directories_created.fetch_add(1, Relaxed);
