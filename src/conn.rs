@@ -260,6 +260,16 @@ pub trait Conn: Send {
     fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         Ok(())
     }
+    /// Start the scans of these registered sources of this machine. The
+    /// caller scans all of them, in order, with the same patterns, and may scan
+    /// others in between.
+    fn queue_named_scans(
+        &mut self,
+        _sources: Vec<RegisteredPath>,
+        _ignore: &[String],
+    ) -> Result<()> {
+        Ok(())
+    }
     /// As `queue_scans`, for exact regular files in one request.
     fn queue_file_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         Ok(())

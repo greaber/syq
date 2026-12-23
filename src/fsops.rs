@@ -2,8 +2,8 @@
 //! by `syq --server` for remote endpoints, so both sides behave identically.
 
 use crate::descriptor_broker::{
-    acquire_descriptor, acquire_descriptors, DescriptorSessionSlot, DescriptorTicket,
-    RegisteredRootId, MAX_SOURCE_ROOTS,
+    acquire_descriptors, DescriptorSessionSlot, DescriptorTicket, RegisteredRootId,
+    MAX_SOURCE_ROOTS,
 };
 use crate::proto::*;
 use crate::rooted::{
@@ -135,7 +135,9 @@ pub(crate) use sidecars::{
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use small_batch::with_coarse_change_times;
-pub(crate) use source_selection::{resolve_source_selections, PinnedSource, SourceSelector};
+pub(crate) use source_selection::{
+    resolve_source_selections, PinnedSource, SourceSelections, SourceSelector,
+};
 
 /// Whether this receiver trusts read leases on the filesystem of `file`
 /// (`leases`), for tests outside these modules.
@@ -733,7 +735,11 @@ pub struct FsOps {
     /// copy asks or this connection ends.
     destination_path_access: TemporaryDirectorySearchAccess,
     descriptor_session: DescriptorSessionSlot,
-    source_roots: HashMap<RegisteredRootId, SourceRootHandle>,
+    source_roots: SourceRoots,
+    /// Even a few sources may be looked up on the metadata pool, and opened
+    /// there. A helper leaves its threads to transfer workers, each of which
+    /// can be a process of its own.
+    pub(crate) shares_lookups: bool,
     destination_root: Option<Arc<Root>>,
     destination_prefix: Option<PathBytes>,
     /// The output may use the same memory that would start the metadata pool.
@@ -819,8 +825,8 @@ impl UpdateCheck {
 
 struct SourceRootHandle {
     root: Arc<Root>,
-    /// Each worker retains its own exact-object clone for the entire worker
-    /// lifetime. Content opens compare the opened name with both the serialized
+    /// Every connection retains the exact object for its entire lifetime.
+    /// Content opens compare the opened name with both the serialized
     /// identity and this retained object, preventing inode reuse while the
     /// literal name is checked.
     _leaf_object: Option<Arc<File>>,
@@ -829,6 +835,36 @@ struct SourceRootHandle {
     selection: PathBytes,
     expected_leaf: Option<SourceLeafIdentity>,
 }
+
+type SourceRoots = Arc<HashMap<RegisteredRootId, SourceRootHandle>>;
+
+/// The sources of one copy, which the first connection of this process to
+/// need them opens and checks for the others, with a ticket of their session
+/// and whether that is another process's.
+#[derive(Default)]
+pub(crate) struct SharedSources(Mutex<Option<(DescriptorTicket, bool, SourceRoots)>>);
+
+impl SharedSources {
+    /// Leave the sources to the connections that have them. This waits for one
+    /// that is opening them.
+    pub(crate) fn clear(&self) {
+        let mut shared = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        shared.take();
+    }
+}
+
+impl SourceRootHandle {
+    /// Whether this is the registration that `source`, once validated, names.
+    fn serves(&self, source: &RegisteredSourceRoot) -> bool {
+        self.selection == source.selection.relative()
+            && self.expected_leaf == source.expected_leaf
+            && self._leaf_object.is_some() == source.leaf_ticket.is_some()
+    }
+}
+
+/// How many sources the receiver holds open at once to compare them with the
+/// destination.
+const SOURCES_CLAIMED: usize = 64;
 
 struct RegisteredSourceTarget {
     root: Arc<Root>,
@@ -1100,7 +1136,8 @@ impl FsOps {
             operator_selection: None,
             destination_path_access: Default::default(),
             descriptor_session,
-            source_roots: HashMap::new(),
+            source_roots: SourceRoots::default(),
+            shares_lookups: false,
             destination_root: None,
             create_missing_parents: true,
             destination_prefix: None,
@@ -1170,25 +1207,31 @@ impl FsOps {
         };
         #[cfg(debug_assertions)]
         let lookups = crate::rooted::operator_directory_lookups_for_test();
-        let relations = {
-            let mut ancestry = DirectoryAncestry::new(selection, &mut temporary);
-            checks
-                .iter()
-                .map(|check| {
-                    if !check.source_root.is_directory() {
-                        bail!("destination ancestry requires a source directory ticket");
-                    }
-                    let source = acquire_descriptor(&check.source_root)
-                        .context("claim exact source directory for destination ancestry")?;
-                    ancestry.check(
-                        source,
-                        check.source_is_directory,
-                        &check.suffixes,
-                        shared_suffixes,
-                    )
-                })
-                .collect()
-        };
+        let mut ancestry = DirectoryAncestry::new(selection, &mut temporary);
+        // Claim a few at a time, over one connection.
+        let relations = checks
+            .chunks(SOURCES_CLAIMED)
+            .map(|checks| {
+                let directories = checks.iter().all(|check| check.source_root.is_directory());
+                if !directories {
+                    bail!("destination ancestry requires a source directory ticket");
+                }
+                let tickets: Vec<_> = checks.iter().map(|check| &check.source_root).collect();
+                let sources = acquire_descriptors(&tickets)
+                    .context("claim exact source directory for destination ancestry")?;
+                let kinds = checks.iter().map(|check| check.source_is_directory);
+                let suffixes = checks.iter().flat_map(|check| &check.suffixes);
+                let sources = ancestry.look_up(
+                    sources.into_iter().zip(kinds).collect(),
+                    suffixes.chain(shared_suffixes),
+                );
+                let compare = |(check, source): (&DirectoryAncestryCheck, Result<_>)| {
+                    ancestry.check(source?, &check.suffixes, shared_suffixes)
+                };
+                checks.iter().zip(sources).map(compare).collect()
+            })
+            .collect::<Result<Vec<Vec<_>>>>()
+            .map(|relations| relations.into_iter().flatten().collect());
         // Debug builds log how many directories each check opened, a line
         // each, in the file `SYQ_TEST_ANCESTRY_LOOKUPS_LOG` names.
         #[cfg(debug_assertions)]
@@ -1916,48 +1959,45 @@ impl FsOps {
             independent_workers,
             held,
         )?;
+        // Resolve all of them first. Reading the target of a symlink can change
+        // the access time that another of its names is to be copied with.
         let pinned = match self.pinned_sources.take() {
             Some(pinned) => pinned,
-            None => resolve_source_selections(
-                base,
-                self.source_outer_root.as_deref(),
-                symlink_policy,
-                selections,
-            )?,
+            None => {
+                let selector = SourceSelections::new(
+                    base,
+                    self.source_outer_root.as_deref(),
+                    symlink_policy,
+                    selections,
+                )?;
+                look_up_each(0..selections.len(), |index| selector.resolve(index))
+            }
         };
-        let mut resolved = Vec::with_capacity(selections.len());
-        for pinned in pinned {
-            let source = PinnedSource::new(pinned?, self.inode_preservation.atimes)?;
-            resolved.push((
-                source.directory,
-                source.relative,
-                source.expected_leaf,
-                source.object,
-            ));
-        }
-
-        let registrations: Vec<_> = resolved
-            .iter()
-            .map(|(directory, relative, expected_leaf, object)| {
-                let directory_mode = if relative.is_empty() {
-                    Some(directory.metadata()?.mode() & 0o777)
-                } else {
-                    None
-                };
-                Ok((
-                    relative.clone(),
-                    expected_leaf.clone(),
-                    filesystem_hint(object.as_ref().unwrap_or(directory)),
+        let record_symlink_atime = self.inode_preservation.atimes;
+        let inspected = look_up_each(pinned, |pinned| -> Result<_> {
+            let source = PinnedSource::new(pinned?, record_symlink_atime)?;
+            let directory_mode = if source.relative.is_empty() {
+                Some(source.directory.metadata()?.mode() & 0o777)
+            } else {
+                None
+            };
+            let filesystem = filesystem_hint(source.object.as_ref().unwrap_or(&source.directory));
+            Ok((
+                (source.directory, source.object),
+                (
+                    source.relative,
+                    source.expected_leaf,
+                    filesystem,
                     directory_mode,
-                ))
-            })
-            .collect::<Result<_>>()?;
-        let tickets = self.descriptor_session.register_source_handles(
-            resolved
-                .into_iter()
-                .map(|(directory, _, _, object)| (directory, object))
-                .collect(),
-        )?;
+                ),
+            ))
+        });
+        let (handles, registrations): (Vec<_>, Vec<_>) = inspected
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let tickets = self.descriptor_session.register_source_handles(handles)?;
         let registered: Vec<_> = tickets
             .into_iter()
             .zip(registrations)
@@ -1986,8 +2026,8 @@ impl FsOps {
     }
 
     /// Acquire every registered source root before acknowledging worker
-    /// readiness. Local and same-process TCP workers clone from the shared
-    /// process registry; fresh SSH workers claim while still single-threaded.
+    /// readiness. Local and same-process TCP workers share what registration
+    /// opened; fresh SSH workers claim while still single-threaded.
     /// Build the new table off to the side so a bad ticket cannot leave a
     /// partially initialized worker.
     pub(crate) fn initialize_sources(&mut self, sources: &[RegisteredSourceRoot]) -> Result<()> {
@@ -2050,6 +2090,27 @@ impl FsOps {
                 tickets.push(ticket);
             }
         }
+        // Others wait, since they need the same. Once its own session is
+        // closed, a process shares nothing. Until then it also shares what it
+        // claimed from another process's, which its connections hold anyway,
+        // but only with those that may claim from there.
+        let shared = self.descriptor_session.sources.clone();
+        let mut shared = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let shares = !self.descriptor_session.is_closed();
+        if let Some((ticket, foreign, roots)) = shared.as_ref().filter(|_| shares) {
+            let serves = |source: &RegisteredSourceRoot| {
+                let handle = roots.get(&source.selection.root());
+                handle.is_some_and(|handle| handle.serves(source))
+            };
+            if *foreign == claim_foreign_session
+                && ticket.same_session(endpoint_ticket)
+                && roots.len() == sources.len()
+                && sources.iter().all(serves)
+            {
+                self.source_roots = roots.clone();
+                return Ok(());
+            }
+        }
         // Claim every descriptor at once: over one broker connection when
         // they belong to another process's session, rather than a
         // connection (and a broker thread) for each.
@@ -2059,19 +2120,25 @@ impl FsOps {
             self.descriptor_session.acquire_many(&tickets)?
         }
         .into_iter();
-        let mut roots = HashMap::with_capacity(sources.len());
+        let mut claimed = Vec::with_capacity(sources.len());
         for source in sources {
-            let id = source.selection.root();
             let mut acquire = || {
                 descriptors
                     .next()
                     .context("descriptor broker returned too few source descriptors")
             };
             let directory = acquire()?;
+            let object = match (&source.leaf_ticket, &source.expected_leaf) {
+                (Some(_), Some(_)) => Some(acquire()?),
+                _ => None,
+            };
+            claimed.push((source, directory, object));
+        }
+        type Claimed<'a> = (&'a RegisteredSourceRoot, File, Option<File>);
+        let open = |(source, directory, object): Claimed<'_>| {
             let root = Arc::new(Root::from_directory(directory)?);
-            let leaf_object = match (&source.leaf_ticket, &source.expected_leaf) {
-                (Some(_), Some(expected)) => {
-                    let object = acquire()?;
+            let leaf_object = match (object, &source.expected_leaf) {
+                (Some(object), Some(expected)) => {
                     let metadata = root_metadata_from_std(
                         &object
                             .metadata()
@@ -2108,16 +2175,24 @@ impl FsOps {
                 (None, None) => None,
                 _ => bail!("source root leaf selection and object ticket disagree"),
             };
-            roots.insert(
-                id,
-                SourceRootHandle {
-                    root,
-                    _leaf_object: leaf_object.map(Arc::new),
-                    selection: source.selection.relative().to_vec(),
-                    expected_leaf: source.expected_leaf.clone(),
-                },
-            );
-        }
+            let handle = SourceRootHandle {
+                root,
+                _leaf_object: leaf_object.map(Arc::new),
+                selection: source.selection.relative().to_vec(),
+                expected_leaf: source.expected_leaf.clone(),
+            };
+            Ok((source.selection.root(), handle))
+        };
+        let opened: Vec<Result<_>> = if self.shares_lookups || claim_foreign_session {
+            look_up_each(claimed, open)
+        } else {
+            claimed.into_iter().map(open).collect()
+        };
+        let roots: SourceRoots = Arc::new(opened.into_iter().collect::<Result<_>>()?);
+        *shared = shares.then(|| {
+            let ticket = endpoint_ticket.clone();
+            (ticket, claim_foreign_session, roots.clone())
+        });
         self.source_roots = roots;
         Ok(())
     }
@@ -3015,7 +3090,8 @@ impl FsOps {
             let minimum = if read_here {
                 usize::MAX
             } else {
-                parallel_minimum(targets.len() >= PAR_MIN && on_network())
+                let long = self.shares_lookups || targets.len() >= PAR_MIN;
+                parallel_minimum(long && on_network())
             };
             let results = parallel_map_init_in(
                 Parallelism::PoolForLookups,
@@ -3813,6 +3889,63 @@ pub(crate) fn look_up_from<T: Sync, R: Send>(
 ) -> Vec<R> {
     let lookups = Parallelism::PoolForLookups;
     parallel_map_init_in(lookups, minimum, items, || (), |_, item| f(item))
+}
+
+/// `f`, which looks an item up, for each of `items`, in order. When that takes
+/// a while, the metadata pool does the rest.
+pub(crate) fn look_up_each<T: Send, R: Send>(
+    items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    f: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    let mut items = items.into_iter();
+    let mut results = Vec::with_capacity(items.len());
+    let before = Duration::from_nanos(LOOKED_UP_ALONE.load(Relaxed));
+    let started = Instant::now();
+    let pool = loop {
+        if starts_pool(before, started.elapsed(), results.len(), items.len()) {
+            break metadata_pool();
+        }
+        let Some(item) = items.next() else {
+            LOOKED_UP_ALONE.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            return results;
+        };
+        results.push(f(item));
+    };
+    let Some(pool) = pool else {
+        results.extend(items.map(f));
+        return results;
+    };
+    use rayon::prelude::*;
+    let rest: Vec<T> = items.collect();
+    let share = lookup_share(started.elapsed(), results.len(), rest.len());
+    let rest = rest.into_par_iter().with_min_len(share);
+    pool.install(|| results.par_extend(rest.map(&f)));
+    results
+}
+
+/// How many of `left` lookups a thread takes on at least, when the `done`
+/// before them took `spent`: what `LOOKUP_SHARE` is enough for, so that few
+/// wake for little. If the pool starts late, those before were fast and the
+/// last one slow, so the rest is still spread.
+fn lookup_share(spent: Duration, done: usize, left: usize) -> usize {
+    let each = spent.as_nanos() / done as u128;
+    let enough = LOOKUP_SHARE.as_nanos() / each.max(1);
+    (enough as usize).min(left / 8).max(1)
+}
+
+const LOOKUP_SHARE: Duration = Duration::from_micros(200);
+
+/// The same on threads that end before this returns, for what runs before a
+/// process changes its environment (`Parallelism::Scoped`).
+pub(crate) fn look_up_scoped<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let started = Instant::now();
+    let (mut results, rest) = map_until(
+        |done, left| starts_pool(Duration::ZERO, started.elapsed(), done, left),
+        items,
+        &f,
+    );
+    results.extend(scoped_chunks(rest, |chunk| chunk.iter().map(&f).collect()));
+    results
 }
 
 /// Split creations so that each runs after the Mkdir of its parent in the

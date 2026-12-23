@@ -854,10 +854,10 @@ fn macos_clone_descriptor_pressure_preserves_ordinary_copy() {
             command.arg("--performance-tuning=copy-path=ranges");
         }
         command.arg("--performance-tuning=workers=64");
-        // A fixed 64-worker copy needs current_open + 1572 slots
+        // A fixed 64-worker copy needs current_open + 1444 slots
         // without cloning, and 192 more with it. Both copies must fit the
         // same limit; disabling an optimization must not require fewer workers.
-        set_child_nofile_limit(&mut command, 1664);
+        set_child_nofile_limit(&mut command, 1536);
         let out = command.run().unwrap();
         assert_output_ok(&out);
         assert_eq!(read(&t.path("destination")), data);
