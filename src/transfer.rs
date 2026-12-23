@@ -1124,13 +1124,14 @@ impl Opts {
     /// own contents. Another one can stand in for it for a while, and be just as
     /// large and old. That one has another inode number. If the file is back by
     /// now, its change time tells, because renaming it gives it a new one. So
-    /// does making or removing another link of it, but then the same file has
-    /// another number of them, and nothing stood in for it.
+    /// does making or removing another link of it. Then the same file has
+    /// another number of them, which is no reason to read it again.
     ///
-    /// Renaming a directory changes nothing about the files in it, so this
-    /// misses another one that stands in for theirs just while a file is read.
-    /// It misses more on filesystems that have no such numbers and times of
-    /// their own, such as SSHFS.
+    /// This misses what stands in for a file just while that is read and also
+    /// gets another link or loses one. It misses a directory that stands in for
+    /// the file's own, since renaming that changes nothing about the files in
+    /// it. And it misses more on filesystems that have no such numbers and times
+    /// of their own, such as SSHFS.
     fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
         let (dev, ino, changed, changed_nsec) = before.identity();
         let another = |now: &Entry| {
