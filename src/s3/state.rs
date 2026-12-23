@@ -45,9 +45,8 @@ impl State {
     fn peek_at<T: DeserializeOwned>(path: &std::path::Path, identity: &[u8]) -> Option<T> {
         check_private(path).ok()?;
         let record = RelativePath::new(format!("{}.json", record_name(identity)).as_bytes());
-        let (_, text) = read_record(&Root::open(path).ok()?, &record.ok()?).ok()??;
-        let whole = serde_json::from_slice(&text).ok();
-        whole.or_else(|| without_last_part(&text))
+        let text = read_record(&Root::open(path).ok()?, &record.ok()?).ok()??;
+        Some(parse(&text).ok()?.0)
     }
     fn open_at(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
         match PersistentState::open(path, identity) {
@@ -82,7 +81,7 @@ impl State {
             }
         }
     }
-    pub fn load<T: Serialize + DeserializeOwned>(&self) -> Result<Option<T>> {
+    pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
         let Some(state) = self
             .persistent
             .as_ref()
@@ -110,8 +109,16 @@ impl State {
         }
         Ok(())
     }
-    /// Add a finished part to the map that ends the saved or loaded record.
-    /// It replaces one of the same number.
+    /// Get ready to add parts to the record that was loaded as `value`. If an
+    /// earlier version wrote it, or its end is broken, it is saved again.
+    pub fn go_on_with<T: Serialize>(&self, value: &T) -> Result<()> {
+        match &self.persistent {
+            Some(state) if state.end.lock().unwrap().is_none() => self.save(value),
+            _ => Ok(()),
+        }
+    }
+    /// Add a finished part to the map that ends the record. It replaces one of
+    /// the same number.
     pub fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<()> {
         if let Some(state) = self
             .persistent
@@ -219,24 +226,22 @@ const MAX_RECORD: u64 = 16 * 1024 * 1024;
 fn record_name(identity: &[u8]) -> String {
     blake3::hash(identity).to_hex().to_string()
 }
-/// The file of a record and its text, `None` if there is none. The text is
-/// empty if the file is too large to be a record.
-fn read_record(root: &Root, path: &RelativePath) -> Result<Option<(File, Vec<u8>)>> {
+/// The text of a record, `None` if there is none, or an empty one if it is
+/// too large to be a record.
+fn read_record(root: &Root, path: &RelativePath) -> Result<Option<Vec<u8>>> {
     if root.metadata_optional(path)?.is_none() {
         return Ok(None);
     }
-    let file = root
-        .open_regular_read_write(path)
-        .or_else(|_| root.open_regular_read(path))?;
+    let file = root.open_regular_read(path)?;
     let m = file.metadata()?;
     if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
         bail!("S3 recovery record is not a private file owned by this user");
     }
     let mut text = Vec::new();
     if m.len() <= MAX_RECORD {
-        (&file).take(MAX_RECORD + 1).read_to_end(&mut text)?;
+        file.take(MAX_RECORD + 1).read_to_end(&mut text)?;
     }
-    Ok(Some((file, text)))
+    Ok(Some(text))
 }
 
 /// A record ends with the map of its finished parts, each on a line of its
@@ -246,13 +251,22 @@ fn read_record(root: &Root, path: &RelativePath) -> Result<Option<(File, Vec<u8>
 /// with the directory locked, which takes long on a disk that is busy.
 const END: &[u8] = b"\n}}";
 
-/// What a record says without the part that was being added when syq was
-/// killed, the machine stopped or the disk was full. A machine that stopped
-/// can leave zeros where more was written.
-fn without_last_part<T: DeserializeOwned>(text: &[u8]) -> Option<T> {
-    let text = text.split(|&byte| byte == 0).next()?;
-    let end = text.iter().rposition(|&byte| byte == b'\n')?;
-    serde_json::from_slice(&[&text[..end], END].concat()).ok()
+/// What a record says, and whether all of it could be read. A part can be cut
+/// off if syq was killed or the disk was full while it was added, and if the
+/// machine stopped, some of what was added can be missing or read as zeros.
+/// Then the parts before that count.
+fn parse<T: DeserializeOwned>(text: &[u8]) -> serde_json::Result<(T, bool)> {
+    let error = match serde_json::from_slice(text) {
+        Ok(value) => return Ok((value, true)),
+        Err(error) => error,
+    };
+    let lines = text.split_inclusive(|&byte| byte == b'\n');
+    let before = lines.take(error.line().saturating_sub(1)).map(<[u8]>::len);
+    let before = text[..before.sum()].strip_suffix(b"\n");
+    before
+        .and_then(|before| serde_json::from_slice(&[before, END].concat()).ok())
+        .map(|value| (value, false))
+        .ok_or(error)
 }
 
 /// The end of a record, where parts can be added.
@@ -287,8 +301,9 @@ struct PersistentState {
     directory: std::path::PathBuf,
     root: Arc<Root>,
     name: String,
-    // Closed before the lock is released and before the record is removed. A
-    // network filesystem writes it out then, and keeps a file that is open.
+    // Closed before the lock is released, and before the record is replaced or
+    // removed: a network filesystem writes a file out when it is closed, and
+    // keeps one that is open under another name.
     end: Mutex<Option<End>>,
     _lock: LockFile,
 }
@@ -322,8 +337,9 @@ impl PersistentState {
     fn path(&self) -> Result<RelativePath> {
         RelativePath::new(format!("{}.json", self.name).as_bytes())
     }
-    pub fn load<T: Serialize + DeserializeOwned>(&self) -> Result<Option<T>> {
-        let Some((file, text)) = read_record(&self.root, &self.path()?)? else {
+    pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+        let path = self.path()?;
+        let Some(text) = read_record(&self.root, &path)? else {
             return Ok(None);
         };
         let invalid = || {
@@ -332,20 +348,13 @@ impl PersistentState {
                 self.directory.join(format!("{}.json", self.name)).display()
             ))
         };
-        let (value, end) = match serde_json::from_slice(&text) {
-            Ok(value) => (value, End::of(file, &text)),
-            Err(error) => match without_last_part(&text) {
-                Some(value) => (value, None),
-                None => return Err(anyhow::Error::new(error).context(invalid())),
-            },
-        };
-        let complete = end.is_some();
-        *self.end.lock().unwrap() = end;
-        if !complete {
-            // An earlier version wrote it, or a part is cut off. Where it
-            // cannot be replaced, what it says is still good.
-            let _ = self.save(&value);
-        }
+        let (value, whole) =
+            parse(&text).map_err(|error| anyhow::Error::new(error).context(invalid()))?;
+        let file = self.root.open_regular_read_write(&path);
+        *self.end.lock().unwrap() = file
+            .ok()
+            .filter(|_| whole)
+            .and_then(|file| End::of(file, &text));
         Ok(Some(value))
     }
     pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
@@ -358,13 +367,15 @@ impl PersistentState {
             text.extend(END);
         }
         file.write_all(&text)?;
+        let mut end = self.end.lock().unwrap();
+        *end = None;
         // Recovery handles interrupted processes, not machine-crash durability.
         self.root.rename_regular_if_same(
             &tmp,
             &self.path()?,
             (file.metadata()?.dev(), file.metadata()?.ino()),
         )?;
-        *self.end.lock().unwrap() = End::of(file, &text);
+        *end = End::of(file, &text);
         Ok(())
     }
     fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<()> {
@@ -451,7 +462,8 @@ mod tests {
             }
             let state = reopen(&cache, b"download").unwrap();
             let record = json!({"id": "a", "parts": {"10": "new", "2": "two"}});
-            assert_eq!(state.load().unwrap(), Some(record));
+            assert_eq!(state.load().unwrap().as_ref(), Some(&record));
+            state.go_on_with(&record).unwrap();
             state.add(3, &"three").unwrap();
             let parts = json!({"10": "new", "2": "two", "3": "three"});
             assert_eq!(written(), json!({"id": "a", "parts": parts}));
@@ -475,17 +487,32 @@ mod tests {
         let lines = |text: &[u8]| text.iter().filter(|&&byte| byte == b'\n').count();
         // Each part ends with a line break, and so does what comes before them.
         assert_eq!(lines(&text), 4);
-        for length in (0..=text.len()).filter(|&length| lines(&text[..length]) > 0) {
-            for rest in ["", "\0\0", "\0\0,\"8\":{\"etag\":\"\"}\n}}"] {
-                std::fs::write(&path, [&text[..length], rest.as_bytes()].concat()).unwrap();
-                let count = |record: Value| record["parts"].as_object().unwrap().len();
-                let parts = |state: &State| count(state.load().unwrap().unwrap());
-                let complete = lines(&text[..length]) - 1;
-                let peeked = State::peek_at(&cache, b"upload").map(count);
-                assert_eq!(peeked, Some(complete), "{length}");
-                assert_eq!(parts(&state), complete, "{length}");
-                state.add(9, &"next").unwrap();
-                assert_eq!(parts(&state), complete + 1, "{length}");
+        let check = |left: &[u8], parts: usize| {
+            std::fs::write(&path, left).unwrap();
+            let count = |record: &Value| record["parts"].as_object().unwrap().len();
+            let peeked: Value = State::peek_at(&cache, b"upload").unwrap();
+            assert_eq!(count(&peeked), parts, "{left:?}");
+            let record: Value = state.load().unwrap().unwrap();
+            assert_eq!(count(&record), parts, "{left:?}");
+            state.go_on_with(&record).unwrap();
+            state.add(9, &"next").unwrap();
+            let record: Value = state.load().unwrap().unwrap();
+            assert_eq!(count(&record), parts + 1, "{left:?}");
+        };
+        for length in 0..=text.len() {
+            let left = &text[..length];
+            let Some(parts) = lines(left).checked_sub(1) else {
+                continue;
+            };
+            check(left, parts);
+            check(&[left, b"\0\0"].concat(), parts);
+            if parts < 3 && left.ends_with(b"\n") {
+                // What was added next is there, but not all of its beginning,
+                // which another block of the disk held.
+                for old in ["}}", "}"] {
+                    let rest = &text[length + old.len()..];
+                    check(&[left, old.as_bytes(), rest].concat(), parts);
+                }
             }
         }
         // If nothing of it was on the disk yet, the user has to decide.

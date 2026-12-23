@@ -2384,6 +2384,7 @@ impl Engine {
                             && saved.digest == upload.digest),
                     "upload recovery changed during preparation; rerun the copy"
                 );
+                state.go_on_with(&upload)?;
                 state
             } else {
                 // This upload has never been published in the recovery cache.
