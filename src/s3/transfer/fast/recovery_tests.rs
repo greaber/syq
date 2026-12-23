@@ -1258,7 +1258,7 @@ async fn a_compared_download_holds_its_request_slot_while_paced() {
     );
 }
 
-/// Serves ranges of `object`. The first request for the range at `slow` gets
+/// Serves `object` or ranges of it. The first request for the range at `slow` gets
 /// 128 KiB a second and all others 100 times that. The second request for it
 /// breaks off.
 #[derive(Debug, Clone)]
@@ -1269,13 +1269,15 @@ struct SlowRange {
 }
 impl HttpConnector for SlowRange {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let range = request.headers().get("range").unwrap();
-        let (start, last) = range
-            .strip_prefix("bytes=")
-            .unwrap()
-            .split_once('-')
-            .unwrap();
-        let (start, last): (usize, usize) = (start.parse().unwrap(), last.parse().unwrap());
+        let range = request.headers().get("range").map(str::to_owned);
+        let (start, last) = match &range {
+            Some(range) => {
+                let range = range.strip_prefix("bytes=").unwrap();
+                let (start, last) = range.split_once('-').unwrap();
+                (start.parse().unwrap(), last.parse().unwrap())
+            }
+            None => (0, self.object.len() - 1),
+        };
         self.requests.lock().unwrap().push(start);
         let of_slow = |start: &&usize| (self.slow..self.slow + (4 << 20)).contains(*start);
         let requests = self.requests.lock().unwrap();
@@ -1294,12 +1296,16 @@ impl HttpConnector for SlowRange {
             ready: Box::pin(tokio::time::sleep(delay)),
             dropped: None,
         };
-        let mut response = HttpResponse::new(206.try_into().unwrap(), SdkBody::from_body_1_x(body));
+        let status = if range.is_some() { 206 } else { 200 };
+        let body = SdkBody::from_body_1_x(body);
+        let mut response = HttpResponse::new(status.try_into().unwrap(), body);
         let headers = response.headers_mut();
         headers.insert("etag", "\"fixture-v1\"");
         headers.insert("content-length", (last + 1 - start).to_string());
-        let total = self.object.len();
-        headers.insert("content-range", format!("bytes {start}-{last}/{total}"));
+        if range.is_some() {
+            let total = self.object.len();
+            headers.insert("content-range", format!("bytes {start}-{last}/{total}"));
+        }
         HttpConnectorFuture::ready(Ok(response))
     }
 }
@@ -1431,7 +1437,8 @@ async fn a_comparison_hashes_the_ranges_of_a_large_object() {
             .remote_hash_as(&object, HashAlgorithm::Blake3)
             .await;
         let requests = requests.lock().unwrap();
-        let of_slow = requests.iter().filter(|start| **start / PART == 2).count();
+        let of_slow = requests.iter().copied().filter(|start| start / PART == 2);
+        let of_slow: Vec<_> = of_slow.collect();
         if etag == "\"other\"" {
             // The range that failed says why, and no more are asked for.
             let error = format!("{:#}", hash.unwrap_err());
@@ -1441,8 +1448,59 @@ async fn a_comparison_hashes_the_ranges_of_a_large_object() {
             let expected = Digest::hash_bytes(HashAlgorithm::Blake3, &bytes);
             assert_eq!(hash.unwrap(), expected.value);
             let again = if parts == 10 { 2 } else { 0 };
-            assert_eq!((requests.len(), of_slow), (parts + 1 + again, 1 + again));
+            assert_eq!(requests.len(), parts + 1 + again, "{requests:?}");
+            assert_eq!(of_slow.len(), 1 + again, "{requests:?}");
+            assert_eq!([of_slow[0], of_slow[again]], [2 * PART; 2]);
+            assert!(again == 0 || of_slow[1] > 2 * PART, "{requests:?}");
         }
         assert_eq!(progress.bytes_left(), bytes.len() as u64);
+    }
+}
+
+/// What a comparison downloads counts towards a bandwidth limit, with one
+/// request as with several.
+#[test]
+fn a_comparison_keeps_to_a_bandwidth_limit() {
+    const MIB: usize = 1 << 20;
+    for (size, requested) in [(6 * MIB, 1), (20 * MIB, 3)] {
+        let bytes = bytes::Bytes::from(data_sized(size));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let connector = SlowRange {
+            object: bytes.clone(),
+            slow: size,
+            requests: requests.clone(),
+        };
+        let mut engine = super::buffer_tests::planning_engine(&[]);
+        engine.client = crate::s3::client::throttling_tests::client(connector);
+        engine.bandwidth = Some(crate::bwlimit::BandwidthLimit::new(MIB as u64));
+        let object = Object {
+            key: "object".into(),
+            size: size as u64,
+            etag: "\"fixture-v1\"".into(),
+            version: None,
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 0,
+        };
+        // The limit goes by the real clock, so each virtual one has to start
+        // with it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let took = runtime.block_on(async {
+            let started = Instant::now();
+            let engine = Arc::new(engine);
+            let hash = engine.remote_hash_as(&object, HashAlgorithm::Blake3);
+            hash.await.unwrap();
+            started.elapsed().as_secs_f64()
+        });
+        assert_eq!(requests.lock().unwrap().len(), requested);
+        let usual = (size / MIB) as f64;
+        assert!(
+            (usual - 0.5..usual + 0.5).contains(&took),
+            "{usual}: {took}"
+        );
     }
 }

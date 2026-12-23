@@ -4895,6 +4895,10 @@ impl Engine {
         if !actual.eq_ignore_ascii_case(&expected) {
             return Ok(DownloadCheck::Different(body));
         }
+        // A body that was kept counts here, or else when it is copied.
+        if body.is_some() {
+            self.pace(object.size).await?;
+        }
         let hashed = Hashed {
             state,
             digests: vec![ComparisonDigest {
@@ -5129,8 +5133,10 @@ impl Engine {
                         .into());
                     }
                     hash.update(&chunk);
-                    if let Some(saved) = &mut saved {
-                        saved.bytes.extend_from_slice(&chunk);
+                    match &mut saved {
+                        // Counts once it is known what becomes of it.
+                        Some(saved) => saved.bytes.extend_from_slice(&chunk),
+                        None => self.pace(chunk.len() as u64).await?,
                     }
                     n += chunk.len() as u64;
                 }
@@ -5172,8 +5178,10 @@ impl Engine {
     async fn blake3_in_ranges(self: &Arc<Self>, object: &Object, range: u64) -> Result<String> {
         let (size, object) = (object.size, Arc::new(object.clone()));
         let siblings = Arc::new(fast::Siblings::default());
-        let mut subtrees: Vec<_> = stream::iter((0..size).step_by(range as usize))
-            .map(|offset| {
+        let mut subtrees: Vec<_> = stream::iter(0..size.div_ceil(range))
+            .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
+            .map(|index| {
+                let offset = index * range;
                 let (engine, object, siblings) = (self.clone(), object.clone(), siblings.clone());
                 async move {
                     // On more than one executor thread, and aborted with the
