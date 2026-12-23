@@ -964,8 +964,9 @@ fn mv_knows_files_that_got_other_inode_numbers() {
         for name in known.iter().chain(&unknown).chain(&["tree/sub", "tree"]) {
             renumber(&source(name));
         }
-        // This one is another file, wherever it is.
-        fs::remove_file(source("tree/changes")).unwrap();
+        // This one is another file, wherever it is. The one before it is only put
+        // aside, because ext4 can give a new file the number of one that is gone.
+        fs::rename(source("tree/changes"), t.path("aside")).unwrap();
         write(&source("tree/changes"), b"something else");
         release_confinement_barrier(&removal.1);
         let output = child.wait_with_output().unwrap();
