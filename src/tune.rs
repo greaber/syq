@@ -1,13 +1,7 @@
 //! Root binary adapter around [`syq_tune`], connecting the adaptive tuner to
 //! [`crate::conn::Endpoint`], [`crate::sched::Sched`], user cache paths, build
 //! identity, and the `syq tuning-cache` CLI command.
-#[cfg(test)]
-pub(crate) use syq_tune::{assess_congestion, run_with_interval, WorkGuard};
-pub(crate) use syq_tune::{
-    run, start_local, trace, CongestionSignal, EndpointInfo, Gate, Meter, OverlapReservation,
-    Policy, Sampler, TransportProfile, TuningWork, WorkSource, FILE_CREDIT, MIN, POLICY_VERSION,
-    SAMPLE, START_SSH, START_TCP,
-};
+pub use syq_tune::*;
 
 use crate::conn::Endpoint;
 use crate::sched::Sched;
@@ -71,13 +65,11 @@ impl WorkSource for Sched {
     }
 }
 
-pub(crate) mod history {
+pub mod history {
     mod command;
 
     pub(crate) use command::{command_for_help, run};
-    pub(crate) use syq_tune::history::{
-        activity_mode, date, open, read_events, read_run, ContextKey, Recorder, SCHEMA,
-    };
+    pub use syq_tune::history::*;
 
     use crate::conn::Endpoint;
     use serde_json::Value;
@@ -97,7 +89,7 @@ pub(crate) mod history {
         )
     }
 
-    pub(crate) fn context_key(
+    pub(crate) fn endpoint_context_key(
         recorder: &Recorder,
         src: &Endpoint,
         dst: &Endpoint,
@@ -655,7 +647,8 @@ mod integration_tests {
             let writer = history::Recorder::open_for_test(&path);
             let src = Endpoint::local();
             let dst = remote("host", true);
-            let mut key = history::context_key(&writer, &src, &dst, None, None, "default".into());
+            let mut key =
+                history::endpoint_context_key(&writer, &src, &dst, None, None, "default".into());
             if network_changed {
                 key.network = Some("earlier network".into());
             }
@@ -695,7 +688,7 @@ mod integration_tests {
         let temp = crate::test_support::tempdir().unwrap();
         let writer = history::Recorder::open_for_test(&temp.path().join("history.sqlite"));
         let route = |src: &Endpoint, dst: &Endpoint| {
-            history::context_key(&writer, src, dst, None, None, "default".into()).route
+            history::endpoint_context_key(&writer, src, dst, None, None, "default".into()).route
         };
         let local = Endpoint::local();
         let ssh = remote("host", false);
