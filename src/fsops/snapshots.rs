@@ -337,6 +337,7 @@ impl FsOps {
         // gives the link.
         let mut passed_over = 0;
         for root in &snapshots.roots {
+            self.stop.check()?;
             // Opening a file to compare its contents asks the server, too.
             let ask = !plan.hash_required;
             let Some((file, metadata)) = hold_donor(root, &lookup, &mut nearby.donor, ask) else {

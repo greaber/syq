@@ -1289,6 +1289,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     }
     worker = matches!(&role, ConnectionRole::DestinationWorker { .. })
         .then(|| given_up::Worker::new(&ops));
+    let stop = ops.stop();
     // The files a copy is writing are let go when its control ends; a
     // receiver that serves many copies would otherwise keep those that never
     // reached Finalize.
@@ -2204,7 +2205,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     }
                 } else {
                     let mut execute = |ops: &mut FsOps| {
-                        let stop = ops.stop();
                         ops.handle_with_copy_progress(&mut other, &mut |bytes| {
                             stop.check()?;
                             w.write_msg(&Response::CopyLocalProgress(bytes))?;
@@ -2219,7 +2219,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 if let (Some(gate), Some(settlement)) = (&mut stream_gate, settlement) {
                     gate.settle(settlement, &resp, ops.patch_stream_open());
                 }
-                if worker.as_ref().is_some_and(given_up::Worker::cut_short) {
+                if stop.cut_short() {
                     // Another worker does this again.
                     break;
                 }

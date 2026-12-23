@@ -12354,24 +12354,27 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
 #[test]
 fn a_connection_that_was_given_up_ends_its_long_requests() {
     let directory = crate::test_support::tempdir().unwrap();
-    let path = |name: &str| path_bytes(&directory.path().join(name));
-    let block = crate::proto::MIN_HASH_BLOCK_BYTES;
-    let bytes = vec![7; 3 * block as usize];
-    fs::write(directory.path().join("file"), &bytes).unwrap();
-    let mut ops = destination_ops(directory.path());
-    let algorithm = ops.hash_policy.algorithm;
-    let digest = crate::hashing::Digest::hash_bytes(algorithm, &bytes);
-    let len = bytes.len() as u64;
-    let requests = |copy: u8| {
-        let copy_id = [copy; 16];
+    let block = crate::proto::MAX_HASH_BLOCK_BYTES;
+    // The large one takes seconds, and no space.
+    let (small, large) = (3 * block, 16 << 30);
+    for (name, len) in [("small", small), ("large", large)] {
+        let file = File::create(directory.path().join(name)).unwrap();
+        file.set_len(len).unwrap();
+    }
+    let destination = || destination_ops(directory.path());
+    let algorithm = destination().hash_policy.algorithm;
+    let digest = crate::hashing::Digest::hash_bytes(algorithm, &vec![0; small as usize]);
+    let requests = |name: &str, len| {
+        let path = path_bytes(&directory.path().join(name));
+        let copy_id = CopyId::default();
         [
             Request::FileHash {
-                path: path("file"),
+                path: path.clone(),
                 source: None,
             },
             Request::HashBlocks {
                 off: 0,
-                path: path("file"),
+                path: path.clone(),
                 source: None,
                 which: Which::Final,
                 copy_id,
@@ -12381,7 +12384,7 @@ fn a_connection_that_was_given_up_ends_its_long_requests() {
             },
             Request::HashAndHold {
                 off: 0,
-                path: path("file"),
+                path: path.clone(),
                 copy_id,
                 block,
                 len,
@@ -12389,11 +12392,11 @@ fn a_connection_that_was_given_up_ends_its_long_requests() {
                 update: None,
             },
             Request::ValidateDigest {
-                path: path("file"),
+                path: path.clone(),
                 expected: digest.clone().into(),
             },
             Request::SeedBasis {
-                path: path("file"),
+                path,
                 copy_id,
                 len,
                 final_ranges: Some(vec![(0, len)]),
@@ -12403,17 +12406,24 @@ fn a_connection_that_was_given_up_ends_its_long_requests() {
             },
         ]
     };
-    for request in requests(1) {
+    for request in requests("small", small) {
+        let mut ops = destination();
         let response = ops.handle(&request);
         let failed = matches!(response, Response::Err(_) | Response::EndpointError(_));
-        assert!(!failed, "{request:?}: {response:?}");
+        assert!(!failed && !ops.stop().cut_short(), "{request:?}");
     }
-    ops.stop().set();
-    assert!(!ops.stop().cut_short());
-    for request in requests(2) {
-        let response = ops.handle(&request);
-        let ended = matches!(&response, Response::EndpointError(error)
-            if error.message.contains("this connection was given up"));
-        assert!(ended && ops.stop().cut_short(), "{request:?}: {response:?}");
+    for request in requests("large", large) {
+        let mut ops = destination();
+        let stop = ops.stop();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                stop.set();
+            });
+            let response = ops.handle(&request);
+            let ended = matches!(&response, Response::EndpointError(error)
+                if error.message.contains("this connection was given up"));
+            assert!(ended && stop.cut_short(), "{request:?}");
+        });
     }
 }

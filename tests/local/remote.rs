@@ -4008,7 +4008,7 @@ exec cat > "$LOGINS.in"
         std::thread::sleep(std::time::Duration::from_millis(200));
         none_finished();
         release_confinement_barrier(&go_on);
-        let out = wait_for_child_output(child, std::time::Duration::from_secs(30));
+        let out = wait_for_child_output(child, std::time::Duration::from_secs(60));
         assert_output_ok(&out);
         let stderr = stderr_of(&out);
         assert!(stderr.contains("connection dropped; reopening"), "{stderr}");

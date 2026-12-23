@@ -46,11 +46,6 @@ impl Worker {
     pub(super) fn turn(&self) -> Option<MutexGuard<'_, ()>> {
         self.stop.turn()
     }
-
-    /// Whether a request ended early because of that. It gets no answer.
-    pub(super) fn cut_short(&self) -> bool {
-        self.stop.cut_short()
-    }
 }
 
 impl Drop for Worker {

@@ -428,8 +428,9 @@ impl TestWorker {
     }
 
     fn wait_until(&self, what: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !what() {
-            assert!(!self.server.is_finished());
+            assert!(!self.server.is_finished() && Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
     }

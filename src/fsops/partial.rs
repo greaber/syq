@@ -3461,6 +3461,7 @@ impl FsOps {
         path: &[u8],
         expected: &crate::hashing::ExpectedHashes,
     ) -> Result<()> {
+        self.stop.check()?;
         let target = self.destination_mutation_target(path)?;
         let file = target.root.open_regular_read(&target.relative)?;
         let mut reader = self.stop.reading(file);
@@ -3835,6 +3836,7 @@ impl FsOps {
         source: Option<&RegisteredPath>,
         check: &mut impl FnMut(&File, u64) -> Result<()>,
     ) -> Result<(u64, ContentDigest)> {
+        self.stop.check()?;
         let f = if source.is_some()
             || (self.destination_root.is_none() && !self.source_roots.is_empty())
         {
