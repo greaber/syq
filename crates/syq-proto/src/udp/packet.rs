@@ -111,6 +111,8 @@ const KIND_PING: u8 = 5;
 const KIND_RESET: u8 = 6;
 const KIND_PROBE: u8 = 7;
 const KIND_PROBE_REPLY: u8 = 8;
+/// Added to a kind of data packet: something seems to hold the sender back.
+const HELD_BACK: u8 = 0x80;
 
 /// What follows the stream bytes of a packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +150,7 @@ pub(super) enum Packet<'a> {
         offset: u64,
         bytes: &'a [u8],
         after: After,
+        held: bool,
     },
     /// Followed by the packet numbers that arrived, newest first.
     Ack(Ack, AckRanges<'a>),
@@ -189,12 +192,14 @@ impl AckRanges<'_> {
     }
 }
 
-pub(super) fn push_data(out: &mut Vec<u8>, offset: u64, after: After) {
-    out.push(match after {
+/// `held` says that something seems to hold the sender back.
+pub(super) fn push_data(out: &mut Vec<u8>, offset: u64, after: After, held: bool) {
+    let kind = match after {
         After::More => KIND_DATA,
         After::Pause => KIND_DATA_PAUSE,
         After::End => KIND_DATA_END,
-    });
+    };
+    out.push(kind | if held { HELD_BACK } else { 0 });
     out.extend_from_slice(&offset.to_be_bytes());
 }
 
@@ -253,24 +258,31 @@ pub(super) fn push_ack(out: &mut Vec<u8>, ack: &Ack, received: &RangeSet, room: 
     }
 }
 
+fn parse_data(mut rest: &[u8], kind: u8, held: bool) -> Option<Packet<'_>> {
+    let offset = take_u64(&mut rest)?;
+    // Leave room for the marker after the stream's last byte.
+    offset.checked_add(rest.len() as u64 + 1)?;
+    let after = match kind {
+        KIND_DATA => After::More,
+        KIND_DATA_PAUSE => After::Pause,
+        _ => After::End,
+    };
+    Some(Packet::Data {
+        offset,
+        bytes: rest,
+        after,
+        held,
+    })
+}
+
 pub(super) fn parse(plain: &[u8]) -> Option<Packet<'_>> {
     let (&kind, rest) = plain.split_first()?;
     let mut rest = rest;
+    let (data, held) = (kind & !HELD_BACK, kind & HELD_BACK != 0);
+    if matches!(data, KIND_DATA | KIND_DATA_PAUSE | KIND_DATA_END) {
+        return parse_data(rest, data, held);
+    }
     Some(match kind {
-        KIND_DATA | KIND_DATA_PAUSE | KIND_DATA_END => {
-            let offset = take_u64(&mut rest)?;
-            // Leave room for the marker after the stream's last byte.
-            offset.checked_add(rest.len() as u64 + 1)?;
-            Packet::Data {
-                offset,
-                bytes: rest,
-                after: match kind {
-                    KIND_DATA => After::More,
-                    KIND_DATA_PAUSE => After::Pause,
-                    _ => After::End,
-                },
-            }
-        }
         KIND_ACK => {
             let ack = Ack {
                 newest: take_u64(&mut rest)?,
@@ -354,20 +366,24 @@ mod tests {
     fn only_the_other_direction_with_the_same_secret_opens_a_packet() {
         let (client, server) = keys();
         let mut packet = Vec::new();
-        push_header(&mut packet, 9, 41);
-        push_data(&mut packet, 1000, After::Pause);
-        packet.extend_from_slice(b"hello");
-        client.seal(&mut packet, 0);
-        assert_eq!(header(&packet), Some((9, 41)));
+        for held in [true, false] {
+            packet.clear();
+            push_header(&mut packet, 9, 41);
+            push_data(&mut packet, 1000, After::Pause, held);
+            packet.extend_from_slice(b"hello");
+            client.seal(&mut packet, 0);
+            assert_eq!(header(&packet), Some((9, 41)));
 
-        assert_eq!(
-            parse(server.open(&mut packet.clone()).unwrap()),
-            Some(Packet::Data {
-                offset: 1000,
-                bytes: b"hello",
-                after: After::Pause
-            })
-        );
+            assert_eq!(
+                parse(server.open(&mut packet.clone()).unwrap()),
+                Some(Packet::Data {
+                    offset: 1000,
+                    bytes: b"hello",
+                    after: After::Pause,
+                    held,
+                })
+            );
+        }
         // A packet reflected to its sender does not open.
         assert!(client.open(&mut packet.clone()).is_none());
         let other = Keys::new(&[8; 32], Side::Server);

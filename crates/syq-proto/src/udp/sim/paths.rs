@@ -1048,3 +1048,56 @@ fn a_path_that_becomes_much_slower_is_not_flooded() {
         assert!(used > 0.6, "{case:?}: {used:.2} of the path");
     }
 }
+
+/// A network that limits what a copy sends to a small part of what the link
+/// carries is told from ordinary ones, busy ones and lossy ones included.
+#[test]
+fn a_copy_notices_that_it_is_held_back() {
+    let limited = [
+        (200.0, 20.0, 40, 0.0),
+        (200.0, 20.0, 40, 0.001),
+        (200.0, 40.0, 40, 0.0),
+        (100.0, 20.0, 150, 0.002),
+        (200.0, 20.0, 60, 0.01),
+    ];
+    let mut crowds: Vec<Crowd> = Vec::new();
+    for (megabits, limit, round_trip, loss) in limited {
+        let mut crowd = crowd(megabits, (round_trip, 50), 1, 0, 0);
+        crowd.there.policer = Some((limit * 125_000.0, 128e3));
+        crowd.there.loss = loss;
+        crowds.push(crowd);
+    }
+    // Three copies on one path would each get as little as counts as held back.
+    for (copies, cubic, bbr) in [(1, 0, 0), (2, 0, 0), (1, 8, 0), (1, 0, 1)] {
+        for (megabits, times) in [(100.0, (60, 5)), (50.0, (60, 60)), (100.0, (20, 10))] {
+            for loss in [0.0, 0.01] {
+                let mut crowd = crowd(megabits, times, copies, cubic, bbr);
+                crowd.there.loss = loss;
+                crowd.back.loss = loss;
+                crowds.push(crowd);
+            }
+        }
+    }
+    for crowd in &mut crowds {
+        (crowd.time, crowd.counted) = (12 * SECOND, 5 * SECOND);
+    }
+    let shares = share_all(crowds.clone());
+    for (number, (crowd, shares)) in crowds.iter().zip(shares).enumerate() {
+        let megabits = crowd.there.rates[0].1 / 125_000.0;
+        let (copies, cubic, bbr) = (crowd.copies.len(), crowd.cubic, crowd.bbr);
+        let name = format!(
+            "{number}: {megabits} Mbit/s, {copies} copies, {cubic} Cubic, {bbr} BBR, {} lost",
+            crowd.there.loss
+        );
+        let first = shares.held.iter().flatten().min();
+        let first = first.map(|at| *at as f64 / SECOND as f64);
+        if number < limited.len() {
+            assert!(
+                first.is_some_and(|at| at < 5.0),
+                "{name}: held from {first:?} s"
+            );
+        } else {
+            assert!(first.is_none(), "{name}: held from {first:?} s");
+        }
+    }
+}

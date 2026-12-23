@@ -726,7 +726,7 @@ impl Worker {
                     self.src.send(request)?;
                     source.push_back((group, Stage::Read, std::time::Instant::now()));
                 }
-                while in_flight < window && self.gate.allowed(self.id) && !self.sched.is_aborted() {
+                while in_flight < window && !self.retires() && !self.sched.is_aborted() {
                     let Some(files) = unissued.pop_front() else {
                         break;
                     };
@@ -1098,6 +1098,7 @@ impl Worker {
                         break;
                     }
                     if self.sched.is_aborted()
+                        || self.should_reconnect()
                         || !self.take_back_patch(batch, compared_in, streams, states, outcomes)
                     {
                         take_back = None;

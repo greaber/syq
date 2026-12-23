@@ -6,9 +6,9 @@
 //! until the first of those connections is up to arrive, and a copy whose
 //! probes are not answered loses no time.
 
+use super::udp_or_tcp::{Comparison, Connection, Kind, Times};
 use super::*;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use syq_proto::udp;
 
@@ -39,6 +39,8 @@ pub(super) struct UdpListener {
     /// `-q`: do not say why data goes over TCP after all.
     quiet: bool,
     no_udp_option: &'static str,
+    /// What messages call the server.
+    label: String,
 }
 
 impl UdpListener {
@@ -77,8 +79,8 @@ pub(crate) struct UdpRoute {
     /// they are tried.
     addresses: Vec<SocketAddr>,
     choice: Mutex<Choice>,
-    /// A connection failed, so later ones use TCP.
-    failed: AtomicBool,
+    /// Whether TCP is faster, or UDP fails.
+    comparison: Comparison,
     /// Why data goes over TCP after all, until that was said.
     unsaid: Mutex<Option<Trouble>>,
     /// The congestion control of what the server sends over TCP, if known.
@@ -119,7 +121,7 @@ impl UdpRoute {
             listener,
             addresses,
             choice: Mutex::new(Choice::Open(probes)),
-            failed: AtomicBool::new(false),
+            comparison: Comparison::default(),
             unsaid: Mutex::new(None),
             remote_congestion_control: None,
         };
@@ -170,24 +172,51 @@ impl UdpRoute {
         }
     }
 
-    /// Whether the path is known to work and has not failed.
+    /// Whether the path is known to work, and TCP is not known to be faster.
     pub(super) fn works(&self) -> bool {
         self.choose(Instant::now(), false);
-        matches!(*self.choice.lock().unwrap(), Choice::Udp(..))
-            && !self.failed.load(Ordering::Relaxed)
+        let works = matches!(*self.choice.lock().unwrap(), Choice::Udp(..));
+        works && !self.comparison.is_udp_ruled_out()
+    }
+
+    /// Something seems to hold back what goes over UDP since `opened`. See
+    /// whether TCP is faster, over a path with this `round_trip`.
+    fn compare(&self, mut opened: Instant, round_trip: Duration) {
+        let decided = decided_by_test();
+        let times = Times::new(round_trip, decided.is_some());
+        let Some(found) = self.comparison.run(&mut opened, &times, decided) else {
+            return;
+        };
+        let faster = found.faster == Kind::Tcp;
+        if !(crate::output::debug() || faster && !self.listener.quiet) {
+            return;
+        }
+        let label = &self.listener.label;
+        let [udp, tcp] =
+            [found.over_udp, found.over_tcp].map(|speed| crate::progress::human(speed as u64));
+        if faster {
+            let option = self.listener.no_udp_option;
+            crate::output::diagnostic!(
+                "syq: {label}: UDP reached only {udp}/s, and TCP {tcp}/s; sending file data over TCP from now on. {option} skips trying UDP"
+            );
+        } else {
+            crate::output::diagnostic!(
+                "syq: {label}: UDP reached {udp}/s, and TCP {tcp}/s; staying with UDP"
+            );
+        }
     }
 
     /// What to open a connection with. `last` is set once a TCP connection is
     /// ready to carry the data. If no probe has been answered by then, the
     /// whole copy uses TCP: connections over TCP would get little done next to
     /// ones over UDP.
-    fn client(&self, last: bool) -> Option<(Arc<udp::Client>, udp::Route)> {
+    fn client(self: &Arc<Self>, last: bool) -> Option<(Arc<udp::Client>, udp::Route)> {
         self.choose(Instant::now(), last);
         let mut choice = self.choice.lock().unwrap();
         let Choice::Udp(route, client) = &mut *choice else {
             return None;
         };
-        if self.failed.load(Ordering::Relaxed) {
+        if self.comparison.is_udp_ruled_out() {
             return None;
         }
         if client.is_none() {
@@ -204,7 +233,26 @@ impl UdpRoute {
                 let connects = |to| TcpStream::connect_timeout(to, HELLO_WAIT).is_ok();
                 addresses.iter().any(connects)
             };
-            match udp::Client::new(*route, &self.listener.secret, tcp_works) {
+            let (copy, opened) = (Arc::downgrade(self), Instant::now());
+            let round_trip = route.round_trip;
+            let held_back = move || {
+                let copy = Weak::upgrade(&copy);
+                if let Some(copy) = copy.filter(|copy| copy.comparison.begins()) {
+                    let compare = std::thread::Builder::new().name("syq-udp-or-tcp".into());
+                    let _ = compare.spawn(move || copy.compare(opened, round_trip));
+                }
+            };
+            if decided_by_test().is_some() {
+                let (copy, seem_held_back) = (Arc::downgrade(self), held_back.clone());
+                std::thread::spawn(move || {
+                    let busy = |copy: Arc<Self>| copy.comparison.is_busy();
+                    while !Weak::upgrade(&copy).is_none_or(busy) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    seem_held_back();
+                });
+            }
+            match udp::Client::new(*route, &self.listener.secret, tcp_works, held_back) {
                 Ok(new) => *client = Some(Arc::new(new)),
                 Err(error) => {
                     self.connection_failed(&error.into());
@@ -216,15 +264,15 @@ impl UdpRoute {
     }
 
     /// Use TCP from now on after `error` ended a connection.
-    pub(super) fn connection_failed(&self, error: &anyhow::Error) {
-        if !self.failed.swap(true, Ordering::Relaxed) {
+    fn connection_failed(&self, error: &anyhow::Error) {
+        if self.comparison.rule_out_udp() {
             *self.unsaid.lock().unwrap() = Some(Trouble::Lost(format!("{error:#}")));
         }
     }
 
     /// Say once why data goes over TCP, now that `stream` is there to carry
     /// it for a connection with this `role`.
-    pub(super) fn explain(&self, label: &str, stream: &TcpStream, role: &ConnectionRole) {
+    pub(super) fn explain(&self, stream: &TcpStream, role: &ConnectionRole) {
         let Some(trouble) = self.unsaid.lock().unwrap().take() else {
             return;
         };
@@ -232,6 +280,7 @@ impl UdpRoute {
         if self.listener.quiet && !debug {
             return;
         }
+        let label = &self.listener.label;
         match trouble {
             Trouble::Lost(error) => crate::output::diagnostic!(
                 "syq: {label}: sending file data over TCP from now on; a connection over UDP failed ({error})"
@@ -259,6 +308,76 @@ impl UdpRoute {
     }
 }
 
+/// A data connection over UDP, or one over TCP that finds out whether that is
+/// faster. Its worker replaces it when the other kind is.
+pub(crate) struct Replaceable {
+    route: Arc<UdpRoute>,
+    /// None for a stream, which cannot go on over another connection.
+    connection: Option<Arc<Connection>>,
+}
+
+impl Replaceable {
+    pub(super) fn new(route: Arc<UdpRoute>, socket: &DataSocket, role: &ConnectionRole) -> Self {
+        let kind = match socket {
+            DataSocket::Udp(_) => Kind::Udp,
+            DataSocket::Tcp(_) => Kind::Tcp,
+        };
+        let socket = socket.clone();
+        let delivered = move || match &socket {
+            DataSocket::Udp(stream) => Some(stream.report().counters.bytes_delivered),
+            DataSocket::Tcp(stream) => tcp_socket_info(stream)?.bytes_delivered,
+        };
+        let connection = (!matches!(role, ConnectionRole::StreamWorker { .. }))
+            .then(|| route.comparison.add(kind, delivered));
+        Self { route, connection }
+    }
+
+    /// Whether its worker, which could replace it now, should do so.
+    pub(crate) fn should_be_replaced(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| self.route.comparison.should_replace(connection))
+    }
+
+    /// Whether its worker was told to.
+    pub(crate) fn is_outdated(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| connection.is_outdated())
+    }
+
+    /// Whether it is there to find out whether TCP is faster.
+    pub(crate) fn is_on_trial(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| self.route.comparison.is_on_trial(connection))
+    }
+
+    /// `error` ended it, which goes over UDP.
+    pub(super) fn connection_failed(&self, error: &anyhow::Error) {
+        self.route.connection_failed(error);
+    }
+}
+
+/// End `stream` after this `time` unless the result is dropped before.
+fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (kept, dropped) = channel();
+    let stream = stream.try_clone()?;
+    let watch = std::thread::Builder::new().name("syq-tcp-trial".into());
+    watch.spawn(move || {
+        if dropped.recv_timeout(time) == Err(RecvTimeoutError::Timeout) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    })?;
+    Ok(kept)
+}
+
+/// Whether `error`, of a new connection of one kind, would meet one of the
+/// other kind too, or the copy was stopped.
+fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
+    is_worker_initialization_error(error)
+        || crate::resources::exhausted(error)
+        || info.pacing.as_ref().is_some_and(TransportPacing::is_over)
+}
+
 /// Whether TCP with this congestion control slows down for every lost packet.
 fn loss_slows(algorithm: Option<&str>) -> bool {
     !algorithm.is_some_and(|algorithm| algorithm.starts_with("bbr"))
@@ -267,6 +386,19 @@ fn loss_slows(algorithm: Option<&str>) -> bool {
 /// Tests run over loopback, whose round trip is short.
 fn forced() -> bool {
     cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_UDP").is_some()
+}
+
+/// Tests in which UDP seems to be held back once it carries data, and what is
+/// faster then.
+fn decided_by_test() -> Option<Kind> {
+    let decided = std::env::var_os("SYQ_TEST_UDP_HELD_BACK").filter(|_| cfg!(debug_assertions));
+    decided.map(|faster| {
+        if faster == "tcp" {
+            Kind::Tcp
+        } else {
+            Kind::Udp
+        }
+    })
 }
 
 /// Tests of a network that lets no UDP through.
@@ -342,6 +474,7 @@ impl RemoteSpec {
                     },
                     quiet: self.quiet,
                     no_udp_option: self.no_udp_option.unwrap_or_default(),
+                    label: self.label(),
                 }))
             }
             Response::Err(error) => {
@@ -371,16 +504,42 @@ impl RemoteSpec {
         };
         match self.connect_udp(info, udp, &client, route.address, compress, role.clone()) {
             Ok(conn) => Ok(Some(conn)),
-            // These would fail over TCP too, or the copy was stopped.
-            Err(error)
-                if is_worker_initialization_error(&error)
-                    || crate::resources::exhausted(&error)
-                    || info.pacing.as_ref().is_some_and(TransportPacing::is_over) =>
-            {
-                Err(error)
-            }
+            Err(error) if fails_either_way(info, &error) => Err(error),
             Err(error) => {
                 udp.connection_failed(&error);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Open a data connection over TCP if it is to find out whether that is
+    /// faster. Without it, the copy goes on over UDP.
+    pub(super) fn try_tcp_instead_of_udp(
+        &self,
+        info: &TcpInfo,
+        compress: bool,
+        role: &ConnectionRole,
+    ) -> Result<Option<RemoteConn>> {
+        let udp = info.udp.as_ref();
+        if !udp.is_some_and(|udp| udp.comparison.takes_turn_over_tcp()) {
+            return Ok(None);
+        }
+        let (udp, role) = (udp.cloned(), role.clone());
+        let opened = info.connect_socket().and_then(|stream| {
+            // Something on the way may let it open and no more.
+            let _opening = end_unless_dropped(&stream, HELLO_WAIT)?;
+            self.open_tcp(info, stream, udp, compress, role)
+        });
+        match opened {
+            Ok(conn) => Ok(Some(conn)),
+            Err(error) if fails_either_way(info, &error) => Err(error),
+            Err(error) => {
+                if let Some(udp) = &info.udp {
+                    udp.comparison.tcp_failed();
+                }
+                if crate::output::debug() {
+                    crate::output::diagnostic!("syq: {}: cannot try TCP: {error:#}", self.label());
+                }
                 Ok(None)
             }
         }
@@ -429,6 +588,7 @@ impl RemoteSpec {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::AtomicBool;
 
     /// A server with a UDP listener on a port that TCP has too if `tcp`.
     struct Server {
@@ -470,6 +630,7 @@ mod tests {
                 shortest: Duration::from_millis(shortest),
                 quiet: true,
                 no_udp_option: "--no-udp",
+                label: "server".into(),
             }
         }
 
@@ -516,17 +677,36 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_is_not_answered_in_time_ends() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let connect = || TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let ended = |mut stream: TcpStream| {
+            let wait = Some(Duration::from_millis(300));
+            stream.set_read_timeout(wait).unwrap();
+            stream.read(&mut [0]).is_ok_and(|count| count == 0)
+        };
+        let stream = connect();
+        drop(end_unless_dropped(&stream, Duration::from_millis(1)).unwrap());
+        assert!(!ended(stream));
+        let stream = connect();
+        let _kept = end_unless_dropped(&stream, Duration::from_millis(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(ended(stream));
+    }
+
+    #[test]
     fn udp_is_only_for_long_paths() {
         let server = Server::start(true);
-        // By what the control connection says, or else by what UDP does.
-        assert!(server
-            .probed(&["127.0.0.1"], server.listener(2, 8))
-            .udp
-            .is_none());
-        let route = server.probed(&["127.0.0.1"], server.listener(20, 8)).udp;
-        let route = route.unwrap();
+        // By what the control connection says, or else by what UDP does, which
+        // takes a while on a busy machine.
+        let probed = |round_trip| {
+            let listener = server.listener(round_trip, 8000);
+            server.probed(&["127.0.0.1"], listener).udp
+        };
+        assert!(probed(2000).is_none());
+        let route = probed(20_000).unwrap();
         route.choose(Instant::now() + HELLO_WAIT, false);
         assert!(!route.works());
-        assert!(route.describe().ends_with("; used from 8 ms on"));
+        assert!(route.describe().ends_with("; used from 8000 ms on"));
     }
 }

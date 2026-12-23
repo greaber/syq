@@ -33,6 +33,7 @@ pub(crate) use kept_login::end as end_open_login;
 mod ssh_multiplexer;
 mod tcp_socket;
 mod udp;
+mod udp_or_tcp;
 pub(crate) use replies::Replies;
 pub(crate) use reverse_tcp::ReverseTcp;
 
@@ -42,7 +43,7 @@ pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use tcp_socket::*;
-pub(crate) use udp::UdpRoute;
+pub(crate) use udp::{Replaceable, UdpRoute};
 
 /// The pacing that `Conn::pace_outgoing` gave a control connection: setting
 /// it lets the paced writer send unpaced (`PacedWriter::unpaced`).
@@ -226,6 +227,12 @@ pub trait Conn: Send {
     fn shares_ssh_login(&self) -> bool {
         false
     }
+    /// For one that a worker may have to replace by one of another kind.
+    fn replaceable(&self) -> Option<&Replaceable> {
+        None
+    }
+    /// Close without reading what is still on its way.
+    fn end_early(&mut self) {}
     /// Whether sending several requests before receiving their responses can
     /// overlap useful work. LocalConn executes requests synchronously, so
     /// queueing several block responses there only retains their buffers.
@@ -969,8 +976,8 @@ pub struct RemoteConn {
     dead: bool,
     peer: Option<PeerInfo>,
     data_socket: Option<DataSocket>,
-    /// The path to give up on when a connection over UDP fails.
-    udp: Option<std::sync::Arc<UdpRoute>>,
+    /// For one over UDP, or in place of one.
+    udp: Option<Replaceable>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
     /// The child is an ssh whose connection no other command can share
@@ -1272,12 +1279,11 @@ impl RemoteConn {
         // Stopping the copy cuts its connections short as well.
         let stop = self.transport_stop.as_ref();
         let stopped = stop.is_some_and(|stop| stop.upgrade().is_none_or(|s| s.is_aborted()));
+        let Some(DataSocket::Udp(stream)) = &self.data_socket else {
+            return;
+        };
         if let Some(udp) = self.udp.as_ref().filter(|_| !stopped) {
-            let unanswered = self.data_socket.as_ref().is_some_and(|socket| {
-                matches!(socket, DataSocket::Udp(stream)
-                    if stream.report().counters.packets_received == 0)
-            });
-            if unanswered {
+            if stream.report().counters.packets_received == 0 {
                 // This error would blame a server that speaks another protocol.
                 udp.connection_failed(&anyhow!("a new connection got no answer"));
             } else {
@@ -1831,6 +1837,15 @@ impl Conn for RemoteConn {
     }
     fn shares_ssh_login(&self) -> bool {
         self.multiplexed_ssh
+    }
+    fn replaceable(&self) -> Option<&Replaceable> {
+        self.udp.as_ref()
+    }
+    fn end_early(&mut self) {
+        self.dead = true;
+        if let Some(socket) = &self.data_socket {
+            socket.abort();
+        }
     }
     fn begin_streaming_writes(&mut self) -> Result<()> {
         anyhow::ensure!(
@@ -4332,6 +4347,9 @@ impl RemoteSpec {
         if let Some(reverse) = &info.reverse {
             return self.connect_reverse_tcp(reverse, info.pacing.as_ref(), compress, role);
         }
+        if let Some(conn) = self.try_tcp_instead_of_udp(info, compress, &role)? {
+            return Ok(conn);
+        }
         if let Some(conn) = self.try_udp(info, false, compress, &role)? {
             return Ok(conn);
         }
@@ -4349,8 +4367,21 @@ impl RemoteSpec {
             if let Some(conn) = self.try_udp(info, true, compress, &role)? {
                 return Ok(conn);
             }
-            udp.explain(&self.label(), &stream, &role);
+            udp.explain(&stream, &role);
         }
+        self.open_tcp(info, stream, None, compress, role)
+    }
+
+    /// Open a data connection over `stream`, in place of one over `udp` if that
+    /// is given.
+    fn open_tcp(
+        &self,
+        info: &TcpInfo,
+        stream: TcpStream,
+        udp: Option<std::sync::Arc<UdpRoute>>,
+        compress: bool,
+        role: ConnectionRole,
+    ) -> Result<RemoteConn> {
         let addr_s = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -4371,6 +4402,7 @@ impl RemoteSpec {
         let transport = Transport {
             records: Some(ciphers),
             data_socket: Some(stream.try_clone()?.into()),
+            udp,
             token: info.token.clone(),
             ..Transport::new(
                 stream.try_clone()?,
@@ -4508,6 +4540,8 @@ impl RemoteSpec {
                 return Err(error);
             }
         };
+        let udp = (transport.udp.zip(transport.data_socket.as_ref()))
+            .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
         let conn = RemoteConn {
             batch_receipts,
             transport_stop: transport.pacing.as_ref().map(|p| p.scheduler.clone()),
@@ -4526,7 +4560,7 @@ impl RemoteSpec {
             write_stream: None,
             peer: None,
             data_socket: transport.data_socket,
-            udp: transport.udp,
+            udp,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
             own_ssh: transport.own_ssh,

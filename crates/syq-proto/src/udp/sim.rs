@@ -717,6 +717,8 @@ struct Shares {
     dropped: f64,
     /// The mean time in the queue, in milliseconds.
     queued: f64,
+    /// When each copy first seemed to be held back.
+    held: Vec<Option<Time>>,
 }
 
 impl Crowd {
@@ -761,7 +763,14 @@ impl Crowd {
         let mut out = Vec::new();
         let mut before = None;
         let mut traced = 0;
+        let mut held = vec![None; copies.len()];
         while now < time {
+            // The receiver learns it from the sender.
+            for (ends, held) in engines.iter().zip(&mut held) {
+                if held.is_none() && ends[1].is_held_back() {
+                    *held = Some(now);
+                }
+            }
             if trace && now >= traced {
                 traced = now + SECOND / 20;
                 for ends in &engines {
@@ -880,6 +889,7 @@ impl Crowd {
             offered: megabits(packets * 1500.0),
             dropped: (link.overflowed - overflowed) as f64 / packets,
             queued: (link.waited - waited) / packets * 1000.0,
+            held,
         }
     }
 }

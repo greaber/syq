@@ -94,6 +94,10 @@ const PACKET: u64 = 1500;
 pub(super) const MOST_IN_FLIGHT: u64 = 256 << 20;
 const SENSING_BURST: u64 = 16 * PACKET;
 
+/// Something seems to hold packets back if the link would carry this many times
+/// what arrives, and sending more only loses packets, without a queue.
+const HELD_BACK: f64 = 3.0;
+
 /// How many packets the usual share of lost ones is taken over.
 const RECENT: u32 = 4096;
 /// Traffic may cost money, so repeats of packets that may not be lost take
@@ -218,6 +222,8 @@ pub(super) struct Controller {
     up_from: f64,
     up_best: f64,
     up_tally: Tally,
+    /// Something seems to have held the last attempt back.
+    held: bool,
 
     /// When it last answered anything.
     heard_at: Time,
@@ -325,6 +331,7 @@ impl Controller {
             up_from: 0.0,
             up_best: 0.0,
             up_tally: Tally::default(),
+            held: false,
             heard_at: now,
             outage: false,
             outage_over: 0,
@@ -358,6 +365,12 @@ impl Controller {
     /// Bytes per second the path is taken to carry.
     pub(super) fn measured_rate(&self) -> f64 {
         self.rates.max().min(self.ceiling)
+    }
+
+    /// Whether something on the way seems to let through only a small part of
+    /// what the link carries, as a network does that limits UDP.
+    pub(super) fn is_held_back(&self) -> bool {
+        self.held
     }
 
     /// Bytes per second to send now.
@@ -463,8 +476,10 @@ impl Controller {
             return FIRST_QUANTUM;
         }
         // Shorter bursts than this say nothing about the link they arrive
-        // over, which matters once something queues for it.
-        if self.queued_since.is_some() && now > self.burst_seen_at + 8 * self.round_trip {
+        // over, which matters once something queues for it, or drops packets
+        // before that.
+        let matters = self.queued_since.is_some() || self.bursts.rate().is_none();
+        if matters && now > self.burst_seen_at + 8 * self.round_trip {
             return SENSING_BURST;
         }
         self.usual_quantum()
@@ -1115,6 +1130,10 @@ impl Controller {
         if !overfull {
             self.ceiling = self.ceiling.max(self.up_best);
         }
+        let link = self.bursts.rate().unwrap_or(0.0);
+        self.held = overfull
+            && self.trip.queue() <= self.small_queue()
+            && link > HELD_BACK * self.measured_rate();
         let more = 1.0 + (self.up_tried - 1.0) * 0.4;
         if self.up_best > self.up_from * more
             && !overfull
