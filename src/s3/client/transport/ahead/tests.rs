@@ -125,10 +125,12 @@ async fn connections_lead_to_where_the_last_request_went() {
         tokio::join!(first, service.answer(1, 3)).0.unwrap();
         assert_eq!(unused(&ahead), 2);
     }
-    // The client keeps the one that is of use. A request may still go there.
+    // The client keeps the one that is of use. Two requests that still go there open one
+    // more.
     Service::settle(&service.open, 1).await;
-    let late = get(&client, &service.url);
-    tokio::join!(late, service.answer(1, 3)).0.unwrap();
+    let late = futures_util::future::join_all((0..2).map(|_| get(&client, &service.url)));
+    let (late, ()) = tokio::join!(late, service.answer(2, 4));
+    assert!(late.into_iter().all(|late| late.is_ok()));
     assert_eq!(unused(&ahead), 2);
     Service::settle(&other.open, 3).await;
     drop((client, ahead));
@@ -200,6 +202,7 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
     let client = with_trust(trust, ahead.clone());
     ahead.expect(CONNECTIONS);
     get(&client, &url).await.unwrap();
+    assert_eq!(*ready.0.lock().unwrap(), CONNECTIONS);
     let others = (0..CONNECTIONS).map(|_| get(&client, &url));
     let others = futures_util::future::join_all(others).await;
     assert!(others.into_iter().all(|other| other.is_ok()));
