@@ -28,8 +28,11 @@ root = os.environ['FAKE_ROOT']
 if '-G' in words:
     print('proxycommand', options.get('ProxyCommand', 'none'))
     print('proxyusefdpass', options.get('ProxyUseFdpass', 'no'))
-    print('controlpath', control)
-    print('controlmaster', 'true' if options.get('ControlMaster') == 'yes' else 'false')
+    print('controlpath', control or 'none')
+    print('controlmaster', {'yes': 'true', 'no': 'false'}.get(options.get('ControlMaster'), 'auto'))
+    # As with `Match command`.
+    if 'syq-helper-target' in arguments[-1] and os.path.exists(root + '/setup-config'):
+        print(open(root + '/setup-config').read())
     print(open(root + '/config').read())
     for at, word in enumerate(words):
         if word == '-i':
@@ -38,6 +41,14 @@ if '-G' in words:
 
 def log(*line):
     print(*line, file=open(root + '/ssh.log', 'a'), flush=True)
+
+def fetch_connection():
+    if 'ProxyCommand' not in options:
+        return
+    ours, theirs = socket.socketpair()
+    subprocess.Popen(['/bin/sh', '-c', 'exec ' + options['ProxyCommand']], stdin=theirs, stdout=theirs)
+    theirs.close()
+    assert socket.recv_fds(ours, 1, 1)[1]
 
 def ask(request):
     try:
@@ -49,8 +60,12 @@ def ask(request):
         return b''
 
 master = options.get('ControlMaster')
-if master == 'no' and options.get('ProxyCommand') == 'false':
-    joined = ask(b'session') == b'y'
+answer = ask(b'session') if master in ('no', 'auto') and control else b''
+joined = answer == b'y'
+if answer == b'e':
+    log('finds the login ending')
+    sys.exit(255)
+if joined or options.get('ProxyCommand') == 'false':
     log('joins' if joined else 'cannot join', '-A' * ('-A' in words))
     if not joined:
         sys.exit(255)
@@ -58,11 +73,7 @@ if master == 'no' and options.get('ProxyCommand') == 'false':
     signal.signal(signal.SIGINT, lambda *_: os._exit(255))
     sys.exit(subprocess.call(['/bin/sh', '-c', arguments[-1]]))
 elif master == 'yes':
-    if 'ProxyCommand' in options:
-        ours, theirs = socket.socketpair()
-        subprocess.Popen(['/bin/sh', '-c', 'exec ' + options['ProxyCommand']], stdin=theirs, stdout=theirs)
-        theirs.close()
-        assert socket.recv_fds(ours, 1, 1)[1]
+    fetch_connection()
     persist = options['ControlPersist']
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(control)
@@ -92,9 +103,15 @@ elif master == 'yes':
                 if time.monotonic() > until or not os.path.exists(root + '/config'):
                     os._exit(0)
                 continue
+            except OSError:
+                # On macOS, a client that is gone already.
+                continue
             connection.settimeout(None)
             until = time.monotonic() + int(persist)
-            request = connection.recv(64)
+            try:
+                request = connection.recv(64)
+            except OSError:
+                continue
             try:
                 answer = open(root + '/answers').read()
             except FileNotFoundError:
@@ -110,8 +127,11 @@ elif master == 'yes':
             else:
                 if request == b'session':
                     connection.sendall(answer.encode())
+                    if answer == 'ending':
+                        os.remove(root + '/answers')
                 connection.close()
 else:
+    fetch_connection()
     log('another login')
 os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
 "#;
@@ -140,11 +160,11 @@ canonicalizehostname false
 checkhostip no
 nohostauthenticationforlocalhost no
 permitlocalcommand no
-stricthostkeychecking accept-new
 tcpkeepalive true
 connectionattempts 1
 connecttimeout none
-{line}",
+{line}
+stricthostkeychecking accept-new",
             self.listener.local_addr().unwrap().port()
         );
         write(&self.t.path("config"), config.as_bytes());
@@ -171,15 +191,35 @@ connecttimeout none
 
     /// One command, copying one file, and what each ssh did for it.
     fn copy(&self, set: impl FnOnce(&mut Command)) -> Vec<String> {
+        self.copy_with_managed_helper(|syq| {
+            syq.args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
+            set(syq);
+        })
+    }
+
+    fn copy_with_managed_helper(&self, set: impl FnOnce(&mut Command)) -> Vec<String> {
+        self.log(|syq| {
+            syq.arg(self.t.path("source"))
+                .args(["--to", "server", "--as"])
+                .arg(self.t.path("copy"));
+            set(syq);
+        })
+    }
+
+    fn copy_between_servers(&self) -> Vec<String> {
+        self.log(|syq| {
+            syq.args(["--peer-auth", "own-credentials", "--from", "one"])
+                .arg(self.t.path("source"))
+                .args(["--to", "two", "--as"])
+                .arg(self.t.path("copy"));
+        })
+    }
+
+    fn log(&self, set: impl FnOnce(&mut Command)) -> Vec<String> {
         fs::create_dir_all(self.t.runtime()).unwrap();
         write(&self.t.path("source"), b"payload");
         let _ = fs::remove_file(self.t.path("copy"));
         let mut command = self.syq(&["cp", "--no-tcp"]);
-        command
-            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
-            .arg(self.t.path("source"))
-            .args(["--to", "server", "--as"])
-            .arg(self.t.path("copy"));
         set(&mut command);
         let output = command.capture_output().unwrap();
         assert_output_ok(&output);
@@ -344,6 +384,57 @@ fn a_command_that_cannot_use_the_login_makes_its_own() {
     let took = started.elapsed();
     // The other login ends after 60 seconds.
     assert!((20..60).contains(&took.as_secs()), "{took:?}");
+}
+
+/// Finding the helper missing, looking at the platform, installing the helper
+/// and starting it.
+#[test]
+fn installing_the_helper_takes_no_login_of_its_own() {
+    let server = Server::new();
+    let log = server.copy_with_managed_helper(|_| ());
+    assert_eq!(log, [KEPT, "joins", "joins", "joins"]);
+    assert_eq!(server.copy_with_managed_helper(|_| ()), ["joins"]);
+}
+
+/// The server's own login, to the other one, comes last.
+#[test]
+fn a_copy_between_servers_installs_the_helper_on_one_login() {
+    let server = Server::new();
+    let between = || server.copy_between_servers();
+    assert_eq!(between(), [OWN, KEPT, "joins", "joins", "another login"]);
+    assert_eq!(between(), [OWN, "another login"]);
+}
+
+#[test]
+fn a_copy_between_servers_uses_no_login_that_setup_made_with_other_settings() {
+    let server = Server::new();
+    write(&server.t.path("setup-config"), b"user installer");
+    let log = server.copy_between_servers();
+    let setup = ["another login", "another login"];
+    let copy = [OWN, "another login"];
+    assert_eq!(log, [&[OWN][..], &setup, &copy].concat());
+}
+
+#[test]
+fn installing_the_helper_goes_on_without_a_login_that_is_ending() {
+    let server = Server::new();
+    write(&server.t.path("answers"), b"ending");
+    let log = server.copy_with_managed_helper(|_| ());
+    let setup = ["finds the login ending", "another login", "another login"];
+    assert_eq!(log, [&[KEPT][..], &setup, &[KEPT]].concat());
+}
+
+/// ssh then connects itself, to ask about the key.
+#[test]
+fn a_login_to_a_host_not_known_yet_is_shared_as_well() {
+    let server = Server::new();
+    server.configure(&format!(
+        "stricthostkeychecking ask\nuserknownhostsfile {}",
+        server.t.s("no-such-file")
+    ));
+    let log = server.copy_with_managed_helper(|_| ());
+    assert_eq!(log, [KEPT, "joins", "joins", "joins"]);
+    assert_eq!(server.copy(|_| ()), ["joins"]);
 }
 
 /// By itself it would wait for the server to end the session.
