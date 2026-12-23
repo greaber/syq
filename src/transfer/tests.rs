@@ -5357,6 +5357,102 @@ fn mixed_files_with_expected_hashes_all_go_in_groups() {
     }
 }
 
+/// Files kept by their expected hashes carry their extended attributes in the
+/// request that sets their metadata, which must stay within a frame. When the
+/// check of a group's sources fails, each source is checked on its own.
+#[test]
+fn files_kept_by_hash_fit_their_requests_and_are_rechecked_one_by_one() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    use crate::inode_metadata::{ExtendedAttributes, InodeMetadata};
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let algorithm = HashAlgorithm::Sha256;
+    let digest = Digest::from_hash(algorithm, &algorithm.hash(b"contents"));
+    let mut expected = std::collections::HashMap::new();
+    let mut scanned = std::collections::HashMap::new();
+    for n in 0..200 {
+        let name = format!("file-{n:03}").into_bytes();
+        let mut job = pipeline_job(&name, 8);
+        job.entry.inode_metadata = Some(Box::new(InodeMetadata {
+            xattrs: Some(ExtendedAttributes {
+                privileged: false,
+                values: vec![(b"user.test".to_vec(), vec![b'x'; 60 << 10])],
+            }),
+            ..Default::default()
+        }));
+        job.dst_entry = Some(job.entry.to_entry());
+        scanned.insert(job.src(), job.entry.to_entry());
+        expected.insert(job.rel_bytes().to_vec(), digest.clone());
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    worker.fast_batch_files = 256;
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.dst_remote = true;
+    opts.flags = flags::TIMES;
+    opts.matching_flags = flags::TIMES;
+    opts.mapping_expected_hashes = expected;
+    worker.progress.files_total.store(200, Relaxed);
+    worker.progress.bytes_total.store(200 * 8, Relaxed);
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let seen = changes.clone();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request| match request {
+            Request::ValidateDigestBatch(files) => {
+                Response::DigestsValidated(files.iter().map(|_| Ok(())).collect())
+            }
+            Request::Apply { ops } => {
+                let bytes: usize = ops.iter().map(Op::size_hint).sum();
+                assert!(bytes < crate::proto::METADATA_BATCH_BYTES, "{bytes}");
+                seen.lock().unwrap().push(ops.len());
+                let kept = Applied::Metadata(MetadataOutcome::default());
+                Response::Applied(ops.iter().map(|_| Ok(kept)).collect())
+            }
+            other => panic!("unexpected request {other:?}"),
+        },
+        replies: Default::default(),
+    });
+    let mut checks = 0;
+    worker.src = Box::new(AnsweringConn {
+        answer: move |request| {
+            let Request::StatMany { paths, .. } = request else {
+                panic!("unexpected request {request:?}")
+            };
+            checks += 1;
+            // The first group cannot be checked together, nor one of its
+            // files alone.
+            if checks == 1 || paths.len() == 1 && paths[0].ends_with(b"0") {
+                return Response::Err("injected stat failure".into());
+            }
+            Response::Stats(
+                paths
+                    .iter()
+                    .map(|path| scanned.get(path).cloned())
+                    .collect(),
+            )
+        },
+        replies: Default::default(),
+    });
+    loop {
+        match sched.next() {
+            Item::Exit => break,
+            item => {
+                worker.process_item(item).unwrap();
+                worker.settle_publications(true).unwrap();
+            }
+        }
+    }
+    let changes = changes.lock().unwrap();
+    assert!(changes.len() > 1, "{changes:?}");
+    assert_eq!(changes.iter().sum::<usize>(), 200);
+    let failed = worker.progress.errors.load(Relaxed);
+    // Which files the first group holds depends on the queue: 20 end in 0.
+    assert!(failed > 0 && failed <= 20, "{failed}");
+    assert!(failed < changes[0] as u64, "{failed} of {changes:?}");
+    assert_eq!(worker.progress.files_unchanged.load(Relaxed), 200 - failed);
+    assert!(sched.finished());
+}
+
 #[test]
 fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
     for failure in ["none", "error", "disconnect", "regression", "oversize"] {

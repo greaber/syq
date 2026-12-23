@@ -2702,6 +2702,9 @@ impl SizeHint for Request {
                     .sum::<usize>()
                     + 16
             }
+            Request::ValidateDigestBatch(files) => {
+                files.iter().map(|(path, _)| path.len() + 56).sum::<usize>() + 16
+            }
             Request::PutSmallBatch(puts) => {
                 puts.iter()
                     .map(|put| put.data.len() + put.path.len() + put.meta.size_hint() + 96)

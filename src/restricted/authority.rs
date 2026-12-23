@@ -2922,7 +2922,8 @@ impl RestrictedAuthority {
             bail!("small-file patch batch describes more file bytes than the protocol allows");
         }
         for (index, patch) in patches.iter_mut().enumerate() {
-            if self.expected_hash(&patch.path)?.is_some() {
+            // Nor does a sender choose hashes for this receiver to check.
+            if patch.expected_hash.is_some() || self.expected_hash(&patch.path)?.is_some() {
                 bail!("expected-hash files require checked finalization");
             }
             self.check_comparison_request(patch.block, patch.len)?;
@@ -3991,7 +3992,7 @@ impl RestrictedAuthority {
                     // As for `Prepare`, the receiver looks for itself
                     // unless it knows (`constrain_publication`).
                     put.scanned = proto::ScannedDestination::Unknown;
-                    if self.expected_hash(&put.path)?.is_some() {
+                    if put.expected_hash.is_some() || self.expected_hash(&put.path)?.is_some() {
                         bail!("expected-hash files require checked finalization");
                     }
                     self.check_file_bytes(&put.path, 0, put.data.len())?;

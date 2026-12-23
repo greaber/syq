@@ -8,7 +8,8 @@
 //! 1. the receiver checks each destination (`ValidateDigestBatch`);
 //! 2. it sets the metadata of those that passed, each only while its name
 //!    still leads to the file the scan found (`Apply`);
-//! 3. the source's attributes are read again, as after any copy.
+//! 3. the source's attributes are read again, as after any copy, while later
+//!    groups go on.
 //!
 //! A file that does not pass the first step goes to the per-file path, which
 //! checks it again and copies it.
@@ -16,15 +17,20 @@
 use super::*;
 use crate::transfer_tuning::COMPARE_WINDOW;
 
-/// Files and bytes per group. A larger file is checked on its own.
+/// Files and bytes per group, the extended attributes `Apply` carries for
+/// its files included. A larger file is checked on its own.
 const GROUP_FILES: usize = 256;
 const GROUP_BYTES: u64 = 4 << 20;
 
-/// What a group in flight waits for.
+/// What a group in flight waits for from the destination.
 enum Step {
     Validated(Vec<usize>),
     Applied(Vec<usize>),
 }
+
+/// Files whose metadata is set, with what that changed, and the reply to
+/// their source check.
+type Recheck = (crate::conn::PendingReply, Vec<(usize, MetadataOutcome)>);
 
 impl Worker {
     /// Whether an expected hash can be checked by the receiver as part of a
@@ -114,13 +120,14 @@ impl Worker {
             files.iter().map(|&idx| all.snapshot(idx)).collect()
         };
         let mut unsent = groups(&jobs).into_iter();
-        let window = self
-            .dst
-            .reply_queue()
-            .map_or(COMPARE_WINDOW, |queue| queue.min(COMPARE_WINDOW))
-            .max(1);
+        let window = |conn: &dyn Conn| {
+            let queue = conn.reply_queue().unwrap_or(COMPARE_WINDOW);
+            queue.clamp(1, COMPARE_WINDOW)
+        };
+        let (window, checks) = (window(&*self.dst), window(&*self.src));
         let mut in_flight = std::collections::VecDeque::new();
-        // Each group's files whose metadata is set, awaiting its source check.
+        let mut rechecks = std::collections::VecDeque::<Recheck>::new();
+        // Files whose metadata was set or refused.
         let mut settled = vec![false; jobs.len()];
         let result = (|| -> Result<()> {
             loop {
@@ -138,6 +145,17 @@ impl Worker {
                     let batch = jobs[group.clone()].iter().map(expected).collect();
                     self.dst.send(Request::ValidateDigestBatch(batch))?;
                     in_flight.push_back(Step::Validated(group.collect()));
+                }
+                // Take each source check that has arrived, and wait for one
+                // when too many are owed or nothing else is left.
+                while rechecks.front().is_some_and(|(reply, _)| {
+                    in_flight.is_empty()
+                        || rechecks.len() >= checks
+                        || self.src.reply_arrived(reply)
+                }) {
+                    let (reply, kept) = rechecks.pop_front().expect("a source check");
+                    let response = self.src.take_reply(reply);
+                    self.settle_recheck(files, &jobs, kept, response)?;
                 }
                 let Some(step) = in_flight.pop_front() else {
                     return Ok(());
@@ -183,11 +201,29 @@ impl Worker {
                             settled[i] = true;
                         }
                         let kept = self.digest_groups_applied(files, &jobs, group, response)?;
-                        self.recheck_kept(files, &jobs, kept)?;
+                        if kept.is_empty() {
+                            continue;
+                        }
+                        let request = Request::StatMany {
+                            paths: kept.iter().map(|&(i, _)| jobs[i].src()).collect(),
+                            sources: Some(kept.iter().map(|&(i, _)| jobs[i].source()).collect()),
+                            follow: false,
+                        };
+                        match self.src.send_pending(request) {
+                            Ok(reply) => rechecks.push_back((reply, kept)),
+                            Err(error) => {
+                                self.settle_recheck(files, &jobs, kept, Err(error))?;
+                            }
+                        }
                     }
                 }
             }
         })();
+        // After an error, the files whose checks are still owed are checked
+        // on the next connection.
+        for (idx, outcome) in rechecks.into_iter().flat_map(|(_, kept)| kept) {
+            self.sched.requeue_finish(files[idx], Some(outcome));
+        }
         let mut settled = settled.into_iter();
         files.retain(|_| !settled.next().unwrap());
         result
@@ -244,28 +280,18 @@ impl Worker {
     }
 
     /// Complete files kept by their expected hashes whose sources have not
-    /// changed since the scan.
-    fn recheck_kept(
+    /// changed since the scan, from the reply to their check.
+    fn settle_recheck(
         &mut self,
         files: &[usize],
         jobs: &[WorkerJob],
         kept: Vec<(usize, MetadataOutcome)>,
+        response: Result<Response>,
     ) -> Result<()> {
-        if kept.is_empty() {
-            return Ok(());
-        }
-        let request = Request::StatMany {
-            paths: kept.iter().map(|&(i, _)| jobs[i].src()).collect(),
-            sources: Some(kept.iter().map(|&(i, _)| jobs[i].source()).collect()),
-            follow: false,
-        };
-        let checked = self
-            .src
-            .call(request)
-            .and_then(|response| match ok(response, "stat")? {
-                Response::Stats(entries) if entries.len() == kept.len() => Ok(entries),
-                other => bail!("unexpected response {other:?}"),
-            });
+        let checked = response.and_then(|response| match ok(response, "stat")? {
+            Response::Stats(entries) if entries.len() == kept.len() => Ok(entries),
+            other => bail!("unexpected response {other:?}"),
+        });
         let entries = match checked {
             Ok(entries) => entries,
             // Their metadata is in place: only this check is left. Each file
@@ -307,9 +333,11 @@ fn groups(jobs: &[WorkerJob]) -> Vec<std::ops::Range<usize>> {
     let mut replies = crate::proto::SmallFileReplies::default();
     let (mut start, mut bytes) = (0, 0);
     for (i, job) in jobs.iter().enumerate() {
+        let attributes = job.entry.inode_metadata.as_ref();
+        let size = job.entry.size + attributes.map_or(0, |m| m.size_hint()) as u64;
         if i > start
             && (i - start >= GROUP_FILES
-                || bytes + job.entry.size > GROUP_BYTES
+                || bytes + size > GROUP_BYTES
                 || !replies.fits(
                     job.paths.dst_len(),
                     || jobs[start..i].iter().map(hint).sum(),
@@ -320,7 +348,7 @@ fn groups(jobs: &[WorkerJob]) -> Vec<std::ops::Range<usize>> {
             (start, bytes) = (i, 0);
             replies.start();
         }
-        bytes += job.entry.size;
+        bytes += size;
         replies.add(job.paths.dst_len(), || hint(job));
     }
     if start < jobs.len() {

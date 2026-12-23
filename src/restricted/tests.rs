@@ -7816,6 +7816,49 @@ fn a_patch_that_may_only_keep_its_file_is_refused_with_a_change() {
     assert_eq!(results.totals.refused, 3, "{:?}", results.records);
 }
 
+/// Only a grant says which hash a restricted receiver checks a file for, and
+/// it does so when it finalizes the file. A sender's own is refused on every
+/// form of a small file, and so is a batch of hashes to check.
+#[test]
+fn a_sender_chooses_no_expected_hash_at_a_restricted_receiver() {
+    use crate::hashing::{Digest, ExpectedHashes, HashAlgorithm};
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let file = target.join("file");
+    fs::write(&file, b"old").unwrap();
+    let authority = test_authority(&root, DeletionPolicy::Forbid, 1024);
+    let block = authority.rules.copy.limits.hash_block_bytes;
+    let algorithm = HashAlgorithm::Sha256;
+    let digest = Digest::from_hash(algorithm, &algorithm.hash(b"new"));
+    let expected = ExpectedHashes::Single(digest);
+
+    let Request::PutSmallBatch(mut puts) = small_put(&file) else {
+        unreachable!()
+    };
+    authority
+        .authorize(&mut Request::PutSmallBatch(puts.clone()), false)
+        .unwrap();
+    puts[0].expected_hash = Some(expected.clone());
+    let mut patch = small_patch(&file, 3, block, vec![None], b"new");
+    patch.expected_hash = Some(expected.clone());
+    let batch = Request::PatchSmallBatch(vec![patch.clone()]);
+    patch.data.clear();
+    let begin = Request::PatchBegin {
+        patch: Box::new(patch),
+        data_len: 3,
+        compared_in: 1,
+    };
+    let check = Request::ValidateDigestBatch(vec![(path_bytes(&file), expected)]);
+    for mut request in [Request::PutSmallBatch(puts), batch, begin, check] {
+        assert!(
+            authority.authorize(&mut request, false).is_err(),
+            "{request:?}"
+        );
+    }
+}
+
 #[test]
 fn unfinished_in_place_files_are_reported_failed() {
     let temporary = crate::test_support::tempdir().unwrap();
