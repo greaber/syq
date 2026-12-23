@@ -13085,6 +13085,37 @@ fn snapshot_pull_links_names_of_one_file_in_turn() {
 }
 
 #[test]
+fn snapshot_pull_lets_others_copy_while_names_of_one_file_are_linked_in_turn() {
+    let (sched, _, dst, mut worker) = snapshot_pull_fixture(6);
+    let queue = sched.clone();
+    let mut queued = Vec::new();
+    let (seen, at_lookup) = std::sync::mpsc::channel();
+    answer_instead(&dst, move |request| match request {
+        Request::TrySnapshots { files, .. } => {
+            queued.push(queue.tuning_work(1, 0, 0).queued_files);
+            seen.send(queued.clone()).unwrap();
+            Some(look_ups(files, |file| {
+                match (file.path[0] < b'e', file.reserved) {
+                    (true, None) => SnapshotReply::Shared((1, 2)),
+                    (true, _) => SnapshotReply::Ready { partials: false },
+                    (false, _) => SnapshotReply::Unused { partials: false },
+                }
+            }))
+        }
+        _ => None,
+    });
+    worker.process_item(sched.next()).unwrap();
+    // One lookup of all six, then one for each of the four names. The two
+    // files without a match wait for no more than two links.
+    assert_eq!(at_lookup.try_iter().last().unwrap(), [0, 0, 0, 2, 2]);
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(snapshot_requests(&dst).last().unwrap(), "write ef");
+    assert_eq!(worker.progress.files_done.load(Relaxed), 6);
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 4 * 512);
+}
+
+#[test]
 fn snapshot_pull_tries_the_next_directory_when_a_reserved_file_has_other_contents() {
     // The name is found in two directories. Only the second file has the
     // contents, which show once it is reserved.
