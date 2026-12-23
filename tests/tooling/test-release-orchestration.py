@@ -119,10 +119,25 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertEqual(profiles["full"]["default-filter"], "all()")
         using = [path for path in sorted((ROOT / ".github/workflows").glob("*.yml"))
                  if "nextest run" in path.read_text() or "cargo-nextest" in path.read_text()]
+        focused = ROOT / ".github/workflows/focused-check.yml"
+        self.assertIn(focused, using)
         self.assertIn(ROOT / ".github/workflows/after-merge-rust.yml", using)
         for path in using:
-            settings = path.read_text().split("\nenv:\n", 1)[1].split("\n\n", 1)[0]
-            self.assertIn("\n  NEXTEST_PROFILE: full", settings, path.name)
+            if path != focused:
+                settings = path.read_text().split("\nenv:\n", 1)[1].split("\n\n", 1)[0]
+                self.assertIn("\n  NEXTEST_PROFILE: full", settings, path.name)
+        # A focused check can run a revision from before these profiles.
+        step = focused.read_text().split("leave out\n        run: |\n", 1)[1].split("\n      - ", 1)[0]
+        for config, profile in ((ROOT / ".config/nextest.toml").read_text(), "NEXTEST_PROFILE=full\n"), \
+                               ("[profile.default]\nfail-fast = false\n", ""):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as checkout:
+                (Path(checkout) / ".config").mkdir()
+                (Path(checkout) / ".config/nextest.toml").write_text(config)
+                chosen = Path(checkout) / "environment"
+                chosen.touch()
+                subprocess.run(["bash", "-e", "-c", textwrap.dedent(step)], cwd=checkout, check=True,
+                               env=dict(os.environ, GITHUB_ENV=str(chosen)))
+                self.assertEqual(chosen.read_text(), profile)
 
     def test_real_ssh_dependency_key_follows_only_the_dependency_stage(self):
         workflow = (ROOT / ".github/workflows/real-ssh-and-s3.yml").read_text()
@@ -337,8 +352,13 @@ class WorkflowTextTests(unittest.TestCase):
         # focused-check.yml restores the same Cargo cache prefixes saved by ci.yml and macos.yml.
         for prefix in (rust_prefix, intel_prefix, macos_prefix):
             self.assertIn(f"'{prefix}'", focused)
-        # repository-checks restores the rust job's exact Cargo cache prefix.
-        self.assertEqual(cargo_prefix(repo_checks_job), rust_prefix)
+        # repository-checks and after-merge-rust.yml restore the rust job's exact
+        # Cargo cache prefix, on the system that its C code was built for.
+        after_merge = (ROOT / ".github/workflows/after-merge-rust.yml").read_text()
+        for job in (repo_checks_job, after_merge):
+            self.assertEqual(cargo_prefix(job), rust_prefix)
+            self.assertEqual(re.findall(r"runs-on: (.*)", job), re.findall(r"runs-on: (.*)", rust_job))
+        self.assertNotRegex(after_merge, "uses: actions/cache(/save)?@")
         # ci.yml sdks and Linux rsync-compat share the ubuntu-26.04 non-test bin cache.
         self.assertIn("runs-on: ubuntu-26.04", sdks_job)
         self.assertIn("ubuntu-26.04", sdks_prefix)

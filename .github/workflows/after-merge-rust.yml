@@ -1,11 +1,12 @@
 name: After merge, Rust
 
-# Runs every Rust test on master. After a merge, ci.yml runs the unit tests, and
-# integration tests only from files that changed. Plain local runs leave out the
-# S3 tests (see .config/nextest.toml), so without this a problem there would
-# wait for the nightly run. Nobody waits for these runs. Like after-merge.yml,
-# this is not part of ci.yml, so that it neither holds back nor cancels the
-# checks there, and release certification does not depend on it.
+# Runs the whole Linux Rust suite on master, except ignored tests. After a merge,
+# ci.yml runs the unit tests, and integration tests only from files that changed.
+# Plain local runs leave out the S3 tests (see .config/nextest.toml), so without
+# this a problem there would wait for the nightly run. Nobody waits for these
+# runs. Like after-merge.yml, this is not part of ci.yml, so that it neither
+# holds back nor cancels the checks there, and release certification does not
+# depend on it.
 on:
   push:
     branches: [master]
@@ -13,8 +14,11 @@ on:
       - "src/**"
       - "crates/**"
       - "schemas/**"
-      - "tests/**/*.rs"
-      - "tests/fixtures/**"
+      - "tests/**"
+      # Other suites use these.
+      - "!tests/real-ssh/**"
+      - "!tests/rsync-compat/**"
+      - "!tests/tooling/**"
       - "!tests/wind-tunnel/**"
       - "sdk/python/native-api.json"
       - "Cargo.toml"
@@ -43,9 +47,10 @@ env:
   NEXTEST_PROFILE: full
 
 jobs:
-  # The caches are ci.yml's, which jobs there save. This job only restores them.
+  # The caches come from the rust job of ci.yml, so this runs on the same system.
+  # This job only restores them.
   all-rust-tests:
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,7 +79,7 @@ jobs:
       # As in ci.yml, for tests that bind-mount directories.
       - name: Allow mounts in user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Run every Rust test
+      - name: Run the whole Rust suite
         env:
           # Many tests mostly wait, so run twice as many at once as the runner
           # has cores.

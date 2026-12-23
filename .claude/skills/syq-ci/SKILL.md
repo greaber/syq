@@ -50,9 +50,9 @@ pruning, streams, and listing. Decide from scenarios, not just changed files
 (copy planning, expressions, directory creation, and restricted-receiver
 behavior reach both suites). Neither runs in `cargo test` or in `ci.yml` after a merge.
 `after-merge.yml` runs both on `master`, one run at a time for the newest
-merge, without the real-SSH benchmark suite. `after-merge-rust.yml` runs every
-Rust test in the same way, including the S3 tests that plain local runs leave
-out. Nightly and full manual `ci.yml` runs include everything.
+merge, without the real-SSH benchmark suite. `after-merge-rust.yml` runs the
+Linux Rust suite in the same way, including `tests/s3.rs`, which plain local
+runs leave out. Nightly and full manual `ci.yml` runs include everything.
 
 ## The `dispatched-checks` merge gate
 
