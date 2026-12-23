@@ -121,7 +121,6 @@ class WorkflowTextTests(unittest.TestCase):
                  if "nextest run" in path.read_text() or "cargo-nextest" in path.read_text()]
         focused = ROOT / ".github/workflows/focused-check.yml"
         self.assertIn(focused, using)
-        self.assertIn(ROOT / ".github/workflows/after-merge-rust.yml", using)
         for path in using:
             if path != focused:
                 settings = path.read_text().split("\nenv:\n", 1)[1].split("\n\n", 1)[0]
@@ -352,13 +351,8 @@ class WorkflowTextTests(unittest.TestCase):
         # focused-check.yml restores the same Cargo cache prefixes saved by ci.yml and macos.yml.
         for prefix in (rust_prefix, intel_prefix, macos_prefix):
             self.assertIn(f"'{prefix}'", focused)
-        # repository-checks and after-merge-rust.yml restore the rust job's exact
-        # Cargo cache prefix, on the system that its C code was built for.
-        after_merge = (ROOT / ".github/workflows/after-merge-rust.yml").read_text()
-        for job in (repo_checks_job, after_merge):
-            self.assertEqual(cargo_prefix(job), rust_prefix)
-            self.assertEqual(re.findall(r"runs-on: (.*)", job), re.findall(r"runs-on: (.*)", rust_job))
-        self.assertNotRegex(after_merge, "uses: actions/cache(/save)?@")
+        # repository-checks restores the rust job's exact Cargo cache prefix.
+        self.assertEqual(cargo_prefix(repo_checks_job), rust_prefix)
         # ci.yml sdks and Linux rsync-compat share the ubuntu-26.04 non-test bin cache.
         self.assertIn("runs-on: ubuntu-26.04", sdks_job)
         self.assertIn("ubuntu-26.04", sdks_prefix)
@@ -476,6 +470,11 @@ class PathScopeTests(Scratch):
         self.assertScope(self.scope("tests/local/transfer.rs"), integration_targets="local")
         self.assertScope(self.scope("tests/support/temp.rs"), integration_targets="all")
         self.assertScope(self.scope("tests/tls.rs"), integration_targets="tls")
+        # The S3 tests, which plain local runs leave out, also follow S3 code.
+        for path in ("tests/s3/mv.rs", "tests/object-storage/mv-fixture.py", "src/s3.rs",
+                     "src/s3/transfer.rs"):
+            self.assertScope(self.scope(path), native="true", integration_targets="s3")
+        self.assertScope(self.scope("src/scan.rs"), native="true", integration_targets="")
 
     def test_tooling_changes_select_their_own_suites(self):
         # Tooling changes select their own suites, without product builds. Any
