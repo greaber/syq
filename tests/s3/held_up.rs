@@ -29,6 +29,16 @@ fn hold(gate: &(AtomicBool, AtomicBool)) {
     }
 }
 
+/// Keep the send buffers of clients smaller than a part, which looks sent once it is in
+/// there. Linux makes room for as many segments as may be in flight. That can be hundreds
+/// if packets came in another order on earlier connections, of 64 KiB each here.
+pub(super) fn take_small_segments(listener: &std::net::TcpListener) {
+    if cfg!(target_os = "linux") {
+        let listener = socket2::SockRef::from(listener);
+        listener.set_tcp_mss(1460).unwrap();
+    }
+}
+
 pub(super) fn serve(
     socket: &mut TcpStream,
     fault: &str,
@@ -97,8 +107,8 @@ pub(super) fn serve(
                 }
                 let nested = source.unwrap().parent().unwrap();
                 std::fs::rename(nested, nested.with_file_name("moved")).unwrap();
-                // So slowly that it would take 10 seconds.
-                for piece in body.chunks_mut(length / 200) {
+                // So slowly that it would take over 25 seconds.
+                for piece in body.chunks_mut(64 << 10) {
                     if socket.read_exact(piece).is_err() {
                         return;
                     }
@@ -180,15 +190,17 @@ fn a_file_that_moved_does_not_go_again() {
     for directory in ["nested", "others"] {
         std::fs::create_dir_all(tree.join(directory)).unwrap();
     }
-    let sparse = |name: &str| {
+    let sparse = |name: &str, size: u64| {
         let file = std::fs::File::create(tree.join(name)).unwrap();
-        file.set_len(12 << 20).unwrap();
+        file.set_len(size).unwrap();
     };
-    sparse("nested/file");
+    // Buffers may take a few megabytes at once.
+    sparse("nested/file", 32 << 20);
     for i in 0..10 {
-        sparse(&format!("others/{i}"));
+        sparse(&format!("others/{i}"), 12 << 20);
     }
     let server = Server::with_source("held-up-moved", Some(&tree.join("nested/file")));
+    let started = std::time::Instant::now();
     let output = server
         .command_with_part_size(temp.path(), 1, false)
         .args(["--s3-endpoint", &server.address])
@@ -204,6 +216,7 @@ fn a_file_that_moved_does_not_go_again() {
         .capture_output()
         .unwrap();
     assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
     assert!(server.gate.0.load(Ordering::SeqCst), "it was not sent");
     assert!(!server.gate.1.load(Ordering::SeqCst), "it was sent again");
 }
