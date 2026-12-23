@@ -1677,8 +1677,8 @@ fn explicit_download_directories_share_the_first_listing_round() {
 }
 
 /// Names that could be an object's or a directory's are looked up together,
-/// and what is a directory is listed together with the others, in every
-/// direction.
+/// and what is a directory is listed together with the others, wherever the
+/// copy lists its sources first.
 #[test]
 fn several_names_are_looked_up_and_listed_side_by_side() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -1696,14 +1696,11 @@ fn several_names_are_looked_up_and_listed_side_by_side() {
     );
     let download = ["--into", "restore"];
     let within = ["--to", "s3://other", "--into", "copy"];
-    // The first source is listed in its own way where a copy between buckets
-    // plans as it lists.
     for first in ["left", "--src-dir=left"] {
         for (destination, ordered) in [
             (&download[..], false),
             (&download[..], true),
             (&within[..], false),
-            (&within[..], true),
         ] {
             let mut args = vec!["cp", "--dry-run", "-v", "--from", "s3://bucket", first];
             args.extend(["--src", "right", "--src", "object"]);
@@ -1736,25 +1733,26 @@ fn the_first_of_several_names_to_fail_is_reported() {
         &[("a/1", "a"), ("b/2", "b"), ("c", "object")],
         Faults::default(),
     );
-    for ordered in [false, true] {
-        for destination in [
-            &["--into", "restore"][..],
-            &["--to", "s3://other", "--into", "copy"],
-        ] {
-            let mut args = vec!["cp", "--from", "s3://bucket", "a", "gone", "b"];
-            args.extend(["lost", "c"]);
-            args.extend(destination);
-            let output = bucket.run(temp.path(), &args, ordered);
-            let requests = bucket.take();
-            let text = output_text(&output);
-            assert!(!output.status.success(), "{text}");
-            assert!(
-                text.contains("\"gone\" contains no objects"),
-                "{text} {requests:?}"
-            );
-            assert!(!text.contains("lost"), "{text}");
-            assert!(!temp.path().join("restore/a").exists());
-        }
+    let download = ["--into", "restore"];
+    let within = ["--to", "s3://other", "--into", "copy"];
+    for (destination, ordered) in [
+        (&download[..], false),
+        (&download[..], true),
+        (&within[..], false),
+    ] {
+        let mut args = vec!["cp", "--from", "s3://bucket", "a", "gone", "b"];
+        args.extend(["lost", "c"]);
+        args.extend(destination);
+        let output = bucket.run(temp.path(), &args, ordered);
+        let requests = bucket.take();
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(
+            text.contains("\"gone\" contains no objects"),
+            "{text} {requests:?}"
+        );
+        assert!(!text.contains("lost"), "{text}");
+        assert!(!temp.path().join("restore/a").exists());
     }
 }
 

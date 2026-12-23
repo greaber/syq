@@ -73,8 +73,6 @@ struct Selector {
     selection: SourceSelection,
     /// The exact object it names, if it names one.
     exact: Option<Box<(Object, HeadObjectOutput)>>,
-    /// The first page of its listing, where that is read ahead of its turn.
-    page: Option<Page>,
     source_prefix: String,
     destination_prefix: String,
 }
@@ -456,23 +454,6 @@ impl Engine {
         )
     }
 
-    /// The listing of a source's prefix, from the page read of it if any.
-    fn selector_listing(&self, selector: &mut Selector) -> Listing {
-        let prefix = &selector.source_prefix;
-        let Some(page) = selector.page.take() else {
-            return self.source_listing(prefix, None);
-        };
-        let bucket = self.options.route.source_bucket().unwrap();
-        Listing::start_with(
-            self.source_client().clone(),
-            bucket.to_owned(),
-            listing::lists_in_byte_order(self.source_endpoint(), bucket),
-            prefix.clone(),
-            page,
-            self.options.concurrency.min(client::LISTING_REQUESTS),
-        )
-    }
-
     /// Whether a rerun of this copy may start its source listing after the
     /// key an earlier run reached ([`watermark`]).
     ///
@@ -510,57 +491,37 @@ impl Engine {
         target: &str,
     ) -> Result<(Vec<Selector>, Option<bool>)> {
         let source_bucket = self.options.route.source_bucket().unwrap();
-        // Look up the names at the same time, as `download_plan` does, and
-        // list each prefix among several as far as one page goes.
-        let several = named.len() > 1;
+        // Look up the named objects at the same time, as `download_plan` does.
         let resolved: Vec<Result<Selector>> = stream::iter(named)
-            .enumerate()
-            .map(|(index, (key, path, selection))| async move {
+            .map(|(key, path, selection)| async move {
                 self.check_cancelled()?;
-                let source_prefix = directory_prefix(&key);
-                let page = async || match several {
-                    true => self
-                        .first_page(source_bucket, &source_prefix)
-                        .await
-                        .map(Some),
-                    false => Ok(None),
-                };
-                let (exact, page) = if names_prefix(selection) {
-                    let checked = self.check_prefix(source_bucket, &key);
-                    (None, tokio::try_join!(checked, page())?.1)
-                } else {
-                    let exact = match key.is_empty() {
-                        true => None,
-                        false => self.source_head(&key, false).await?,
-                    };
-                    if exact.is_none() && selection == SourceSelection::File {
-                        bail!("S3 source object {key:?} is missing");
+                let directory = names_prefix(selection);
+                let exact = if key.is_empty() {
+                    None
+                } else if directory {
+                    if client::head(self.source_client(), source_bucket, &key)
+                        .await?
+                        .is_some()
+                    {
+                        return Err(report::ObjectAtPrefix(key).into());
                     }
-                    let page = match &exact {
-                        Some(_) => None,
-                        None => page().await?,
-                    };
-                    (exact, page)
+                    None
+                } else {
+                    self.source_head(&key, false).await?
                 };
-                if page
-                    .as_ref()
-                    .is_some_and(|page| page.entries.is_empty() && page.next.is_none())
-                {
-                    bail!("S3 source prefix {key:?} contains no objects");
+                if exact.is_none() && selection == SourceSelection::File {
+                    bail!("S3 source object {key:?} is missing");
                 }
                 Ok(Selector {
-                    source_prefix,
+                    source_prefix: directory_prefix(&key),
                     destination_prefix: directory_prefix(&path),
                     key,
                     path,
                     selection,
                     exact: exact.map(Box::new),
-                    // The copy may reach a later source only after hours. A
-                    // listing that goes on starts afresh then.
-                    page: page.filter(|page| index == 0 || page.next.is_none()),
                 })
             })
-            .buffered(SELECTORS)
+            .buffered(32)
             .collect()
             .await;
         let selectors = resolved.into_iter().collect::<Result<Vec<_>>>()?;
@@ -635,15 +596,13 @@ impl Engine {
             crate::output::diagnostic!("syq: test hook: copy plans as it lists");
         }
         let named = self.stream_names(&target)?;
-        // A source named as a prefix is listed while its name is looked up,
-        // as a plan listed first overlaps the two.
-        let mut first = match named.as_slice() {
-            [(key, _, selection)] if names_prefix(*selection) => {
-                Some(self.source_listing(&directory_prefix(key), None))
-            }
-            _ => None,
-        };
-        let (mut selectors, single_object) = self.stream_selectors(named, &target).await?;
+        // A source named as a prefix is listed while the names are looked
+        // up, as a plan listed first overlaps the two.
+        let mut first = named
+            .first()
+            .filter(|(_, _, selection)| names_prefix(*selection))
+            .map(|(key, _, _)| self.source_listing(&directory_prefix(key), None));
+        let (selectors, single_object) = self.stream_selectors(named, &target).await?;
         let (sender, receiver) = mpsc::channel(QUEUE);
         let started = Arc::new(Started::default());
         let mut planner = Planner::new(self.clone(), sender, target)?;
@@ -679,10 +638,11 @@ impl Engine {
         // The first prefix shows that it holds something before anything
         // else is asked of the destination, as a plan listed first does.
         if let Some(selector) = selectors
-            .first_mut()
+            .first()
             .filter(|selector| selector.exact.is_none())
         {
-            let sources = first.get_or_insert_with(|| self.selector_listing(selector));
+            let sources =
+                first.get_or_insert_with(|| self.source_listing(&selector.source_prefix, None));
             match sources.peek().await {
                 Ok(Some(_)) => {}
                 // Nothing follows the key an earlier run reached. That run
@@ -726,7 +686,7 @@ impl Engine {
             progress.files_excluded.load(Relaxed),
         );
         let planned = async {
-            let result = planner.run(&mut selectors, first).await;
+            let result = planner.run(&selectors, first).await;
             // After a failed plan, the jobs still queued do not begin.
             let begun = result.is_err() && started.close();
             // Closing the queue lets the workers finish.
@@ -966,11 +926,10 @@ impl Planner {
         })
     }
 
-    async fn run(&mut self, selectors: &mut [Selector], mut first: Option<Listing>) -> Result<()> {
-        let count = selectors.len();
-        for (index, selector) in selectors.iter_mut().enumerate() {
+    async fn run(&mut self, selectors: &[Selector], mut first: Option<Listing>) -> Result<()> {
+        for (index, selector) in selectors.iter().enumerate() {
             self.engine.check_cancelled()?;
-            let last = index + 1 == count;
+            let last = index + 1 == selectors.len();
             match &selector.exact {
                 Some(exact) => {
                     let (object, _) = &**exact;
@@ -988,7 +947,7 @@ impl Planner {
                 None => {
                     let sources = match first.take() {
                         Some(sources) => sources,
-                        None => self.engine.selector_listing(selector),
+                        None => self.engine.source_listing(&selector.source_prefix, None),
                     };
                     self.join(selector, sources, last).await?;
                 }
