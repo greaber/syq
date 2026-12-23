@@ -378,6 +378,52 @@ fn reply_checksum_required(socket: &mut TcpStream) {
     );
 }
 
+/// The next request on a connection and its headers, unless the client is done
+/// or sends too much.
+fn next_request(
+    socket: &mut TcpStream,
+    requests: &AtomicUsize,
+) -> Option<(String, std::collections::HashMap<String, String>)> {
+    let raw = read_head(socket);
+    if !raw.ends_with(b"\r\n\r\n") || raw.len() > 65536 {
+        return None;
+    }
+    requests.fetch_add(1, Ordering::Relaxed);
+    let text = String::from_utf8(raw).unwrap();
+    let headers = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    Some((text, headers))
+}
+
+/// What holds for every request that these tests make of storage.
+fn check_request(
+    first: &str,
+    headers: &std::collections::HashMap<String, String>,
+    probes: &AtomicUsize,
+) {
+    let authorization = headers.get("authorization").unwrap();
+    assert!(
+        authorization.contains("x-tigris-consistent"),
+        "custom header was not signed"
+    );
+    assert_eq!(
+        headers.get("x-tigris-consistent").map(String::as_str),
+        Some("true")
+    );
+    if headers.contains_key(WRITE_PROBE) {
+        let mut words = first.split_whitespace();
+        assert!(
+            writes_object(words.next().unwrap(), words.next().unwrap()),
+            "object-writing header on {first}"
+        );
+        probes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn serve(
     mut socket: TcpStream,
     fault: &str,
@@ -395,20 +441,11 @@ fn serve(
     socket
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let raw = read_head(&mut socket);
-    if !raw.ends_with(b"\r\n\r\n") || raw.len() > 65536 {
+    let Some((text, headers)) = next_request(&mut socket, &requests) else {
         return;
-    }
-    requests.fetch_add(1, Ordering::Relaxed);
-    let text = String::from_utf8(raw).unwrap();
+    };
     let first = text.lines().next().unwrap();
     let method = first.split_whitespace().next().unwrap();
-    let headers = text
-        .lines()
-        .skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_owned()))
-        .collect::<std::collections::HashMap<_, _>>();
     if fault.starts_with("from-server") {
         server_copies::serve(
             &mut socket,
@@ -420,23 +457,7 @@ fn serve(
         );
         return;
     }
-    let authorization = headers.get("authorization").unwrap();
-    assert!(
-        authorization.contains("x-tigris-consistent"),
-        "custom header was not signed"
-    );
-    assert_eq!(
-        headers.get("x-tigris-consistent").map(String::as_str),
-        Some("true")
-    );
-    if headers.contains_key(WRITE_PROBE) {
-        let target = first.split_whitespace().nth(1).unwrap();
-        assert!(
-            writes_object(method, target),
-            "object-writing header on {first}"
-        );
-        probes.fetch_add(1, Ordering::Relaxed);
-    }
+    check_request(first, &headers, &probes);
     if fault.starts_with("compare") {
         compare::serve(
             &mut socket,
@@ -1658,17 +1679,13 @@ fn serve(
             .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
         serve_unordered_parts(&mut socket, method, first, &probes, fault);
-        loop {
-            let raw = read_head(&mut socket);
-            if !raw.ends_with(b"\r\n\r\n") {
-                return;
-            }
-            requests.fetch_add(1, Ordering::Relaxed);
-            let text = String::from_utf8(raw).unwrap();
+        while let Some((text, headers)) = next_request(&mut socket, &requests) {
             let first = text.lines().next().unwrap();
+            check_request(first, &headers, &probes);
             let method = first.split_whitespace().next().unwrap();
             serve_unordered_parts(&mut socket, method, first, &probes, fault);
         }
+        return;
     }
     if fault.starts_with("parallel-") {
         if method == "HEAD" {
