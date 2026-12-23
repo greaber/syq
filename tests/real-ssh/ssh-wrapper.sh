@@ -72,7 +72,7 @@ printf 'phase=start\tpid=%s\thost=%s\tcontrol_master=%s\tcontrol_path=%s\tcontro
 # blocks workers, the first of these connections passes and the rest fail.
 blocked=no
 blocked_message='restricted SSH worker blocked by the route test'
-if [ "$entry_key" = yes ] && [ -f /tmp/syq-real-ssh-block-restricted-workers ]; then
+if [ "$entry_key" = yes ] && [ "$query" = no ] && [ -f /tmp/syq-real-ssh-block-restricted-workers ]; then
     if [ -e /tmp/syq-real-ssh-block-restricted-workers.control ]; then
         blocked=yes
     else
@@ -81,7 +81,7 @@ if [ "$entry_key" = yes ] && [ -f /tmp/syq-real-ssh-block-restricted-workers ]; 
 fi
 # The slot test holds a copy's workers the same way until it removes the
 # file, so that they start while other sessions hold the receiver's slots.
-if [ "$entry_key" = yes ] && [ -f /tmp/syq-real-ssh-hold-restricted-workers ]; then
+if [ "$entry_key" = yes ] && [ "$query" = no ] && [ -f /tmp/syq-real-ssh-hold-restricted-workers ]; then
     if [ -e /tmp/syq-real-ssh-hold-restricted-workers.control ]; then
         : >/tmp/syq-real-ssh-hold-restricted-workers.waiting
         waited=0
