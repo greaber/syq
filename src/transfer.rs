@@ -5930,18 +5930,15 @@ fn run_transfer(
     // much longer than the whole copy takes. Planning goes on without the
     // route, unless that is known by now, for as long as the plan would go
     // over the control connection on any route.
-    let route_unanswered = || {
-        pending_tcp_setups
+    // -vv waits, since it reports the route.
+    let small_before_route = may_copy_on_control
+        && routes_pending
+        && !defer_destination_mutations
+        && args.verbose < 2
+        && pending_tcp_setups
             .borrow()
             .iter()
-            .any(|(_, pending)| !pending.is_settled())
-    };
-    let small_before_route = may_copy_on_control
-            && routes_pending
-            && !defer_destination_mutations
-            // -vv reports the route.
-            && args.verbose < 2
-            && route_unanswered();
+            .any(|(_, pending)| !pending.is_settled());
     #[cfg(debug_assertions)]
     let small_before_route =
         small_before_route && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
@@ -6099,10 +6096,7 @@ fn run_transfer(
                 .bytes_total
                 .load(Relaxed)
                 .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
-            planned > control_copy_bytes(opts.src_remote, true)
-                || sched.outgrew_control()
-                // Known by now: workers can warm while a long plan goes on.
-                || !route_unanswered()
+            planned > control_copy_bytes(opts.src_remote, true) || sched.outgrew_control()
         };
         if small_before_route
             && transport_setup.get().is_none()
@@ -6518,20 +6512,20 @@ fn run_transfer(
     if let Some(error) = route_error.take() {
         scan_err.get_or_insert(error);
     }
-    // One that failed sends nothing.
+    // A copy that failed sends nothing. One that goes over the control
+    // connection does so on any route, even if an answer has arrived.
     let needs_no_route = || {
         scan_err.is_some() || st.collision || {
             let jobs = sched.jobs.lock().unwrap();
-            suits_control_copy(
-                &jobs,
-                streaming_batch_limit,
-                control_copy_bytes(opts.src_remote, true),
-            ) && st.can_lend_small_copy_control()
+            jobs.is_empty()
+                || (suits_control_copy(
+                    &jobs,
+                    streaming_batch_limit,
+                    control_copy_bytes(opts.src_remote, true),
+                ) && st.can_lend_small_copy_control())
         }
     };
-    if transport_setup.get().is_none()
-        && !(small_before_route && route_unanswered() && needs_no_route())
-    {
+    if transport_setup.get().is_none() && !(small_before_route && needs_no_route()) {
         settle_route()?;
     }
     let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());

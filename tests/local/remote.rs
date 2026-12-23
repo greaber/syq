@@ -2548,8 +2548,6 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
-        // Wait for the route, which a plan this small could do without.
-        .env("SYQ_TEST_REQUIRE_TCP", "1")
         .run()
         .expect("run syq over TCP through fake remote shell");
 
