@@ -294,7 +294,7 @@ fn a_new_destination_swapped_for_another_accounts_directory_gets_nothing() {
     let script = r#"
 "$@" 2> errors &
 copy=$!
-while [ ! -e ready ]; do kill -0 $copy; sleep 0.01; done
+while [ ! -e ready ]; do [ ! -s errors ]; sleep 0.01; done
 mount --bind /usr dst
 touch continue
 wait $copy"#;
