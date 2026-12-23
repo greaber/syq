@@ -2354,6 +2354,13 @@ syq cp --prune --no-progress --performance-tuning workers=2 \
     --from source --srcs-in /tmp/syq-real-ssh/prune-source \
     --to destination --into-existing /tmp/syq-real-ssh/prune-destination
 ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e extra && test ! -e other && test "$(cat kept)" = kept'
+# Named directories are searched together, and nothing beside them.
+ssh source 'mkdir -p /tmp/syq-real-ssh/prune-named/one /tmp/syq-real-ssh/prune-named/two && printf kept | tee /tmp/syq-real-ssh/prune-named/one/kept > /tmp/syq-real-ssh/prune-named/two/kept'
+ssh destination 'cd /tmp/syq-real-ssh/prune-destination && mkdir one two three && touch one/extra two/extra three/extra'
+syq cp --prune --no-progress --performance-tuning workers=2 \
+    --from source /tmp/syq-real-ssh/prune-named/one /tmp/syq-real-ssh/prune-named/two \
+    --to destination --into-existing /tmp/syq-real-ssh/prune-destination
+ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e one/extra && test ! -e two/extra && test -e three/extra && test -e kept && test "$(cat one/kept two/kept)" = keptkept'
 
 # The cases from here on run in another lab.
 printf 'case: restricted receiver stages an --as-new file under --in-place=new\n'

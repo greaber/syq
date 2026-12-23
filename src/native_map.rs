@@ -372,7 +372,7 @@ fn emit_selection(
 /// each component, and each directory must still be the one that was seen in
 /// its parent when it is opened.
 fn walk_directory(
-    base: (Arc<Root>, Vec<u8>),
+    (root, relative): (Arc<Root>, Vec<u8>),
     metadata: crate::rooted::RootMetadata,
     source_prefix: &[u8],
     destination_prefix: &[u8],
@@ -380,7 +380,7 @@ fn walk_directory(
     out: &mut Emitter<'_, impl Write>,
 ) -> Result<()> {
     let mut reader = Reader::new(Reading {
-        bases: vec![base],
+        bases: vec![(root, relative, Some(metadata.dev))],
         ignore: None,
         report_ignored: false,
         link_targets: out.policy.selection.is_some(),
