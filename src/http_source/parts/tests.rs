@@ -355,16 +355,12 @@ fn many_refusals_at_once_leave_all_attempts_to_the_last_connection() {
         plan.failed(refused(), false, now);
     }
     assert_eq!((plan.limit, plan.running, plan.failures), (1, 0, 1));
-    assert!(plan.wanted(now) && !plan.restart());
-    // It waits longer each time, and then asks for the whole file.
+    assert!(plan.wanted(now));
+    // It waits longer each time.
     plan.running = 1;
     plan.failed(refused(), false, now);
     assert!(!plan.wanted(now) && plan.wanted(now + Duration::from_millis(250)));
-    assert!(plan.restart());
-    // A network that is down is no reason to read everything again.
-    plan.running = 1;
-    plan.failed(anyhow::anyhow!("unreachable"), false, now);
-    assert!(!plan.restart() && plan.failures < ATTEMPTS);
+    assert!(plan.failures < ATTEMPTS);
 }
 
 fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -374,15 +370,12 @@ fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
     pairs.iter().map(pair).collect()
 }
 
+const HERE: &str = "https://cdn.test/a?id=1";
+
 fn source(pairs: &[(&'static str, &str)]) -> Option<Source> {
-    let (named, place) = (
-        "https://example.test/file",
-        "https://cdn.test/a?signature=1",
-    );
     Source::new(
         &ureq::Agent::new_with_defaults(),
-        &named.parse().unwrap(),
-        &place.parse().unwrap(),
+        &HERE.parse().unwrap(),
         &headers(pairs),
         100,
         Duration::ZERO,
@@ -407,6 +400,11 @@ fn ranges_need_something_that_tells_versions_apart() {
         &[ranges, ("date", new), (modified, old)],
         &[ranges, date, (modified, old), ("etag", "W/\"one\"")],
         &[ranges, ("etag", "\"one\""), ("content-encoding", "gzip")],
+        &[
+            ranges,
+            ("etag", "\"one\""),
+            ("transfer-encoding", "chunked"),
+        ],
     ] {
         assert!(source(unfit).is_none(), "{unfit:?}");
     }
@@ -419,21 +417,20 @@ fn a_part_has_to_be_what_was_asked_for() {
         let status = StatusCode::from_u16(status).unwrap();
         source.accept(&url.parse().unwrap(), status, &headers(pairs), &(20..40))
     };
-    let here = "https://cdn.test/a?signature=2";
     let (tag, range, length) = (
         ("etag", "\"one\""),
         ("content-range", "bytes 20-39/100"),
         ("content-length", "20"),
     );
-    assert_eq!(accept(here, 206, &[tag, range, length]), Ok(40));
+    assert_eq!(accept(HERE, 206, &[tag, range, length]), Ok(40));
     let shorter = [
         tag,
         ("content-range", "bytes 20-29/100"),
         ("content-length", "10"),
     ];
-    assert_eq!(accept(here, 206, &shorter), Ok(30));
+    assert_eq!(accept(HERE, 206, &shorter), Ok(30));
     let unfit =
-        |pairs: &[(&'static str, &str)]| matches!(accept(here, 206, pairs), Err(Refusal::Unfit(_)));
+        |pairs: &[(&'static str, &str)]| matches!(accept(HERE, 206, pairs), Err(Refusal::Unfit(_)));
     assert!(unfit(&[range, length]));
     assert!(unfit(&[tag, length]));
     assert!(unfit(&[tag, range]));
@@ -452,28 +449,30 @@ fn a_part_has_to_be_what_was_asked_for() {
         ("content-length", "21")
     ]));
     for other in [
-        "https://cdn.test/b",
-        "http://cdn.test/a",
-        "https://example.test/a",
+        "https://cdn.test/a?id=2",
+        "https://cdn.test/a",
+        "https://cdn.test/b?id=1",
+        "http://cdn.test/a?id=1",
+        "https://example.test/a?id=1",
     ] {
         let moved = accept(other, 206, &[tag, range, length]);
         assert!(matches!(moved, Err(Refusal::Unfit(_))), "{other}");
     }
     let resized = [tag, ("content-range", "bytes 20-39/101"), length];
     let other = ("etag", "\"two\"");
-    assert_eq!(accept(here, 206, &resized), Err(Refusal::Changed));
+    assert_eq!(accept(HERE, 206, &resized), Err(Refusal::Changed));
     assert_eq!(
-        accept(here, 206, &[other, range, length]),
+        accept(HERE, 206, &[other, range, length]),
         Err(Refusal::Changed)
     );
-    assert_eq!(accept(here, 200, &[other]), Err(Refusal::Changed));
+    assert_eq!(accept(HERE, 200, &[other]), Err(Refusal::Changed));
     assert_eq!(
-        accept(here, 200, &[tag]),
+        accept(HERE, 200, &[tag]),
         Err(Refusal::Status(StatusCode::OK))
     );
     // The version of an error page says nothing.
     let status = Refusal::Status(StatusCode::FORBIDDEN);
-    assert_eq!(accept(here, 403, &[other]), Err(status));
+    assert_eq!(accept(HERE, 403, &[other]), Err(status));
 }
 
 /// Nothing may write once the file is no longer the download's own.

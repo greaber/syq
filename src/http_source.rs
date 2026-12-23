@@ -153,7 +153,15 @@ fn length_from_head(agent: &ureq::Agent, url: &Url, get: &http::HeaderMap) -> Re
     let mut inspected = url.clone();
     let (head, _) = request(agent, &mut inspected, true, &[])
         .context("check the length of an HTTP source that did not announce it")?;
-    if head.status() != StatusCode::OK || inspected != *url {
+    let status = head.status();
+    // The server may not answer HEAD here. One that has a problem may have
+    // had that before the end of the file.
+    let problem = status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED;
+    ensure!(
+        !problem && status != StatusCode::TOO_MANY_REQUESTS,
+        "HTTP source did not announce its length, and returned {status} when asked for it"
+    );
+    if status != StatusCode::OK || inspected != *url {
         return Ok(None);
     }
     let head = head.headers();
@@ -165,6 +173,83 @@ fn length_from_head(agent: &ureq::Agent, url: &Url, get: &http::HeaderMap) -> Re
         "HTTP source changed during the download; retry the copy"
     );
     content_length(head)
+}
+
+/// Do something that waits for the network, unless a signal ends the download
+/// first. The thread then ends with the process.
+fn cancellable<T: Send + 'static>(
+    cancelled: &AtomicBool,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let (sender, result) = sync_channel(1);
+    std::thread::Builder::new()
+        .name("http-request".into())
+        .spawn(move || sender.send(work()))?;
+    loop {
+        check_cancelled(cancelled)?;
+        match result.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("an HTTP request thread ended"),
+        }
+    }
+}
+
+/// Write the whole file from one response, which `length` and what HEAD says
+/// have to agree with.
+fn copy_whole(
+    agent: &ureq::Agent,
+    url: &Url,
+    response: Response<ureq::Body>,
+    length: Option<u64>,
+    stage: &mut std::fs::File,
+    cancelled: &AtomicBool,
+) -> Result<u64> {
+    let (parts, body) = response.into_parts();
+    let headers = parts.headers;
+    let bytes = copy_body(body, stage, cancelled)?;
+    let length = match length {
+        None if !framed(&headers) => {
+            let (agent, url) = (agent.clone(), url.clone());
+            cancellable(cancelled, move || length_from_head(&agent, &url, &headers))?
+        }
+        length => length,
+    };
+    ensure!(
+        length.is_none_or(|size| bytes == size),
+        "HTTP download length differs from Content-Length"
+    );
+    Ok(bytes)
+}
+
+/// Begin the download at `url` anew with a single response, after parts of it
+/// could not be had. Fails unless that is of the same time and size, which the
+/// destination was prepared for.
+fn begin_anew(
+    agent: &ureq::Agent,
+    url: &Url,
+    (time, size): (Option<i64>, u64),
+    stage: &mut std::fs::File,
+    cancelled: &AtomicBool,
+) -> Result<u64> {
+    use std::io::Seek;
+    let (response, url) = {
+        let (agent, mut url) = (agent.clone(), url.clone());
+        cancellable(cancelled, move || {
+            let (response, _) = request(&agent, &mut url, false, &[])?;
+            Ok((response, url))
+        })?
+    };
+    complete(response.status())?;
+    let headers = response.headers();
+    ensure!(
+        last_modified(headers) == time && content_length(headers)? == Some(size),
+        "HTTP source changed during the download; retry the copy"
+    );
+    stage.set_len(0)?;
+    stage.rewind()?;
+    copy_whole(agent, &url, response, Some(size), stage, cancelled)
 }
 
 pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
@@ -216,11 +301,8 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
     // the error path, which removes it.
     let cancelled = Arc::new(AtomicBool::new(false));
     let _signals = cancel_on_signals(&cancelled)?;
-    let source = length.and_then(|size| {
-        parts::Source::new(&agent, &plan.url, &url, response.headers(), size, setup)
-    });
-    let (parts, body) = response.into_parts();
-    let headers = parts.headers;
+    let source =
+        length.and_then(|size| parts::Source::new(&agent, &url, response.headers(), size, setup));
     let copied = crate::descriptor_copy::write_local_stream(
         args,
         &plan.destination,
@@ -228,20 +310,21 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         metadata,
         || check_cancelled(&cancelled),
         |stage| {
-            if let Some(source) = source {
-                crate::fsops::preallocate_download(stage, source.size())?;
-                return parts::download(source, body, stage, || check_cancelled(&cancelled));
-            }
-            let bytes = copy_body(body, stage, &cancelled)?;
-            let length = match length {
-                None if !framed(&headers) => length_from_head(&agent, &url, &headers)?,
-                length => length,
+            let Some(source) = source else {
+                return copy_whole(&agent, &url, response, length, stage, &cancelled);
             };
-            ensure!(
-                length.is_none_or(|size| bytes == size),
-                "HTTP download length differs from Content-Length"
-            );
-            Ok(bytes)
+            let size = source.size();
+            crate::fsops::preallocate_download(stage, size)?;
+            let body = response.into_body();
+            let check = || check_cancelled(&cancelled);
+            let Some(error) = parts::download(source, body, stage, check)? else {
+                return Ok(size);
+            };
+            let whole = begin_anew(&agent, &plan.url, (time, size), stage, &cancelled);
+            check_cancelled(&cancelled)?;
+            whole.with_context(|| {
+                format!("HTTP download did not complete ({error:#}), nor did another attempt")
+            })
         },
     )
     .with_context(|| format!("HTTP download to {}", plan.destination_name()))?;

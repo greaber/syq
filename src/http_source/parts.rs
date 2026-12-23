@@ -17,13 +17,15 @@
 //! - A connection that breaks gives back what it had not read. One that is
 //!   refused also lowers the number of connections for a while.
 //! - Until a range has arrived, the first connection stays ready to read all
-//!   of the file. If the server stops sending ranges later, the last
-//!   connection asks for the whole file again.
+//!   of the file. If the server stops sending ranges later, the caller has
+//!   to begin anew.
 //!
-//! Every range names the version of the file that the first response had, and
-//! its response has to confirm it, so two versions never mix.
+//! Every range names the version of the file that the first response had. Its
+//! response has to confirm that and come from the same address, so two
+//! versions never mix. After an address has expired, only responses that have
+//! begun go on.
 use super::{content_length, http_date, request};
-use anyhow::{bail, ensure, Context, Error, Result};
+use anyhow::{bail, Context, Error, Result};
 use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use std::{
     collections::BTreeMap,
@@ -64,11 +66,8 @@ const STALLED: Duration = Duration::from_millis(500);
 /// What every range has to belong to.
 pub(super) struct Source {
     agent: ureq::Agent,
-    named: Url,
-    /// Where `named` led.
+    /// Where the first response came from.
     place: Url,
-    /// The same with a current signature, as those can expire.
-    resolved: Mutex<Url>,
     version: (HeaderName, HeaderValue),
     size: u64,
     /// How long the first connection took to be answered.
@@ -80,8 +79,7 @@ impl Source {
     /// be held to.
     pub fn new(
         agent: &ureq::Agent,
-        named: &Url,
-        resolved: &Url,
+        place: &Url,
         headers: &HeaderMap,
         size: u64,
         setup: Duration,
@@ -91,15 +89,13 @@ impl Source {
                 .to_str()
                 .is_ok_and(|units| units.trim().eq_ignore_ascii_case("bytes"))
         });
-        if !ranges || headers.contains_key(header::CONTENT_ENCODING) {
+        if !ranges || transformed(headers) {
             return None;
         }
         let version = version(headers)?;
         Some(Self {
             agent: agent.clone(),
-            named: named.clone(),
-            place: resolved.clone(),
-            resolved: Mutex::new(resolved.clone()),
+            place: place.clone(),
             version,
             size,
             setup,
@@ -112,40 +108,15 @@ impl Source {
 
     /// Ask for `range`, and return its body and where that ends.
     fn open(&self, range: &Range<u64>) -> Result<(ureq::Body, u64)> {
-        let mut url = lock(&self.resolved).clone();
-        let first = self.ask(&mut url, range);
-        let expired = |error: &Error| {
-            matches!(error.downcast_ref(), Some(Refusal::Status(status))
-                if status.is_client_error() && *status != StatusCode::TOO_MANY_REQUESTS)
-        };
-        if url == self.named || !first.as_ref().is_err_and(expired) {
-            return first;
-        }
-        let mut url = self.named.clone();
-        let again = self.ask(&mut url, range)?;
-        *lock(&self.resolved) = url;
-        Ok(again)
-    }
-
-    fn ask(&self, url: &mut Url, range: &Range<u64>) -> Result<(ureq::Body, u64)> {
         let bytes = format!("bytes={}-{}", range.start, range.end - 1);
         let headers = [
             (header::RANGE, HeaderValue::from_str(&bytes)?),
             (header::IF_RANGE, self.version.1.clone()),
         ];
-        let (response, _) = request(&self.agent, url, false, &headers)?;
-        let end = self.accept(url, response.status(), response.headers(), range)?;
+        let mut url = self.place.clone();
+        let (response, _) = request(&self.agent, &mut url, false, &headers)?;
+        let end = self.accept(&url, response.status(), response.headers(), range)?;
         Ok((response.into_body(), end))
-    }
-
-    /// Ask for the whole file again.
-    fn open_whole(&self) -> Result<ureq::Body> {
-        let mut url = self.named.clone();
-        let (response, _) = request(&self.agent, &mut url, false, &[])?;
-        let status = response.status();
-        ensure!(status == StatusCode::OK, Refusal::Status(status));
-        self.same_version(&url, response.headers(), self.size)?;
-        Ok(response.into_body())
     }
 
     /// Where the response from `url` ends, if it holds the start of `range`
@@ -193,24 +164,21 @@ impl Source {
             Some(_) => return Err(Refusal::Changed),
             None => return Err(Refusal::Unfit("without its version")),
         }
-        // Only the signature in the query of an address may be another one.
-        let place = |url: &Url| {
-            let (host, port) = (
-                url.host_str().map(str::to_owned),
-                url.port_or_known_default(),
-            );
-            (url.scheme().to_owned(), host, port, url.path().to_owned())
-        };
-        if place(url) != place(&self.place) {
+        if *url != self.place {
             return Err(Refusal::Unfit("from another address"));
         }
-        let framed = headers.contains_key(header::TRANSFER_ENCODING);
-        let encoded = headers.contains_key(header::CONTENT_ENCODING);
-        if framed || encoded || content_length(headers).ok().flatten() != Some(length) {
+        if transformed(headers) || content_length(headers).ok().flatten() != Some(length) {
             return Err(Refusal::Unfit("of another length than announced"));
         }
         Ok(())
     }
+}
+
+/// Whether the bytes of the file are sent in another form, so that the length
+/// that is announced can be another one than theirs.
+fn transformed(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::TRANSFER_ENCODING)
+        || headers.contains_key(header::CONTENT_ENCODING)
 }
 
 /// A response that the download cannot use.
@@ -588,13 +556,6 @@ impl Plan {
         }
     }
 
-    /// Whether to ask for the whole file again and read past what is there,
-    /// since the server has stopped sending parts.
-    fn restart(&self) -> bool {
-        let refused = (self.error.as_ref()).is_some_and(|error| error.is::<Refusal>());
-        self.running == 0 && self.most == 1 && self.failures >= 2 && refused
-    }
-
     /// Whether a further connection would find something to do.
     fn wanted(&self, now: Instant) -> bool {
         self.running < self.limit && self.resume.is_none_or(|resume| now >= resume)
@@ -633,16 +594,16 @@ struct Download {
 }
 
 /// Write the file to `file`, beginning with `body`, which starts at its front.
-/// Returns its size once every byte is written.
+/// Returns why not all of it could be had, or `None` once it is written.
 pub(super) fn download(
     source: Source,
     body: ureq::Body,
     file: &File,
     check_cancelled: impl Fn() -> Result<()>,
-) -> Result<u64> {
+) -> Result<Option<Error>> {
     let size = source.size;
     if size == 0 {
-        return Ok(0);
+        return Ok(None);
     }
     let now = Instant::now();
     let mut tuner = Tuner::new(size, source.setup, now);
@@ -659,19 +620,18 @@ pub(super) fn download(
     // Connections that wait for the network end with the process. They write
     // nothing once this returns.
     let _end = End(shared.clone());
-    spawn(&shared, Start::First(body))?;
+    spawn(&shared, Some(body))?;
     let mut plan = lock(&shared.plan);
     loop {
         check_cancelled()?;
         if plan.done == size {
-            return Ok(size);
+            return Ok(None);
         }
         if let Some(error) = plan.fatal.take() {
             return Err(error);
         }
         if plan.failures >= ATTEMPTS && plan.running == 0 {
-            let error = plan.error.take().expect("a failure has a reason");
-            return Err(error).context("HTTP download did not complete");
+            return Ok(plan.error.take());
         }
         let now = Instant::now();
         let before = plan.limit;
@@ -686,14 +646,9 @@ pub(super) fn download(
             crate::output::diagnostic!("HTTP connections: {before} → {}", plan.limit);
         }
         while plan.wanted(now) {
-            let whole = plan.restart() && plan.go_on(0, now);
             plan.running += 1;
-            let start = if whole { Start::Whole } else { Start::Parts };
-            if let Err(error) = spawn(&shared, start) {
+            if let Err(error) = spawn(&shared, None) {
                 // The others can do without it.
-                if whole {
-                    plan.leave(FIRST);
-                }
                 plan.failed(error, false, now);
                 break;
             }
@@ -730,29 +685,20 @@ impl Drop for End {
     }
 }
 
-/// What a connection begins with.
-enum Start {
-    /// The response that the download began with.
-    First(ureq::Body),
-    /// The whole file again.
-    Whole,
-    Parts,
-}
-
-fn spawn(shared: &Arc<Download>, start: Start) -> Result<()> {
+fn spawn(shared: &Arc<Download>, first: Option<ureq::Body>) -> Result<()> {
     let shared = shared.clone();
     std::thread::Builder::new()
         .name("http-download".into())
-        .spawn(move || shared.run(start))
+        .spawn(move || shared.run(first))
         .context("start a download thread")?;
     Ok(())
 }
 
 impl Download {
-    fn run(&self, start: Start) {
+    fn run(&self, first: Option<ureq::Body>) {
         let mut reading = None;
         let mut delivered = false;
-        let result = self.connection(start, &mut reading, &mut delivered);
+        let result = self.connection(first, &mut reading, &mut delivered);
         let mut plan = lock(&self.plan);
         if let Some(id) = reading {
             plan.leave(id);
@@ -765,12 +711,12 @@ impl Download {
         self.changed.notify_one();
     }
 
-    /// Read the whole file, or one part after another. `reading` is the part
-    /// that this connection has, and `delivered` whether the last request
-    /// brought anything.
+    /// Read the `first` response, if this is its connection, and then one part
+    /// after another. `reading` is the part that it has, and `delivered`
+    /// whether the last request brought anything.
     fn connection(
         &self,
-        start: Start,
+        first: Option<ureq::Body>,
         reading: &mut Option<usize>,
         delivered: &mut bool,
     ) -> Result<()> {
@@ -779,15 +725,10 @@ impl Download {
             pace: None,
             wait: self.source.setup,
         };
-        let whole = match start {
-            Start::First(body) => Some(Ok(body)),
-            Start::Whole => Some(self.source.open_whole()),
-            Start::Parts => None,
-        };
-        if let Some(body) = whole {
+        if let Some(body) = first {
             *reading = Some(FIRST);
             let (began, all) = (Instant::now(), 0..self.source.size);
-            let read = self.read(FIRST, body?, all, true, &mut buffer, delivered)?;
+            let read = self.read(FIRST, body, all, true, &mut buffer, delivered)?;
             known.pace = read.pace(began);
             self.leave(reading);
         }

@@ -34,6 +34,13 @@ class Source(Handler):
             return self.reply(403)
         if name == '/get-only-unsized':
             return self.reply(403, b'forbidden') if self.command == 'HEAD' else self.unsized(PAYLOAD)
+        if name == '/unsized-down':
+            return self.reply(503) if self.command == 'HEAD' else self.unsized(PAYLOAD[:4])
+        if name == '/unsized-stuck':
+            if self.command == 'HEAD':
+                self.server.release.wait(30)
+                return self.reply(503)
+            return self.unsized(PAYLOAD)
         if name in ('/unsized-longer', '/unsized-empty', '/unsized-changed'):
             # HEAD disagrees with what GET sends until it closes.
             tag, length = {'/unsized-longer': ('one', 4), '/unsized-empty': ('one', 0),
@@ -206,7 +213,7 @@ def check(binary, directory, server, case):
         target.write_bytes(b'keep this file')
         cp(url + '/no-validator', '--as', target, error='length differs')
         assert target.read_bytes() == b'keep this file'
-        for name, error in (('longer', 'length differs'), ('empty', 'length differs'), ('changed', 'source changed')):
+        for name, error in (('down', 'returned 503'), ('longer', 'length differs'), ('empty', 'length differs'), ('changed', 'source changed')):
             cp(f'{url}/unsized-{name}', '--as', target, error=error)
             assert target.read_bytes() == b'keep this file'
             # One that serves a single request at a time is done with GET first.
@@ -226,7 +233,7 @@ def check(binary, directory, server, case):
         cp(url + '/plain', '--as', target)
         assert target.read_bytes() == PAYLOAD and target.stat().st_mode & 0o7777 == 0o755
         assert not list(directory.glob('.*syq-tmp*'))
-        interrupt(binary, env, directory, url)
+        interrupt(binary, env, directory, url, server)
     else:
         source = ['--from', 's3://bucket', '--s3-version-id', VERSION]
         cp(*source, KEY, '--as', target)
@@ -293,20 +300,23 @@ def check(binary, directory, server, case):
         assert (directory / 'thawed').read_bytes() == PAYLOAD
 
 
-def interrupt(binary, env, directory, url):
-    """A signal during the body removes the private stage."""
+def interrupt(binary, env, directory, url, server):
+    """A signal during the body, or the check after it, removes the private stage."""
     signals = [signal.SIGTERM]
     # An inherited ignored SIGINT stays ignored in syq too.
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
         signals.append(signal.SIGINT)
-    for number in signals:
+    for number, name in [*((number, '/slow') for number in signals), (signal.SIGTERM, '/unsized-stuck')]:
         target = directory / f'interrupted-{number}'
-        process = subprocess.Popen([binary, 'cp', url + '/slow', '--as', target], env=env, cwd=directory,
+        process = subprocess.Popen([binary, 'cp', url + name, '--as', target], env=env, cwd=directory,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         try:
             deadline = time.monotonic() + 10
             while not list(directory.glob(f'.{target.name}*syq-tmp*')):
                 assert process.poll() is None and time.monotonic() < deadline, 'no download stage appeared'
+                time.sleep(0.02)
+            while name == '/unsized-stuck' and server.requests[-1][0] != 'HEAD':
+                assert process.poll() is None and time.monotonic() < deadline, 'no check of the length'
                 time.sleep(0.02)
             process.send_signal(number)
             _, stderr = process.communicate(timeout=10)

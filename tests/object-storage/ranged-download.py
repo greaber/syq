@@ -31,8 +31,11 @@ class Source(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def name(self):
+        return self.path.split('/')[1].partition('?')[0]
+
     def do_GET(self):
-        name = self.path.split('/')[1]
+        name = self.name()
         server, asked = self.server, self.headers['Range']
         with server.lock:
             seen = server.seen.setdefault(name, [])
@@ -68,12 +71,24 @@ class Source(BaseHTTPRequestHandler):
             headers = {'Accept-Ranges': 'bytes', 'ETag': 'W/"one"'}
         if name == 'fresh':
             headers = {'Accept-Ranges': 'bytes', 'Last-Modified': self.date_time_string()}
+        if self.path == '/queried?id=a' and asked:
+            return self.send(302, {'Location': '/queried?id=b'})
+        if name == 'conflicting':
+            # Two answers to how long it is.
+            self.send_response(200)
+            for key, value in {**headers, 'Content-Length': '3', 'Transfer-Encoding': 'chunked'}.items():
+                self.send_header(key, value)
+            self.end_headers()
+            return self.wfile.write(b'6\r\nabcdef\r\n0\r\n\r\n')
         if name == 'unannounced':
             del headers['Accept-Ranges']
         if name == 'replaced' and number > 1:
-            return self.send(200, {**headers, 'ETag': '"two"'}, CONTENT[::-1])
+            headers = {**headers, 'ETag': '"two"', 'Last-Modified': 'Sun, 13 Sep 2020 12:26:50 GMT'}
+            return self.send(200, headers, CONTENT[::-1])
         if asked is None or name == 'ignores':
-            length = {'broken': 5 * MIB, 'replaced': 5 * MIB}.get(name) if asked is None else None
+            # The first response breaks. A later one does so only where ranges work.
+            breaks = name == 'broken' or (name in ('replaced', 'turned', 'dropped') and number == 1)
+            length = 5 * MIB if breaks and asked is None else None
             return self.send(200, headers, CONTENT, length)
         condition = self.headers['If-Range']
         assert condition == headers.get('ETag', OLD), condition
@@ -86,8 +101,11 @@ class Source(BaseHTTPRequestHandler):
             if asked and time.monotonic() > began + 0.5:
                 # It was quick at first.
                 time.sleep(3)
-        if name == 'turned' and number > 2:
+        if name == 'turned' and asked and number > 2:
             return self.send(429)
+        if name == 'dropped' and asked and number > 2:
+            self.close_connection = True
+            return None
         if name == 'overlong':
             headers['Content-Range'] = f'bytes {first}-{last}/{SIZE}'
             return self.send(206, headers, CONTENT)
@@ -102,9 +120,9 @@ class Source(BaseHTTPRequestHandler):
         length = MIB // 2 if name == 'broken' else None
         if name == 'stalled' and number == 2:
             length = -1
-        if name == 'turned':
+        if name in ('turned', 'dropped'):
             length = MIB // 4
-        content = CONTENT[::-1] if self.path == '/moved/elsewhere' else CONTENT
+        content = CONTENT[::-1] if self.path in ('/moved/elsewhere', '/queried?id=b') else CONTENT
         return self.send(206, headers, content[first:last + 1], length)
 
     def send(self, status, headers=None, data=b'', length=None):
@@ -114,7 +132,7 @@ class Source(BaseHTTPRequestHandler):
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
-        name = self.path.split('/')[1]
+        name = self.name()
         pace = PACE / 8 if name == 'delayed' else PACE
         if length is not None:
             self.close_connection = True
@@ -144,7 +162,8 @@ def download(binary, directory, server, name, error=None):
     target = directory / name
     target.write_bytes(b'keep this file')
     began = time.monotonic()
-    process = command(binary, directory, server, name, target)
+    # The query names the resource there.
+    process = command(binary, directory, server, name + '?id=a' * (name == 'queried'), target)
     try:
         output = process.communicate(timeout=60)
     finally:
@@ -161,32 +180,38 @@ def download(binary, directory, server, name, error=None):
 
 
 def check(binary, directory, server):
-    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'overlong', 'mixed',
-             'broken', 'turned', 'delayed', 'expiring', 'stalled', 'weak', 'unversioned', 'fresh', 'unannounced']
-    with ThreadPoolExecutor(len(names) + 1) as pool:
+    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong',
+             'mixed', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled', 'weak', 'unversioned',
+             'fresh', 'unannounced']
+    with ThreadPoolExecutor(len(names) + 2) as pool:
+        conflicting = pool.submit(download, binary, directory, server, 'conflicting', 'length differs')
         replaced = pool.submit(download, binary, directory, server, 'replaced', 'changed during the download')
         results = dict(zip(names, pool.map(lambda name: download(binary, directory, server, name), names)))
         replaced.result()
+        conflicting.result()
     for name in ('plain', 'dated'):
         whole, ranged, _ = results[name]
         assert len(whole) == 1 and len(ranged) >= 2, (name, whole, ranged)
     # Connections serve several requests, though a busy machine can end one of
     # these downloads before any has to.
     reused = [len({client for _, client, _ in results[name][1]}) < len(results[name][1])
-              for name in ('plain', 'dated', 'limited', 'expiring')]
+              for name in ('plain', 'dated', 'limited', 'broken')]
     assert any(reused), results
     # A server that refuses more is not asked again and again.
     assert len(results['limited'][1]) < 40, len(results['limited'][1])
-    for name in ('ignores', 'shifted', 'unlabelled', 'moved', 'overlong'):
+    for name in ('ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong'):
         whole, ranged, _ = results[name]
         # A redirect takes two requests for each.
         assert len(whole) == 1 and 1 <= len(ranged) <= 6, (name, len(whole), len(ranged))
     assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 2)
-    assert sum(path == '/expiring' for path, _, _ in results['expiring'][1]) >= 1
+    # The first response goes on after its address has expired. If it was done
+    # by then, the download begins anew, but only once.
+    assert sum(path == '/expiring' for path, _, _ in results['expiring'][0]) <= 2, results['expiring']
     # Slow answers are not asked for again and again.
     assert len(results['delayed'][1]) < 60, len(results['delayed'][1])
     # The server sent part of a range and then nothing but whole files.
-    assert len(results['turned'][0]) >= 1, results['turned']
+    for name in ('turned', 'dropped'):
+        assert len(results[name][0]) == 2, (name, results[name])
     # Others took over long before the connection would have timed out.
     assert results['stalled'][2] < 30, results['stalled'][2]
     # Nothing would show that the ranges belong to the same version.
