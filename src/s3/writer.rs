@@ -1020,6 +1020,40 @@ mod tests {
         assert_eq!(read("direct"), blocks([1, 0, 3, 0])[..3 * 4096]);
         assert_eq!(read("cached"), blocks([0, 2, 0, 4]));
     }
+    #[tokio::test]
+    async fn a_block_that_waits_to_be_written_directly_follows_the_copy_to_the_page_cache() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let create = |name| Arc::new(File::create_new(dir.path().join(name)).unwrap());
+        let writer = Writer::with_readback(create("cached"), 8192, false)
+            .unwrap()
+            .with_direct(create("direct"))
+            .with_cache_room(100);
+        writer.load.cached.store(false, Relaxed);
+        let all = DIRECT_WRITES.available_permits() as u32;
+        let others = DIRECT_WRITES.acquire_many(all).await.unwrap();
+        let block = |byte| {
+            let mut block = Aligned::new(4096).unwrap();
+            block.bytes_mut().fill(byte);
+            block
+        };
+        let mut blocks = writer.blocks();
+        // A copy that cannot change over yet does not wait for others.
+        blocks.write(block(1), 0, 4096, 101).await.unwrap();
+        let mut waiting = Box::pin(blocks.write(block(2), 4096, 4096, 100));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("wrote more directly than allowed at a time"),
+            () = std::future::ready(()) => {}
+        }
+        writer.load.cached.store(true, Relaxed);
+        drop(others);
+        waiting.await.unwrap();
+        drop(blocks);
+        writer.finish().await.unwrap();
+        let read = |name| std::fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(read("direct"), [1; 4096]);
+        assert_eq!(read("cached"), [[0; 4096], [2; 4096]].concat());
+    }
     /// It asks for each block while the disk has nothing else to do, and
     /// otherwise for the blocks of a range together.
     #[cfg(target_os = "linux")]
