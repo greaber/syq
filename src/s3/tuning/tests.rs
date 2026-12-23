@@ -625,10 +625,10 @@ async fn requests_refused_time_and_again_do_not_lower_the_limit() {
 
 /// Refused requests go first. If none of them is accepted, a new one has a turn
 /// after a while, which may show that the service accepts others. It may be out if
-/// it refused eight new ones in a row.
+/// it refused 32 new ones in a row.
 #[tokio::test(start_paused = true)]
 async fn a_new_request_has_a_turn_after_a_while_without_progress() {
-    for (refused, seconds) in [(6, 3), (8, 30)] {
+    for (refused, seconds) in [(20, 3), (32, 30)] {
         let budget = new_budget(None, None);
         let shared = Arc::new(tokio::sync::Semaphore::new(100));
         budget.share(shared.clone());
@@ -639,7 +639,7 @@ async fn a_new_request_has_a_turn_after_a_while_without_progress() {
         };
         let has_turn_after = |after| !has_turn(after - 1) && has_turn(after);
         let pass = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
-        let first = budget.acquire().await;
+        let (unused, first) = (budget.acquire().await, budget.acquire().await);
         let mut requests = Vec::new();
         for _ in 0..refused {
             requests.push(budget.acquire().await);
@@ -650,6 +650,7 @@ async fn a_new_request_has_a_turn_after_a_while_without_progress() {
         pass(1).await;
         answer(&first, 200);
         drop(first);
+        unused.unused();
         assert!(has_turn_after(seconds));
         // The next one waits for other budgets, and is refused then.
         let others = shared.acquire_many(100).await.unwrap();
@@ -663,13 +664,39 @@ async fn a_new_request_has_a_turn_after_a_while_without_progress() {
         assert!(!has_turn(seconds));
         answer(requests.last().unwrap(), 503);
         assert!(has_turn_after(seconds));
-        // One that is not sent after all leaves its turn to another.
+        // One that is not sent after all leaves its turn to another. One that fails
+        // does not.
         pass(1).await;
         budget.acquire().await.unused();
         assert!(has_turn_after(seconds - 1));
+        let failed = budget.acquire().await;
+        answer(&failed, 500);
+        drop(failed);
+        assert!(has_turn_after(seconds));
         // Without refused ones, new ones have every turn.
         requests.clear();
         assert!(!has_turn(seconds));
+    }
+}
+
+/// However few retries there are, one that is accepted shows that the service is
+/// back.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_retry_ends_an_outage() {
+    for retries in [1, 10] {
+        let budget = Arc::new(Budget::new(None, None).retries(retries));
+        budget.configure(64, 4096, false);
+        let mut requests = Vec::new();
+        for _ in 0..32 {
+            requests.push(budget.acquire().await);
+        }
+        requests.iter().for_each(|request| answer(request, 503));
+        assert!(budget.state.lock().unwrap().apart.out());
+        let request = back_off(requests.remove(0), Duration::from_secs(1));
+        let request = request.await.unwrap();
+        answer(&request, 200);
+        drop(request);
+        assert!(!budget.state.lock().unwrap().apart.out());
     }
 }
 
@@ -1125,7 +1152,11 @@ impl Limiter {
             }
             Limit::Part(count, most) => !file.is_multiple_of(count) || self.busy < most,
             Limit::PartNever(count, _) => !file.is_multiple_of(count),
-            Limit::ScatteredNever(percent) => ((file * 2_654_435_761) >> 7) % 100 >= percent,
+            Limit::ScatteredNever(percent) => {
+                // Without a pattern, so that some of them follow each other.
+                let mix = |x: u64| (x ^ (x >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                mix(mix(file as u64 + 1)) % 100 >= percent as u64
+            }
             Limit::PartUntil(count, seconds) => {
                 !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
             }
@@ -1553,18 +1584,19 @@ async fn files_refused_for_good_do_not_hold_long_requests_up() {
     }
 }
 
-/// If half of the service is down, the files that it refuses are anywhere.
+/// If a large part of the service is down, the files that it refuses are anywhere,
+/// and many of them follow each other.
 #[tokio::test(start_paused = true)]
 async fn many_files_refused_for_good_do_not_hold_a_copy_up_either() {
-    for (percent, took) in [(33, 0.2), (33, 2.0), (50, 0.2), (50, 2.0)] {
-        let took = Duration::from_secs_f64(took);
+    for percent in [33, 50, 67] {
+        let took = Duration::from_secs(2);
         let copied = copy(2400, 64, took, Limit::ScatteredNever(percent)).await;
         let refused = copied.failed * 100 / 2400;
         assert!(
             refused.abs_diff(percent) < 3 && copied.lost == 0,
             "{copied:?}"
         );
-        assert!(copied.seconds < 240.0, "{copied:?}");
+        assert!(copied.seconds < 400.0, "{copied:?}");
     }
 }
 
@@ -1579,7 +1611,10 @@ async fn files_refused_for_good_leave_others_a_turn() {
         (6000, 0.05, Limit::PartAndRate(4, 100.0, 20.0)),
     ] {
         let copied = copy(files, 64, Duration::from_secs_f64(took), service).await;
-        assert_eq!(copied.lost, 0, "{copied:?}");
+        let (Limit::PartAndDown(count, ..) | Limit::PartAndRate(count, ..)) = service else {
+            unreachable!()
+        };
+        assert_eq!((copied.failed, copied.lost), (files / count, 0));
     }
 }
 

@@ -956,7 +956,7 @@ impl State {
         let jitter = super::retry::jitter;
         if place.refusals == 0 {
             self.apart.first_try(place.kind, refused, place.before);
-        } else if self.persistent {
+        } else if self.persistent || !refused {
             self.apart.another_try(place.kind, refused, place.before);
         }
         if !refused {
