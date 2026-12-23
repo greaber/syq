@@ -268,6 +268,7 @@ enum Login {
 }
 /// Whether the first attempt at something worked, once it has been made.
 type FirstAttempt = Arc<Mutex<Option<bool>>>;
+type Attempted<'a> = tokio::sync::MutexGuard<'a, Option<bool>>;
 impl Workers {
     /// The copy neither waits for a login that it turns out not to need nor
     /// fails for want of one. But that takes a first attempt alone, for which a
@@ -276,14 +277,14 @@ impl Workers {
         if self.session.has_idle_connection() {
             return Ok(Joining::Connects);
         }
-        let turn = tokio::select! {
-            biased;
-            () = self.is_long() => return Ok(Joining::Connects),
-            turn = self.logins.lock() => turn,
+        let Some(turn) = self.turn(&self.logins).await else {
+            return Ok(Joining::Connects);
         };
         let mut login = self.after_first(turn, self.log_in(id)).await?;
         if let Login::Failed = login {
-            let turn = self.channels.lock().await;
+            let Some(turn) = self.turn(&self.channels).await else {
+                return Ok(Joining::Connects);
+            };
             login = self.after_first(turn, self.open_channel(id)).await?;
         }
         Ok(match login {
@@ -296,6 +297,15 @@ impl Workers {
             },
         })
     }
+    /// Wait for what became of the first attempt, but no longer once the stream
+    /// is long.
+    async fn turn<'a>(&self, first: &'a FirstAttempt) -> Option<Attempted<'a>> {
+        tokio::select! {
+            biased;
+            () = self.is_long() => None,
+            turn = first.lock() => Some(turn),
+        }
+    }
     async fn is_long(&self) {
         // It holds the sender itself.
         let _ = self.long.subscribe().wait_for(|long| *long).await;
@@ -304,7 +314,7 @@ impl Workers {
     /// server may refuse an address for a while after several failed logins.
     async fn after_first(
         &self,
-        mut worked: tokio::sync::MutexGuard<'_, Option<bool>>,
+        mut worked: Attempted<'_>,
         attempt: impl std::future::Future<Output = Result<Login>>,
     ) -> Result<Login> {
         if self.none_left() {

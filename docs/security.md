@@ -431,6 +431,10 @@ forward ports or name a file by a relative path. To close another connection
 with its command, add `--rsh 'ssh -o ControlPersist=no'` if the command takes
 `--rsh`. Each of its data connections over SSH then logs in separately.
 
+An upload from a pipe can end while more of its logins are under way, also
+through a jump host. Each of these connections closes as soon as it has logged
+in. Nothing can use it, and it forwards nothing.
+
 Scopes keep separate connections, authorization choices,
 receiving profiles, and remembered account permissions, but share your
 account's SSH configuration, keys, agents, and receiver identity. They are not
