@@ -142,7 +142,8 @@ impl Engine {
     /// with the signing machine ends goes into the next, so signing waits for no
     /// more than the exchange under way however many objects there are. An
     /// object that cannot be looked up is reported as failed, and not signed
-    /// for. An error means that the rest could not be signed.
+    /// for. An error means that the rest could not be signed. Once copying has
+    /// stopped, this stops too, and leaves the authorization unfinished.
     pub(super) async fn authorize_downloads(
         self: &Arc<Self>,
         jobs: Vec<Download>,
@@ -185,7 +186,8 @@ impl Engine {
                     }
                     Err(error) => Either::Left(Err(error)),
                 });
-            let results = crate::s3::admission::in_order(lookups, requests.clone(), usize::MAX);
+            let most = self.object_limit().unwrap_or(usize::MAX);
+            let results = crate::s3::admission::in_order(lookups, requests.clone(), most);
             let mut results = std::pin::pin!(results);
             while let Some(result) = results.next().await {
                 if found.send(result?).is_err() {
@@ -225,14 +227,18 @@ impl Engine {
                 self.authorize_requests(gets.collect()).await?;
                 for job in jobs {
                     if ready.send(job).await.is_err() {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(true)
         };
-        tokio::try_join!(looking_up, signing)?;
-        self.finish_authorization().await
+        let ((), signed) = tokio::try_join!(looking_up, signing)?;
+        if signed {
+            self.check_cancelled()?;
+            self.finish_authorization().await?;
+        }
+        Ok(())
     }
     /// The HEAD of each of `jobs` that has yet to be looked up.
     fn lookups_of(&self, jobs: &[Download]) -> Vec<Unsigned> {

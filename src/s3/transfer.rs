@@ -104,6 +104,8 @@ struct Directories {
     /// Marker directories this download created, recorded before creating
     /// them so a marker job never mistakes one for an existing directory.
     created: std::sync::Mutex<HashSet<Vec<u8>>>,
+    /// The markers that have been copied, or left out on purpose.
+    settled: std::sync::Mutex<HashSet<Vec<u8>>>,
 }
 
 impl Directories {
@@ -128,6 +130,7 @@ impl Directories {
             metadata: Mutex::new(Vec::new()),
             markers,
             created: Default::default(),
+            settled: Default::default(),
         })
     }
 
@@ -187,6 +190,22 @@ impl Directories {
 
     fn created(&self, path: &[u8]) -> bool {
         self.created.lock().unwrap().contains(path)
+    }
+
+    fn settle_marker(&self, path: &str) -> Result<()> {
+        let path = directory_key(&RelativePath::new(path.as_bytes())?);
+        self.settled.lock().unwrap().insert(path);
+        Ok(())
+    }
+
+    /// The directories to give the usual permissions of a new one, unless
+    /// their markers ask for others. One whose marker has not been read stays
+    /// private, since the marker may ask for that.
+    fn to_open(&self) -> Vec<Vec<u8>> {
+        let settled = self.settled.lock().unwrap();
+        let created = self.created.lock().unwrap();
+        let known = |path: &&Vec<u8>| !self.markers.contains(*path) || settled.contains(*path);
+        created.iter().filter(known).cloned().collect()
     }
 
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
@@ -661,15 +680,19 @@ impl Engine {
             _ = outage.stopped() => None,
             _ = source_stopped => None,
         };
-        self.cancelled.store(true, Relaxed);
-        self.cancel_wake.notify_waiters();
-        self.uploads.cancel();
+        self.cancel();
         // Drain started requests before exit.
         let _ = work.await;
         match interrupted {
             Some(interrupted) => bail!("S3 copy {interrupted}; rerun the command to continue"),
             None => bail!("{}", super::outage::Outage::message()),
         }
+    }
+    /// Stop the requests under way, and begin no others.
+    fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+        self.cancel_wake.notify_waiters();
+        self.uploads.cancel();
     }
     fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(!self.cancelled.load(Relaxed), "S3 copy cancelled");
@@ -935,6 +958,8 @@ impl Engine {
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(true, Relaxed);
+            let report = !self.args.quiet || self.progress.results_writer().is_some();
+            let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
             // Where another machine signs, each object is looked up first, and
             // is copied while others are still looked up. Pruning before the
             // copy waits for them all: what fails until then deletes nothing.
@@ -952,8 +977,6 @@ impl Engine {
                     plan.push(job);
                 }
             }
-            let report = !self.args.quiet || self.progress.results_writer().is_some();
-            let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
@@ -967,7 +990,7 @@ impl Engine {
                 fills_destination,
                 self.args.delete,
             );
-            let mut copies_finished = false;
+            let mut finishes = false;
             let transferred = async {
                 if self.args.copy_policy.prune_before {
                     directory_access.prepare(&destination, &plan)?;
@@ -983,29 +1006,27 @@ impl Engine {
                 } else {
                     None
                 };
-                let refused = std::sync::atomic::AtomicBool::new(false);
                 let copy = |mut job: Download| {
                     let service_time = service_times.next().flatten();
                     let engine = self.clone();
                     let dst = destination.clone();
                     let dirs = directories.clone();
-                    let refused = refused.load(Relaxed);
                     // Admission invokes this closure in plan order. Preparing
                     // here keeps queued downloads' directories untouched and
                     // needs no lock shared by the running file transfers.
-                    let prepared = match refused {
-                        true => Ok(()),
-                        false => directory_access.prepare(&dst, std::slice::from_ref(&job)),
-                    };
+                    let prepared = directory_access.prepare(&dst, std::slice::from_ref(&job));
                     async move {
                         engine.check_cancelled()?;
-                        if refused {
-                            return Ok(());
-                        }
                         let result = match prepared {
                             Ok(()) => {
                                 match engine
-                                    .download(&mut job, &dst, dirs, service_time, local_limit)
+                                    .download(
+                                        &mut job,
+                                        &dst,
+                                        dirs.clone(),
+                                        service_time,
+                                        local_limit,
+                                    )
                                     .await
                                 {
                                     Err(error) => Err(engine.archive_error(&job.key, error).await),
@@ -1043,6 +1064,9 @@ impl Engine {
                             }
                             error
                         });
+                        if job.kind == ObjectKind::Dir && result.is_ok() {
+                            dirs.settle_marker(&job.path)?;
+                        }
                         if matches!(result, Ok(Outcome::Skipped(_))) {
                             engine.progress.bytes_skipped.fetch_add(job.size, Relaxed);
                         }
@@ -1060,18 +1084,22 @@ impl Engine {
                     let (ready, signed) = tokio::sync::mpsc::channel(plan.len().max(1));
                     let signing = async {
                         let result = self.authorize_downloads(plan, ready).await;
-                        // This ends the copy: what is still queued does not begin.
-                        refused.store(result.is_err(), Relaxed);
+                        if result.is_err() && !self.cancelled.load(Relaxed) {
+                            // The rest cannot be signed for, which ends the
+                            // copy. The directories it has filled are done.
+                            finishes = true;
+                            self.cancel();
+                        }
                         result
                     };
                     let copying =
                         super::admission::parallel_stream(signed, Vec::new(), workers, copy);
                     let (signing, copying) = tokio::join!(signing, copying);
-                    copying.and(signing)?;
+                    signing.and(copying)?;
                 } else {
                     parallel(plan, workers, copy).await?;
                 }
-                copies_finished = true;
+                finishes = true;
                 self.progress.finish_transfer();
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(
@@ -1094,7 +1122,7 @@ impl Engine {
                     &destination,
                     &directories,
                     directory_access.into_restorations(),
-                    !copies_finished,
+                    !finishes,
                 )
                 .await;
             // The destination's ancestors are restored last.
@@ -1131,8 +1159,8 @@ impl Engine {
                 .collect::<Result<_>>()?
         };
         if !aborted {
-            for path in directories.created.lock().unwrap().iter() {
-                entries.entry(path.clone()).or_insert(None);
+            for path in directories.to_open() {
+                entries.entry(path).or_insert(None);
             }
         }
         for path in widened.keys() {

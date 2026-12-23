@@ -566,8 +566,8 @@ You approve the request on `NAME`, as for
 selects a profile there. The machine where you typed the command needs no
 storage credentials; it logs in to the server with its own SSH access and
 relays signing requests and signed URLs between the server and `NAME`. Once syq
-reports **storage authorization ready**, `NAME` may disconnect. A download
-starts copying before then.
+reports **storage authorization ready**, `NAME` may disconnect. A download can
+start copying before then.
 
 The server needs network access to the storage service (with the usual
 [CA certificates](security.md#https-certificates) for HTTPS), a roughly right
