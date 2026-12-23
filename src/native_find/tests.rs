@@ -714,7 +714,8 @@ fn attributes_read_ahead_keep_the_order_of_matches_and_reports() {
     let reported = |line: &&String| line.starts_with("cannot");
     assert_eq!(run(&opts), (expected.clone(), 12));
     let matches = expected.iter().filter(|line| !reported(line)).count();
-    for limit in [1, 8, 40, matches] {
+    // The last of 7 is in one batch with an entry that cannot be read.
+    for limit in [1, 7, 8, 40, matches] {
         let last = expected
             .iter()
             .enumerate()

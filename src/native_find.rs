@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::fsops::{PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, PathBytes, SourceRootBase};
 use crate::rooted::{RelativePath, Root};
-use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading, Selects, Wide};
+use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading, Selected, Selects, Wide};
 
 /// A field `--include` adds to `--json` output.
 #[derive(
@@ -487,8 +487,8 @@ struct Pending {
     entry: Entry,
     /// The directory it is, if the walk enters that.
     directory: Option<Arc<Directory>>,
-    /// Whether the filter selects it, if that was asked ahead of the walk.
-    selected: Option<bool>,
+    /// What the filter says of it, if that was asked ahead of the walk.
+    selected: Selected,
     depth: u32,
 }
 
@@ -896,7 +896,7 @@ impl<W: Sink> Walk<'_, W> {
         // chunk's results beside its pending entries rather than a second copy.
         for chunk in entries.chunks(crate::scan::FIRST_BATCH) {
             let directory = (&*children.directory, &*children.path);
-            let inspected = reading.entries(&file, directory, chunk, true);
+            let inspected = reading.entries(&file, directory, chunk, true, true);
             for (name, inspected) in chunk.iter().zip(inspected) {
                 let (entry, below, selected) = match inspected {
                     Ok(inspected) => inspected,
@@ -924,12 +924,13 @@ impl<W: Sink> Walk<'_, W> {
             children.entries.nth(count - 1);
             let limit = self.retain_limit.get_or_insert_with(|| {
                 // Leave headroom for root-relative opens, readdir and attribute
-                // reads, several of which go on at a time, accounting for
+                // reads, several of which can go on at a time, accounting for
                 // descriptors inherited by the process.
+                let headroom = if reading.selects.is_some() { 16 } else { 8 };
                 crate::resources::Descriptors::current().map_or(0, |fds| {
                     fds.limit
                         .saturating_sub(fds.open)
-                        .saturating_sub(16)
+                        .saturating_sub(headroom)
                         .min(RETAINED_DIRECTORIES as u64) as usize
                 })
             });
@@ -968,10 +969,15 @@ impl<W: Sink> Walk<'_, W> {
         }
         let (policy, display) = (self.policy.clone(), display.to_vec());
         Some(Arc::new(move |root, directory, name, entry| {
-            let open = || root.open_metadata_in_directory(directory, name);
-            match_xattrs(&policy, &join(&display, &entry.path), entry, open)
-                .ok()?
-                .ok()
+            // The walk opens it again if that fails, which may be for want of
+            // descriptors, and says why in words that name its path.
+            let unopened = std::cell::Cell::new(false);
+            let open = || {
+                let opened = root.open_metadata_in_directory(directory, name);
+                opened.inspect_err(|_| unopened.set(true))
+            };
+            let selected = match_xattrs(&policy, &join(&display, &entry.path), entry, open);
+            selected.ok().filter(|_| !unopened.get())
         }))
     }
 
@@ -981,7 +987,7 @@ impl<W: Sink> Walk<'_, W> {
         relative: &[u8],
         path: &[u8],
         entry: &Entry,
-        selected: Option<bool>,
+        selected: Selected,
         depth: u32,
     ) -> Result<()> {
         if self.policy.selection.is_some() {
@@ -989,23 +995,22 @@ impl<W: Sink> Walk<'_, W> {
                 Some(selected) => selected,
                 None if self.policy.requirements().needs_xattrs => {
                     let open = || root.open_metadata(&RelativePath::new(relative)?);
-                    match match_xattrs(&self.policy, path, entry, open)? {
-                        Ok(selected) => selected,
-                        Err(error) => {
-                            return self.report_unreadable(format!(
-                                "cannot read extended attributes of {}: {error:#}",
-                                display(path)
-                            ));
-                        }
-                    }
+                    match_xattrs(&self.policy, path, entry, open)?
                 }
                 None => {
                     let file = crate::expression::file_from_entry(entry);
-                    self.policy.selects_listing(&file, path)?
+                    Ok(self.policy.selects_listing(&file, path)?)
                 }
             };
-            if !selected {
-                return Ok(());
+            match selected {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(error) => {
+                    return self.report_unreadable(format!(
+                        "cannot read extended attributes of {}: {error:#}",
+                        display(path)
+                    ));
+                }
             }
         }
         self.unflushed = true;

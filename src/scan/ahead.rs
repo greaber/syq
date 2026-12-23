@@ -105,10 +105,13 @@ pub(crate) struct Reading {
 }
 
 /// Whether a walk's filter selects an entry, found under a name in an open
-/// directory of a root, for a filter that has to read more of it. `None` leaves
-/// that to the walk, which can report what went wrong in its place. This opens
-/// one descriptor at most.
-pub(crate) type Selects = dyn Fn(&Root, &File, &[u8], &Entry) -> Option<bool> + Send + Sync;
+/// directory of a root, for a filter that has to read more of it. This opens one
+/// descriptor at most.
+pub(crate) type Selects = dyn Fn(&Root, &File, &[u8], &Entry) -> Selected + Send + Sync;
+
+/// What the filter says of an entry, or why it could not be read, for the walk to
+/// report in its place. `None` leaves asking to the walk.
+pub(crate) type Selected = Option<Result<bool>>;
 
 /// The order in which a walk mostly takes directories, and threads read them.
 #[derive(Clone, Copy)]
@@ -212,7 +215,7 @@ impl Eq for ByPlace {}
 /// of the reading. One that the walk enters comes with its directory, and each
 /// with what `Reading::selects` said.
 pub(crate) type Found =
-    Result<(Entry, Option<Arc<Directory>>, Option<bool>), (PathBytes, anyhow::Error)>;
+    Result<(Entry, Option<Arc<Directory>>, Selected), (PathBytes, anyhow::Error)>;
 
 pub(crate) enum Contents {
     /// Entries by name, apart from ignored ones, in pieces as threads
@@ -348,13 +351,15 @@ impl Reading {
         })
     }
 
-    /// Inspect `names` in `directory`, which is open as `file` and has `path`.
+    /// Inspect `names` in `directory`, which is open as `file` and has `path`, and
+    /// ask `selects` if this `asks`.
     pub fn entries(
         &self,
         file: &Arc<File>,
         (directory, path): (&Directory, &[u8]),
         names: &[RootDirectoryEntry],
         parallel: bool,
+        asks: bool,
     ) -> Vec<Found> {
         let start = &directory.place[..START];
         let level = directory.level + 1;
@@ -365,7 +370,7 @@ impl Reading {
             let ignored = self.ignores_found(name, entry);
             (!ignored).then(|| selects(root, file, &name.name, entry))?
         };
-        let selects = self.selects.is_some().then_some(&asked as _);
+        let selects = (asks && self.selects.is_some()).then_some(&asked as _);
         let links = self.link_targets;
         inspect_descriptor_entries(root, file, path, names, parallel, links, selects)
             .into_iter()
@@ -1360,17 +1365,19 @@ impl Ahead {
 
     fn inspect(&self, open: &Open, names: Range<usize>) -> Vec<Found> {
         let directory = (&*open.directory, &*open.path);
-        let entries = |names: Range<usize>, parallel: bool| {
+        let entries = |names: Range<usize>, parallel: bool, asks: bool| {
             let names = &open.names[names];
-            self.reading.entries(&open.file, directory, names, parallel)
+            let reading = &self.reading;
+            reading.entries(&open.file, directory, names, parallel, asks)
         };
         if self.alone.load(Relaxed) {
-            // With `Reading::selects`, each thread of the pool would open one.
-            return entries(names, !self.walks_alone && self.reading.selects.is_none());
+            // The walk asks `Reading::selects` itself, since each thread of the
+            // pool would open an entry for that.
+            return entries(names, !self.walks_alone, false);
         }
         let lookups = self.lookups(open, names.clone()) as u64;
         let started = Instant::now();
-        let found = entries(names, false);
+        let found = entries(names, false, true);
         if let Some(each) = (started.elapsed().as_nanos() as u64).checked_div(lookups) {
             keep_pace(&self.pace, each);
         }
@@ -1648,7 +1655,7 @@ mod tests {
                     std::thread::yield_now();
                 }
                 inside.fetch_sub(1, Relaxed);
-                (entry.ino % 3 != 0).then_some(entry.ino % 3 == 1)
+                (entry.ino % 3 != 0).then_some(Ok(entry.ino % 3 == 1))
             };
             let reading = Reading {
                 ignore: ignore.clone().map(Arc::new),
@@ -1661,10 +1668,10 @@ mod tests {
             let start = reader.start_at("");
             let check = |found: Vec<Found>| {
                 for (entry, _, selected) in found.iter().map(|found| found.as_ref().unwrap()) {
-                    assert_eq!(
-                        *selected,
-                        [None, Some(true), Some(false)][entry.ino as usize % 3]
-                    );
+                    // The walk asks for itself if it reads alone.
+                    let expected = [None, Some(true), Some(false)][entry.ino as usize % 3];
+                    let expected = expected.filter(|_| threads > 0);
+                    assert_eq!(selected.as_ref().map(|s| *s.as_ref().unwrap()), expected);
                 }
                 below(found)
             };
@@ -1673,7 +1680,7 @@ mod tests {
                 assert_eq!(found.len(), 10);
                 assert!(check(found).is_empty());
             }
-            assert_eq!(asked.load(Relaxed), 66);
+            assert_eq!(asked.load(Relaxed), if threads > 0 { 66 } else { 0 });
             assert_eq!(together.load(Relaxed), threads > 0);
         }
     }

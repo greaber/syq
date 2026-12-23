@@ -22,7 +22,7 @@ use crate::cli::{native_basename, Args, SourceSelection};
 use crate::fsops::{PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, SourceLeafIdentity, SourceRootBase};
 use crate::rooted::{PinnedPath, Root, OPERATOR_SYMLINK_FOLLOW_ADVICE};
-use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading, Wide};
+use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading};
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
@@ -173,8 +173,6 @@ enum Work {
     Entry(Entry, Option<Arc<Directory>>),
     /// A directory to read.
     Directory(Arc<Directory>),
-    /// What is left of a wide directory.
-    Wide(Box<Wide>),
 }
 
 pub fn run(args: &Args) -> Result<i32> {
@@ -393,7 +391,7 @@ fn walk_directory(
     });
     let mut pending = vec![Work::Directory(reader.start(b"", metadata))];
     while let Some(work) = pending.pop() {
-        let found = match work {
+        match work {
             Work::Entry(entry, directory) => {
                 let relative = &entry.path;
                 if contents {
@@ -404,29 +402,29 @@ fn walk_directory(
                     emit(out, &source, &destination, &entry)?;
                 }
                 pending.extend(directory.map(Work::Directory));
-                continue;
             }
-            Work::Directory(directory) => reader.take(&directory),
-            Work::Wide(mut wide) => {
-                let Some(part) = reader.take_part(&mut wide) else {
-                    continue;
-                };
-                pending.push(Work::Wide(wide));
-                part
-            }
-        };
-        match found {
-            Contents::Listed { entries, .. } => {
+            Work::Directory(directory) => {
+                // Take all that is in a directory before printing any of it,
+                // also where that comes in parts, so that an entry that cannot
+                // be read leaves out its siblings too.
                 let start = pending.len();
-                pending.reserve(entries.iter().map(Vec::len).sum());
-                for found in entries.into_iter().flatten() {
-                    let (entry, directory, _) = found.map_err(|(_, error)| error)?;
-                    pending.push(Work::Entry(entry, directory));
+                let mut wide = None;
+                let mut found = Some(reader.take(&directory));
+                while let Some(contents) = found {
+                    match contents {
+                        Contents::Listed { entries, .. } => {
+                            for found in entries.into_iter().flatten() {
+                                let (entry, directory, _) = found.map_err(|(_, error)| error)?;
+                                pending.push(Work::Entry(entry, directory));
+                            }
+                        }
+                        Contents::Wide(found) => wide = Some(found),
+                        Contents::Failed(error) => return Err(error),
+                    }
+                    found = wide.as_mut().and_then(|wide| reader.take_part(wide));
                 }
                 pending[start..].reverse();
             }
-            Contents::Wide(wide) => pending.push(Work::Wide(wide)),
-            Contents::Failed(error) => return Err(error),
         }
     }
     Ok(())
@@ -505,6 +503,58 @@ fn display(path: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everything in a directory has been read before any of it is printed, also
+    /// in one that is read in parts, so an entry that goes missing meanwhile
+    /// cannot leave a mapping with some of its siblings.
+    #[test]
+    fn a_wide_directory_is_read_whole_before_any_of_it_is_printed() {
+        /// Removes a file once output starts.
+        struct Removing(Vec<u8>, Option<std::path::PathBuf>);
+        impl Write for Removing {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(path) = self.1.take() {
+                    std::fs::remove_file(path)?;
+                }
+                self.0.write(data)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let temp = crate::test_support::tempdir().unwrap();
+        let names = (0..6000).map(|index| format!("f{index:04}"));
+        let names: Vec<_> = names.collect();
+        for name in &names {
+            std::fs::write(temp.path().join(name), "").unwrap();
+        }
+        let options = Options {
+            cwd: None,
+            root: None,
+            target: None,
+            sources: vec![Source {
+                path: temp.path().as_os_str().as_bytes().to_vec(),
+                selection: SourceSelection::Contents,
+            }],
+            follow: false,
+            include: Vec::new(),
+            where_expression: None,
+            expression_now: 0,
+        };
+        let last = temp.path().join(names.last().unwrap());
+        let mut out = Removing(Vec::new(), Some(last.clone()));
+        write_local(&options, &mut out).unwrap();
+        assert!(!last.exists());
+        let lines = out
+            .0
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty());
+        let printed = lines.map(|line| {
+            let line: serde_json::Value = serde_json::from_slice(line).unwrap();
+            line["dst"]["value"].as_str().unwrap().to_owned()
+        });
+        assert_eq!(printed.collect::<Vec<_>>(), names);
+    }
 
     /// A helper receives map options over the wire, so it checks selectors
     /// itself, as source registration does, instead of relying on the
