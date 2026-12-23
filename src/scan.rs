@@ -145,8 +145,10 @@ fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool)
 /// Inspect `entries` in an open directory, in order, each with its path beneath
 /// `parent`. Entries carrying macOS `getattrlistbulk` metadata skip `fstatat`;
 /// symlinks still read and confirm their targets when `read_symlink_target` is
-/// set. What `selects` says of an entry comes with it. Only batches with enough
-/// entries requiring syscalls enter the shared stat pool.
+/// set. Only batches with enough entries requiring syscalls enter the shared
+/// stat pool. What `selects` says of an entry comes with it, except in a
+/// `parallel` batch that does not enter the pool: the walk may stop within that,
+/// so it is better asked as the walk comes to each entry.
 pub(crate) fn inspect_descriptor_entries(
     root: &Root,
     directory: &File,
@@ -156,6 +158,14 @@ pub(crate) fn inspect_descriptor_entries(
     read_symlink_target: bool,
     selects: Option<&(dyn Fn(&RootDirectoryEntry, &Entry) -> Option<bool> + Sync)>,
 ) -> Vec<(PathBytes, Result<(Entry, RootMetadata, Option<bool>)>)> {
+    let needs_syscall = parallel
+        && entries
+            .iter()
+            .filter(|entry| selects.is_some() || inspection_takes_calls(entry, read_symlink_target))
+            .take(DESCRIPTOR_STAT_PAR_MIN)
+            .count()
+            >= DESCRIPTOR_STAT_PAR_MIN;
+    let selects = selects.filter(|_| needs_syscall || !parallel);
     let inspect = |listed: &RootDirectoryEntry| {
         let name = &listed.name;
         let relative = join(parent, name);
@@ -177,13 +187,6 @@ pub(crate) fn inspect_descriptor_entries(
         })();
         (relative, result)
     };
-    let needs_syscall = parallel
-        && entries
-            .iter()
-            .filter(|entry| selects.is_some() || inspection_takes_calls(entry, read_symlink_target))
-            .take(DESCRIPTOR_STAT_PAR_MIN)
-            .count()
-            >= DESCRIPTOR_STAT_PAR_MIN;
     if !needs_syscall {
         return entries.iter().map(inspect).collect();
     }
