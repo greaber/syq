@@ -19,6 +19,8 @@ impl Stored {
     }
 }
 
+type Change = fn(&mut BTreeMap<String, Stored>);
+
 struct State {
     objects: Mutex<BTreeMap<String, Stored>>,
     /// The service's clock, which only the test moves.
@@ -36,7 +38,7 @@ struct State {
     /// Refuse every listing.
     unlisted: AtomicBool,
     /// What another client does right after a page of a listing.
-    then: Mutex<Option<fn(&mut BTreeMap<String, Stored>)>>,
+    then: Mutex<Option<Change>>,
 }
 
 /// A small service that stores what it is sent.
@@ -643,8 +645,8 @@ fn an_object_of_another_kind_with_the_same_bytes_is_asked_about() {
 /// unchanged ones, and knows better.
 #[test]
 fn a_changed_file_is_uploaded_when_its_object_has_gone_or_changed() {
-    let gone: fn(&mut BTreeMap<String, Stored>) = |objects| objects.clear();
-    let changed: fn(&mut BTreeMap<String, Stored>) = |objects| {
+    let gone: Change = |objects| objects.clear();
+    let changed: Change = |objects| {
         for object in objects.values_mut() {
             object.bytes[0] = b'X';
             object.metadata.remove("syq-blake3");
