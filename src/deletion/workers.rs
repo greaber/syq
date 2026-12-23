@@ -51,7 +51,7 @@ impl<T: Work> Pool<T> {
     pub(crate) fn offer(&self, task: T) -> Result<(), T> {
         let pending = {
             let mut pending = self.pending.lock().unwrap();
-            if *pending >= self.enough() {
+            if !self.too_few(*pending) {
                 return Err(task);
             }
             *pending += 1;
@@ -175,15 +175,20 @@ impl<T: Work> Pool<T> {
         self.active.load(Ordering::Relaxed) > self.limit.load(Ordering::Relaxed)
     }
 
-    /// How many pending tasks keep every worker busy and tell whether more of
-    /// them would be faster.
-    fn enough(&self) -> usize {
+    /// Whether it takes more pending tasks to keep every worker busy and to tell
+    /// whether more of them would be faster.
+    fn too_few(&self, pending: usize) -> bool {
         let limit = self.limit.load(Ordering::Relaxed);
-        limit + limit.min(16)
+        pending < limit + limit.min(16)
+    }
+
+    /// Whether the workers have too little to do.
+    pub(crate) fn runs_dry(&self) -> bool {
+        self.too_few(*self.pending.lock().unwrap())
     }
 
     pub(crate) fn backlogged(&self) -> bool {
-        *self.pending.lock().unwrap() >= self.enough()
+        !self.runs_dry()
             && self.active.load(Ordering::Relaxed) <= self.limit.load(Ordering::Relaxed)
     }
 

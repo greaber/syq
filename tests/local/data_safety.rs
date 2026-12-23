@@ -3029,42 +3029,35 @@ fn removal_and_moves_reach_below_mounts_inside_a_tree() {
 /// A move copies what is mounted over a file in the tree. If the mount is gone
 /// by the time it removes the sources, the file that was under it shows, which
 /// it has not copied.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", debug_assertions))]
 #[test]
 fn a_move_keeps_a_file_that_a_mount_covered_while_it_copied() {
     let t = Tmp::new();
     write(&t.path("tree/file"), b"under the mount");
+    write(&t.path("tree/other"), b"other");
     write(&t.path("mounted"), b"mounted");
-    // Copying this takes a while.
-    write(&t.path("tree/large"), &vec![b'x'; 3 << 20]);
     // A move to a name that exists copies and removes.
     fs::create_dir_all(t.path("dst/tree")).unwrap();
     let script = r#"
-        "$1" mv tree --into dst --resource-limits bandwidth=2M &
-        for i in $(seq 1000); do
-            [ "$(cat dst/tree/file 2>/dev/null)" = mounted ] && break
-            sleep 0.01
-        done
-        umount --lazy tree/file
-        [ ! -e dst/tree/large ] || echo "the copy was over already"
+        SYQ_TEST_HOLD_MOVE_REMOVAL=removal \
+        SYQ_TEST_MOVE_REMOVAL_READY_FILE=ready \
+        SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE=continue \
+            "$1" mv tree --into dst &
+        for i in $(seq 1000); do [ -e ready ] && break; sleep 0.01; done
+        umount tree/file
+        : > continue
         wait $!
     "#;
     let command = ["sh", "-euc", script, "sh", env!("CARGO_BIN_EXE_syq")];
-    let Some(output) = with_mounts(
-        &t,
-        &["--map-root-user"],
-        &[("mounted", "tree/file")],
-        &command,
-    ) else {
+    let mounts = [("mounted", "tree/file")];
+    let Some(output) = with_mounts(&t, &["--map-root-user"], &mounts, &command) else {
         return;
     };
     assert_output_ok(&output);
-    let late = String::from_utf8_lossy(&output.stdout).contains("the copy was over already");
-    assert!(!late, "{output:?}");
     assert_eq!(read(&t.path("dst/tree/file")), b"mounted");
     assert_eq!(read(&t.path("tree/file")), b"under the mount");
-    assert!(!t.path("tree/large").exists());
-    assert!(stderr_of(&output).contains("kept"), "{output:?}");
+    assert!(!t.path("tree/other").exists());
+    assert!(stderr_of(&output).contains("kept 1 entry"), "{output:?}");
 }
 
 /// Only regular files are partial files. What counts is what is visible under

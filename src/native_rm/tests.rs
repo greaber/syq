@@ -1,6 +1,8 @@
 use super::*;
+use crate::sys::{retry_zero, stat_dev, stat_mode};
 use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, OpenOptionsExt};
 use std::sync::OnceLock;
@@ -33,6 +35,37 @@ pub(super) fn before_unlink(parent: RawFd, name: &CStr) {
         .collect();
     for hook in matching {
         hook(name);
+    }
+}
+
+fn metadata_at(parent: RawFd, component: &[u8]) -> io::Result<Identity> {
+    let component = CString::new(component)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL"))?;
+    metadata_at_cstring(parent, &component)
+}
+
+fn metadata_at_cstring(parent: RawFd, component: &CString) -> io::Result<Identity> {
+    stat_at_cstring(parent, component).map(|stat| identity_from_stat(&stat))
+}
+
+fn stat_at_cstring(parent: RawFd, component: &CStr) -> io::Result<libc::stat> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    retry_zero(|| unsafe {
+        libc::fstatat(
+            parent,
+            component.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    Ok(stat)
+}
+
+fn identity_from_stat(stat: &libc::stat) -> Identity {
+    Identity {
+        dev: stat_dev(stat),
+        ino: stat.st_ino,
+        file_type: stat_mode(stat) & MODE_TYPE_MASK,
     }
 }
 
@@ -134,10 +167,11 @@ fn selector_grammar_distinguishes_unconfined_and_rooted_bases() {
 }
 
 fn names_in(job: &DirectoryJob) -> Vec<Vec<u8>> {
-    let listing = read_directory(job, false).unwrap();
-    let name = |entry| found_name(&listing.names, entry).to_bytes().to_vec();
-    let entries = listing.files.iter().chain(&listing.unknown);
-    entries.map(name).collect()
+    let listing = read_directory(job).unwrap();
+    let others = listing.others.iter().map(|entry| &entry.name);
+    let starts = listing.directories.iter().chain(others);
+    let name = |&start| found_name(&listing.names, start).to_bytes().to_vec();
+    starts.map(name).collect()
 }
 
 #[test]
@@ -615,11 +649,11 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
             names.push(0);
             Found {
                 name: start,
-                identity: metadata_at(parent.directory.as_raw_fd(), &label).unwrap(),
+                file_type: Some(MODE_REGULAR),
             }
         })
         .collect();
-    let contents = Contents::new(parent.clone(), Arc::new(names), entries, None);
+    let contents = Contents::new(parent.clone(), Arc::new(names), entries);
     let (sender, receiver) = mpsc::sync_channel(1);
     let (events, _outcomes) = mpsc::channel();
     let pool = Arc::new(Pool {
@@ -1098,10 +1132,10 @@ fn names_left(directory: &std::path::Path) -> Vec<String> {
 }
 
 /// A program that saves a file by renaming a new one over it does not keep
-/// the directory from being removed: what has the name by then goes. A
-/// directory in place of a file was not looked into, and is refused.
+/// the directory from being removed. What has a name by the time it is its
+/// turn goes, whatever it is.
 #[test]
-fn a_file_replaced_during_a_removal_goes_but_a_directory_in_its_place_stays() {
+fn what_replaces_a_file_during_a_removal_goes_as_well() {
     for by_directory in [false, true] {
         let temp = crate::test_support::tempdir().unwrap();
         let tree = tree_of_200_files(temp.path());
@@ -1110,7 +1144,7 @@ fn a_file_replaced_during_a_removal_goes_but_a_directory_in_its_place_stays() {
             if by_directory {
                 fs::remove_file(file).unwrap();
                 fs::create_dir(file).unwrap();
-                fs::write(file.join("inside"), b"keep").unwrap();
+                fs::write(file.join("inside"), b"x").unwrap();
             } else {
                 fs::write(&new, b"replacement").unwrap();
                 fs::rename(&new, file).unwrap();
@@ -1120,26 +1154,111 @@ fn a_file_replaced_during_a_removal_goes_but_a_directory_in_its_place_stays() {
             temp.path(),
             &[selector(b"tree", NativeRemoveKind::Directory)],
         );
-        let failed: Vec<_> = outcomes
-            .iter()
-            .filter(|outcome| outcome.disposition == NativeRemoveDisposition::Failed)
-            .collect();
-        if by_directory {
-            let replaced = replaced.lock().unwrap();
-            assert!(replaced.len() >= 19);
-            assert_eq!(names_left(&tree), *replaced);
-            assert!(replaced
-                .iter()
-                .all(|name| tree.join(name).join("inside").exists()));
-            // Each of them, and the directory they are in.
-            assert_eq!(failed.len(), replaced.len() + 1);
-            let conflicts = failed.iter().filter(|outcome| {
-                let failure = outcome.failure.as_ref().unwrap();
-                failure.class == NativeRemoveErrorClass::Conflict
+        assert!(!tree.exists());
+        let replaced = replaced.lock().unwrap();
+        assert!(replaced.len() >= 19);
+        // The selection, the files or what replaced them, what is inside of
+        // that, and the tree.
+        let inside = if by_directory { replaced.len() } else { 0 };
+        assert_eq!(outcomes.len(), 1 + 200 + inside + 1);
+        let removed = NativeRemoveDisposition::Removed;
+        assert!(outcomes[1..].iter().all(|o| o.disposition == removed));
+    }
+}
+
+/// A directory is looked up right before it is opened. What happened to it
+/// since its parent was listed makes no removal, preview or move fail.
+#[test]
+fn a_directory_replaced_before_its_turn_is_taken_as_it_is_then() {
+    for (by, dry_run, moves, expected) in [
+        ("directory", false, false, &["sub/new", "sub"][..]),
+        ("directory", true, false, &["sub/new", "sub"]),
+        ("file", false, false, &["sub"]),
+        ("file", true, false, &["sub"]),
+        ("nothing", false, false, &[]),
+        // A move has not copied what is there now, and keeps it.
+        ("directory", false, true, &["sub"]),
+        ("file", false, true, &["sub"]),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let sub = temp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let (mut pool, queued, sent) = pool_of(8, 4);
+        Arc::get_mut(&mut pool).unwrap().dry_run = dry_run;
+        let mut job = scan_job(temp.path());
+        if moves {
+            let identity = metadata_at(job.directory.as_raw_fd(), b"sub").unwrap();
+            let mut listed = Listed::default();
+            listed.insert(listed_key(identity, b"sub"));
+            Arc::get_mut(&mut job).unwrap().shared = Arc::new(Shared {
+                listed: Some(Arc::new(listed)),
+                ..Shared::default()
             });
-            assert_eq!(conflicts.count(), replaced.len());
+        }
+        process_task(&pool, Task::Scan(job));
+        fs::rename(&sub, temp.path().join("moved")).unwrap();
+        match by {
+            "directory" => {
+                fs::create_dir(&sub).unwrap();
+                fs::write(sub.join("new"), b"x").unwrap();
+            }
+            "file" => fs::write(&sub, b"x").unwrap(),
+            _ => {}
+        }
+        for task in std::iter::from_fn(|| queued.try_recv().ok()) {
+            process_task(&pool, task);
+        }
+        let outcomes: Vec<_> = sent
+            .try_iter()
+            .filter_map(Result::unwrap)
+            .flatten()
+            .collect();
+        let paths: Vec<_> = outcomes.iter().map(|o| o.path.clone()).collect();
+        assert_eq!(
+            paths,
+            expected
+                .iter()
+                .map(|p| p.as_bytes().to_vec())
+                .collect::<Vec<_>>()
+        );
+        let disposition = match (dry_run, moves) {
+            (true, _) => NativeRemoveDisposition::WouldRemove,
+            (_, true) => NativeRemoveDisposition::Kept,
+            _ => NativeRemoveDisposition::Removed,
+        };
+        assert!(outcomes.iter().all(|o| o.disposition == disposition));
+        assert_eq!(sub.exists(), (dry_run || moves) && by != "nothing");
+    }
+}
+
+/// While a worker is busy with a large directory, others can run out of work.
+/// They get what it has set aside, but only then.
+#[test]
+fn a_busy_worker_leaves_what_it_set_aside_to_idle_ones() {
+    for idle in [true, false] {
+        let temp = crate::test_support::tempdir().unwrap();
+        fs::write(temp.path().join("file"), b"x").unwrap();
+        let (pool, queued, sent) = pool_of(8, 4);
+        if !idle {
+            *pool.pending.lock().unwrap() = 100;
+        }
+        let mut worker = Worker::new(&pool);
+        let (first, second) = (scan_job(temp.path()), scan_job(temp.path()));
+        worker.later.push_back(Task::Scan(first.clone()));
+        worker.later.push_back(Task::Scan(second));
+        work_through(&mut worker, found_in(&scan_job(temp.path())));
+        if idle {
+            assert!(worker.later.is_empty());
+            // The oldest is likely to be the largest.
+            let Ok(Task::Scan(job)) = queued.try_recv() else {
+                panic!("nothing was handed out");
+            };
+            assert!(Arc::ptr_eq(&job, &first));
+            // Whoever has it can report a directory that this worker was in.
+            assert_eq!(sent.try_recv().unwrap().unwrap().unwrap().len(), 1);
         } else {
-            assert!(failed.is_empty() && !tree.exists(), "{failed:?}");
+            assert_eq!(worker.later.len(), 2);
+            assert!(queued.try_recv().is_err() && sent.try_recv().is_err());
         }
     }
 }
@@ -1297,9 +1416,9 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
     let found = |name: &[u8]| {
         let identity = metadata_at(parent.directory.as_raw_fd(), name).unwrap();
         let name = component_cstring(name).unwrap();
-        enter_directory(&parent, name, identity)
-            .ok()
-            .flatten()
+        let label = name.to_bytes().to_vec();
+        open_found(&parent, name, &label, identity)
+            .unwrap()
             .unwrap()
     };
     let exists = |name: &str| temp.path().join(name).exists();
@@ -1351,18 +1470,9 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
 
 /// What was found in a directory, to be removed.
 fn found_in(job: &Arc<DirectoryJob>) -> Arc<Contents> {
-    let listing = read_directory(job, false).unwrap();
-    let names = Arc::new(listing.names);
-    let entries = listing.unknown.iter().chain(&listing.files);
-    let entries = entries.map(|entry| Found {
-        name: entry.name,
-        identity: metadata_at_cstring(
-            job.directory.as_raw_fd(),
-            &found_name(&names, entry).to_owned(),
-        )
-        .unwrap(),
-    });
-    Contents::new(job.clone(), names.clone(), entries.collect(), None)
+    let listing = read_directory(job).unwrap();
+    assert!(listing.directories.is_empty());
+    Contents::new(job.clone(), Arc::new(listing.names), listing.others)
 }
 
 /// Small files leave a directory one at a time, so a few workers do for them.
@@ -1431,6 +1541,33 @@ fn a_few_workers_remove_small_files_while_any_number_free_large_ones() {
     let state = shared.0.lock().unwrap();
     assert!(!state.late, "too few workers were on the large files");
     assert!(state.most_small > 1 && state.most_small <= DIRECTORY_WORKERS);
+}
+
+/// Workers begin in different parts of a directory. Together they take each
+/// entry once, however many there are and wherever they begin.
+#[test]
+fn workers_take_each_entry_once_from_different_parts() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let job = scan_job(temp.path());
+    for count in (1..=9).chain([100]) {
+        let entries = (0..count).map(|name| Found {
+            name,
+            file_type: None,
+        });
+        let contents = Contents::new(job.clone(), Arc::default(), entries.collect());
+        let mut taken = Vec::new();
+        for round in 0..count {
+            assert_eq!(contents.left(), count - round);
+            taken.push(contents.take(round * 3 % 7).unwrap().name);
+        }
+        assert!(contents.take(0).is_none() && contents.take(3).is_none());
+        assert_eq!(contents.left(), 0);
+        if count == 100 {
+            assert_eq!(taken[..4], [0, 75, 50, 51]);
+        }
+        taken.sort();
+        assert_eq!(taken, (0..count).collect::<Vec<_>>());
+    }
 }
 
 /// A worker takes only its share of a few slow entries. With all of them it
@@ -1510,7 +1647,7 @@ fn a_large_file_is_checked_again_after_asking_others_to_join() {
     let names = inside.names.clone();
     inside
         .entries
-        .sort_by_key(|entry| found_name(&names, entry).to_owned());
+        .sort_by_key(|entry| found_name(&names, entry.name).to_owned());
     let (pool, _queued, sent) = pool_of(1, 2);
     std::thread::scope(|scope| {
         // To ask others, the worker needs this lock.
@@ -1547,7 +1684,10 @@ fn nothing_else_is_removed_between_checking_and_removing_a_large_file() {
     let (pool, _queued, _sent) = pool_of(0, 4);
     let job = scan_job(temp.path());
     let contents = found_in(&job);
-    let names = contents.entries.iter().map(|entry| contents.name(entry));
+    let names = contents
+        .entries
+        .iter()
+        .map(|entry| found_name(&contents.names, entry.name));
     let listed: Vec<_> = names.map(CStr::to_owned).collect();
     let removed = Arc::new(Mutex::new(Vec::new()));
     let order = removed.clone();
@@ -1584,12 +1724,10 @@ fn a_worker_that_was_paused_removes_nothing_after_a_cancellation() {
     assert_eq!(job.remaining.load(Ordering::SeqCst), 0);
 }
 
-/// Looking an entry up can take a round trip to a server. An ordinary removal
-/// does so only for directories, and `clean-partials` for those and for what
-/// has the name of a partial file. What a listing says of an entry is not
-/// always what is there, so a dry run looks everything up.
+/// Looking at an entry can take a round trip to a server. `clean-partials`
+/// looks only at what has the name of a partial file, and at directories.
 #[test]
-fn only_what_a_listing_does_not_decide_is_looked_up() {
+fn a_listing_for_partial_files_leaves_out_other_files() {
     let temp = crate::test_support::tempdir().unwrap();
     let partial = ".file.syq-tmp.abcdefgh234567ab";
     let link = partial.replace("file", "link");
@@ -1600,26 +1738,21 @@ fn only_what_a_listing_does_not_decide_is_looked_up() {
     fs::create_dir(temp.path().join("directory")).unwrap();
     symlink("file", temp.path().join(&link)).unwrap();
     let mut job = scan_job(temp.path());
-    let files = [partial, &link, "file", "file.syq-tmp"];
-    let all = [partial, &link, "directory", "file", "file.syq-tmp"];
-    for (partials_only, dry_run, by_name, looked_up) in [
-        (false, false, &files[..], &["directory"][..]),
-        (false, true, &[], &all),
-        (true, false, &[], &[partial, &link, "directory"]),
-        (true, true, &[], &[partial, &link, "directory"]),
+    for (partials_only, expected) in [
+        (
+            false,
+            &[partial, &link, "directory", "file", "file.syq-tmp"][..],
+        ),
+        (true, &[partial, &link, "directory"]),
     ] {
         Arc::get_mut(&mut job).unwrap().partials_only = partials_only;
-        let listing = read_directory(&job, dry_run).unwrap();
-        let named = |entries: &[Found]| -> Vec<_> {
-            let names = entries
-                .iter()
-                .map(|entry| found_name(&listing.names, entry));
-            let mut names: Vec<_> = names.map(|name| name.to_str().unwrap()).collect();
-            names.sort();
-            names
-        };
-        assert_eq!(named(&listing.files), by_name);
-        assert_eq!(named(&listing.unknown), looked_up);
+        let mut names = names_in(&job);
+        names.sort();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|name| name.as_bytes().to_vec())
+            .collect();
+        assert_eq!(names, expected);
     }
 }
 
@@ -1635,37 +1768,17 @@ fn a_worker_reports_what_it_found_before_others_get_the_rest_of_a_directory() {
     let mut worker = Worker::new(&pool);
     let error = anyhow::anyhow!("cannot be looked up");
     worker.report(failed_outcome(0, b"broken".to_vec(), None, 1, error));
-    let listing = read_directory(&job, false).unwrap();
+    let listing = read_directory(&job).unwrap();
     let directories = Directories {
         parent: job,
         names: Arc::new(listing.names),
-        found: listing.unknown.into_iter(),
+        found: listing.directories.into_iter(),
     };
     do_task(&mut worker, Task::Directories(directories));
     assert!(matches!(queued.try_recv(), Ok(Task::Directory { .. })));
     let outcomes = sent.try_recv().expect("nothing was reported");
     assert_eq!(outcomes.unwrap().unwrap()[0].path, b"broken");
     assert!(worker.later.is_empty());
-}
-
-/// Looking up a directory can take long, where another disk is mounted for
-/// one. Files next to it need not wait for that if another worker is free.
-#[test]
-fn others_can_remove_many_files_while_directories_are_looked_up() {
-    for (files, handed_out) in [(MANY_FILES, true), (MANY_FILES - 1, false)] {
-        let temp = crate::test_support::tempdir().unwrap();
-        fs::create_dir(temp.path().join("directory")).unwrap();
-        for i in 0..files {
-            fs::write(temp.path().join(format!("f{i}")), b"x").unwrap();
-        }
-        let (pool, queued, _sent) = pool_of(8, 4);
-        process_task(&pool, Task::Scan(scan_job(temp.path())));
-        // What it hands out first it had before it looked up the directory.
-        let first = queued.try_recv().unwrap();
-        assert_eq!(matches!(first, Task::Contents(_)), handed_out);
-        let left = names_left(temp.path()).len();
-        assert_eq!(left, if handed_out { files + 1 } else { 1 });
-    }
 }
 
 /// Each directory of a deep tree is closed once it is removed. The kernel
@@ -1718,7 +1831,11 @@ fn letting_go_of_a_deep_directory_takes_little_stack() {
         inside.removal = Some(PinnedName {
             parent: PinnedParent::Directory(job.clone()),
             name: component_cstring(b"d").unwrap(),
-            identity: Identity::of_type(MODE_DIRECTORY),
+            identity: Identity {
+                dev: 0,
+                ino: 0,
+                file_type: MODE_DIRECTORY,
+            },
         });
         inside.parent = Some(job);
         job = below;

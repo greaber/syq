@@ -94,8 +94,9 @@ replaced on a filesystem with a different file type or inode, stay where they
 are, and so does every directory that holds one; syq lists them when it
 finishes. The copy may or may not have taken them. A file changed in place
 during the copy, a same-kind filesystem replacement that reuses the same
-inode, or an S3 object overwritten at the same key is still removed, so don't
-change files while a move runs.
+inode, one that takes a file's place in the instant before it is removed, or
+an S3 object overwritten at the same key is still removed, so don't change
+files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.

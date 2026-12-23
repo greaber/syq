@@ -257,14 +257,7 @@ pub(crate) fn visit_directory_names(
     directory: File,
     mut visit: impl FnMut(&[u8]),
 ) -> io::Result<()> {
-    let each = |name: &[u8], _| {
-        visit(name);
-        true
-    };
-    #[cfg(target_os = "linux")]
-    return read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, each);
-    #[cfg(not(target_os = "linux"))]
-    read_directory_entries_until(directory, each)
+    visit_directory_entries(directory, |name, _| visit(name))
 }
 
 /// Visit each entry but `.` and `..` with its name and the file type that the
