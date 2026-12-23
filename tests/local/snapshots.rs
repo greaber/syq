@@ -470,7 +470,14 @@ fn snapshot_pull_compares_the_contents_of_each_snapshot_file_once() {
 
 #[test]
 fn snapshot_pull_goes_on_past_a_file_that_differs_only_in_its_access_time() {
-    for compare in [&["--compare=hash"][..], &[]] {
+    // Only Linux can compare contents without changing the access time.
+    let hash = &["--open-noatime", "--compare=hash"][..];
+    let options = if cfg!(target_os = "linux") {
+        vec![&[][..], hash]
+    } else {
+        vec![&[][..]]
+    };
+    for options in options {
         let tree = Tmp::new();
         for (path, accessed) in [
             ("src/item", TIME + 10),
@@ -482,8 +489,8 @@ fn snapshot_pull_goes_on_past_a_file_that_differs_only_in_its_access_time() {
         }
         let output = ssh_pull_command(&tree, "--link-dest=new")
             .arg("--link-dest=old")
-            .args(["--copy-metadata=mtime,permissions,atimes", "--open-noatime"])
-            .args(compare)
+            .arg("--copy-metadata=mtime,permissions,atimes")
+            .args(options)
             .arg("--srcs-in")
             .arg(tree.path("src"))
             .args(["--into", "dst"])
