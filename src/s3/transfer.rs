@@ -238,6 +238,13 @@ pub(super) struct Engine {
     discovery: OnceLock<Discovery>,
     /// What earlier copies learned about the objects this one lists.
     seen: OnceLock<Arc<Seen>>,
+    /// What a listing of the source shows, for a copy between buckets.
+    sources: OnceLock<Arc<Seen>>,
+    /// Told once a copy between buckets lists its source.
+    listing: tokio::sync::Notify,
+    listed_source: std::sync::atomic::AtomicBool,
+    /// The first few keys of the destination, under this prefix.
+    sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -638,6 +645,10 @@ impl Engine {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
+            sampled: Default::default(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
@@ -658,9 +669,9 @@ impl Engine {
         let work = async move {
             let result = engine.clone().copy().await;
             // What was learned holds however the copy ended.
-            if let Some(seen) = engine.seen.get().filter(|_| !engine.args.dry_run) {
-                seen.save();
-            }
+            let seen = engine.seen.get().into_iter().chain(engine.sources.get());
+            seen.filter(|_| !engine.args.dry_run)
+                .for_each(|seen| seen.save());
             result
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
@@ -768,7 +779,7 @@ impl Engine {
             let unknown = plan
                 .iter()
                 .filter(|source| self.remembered_upload(source).is_none())
-                .filter(|source| !self.comparable(source));
+                .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
             if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
@@ -1527,7 +1538,8 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
-        if plan.len() < 2 {
+        // A copy between buckets may have listed all of it beside the source.
+        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -1591,7 +1603,13 @@ impl Engine {
                 }
                 plan.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
                 let keys = discovery::Keys::new(plan.iter().map(&key));
-                let whole = discovery::Segment::whole(prefixes[0].clone(), &keys);
+                // A copy between buckets may have had a look at it already.
+                let (prefix, first) = match self.sampled.lock().unwrap().take() {
+                    Some((prefix, page)) => (prefix, Some(page)),
+                    None => (prefixes[0].clone(), None),
+                };
+                let whole = discovery::Segment::whole(prefix, &keys);
+                let keys = keys.after(first);
                 return self.start_discovery(vec![whole], keys).await;
             }
             // Under signatures, each signed prefix is listed for the planned
@@ -1982,7 +2000,7 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
-        if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
+        if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
             return Ok(UploadPreparation::Finished(Outcome::existence_skip(
@@ -1999,7 +2017,7 @@ impl Engine {
                 Listed::Unknown => true,
                 // A later listing knows better.
                 Listed::Absent => false,
-                Listed::Present(size) => size == object.size,
+                Listed::Present(size) | Listed::Copied(size) => size == object.size,
             });
         if remembered.is_none() && listed != Listed::Absent {
             let size = match listed {
@@ -2022,7 +2040,7 @@ impl Engine {
                 && match listed {
                     Listed::Unknown => true,
                     Listed::Absent => false,
-                    Listed::Present(listed_size) => listed_size == source.meta.len,
+                    Listed::Present(size) | Listed::Copied(size) => size == source.meta.len,
                 };
             let unresolved = position.filter(|_| {
                 ask_checksums
@@ -3082,12 +3100,16 @@ impl Engine {
         let locations = &self.args.native.locations;
         let sources = &locations[..locations.len() - 1];
         self.recall_downloads(base, sources);
+        self.listed_source.store(true, Relaxed);
+        self.listing.notify_one();
         if let Some(seen) = self.seen.get().filter(|_| here) {
             self.compare(seen);
         }
         let bucket = self.options.route.source_bucket();
-        // The names after this one are looked up meanwhile.
-        let requests = (sources.len() > 1).then(|| self.source_requests());
+        // The names after this one are looked up meanwhile, or the destination
+        // is listed.
+        let both = self.lists_both();
+        let requests = (sources.len() > 1 || both).then(|| self.source_requests());
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
@@ -3105,12 +3127,17 @@ impl Engine {
                 slots: None,
                 requests,
                 first,
-                seen: self.seen.get().map(Arc::as_ref),
-                // With records but no note, there were not several. What
-                // decides about deletions takes no shortcut without one.
-                again: here
-                    && !self.args.delete
-                    && self.seen.get().is_some_and(|seen| seen.is_empty()),
+                seen: self.source_records().map(Arc::as_ref),
+                // With records, or a note that names none, there were not
+                // several. What decides about deletions takes no shortcut without one.
+                again: (both
+                    && sources.len() == 1
+                    && self.sources.get().is_some_and(|seen| !seen.knows_places()))
+                    || (here
+                        && !self.args.delete
+                        && self.seen.get().is_some_and(|seen| seen.is_empty())),
+                beside: both,
+                decided: false,
             },
         )
         .await
@@ -6115,6 +6142,10 @@ mod tests {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
+            sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),

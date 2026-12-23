@@ -576,7 +576,9 @@ fn assert_true(bucket: &Bucket, plan: &[String], listed: &[Listed]) {
         match listed {
             Listed::Unknown => {}
             Listed::Absent => assert!(!bucket.objects.contains_key(key), "{key} exists"),
-            Listed::Present(size) => assert_eq!(bucket.objects.get(key), Some(size), "{key}"),
+            Listed::Present(size) | Listed::Copied(size) => {
+                assert_eq!(bucket.objects.get(key), Some(size), "{key}")
+            }
         }
     }
 }
