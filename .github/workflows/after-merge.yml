@@ -19,6 +19,9 @@ on:
       - ".cargo/**"
       - "tests/real-ssh/**"
       - "tests/object-storage/**"
+      - "scripts/benchmark-s3.py"
+      - "scripts/setup.lock"
+      - "scripts/setup.sh"
       - "scripts/test-real-ssh.py"
       - "scripts/test-s3.py"
       - "scripts/tooling.py"
@@ -28,8 +31,9 @@ on:
 permissions:
   contents: read
 
-# One run at a time. While one runs, only the newest merge waits: it replaces
-# an earlier one that has not started, whose changes it includes.
+# One run at a time. While one runs, only the last to arrive waits, and it
+# replaces any other that has not started. That is the newest merge, unless
+# someone reruns an older run.
 concurrency:
   group: after-merge
   cancel-in-progress: false

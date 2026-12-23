@@ -202,7 +202,7 @@ The experimental streaming path also runs over TCP and SSH, with push, pull,
 source/destination coordination and a local relay. Each streaming copy has a
 25-second deadline and is compared byte for byte, including a signed receiver.
 
-This suite is outside `cargo test` and post-merge CI. Use the
+This suite is outside `cargo test`. Use the
 [verification guidance](../../AGENTS.md#verification) to decide when a change
 needs the full suite or focused tests, and run it before cutting a release.
 For release preparation, use
