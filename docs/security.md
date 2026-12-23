@@ -136,7 +136,9 @@ producers in directories untrusted users cannot modify.
 ## Network security
 
 Remote copies encrypt and authenticate file data, over SSH and over syq's
-direct TCP connections. `--no-tcp-encryption` turns this off for TCP, so
+direct TCP and UDP connections. Both ends get new keys over SSH for each copy.
+Over UDP, syq answers no packet that wasn't encrypted with those keys.
+`--no-tcp-encryption` turns encryption off for TCP, and keeps data off UDP, so
 anyone on the network can read or alter the traffic, including its
 authentication token. Use it only on a network you trust. A restricted
 receiver accepts unencrypted TCP only when the signed command passes
@@ -144,9 +146,9 @@ receiver accepts unencrypted TCP only when the signed command passes
 writes, within what the command allows. Copies to and from your laptop through
 a receiving connection always encrypt their data. When the command you signed
 or approved passes `--no-tcp`, neither a restricted receiver nor your laptop
-sets up TCP for the copy.
+sets up TCP for the copy. Neither of them ever uses UDP.
 
-For TCP, a server lists addresses to connect to, and syq also tries the
+For TCP and UDP, a server lists addresses to connect to, and syq also tries the
 server's SSH address. Syq doesn't look up names a server lists, and doesn't
 connect to loopback, link-local, or multicast addresses it lists, except
 loopback when the server's SSH address is your own machine.

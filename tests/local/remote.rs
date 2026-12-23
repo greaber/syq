@@ -4076,6 +4076,47 @@ fn tcp_congestion_override_is_applied_on_both_socket_ends_and_reported() {
     );
 }
 
+/// A new directory would make the same command fail again. A few small files
+/// go to the engine then, which tries the setting.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_setting_creates_no_destination_directory() {
+    for (source, placement) in [
+        (&["--srcs-in", "src"][..], "--into-new"),
+        (&["--srcs-in", "src"], "--into"),
+        (&["src/file"], "--into"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        let source = source.iter().map(|word| match word.strip_prefix("src") {
+            Some(_) => t.s(word),
+            None => word.to_string(),
+        });
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .arg("cp")
+            .args(source)
+            .args(["--to", "fake", placement, &t.s("dst"), "--no-progress"])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(["--tcp-congestion", "syq_missing_cc"])
+            .arg("--rsh")
+            .arg(fake_rsh(&t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("could not apply --tcp-congestion"),
+            "{stderr}"
+        );
+        assert!(!t.path("dst").exists());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rejected_tcp_congestion_override_is_fatal_instead_of_falling_back() {
@@ -7105,34 +7146,160 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
     }
 }
 
-/// A directory the copy created stays its destination when another takes its
-/// name.
+/// A small copy that its source stops goes on in the ordinary engine, which
+/// must not follow the directory's name to another one, whether the offer
+/// created the directory or found it.
 #[cfg(debug_assertions)]
 #[test]
-fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
-    let t = Tmp::new();
-    let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
-    for name in &names {
-        write(&t.path(&format!("src/{name}")), name.as_bytes());
+fn a_copy_that_leaves_the_shortcut_stays_in_its_directory() {
+    for placement in ["--into", "--as"] {
+        for (missing, replaced) in [
+            (true, "moved"),
+            (false, "moved"),
+            (true, "deleted"),
+            (false, "deleted"),
+            (true, ""),
+            (false, ""),
+        ] {
+            let t = Tmp::new();
+            // Too much to go with the offer, so the source is read after it.
+            write(&t.path("src/file"), &prng(40 << 10, 1));
+            if !missing {
+                fs::create_dir(t.path("dst")).unwrap();
+            }
+            let target = if placement == "--as" {
+                t.path("dst/file")
+            } else {
+                t.path("dst")
+            };
+            let (ready, continuation) = (t.path("ready"), t.path("continue"));
+            let mut child = named_file_push_with(&t, &["file".into()], &[placement], &target)
+                .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
+                .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &continuation)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &ready, "the offer");
+            let changed = prng(50 << 10, 2);
+            write(&t.path("src/file"), &changed);
+            match replaced {
+                "moved" => fs::rename(t.path("dst"), t.path("moved")).unwrap(),
+                "deleted" => fs::remove_dir(t.path("dst")).unwrap(),
+                _ => {}
+            }
+            if !replaced.is_empty() {
+                fs::create_dir(t.path("dst")).unwrap();
+            }
+            release_confinement_barrier(&continuation);
+            let out = child.wait_with_output().unwrap();
+            let case = format!("{placement} {missing} {replaced}: {out:?}");
+            if replaced.is_empty() {
+                assert!(out.status.success(), "{case}");
+                assert_eq!(read(&t.path("dst/file")), changed);
+            } else {
+                assert!(!out.status.success(), "{case}");
+                assert!(
+                    stderr_of(&out).contains("changed while resolving it"),
+                    "{case}"
+                );
+                assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+            }
+        }
     }
-    fs::create_dir(t.path("outside")).unwrap();
+}
+
+/// The directory `--into-new` names is not adopted if another program creates
+/// it after the receiver found it missing.
+#[cfg(debug_assertions)]
+#[test]
+fn an_upload_refuses_a_new_directory_that_appears_before_it_is_created() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
     let (ready, continuation) = (t.path("ready"), t.path("continue"));
-    let mut child = named_file_push(&t, &names)
-        .env("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready)
-        .env("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &continuation)
+    let mut child = named_file_push_with(&t, &["file".into()], &["--into-new"], &t.path("dst"))
+        .env("SYQ_TEST_OPERATOR_DIRECTORY_READY_FILE", &ready)
+        .env("SYQ_TEST_OPERATOR_DIRECTORY_CONTINUE_FILE", &continuation)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .start()
         .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "the new destination");
-    fs::rename(t.path("dst"), t.path("moved")).unwrap();
-    std::os::unix::fs::symlink(t.path("outside"), t.path("dst")).unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the missing destination");
+    write(&t.path("dst/theirs"), b"theirs");
     release_confinement_barrier(&continuation);
-    assert_output_ok(&child.wait_with_output().unwrap());
-    for name in &names {
-        assert_eq!(read(&t.path(&format!("moved/{name}"))), name.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("already exists, but the selected placement requires a new path"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 1);
+}
+
+/// Files that would take too long at a bandwidth cap go to the engine on the
+/// same connection when their directory is missing, since all of them are
+/// needed. Otherwise the receiver first says which are.
+#[cfg(debug_assertions)]
+#[test]
+fn a_capped_offer_leaves_a_missing_directory_to_the_engine() {
+    for missing in [true, false] {
+        let t = Tmp::new();
+        let data = prng(80 << 10, 1);
+        write(&t.path("src/file"), &data);
+        if !missing {
+            fs::create_dir(t.path("dst")).unwrap();
+        }
+        let out = named_file_push(&t, &["file".into()])
+            .args(["--resource-limits", "bandwidth=64K"])
+            .env("SYQ_DEBUG", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let debug = stderr_of(&out);
+        assert_eq!(debug.contains("small copy declined"), missing, "{debug}");
+        assert_eq!(debug.contains("at the bandwidth cap"), !missing, "{debug}");
+        assert_eq!(read(&t.path("dst/file")), data);
     }
-    assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
+}
+
+/// A directory the copy created stays its destination when another takes its
+/// name, whether a small copy's offer created it or the ordinary engine did.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
+    for (engine, barrier) in [
+        (true, "SYQ_TEST_DESTINATION_ANCHOR"),
+        (false, "SYQ_TEST_SMALL_OFFER"),
+    ] {
+        let t = Tmp::new();
+        let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}")), name.as_bytes());
+        }
+        fs::create_dir(t.path("outside")).unwrap();
+        let (ready, continuation) = (t.path("ready"), t.path("continue"));
+        let mut command = named_file_push(&t, &names);
+        if engine {
+            command.env("SYQ_TEST_DISABLE_SMALL_COPY", "1");
+        }
+        let ready_name = if engine { "ED_FILE" } else { "_READY_FILE" };
+        let mut child = command
+            .env(format!("{barrier}{ready_name}"), &ready)
+            .env(format!("{barrier}_CONTINUE_FILE"), &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the new destination");
+        fs::rename(t.path("dst"), t.path("moved")).unwrap();
+        std::os::unix::fs::symlink(t.path("outside"), t.path("dst")).unwrap();
+        release_confinement_barrier(&continuation);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        for name in &names {
+            assert_eq!(read(&t.path(&format!("moved/{name}"))), name.as_bytes());
+        }
+        assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -8181,12 +8348,12 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
             !populated,
             "{destination} {policy:?}: widest lookup {widest}\n{lookups}"
         );
-        // Preflight stats the root once. A missing root is then created and
-        // read once, and held open from then on; an empty one is re-read once
-        // for its metadata; a populated one takes the batch lookup plus leaf
+        // Preflight looks the root up once. It also creates a missing one,
+        // which is held open from then on; an empty one is re-read once for
+        // its metadata; a populated one takes the batch lookup plus leaf
         // stats.
         let expected = match destination {
-            "missing" => 2,
+            "missing" => 1,
             "empty" => 2,
             _ => 3,
         };

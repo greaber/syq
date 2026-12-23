@@ -1,6 +1,7 @@
 //! `syq --server`: serve requests over stdin/stdout, and optionally over
 //! TCP data connections (see `crypto.rs`) when the client asks for them.
 
+use crate::conn::DataSocket;
 use crate::descriptor_broker::DescriptorSessionSlot;
 use crate::fsops::FsOps;
 use crate::proto::*;
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 mod interfaces;
+mod udp;
 use interfaces::{local_addrs, BoundFamilies};
 
 // A client can queue this many small scans without waiting for any
@@ -27,7 +29,7 @@ pub(crate) const REQUEST_QUEUE: usize = 4;
 struct RequestReader {
     rx: Option<std::sync::mpsc::Receiver<io::Result<crate::wire_budget::Budgeted<Request>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    tcp_socket: Option<TcpStream>,
+    data_socket: Option<DataSocket>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     /// Ends the reader's wait for decompression memory once the server is
     /// closing the connection.
@@ -37,7 +39,7 @@ struct RequestReader {
 impl RequestReader {
     fn spawn<R: Read + Send + 'static>(
         reader: FrameReader<R>,
-        tcp_socket: Option<TcpStream>,
+        data_socket: Option<DataSocket>,
         named_socket: Option<std::os::unix::net::UnixStream>,
         disconnected: Arc<std::sync::atomic::AtomicBool>,
         source_control: Option<Arc<crate::restricted::source::SourceAuthority>>,
@@ -45,7 +47,7 @@ impl RequestReader {
     ) -> std::io::Result<Self> {
         Self::spawn_charged(
             reader,
-            tcp_socket,
+            data_socket,
             named_socket,
             disconnected,
             source_control,
@@ -56,7 +58,7 @@ impl RequestReader {
 
     fn spawn_charged<R: Read + Send + 'static>(
         mut reader: FrameReader<R>,
-        tcp_socket: Option<TcpStream>,
+        data_socket: Option<DataSocket>,
         named_socket: Option<std::os::unix::net::UnixStream>,
         disconnected: Arc<std::sync::atomic::AtomicBool>,
         source_control: Option<Arc<crate::restricted::source::SourceAuthority>>,
@@ -69,17 +71,19 @@ impl RequestReader {
         // room stops waiting when the server closes the connection, or when
         // the peer of a TCP or socket connection hangs up.
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let peer: Option<std::os::fd::OwnedFd> = match (&tcp_socket, &named_socket) {
-            (Some(socket), _) => Some(socket.try_clone()?.into()),
-            (None, Some(socket)) => Some(socket.try_clone()?.into()),
-            (None, None) => None,
-        };
+        let peer = data_socket.clone();
+        let named_peer = named_socket
+            .as_ref()
+            .filter(|_| peer.is_none())
+            .map(|socket| socket.try_clone())
+            .transpose()?;
         let closing = closed.clone();
         reader.charge_expansion(crate::wire_budget::ExpansionCharge {
             budget,
             closed: Box::new(move || {
                 closing.load(std::sync::atomic::Ordering::Acquire)
-                    || peer
+                    || peer.as_ref().is_some_and(DataSocket::is_closed)
+                    || named_peer
                         .as_ref()
                         .is_some_and(crate::bwlimit::transport::socket_closed)
             }),
@@ -114,7 +118,7 @@ impl RequestReader {
         Ok(Self {
             rx: Some(rx),
             thread: Some(thread),
-            tcp_socket,
+            data_socket,
             named_socket,
             closed,
         })
@@ -130,9 +134,7 @@ impl RequestReader {
     }
 
     fn tcp_stats(&self) -> Option<TcpSocketStats> {
-        self.tcp_socket
-            .as_ref()
-            .and_then(crate::conn::tcp_socket_stats)
+        self.data_socket.as_ref().and_then(DataSocket::stats)
     }
 
     /// Process one-way limit updates before the next read. Return to the
@@ -170,12 +172,12 @@ impl Drop for RequestReader {
     fn drop(&mut self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
-        let joinable = self.tcp_socket.is_some() || self.named_socket.is_some();
+        let joinable = self.data_socket.is_some() || self.named_socket.is_some();
         if let Some(socket) = &self.named_socket {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
-        if let Some(socket) = &self.tcp_socket {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+        if let Some(socket) = &self.data_socket {
+            socket.shutdown();
         }
         self.rx.take();
         // An ssh server process exits immediately after `serve`; joining its
@@ -277,7 +279,7 @@ struct ServeSession<'a> {
     expect_token: Option<Vec<u8>>,
     /// A TCP connection's id in its listener's replay set.
     connection_id: Option<&'a TcpConnectionId<'a>>,
-    tcp_socket: Option<TcpStream>,
+    data_socket: Option<DataSocket>,
     /// Defense-in-depth sandbox outcome to report once when the peer enables
     /// debug diagnostics in `Hello` without `SYQ_DEBUG` set on the receiver.
     sandbox_status: Option<crate::sandbox::SandboxStatus>,
@@ -300,7 +302,7 @@ impl ServeSession<'_> {
             over_ssh: false,
             expect_token: None,
             connection_id: None,
-            tcp_socket: None,
+            data_socket: None,
             sandbox_status: None,
             capacity: None,
         }
@@ -1058,7 +1060,7 @@ pub(crate) fn run_named_tcp(
         RecordWriter::new(stream.try_clone()?, Some(Cipher::new(key, 0, 2))),
         ServeSession {
             expect_token: Some(Vec::new()),
-            tcp_socket: Some(stream),
+            data_socket: Some(stream.into()),
             handshake_pending: Some(pending),
             named_socket: Some(channel),
             checker: Some(checker.clone()),
@@ -1095,7 +1097,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         over_ssh,
         expect_token,
         connection_id,
-        tcp_socket,
+        data_socket,
         sandbox_status,
         mut capacity,
     } = session;
@@ -1106,7 +1108,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         .cloned();
     // Worker connections handed over from SSH sessions are served as data
     // connections too, but do not arrive over TCP.
-    let over_tcp = tcp_socket.is_some();
+    let direct = match &data_socket {
+        Some(DataSocket::Tcp(_)) => " (tcp)",
+        Some(DataSocket::Udp(_)) => " (udp)",
+        None => "",
+    };
     let mut r = FrameReader::new(r);
     r.set_limit(MAX_HANDSHAKE_FRAME);
     let sending_budget = Arc::new(std::sync::OnceLock::new());
@@ -1233,7 +1239,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         .as_ref()
         // A worker the coordinator's TCP listener paces itself; one a
         // receiving machine dialed (`named_socket`) has no such listener.
-        .filter(|_| is_source_worker && (tcp_socket.is_none() || named_socket.is_some()))
+        .filter(|_| is_source_worker && (data_socket.is_none() || named_socket.is_some()))
     {
         Some(source) => source
             .sending_budget(&descriptor_session)?
@@ -1329,9 +1335,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     }
     // Configure the data phase before acknowledging Hello. The peer may
     // send its final requests and close as soon as it sees HelloOk.
-    if let Some(socket) = &tcp_socket {
-        socket.set_read_timeout(None)?;
-        socket.set_write_timeout(None)?;
+    if let Some(socket) = &data_socket {
+        socket.end_handshake()?;
     }
     if let Some(socket) = &named_socket {
         socket.set_read_timeout(None)?;
@@ -1363,14 +1368,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // while a block is being hashed and written. TCP readers are shut down and
     // joined by the guard on every exit path.
     r.set_limit(MAX_FRAME);
-    let telemetry_socket = tcp_socket.as_ref().and_then(|s| s.try_clone().ok());
+    let telemetry_socket = data_socket.clone();
     let source_control = source_authority
         .as_ref()
         .filter(|_| matches!(role, ConnectionRole::Control))
         .cloned();
     let reader = RequestReader::spawn(
         r,
-        tcp_socket,
+        data_socket,
         named_socket,
         disconnected,
         source_control,
@@ -1679,6 +1684,37 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Err(e) if crate::conn::is_tcp_congestion_error(&e) => {
                         w.write_msg(&Response::TcpCongestionRejected(format!("{e:#}")))?
                     }
+                    Err(e) => w.write_msg(&Response::Err(format!("{e:#}")))?,
+                }
+            }
+            Request::UdpListen {
+                secret,
+                token,
+                port_lo,
+                port_hi,
+                send_rate,
+            } => {
+                let refused = if !allow_tcp || !is_control || checker.is_some() {
+                    Some("UDP data connections are not available on this connection")
+                } else if send_rate == Some(0) {
+                    Some("invalid transport bandwidth configuration")
+                } else {
+                    None
+                };
+                let listening = match refused {
+                    Some(reason) => Err(anyhow::anyhow!(reason)),
+                    None => udp::listen(
+                        &secret,
+                        token,
+                        (port_lo, port_hi),
+                        loopback_only,
+                        debug,
+                        send_rate,
+                        descriptor_session.clone(),
+                    ),
+                };
+                match listening {
+                    Ok(port) => w.write_msg(&Response::UdpListening { port })?,
                     Err(e) => w.write_msg(&Response::Err(format!("{e:#}")))?,
                 }
             }
@@ -2087,11 +2123,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         }
     }
     if debug {
-        crate::output::diagnostic!(
-            "syq server{}: {blocks} blocks, {} MiB",
-            if over_tcp { " (tcp)" } else { "" },
-            bytes >> 20,
-        );
+        crate::output::diagnostic!("syq server{}: {blocks} blocks, {} MiB", direct, bytes >> 20,);
     }
     Ok(())
 }
@@ -2439,7 +2471,7 @@ fn serve_tcp(
         ServeSession {
             expect_token: Some(token),
             connection_id: Some(&connection_id),
-            tcp_socket: Some(stream.try_clone()?),
+            data_socket: Some(stream.try_clone()?.into()),
             handshake_pending: Some(handshake_pending),
             allow_tcp: true,
             checker,
@@ -2531,7 +2563,7 @@ struct ObservedWriter<W: Write> {
     actor: Arc<crate::transfer_observations::Actor>,
     last: std::time::Instant,
     enabled: bool,
-    socket: Option<std::net::TcpStream>,
+    socket: Option<DataSocket>,
     source_authority: Option<Arc<crate::restricted::source::SourceAuthority>>,
     /// A restricted receiver's results go out ahead of any response.
     destination_results: Option<Arc<crate::restricted::RestrictedAuthority>>,
@@ -2707,7 +2739,7 @@ impl<W: Write> ObservedWriter<W> {
             self.last = std::time::Instant::now();
             self.inner
                 .write_msg(&Response::TransportStats(Box::new(TransportStatsReply {
-                    tcp: self.socket.as_ref().and_then(crate::conn::tcp_socket_stats),
+                    tcp: self.socket.as_ref().and_then(DataSocket::stats),
                     observation: Some(self.registry.snapshot()),
                     solicited: false,
                 })))?;

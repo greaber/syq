@@ -642,6 +642,8 @@ fn small_copy_repair(flags: u8, stat: &RootMetadata, meta: &Meta) -> u8 {
 struct PreparedSmallCopy {
     request: SmallCopyRequest,
     anchor: DirectoryAnchor,
+    /// Whether the offer created the directory.
+    created: bool,
     root: Arc<Root>,
     destinations: Vec<Option<RootMetadata>>,
     permitted: Vec<bool>,
@@ -1292,9 +1294,10 @@ impl FsOps {
     fn prepare_destination(
         &mut self,
         root: &PathBytes,
-        directory: &PathBytes,
+        within: &DestinationDirectory,
         symlink_policy: OperatorSymlinkPolicy,
         require_search: bool,
+        create: Option<NewDestinationDirectory>,
     ) -> Result<PreparedDestination> {
         // Later requests name paths beneath the destination, not the
         // operator's path that this looks up.
@@ -1305,19 +1308,73 @@ impl FsOps {
             .prune_lookup(std::slice::from_ref(root))?
             .pop()
             .flatten();
-        let selected = self
+        let kind = entry.as_ref().map(|entry| entry.kind);
+        let (directory, is_root) = match within {
+            DestinationDirectory::Root => (root, true),
+            DestinationDirectory::Parent(parent) => (parent, false),
+            // Where a symlink leads is for the sender to look at.
+            DestinationDirectory::ByType { .. } if kind == Some(Kind::Symlink) => {
+                self.operator_selection = None;
+                return Ok(PreparedDestination {
+                    entry,
+                    selected: None,
+                });
+            }
+            DestinationDirectory::ByType {
+                parent,
+                create_root,
+            } => match kind {
+                Some(kind) if kind != Kind::Dir => (parent, false),
+                None if !create_root => (parent, false),
+                _ => (root, true),
+            },
+        };
+        let mut selected = self
             .select_destination(
                 entry.as_ref(),
-                root == directory,
+                is_root,
                 directory,
                 symlink_policy,
                 require_search,
             )
             .unwrap_or(None);
-        if selected.is_none() {
-            self.operator_selection = None;
+        match (&mut selected, create) {
+            (Some(selected), Some(create)) if selected.selection.is_none() => {
+                let created = self.create_destination(create, directory);
+                selected.created = Some(created.map_err(|error| {
+                    let mut error = wire_error(&error);
+                    self.annotate_operator_failure(None, &mut error);
+                    error
+                }));
+            }
+            (None, _) => self.operator_selection = None,
+            _ => {}
         }
         Ok(PreparedDestination { entry, selected })
+    }
+
+    /// Create and register the missing directory just selected, and look at
+    /// it.
+    fn create_destination(
+        &mut self,
+        create: NewDestinationDirectory,
+        directory: &PathBytes,
+    ) -> Result<CreatedDestination> {
+        let (anchor, created) =
+            self.create_operator_directory(create.mode, create.require_absent)?;
+        let ticket = self.anchor_destination(None, directory)?;
+        let registered = self.destination_relative(directory)?;
+        let entry = self
+            .prune_lookup(&[registered])?
+            .pop()
+            .flatten()
+            .context("the new destination directory is missing")?;
+        Ok(CreatedDestination {
+            anchor,
+            created,
+            ticket,
+            entry,
+        })
     }
 
     /// The directory a copy to a root found as `entry` writes into, or None
@@ -1353,9 +1410,11 @@ impl FsOps {
             .then(|| self.anchor_destination(identity, directory))
             .transpose()?;
         Ok(Some(SelectedDestination {
+            is_root: root_is_directory,
             selection,
             filesystem,
             ticket,
+            created: None,
         }))
     }
 
@@ -1445,6 +1504,7 @@ impl FsOps {
             })
             .transpose()?;
 
+        let mut created = false;
         let (directory, anchor) = if restricted {
             let relative = self.destination_relative(&request.directory)?;
             let directory = self
@@ -1461,17 +1521,60 @@ impl FsOps {
             };
             (directory, anchor)
         } else {
-            let (selection, anchor) =
-                select_operator_directory(&request.directory, false, request.symlink_policy)?;
-            (
-                selection.directory,
-                anchor.context("destination directory is missing")?,
-            )
+            let (selection, anchor) = select_operator_directory(
+                &request.directory,
+                request.create_directory.is_some(),
+                request.symlink_policy,
+            )?;
+            match (anchor, request.create_directory) {
+                (Some(anchor), _) => (selection.directory, anchor),
+                (None, None) => bail!("destination directory is missing"),
+                (None, Some(mode)) => {
+                    self.operator_selection = Some(selection);
+                    let result = self.create_operator_directory(mode, false);
+                    let selection = self.operator_selection.take();
+                    let (anchor, new) = result?;
+                    created = new;
+                    (
+                        selection.context("no directory was created")?.directory,
+                        anchor,
+                    )
+                }
+            }
         };
+        let offered = self.offer_in_directory(
+            request,
+            condition.as_ref(),
+            &names,
+            directory,
+            (anchor.clone(), created),
+        );
+        match offered {
+            // A plain error would not tell the sender that the directory is
+            // there now.
+            Err(error) if created => Ok(Response::SmallFilesCopied(SmallCopyResponse {
+                anchor,
+                created,
+                outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
+            })),
+            offered => offered,
+        }
+    }
+
+    /// `prepare_small_files` once its directory is open.
+    fn offer_in_directory(
+        &mut self,
+        request: &SmallCopyRequest,
+        condition: Option<&crate::expression::Expression>,
+        names: &[&[u8]],
+        directory: File,
+        (anchor, created): (DirectoryAnchor, bool),
+    ) -> Result<Response> {
+        let restricted = self.restricted_destination();
         // Inspect through the retained directory before installing state,
         // so unsupported type replacements can use the general engine.
         let mut destinations = Vec::with_capacity(names.len());
-        for name in &names {
+        for name in names {
             match crate::rooted::metadata_at(directory.as_raw_fd(), &CString::new(*name)?) {
                 Ok(stat) if stat.is_file() => {
                     destinations.push(Some(stat));
@@ -1479,6 +1582,7 @@ impl FsOps {
                 Ok(_) => {
                     return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                         anchor,
+                        created,
                         outcome: SmallCopyOutcome::UnsupportedTarget,
                     }))
                 }
@@ -1499,9 +1603,9 @@ impl FsOps {
             .files
             .iter()
             .zip(&destinations)
-            .zip(&names)
+            .zip(names)
             .map(|((file, stat), name)| -> Result<bool> {
-                let Some(expression) = &condition else {
+                let Some(expression) = condition else {
                     return Ok(true);
                 };
                 let (source, source_path) = file
@@ -1547,6 +1651,7 @@ impl FsOps {
         {
             return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                 anchor,
+                created,
                 outcome: SmallCopyOutcome::UnsupportedTarget,
             }));
         }
@@ -1562,6 +1667,7 @@ impl FsOps {
         }) {
             return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                 anchor,
+                created,
                 outcome: SmallCopyOutcome::NeedsBlockReuse,
             }));
         }
@@ -1570,13 +1676,19 @@ impl FsOps {
             let directory = self.descriptor_session.acquire(&ticket)?;
             self.install_destination(directory, &request.request_prefix)?;
         }
-        let offered =
-            self.answer_small_offer(request, anchor.clone(), destinations, permitted, unchanged);
+        let offered = self.answer_small_offer(
+            request,
+            (anchor.clone(), created),
+            destinations,
+            permitted,
+            unchanged,
+        );
         match offered {
             // The session now holds the destination, which a plain error
             // would not tell the sender. A restricted one is as it was.
             Err(error) if !restricted => Ok(Response::SmallFilesCopied(SmallCopyResponse {
                 anchor,
+                created,
                 outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
             })),
             offered => offered,
@@ -1588,7 +1700,7 @@ impl FsOps {
     fn answer_small_offer(
         &mut self,
         request: &SmallCopyRequest,
-        anchor: DirectoryAnchor,
+        (anchor, created): (DirectoryAnchor, bool),
         destinations: Vec<Option<RootMetadata>>,
         permitted: Vec<bool>,
         mut unchanged: Vec<bool>,
@@ -1651,6 +1763,7 @@ impl FsOps {
         self.prepared_small_copy = Some(PreparedSmallCopy {
             request: offer,
             anchor,
+            created,
             root: self.destination_root.as_ref().unwrap().clone(),
             destinations,
             permitted,
@@ -1661,7 +1774,12 @@ impl FsOps {
             // An all-rejected/quick-checked batch completes in this first turn.
             self.copy_small_files(&[])
         } else if request.payloads.is_empty() {
-            Ok(Response::SmallFilesPrepared(needed))
+            let anchor = self.prepared_small_copy.as_ref().unwrap().anchor.clone();
+            Ok(Response::SmallFilesPrepared {
+                needed,
+                anchor,
+                created,
+            })
         } else {
             let payloads: Vec<_> = request
                 .payloads
@@ -1677,6 +1795,7 @@ impl FsOps {
         let PreparedSmallCopy {
             request,
             anchor,
+            created,
             root,
             destinations,
             permitted,
@@ -1786,6 +1905,7 @@ impl FsOps {
                 Err(error) => {
                     return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                         anchor,
+                        created,
                         outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
                     }))
                 }
@@ -1800,6 +1920,7 @@ impl FsOps {
         {
             return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                 anchor,
+                created,
                 outcome: SmallCopyOutcome::StagingFailed(wire_error(&anyhow::anyhow!(
                     "destination contents differ (--if-exists=error-if-different)"
                 ))),
@@ -1831,6 +1952,7 @@ impl FsOps {
                 Err(error) => {
                     return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                         anchor,
+                        created,
                         outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
                     }));
                 }
@@ -1979,6 +2101,7 @@ impl FsOps {
                 .collect();
         Ok(Response::SmallFilesCopied(SmallCopyResponse {
             anchor,
+            created,
             outcome: SmallCopyOutcome::Published(results),
         }))
     }
@@ -2800,6 +2923,7 @@ impl FsOps {
             | Request::ConfigureTransferHashing(_)
             | Request::Hello { .. }
             | Request::TcpListen { .. }
+            | Request::UdpListen { .. }
             | Request::ListDir { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)

@@ -27,7 +27,7 @@ syq cp data --to server --into backup --resource-limits bandwidth=10M
 This limits the copy to 10 MiB/s across all workers. With `syq rsync`, you
 can use `--bwlimit 10M` instead. What counts toward the limit depends on the route.
 
-- SSH and TCP copies count compressed bytes, so compressible files can copy
+- SSH, TCP and UDP copies count compressed bytes, so compressible files can copy
   faster. A relay between two servers applies the rate to each leg separately.
 - Local copies and file descriptor copies count file data before compression.
   On a local copy, a bandwidth limit prevents syq from cloning the
