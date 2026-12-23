@@ -3925,6 +3925,28 @@ fn a_worker_that_waits_enters_once_there_is_room() {
 }
 
 #[test]
+fn a_higher_limit_wakes_a_worker_for_each_directory() {
+    let sched = spread_over(&[("a", 9), ("b", 9), ("c", 9)], true);
+    let _inside: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
+    let waiting = [(); 5].map(|()| {
+        let peer = sched.clone();
+        std::thread::spawn(move || matches!(peer.next(), Item::File(_)))
+    });
+    while sched.inner.lock().unwrap().waiting_workers < 5 {
+        std::thread::yield_now();
+    }
+    assert_eq!(sched.workers_in_directories(), 3);
+    // Now each has room for a second one.
+    sched.note_directory_turns(8, Duration::from_secs(3), Duration::from_secs(1));
+    while sched.workers_in_directories() < 6 {
+        std::thread::yield_now();
+    }
+    sched.abort();
+    let took = waiting.map(|worker| worker.join().unwrap());
+    assert_eq!(took.iter().filter(|&&file| file).count(), 3);
+}
+
+#[test]
 fn a_file_handed_back_leaves_room_in_its_directory() {
     // As by a worker that the tuner parked while it waited for the file.
     let sched = spread_over(&[("a", 3)], true);
