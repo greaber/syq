@@ -367,7 +367,8 @@ impl CachedFile {
     }
 
     /// Count data and explicit zero writes, excluding gaps cleared by allocation.
-    /// `whole_units` is as for `write_range_at`, for a range that starts with one.
+    /// `whole_units` is as for `write_range_at`, for a range that starts with one
+    /// and is not `sparse`.
     pub(crate) fn write_sparse_range_at(
         &self,
         offset: u64,
@@ -377,13 +378,11 @@ impl CachedFile {
         _inplace: bool,
         whole_units: bool,
     ) -> io::Result<u64> {
+        debug_assert!(!(sparse && whole_units));
         offset
             .checked_add(len)
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
-        let grown = whole_units.then(|| crate::proto::whole_unit_extents(len, extents));
-        let sent = extents;
-        let extents = grown.as_deref().unwrap_or(sent);
         // Scan data extents for zero blocks before taking the write gate.
         let planned = if sparse {
             let mut plans = Vec::with_capacity(extents.len());
@@ -425,13 +424,15 @@ impl CachedFile {
             })?
         {
             let mut dirty = 0;
-            for extent in sent {
+            for extent in extents {
                 dirty += extent.data.len() as u64;
                 self.file
                     .write_all_at(&extent.data, offset + u64::from(extent.off))?;
             }
             return Ok(dirty);
         }
+        let grown = whole_units.then(|| crate::proto::whole_unit_extents(len, extents));
+        let extents = grown.as_deref().unwrap_or(extents);
         self.write_request(hole_mode, offset, len, |writer| {
             let mut dirty = 0;
             let mut cursor = 0u64;
@@ -441,7 +442,6 @@ impl CachedFile {
                     dirty += writer.gap(offset + cursor, start - cursor)?;
                 }
                 dirty += match &planned {
-                    Some(plans) if whole_units => writer.write_plan_by_units(&plans[index])?,
                     Some(plans) => writer.write_plan(&plans[index])?,
                     None => {
                         writer.write_data(&extent.data, offset + start)?;
@@ -620,6 +620,9 @@ mod tests {
             ];
             for (shape, extents) in shapes.iter().enumerate() {
                 for (dense_request, whole_units) in [(false, false), (false, true), (true, true)] {
+                    if sparse && whole_units && !dense_request {
+                        continue;
+                    }
                     let case =
                         format!("{sparse} {in_place} {len} {shape} {dense_request} {whole_units}");
                     // The first unit stays as it is.

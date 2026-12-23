@@ -354,26 +354,13 @@ enum Updated {
     Absent,
 }
 
-/// Write `data` at `off` over old bytes, which zeros must replace too, with
-/// `whole_units` as for `CachedFile::write_range_at`.
-fn write_over(
-    file: &File,
-    data: &[u8],
-    off: u64,
-    sparse: bool,
-    whole_units: bool,
-) -> io::Result<()> {
-    let mut writer = crate::sparse::HoleWrite::Punch.writer(file);
-    if !sparse {
-        return writer.write_data(data, off);
-    }
-    let planned = crate::sparse::plan(file, data, off, true)?;
-    if whole_units {
-        writer.write_plan_by_units(&planned)?;
+/// Write `data` at `off` over old bytes, which zeros must replace too.
+fn write_over(file: &File, data: &[u8], off: u64, sparse: bool) -> io::Result<()> {
+    if sparse {
+        crate::sparse::write_at(file, data, off, true)
     } else {
-        writer.write_plan(&planned)?;
+        file.write_all_at(data, off)
     }
-    Ok(())
 }
 
 /// Write each run of a patch's new blocks into `file` at its offset, over
@@ -384,7 +371,6 @@ fn write_new_blocks(
     file: &File,
     patch: &SmallPatch,
     sparse: bool,
-    whole_units: bool,
     padding: usize,
     label: &Path,
     mut each: impl FnMut(u64, usize) -> Result<()>,
@@ -411,7 +397,7 @@ fn write_new_blocks(
             0
         };
         write_padded(bytes, off, padding, |bytes, off| {
-            write_over(file, bytes, off, sparse, whole_units)
+            write_over(file, bytes, off, sparse)
         })
         .with_context(|| format!("write {} @{off}", label.display()))?;
         each(off, len)?;
@@ -1486,7 +1472,6 @@ impl FsOps {
             file,
             patch,
             self.sparse,
-            self.writes_units_at_once(),
             padding,
             &target.label,
             |_off, _len| {
@@ -1679,15 +1664,7 @@ impl FsOps {
             self.operation
                 .span(crate::transfer_observations::Stage::DestinationWrite)
         });
-        let taken = write_new_blocks(
-            file,
-            patch,
-            self.sparse,
-            self.writes_units_at_once(),
-            0,
-            &stage.label,
-            |_, _| Ok(()),
-        )?;
+        let taken = write_new_blocks(file, patch, self.sparse, 0, &stage.label, |_, _| Ok(()))?;
         match (&writing, unobserved) {
             (Some(writing), _) => writing.bytes(taken),
             (None, Some(bytes)) => {

@@ -27,8 +27,9 @@ copy to a place where it finds nothing to compare with:
 
 | Destination | Safe if |
 |---|---|
-| `--into-new DIR`, `--as-new PATH` | Always. Syq stops if it exists |
-| `--as PATH` | Nothing exists at `PATH`. Other files beside it don't matter |
+| `--into-new DIR` | Always. Syq stops if `DIR` exists |
+| `--as-new PATH` | Always, unless an interrupted copy left a part of the same file beside it. Syq stops if `PATH` exists |
+| `--as PATH` | The same, and nothing exists at `PATH`. Other files beside it don't matter |
 | `--into DIR`, `--into-existing DIR` | `DIR` has nothing with the names you copy |
 
 ```sh
@@ -50,13 +51,13 @@ Three things can undo that:
 To avoid sending what you already have, the machine the files come from can
 receive hashes of the existing files. A hash is not the contents, but it lets the
 server check guesses: whether you have a file it knows, or which password is in a
-small settings file, by trying many. This also happens in dry runs and with
-`--if-exists=keep`.
+small settings file, by trying many.
 
 When the server runs the copy itself, as in a signed copy between servers or one
 it sends to your laptop, it chooses what to ask for. It can then also list
 everything in the directory that `--into` names, with sizes, times, and other
-metadata, and see how much space is free. If someone has broken into it, they may
+metadata, and see how much space is free. That goes for dry runs and
+`--if-exists=keep` too. If someone has broken into it, they may
 manage to read existing files. Syq makes that hard: it hashes blocks of 64 KiB or
 more, or what is left at the end of a file, and tries to keep the server from
 mixing its own bytes into a block of yours to find out the rest. Copies with `--sparse` do

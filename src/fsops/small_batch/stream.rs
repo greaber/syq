@@ -492,13 +492,7 @@ impl FsOps {
                 .as_ref()
                 .context("streamed patch has no stage")?;
             if stream.seeded {
-                write_over(
-                    &stage.file,
-                    bytes,
-                    off,
-                    self.sparse,
-                    self.writes_units_at_once(),
-                )
+                write_over(&stage.file, bytes, off, self.sparse)
             } else {
                 stream.prefix.write(&stage.file, bytes, off, self.sparse)
             }
