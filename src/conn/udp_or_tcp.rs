@@ -111,6 +111,8 @@ pub(super) struct Outcome {
     pub(super) faster: Kind,
     pub(super) over_udp: f64,
     pub(super) over_tcp: f64,
+    /// The copy has told that it changes to TCP.
+    pub(super) told: bool,
 }
 
 /// The data connections of a copy that uses UDP.
@@ -144,6 +146,8 @@ struct Trial {
     all: bool,
     /// How many connections could not be opened.
     failed: u32,
+    /// The copy has told that it changes to TCP.
+    told: bool,
     /// Those that were told to. They go on with TCP when they have to replace
     /// their connection for another reason, as when they copy between two
     /// servers and the other one wants to try TCP as well.
@@ -285,14 +289,15 @@ impl Comparison {
         self.trial(tries).unwrap_or(false)
     }
 
-    /// A connection that was to try TCP could not be opened. Returns whether this
-    /// was one too many, so that the copy uses UDP.
-    pub(super) fn tcp_failed(&self) -> bool {
+    /// A connection that was to try TCP could not be opened. If this was one too
+    /// many, the copy uses UDP. Returns whether it has told otherwise then.
+    pub(super) fn tcp_failed(&self) -> Option<bool> {
         let failed = self.trial(|trial| {
             trial.failed += 1;
             trial.failed
         });
-        failed.is_some_and(|failed| failed >= FAILURES) && self.settle(Kind::Udp)
+        let too_many = failed.is_some_and(|failed| failed >= FAILURES);
+        too_many.then(|| self.settle(Kind::Udp))?
     }
 
     /// How much this one has carried if it tries TCP, and so may have to be
@@ -394,14 +399,13 @@ impl Comparison {
                 faster,
                 over_udp,
                 over_tcp: tcp.speed(),
+                told: false,
             };
-            let is_faster = tcp.speed() > FASTER * over_udp || decided.is_some();
+            let is_faster = |bytes| tcp.a_second(bytes) > FASTER * over_udp || decided.is_some();
+            // The speed of new connections may not last.
+            let lasts = all && is_faster(tcp.lasting);
             if tcp.unknown || clock.now() >= end {
-                break outcome(if all && is_faster {
-                    Kind::Tcp
-                } else {
-                    Kind::Udp
-                });
+                break outcome(if lasts { Kind::Tcp } else { Kind::Udp });
             }
             if tcp.bytes < WORK {
                 // Everything may stall for a while.
@@ -426,13 +430,13 @@ impl Comparison {
                 all = true;
                 self.trial(|trial| trial.all = true)?;
             }
-            if is_faster {
+            if is_faster(tcp.bytes) {
                 slower = 0;
                 if let Some(tell) = tell.take() {
+                    self.trial(|trial| trial.told = true)?;
                     tell(&outcome(Kind::Tcp));
                 }
-                // The speed of new connections may not last.
-                if tcp.a_second(tcp.lasting) > FASTER * over_udp || decided.is_some() {
+                if is_faster(tcp.lasting) {
                     break outcome(Kind::Tcp);
                 }
             } else if lasted && do_all {
@@ -442,7 +446,8 @@ impl Comparison {
                 }
             }
         };
-        self.settle(outcome.faster).then_some(outcome)
+        let told = self.settle(outcome.faster)?;
+        Some(Outcome { told, ..outcome })
     }
 
     /// Wait until a worker tries TCP. Returns what others have done over it
@@ -545,14 +550,15 @@ impl Comparison {
         }
     }
 
-    /// Use only this kind from now on, if the trial is not over.
-    fn settle(&self, faster: Kind) -> bool {
+    /// Use only this kind from now on. Returns whether the copy has told that it
+    /// changes to TCP, or `None` if the trial was over already.
+    fn settle(&self, faster: Kind) -> Option<bool> {
         let stage = &mut self.0.lock().unwrap().stage;
-        let trying = matches!(stage, Stage::Trying(_));
-        if trying {
-            *stage = Stage::Settled(faster);
-        }
-        trying
+        let Stage::Trying(Trial { told, .. }) = *stage else {
+            return None;
+        };
+        *stage = Stage::Settled(faster);
+        Some(told)
     }
 }
 
@@ -647,8 +653,10 @@ mod tests {
         tuning: Vec<(Duration, Tuning)>,
         /// When nothing was left to do.
         done: Option<Duration>,
-        /// How often it said that it changes to TCP.
+        /// How often it told that it changes to TCP, and that it does not after
+        /// all because connections fail.
         told: usize,
+        told_back: usize,
     }
 
     impl<'a> Copy<'a> {
@@ -673,6 +681,7 @@ mod tests {
                 tuning: Vec::new(),
                 done: None,
                 told: 0,
+                told_back: 0,
             };
             for number in 0..workers {
                 let worker = copy.open(number, false);
@@ -686,7 +695,8 @@ mod tests {
             self.tcp_tried += usize::from(turn);
             let fails = self.tcp_tried > self.tcp_opens || self.tcp_fails == Some(self.tcp_tried);
             if turn && fails {
-                self.comparison.tcp_failed();
+                let told = self.comparison.tcp_failed() == Some(true);
+                self.told_back += usize::from(told);
                 turn = false;
             }
             let tcp = turn || self.comparison.is_udp_ruled_out();
@@ -1181,6 +1191,38 @@ mod tests {
                     "{workers} {joined:?} {outcome:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_told_of_tcp_tells_of_going_back() {
+        let limits = Limits::new(10.0, NONE, 4.0, NONE);
+        for opens in 2..16 {
+            let comparison = Comparison::default();
+            let mut copy = Copy::new(&comparison, limits, 16, &[ENDLESS; 100]);
+            copy.tcp_opens = opens;
+            copy.wait(Duration::from_secs(1));
+            assert!(compare(&comparison, &mut copy).is_none(), "{opens}");
+            assert_eq!(copy.told, copy.told_back, "{opens}");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_ran_out_of_time_does_not_settle_for_tcp_that_is_new() {
+        let mut limits = Limits::new(1.0, NONE, 0.03, NONE);
+        limits.at_first = 6.0;
+        for tenths in 5980..6040 {
+            let comparison = Comparison::default();
+            let mut copy = Copy::new(&comparison, limits, 16, &[ENDLESS; 100]);
+            copy.round_trip = Duration::from_millis(150);
+            copy.wait(Duration::from_secs(1));
+            // They finish something large just before that, two of them earlier.
+            for (number, worker) in copy.workers.iter_mut().enumerate() {
+                let earlier = if number < FIRST { 35 } else { 0 };
+                worker.finishes = Duration::from_millis(100 * (tenths - earlier));
+            }
+            let outcome = compare(&comparison, &mut copy).unwrap();
+            assert_eq!(outcome.faster, Kind::Udp, "{tenths} {outcome:?}");
         }
     }
 

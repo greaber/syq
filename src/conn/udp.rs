@@ -8,7 +8,6 @@
 
 use super::udp_or_tcp::{this_worker, Comparison, Connection, Kind, Outcome, Times};
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use syq_proto::udp;
@@ -82,8 +81,6 @@ pub(crate) struct UdpRoute {
     choice: Mutex<Choice>,
     /// Whether TCP is faster, or UDP fails.
     comparison: Comparison,
-    /// The copy said that it changes to TCP.
-    changed: AtomicBool,
     /// Why data goes over TCP after all, until that was said.
     unsaid: Mutex<Option<Trouble>>,
     /// The congestion control of what the server sends over TCP, if known.
@@ -125,7 +122,6 @@ impl UdpRoute {
             addresses,
             choice: Mutex::new(Choice::Open(probes)),
             comparison: Comparison::default(),
-            changed: AtomicBool::new(false),
             unsaid: Mutex::new(None),
             remote_congestion_control: None,
         };
@@ -194,7 +190,6 @@ impl UdpRoute {
             [found.over_udp, found.over_tcp].map(|speed| crate::progress::human(speed as u64))
         };
         let tell = |found: &Outcome| {
-            self.changed.store(true, Ordering::Relaxed);
             let [udp, tcp] = speeds(found);
             let option = self.listener.no_udp_option;
             if tells {
@@ -208,7 +203,7 @@ impl UdpRoute {
             return;
         };
         let [udp, tcp] = speeds(&found);
-        if self.changed.load(Ordering::Relaxed) && tells {
+        if found.told && tells {
             crate::output::diagnostic!(
                 "syq: {label}: TCP is down to {tcp}/s; sending file data over UDP again"
             );
@@ -557,10 +552,10 @@ impl RemoteSpec {
             Ok(conn) => Ok(Some(conn)),
             Err(error) if fails_either_way(info, &error) => Err(error),
             Err(error) => {
-                let ended = info.udp.as_ref().filter(|udp| udp.comparison.tcp_failed());
-                let changed = ended.filter(|udp| udp.changed.load(Ordering::Relaxed));
+                let udp = info.udp.as_ref();
+                let told = udp.filter(|udp| udp.comparison.tcp_failed() == Some(true));
                 let (label, debug) = (self.label(), crate::output::debug());
-                if changed.is_some_and(|udp| debug || !udp.listener.quiet) {
+                if told.is_some_and(|udp| debug || !udp.listener.quiet) {
                     crate::output::diagnostic!(
                         "syq: {label}: sending file data over UDP again; a connection over TCP failed ({error:#})"
                     );
