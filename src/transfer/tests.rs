@@ -785,6 +785,27 @@ fn a_move_tells_two_local_filesystems_apart() {
             .collect::<std::collections::HashSet<_>>()
             .into();
         let case = format!("{moving} {same_host} {local:?}");
+        // The copy can have replaced a link of a symlink in between.
+        let link = |entry: &Entry, target: &str| Entry {
+            kind: Kind::Symlink,
+            link: Some(target.into()),
+            ..entry.clone()
+        };
+        let relinked = |target| Entry {
+            ctime: source.ctime + 1,
+            nlink: source.nlink + 1,
+            ..link(&elsewhere, target)
+        };
+        if moving {
+            let symlink = link(&source, "a");
+            assert_eq!(
+                opts.is_itself_relinked(&symlink, &relinked("a")),
+                itself,
+                "{case}"
+            );
+            assert!(!opts.is_itself_relinked(&symlink, &relinked("b")), "{case}");
+            assert!(!opts.is_itself_relinked(&source, &relinked("a")), "{case}");
+        }
         assert_eq!(opts.is_itself(&source, &elsewhere), itself, "{case}");
         assert_eq!(
             opts.is_itself(&source, &source),

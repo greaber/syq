@@ -1205,7 +1205,7 @@ impl Planner<'_> {
     ) -> Result<()> {
         let errors = self.applied(response, links.len())?;
         for (&(group, follower), error) in links.iter().zip(errors) {
-            if error.is_none() {
+            if self.opts.moving && error.is_none() {
                 // Its source was just the representative's (`same_source`).
                 let source = group.representative.source_identity();
                 let (path, found) = (follower.src.clone(), follower.destination);
