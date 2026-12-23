@@ -448,9 +448,6 @@ pub(super) fn path_is_inside(path: &[u8], root: &[u8]) -> bool {
     path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/'))
 }
 
-/// The paths of `roots`, sorted by path, that lie inside `root`. They all
-/// begin with `root` and a separator, so they sort together: finding them
-/// costs a binary search rather than a comparison with every root.
 /// `name` in a spelling that is the same for all names that only differ from it
 /// in case. There is none if a file system could take it for yet another name:
 /// with letters composed in another way, as a short name, without its end, or
@@ -463,46 +460,61 @@ fn spelling(name: &[u8]) -> Option<PathBytes> {
 }
 
 /// How many of these sources have nothing in common at the destination, so that
-/// what is done for one cannot change what was found for another: two names can
-/// be one for the file system there, and a directory can be mounted in two
-/// places. Where nothing was looked up, nothing is there. Also tell whether the
-/// next one has a name that an earlier one may have as well.
-fn independent(sources: &[Mapped]) -> (usize, bool) {
+/// what is done for one cannot change what was found for another.
+///
+/// Every entry is in one directory. Two sources can only lead to the same one
+/// if a directory is in both, or in one and the destination `into` itself, as
+/// one can be that is mounted in several places, or if their own names are one
+/// for the file system there. Device and inode tell that of all that exists,
+/// if these `numbers` can be relied on, except that they are the same for the
+/// hard links of a file. The names have to tell it otherwise.
+fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> usize {
     let mut names = std::collections::HashSet::new();
-    let mut found = std::collections::HashMap::new();
-    // Whether one has yet to be created, and whether any name may be its own.
-    let (mut missing, mut unclear) = (false, false);
+    let mut directories = std::collections::HashMap::new();
+    let mut others = std::collections::HashMap::new();
+    let identity = |entry: &Entry| (entry.dev, entry.ino);
+    directories.extend(into.map(|into| (into, usize::MAX)));
+    // Whether one before creates an entry that a later one may look for, and
+    // whether its name may be any other.
+    let (mut creates, mut creates_unclear) = (false, false);
     for (index, source) in sources.iter().enumerate() {
-        if source.dirs.is_empty() && source.others.is_empty() {
+        let leaf = source.named_leaf();
+        if source.dirs.is_empty() && leaf.is_none() {
             continue;
         }
         let name = spelling(&source.name);
-        let unclear_name = name.is_none();
-        if name.is_some_and(|name| !names.insert(name)) {
-            return (index, true);
-        }
-        let dirs = source.dir_stats.as_deref().unwrap_or_default();
-        let leaf = source.named_leaf();
+        let clear = name.is_some();
+        let mut apart = name.map_or(numbers, |name| names.insert(name));
         let leaf_stats = source.other_stats.as_ref().zip(leaf);
         let leaf_found = leaf_stats.and_then(|(stats, leaf)| stats.get(&leaf.dst)?.as_ref());
-        // A file that has several names is found by each of them.
-        let single = leaf_found.filter(|entry| entry.nlink < 2);
-        let shared = dirs.iter().flatten().chain(single).any(|entry| {
-            let first = *found.entry((entry.dev, entry.ino)).or_insert(index);
-            first != index
-        });
-        // Files are created only once all of this is done.
-        let exists = leaf_found.is_some() || dirs.first().is_some_and(Option::is_some);
-        let creates = !exists && leaf.is_none_or(|leaf| leaf.e.kind != Kind::File);
-        if shared || creates && missing && (unclear || unclear_name) {
-            return (index, false);
+        let dirs = source.dir_stats.as_deref().unwrap_or_default();
+        let itself = leaf_found.or_else(|| dirs.first()?.as_ref());
+        let is_directory = |entry: &&Entry| entry.kind == Kind::Dir;
+        for found in dirs.iter().flatten().chain(leaf_found).filter(is_directory) {
+            apart &= *directories.entry(identity(found)).or_insert(index) == index;
+            // What is in one that its owner cannot search does not show.
+            apart &= found.mode & 0o100 != 0;
         }
-        missing |= creates;
-        unclear |= creates && unclear_name;
+        if let Some(found) = itself.filter(|entry| !is_directory(entry)) {
+            let other = others.insert(identity(found), clear);
+            apart &= other.is_none_or(|other_clear| clear && other_clear);
+        }
+        apart &= itself.is_some() || !creates || clear && !creates_unclear;
+        if !apart {
+            return index.max(1);
+        }
+        // Files are only created once all of this is done.
+        if itself.is_none() && leaf.is_none_or(|leaf| leaf.e.kind != Kind::File) {
+            creates = true;
+            creates_unclear |= !clear;
+        }
     }
-    (sources.len(), false)
+    sources.len()
 }
 
+/// The paths of `roots`, sorted by path, that lie inside `root`. They all
+/// begin with `root` and a separator, so they sort together: finding them
+/// costs a binary search rather than a comparison with every root.
 pub(super) fn roots_inside(roots: &[PathBytes], root: &[u8]) -> Vec<PathBytes> {
     let mut prefix = root.to_vec();
     if !prefix.ends_with(b"/") {
@@ -2583,28 +2595,37 @@ impl Planner<'_> {
             }
         }
         before_apply();
+        // Nothing is looked up in a new or empty destination. But where names
+        // only differ in case, a later one may be there by then.
+        let mut names = std::collections::HashSet::new();
+        let mut spellings = buffered.iter().filter(|batch| batch.starts_named_source());
+        if !spellings.all(|batch| spelling(&batch.name).is_none_or(|name| names.insert(name))) {
+            self.destination_children_known_missing = false;
+        }
         let mut buffered = buffered.into_iter();
         let mut most = usize::MAX;
+        let mut into = None;
         while !buffered.as_slice().is_empty() && !self.collision && !self.sched.is_aborted() {
             let left = buffered.as_mut_slice();
             let tried = left.len().min(most);
             let tried = self.joinable(&left[..tried]);
-            let (mut count, mut taken) = (1, false);
-            if self.look_up_together(&mut left[..tried])? {
-                (count, taken) = independent(&left[..tried]);
+            let mut count = 1;
+            if self.look_up_together(&mut left[..tried], &mut into)? {
+                // Rather than remove a source because of a wrong number, go by
+                // the names.
+                let numbers = self.opts.source_removals.is_none()
+                    && self.opts.destination_link_counts_trusted.load(Relaxed);
+                count = independent(&left[..tried], into, numbers);
                 left[count..tried].iter_mut().for_each(Mapped::forget_stats);
             }
             // Those that do not go with these are looked up again. Do not look
             // up all that are left each time.
-            most = count.saturating_mul(2);
+            most = if count < tried { count } else { most }.saturating_mul(2);
             let mut batch = buffered.next().expect("a batch is left");
             for next in buffered.by_ref().take(count - 1) {
                 batch.join(next);
             }
             self.apply_mapped_group(batch, count > 1)?;
-            if taken {
-                self.destination_children_known_missing = false;
-            }
         }
         if !self.collision {
             self.finish_hardlink_planning()?;
@@ -2637,9 +2658,14 @@ impl Planner<'_> {
         together.count().max(1)
     }
 
-    /// Look all of these batches up in one round trip. Return whether it is
-    /// known now what is there for them.
-    fn look_up_together(&mut self, batches: &mut [Mapped]) -> Result<bool> {
+    /// Look all of these batches up in one round trip, and the destination
+    /// `into` which they go once a directory might lead back to it. Return
+    /// whether it is known then what is there for them.
+    fn look_up_together(
+        &mut self,
+        batches: &mut [Mapped],
+        into: &mut Option<(u64, u64)>,
+    ) -> Result<bool> {
         if self.destination_children_known_missing {
             return Ok(true);
         }
@@ -2667,6 +2693,12 @@ impl Planner<'_> {
                 others.extend(leaves);
             }
         }
+        // A plain lookup, as in `inspect_mutation_root`.
+        let mut root = None;
+        if !single && !directories.is_empty() && into.is_none() {
+            let paths = vec![self.dst_root.clone()];
+            root = Some(self.dst.send_pending(Request::PruneLookup { paths })?);
+        }
         let mut asked = None;
         if !directories.is_empty() || !others.is_empty() {
             let strict = self.opts.expressions.update.is_some();
@@ -2677,13 +2709,19 @@ impl Planner<'_> {
             asked = Some(self.dst.send_pending(request)?);
         }
         let named = match named.is_empty() {
-            true => Vec::new(),
-            false => self.stat_many(named)?,
+            true => Ok(Vec::new()),
+            false => self.stat_many(named),
         };
         let mut stats = BatchStats {
             dirs: Vec::new(),
             others: Some(Vec::new()),
         };
+        if let Some(root) = root {
+            let response = self.dst.take_reply(root)?;
+            if let Response::Stats(mut found) = ok(response, "inspect destination root")? {
+                *into = found.pop().flatten().map(|entry| (entry.dev, entry.ino));
+            }
+        }
         if let Some(asked) = asked {
             let response = self.dst.take_reply(asked)?;
             match self.batch_stats(response, directories.len(), others.len())? {
@@ -2693,7 +2731,7 @@ impl Planner<'_> {
         }
         let mut dirs = stats.dirs.into_iter();
         let mut others = stats.others.map(Vec::into_iter);
-        let mut named = named.into_iter();
+        let mut named = named?.into_iter();
         for batch in batches {
             batch.dir_stats = Some(dirs.by_ref().take(batch.dirs.len()).collect());
             let found = match by_itself(batch) {
@@ -8449,19 +8487,34 @@ mod joined_source_tests {
         mapped
     }
 
-    /// How many go together of sources that are called this, where these are
-    /// what is found for each of them: a directory and the one in it, or
-    /// something else.
-    fn joined(sources: &[(&str, Kind)], found: &[&[Option<(u64, u64)>]]) -> (usize, bool) {
+    /// What is found for one entry: its kind, inode, number of links and mode.
+    type Found = Option<(Kind, u64, u64, u32)>;
+    const GONE: [Found; 2] = [None, None];
+    /// The inode of the destination itself.
+    const INTO: u64 = 9;
+
+    fn directory(ino: u64) -> Found {
+        Some((Kind::Dir, ino, 2, 0o755))
+    }
+
+    fn link(ino: u64, links: u64) -> Found {
+        Some((Kind::Symlink, ino, links, 0o777))
+    }
+
+    /// How many go together of sources that are called this. What is found is,
+    /// for a directory, itself and the one in it. Without any of it, nothing is
+    /// there.
+    fn joined(sources: &[(&str, Kind)], found: &[&[Found]], numbers: bool) -> usize {
         let mut mapped: Vec<_> = sources
             .iter()
             .map(|(name, kind)| source(name, *kind))
             .collect();
         for (source, found) in mapped.iter_mut().zip(found) {
             let found = found.iter().map(|found| {
-                found.map(|(ino, nlink)| Entry {
+                found.map(|(kind, ino, nlink, mode)| Entry {
                     nlink,
-                    ..entry(Kind::Dir, ino)
+                    mode,
+                    ..entry(kind, ino)
                 })
             });
             if source.dirs.is_empty() {
@@ -8471,79 +8524,87 @@ mod joined_source_tests {
                 source.dir_stats = Some(found.collect());
             }
         }
-        independent(&mapped)
+        independent(&mapped, Some((1, INTO)), numbers)
     }
+
+    use Kind::{Dir, File, Symlink};
 
     #[test]
     fn sources_that_share_nothing_go_together() {
-        use Kind::{Dir, File, Symlink};
-        let there = |a: u64| [Some((a, 2)), Some((a + 1, 2))];
-        let gone = [None, None];
         // Any names, if each leads to something of its own.
-        let any = [
-            ("a", Dir),
-            ("é", Dir),
-            ("日", Dir),
-            ("x~1", Dir),
-            ("z.", Dir),
-        ];
-        let own: Vec<_> = (0..5).map(|i| there(10 * i)).collect();
+        let any = ["a", "é", "日", "x~1", "z.", "e\u{301}"].map(|name| (name, Dir));
+        let own: Vec<_> = (1..7)
+            .map(|i| [directory(10 * i), directory(10 * i + 1)])
+            .collect();
         let own: Vec<_> = own.iter().map(|found| &found[..]).collect();
-        assert_eq!(joined(&any, &own), (5, false));
-        // So do ordinary names that are not there, and one other.
+        assert_eq!(joined(&any, &own, true), 6);
+        let links = ["é", "è", "a"].map(|name| (name, Symlink));
+        let found: [&[Found]; 3] = [&[link(1, 1)], &[link(2, 5)], &[link(3, 1)]];
+        assert_eq!(joined(&links, &found, true), 3);
+        // Ordinary names, also if they are not there, and links of one file.
         let new = [("a", Dir), ("B (1)", Dir), ("c.d", Symlink), ("f", File)];
-        assert_eq!(joined(&new, &[]), (4, false));
-        assert_eq!(joined(&new, &[&gone, &gone, &[None], &[None]]), (4, false));
-        let one = [("a", Dir), ("é", Dir), ("è", File), ("ê", File), ("b", Dir)];
-        let there = there(1);
+        for numbers in [false, true] {
+            assert_eq!(joined(&new, &[], numbers), 4);
+            let found: [&[Found]; 4] = [&GONE, &GONE, &[None], &[None]];
+            assert_eq!(joined(&new, &found, numbers), 4);
+            let found: [&[Found]; 3] = [&[link(1, 3)], &[link(1, 3)], &[link(1, 3)]];
+            let files = [("a", File), ("b", Symlink), ("c", File)];
+            assert_eq!(joined(&files, &found, numbers), 3);
+        }
+        // One new directory with any name next to others that are there, and
+        // new files with any names, which are created later.
+        let one = [("a", Dir), ("é", Dir), ("b", Dir)];
+        let (a, b) = ([directory(1), None], [directory(2), None]);
+        assert_eq!(joined(&one, &[&a, &GONE, &b], true), 3);
+        let files = ["é", "è", "a", "日"].map(|name| (name, File));
         assert_eq!(
-            joined(
-                &one,
-                &[
-                    &there,
-                    &gone,
-                    &[None],
-                    &[None],
-                    &there.map(|_| Some((9, 2)))
-                ]
-            ),
-            (5, false)
-        );
-        // Files that are one file under several names.
-        let files = [("a", File), ("b", File), ("c", File)];
-        assert_eq!(
-            joined(&files, &[&[Some((1, 3))], &[Some((1, 3))], &[Some((1, 3))]]),
-            (3, false)
+            joined(&files, &[&[None], &[None], &[None], &[None]], true),
+            4
         );
     }
 
     #[test]
     fn sources_that_may_share_something_do_not_go_together() {
-        use Kind::{Dir, File, Symlink};
-        let gone = [None, None];
         // Names that only differ in case, whatever is found.
         for (kind, other) in [(Dir, Dir), (File, File), (File, Symlink), (Dir, File)] {
             let names = [("x", Dir), ("Photo", kind), ("photo", other), ("y", Dir)];
-            assert_eq!(joined(&names, &[]), (2, true));
+            assert_eq!(joined(&names, &[], true), 2);
         }
-        // One directory in two places, the sources themselves or in them.
+        // One directory in two places, the sources themselves or in them, or
+        // the destination itself.
         let two = [("x", Dir), ("a", Dir), ("b", Dir)];
-        let x = [Some((1, 2)), Some((2, 2))];
-        let a = [Some((3, 2)), Some((4, 2))];
+        let x = [directory(1), directory(2)];
+        let a = [directory(3), directory(4)];
         for b in [
-            [Some((3, 2)), None],
-            [Some((5, 2)), Some((4, 2))],
-            [Some((4, 2)), None],
+            [directory(3), None],
+            [directory(5), directory(4)],
+            [directory(4), None],
+            [directory(INTO), None],
+            [directory(5), directory(INTO)],
         ] {
-            assert_eq!(joined(&two, &[&x, &a, &b]), (2, false));
+            assert_eq!(joined(&two, &[&x, &a, &b], true), 2);
+            assert_eq!(joined(&two, &[&x, &a, &b], false), 2);
         }
-        // One file by two names, which only has one.
-        let files = [("é", Symlink), ("e\u{301}", File)];
-        assert_eq!(
-            joined(&files, &[&[Some((1, 1))], &[Some((1, 1))]]),
-            (1, false)
-        );
-        // New directories, if one has a name that may be any other's.
+        let back = [directory(INTO), directory(4)];
+        assert_eq!(joined(&two, &[&back, &x, &GONE], true), 1);
+        // What is in a directory without permission to search it is unknown.
+        let closed = [Some((Dir, 6, 2, 0o655)), None];
+        assert_eq!(joined(&two, &[&x, &closed, &a], true), 1);
+        assert_eq!(joined(&two, &[&closed, &x, &a], true), 1);
+        // One entry by two names, or one file with several.
+        for links in [1, 3] {
+            let found: [&[Found]; 2] = [&[link(1, links)], &[link(1, links)]];
+            for names in [["é", "e\u{301}"], ["a", "é"], ["é", "a"]] {
+                let names = [(names[0], Symlink), (names[1], File)];
+                assert_eq!(joined(&names, &found, true), 1, "{names:?}");
+            }
+        }
+        // Unclear names where numbers do not tell what they lead to.
+        let found: [&[Found]; 2] = [&[link(1, 1)], &[link(2, 1)]];
+        assert_eq!(joined(&[("a", File), ("é", File)], &found, false), 1);
+        assert_eq!(joined(&[("é", File), ("a", File)], &found, false), 1);
+        // Something new that may have the name of something else that is new,
+        // which can be a file too.
         for names in [
             ["é", "a"],
             ["a", "é"],
@@ -8553,13 +8614,13 @@ mod joined_source_tests {
             ["a ", "b"],
             ["a:b", "c"],
         ] {
-            let names = names.map(|name| (name, Dir));
-            assert_eq!(joined(&names, &[]), (1, false), "{names:?}");
-            assert_eq!(joined(&names, &[&gone, &gone]), (1, false), "{names:?}");
-            assert_eq!(
-                joined(&names.map(|(name, _)| (name, Symlink)), &[]),
-                (1, false)
-            );
+            for (kind, other) in [(Dir, Dir), (Symlink, Symlink), (Symlink, File), (Dir, File)] {
+                let names = [(names[0], kind), (names[1], other)];
+                assert_eq!(joined(&names, &[], true), 1, "{names:?}");
+                let gone = |kind| if kind == Dir { &GONE[..] } else { &GONE[..1] };
+                let found = [gone(kind), gone(other)];
+                assert_eq!(joined(&names, &found, true), 1, "{names:?}");
+            }
         }
     }
 }
