@@ -556,9 +556,15 @@ impl Plan {
         // In so short a time the first one alone looks up to three times
         // slower than it is. Where each connection is limited and the link has
         // room for all of them, this was 5 to 14 with 16 connections.
-        let pays = trial.alone * (self.limit as f64 * 0.8).min(2.5);
-        if together < pays.min(SLOW) {
+        let (ratio, most) = (together / trial.alone, self.limit as f64 * 0.8);
+        if together >= SLOW {
+            // They do no harm.
+        } else if ratio < most.min(2.5) {
             self.limit = 1;
+        } else if ratio < most.min(4.5) && self.setup >= LOOK {
+            // Far away, the first one takes long to get up to speed. Three may
+            // be right. If not, more are tried again.
+            self.limit = self.limit.min(3);
         }
         self.trial = None;
     }
