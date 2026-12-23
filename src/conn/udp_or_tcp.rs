@@ -380,7 +380,9 @@ impl Comparison {
         let mut tell = Some(tell);
         let outcome = loop {
             let early = self.wait_for_tcp(clock, times, first, end)?;
-            let speeding_up = if do_all {
+            // Those that all use TCP may still be opening their connections, so
+            // wait again before giving up on it.
+            let speeding_up = if do_all && slower == 0 {
                 Duration::ZERO
             } else {
                 times.speeding_up
@@ -1190,6 +1192,28 @@ mod tests {
                     Kind::Tcp,
                     "{workers} {joined:?} {outcome:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_waits_for_connections_that_all_open_at_once() {
+        // Until then, the two that tried TCP first are slower than all were.
+        let limits = Limits::new(10.0, NONE, 4.0, NONE);
+        for round_trip in [100, 200, 300] {
+            for tenths in 20..80 {
+                let comparison = Comparison::default();
+                let mut copy = Copy::new(&comparison, limits, 16, &[ENDLESS; 100]);
+                copy.round_trip = Duration::from_millis(round_trip);
+                copy.block = Duration::from_millis(100 * tenths);
+                copy.tcp_takes = Duration::from_secs(1);
+                copy.wait(Duration::from_secs(2));
+                // From now on, all finish their blocks at the same time.
+                let now = copy.now;
+                copy.workers.iter_mut().for_each(|one| one.finishes = now);
+                let outcome = compare(&comparison, &mut copy).unwrap();
+                let name = format!("{round_trip} ms, {:?}", copy.block);
+                assert_eq!(outcome.faster, Kind::Tcp, "{name}: {outcome:?}");
             }
         }
     }
