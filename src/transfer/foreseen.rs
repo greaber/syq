@@ -16,9 +16,9 @@ use super::*;
 use syq_rooted::rooted::{RelativePath, Root};
 use syq_rooted::sys::{MODE_DIRECTORY, MODE_REGULAR, MODE_SYMLINK};
 
-/// The most entries and bytes of destination paths that are looked up
-/// together. A new destination has no use for them, and paths that share
-/// their directories compress to a small part of this.
+/// The most entries, within one batch of a scan, and bytes of destination
+/// paths that are looked up together. A new destination has no use for them,
+/// and paths that share their directories compress to a small part of this.
 const ENTRIES: usize = 2048;
 const PATH_BYTES: usize = 64 << 10;
 
@@ -26,6 +26,7 @@ const PATH_BYTES: usize = 64 << 10;
 /// scan reports it. None if there are too many or not all can be listed.
 pub(super) fn list(source: std::fs::File, base: &[u8], links: bool) -> Option<PlannedNames> {
     let root = Root::from_directory(source).ok()?;
+    let most = ENTRIES.min(crate::scan::batch_entries());
     let mut names = PlannedNames::default();
     let mut room = PATH_BYTES.checked_sub(base.len())?;
     names.directories.push(base.to_vec());
@@ -35,7 +36,7 @@ pub(super) fn list(source: std::fs::File, base: &[u8], links: bool) -> Option<Pl
         read += 1;
         let path = target[base.len()..].strip_prefix(b"/").unwrap_or_default();
         let directory = root.open_directory(&RelativePath::new(path).ok()?).ok()?;
-        let left = ENTRIES - names.directories.len() - names.others.len();
+        let left = most.checked_sub(names.directories.len() + names.others.len())?;
         let listing = root.start_listing(&directory, left + 1).ok()?;
         if !listing.is_finished() || listing.count() > left {
             return None;

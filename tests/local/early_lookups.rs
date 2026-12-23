@@ -930,7 +930,7 @@ fn a_small_upload_is_looked_up_as_its_destination_is_prepared() {
         let _ = fs::remove_file(t.path("foreseen"));
         let log = t.s("foreseen");
         let env = [&[("SYQ_TEST_FORESEEN_LOOKUPS", &log[..])], env].concat();
-        let output = copy_with(&t, &rsh, extra, &env);
+        let output = copy_with_batch(&t, &rsh, extra, &env, None);
         assert_output_ok(&output);
         let foreseen = fs::read_to_string(t.path("foreseen")).unwrap_or_default();
         (foreseen.lines().count(), batch_lookups(&t), stdout(&output))
