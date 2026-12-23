@@ -747,8 +747,10 @@ async fn single_deletions_soon_run_side_by_side_but_not_more_than_the_service_ac
         let rounds = started.elapsed().as_millis() as usize / 30;
         let (most, refused) = (service.most.load(Relaxed), service.refused.load(Relaxed));
         if accepts == usize::MAX {
-            // Twelve would do if they all began with 256 at once.
-            assert_eq!((most, refused), (256, 0));
+            // Twelve would do if they all began with 256 at once. A low hard
+            // limit on open files allows fewer.
+            assert!((200..=256).contains(&most), "{most}");
+            assert_eq!(refused, 0);
             assert!(rounds < 24, "{rounds}");
         } else {
             assert!(rounds < 2 * DELETIONS / accepts, "{rounds}");

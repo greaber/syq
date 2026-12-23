@@ -16,7 +16,6 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc,
     },
-    time::Duration,
 };
 
 type Outcome = std::result::Result<u64, Failure>;
@@ -186,6 +185,8 @@ impl Deleter<'_> {
                 return (vec![None; targets.len()], Some(error));
             }
         }
+        // Each request runs in the slot by itself: one that the service refuses
+        // to the end gives the slot up, and the next counts again.
         let mut outcomes = self.batch_once(targets, shared, slot).await;
         // The SDK retries request-level failures. Errors carried inside an HTTP
         // success need their own bounded retries; never resend successful keys.
@@ -218,9 +219,6 @@ impl Deleter<'_> {
                     // Refused after all. The few keys of a retry keep their
                     // failure until they are deleted here.
                     None => {
-                        // If the service refused the one before to the end, that
-                        // gave the slot up.
-                        slot.back_off(Duration::ZERO).await;
                         if let Err(error) = check() {
                             return (outcomes, Some(error));
                         }

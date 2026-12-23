@@ -220,9 +220,10 @@ impl Engine {
     /// open now, including the ones held by preparation.
     ///
     /// If either small batch needs the whole-batch allowance, also reserve room
-    /// for the DELETE connections. Otherwise they fit: deletions open no more
-    /// than a quarter of the free descriptors, which is the share of the
-    /// workers' own connections, and uploads take them over.
+    /// for the DELETE connections. Otherwise as many fit as a quarter of the free
+    /// descriptors, which is the share of the workers' own connections, since
+    /// uploads take them over. Deletions keep to that unless the user fixed the
+    /// number of requests. Reserve room for the rest then.
     ///
     /// Other batches keep the usual check after pruning.
     pub(super) fn workers_before_pruning(
@@ -250,8 +251,15 @@ impl Engine {
         if largest > SMALL_UPLOAD {
             return Ok(None);
         }
-        let fits = workers <= tuning::small_object_capacity(largest)?;
-        let reserve = if fits { 0 } else { deletes };
+        let limit = crate::deletion::Concurrency::s3(&self.args);
+        let reserve = if workers > tuning::small_object_capacity(largest)? {
+            deletes
+        } else if limit.automatic {
+            0
+        } else {
+            let connections = deletes.min(limit.maximum);
+            connections.saturating_sub(tuning::small_object_capacity(1)?)
+        };
         self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve)
             .map(Some)
     }
