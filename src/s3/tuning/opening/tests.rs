@@ -5,7 +5,6 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use futures_util::FutureExt;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
 
 /// The bytes of each file, and what a connection to the usual service costs.
 const SIZE: u64 = 4096;
@@ -191,22 +190,13 @@ async fn fixed(requests: usize, files: usize, service: Service) -> f64 {
 }
 /// Says so if it takes over `most` times as long as with the best fixed number of requests.
 fn lags(files: usize, service: Service, seems: f64, most: f64) -> Option<String> {
-    let took = simulate(open(files, service, seems));
-    // Only a number with which the copy ends sooner than this is that much faster. So no copy
-    // has to go on for longer.
-    let mut best = took / most;
-    let mut better = None;
+    let mut best = f64::INFINITY;
     for requests in [64, 128, 256, 512, 1024, 2048, 4096] {
-        let copy = fixed(requests, files, service);
-        let copy = async { timeout(Duration::from_secs_f64(best), copy).await.ok() };
-        if let Some(seconds) = simulate(copy).filter(|seconds| *seconds < best) {
-            (best, better) = (seconds, Some(requests));
-        }
+        best = best.min(simulate(fixed(requests, files, service)));
     }
-    better.map(|requests| {
-        let times = took / best;
-        format!("{times:.2} times {best:.3} s with {requests}: {files} files, {service:?}")
-    })
+    let took = simulate(open(files, service, seems));
+    let times = took / best;
+    (times > most).then(|| format!("{times:.2} times {best:.3} s: {files} files, {service:?}"))
 }
 
 /// How long the service takes for a file does not vary.

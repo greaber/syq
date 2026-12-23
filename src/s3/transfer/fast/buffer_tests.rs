@@ -1082,11 +1082,11 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
         engine.tuning.observe_control(round);
         let ahead = engine.tuning.ahead();
         ahead.opened(connections, round, Duration::from_micros(750));
+        // What memory and descriptors allow. A process can have fewer of them on macOS.
+        let most = crate::s3::tuning::small_object_capacity(size).unwrap();
+        assert!(most > 80, "{most}");
         let files = std::iter::repeat_n(size, 10_000);
         engine.object_workers(files).unwrap();
-        // What memory and descriptors allow. A process can have fewer of them on macOS.
-        let most = engine.tuning.request_capacity();
-        assert!(most > 80, "{most}");
         async move {
             let first = engine.tuning.request_limit();
             tokio::time::sleep(Duration::from_secs(1)).await;
