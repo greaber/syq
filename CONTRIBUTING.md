@@ -192,8 +192,8 @@ apply on Linux and macOS. Plain `cargo test` does not enforce these timeouts.
 A plain `cargo nextest run` leaves out the S3 integration tests in
 `tests/s3.rs`. After a change that can affect S3, run
 `cargo nextest run --locked --profile s3`, with test names to narrow it down.
-`--profile full` leaves nothing out. GitHub runs the whole suite on Linux after
-merges to `master` that can affect it.
+`--profile full` includes them in a complete run. GitHub runs the whole suite on
+Linux after merges to `master` that can affect it.
 
 Run integration tests for the affected behavior. Use
 [`scripts/test-real-ssh.py`](tests/real-ssh/README.md) for SSH integration and

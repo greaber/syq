@@ -1,8 +1,9 @@
 [profile.default]
 # A plain run leaves out the S3 integration tests (tests/s3.rs). They take
 # about 30% of the suite's CPU time, and most changes cannot affect them. Run
-# them with `--profile s3` after a change that can. `--profile full` leaves
-# nothing out. The workflows on GitHub set it, so they run all they select.
+# them with `--profile s3` after a change that can. `--profile full` includes
+# them in a complete run. The workflows on GitHub set it, so they run all they
+# select.
 default-filter = "not binary(s3)"
 # A stuck test fails independently, including when its destructor hangs.
 # Keep running so one failure does not hide the rest of the suite.

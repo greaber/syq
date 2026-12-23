@@ -37,9 +37,9 @@ including selected ignored tests.
 A plain `cargo nextest run` leaves out the S3 integration tests
 (`tests/s3.rs`), even when `--test s3` or a test's name asks for them. Use
 `cargo nextest run --locked --profile s3 [NAME...]` for these and the unit
-tests of `src/s3`. `--profile full` leaves nothing out. `after-merge-rust.yml`
-runs the whole suite on Linux after merges, so a complete run on a development
-machine is rarely worth its cost.
+tests of `src/s3`. `--profile full` includes them in a complete run.
+`after-merge-rust.yml` does such a run on Linux after merges, so one on a
+development machine is rarely worth its cost.
 
 Prefer exact or narrow filters in the `local` target (`tests/local.rs` holds
 the shared helpers and `tests/local/<topic>.rs` the tests, named

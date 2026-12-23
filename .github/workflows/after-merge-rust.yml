@@ -19,7 +19,6 @@ on:
       - "!tests/real-ssh/**"
       - "!tests/rsync-compat/**"
       - "!tests/tooling/**"
-      - "!tests/wind-tunnel/**"
       - "sdk/python/native-api.json"
       - "Cargo.toml"
       - "Cargo.lock"
