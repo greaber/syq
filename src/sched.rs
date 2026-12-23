@@ -1612,6 +1612,12 @@ impl Sched {
         })
     }
 
+    #[cfg(test)]
+    pub fn workers_in_directories(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        (inner.files.spread.as_ref()).map_or(0, |spread| spread.inside.len())
+    }
+
     /// A request for so many files took so long, without the time it stood in
     /// line, and held their directory for part of that.
     pub fn note_directory_turns(&self, files: usize, busy: Duration, held: Duration) {

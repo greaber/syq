@@ -1020,7 +1020,7 @@ impl Root {
         let (_parents, _) = path.leaf()?;
         Ok(MutationTurn {
             #[cfg(any(target_os = "linux", test))]
-            _turn: directory_gate::turn(self.identity, _parents),
+            _turn: directory_gate::turn(self.identity, _parents, self.on_network_file_system()),
         })
     }
 

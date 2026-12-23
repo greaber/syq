@@ -769,7 +769,7 @@ impl Worker {
                 let _copying = progress.copying_interval();
                 let way = self.way(idx);
                 // Comparing files leaves room for others in their directory.
-                let _directory =
+                let directory =
                     (self.sched.in_directory(idx)).filter(|_| matches!(way, Way::Whole));
                 match way {
                     Way::Snapshot => self.snapshot_batch(idx)?,
@@ -838,7 +838,7 @@ impl Worker {
                             }
                         });
                         self.sched.mark_fast(fast.len() - 1);
-                        let copied = self.copy_claimed(fast, slow, upload);
+                        let copied = self.copy_claimed(fast, slow, upload, directory);
                         self.one_request = false;
                         copied?;
                     }
@@ -924,11 +924,13 @@ impl Worker {
         mut fast: Vec<usize>,
         slow: Vec<usize>,
         upload: Option<crate::sched::Upload>,
+        directory: Option<crate::sched::InDirectory>,
     ) -> Result<()> {
         if !fast.is_empty() {
             let fast_result = self.fast_batch(&mut fast);
-            // A slower neighbour can start its own upload below.
-            drop(upload);
+            // A slower neighbour can start its own upload below, and leaves
+            // room for others in its directory.
+            drop((upload, directory));
             let requeue = fast_result.is_err() && self.transport_dead();
             if requeue && !self.keeps_confirmed() {
                 for &i in &fast {

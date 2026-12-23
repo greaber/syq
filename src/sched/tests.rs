@@ -4042,8 +4042,7 @@ fn a_worker_leaves_files_for_those_that_took_only_a_few() {
         if few {
             sched.directory_batch(next, 20);
             drop(sched.in_directory(next));
-            let inner = sched.inner.lock().unwrap();
-            assert_eq!(inner.files.spread.as_ref().unwrap().inside.len(), 19);
+            assert_eq!(sched.workers_in_directories(), 19);
         }
     }
 }
@@ -4066,15 +4065,11 @@ fn a_file_taken_again_early_leaves_no_worker_behind() {
         sched.requeue(idx);
     }
     let (_, last) = take();
-    let workers = || {
-        let inner = sched.inner.lock().unwrap();
-        inner.files.spread.as_ref().unwrap().workers_in(0)
-    };
     // The earlier ones leave no room and take none with them.
     drop(inside);
-    assert_eq!(workers(), 1);
+    assert_eq!(sched.workers_in_directories(), 1);
     drop(last);
-    assert_eq!(workers(), 0);
+    assert_eq!(sched.workers_in_directories(), 0);
 }
 
 #[test]

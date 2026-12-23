@@ -24,6 +24,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 // capacity.
 const MUTATORS: usize = 2;
 
+// On a network filesystem a change waits for its request with the lock held,
+// and the second contender only fills what the first leaves of the time. While
+// many directories are changed, those requests crowd the storage more than
+// they help, so then only one enters each.
+#[cfg(any(target_os = "linux", test))]
+const FEW_DIRECTORIES: usize = 4;
+
 // Replacing a file frees its inode. On ext4 the throughput of that falls
 // once more than about eight threads replace files at once, whichever
 // directories they work in, with or without the orphan_file feature; btrfs
@@ -69,8 +76,13 @@ impl Gate {
     }
 
     pub fn acquire(self: &Arc<Self>) -> Permit {
+        self.acquire_among(self.limit)
+    }
+
+    /// Wait until fewer than `limit` have a permit.
+    fn acquire_among(self: &Arc<Self>, limit: usize) -> Permit {
         let mut state = self.state.lock().unwrap();
-        while state.active == self.limit {
+        while state.active >= limit {
             state.waiting += 1;
             state = self.available.wait(state).unwrap();
             state.waiting -= 1;
@@ -125,6 +137,17 @@ impl<K: Eq + std::hash::Hash> Registry<K> {
             gates: HashMap::new(),
             sweep_at: 1024,
             limit: MUTATORS,
+        }
+    }
+
+    /// How many may enter one gate, by how many are in use.
+    #[cfg(any(target_os = "linux", test))]
+    fn limit(&self, network: bool) -> usize {
+        let in_use = |gate: &&Weak<Gate>| gate.strong_count() != 0;
+        if network && self.gates.values().filter(in_use).count() > FEW_DIRECTORIES {
+            1
+        } else {
+            self.limit
         }
     }
 
@@ -187,10 +210,10 @@ pub fn apfs_turn(gate: &Arc<Gate>) -> Turn {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn turn(root: RootIdentity, parents: &[u8]) -> Turn {
+pub(super) fn turn(root: RootIdentity, parents: &[u8], network: bool) -> Turn {
     // A nested turn waits for nothing either: waiting for a second directory
     // while holding the first could deadlock two batches.
-    enter(acquire(root, parents))
+    enter(acquire_on(root, parents, network))
 }
 
 fn enter(permit: Permit) -> Turn {
@@ -203,6 +226,11 @@ fn enter(permit: Permit) -> Turn {
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
+    acquire_on(root, parents, false)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn acquire_on(root: RootIdentity, parents: &[u8], network: bool) -> Permit {
     if TURNS.with(Cell::get) != 0 {
         return Permit(None);
     }
@@ -211,15 +239,15 @@ pub(super) fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
         root,
         parents: parents.to_vec(),
     };
-    let gate = REGISTRY
-        .get_or_init(|| Mutex::new(Registry::new()))
-        .lock()
-        .unwrap()
-        .gate(key);
+    let registry = REGISTRY.get_or_init(|| Mutex::new(Registry::new()));
+    let mut registry = registry.lock().unwrap();
+    let gate = registry.gate(key);
+    let limit = registry.limit(network);
+    drop(registry);
     // The caller keeps its root descriptor alive throughout the operation,
     // preventing root inode reuse while a permit or its waiter is live.
     // Never hold the registry lock while waiting or performing filesystem I/O.
-    gate.acquire()
+    gate.acquire_among(limit)
 }
 
 /// Small-file deletion keeps a few syscalls active while other callers park.
@@ -306,17 +334,45 @@ mod tests {
     }
 
     #[test]
+    fn one_worker_enters_each_of_many_directories_on_a_network_filesystem() {
+        let mut registry = Registry::new();
+        let mut directories: Vec<_> = (0..=FEW_DIRECTORIES as u64)
+            .map(|directory| registry.gate(key(directory, b"")).acquire())
+            .collect();
+        assert_eq!([registry.limit(true), registry.limit(false)], [1, MUTATORS]);
+        // Another waits until the first is done, and then enters.
+        let gate = registry.gate(key(0, b""));
+        let (entered, waited) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let permit = gate.acquire_among(1);
+                entered.send(()).unwrap();
+                drop(permit);
+            });
+            while gate.state.lock().unwrap().waiting == 0 {
+                std::thread::yield_now();
+            }
+            assert!(waited.try_recv().is_err());
+            drop(directories.remove(0));
+            waited.recv().unwrap();
+        });
+        drop(gate);
+        // With one directory less they are few.
+        assert_eq!(registry.limit(true), MUTATORS);
+    }
+
+    #[test]
     fn a_turn_covers_its_own_threads_operations_until_it_ends() {
         let root = RootIdentity { dev: 7, ino: 7 };
         let parent = b"burst".to_vec();
         let other = b"elsewhere".to_vec();
-        let held = turn(root, &parent);
+        let held = turn(root, &parent, false);
         // Operations inside the turn, a nested turn, and a panic that unwinds
         // through a nested turn all leave the outer turn in place.
         assert!(acquire(root, &parent).0.is_none());
         assert!(acquire(root, &other).0.is_none());
         assert!(std::panic::catch_unwind(|| {
-            let _nested = turn(root, &other);
+            let _nested = turn(root, &other, false);
             assert!(acquire(root, &other).0.is_none());
             panic!("mutation failed");
         })
