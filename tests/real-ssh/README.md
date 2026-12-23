@@ -25,6 +25,12 @@ Run the suite from any syq checkout:
 scripts/test-real-ssh.py
 ```
 
+The core suite's cases form groups that need nothing from each other. The runner
+gives each group a lab of its own and runs up to six at once, or fewer on a
+small machine; `--jobs` changes that. It prints a group's output when the group
+ends. A failed case ends its group, and the other groups still run. With
+`--jobs 1`, every case runs in one lab, in order.
+
 To iterate on particular cases, list their names and select them by any part
 of the name, or skip cases the same way. The run keeps the suite's shared
 setup and final checks:
@@ -35,10 +41,16 @@ scripts/test-real-ssh.py --case 'relaying between two SSH endpoints'
 scripts/test-real-ssh.py --skip-case 'shell completion'
 ```
 
-Many cases build on files or settings from earlier cases. Shell functions that
-more than one case calls are defined before the first case.
-If a selected case fails before its own checks, add the cases it builds on.
-A subset is for iteration: run the whole suite when it is relevant to a change.
+Shell functions that more than one case calls are defined before the first case
+in `scenarios.sh`. A case that needs this machine to receive as `@laptop` calls
+`receive_on_laptop`, or `receive_unattended` to have copies approved
+automatically. A few cases also build on files from earlier cases of their
+group: if a selected case fails before its own checks, add those. A subset is for
+iteration: run the whole suite when it is relevant to a change.
+
+When you add a case, put it in the group it builds on. Start a new group with the
+line `# The cases from here on run in another lab.` when the case takes long, so
+that no group holds up the end of the run.
 
 Full nightly and manual `ci.yml` runs build the lab image once, then run the
 core suite, the benchmark suite below, and the alternate SSH profile as
