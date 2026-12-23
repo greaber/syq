@@ -109,6 +109,8 @@ impl RangeRamp {
 pub(super) enum DownloadSink<'a> {
     Writer(&'a writer::Writer),
     Memory(&'a mut Vec<bytes::Bytes>),
+    /// Only the hash is wanted, to compare the object. Nothing is copied.
+    Nowhere,
 }
 
 impl DownloadSink<'_> {
@@ -122,6 +124,7 @@ impl DownloadSink<'_> {
                 chunks.push(bytes);
                 Ok(())
             }
+            Self::Nowhere => Ok(()),
         }
     }
     async fn write_batch(&mut self, batch: Vec<bytes::Bytes>, offset: u64) -> Result<()> {
@@ -131,12 +134,13 @@ impl DownloadSink<'_> {
                 chunks.extend(batch);
                 Ok(())
             }
+            Self::Nowhere => Ok(()),
         }
     }
     async fn flush(&self) -> Result<()> {
         match self {
             Self::Writer(writer) => writer.flush().await,
-            Self::Memory(_) => Ok(()),
+            Self::Memory(_) | Self::Nowhere => Ok(()),
         }
     }
     fn reset(&mut self) {
@@ -707,7 +711,7 @@ impl Engine {
         let mut batch_size = 0;
         let batch_limit = match &output {
             DownloadSink::Writer(writer) => writer.batch_size(),
-            DownloadSink::Memory(_) => writer::BUFFERED_CHUNK,
+            DownloadSink::Memory(_) | DownloadSink::Nowhere => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
         // Settled for all attempts. Direct writes need an alignment that an
@@ -726,7 +730,14 @@ impl Engine {
             let mut next_check = Duration::from_secs(1);
             let attempt_offset = offset + done;
             let attempt_length = length - done;
-            let following = slot.attempt(false, length, done);
+            // How fast a comparison reads says nothing about the requests of the
+            // copy, which may be uploads.
+            let following = match &output {
+                DownloadSink::Nowhere => tuning::Attempt::default(),
+                DownloadSink::Writer(_) | DownloadSink::Memory(_) => {
+                    slot.attempt(false, length, done)
+                }
+            };
             // Whether this attempt's GET succeeded. A body or local write that
             // fails afterwards is not a sign that the service is down.
             let mut answered = initial.is_some();
@@ -896,7 +907,9 @@ impl Engine {
                 }
                 let writer = match &output {
                     DownloadSink::Writer(writer) => *writer,
-                    DownloadSink::Memory(_) => unreachable!("memory sink is never direct"),
+                    DownloadSink::Memory(_) | DownloadSink::Nowhere => {
+                        unreachable!("only a file is written directly")
+                    }
                 };
                 let _range = writer.range();
                 let mut body = body.into_async_read();
@@ -953,7 +966,9 @@ impl Engine {
                     );
                     crate::s3::diagnostics::elapsed(started, "download_range", attempt_length);
                     slot.completed(length);
-                    self.progress.add_bytes(length);
+                    if !matches!(output, DownloadSink::Nowhere) {
+                        self.progress.add_bytes(length);
+                    }
                     self.outage.responded();
                     return Ok(hash.map(RangeHasher::finish).unwrap_or_default());
                 }
