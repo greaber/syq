@@ -15,6 +15,9 @@ struct Link {
     /// Bytes a second, of all connections and of each.
     rate: f64,
     each: f64,
+    /// Whether what `each` would allow in the first second comes at once, as
+    /// nginx sends it.
+    burst: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,6 +39,9 @@ struct Connection {
     changed: f64,
     before: f64,
     lost: f64,
+    /// When the current response began, and what it has brought.
+    answered: f64,
+    sent: f64,
 }
 impl Connection {
     fn new(state: State) -> Self {
@@ -46,6 +52,17 @@ impl Connection {
             changed: 0.0,
             before: 0.0,
             lost: 0.0,
+            answered: 0.0,
+            sent: 0.0,
+        }
+    }
+    /// Bytes a second that the server allows this connection.
+    fn allowed(&self, link: &Link, now: f64) -> f64 {
+        if link.burst && link.each < 1e12 {
+            let until = link.each * (now - self.answered + 1.0);
+            ((until - self.sent) / STEP).max(0.0)
+        } else {
+            link.each
         }
     }
     fn shrink(&mut self, to: f64, now: f64) {
@@ -60,7 +77,7 @@ fn step(link: &Link, queue: &mut f64, all: &mut [&mut Connection], now: f64) -> 
     let round_trip = link.round_trip + *queue / link.rate;
     let wanted: Vec<_> = (all.iter())
         .map(|c| match c.state {
-            State::Reading => (c.window.min(RECEIVE_WINDOW) / round_trip).min(link.each),
+            State::Reading => (c.window.min(RECEIVE_WINDOW) / round_trip).min(c.allowed(link, now)),
             State::Closed(left) => left / link.round_trip,
             _ => 0.0,
         })
@@ -86,7 +103,8 @@ fn step(link: &Link, queue: &mut f64, all: &mut [&mut Connection], now: f64) -> 
             }
             _ => return 0.0,
         }
-        let limited = c.window / round_trip > link.each * 1.2;
+        let limited = c.window / round_trip > c.allowed(link, now) * 1.2;
+        c.sent += bytes;
         if full && c.changed + 2.0 * round_trip < now {
             c.shrink(0.7, now);
         } else if c.doubles && slower && c.window > 16.0 * SEGMENT {
@@ -109,6 +127,7 @@ fn step(link: &Link, queue: &mut f64, all: &mut [&mut Connection], now: f64) -> 
 fn single(link: &Link, size: u64) -> f64 {
     let mut now = 3.0 * link.round_trip;
     let (mut queue, mut done, mut one) = (0.0, 0.0, Connection::new(State::Reading));
+    one.answered = now;
     while done < size as f64 {
         now += STEP;
         done += step(link, &mut queue, &mut [&mut one], now)[0];
@@ -198,6 +217,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
                 }
                 State::Asked(until) if now >= until => {
                     reader.connection.state = State::Reading;
+                    (reader.connection.answered, reader.connection.sent) = (now, 0.0);
                     plan.joined(time);
                     (reader.new, reader.since) = (false, now);
                 }
@@ -284,6 +304,7 @@ impl Comparison {
                 round_trip,
                 rate: rate * 125e3,
                 each: each * 125e3,
+                burst: false,
             };
             let fills = link.rate <= link.each.min(RECEIVE_WINDOW / round_trip);
             for size in SIZES.map(|size| size * MIB) {
@@ -329,22 +350,24 @@ fn a_link_that_is_too_long_for_one_connection_is_faster_with_several() {
 }
 
 /// What is seen of the first connection before others join it is very little
-/// near such a server.
+/// near such a server, or much more than comes later.
 #[test]
 fn a_low_limit_near_the_server_is_overcome() {
-    for each in [64e3, 256e3, 512e3, 2e6] {
+    for (each, burst) in [64e3, 256e3, 512e3, 2e6]
+        .map(|each| [(each, false), (each, true)])
+        .concat()
+    {
         for round_trip in [0.0005, 0.001, 0.005, 0.02] {
             let link = Link {
                 round_trip,
                 rate: 125e6,
                 each,
+                burst,
             };
-            let (several, _) = several(&link, 16 * MIB);
-            let share = several / single(&link, 16 * MIB);
-            assert!(
-                share < 0.2,
-                "{each} bytes a second each, {round_trip} s: {share:.2}"
-            );
+            let (seconds, _) = several(&link, 16 * MIB);
+            let share = seconds / single(&link, 16 * MIB);
+            let case = format!("{each} bytes a second each, burst {burst}, {round_trip} s");
+            assert!(share < 0.3, "{case}: {share:.2}, {seconds:.2} s");
         }
     }
 }

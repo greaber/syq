@@ -359,7 +359,9 @@ struct Experience {
 /// get up to speed, when that was and what was there then.
 #[derive(Debug)]
 struct Trial {
+    /// With what can have arrived without being seen, and without.
     alone: f64,
+    seen: f64,
     joined: Instant,
     together: Option<(Instant, u64)>,
 }
@@ -519,6 +521,7 @@ impl Plan {
         let seconds = (now - part.began).as_secs_f64().max(1e-3);
         self.trial = Some(Trial {
             alone: (part.read + RECORD) as f64 / seconds,
+            seen: part.read as f64 / seconds,
             joined: now,
             together: None,
         });
@@ -555,9 +558,12 @@ impl Plan {
         let most = self.limit as f64 * 0.8;
         if together >= FAST {
             // A processor can hold back each connection.
+        } else if together < trial.seen * 0.8 {
+            // Many servers send the first second's worth at once and only
+            // limit what comes after that. It says nothing about the link.
         } else if ratio < most.min(2.5) {
             self.limit = 1;
-        } else if ratio < most.min(4.5) {
+        } else if ratio < most.min(4.5) && self.setup >= LOOK {
             // Three may be right. If not, more can be tried again.
             self.limit = self.limit.min(FEW);
         }
@@ -582,6 +588,12 @@ impl Plan {
         let needed = known.wait * if known.pace.is_some() { 1 } else { 3 };
         let worth = time > needed.as_secs_f64();
         let piece = known.pace.map_or(TRIAL, |pace| (pace * time) as u64);
+        // The first parts can come faster than later ones. While it is not seen
+        // whether this connection should go on, it does not take much.
+        let piece = match self.trial {
+            Some(_) => piece.min(TRIAL * 4),
+            None => piece,
+        };
         let range = if let Some((start, end)) = self.free.pop_last() {
             let from = end.saturating_sub(piece.max(LEAST)).max(start);
             // Leave nothing behind that is not worth a request.

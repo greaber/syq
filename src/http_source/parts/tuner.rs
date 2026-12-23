@@ -18,6 +18,8 @@ const FAR: Duration = Duration::from_millis(100);
 /// takes longer to tell.
 const WINDOW: Duration = Duration::from_millis(100);
 const MANY: usize = 8;
+/// How long to go on with one connection before another is tried again.
+const AGAIN: Duration = Duration::from_secs(3);
 /// The share of their fair speed that further connections have to add. When
 /// something else holds the download back, they add nothing.
 const PAYING: f64 = 0.25;
@@ -62,13 +64,14 @@ impl Tuner {
         self.limit
     }
 
-    /// So many connections turned out to be enough. Where only one is, more
-    /// need not be tried again soon.
+    /// So many connections seem to be enough. Where that is one, another is
+    /// tried after a while, and then for long only if it paid. The first look
+    /// was short, and a server can treat the beginning of a download otherwise.
     pub fn lower(&mut self, limit: usize, now: Instant) {
         if limit < self.limit {
             self.limit = limit;
             self.before = None;
-            self.held = (limit == 1).then(|| now + HOLD);
+            self.held = (limit == 1).then(|| now + AGAIN);
             self.settle(now);
         }
     }

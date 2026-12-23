@@ -549,8 +549,8 @@ fn connections_to_begin_with_have_to_pay() {
     assert_eq!(try_out(16, 2 * MIB), 1);
     assert_eq!(try_out(16, 4 * MIB), 1);
     assert_eq!(try_out(3, 4 * MIB), 1);
-    // It could be the link or the server that limits this.
-    assert_eq!(try_out(16, 6 * MIB), 3);
+    // Slower than at first, which a full link would not be.
+    assert_eq!(try_out(16, MIB), 16);
     // Each carries as much as the first.
     assert_eq!(try_out(16, 32 * MIB), 16);
     assert_eq!(try_out(3, 6 * MIB), 3);
