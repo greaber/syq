@@ -16,7 +16,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::os::fd::{AsFd, AsRawFd as _, RawFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +40,9 @@ const LOOKUP: Duration = Duration::from_secs(1);
 /// How long a host has to accept the connection before ssh tries instead. A
 /// first packet that is lost is sent again after a second.
 const CONNECT: Duration = Duration::from_secs(2);
+
+/// How often a wait looks for an interrupt, in milliseconds.
+const LOOK: libc::c_int = 20;
 
 /// ssh starts a `ProxyCommand` with this shell instead of the user's. That
 /// one may print something as it starts, which would go to ssh in place of
@@ -171,33 +174,26 @@ impl Offer {
         cancelled: &dyn Fn() -> bool,
         end: impl FnOnce(),
     ) -> bool {
-        let asking = self.request(Some(output.as_fd().as_raw_fd()), &mut || false);
+        let asking = self.request(Some(output.as_fd()), &mut || cancelled());
         self.answer(asking, cancelled, end)
     }
 
     /// The connection of the process that asks. None if ssh, whose standard
-    /// output is `output` unless that goes elsewhere, ends before it asks.
+    /// output is `output` if this process reads that, has `ended` before.
     fn request(
         &self,
-        output: Option<RawFd>,
+        output: Option<BorrowedFd>,
         ended: &mut dyn FnMut() -> bool,
     ) -> Option<UnixStream> {
         // `poll` passes over a negative descriptor.
-        let mut watched =
-            [self.listener.as_raw_fd(), output.unwrap_or(-1)].map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-        let wait = if output.is_some() { -1 } else { 20 };
-        loop {
-            let ready = unsafe { libc::poll(watched.as_mut_ptr(), 2, wait) };
-            if ready > 0 {
-                break;
-            }
-            let failed = ready < 0
-                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted;
-            if failed || (output.is_none() && ended()) {
+        let output = output.map_or(-1, |output| output.as_raw_fd());
+        let mut watched = [self.listener.as_raw_fd(), output].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        while unsafe { libc::poll(watched.as_mut_ptr(), 2, LOOK) } <= 0 {
+            if ended() {
                 return None;
             }
         }
@@ -233,8 +229,6 @@ impl Offer {
 
 /// An ssh that logs in, however it was started.
 pub(crate) trait Ssh {
-    /// Its standard output, if this process reads that.
-    fn output(&self) -> Option<RawFd>;
     fn has_ended(&mut self) -> bool;
     /// End it. True if a signal had done so, which may be ending syq as well.
     fn end(&mut self) -> bool;
@@ -248,10 +242,6 @@ pub(crate) fn interrupted(status: std::process::ExitStatus) -> bool {
 }
 
 impl Ssh for std::process::Child {
-    fn output(&self) -> Option<RawFd> {
-        self.stdout.as_ref().map(|output| output.as_raw_fd())
-    }
-
     fn has_ended(&mut self) -> bool {
         !matches!(self.try_wait(), Ok(None))
     }
@@ -284,7 +274,7 @@ impl Connections {
             let Some(offer) = offer else {
                 return Ok(ssh);
             };
-            let asking = offer.request(ssh.output(), &mut || cancelled() || ssh.has_ended());
+            let asking = offer.request(None, &mut || cancelled() || ssh.has_ended());
             let mut interrupted = false;
             let served = offer.answer(asking, cancelled, || interrupted = ssh.end());
             if served || interrupted || cancelled() {
@@ -714,7 +704,7 @@ fn connect(
             events: libc::POLLOUT,
             revents: 0,
         };
-        while unsafe { libc::poll(&mut connected, 1, 20) } <= 0 {
+        while unsafe { libc::poll(&mut connected, 1, LOOK) } <= 0 {
             if cancelled() || Instant::now() >= deadline {
                 return None;
             }

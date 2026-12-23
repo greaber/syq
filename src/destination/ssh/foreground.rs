@@ -182,10 +182,6 @@ impl<'a> ForegroundChild<'a> {
     }
 }
 impl crate::ssh_connect::Ssh for ForegroundChild<'_> {
-    fn output(&self) -> Option<RawFd> {
-        None
-    }
-
     fn has_ended(&mut self) -> bool {
         !matches!(self.poll(), Ok(None))
     }
