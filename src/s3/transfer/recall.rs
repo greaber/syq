@@ -438,16 +438,8 @@ impl Engine {
             &self.options.bucket,
             names,
         );
-        self.expect_copies(&sources, &copies)?;
         let _ = (self.sources.set(sources), self.seen.set(copies));
         Ok(())
-    }
-    /// Expect the copies where a listing found the sources, or is about to.
-    /// Returns whether that is known. Several sources are not where their
-    /// copies are.
-    fn expect_copies(&self, sources: &Seen, copies: &Seen) -> Result<bool> {
-        let one = self.args.native.locations.len() == 2;
-        Ok(one && copies.expect_copies(&self.copies_prefix()?, sources))
     }
     /// Whether to list the destination of a copy beside its source.
     pub(super) fn lists_both(&self) -> bool {
@@ -479,6 +471,8 @@ impl Engine {
     /// has to turn out large enough first.
     async fn list_copies(&self, planned: &AtomicBool) -> Result<()> {
         let prefix = self.copies_prefix()?;
+        // Several sources are not where their copies are.
+        let one = self.args.native.locations.len() == 2;
         let listed = |keys: HashMap<String, u64>| {
             let prefixes = vec![prefix.clone()];
             let _ = self
@@ -510,7 +504,7 @@ impl Engine {
             });
             *self.sampled.lock().unwrap() = Some((prefix.clone(), page));
             while sources.shown() < discovery::BACKGROUND_KEYS
-                && !self.expect_copies(sources, seen)?
+                && !(one && seen.expect_copies(&prefix, sources))
             {
                 if planned.load(Relaxed) {
                     return Ok(());
@@ -588,6 +582,12 @@ impl Engine {
             None => plan.await?,
         };
         self.optional_listing(listed)?;
+        // What a copy puts where there was nothing is found there next time.
+        // No other destination is asked about names that are not copied to it.
+        let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
+        if self.args.native.locations.len() == 2 && self.upload_keys.get().is_some_and(new) {
+            seen.found_copies(&self.copies_prefix()?, sources);
+        }
         Ok(plan)
     }
     /// Whether a copy between buckets leaves an object as it is if the listings

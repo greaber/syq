@@ -1660,6 +1660,44 @@ fn a_first_rerun_between_buckets_lists_both_by_directory() {
     }
 }
 
+/// The names of a source's directories are nobody's business but its own and
+/// that of the places they are copied to.
+#[test]
+fn another_destination_is_not_asked_about_names_it_does_not_get() {
+    let store = Store::new();
+    for i in 0..600 {
+        let directory = ["public/a", "public/b", "secret"][i % 3];
+        let directory = store.path("tree").join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+    let copy = |into, options: &[&str]| {
+        let into = ["--to", "s3://bucket", "--into", into];
+        let counts = store.cp(&[&from[..], &into, options].concat());
+        (counts, store.state.log.lock().unwrap().join("\n"))
+    };
+    copy("copy", &[]);
+    // The second copy to one place finds its directories at once.
+    let (again, log) = copy("copy", &[]);
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
+    assert!(log.contains("copy/secret/"), "{log}");
+    for _ in 0..2 {
+        let (_, log) = copy("other", &["--ignore", "secret/"]);
+        assert!(!log.contains("other/secret"), "{log}");
+    }
+    for i in (2..600).step_by(3) {
+        let key = format!("backup/tree/secret/{i:05}");
+        store.state.objects.lock().unwrap().remove(&key);
+    }
+    for _ in 0..2 {
+        let (_, log) = copy("third", &[]);
+        assert!(!log.contains("third/secret"), "{log}");
+    }
+}
+
 /// Objects named one by one can be many more than those that a directory
 /// beside them lists.
 #[test]
