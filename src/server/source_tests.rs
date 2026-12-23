@@ -359,6 +359,7 @@ fn tree_reads_require_an_ordinary_control() {
             where_expression: None,
             expression_now: 0,
             digest: Some(crate::hashing::HashAlgorithm::Sha256),
+            on_request: false,
         })
     };
     let policy = source_policy(dir.path());

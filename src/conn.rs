@@ -333,11 +333,12 @@ pub trait Conn: Send {
         Ok(false)
     }
     /// Read a registered tree in path order (`diff::read`). A remote
-    /// endpoint does all of it, hashing included, before it answers.
+    /// endpoint does all of it, hashing included.
     fn read_tree(
         &mut self,
         _tree: crate::diff::Tree,
-        _sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+        _wants: &mut crate::diff::Wants,
+        _sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
     ) -> Result<()> {
         bail!("this connection cannot compare trees")
     }
@@ -1218,6 +1219,31 @@ impl RemoteConn {
         })
     }
 
+    /// Pass on the replies to a `ReadTree`.
+    fn receive_tree(
+        &mut self,
+        matcher: Option<&ignore::gitignore::Gitignore>,
+        sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
+    ) -> Result<()> {
+        use crate::diff::Reply;
+        let mut saw_root = false;
+        loop {
+            match self.recv()? {
+                Response::TreeRows(rows) => {
+                    let entries = rows.iter().map(|(entry, _)| entry);
+                    validate_remote_entries(entries, &mut saw_root, matcher)
+                        .with_context(|| format!("{}: unsafe remote scan", self.label))?;
+                    sink(Reply::Rows(rows))?;
+                }
+                Response::TreeDigests(digests) => sink(Reply::Digests(digests))?,
+                // A selection can leave out a named file, the only entry.
+                Response::ScanDone => return Ok(()),
+                Response::Err(error) => bail!("{}: scan: {error}", self.label),
+                other => bail!("{}: unexpected response during scan: {other:?}", self.label),
+            }
+        }
+    }
+
     fn io_err(&mut self, e: anyhow::Error) -> anyhow::Error {
         self.dead = true;
         // The watchers may signal this child. Stop them before try_wait can
@@ -1988,25 +2014,49 @@ impl Conn for RemoteConn {
     fn read_tree(
         &mut self,
         tree: crate::diff::Tree,
-        sink: &mut dyn FnMut(Vec<crate::diff::Row>) -> Result<()>,
+        wants: &mut crate::diff::Wants,
+        sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
     ) -> Result<()> {
+        use crate::diff::Wanted;
         let matcher = crate::scan::build_ignore(&tree.ignore)?;
-        let mut saw_root = false;
+        let on_request = tree.on_request;
         self.send(Request::ReadTree(tree))?;
-        loop {
-            match self.recv()? {
-                Response::TreeRows(rows) => {
-                    let entries = rows.iter().map(|(entry, _)| entry);
-                    validate_remote_entries(entries, &mut saw_root, matcher.as_ref())
-                        .with_context(|| format!("{}: unsafe remote scan", self.label))?;
-                    sink(rows)?;
-                }
-                // A selection can leave out a named file, the only entry.
-                Response::ScanDone => return Ok(()),
-                Response::Err(error) => bail!("{}: scan: {error}", self.label),
-                other => bail!("{}: unexpected response during scan: {other:?}", self.label),
-            }
+        if !on_request {
+            return self.receive_tree(matcher.as_ref(), sink);
         }
+        // Send from another thread while this one receives, so that neither
+        // end ever waits for the other to read.
+        let unused: Box<dyn Write + Send> = Box::new(std::io::sink());
+        let mut writer = std::mem::replace(&mut self.w, FrameWriter::new(unused, false));
+        let received = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let sending = std::thread::Builder::new()
+                .name("syq-compare-want".into())
+                .spawn_scoped(scope, || -> Result<()> {
+                    while !received.load(Ordering::Relaxed) {
+                        let wanted = match wants(std::time::Duration::from_millis(100))? {
+                            Wanted::Nothing => continue,
+                            Wanted::Rows(wanted) => wanted,
+                            Wanted::End => Vec::new(),
+                        };
+                        let last = wanted.is_empty();
+                        writer.write_request(Request::TreeWants(wanted))?;
+                        if last {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })?;
+            let result = self.receive_tree(matcher.as_ref(), sink);
+            received.store(true, Ordering::Relaxed);
+            let sent = sending
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("requesting digests panicked")));
+            // If the connection broke, receiving tells more about it.
+            result.and(sent)
+        });
+        self.w = writer;
+        result
     }
 
     fn native_remove(

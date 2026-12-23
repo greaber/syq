@@ -2798,6 +2798,7 @@ impl FsOps {
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::ReadTree(_)
+            | Request::TreeWants(_)
             | Request::NativeRemove { .. }
             | Request::NativeRemoveListing(_)
             | Request::NativeRemoveListed { .. }

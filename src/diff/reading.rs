@@ -1,9 +1,16 @@
 //! A tree as the merge reads it: its entries in path order, and what else the
 //! merge asks about them.
 use super::{manifest, Entry};
-use crate::s3::compare::Questions;
-use anyhow::{anyhow, ensure, Result};
-use std::task::Poll;
+use crate::{
+    hashing::{Digest, HashAlgorithm},
+    proto::ContentDigest,
+    s3::compare::Questions,
+};
+use anyhow::{anyhow, ensure, Context, Result};
+use std::{
+    sync::mpsc::{Receiver, Sender},
+    task::Poll,
+};
 use tokio::sync::{
     mpsc::{self, error::TryRecvError},
     oneshot,
@@ -17,10 +24,29 @@ pub(super) enum Source<'scope> {
     ),
 }
 
+/// Asks a tree about its entries, one after the other.
+pub(super) enum Asker {
+    /// The entries say everything already.
+    Known,
+    Objects(Questions),
+    /// The scan hashes the files that are asked for. Their `Digests` come in
+    /// the same order.
+    Files(Requests),
+}
+
+impl Asker {
+    /// Make sure that what was asked is on its way.
+    pub(super) fn flush(&mut self) {
+        if let Self::Files(requests) = self {
+            requests.flush();
+        }
+    }
+}
+
 pub(super) struct Reading<'scope> {
     pub(super) entries: Entries<'scope>,
-    /// Asks about its objects, if they are in S3.
-    pub(super) questions: Option<Questions>,
+    pub(super) asker: Asker,
+    pub(super) digests: Option<Digests>,
     /// The scan of a bucket ends once this is dropped, whatever it waits for.
     pub(super) wanted: Option<oneshot::Sender<()>>,
 }
@@ -106,5 +132,64 @@ impl<'scope> Entries<'scope> {
             self.previous = Some(entry.path.clone());
         }
         Ok(entry)
+    }
+}
+
+/// Decisions about rows that are sent together.
+const DECISIONS: usize = 256;
+
+/// Tells a scan, for each of its rows in turn, whether to hash its file.
+pub(super) struct Requests {
+    send: Sender<Vec<bool>>,
+    decided: Vec<bool>,
+}
+
+impl Requests {
+    pub(super) fn new(send: Sender<Vec<bool>>) -> Self {
+        let decided = Vec::new();
+        Self { send, decided }
+    }
+    pub(super) fn decide(&mut self, wanted: bool) {
+        self.decided.push(wanted);
+        if self.decided.len() == DECISIONS {
+            self.flush();
+        }
+    }
+    pub(super) fn flush(&mut self) {
+        if !self.decided.is_empty() {
+            // A scan that has ended early says why where its results are read.
+            let _ = self.send.send(std::mem::take(&mut self.decided));
+        }
+    }
+}
+
+/// The digests that a scan returns for its `Requests`, one after the other.
+pub(super) struct Digests {
+    receive: Receiver<Result<Vec<ContentDigest>>>,
+    batch: std::vec::IntoIter<ContentDigest>,
+    algorithm: HashAlgorithm,
+}
+
+impl Digests {
+    pub(super) fn new(
+        receive: Receiver<Result<Vec<ContentDigest>>>,
+        algorithm: HashAlgorithm,
+    ) -> Self {
+        Self {
+            receive,
+            batch: Vec::new().into_iter(),
+            algorithm,
+        }
+    }
+    pub(super) fn next(&mut self) -> Result<String> {
+        loop {
+            if let Some(hash) = self.batch.next() {
+                return Ok(Digest::from_hash(self.algorithm, &hash).value);
+            }
+            let received = self.receive.recv();
+            self.batch = received
+                .context("comparison scan ended early")??
+                .into_iter();
+        }
     }
 }

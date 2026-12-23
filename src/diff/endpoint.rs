@@ -1,6 +1,7 @@
 //! What a filesystem endpoint does for a comparison: walk its tree in path
-//! order, apply the selection and hash the files it selects. The helper on an
-//! SSH endpoint runs this itself, so that comparing contents waits for no
+//! order, apply the selection and hash the files it selects, or those of them
+//! that the reader asks for. The helper on an SSH endpoint runs this itself. A
+//! reader asks while more entries come, so that comparing contents waits for no
 //! round trip per file or batch.
 
 use crate::fsops::FsOps;
@@ -11,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{mpsc::sync_channel, Arc, Condvar, Mutex};
+use std::sync::{
+    mpsc::{channel, sync_channel, Sender},
+    Arc, Condvar, Mutex,
+};
 use std::time::Duration;
 
 /// A registered tree to read, and what to read of it.
@@ -25,12 +29,42 @@ pub struct Tree {
     pub ignore: Vec<String>,
     pub where_expression: Option<String>,
     pub expression_now: i128,
-    /// Hash each selected regular file with this algorithm.
+    /// Hash the selected regular files with this algorithm.
     pub digest: Option<HashAlgorithm>,
+    /// Not all of them, but only those that the reader asks for (`Wanted`).
+    pub on_request: bool,
 }
 
 /// An entry, and its digest when the tree asks for one.
 pub type Row = (Entry, Option<ContentDigest>);
+
+/// What a read passes on.
+pub(crate) enum Reply {
+    /// In path order. Without a digest where the reader has to ask for it, and
+    /// an empty batch then says that these were all.
+    Rows(Vec<Row>),
+    /// Of the files that the reader has asked for, in the same order.
+    Digests(Vec<ContentDigest>),
+}
+
+/// What the reader has to say about the rows it was sent.
+pub(crate) enum Wanted {
+    /// For each of the next rows, whether to hash its file.
+    Rows(Vec<bool>),
+    /// Nothing for now.
+    Nothing,
+    /// It has decided about all rows, or has no use for the others.
+    End,
+}
+
+/// Waits for the reader up to the given time.
+pub(crate) type Wants<'a> = dyn FnMut(Duration) -> Result<Wanted> + Send + 'a;
+
+/// The rows that a reader may have yet to decide about or wait for digests of.
+/// It is sent no more until there are fewer. That bounds the memory on both
+/// sides, and so many files are compared per round trip at most. It takes long
+/// to list as many as this.
+pub(crate) const WINDOW: usize = if cfg!(test) { 1 << 12 } else { 1 << 16 };
 
 /// About what a row takes in a reply.
 pub(crate) fn row_size((entry, digest): &Row) -> usize {
@@ -55,7 +89,8 @@ pub(crate) fn read(
     ops: &FsOps,
     tree: &Tree,
     abandoned: &(dyn Fn() -> bool + Sync),
-    sink: &mut dyn FnMut(Vec<Row>) -> Result<()>,
+    wants: &mut Wants,
+    sink: &mut dyn FnMut(Reply) -> Result<()>,
 ) -> Result<()> {
     let source = ops
         .source_scan_root(Some(&tree.source))?
@@ -108,7 +143,7 @@ pub(crate) fn read(
             if rows.is_empty() {
                 return Ok(());
             }
-            sink(rows)
+            sink(Reply::Rows(rows))
         })?;
         return Ok(());
     };
@@ -124,45 +159,220 @@ pub(crate) fn read(
             });
         }
     };
+    let walk = |sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>| {
+        crate::scan::ordered::walk(source, &tree.ignore, &mut |entries| {
+            ensure!(!queue.closed.load(Relaxed), "comparison ended");
+            let entries = select(entries)?;
+            if entries.is_empty() {
+                return Ok(());
+            }
+            sink(entries)
+        })
+        .map(drop)
+    };
+    if tree.on_request {
+        return hash_on_request(&queue, threads, &hash, walk, abandoned, wants, sink);
+    }
     std::thread::scope(|scope| {
         // Whichever way this returns, the hashing threads then stop at the
         // next part of a file, and the walk when it next sends a batch.
         let _closed = Closed(&queue);
         let (send, batches) = sync_channel(AHEAD);
-        let (queue, select, hash) = (&queue, &select, &hash);
+        let (queue, hash) = (&queue, &hash);
         let walk = std::thread::Builder::new()
             .name("syq-compare-walk".into())
             .spawn_scoped(scope, move || {
-                crate::scan::ordered::walk(source, &tree.ignore, &mut |entries| {
-                    ensure!(!queue.closed.load(Relaxed), "comparison ended");
-                    let entries = select(entries)?;
-                    if entries.is_empty() {
-                        return Ok(());
-                    }
+                walk(&mut |entries| {
                     let batch = Arc::new(Batch::new(entries));
-                    for job in batch.jobs(threads) {
-                        if queue.submit(&batch, job, threads) {
-                            let started = std::thread::Builder::new()
-                                .name("syq-compare-hash".into())
-                                .spawn_scoped(scope, hash);
-                            // Fewer threads still hash everything.
-                            if let Err(error) = started {
-                                if queue.lost_thread() == 0 {
-                                    return Err(error).context("start hashing thread");
-                                }
-                            }
-                        }
-                    }
+                    submit(scope, queue, &batch, threads, hash)?;
                     send.send(batch).map_err(|_| anyhow!("comparison ended"))
                 })
             })
             .context("start comparison walk")?;
         for batch in batches {
-            sink(batch.rows(abandoned)?)?;
+            sink(Reply::Rows(batch.rows(abandoned)?))?;
         }
         walk.join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            .map(drop)
+    })
+}
+
+/// Have the files of `batch` hashed, on up to `threads` threads.
+fn submit<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    queue: &'scope Queue,
+    batch: &Arc<Batch>,
+    threads: usize,
+    hash: &'scope (impl Fn() + Sync),
+) -> Result<()> {
+    for job in batch.jobs(threads) {
+        if queue.submit(batch, job, threads) {
+            let started = std::thread::Builder::new()
+                .name("syq-compare-hash".into())
+                .spawn_scoped(scope, hash);
+            // Fewer threads still hash everything.
+            if let Err(error) = started {
+                if queue.lost_thread() == 0 {
+                    return Err(error).context("start hashing thread");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the threads of `hash_on_request` tell the one that replies.
+enum Event {
+    Reply(Reply),
+    /// The reader has all that it asked for, and asks for no more.
+    End,
+    Failed(anyhow::Error),
+}
+
+/// The rows that the reader has yet to decide about, and how many it has not
+/// received everything for.
+#[derive(Default)]
+struct Undecided {
+    rows: Mutex<VecDeque<Entry>>,
+    open: Mutex<usize>,
+    fewer: Condvar,
+}
+
+impl Undecided {
+    /// Wait for room for the rows and add them.
+    fn add(&self, entries: &[Entry], ended: impl Fn() -> bool) -> Result<()> {
+        let mut open = self.open.lock().unwrap();
+        while *open > 0 && *open + entries.len() > WINDOW {
+            ensure!(!ended(), "comparison ended");
+            open = self.fewer.wait_timeout(open, ATTENTION).unwrap().0;
+        }
+        *open += entries.len();
+        drop(open);
+        self.rows.lock().unwrap().extend(entries.iter().cloned());
+        Ok(())
+    }
+    fn settle(&self, rows: usize) {
+        *self.open.lock().unwrap() -= rows;
+        self.fewer.notify_all();
+    }
+    /// Take the next rows, and return those that are `wanted`.
+    fn decide(&self, wanted: Vec<bool>) -> Result<Vec<Entry>> {
+        let mut rows = self.rows.lock().unwrap();
+        ensure!(wanted.len() <= rows.len(), "a row was asked for too early");
+        let decided = rows.drain(..wanted.len()).zip(&wanted);
+        let files: Vec<_> = decided
+            .filter_map(|(entry, wanted)| wanted.then_some(entry))
+            .collect();
+        drop(rows);
+        ensure!(
+            files.iter().all(|entry| entry.kind == Kind::File),
+            "only files have digests"
+        );
+        self.settle(wanted.len() - files.len());
+        Ok(files)
+    }
+}
+
+/// Do a part of `hash_on_request` on its own thread, and pass its failure on.
+fn part<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    name: &str,
+    events: &Sender<Event>,
+    work: impl FnOnce() -> Result<()> + Send + 'scope,
+) -> Result<()> {
+    let events = events.clone();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn_scoped(scope, move || {
+            let done = catch_unwind(AssertUnwindSafe(work));
+            let done = done.unwrap_or_else(|_| Err(anyhow!("comparison panicked")));
+            if let Err(error) = done {
+                let _ = events.send(Event::Failed(error));
+            }
+        })
+        .context("start comparison thread")?;
+    Ok(())
+}
+
+/// Pass on the rows of `walk` at once, and the digests of those that the reader
+/// then asks for as they are ready.
+fn hash_on_request(
+    queue: &Queue,
+    threads: usize,
+    hash: &(impl Fn() + Sync),
+    walk: impl FnOnce(&mut dyn FnMut(Vec<Entry>) -> Result<()>) -> Result<()> + Send,
+    abandoned: &(dyn Fn() -> bool + Sync),
+    wants: &mut Wants,
+    sink: &mut dyn FnMut(Reply) -> Result<()>,
+) -> Result<()> {
+    let undecided = &Undecided::default();
+    let ended = move || queue.closed.load(Relaxed) || abandoned();
+    std::thread::scope(|scope| {
+        let _closed = Closed(queue);
+        let (events, received) = channel();
+        let reply = |events: &Sender<Event>, reply| {
+            let sent = events.send(Event::Reply(reply));
+            sent.map_err(|_| anyhow!("comparison ended"))
+        };
+        let rows = events.clone();
+        part(scope, "syq-compare-walk", &events, move || {
+            walk(&mut |entries| {
+                undecided.add(&entries, ended)?;
+                let entries = entries.into_iter().map(|entry| (entry, None));
+                reply(&rows, Reply::Rows(entries.collect()))
+            })?;
+            reply(&rows, Reply::Rows(Vec::new()))
+        })?;
+        // `None` says that no more are asked for.
+        let (ask, asked) = channel::<Option<Arc<Batch>>>();
+        part(scope, "syq-compare-asked", &events, move || loop {
+            ensure!(!ended(), "comparison ended");
+            match wants(ATTENTION)? {
+                Wanted::Nothing => {}
+                Wanted::Rows(wanted) => {
+                    let files = undecided.decide(wanted)?;
+                    if files.is_empty() {
+                        continue;
+                    }
+                    let batch = Arc::new(Batch::new(files));
+                    submit(scope, queue, &batch, threads, hash)?;
+                    let _ = ask.send(Some(batch));
+                }
+                Wanted::End => {
+                    let _ = ask.send(None);
+                    return Ok(());
+                }
+            }
+        })?;
+        let digests = events.clone();
+        part(scope, "syq-compare-digest", &events, move || {
+            // Otherwise the asking failed, and says so itself.
+            while let Ok(asked) = asked.recv() {
+                let Some(batch) = asked else {
+                    let _ = digests.send(Event::End);
+                    break;
+                };
+                let hashed = batch.rows(&ended)?;
+                let hashed = hashed.into_iter().filter_map(|(_, digest)| digest);
+                reply(&digests, Reply::Digests(hashed.collect()))?;
+            }
+            Ok(())
+        })?;
+        loop {
+            match received.recv_timeout(ATTENTION) {
+                Ok(Event::Reply(reply)) => {
+                    let settled = match &reply {
+                        Reply::Rows(_) => 0,
+                        Reply::Digests(digests) => digests.len(),
+                    };
+                    sink(reply)?;
+                    undecided.settle(settled);
+                }
+                Ok(Event::End) => return Ok(()),
+                Ok(Event::Failed(error)) => return Err(error),
+                Err(_) => ensure!(!abandoned(), "comparison ended"),
+            }
+        }
     })
 }
 
@@ -380,7 +590,12 @@ mod tests {
             where_expression: None,
             expression_now: 0,
             digest,
+            on_request: false,
         }
+    }
+
+    fn ask_nothing(_: Duration) -> Result<Wanted> {
+        Ok(Wanted::End)
     }
 
     fn rows(root: &Path, change: impl FnOnce(&mut Tree)) -> Result<Vec<Row>> {
@@ -388,8 +603,10 @@ mod tests {
         let mut tree = tree(&sources[0], Some(HashAlgorithm::Blake3));
         change(&mut tree);
         let mut rows = Vec::new();
-        read(&ops, &tree, &|| false, &mut |batch| {
-            rows.extend(batch);
+        read(&ops, &tree, &|| false, &mut ask_nothing, &mut |reply| {
+            if let Reply::Rows(batch) = reply {
+                rows.extend(batch);
+            }
             Ok(())
         })?;
         Ok(rows)
@@ -608,6 +825,7 @@ mod tests {
             &ops,
             &tree(&sources[0], Some(HashAlgorithm::Blake3)),
             &|| gone.load(Relaxed),
+            &mut ask_nothing,
             &mut |_| {
                 gone.store(true, Relaxed);
                 Ok(())
@@ -636,6 +854,7 @@ mod tests {
             &ops,
             &tree(&sources[0], Some(HashAlgorithm::Blake3)),
             &|| false,
+            &mut ask_nothing,
             &mut |_| {
                 batches += 1;
                 anyhow::bail!("reader stopped")
@@ -643,5 +862,141 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!((error.to_string().as_str(), batches), ("reader stopped", 1));
+    }
+
+    /// How many rows came at most before any was decided, and the digests.
+    type Read = (usize, Vec<(Vec<u8>, ContentDigest)>);
+
+    /// A reader that asks for the files whose names `wanted` picks, once it has
+    /// `patience` rows or all of them.
+    fn on_request(
+        root: &Path,
+        patience: usize,
+        wanted: impl Fn(&[u8]) -> bool + Send,
+    ) -> Result<Read> {
+        let (ops, sources, _session) = registered_source_worker(&[root]);
+        let mut tree = tree(&sources[0], Some(HashAlgorithm::Sha256));
+        tree.on_request = true;
+        let (tell, told) = channel::<Option<Entry>>();
+        let most = &AtomicUsize::new(0);
+        let mut entries = VecDeque::new();
+        let mut complete = false;
+        let decided = &Mutex::new(VecDeque::new());
+        let asked = &AtomicUsize::new(0);
+        let mut wants = move |wait| {
+            if complete && entries.is_empty() {
+                return Ok(Wanted::End);
+            }
+            match told.recv_timeout(wait) {
+                Ok(Some(entry)) => entries.push_back(entry),
+                Ok(None) => complete = true,
+                // No more come before some of these are decided.
+                Err(_) => _ = most.fetch_max(entries.len(), Relaxed),
+            }
+            if entries.len() < patience && !complete && most.load(Relaxed) == 0 {
+                return Ok(Wanted::Nothing);
+            }
+            let ask = |entry: Entry| {
+                let ask = entry.kind == Kind::File && wanted(&entry.path);
+                if ask {
+                    asked.fetch_add(1, Relaxed);
+                    decided.lock().unwrap().push_back(entry.path);
+                }
+                ask
+            };
+            Ok(Wanted::Rows(entries.drain(..).map(ask).collect()))
+        };
+        let mut hashed = Vec::new();
+        read(&ops, &tree, &|| false, &mut wants, &mut |reply| {
+            match reply {
+                Reply::Rows(rows) if rows.is_empty() => tell.send(None)?,
+                Reply::Rows(rows) => {
+                    for (entry, digest) in rows {
+                        assert!(digest.is_none());
+                        tell.send(Some(entry))?;
+                    }
+                }
+                Reply::Digests(digests) => {
+                    for digest in digests {
+                        let path = decided.lock().unwrap().pop_front().unwrap();
+                        hashed.push((path, digest));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        assert_eq!(hashed.len(), asked.load(Relaxed));
+        Ok((most.load(Relaxed), hashed))
+    }
+
+    /// Only what the reader asks for is read, and the digests come in the order
+    /// in which it asked.
+    #[test]
+    fn a_reader_gets_the_digests_that_it_asks_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::test_support::tempdir().unwrap();
+        for index in 0..3000 {
+            let size = if index == 10 { 9 << 20 } else { index % 5 };
+            let path = root.path().join(format!("f{index:04}"));
+            fs::write(&path, vec![index as u8; size]).unwrap();
+            if index % 3 == 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        fs::create_dir(root.path().join("d")).unwrap();
+        let number = |path: &[u8]| -> usize {
+            let digits = std::str::from_utf8(&path[1..]).unwrap();
+            digits.parse().unwrap()
+        };
+        for patience in [1, 700, usize::MAX] {
+            let (_, hashed) =
+                on_request(root.path(), patience, |path| number(path) % 3 != 0).unwrap();
+            assert_eq!(hashed.len(), 2000);
+            assert!(hashed.is_sorted_by(|a, b| a.0 < b.0));
+            for (path, digest) in hashed {
+                let index = number(&path);
+                let size = if index == 10 { 9 << 20 } else { index % 5 };
+                let data = vec![index as u8; size];
+                assert_eq!(digest, HashAlgorithm::Sha256.hash(&data), "{index}");
+            }
+        }
+        if unsafe { libc::geteuid() } != 0 {
+            let error = on_request(root.path(), 1, |path| number(path) >= 6).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.starts_with("hash f0006: "), "{error}");
+        }
+    }
+
+    /// The walk stops while the reader decides nothing, and goes on after.
+    #[test]
+    fn a_walk_goes_only_so_far_ahead_of_the_reader() {
+        let root = crate::test_support::tempdir().unwrap();
+        let files = 3 * WINDOW + 500;
+        for index in 0..files {
+            if index % 1000 == 0 {
+                fs::create_dir(root.path().join(format!("d{:03}", index / 1000))).unwrap();
+            }
+            let name = format!("d{:03}/f{:03}", index / 1000, index % 1000);
+            fs::write(root.path().join(name), b"").unwrap();
+        }
+        let (most, hashed) = on_request(root.path(), usize::MAX, |_| true).unwrap();
+        assert_eq!(hashed.len(), files);
+        assert!((WINDOW / 2..=WINDOW).contains(&most), "{most}");
+    }
+
+    /// A reader that ends before the walk does keeps nothing running.
+    #[test]
+    fn a_reader_that_asks_for_no_more_ends_the_read() {
+        let root = crate::test_support::tempdir().unwrap();
+        for index in 0..3000 {
+            fs::write(root.path().join(format!("f{index:04}")), b"data").unwrap();
+        }
+        let (ops, sources, _session) = registered_source_worker(&[root.path()]);
+        let mut tree = tree(&sources[0], Some(HashAlgorithm::Blake3));
+        tree.on_request = true;
+        read(&ops, &tree, &|| false, &mut ask_nothing, &mut |_| Ok(())).unwrap();
+        let mut too_many = |_| Ok(Wanted::Rows(vec![true; 5000]));
+        let error = read(&ops, &tree, &|| false, &mut too_many, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(error.to_string(), "a row was asked for too early");
     }
 }

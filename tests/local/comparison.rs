@@ -598,3 +598,94 @@ fn rejects_comparison_modes_outside_their_command() {
     );
     run(&t, &["manifest", "create", "digest", ".", "--json"], 2);
 }
+
+/// Files whose contents cannot change the result are not read: those on one
+/// side only, and those that differ in kind or size.
+#[test]
+fn contents_that_cannot_matter_are_not_read() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root reads files without permission");
+        return;
+    }
+    let t = Tmp::new();
+    let rsh = t.path("rsh");
+    executable(
+        &rsh,
+        b"#!/bin/sh\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+    );
+    for (name, one, two) in [
+        ("both", Some("same"), Some("same")),
+        ("changed", Some("old"), Some("new")),
+        ("kind", Some("file"), None),
+        ("left", Some("only here"), None),
+        ("right", None, Some("only there")),
+        ("size", Some("short"), Some("longer")),
+    ] {
+        for (tree, contents) in [("one", one), ("two", two)] {
+            let path = t.path(&format!("{tree}/{name}"));
+            if let Some(contents) = contents {
+                write(&path, contents.as_bytes());
+            }
+        }
+    }
+    fs::create_dir(t.path("two/kind")).unwrap();
+    run(&t, &["manifest", "create", "inventory", "one"], 0);
+    let private = |path: &str| {
+        let none = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+        fs::set_permissions(t.path(path), none).unwrap();
+    };
+    for path in ["one/kind", "one/left", "one/size", "two/right", "two/size"] {
+        private(path);
+    }
+    let helper = [
+        "--rsh",
+        rsh.to_str().unwrap(),
+        "--no-tcp",
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+    ];
+    let differences = "modified\tchanged\nkind-changed\tkind\nonly-left\tleft\nonly-right\tright\nmodified\tsize\n";
+    for algorithm in ["hash", "sha256"] {
+        for (from, to) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut arguments = vec!["diff", "--compare", algorithm];
+            if from {
+                arguments.extend(["--from", "source"]);
+            }
+            arguments.push("one");
+            if to {
+                arguments.extend(["--to", "destination"]);
+            }
+            arguments.extend(["--as", "two"]);
+            if from || to {
+                arguments.extend(helper);
+            }
+            let output = run(&t, &arguments, 1);
+            let output = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(output, differences, "{arguments:?}");
+        }
+    }
+    for remote in [false, true] {
+        let mut arguments = vec!["manifest", "verify", "inventory"];
+        if remote {
+            arguments.extend(["--on", "host"]);
+            arguments.extend(helper);
+        }
+        arguments.push("two");
+        let output = run(&t, &arguments, 1);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "hash-mismatch\tchanged\nkind-changed\tkind\nmissing\tleft\nextra\tright\nsize-mismatch\tsize\n"
+        );
+    }
+    // What does matter has to be read. An error outweighs any difference.
+    private("two/both");
+    for remote in [false, true] {
+        let mut arguments = vec!["diff", "--compare", "hash", "one", "--as", "two"];
+        if remote {
+            arguments.extend(["--to", "destination"]);
+            arguments.extend(helper);
+        }
+        let error = String::from_utf8(run(&t, &arguments, 2).stderr).unwrap();
+        assert!(error.contains("hash both: "), "{error}");
+    }
+}

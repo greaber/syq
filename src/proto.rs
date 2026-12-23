@@ -1801,8 +1801,13 @@ pub enum WireRequest<Data> {
     /// `SnapshotNotices`.
     SnapshotNotices,
     /// Read a registered tree in path order, for `syq diff` and `syq
-    /// manifest`. Replies `TreeRows`, then `ScanDone`.
+    /// manifest`. Replies `TreeRows`, then `ScanDone`. If digests are given on
+    /// request, `TreeWants` follow while it replies, and an empty `TreeRows`
+    /// ends the rows. `TreeDigests` come in between and after.
     ReadTree(crate::diff::Tree),
+    /// Whether to hash the file of each of the next rows that a `ReadTree` has
+    /// sent. An empty list ends them. Has no reply of its own.
+    TreeWants(Vec<bool>),
     /// As `ReadDifferingBatch`, with the same source checks and byte charges,
     /// but stream a patch if its differing data would take the reply
     /// above `COMPACT_PATCH_BYTES` across all the files in the group.
@@ -2093,6 +2098,7 @@ impl Request {
             Request::ConfigureTransferHashing(_)
                 | Request::ScanFiles(_)
                 | Request::ReadTree(_)
+                | Request::TreeWants(_)
                 | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)
@@ -2284,6 +2290,8 @@ pub enum WireResponse<Data> {
     NativeFindDone,
     /// Selected entries of a `ReadTree`, in path order.
     TreeRows(Vec<crate::diff::Row>),
+    /// Digests of the files that `TreeWants` asked for, in the same order.
+    TreeDigests(Vec<ContentDigest>),
     /// One bit per offered file; true requests its payload (including empty files).
     SmallFilesPrepared(Vec<bool>),
     BasisStaged {
@@ -2711,6 +2719,7 @@ impl SizeHint for Request {
                     + options.root.as_ref().map_or(0, Vec::len)
                     + 128
             }
+            Request::TreeWants(wanted) => wanted.len() + 16,
             Request::ReadTree(tree) => {
                 tree.path.len()
                     + tree.source.relative().len()
@@ -2868,6 +2877,7 @@ impl SizeHint for Response {
             Response::NativeMapData(data) | Response::NativeFindData(data) => data.len() + 16,
             Response::NativeFindUnreadable(message) => message.len() + 16,
             Response::TreeRows(rows) => rows.iter().map(crate::diff::row_size).sum::<usize>() + 16,
+            Response::TreeDigests(digests) => digests.len() * (size_of::<ContentDigest>() + 1) + 16,
             Response::NativeRemoveBatch(v) => {
                 v.iter().map(NativeRemoveOutcome::size_hint).sum::<usize>() + 16
             }

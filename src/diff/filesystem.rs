@@ -1,14 +1,31 @@
 use super::*;
-use crate::{hashing::Digest, proto::Kind};
-use anyhow::{bail, ensure, Context};
+use crate::{
+    hashing::Digest,
+    proto::{ContentDigest, Kind},
+};
+use anyhow::{anyhow, bail, ensure, Context};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+
+/// Which files to hash, and how the merge asks for them.
+pub(super) struct Requests<'a> {
+    pub(super) hashes: Hashes,
+    pub(super) wanted: Receiver<Vec<bool>>,
+    pub(super) hashed: &'a Sender<Result<Vec<ContentDigest>>>,
+}
 
 pub(super) fn scan(
     operand: &Operand,
-    mode: Mode,
     algorithm: HashAlgorithm,
+    requests: Requests,
     manifest_parent: Option<(u64, u64)>,
-    mut send: impl FnMut(Vec<Entry>) -> Result<()>,
+    send: &Rows,
 ) -> Result<()> {
+    let Requests {
+        hashes,
+        wanted,
+        hashed,
+    } = requests;
+    let on_request = hashes == Hashes::OnRequest;
     let args = &operand.args;
     let location = &args.native.locations[0];
     let endpoint = crate::transfer::endpoint(location, args)?;
@@ -27,16 +44,40 @@ pub(super) fn scan(
         ignore: args.selection.ignore_lines.clone(),
         where_expression: args.selection.where_expression.clone(),
         expression_now: args.selection.expressions.now,
-        digest: (mode == Mode::Content).then_some(algorithm),
+        digest: (hashes != Hashes::None).then_some(algorithm),
+        on_request,
     };
     // The selection can leave out a named file, but never a directory.
     let selects = !tree.ignore.is_empty() || tree.where_expression.is_some();
     let named_file = !operand.directory && roots[0].expected_leaf.is_some();
     let mut found = named_file && selects;
-    ctl.read_tree(tree, &mut |rows| {
-        found |= !rows.is_empty();
+    let send = |rows| {
+        let sent = send.blocking_send(Ok(rows));
+        sent.map_err(|_| anyhow!("comparison ended"))
+    };
+    let end = |found| {
+        ensure!(found, "the scan of {} is empty", display(&location.path));
+        send(None)
+    };
+    let mut wants = move |wait| {
+        Ok(match wanted.recv_timeout(wait) {
+            Ok(wanted) => Wanted::Rows(wanted),
+            Err(RecvTimeoutError::Timeout) => Wanted::Nothing,
+            Err(RecvTimeoutError::Disconnected) => Wanted::End,
+        })
+    };
+    ctl.read_tree(tree, &mut wants, &mut |reply| {
+        let rows = match reply {
+            Reply::Digests(digests) => {
+                let sent = hashed.send(Ok(digests));
+                return sent.map_err(|_| anyhow!("comparison ended"));
+            }
+            Reply::Rows(rows) if on_request && rows.is_empty() => return end(found),
+            Reply::Rows(rows) => rows,
+        };
+        found = true;
         let row = |(entry, digest): Row| -> Result<Entry> {
-            let hashed = mode == Mode::Content && entry.kind == Kind::File;
+            let hashed = hashes == Hashes::All && entry.kind == Kind::File;
             ensure!(
                 digest.is_some() == hashed,
                 "unexpected digest reply for {}",
@@ -70,8 +111,10 @@ pub(super) fn scan(
                 storage: None,
             })
         };
-        send(rows.into_iter().map(row).collect::<Result<_>>()?)
+        send(Some(rows.into_iter().map(row).collect::<Result<_>>()?))
     })?;
-    ensure!(found, "the scan of {} is empty", display(&location.path));
-    Ok(())
+    if on_request {
+        return Ok(());
+    }
+    end(found)
 }

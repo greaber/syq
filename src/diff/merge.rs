@@ -1,12 +1,12 @@
 //! Merge two byte-ordered entry streams. An error on either side takes
 //! precedence over any differences already emitted.
-use super::reading::{Entries, Reading};
+use super::reading::{Asker, Digests, Entries, Reading};
 use super::{Entry, Value};
-use crate::s3::compare::{Answer, Details, Questions};
-use anyhow::{anyhow, ensure, Result};
+use crate::s3::compare::{Answer, Details};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::OnceLock;
 use std::task::Poll;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,13 +75,12 @@ const BATCH: usize = 256;
 const AHEAD: usize = 64;
 
 impl Mode {
-    /// What to ask about `a` before it is compared with `b`, if it is an object
-    /// that is only listed so far.
+    /// What to ask about `a` before it is compared with `b`, if that depends on
+    /// more than a tree has said about its entries so far.
     fn asks(self, a: &Entry, b: &Entry) -> Option<Details> {
         let Value::File(listed) = &a.value else {
             return None;
         };
-        a.storage.as_ref()?;
         // Any listed object may turn out to be a symlink.
         let (same_size, may_link) = match &b.value {
             Value::Directory => return None,
@@ -107,26 +106,47 @@ impl Mode {
     }
 }
 
+/// How the answer to what was asked about an entry comes.
+enum Pending {
+    Object(Answer),
+    /// It is the next digest from the entry's tree.
+    File,
+}
+
 /// An entry, and the answer to what was asked about it.
 struct Asked {
     entry: Entry,
-    answer: Option<Answer>,
+    answer: Option<Pending>,
 }
 
 impl Asked {
     /// `asks` is what `Mode::asks` returned.
-    fn new(mut entry: Entry, asks: Option<Details>, questions: Option<&Questions>) -> Result<Self> {
-        let stored = entry.storage.take();
-        let answer = match (asks, stored, questions) {
-            (Some(asks), Some(stored), Some(questions)) => Some(questions.ask(stored, asks)?),
-            _ => None,
+    fn new(mut entry: Entry, asks: Option<Details>, asker: &mut Asker) -> Result<Self> {
+        let answer = match asker {
+            Asker::Known => None,
+            Asker::Objects(questions) => match asks.zip(entry.storage.take()) {
+                Some((asks, stored)) => Some(Pending::Object(questions.ask(stored, asks)?)),
+                None => None,
+            },
+            Asker::Files(requests) => {
+                let wanted = asks.is_some_and(|asks| asks.digest);
+                requests.decide(wanted);
+                wanted.then_some(Pending::File)
+            }
         };
         Ok(Self { entry, answer })
     }
-    fn wait(self) -> Result<Entry> {
+    fn wait(self, digests: &mut Option<Digests>) -> Result<Entry> {
         let mut entry = self.entry;
-        if let Some(answer) = self.answer {
-            entry.value = answer.wait()?;
+        match self.answer {
+            None => {}
+            Some(Pending::Object(answer)) => entry.value = answer.wait()?,
+            Some(Pending::File) => {
+                let digests = digests.as_mut().context("no digests were asked for")?;
+                if let Value::File(file) = &mut entry.value {
+                    file.digest = Some(digests.next()?);
+                }
+            }
         }
         Ok(entry)
     }
@@ -150,12 +170,10 @@ impl<T> Batches<T> {
         let batch = Vec::new();
         Self { send, batch }
     }
-    fn push(&mut self, item: T) -> Result<()> {
+    /// Returns whether the batch is full, and to be flushed.
+    fn push(&mut self, item: T) -> bool {
         self.batch.push(item);
-        if self.batch.len() == BATCH {
-            self.flush()?;
-        }
-        Ok(())
+        self.batch.len() >= BATCH
     }
     fn flush(&mut self) -> Result<()> {
         if self.batch.is_empty() {
@@ -169,40 +187,54 @@ impl<T> Batches<T> {
 /// Both trees, as the merge goes through them.
 struct Sides<'scope> {
     entries: [Entries<'scope>; 2],
-    questions: [Option<Questions>; 2],
+    askers: [Asker; 2],
     found: Batches<Found>,
 }
 
 impl Sides<'_> {
-    /// The next entry of a side. Before this waits for it, all that was found so
-    /// far is sent on, as it may hold a reason not to wait.
+    /// Send on all that was asked and found so far. This comes before any wait,
+    /// which could be for something that depends on it, or be in vain.
+    fn flush(&mut self) -> Result<()> {
+        for asker in &mut self.askers {
+            asker.flush();
+        }
+        self.found.flush()
+    }
+
     fn next(&mut self, side: usize) -> Result<Option<Entry>> {
         if let Poll::Ready(entry) = self.entries[side].ready()? {
             return Ok(entry);
         }
-        self.found.flush()?;
+        self.flush()?;
         self.entries[side].wait()
     }
 
-    /// Go through both trees, and ask about what their listings leave open.
-    fn merge(&mut self, mode: Mode, ended: &AtomicBool) -> Result<()> {
+    fn found(&mut self, found: Found) -> Result<()> {
+        if self.found.push(found) {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Go through both trees, and ask about what their entries leave open.
+    fn merge(&mut self, mode: Mode, failed: &OnceLock<Half>) -> Result<()> {
         let mut a = self.next(0)?;
         let mut b = self.next(1)?;
         loop {
-            ensure!(!ended.load(Relaxed), "comparison ended");
+            ensure!(failed.get().is_none(), "comparison ended");
             let order = match (&a, &b) {
                 (Some(a), Some(b)) => a.path.cmp(&b.path),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
-                (None, None) => return self.found.flush(),
+                (None, None) => return self.flush(),
             };
             let left = a.take_if(|_| order != Ordering::Greater);
             let right = b.take_if(|_| order != Ordering::Less);
             let next = (left.is_some(), right.is_some());
             match (left, right) {
                 (Some(left), Some(right)) => self.pair(left, right, mode)?,
-                (Some(entry), None) => self.found.push(Found::Change(Change::Left, entry.path))?,
-                (None, Some(entry)) => self.found.push(Found::Change(Change::Right, entry.path))?,
+                (Some(entry), None) => self.alone(entry, 0, Change::Left)?,
+                (None, Some(entry)) => self.alone(entry, 1, Change::Right)?,
                 (None, None) => unreachable!("one of them is next"),
             }
             if next.0 {
@@ -214,18 +246,31 @@ impl Sides<'_> {
         }
     }
 
+    fn alone(&mut self, entry: Entry, side: usize, change: Change) -> Result<()> {
+        let asked = Asked::new(entry, None, &mut self.askers[side])?;
+        self.found(Found::Change(change, asked.entry.path))
+    }
+
     fn pair(&mut self, left: Entry, right: Entry, mode: Mode) -> Result<()> {
         let asks = [mode.asks(&left, &right), mode.asks(&right, &left)];
-        if asks == [None, None] {
-            return match difference(&left.value, &right.value, mode)? {
-                Some(change) => self.found.push(Found::Change(change, left.path)),
-                None => Ok(()),
-            };
+        let left = Asked::new(left, asks[0], &mut self.askers[0])?;
+        let right = Asked::new(right, asks[1], &mut self.askers[1])?;
+        if left.answer.is_some() || right.answer.is_some() {
+            return self.found(Found::Pair(Box::new([left, right])));
         }
-        let left = Asked::new(left, asks[0], self.questions[0].as_ref())?;
-        let right = Asked::new(right, asks[1], self.questions[1].as_ref())?;
-        self.found.push(Found::Pair(Box::new([left, right])))
+        match difference(&left.entry.value, &right.entry.value, mode)? {
+            Some(change) => self.found(Found::Change(change, left.entry.path)),
+            None => Ok(()),
+        }
     }
+}
+
+/// The halves of a comparison. If one fails, the other ends for that reason, so
+/// the first failure is the one to report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Half {
+    Merging,
+    Settling,
 }
 
 /// Pass the differences between two trees to `emit`, in path order, and count
@@ -236,12 +281,11 @@ pub(super) fn compare(
     mode: Mode,
     mut emit: impl FnMut(Change, &[u8]) -> Result<()>,
 ) -> Result<u64> {
-    let ended = AtomicBool::new(false);
+    let failed = OnceLock::new();
     let wanted = (left.wanted, right.wanted);
-    let (entries, questions) = (
-        [left.entries, right.entries],
-        [left.questions, right.questions],
-    );
+    let mut digests = [left.digests, right.digests];
+    let entries = [left.entries, right.entries];
+    let askers = [left.asker, right.asker];
     std::thread::scope(|scope| {
         let (send, found) = sync_channel(AHEAD);
         let merging = std::thread::Builder::new()
@@ -250,19 +294,22 @@ pub(super) fn compare(
                 let found = Batches::new(send);
                 let mut sides = Sides {
                     entries,
-                    questions,
+                    askers,
                     found,
                 };
-                sides.merge(mode, &ended)
+                let merged = sides.merge(mode, &failed);
+                // Before the scans hear that nobody reads them any more.
+                merged.inspect_err(|_| _ = failed.set(Half::Merging))
             })?;
-        let settle = || -> Result<u64> {
+        let mut settle = || -> Result<u64> {
             let mut count = 0;
-            for found in found.into_iter().flatten() {
+            for found in found.iter().flatten() {
                 let (change, path) = match found {
                     Found::Change(change, path) => (Some(change), path),
                     Found::Pair(pair) => {
                         let [a, b] = *pair;
-                        let (a, b) = (a.wait()?, b.wait()?);
+                        let [of_a, of_b] = &mut digests;
+                        let (a, b) = (a.wait(of_a)?, b.wait(of_b)?);
                         (difference(&a.value, &b.value, mode)?, a.path)
                     }
                 };
@@ -273,17 +320,18 @@ pub(super) fn compare(
             }
             Ok(count)
         };
-        let count = settle();
-        ended.store(true, Relaxed);
-        // The merge may wait for an entry that no longer matters.
-        drop(wanted);
+        let settled = settle().inspect_err(|_| _ = failed.set(Half::Settling));
+        // Only now may the merge and the scans notice. They may wait for something
+        // that no longer matters.
+        drop((found, wanted, digests));
         let merged = merging
             .join()
             .unwrap_or_else(|_| Err(anyhow!("comparison panicked")));
-        // If this side failed, the merge just noticed that it ended.
-        let count = count?;
+        if failed.get() == Some(&Half::Settling) {
+            return settled;
+        }
         merged?;
-        Ok(count)
+        settled
     })
 }
 
@@ -294,14 +342,15 @@ pub(super) fn with_digests<'scope>(
 ) -> Result<Box<dyn Iterator<Item = Result<Entry>> + 'scope>> {
     let Reading {
         mut entries,
-        questions,
+        mut asker,
+        mut digests,
         wanted,
     } = tree;
-    let Some(questions) = questions else {
+    if matches!(asker, Asker::Known) {
         return Ok(Box::new(std::iter::from_fn(move || {
             entries.wait().transpose()
         })));
-    };
+    }
     let (send, receive) = sync_channel(AHEAD);
     std::thread::Builder::new()
         .name("syq-compare-ask".into())
@@ -310,6 +359,7 @@ pub(super) fn with_digests<'scope>(
             loop {
                 let entry = match entries.ready() {
                     Ok(Poll::Pending) => {
+                        asker.flush();
                         if asked.flush().is_err() {
                             return;
                         }
@@ -326,15 +376,23 @@ pub(super) fn with_digests<'scope>(
                         digest: true,
                         target: true,
                     });
-                    Asked::new(entry, asks, Some(&questions)).map(Some)
+                    Asked::new(entry, asks, &mut asker).map(Some)
                 });
                 let failed = entry.is_err();
-                if asked.push(entry).is_err() || failed {
+                if asked.push(entry) {
+                    asker.flush();
+                    if asked.flush().is_err() {
+                        return;
+                    }
+                }
+                if failed {
                     break;
                 }
             }
             // Only this says that there are no more.
-            let _ = asked.push(Ok(None)).and_then(|()| asked.flush());
+            asked.push(Ok(None));
+            asker.flush();
+            let _ = asked.flush();
         })?;
     let mut asked = receive.into_iter().flatten();
     let mut done = false;
@@ -345,7 +403,7 @@ pub(super) fn with_digests<'scope>(
             return None;
         }
         let entry = match asked.next() {
-            Some(Ok(Some(asked))) => asked.wait(),
+            Some(Ok(Some(asked))) => asked.wait(&mut digests),
             Some(Ok(None)) => {
                 done = true;
                 return None;
