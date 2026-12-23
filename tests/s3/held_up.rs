@@ -1,5 +1,6 @@
 //! One request of a large copy gets stuck on its connection while the others
-//! are done in a moment. syq sends it again instead of waiting for it.
+//! are done in a moment. syq sends it again instead of waiting for it. An upload
+//! goes on meanwhile, in case it is done sooner.
 use super::*;
 
 const PART: usize = 8 << 20;
@@ -9,7 +10,7 @@ const STUCK: usize = 5;
 /// For how long, unless it comes again.
 const HELD: Duration = Duration::from_secs(20);
 /// The size of a file that is read slowly. Buffers may take a few megabytes at once.
-const SLOW: u64 = 32 << 20;
+const SLOW: u64 = 12 << 20;
 
 fn data(offset: usize, length: usize) -> Vec<u8> {
     (offset..offset + length).map(|i| (i % 251) as u8).collect()
@@ -110,12 +111,12 @@ pub(super) fn serve(
                 }
                 let nested = source.unwrap().parent().unwrap();
                 std::fs::rename(nested, nested.with_file_name("moved")).unwrap();
-                // So slowly that it would take over 25 seconds.
+                // So slowly that it takes 5 seconds.
                 for piece in body.chunks_mut(64 << 10) {
                     if socket.read_exact(piece).is_err() {
                         return;
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(25));
                 }
             } else if socket.read_exact(&mut body).is_err() {
                 return;
@@ -125,7 +126,7 @@ pub(super) fn serve(
         "PUT" => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
-            let held = stuck(part, gate);
+            let held = part == STUCK && !gate.0.swap(true, Ordering::SeqCst);
             if held {
                 // The connection takes what fits in its buffers.
                 hold(gate);
@@ -135,6 +136,9 @@ pub(super) fn serve(
                 // The connection was given up.
                 return;
             }
+            // Until all of it has come again, the first one could still be done.
+            gate.1
+                .fetch_or(part == STUCK && !held, Ordering::SeqCst);
             assert!(body == data((part - 1) * PART, PART), "{target}");
             let held = if held { "-held" } else { "" };
             let etag = vec![("ETag".into(), format!("\"part-{part}{held}\""))];
@@ -221,7 +225,7 @@ fn a_file_that_moved_does_not_go_again() {
         .unwrap();
     let text = output_text(&output);
     assert_eq!(output.status.code(), Some(23), "{text}");
-    // It was found overdue, and then the file was not found any more.
+    // It was found late, and then the file was not found any more.
     let mut events = text
         .lines()
         .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
@@ -229,9 +233,9 @@ fn a_file_that_moved_does_not_go_again() {
         .and_then(|report| report["events"].as_array().cloned())
         .into_iter()
         .flatten();
-    let overdue =
-        |event: serde_json::Value| event["phase"] == "request_overdue" && event["bytes"] == SLOW;
-    assert!(events.any(overdue), "{text}");
+    let late =
+        |event: serde_json::Value| event["phase"] == "request_late" && event["bytes"] == SLOW;
+    assert!(events.any(late), "{text}");
     let records = parsed_results(temp.path());
     let mut failed = records.iter().filter(|r| r["disposition"] == "failed");
     assert_eq!(

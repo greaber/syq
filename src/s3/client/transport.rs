@@ -83,8 +83,15 @@ pub(in crate::s3) fn http_client_for(
     });
     let client = legacy::Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
+        .build(connect.clone());
+    let fresh = legacy::Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
         .build(connect);
-    SharedHttpClient::new(Transport { client, ahead })
+    SharedHttpClient::new(Transport {
+        client,
+        fresh,
+        ahead,
+    })
 }
 
 /// What the kernel takes of an upload before it can send it, where memory is
@@ -122,6 +129,8 @@ const ASKS: u32 = 30;
 #[derive(Clone, Debug)]
 struct Transport {
     client: legacy::Client<Connect, SdkBody>,
+    /// Opens a connection for each request.
+    fresh: legacy::Client<Connect, SdkBody>,
     ahead: Arc<Ahead>,
 }
 impl HttpClient for Transport {
@@ -146,7 +155,12 @@ impl HttpConnector for Transport {
             capture.set_connection_retriever(move || metadata(&connection));
         }
         self.ahead.asked(request.uri());
-        let response = self.client.request(request);
+        let client = if super::super::tuning::is_second_try() {
+            &self.fresh
+        } else {
+            &self.client
+        };
+        let response = client.request(request);
         HttpConnectorFuture::new(async move {
             let response = response.await.map_err(classify)?;
             // Its connection is free once the task that runs it has noticed. The next
