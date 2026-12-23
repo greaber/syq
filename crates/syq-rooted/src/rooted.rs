@@ -519,7 +519,7 @@ impl Root {
             }
             let (start, rest) = self.nearest(&awaited.path);
             let directory;
-            (directory, created) = create_components(start, &awaited.path, rest, mode_for)?;
+            (directory, created) = create_components(start, &awaited.path, rest, mode_for, true)?;
             if !created && self.awaited_must_be_new && index + 1 == self.awaited.len() {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists))
                     .context("another program created the destination, which has to be new");
@@ -1730,7 +1730,7 @@ impl Root {
     /// `create_directory` and its missing parents, and open that very
     /// directory.
     pub fn create_open_directory(&self, path: &RelativePath, mode: u32) -> Result<File> {
-        let parent = self.resolve_parent_creating(path, mode)?;
+        let parent = self.resolve_parent_creating_with(path, &mut |_| mode, true)?;
         let create = || -> Result<File> {
             parent.create_directory(mode)?;
             let directory = open_directory_at(parent.directory(), parent.leaf.as_bytes())?;
@@ -1755,7 +1755,8 @@ impl Root {
         path: &RelativePath,
         mode_for: &mut dyn FnMut(&[u8]) -> u32,
     ) -> Result<()> {
-        self.resolve_parent_creating_with(path, mode_for).map(drop)
+        self.resolve_parent_creating_with(path, mode_for, false)
+            .map(drop)
     }
 
     /// Keep the parent opened while creating missing ancestors so the caller
@@ -1765,13 +1766,15 @@ impl Root {
         path: &RelativePath,
         mode: u32,
     ) -> Result<ResolvedParent<'_>> {
-        self.resolve_parent_creating_with(path, &mut |_| mode)
+        self.resolve_parent_creating_with(path, &mut |_| mode, false)
     }
 
+    /// With `check`, each directory created here must be the one opened.
     fn resolve_parent_creating_with(
         &self,
         path: &RelativePath,
         mode_for: &mut dyn FnMut(&[u8]) -> u32,
+        check: bool,
     ) -> Result<ResolvedParent<'_>> {
         let (parents, leaf) = path.leaf()?;
         if parents.is_empty() {
@@ -1785,7 +1788,7 @@ impl Root {
         let directory = match open_directory_components_fast(start, rest) {
             Ok(directory) => directory,
             Err(_) => {
-                create_components(start, parents, rest, mode_for)
+                create_components(start, parents, rest, mode_for, check)
                     .with_context(|| format!("resolve confined parent for {}", path.label()))?
                     .0
             }
@@ -4285,13 +4288,15 @@ fn beneath_or_at<'p>(path: &'p [u8], directory: &[u8]) -> Option<&'p [u8]> {
 }
 
 /// Open the directory `rest` beneath `start`, creating what is missing of
-/// it. `path`, which ends with `rest`, is how `mode_for` knows it. Says
-/// whether the last component was created here.
+/// it. `path`, which ends with `rest`, is how `mode_for` knows it. With
+/// `check`, each directory created here must be the one opened. Says whether
+/// the last component was created here.
 fn create_components(
     start: &File,
     path: &[u8],
     rest: &[u8],
     mode_for: &mut dyn FnMut(&[u8]) -> u32,
+    check: bool,
 ) -> Result<(File, bool)> {
     let mut directory = start.try_clone().context("duplicate directory fd")?;
     let mut end = path.len() - rest.len();
@@ -4321,7 +4326,7 @@ fn create_components(
             Err(error) => return Err(error).context("create a directory on the way"),
         }
         let child = open_directory_at(&directory, component).context("open a new directory")?;
-        if created {
+        if created && check {
             check_created_directory(&directory, &child)?;
         }
         directory = child;
@@ -4571,12 +4576,13 @@ pub fn with_new_file<T>(directory: &File, read: impl FnOnce(&File) -> T) -> io::
     )?;
     let created = file.metadata()?;
     let value = read(&file);
-    // Closed first, so that a network filesystem need not keep it under
-    // another name; then only the file created is removed.
+    // Only the file created is removed. Some network filesystems number a
+    // file anew once nobody has it open, and others keep an open one under
+    // another name.
+    let same = metadata_at(directory.as_raw_fd(), &name)
+        .is_ok_and(|named| (named.dev, named.ino) == (created.dev(), created.ino()));
     drop(file);
-    if metadata_at(directory.as_raw_fd(), &name)
-        .is_ok_and(|named| (named.dev, named.ino) == (created.dev(), created.ino()))
-    {
+    if same {
         let _ = retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) });
     }
     Ok(value)

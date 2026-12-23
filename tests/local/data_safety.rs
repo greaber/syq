@@ -294,7 +294,8 @@ fn a_new_destination_swapped_for_another_accounts_directory_gets_nothing() {
     let script = r#"
 "$@" 2> errors &
 copy=$!
-while [ ! -e ready ]; do [ ! -s errors ]; sleep 0.01; done
+for try in $(seq 2000); do [ ! -e ready ] || break; sleep 0.01; done
+[ -e ready ]
 mount --bind /usr dst
 touch continue
 wait $copy"#;
@@ -315,6 +316,7 @@ wait $copy"#;
             format!("{hook}_SUFFIX=dst"),
             format!("{hook}_READY_FILE={}", t.s("ready")),
             format!("{hook}_CONTINUE_FILE={}", t.s("continue")),
+            format!("SYQ_TEST_OFFERED_CONTENTS={}", t.s("offered")),
             format!("FAKE_REMOTE_HOME={}", t.s("remote-home")),
             format!("FAKE_REMOTE_BIN={}", t.s("remote-bin")),
             format!("FAKE_RSH_LOG={}", t.s("rsh.log")),
@@ -343,6 +345,8 @@ wait $copy"#;
             "{case}"
         );
         assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+        let offered = upload && placement == "--into";
+        assert_eq!(t.path("offered").exists(), offered, "{case}");
     }
 }
 
@@ -359,8 +363,8 @@ fn a_new_destination_may_show_another_owner_as_all_new_files_do() {
     let syq = env!("CARGO_BIN_EXE_syq");
     for command in [
         "syq cp --srcs-in src --into-new a/b",
-        "syq cp --src-fd 0 --as c/d/file < src/file",
-        "cat src/file > pipe/file & syq cp pipe/file --into-new e/f",
+        "cat src/file > pipe/file & syq cp pipe/file --into-new c/d",
+        "syq cp --src-fd 0 --as e/f/file < src/file",
         "syq mv src/file --into-new g/h",
     ] {
         let _ = fs::remove_file(t.path("probes"));
