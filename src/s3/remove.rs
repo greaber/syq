@@ -1,5 +1,12 @@
 //! Explicit S3 removal. Resolve every selector before issuing any DELETE.
-use super::{client, delete, local, tuning};
+use super::{
+    client, delete,
+    listing::{
+        self,
+        engine::{self, Store},
+    },
+    local, tuning,
+};
 use crate::{
     cli::{Args, Location, SourceSelection},
     progress::Progress,
@@ -14,8 +21,9 @@ use aws_smithy_runtime_api::{
 };
 use aws_smithy_types::config_bag::ConfigBag;
 use futures_util::{stream, StreamExt};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::{atomic::Ordering::Relaxed, Arc};
+use std::sync::{atomic::Ordering::Relaxed, Arc, Mutex};
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct RemoveFlags {
@@ -73,32 +81,68 @@ impl Entry {
     }
 }
 
-async fn versions(
-    client: &Client,
-    requests: &Arc<tuning::Budget>,
-    bucket: &str,
-    prefix: &str,
-    exact: bool,
-) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    let mut key_marker = None;
-    let mut version_marker = None;
-    let mut seen = HashSet::new();
-    loop {
-        let page = client
+/// Where the next page of a version listing starts.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct Markers {
+    key: String,
+    version: Option<String>,
+}
+
+/// A page of a version listing.
+struct VersionPage {
+    entries: Vec<Entry>,
+    prefixes: Vec<String>,
+    next: Option<Markers>,
+    /// Whether the response said that the listing ends here.
+    complete: bool,
+}
+
+/// Reads the versions and delete markers in a bucket.
+struct Versions<'a> {
+    client: &'a Client,
+    requests: &'a Arc<tuning::Budget>,
+    bucket: &'a str,
+    /// Every version on a page that [`Store::page`] returned. The listing
+    /// engine knows only their keys, and may read a page a second time as part
+    /// of another listing, so a version can be here twice.
+    found: Mutex<Vec<Entry>>,
+    /// The markers used for each prefix, none of which may come again.
+    used: Mutex<HashSet<(String, Markers)>>,
+}
+
+impl Versions<'_> {
+    async fn read(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        from: Option<Markers>,
+    ) -> Result<VersionPage> {
+        if let Some(from) = &from {
+            anyhow::ensure!(
+                self.used
+                    .lock()
+                    .unwrap()
+                    .insert((prefix.to_owned(), from.clone())),
+                "S3 version listing repeated pagination markers"
+            );
+        }
+        let (key_marker, version_marker) = from.map(|m| (m.key, m.version)).unzip();
+        let page = self
+            .client
             .list_object_versions()
-            .bucket(bucket)
+            .bucket(self.bucket)
             .prefix(prefix)
-            .set_delimiter(exact.then(|| "/".to_owned()))
+            .set_delimiter(delimiter.then(|| "/".to_owned()))
             .set_key_marker(key_marker)
-            .set_version_id_marker(version_marker)
+            .set_version_id_marker(version_marker.flatten())
             .send();
-        let slot = requests.acquire().await;
-        let output = slot.run(page).await.map_err(|e| {
+        // The slot is free again before the page is read.
+        let output = self.requests.acquire().await.run(page).await;
+        let output = output.map_err(|e| {
             let message = client::failure("list S3 versions", &e);
             anyhow::Error::new(e.into_service_error()).context(message)
         })?;
-        let mut past_exact = false;
+        let mut entries = Vec::new();
         for (key, version, marker) in output
             .versions()
             .iter()
@@ -118,10 +162,6 @@ async fn versions(
             let version = version
                 .filter(|v| !v.is_empty())
                 .context("S3 version listing omitted version ID")?;
-            if exact && key != prefix {
-                past_exact = true;
-                continue;
-            }
             entries.push(Entry {
                 key: key.into(),
                 version: Some(version.into()),
@@ -129,40 +169,127 @@ async fn versions(
                 selector: 0,
             });
         }
-        if output.is_truncated() != Some(true) {
+        let prefixes = output
+            .common_prefixes()
+            .iter()
+            .filter_map(|p| p.prefix().map(str::to_owned))
+            .collect();
+        let next = if output.is_truncated() == Some(true) {
+            Some(Markers {
+                key: output
+                    .next_key_marker()
+                    .filter(|s| !s.is_empty())
+                    .context("truncated S3 version listing omitted key marker")?
+                    .to_owned(),
+                version: output.next_version_id_marker().map(str::to_owned),
+            })
+        } else {
             anyhow::ensure!(
                 output.next_key_marker().is_none_or(str::is_empty)
                     && output.next_version_id_marker().is_none_or(str::is_empty),
                 "S3 version listing returned continuation markers without IsTruncated=true"
             );
-            break;
-        }
-        key_marker = Some(
-            output
-                .next_key_marker()
-                .filter(|s| !s.is_empty())
-                .context("truncated S3 version listing omitted key marker")?
-                .to_owned(),
-        );
-        // Later keys or rolled-up prefixes mean this page passed the exact
-        // key. Do not interpret continuation markers: providers may encode
-        // additional state in them (including MinIO's listing cache identity).
-        if exact
-            && (past_exact
-                || output.common_prefixes().iter().any(|p| {
-                    p.prefix()
-                        .is_some_and(|p| p.starts_with(prefix) && p != prefix)
-                }))
-        {
-            break;
-        }
-        version_marker = output.next_version_id_marker().map(str::to_owned);
-        anyhow::ensure!(
-            seen.insert((key_marker.clone(), version_marker.clone())),
-            "S3 version listing repeated pagination markers"
-        );
+            None
+        };
+        Ok(VersionPage {
+            entries,
+            prefixes,
+            next,
+            complete: output.is_truncated() == Some(false),
+        })
     }
-    Ok(entries)
+
+    /// The versions of the key `key`.
+    async fn of_key(&self, key: &str) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        let mut from = None;
+        loop {
+            let page = self.read(key, true, from).await?;
+            let listed = page.entries.len();
+            let before = entries.len();
+            entries.extend(page.entries.into_iter().filter(|entry| entry.key == key));
+            // Later keys or rolled-up prefixes mean this page passed the exact
+            // key. Do not interpret continuation markers: providers may encode
+            // additional state in them (including MinIO's listing cache identity).
+            let passed = entries.len() - before < listed
+                || page.prefixes.iter().any(|p| p.starts_with(key) && p != key);
+            match page.next {
+                Some(next) if !passed => from = Some(next),
+                _ => return Ok(entries),
+            }
+        }
+    }
+
+    /// Every version beneath `prefix`, in key order, with up to `concurrency`
+    /// requests at a time. Some may be there twice.
+    async fn beneath(mut self, prefix: &str, mut concurrency: usize) -> Result<Vec<Entry>> {
+        loop {
+            match engine::enumerate_prefix(&self, prefix, concurrency, None, |_| Ok(())).await {
+                Ok(_) => break,
+                // A policy may allow listing only the prefix itself.
+                Err(error)
+                    if concurrency > 1
+                        && error.is::<engine::PartFailed>()
+                        && error
+                            .downcast_ref::<client::RequestFailure>()
+                            .is_some_and(client::RequestFailure::denied) =>
+                {
+                    concurrency = 1;
+                    *self.found.get_mut().unwrap() = Vec::new();
+                    *self.used.get_mut().unwrap() = HashSet::new();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let mut found = self.found.into_inner().unwrap();
+        // The versions of one key stay in the order the service gave them.
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(found)
+    }
+}
+
+/// Lists directories side by side, as other listings do for a store that does
+/// not document its order. Each listing goes on from the markers the service
+/// gave, so the versions of a key are never divided.
+impl Store for Versions<'_> {
+    fn ordered(&self) -> bool {
+        listing::lists_in_key_order(self.bucket)
+    }
+
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<engine::Page> {
+        let from = token.map(serde_json::from_str).transpose()?;
+        let page = match self.read(prefix, delimiter, from).await {
+            Ok(page) => page,
+            // The engine asks for directories only to list them side by side,
+            // and otherwise goes on without them.
+            Err(_) if delimiter => return Ok(engine::Page::default()),
+            Err(error) => return Err(error),
+        };
+        let entries = page.entries.iter().map(|entry| engine::Entry {
+            key: entry.key.clone(),
+            size: 0,
+            last_modified: None,
+            etag: None,
+            storage_class: None,
+        });
+        let entries = entries.collect();
+        self.found.lock().unwrap().extend(page.entries);
+        Ok(engine::Page {
+            entries,
+            prefixes: page.prefixes,
+            next: page
+                .next
+                .map(|next| serde_json::to_string(&next))
+                .transpose()?,
+            complete: page.complete,
+        })
+    }
 }
 
 // Removal only needs the response status. Scope this to its existence probe:
@@ -297,8 +424,16 @@ impl<'a> Lookup<'a> {
             SourceSelection::Directory | SourceSelection::Contents
         );
         let use_versions = args.storage.remove.s3_all_versions || exact_version.is_some();
+        let versions = || Versions {
+            client,
+            requests: &self.requests,
+            bucket,
+            found: Default::default(),
+            used: Default::default(),
+        };
+        let concurrency = options.concurrency.min(self.requests.capacity());
         let mut listed = if use_versions && !key.is_empty() && !directory {
-            versions(client, &self.requests, bucket, &key, true).await?
+            versions().of_key(&key).await?
         } else {
             Vec::new()
         };
@@ -321,7 +456,8 @@ impl<'a> Lookup<'a> {
                 slot.run(present(client, bucket, &key)).await?
             };
         if use_versions && exact_version.is_none() && !exact {
-            listed.extend(versions(client, &self.requests, bucket, &prefix, false).await?);
+            let concurrency = concurrency.min(client::LISTING_REQUESTS);
+            listed.extend(versions().beneath(&prefix, concurrency).await?);
         }
         if !directory && !exact && exact_version.is_none() {
             let has_children = if use_versions {
@@ -344,7 +480,7 @@ impl<'a> Lookup<'a> {
                     self.endpoint,
                     bucket,
                     &prefix,
-                    options.concurrency.min(self.requests.capacity()),
+                    concurrency,
                     client::ListOptions {
                         requests: Some(&self.requests),
                         ..Default::default()

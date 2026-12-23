@@ -222,6 +222,13 @@ struct Bucket {
     keys: Mutex<std::collections::BTreeSet<String>>,
     /// Keys and prefixes answered with this status, this late.
     refused: Vec<(&'static str, u16, u64)>,
+    /// Versions in the order of a listing: key, version and whether it is a
+    /// delete marker. Without any, each key has the version `v`.
+    history: Vec<(String, String, bool)>,
+    /// The status of a listing by directory, if it is refused.
+    delimiter: Option<u16>,
+    /// The only prefix that a policy allows listing, if there is one.
+    allowed: Option<&'static str>,
     log: Mutex<Vec<String>>,
     /// Requests being answered, and the most there were at once.
     active: std::sync::atomic::AtomicUsize,
@@ -255,25 +262,89 @@ impl Bucket {
             return (if keys.contains(&name) { 200 } else { 404 }, String::new());
         }
         assert_eq!(method, "GET", "planning only reads");
-        let found = keys.iter().filter(|key| key.starts_with(&name));
-        let found = found.map(|key| {
-            if query.contains_key("versions") {
-                format!("<Version><Key>{key}</Key><VersionId>v</VersionId></Version>")
-            } else {
-                format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>")
+        if query.contains_key("versions") {
+            let field = |field: &str| query.get(field).map(|value| value.to_string());
+            if let Some(status) = self.delimiter.filter(|_| query.contains_key("delimiter")) {
+                return (status, String::new());
             }
-        });
-        let root = if query.contains_key("versions") {
-            "ListVersionsResult"
-        } else {
-            "ListBucketResult"
-        };
-        let found = found.collect::<String>();
+            if self.allowed.is_some_and(|allowed| allowed != name) {
+                return (403, String::new());
+            }
+            let every = keys.iter().map(|key| (key.clone(), "v".to_owned(), false));
+            let history = match &self.history[..] {
+                [] => every.collect(),
+                history => history.to_vec(),
+            };
+            return (200, versions_page(&history, &name, field));
+        }
+        let found = keys.iter().filter(|key| key.starts_with(&name));
+        let found = found
+            .map(|key| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>"))
+            .collect::<String>();
         (
             200,
-            format!("<{root}><IsTruncated>false</IsTruncated>{found}</{root}>"),
+            format!("<ListBucketResult><IsTruncated>false</IsTruncated>{found}</ListBucketResult>"),
         )
     }
+}
+
+/// A page of at most 1000 versions and common prefixes of `history`.
+fn versions_page(
+    history: &[(String, String, bool)],
+    prefix: &str,
+    field: impl Fn(&str) -> Option<String>,
+) -> String {
+    let directory = |key: &str| {
+        let rest = key[prefix.len()..].find('/')?;
+        field("delimiter").map(|_| key[..=prefix.len() + rest].to_owned())
+    };
+    // A page goes on after a version, or after a common prefix.
+    let after = field("key-marker").map(|key| {
+        let version = field("version-id-marker");
+        let last = history.iter().rposition(|(k, v, _)| match &version {
+            Some(version) => *k == key && v == version,
+            None => k.starts_with(&key),
+        });
+        last.unwrap() + 1
+    });
+    let mut items = 0;
+    let mut last: Option<(String, Option<&str>)> = None;
+    let mut found = String::new();
+    let mut more = false;
+    for (key, version, marker) in &history[after.unwrap_or(0)..] {
+        if !key.starts_with(prefix) {
+            continue;
+        }
+        let directory = directory(key);
+        if let (Some(directory), Some((last, None))) = (&directory, &last) {
+            if directory == last {
+                continue;
+            }
+        }
+        if items == 1000 {
+            more = true;
+            break;
+        }
+        items += 1;
+        if let Some(directory) = directory {
+            found += &format!("<CommonPrefixes><Prefix>{directory}</Prefix></CommonPrefixes>");
+            last = Some((directory, None));
+        } else {
+            let tag = if *marker { "DeleteMarker" } else { "Version" };
+            found += &format!("<{tag}><Key>{key}</Key><VersionId>{version}</VersionId></{tag}>");
+            last = Some((key.clone(), Some(version)));
+        }
+    }
+    let mut next = String::new();
+    if let Some((key, version)) = last.filter(|_| more) {
+        next += &format!("<NextKeyMarker>{key}</NextKeyMarker>");
+        if let Some(version) = version {
+            next += &format!("<NextVersionIdMarker>{version}</NextVersionIdMarker>");
+        }
+    }
+    format!(
+        "<ListVersionsResult><IsTruncated>{more}</IsTruncated>{next}{found}</ListVersionsResult>"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -306,6 +377,17 @@ async fn planned(
     listed: Option<&HashSet<String>>,
     adjust: impl FnOnce(&mut Args),
 ) -> (Result<Vec<(String, u64)>>, Vec<serde_json::Value>) {
+    let (entries, records) = planned_entries(bucket, selectors, listed, adjust).await;
+    let selected = |entries: Vec<Entry>| entries.into_iter().map(|e| (e.key, e.selector));
+    (entries.map(|e| selected(e).collect()), records)
+}
+
+async fn planned_entries(
+    bucket: &Arc<Bucket>,
+    selectors: &[&str],
+    listed: Option<&HashSet<String>>,
+    adjust: impl FnOnce(&mut Args),
+) -> (Result<Vec<Entry>>, Vec<serde_json::Value>) {
     let endpoint = "https://storage.example";
     let temp = crate::test_support::tempdir().unwrap();
     let results = temp.path().join("results");
@@ -347,7 +429,7 @@ async fn planned(
     let entries = plan(&lookup, &progress, &mut summary).await;
     let records = std::fs::read_to_string(results).unwrap();
     (
-        entries.map(|entries| entries.into_iter().map(|e| (e.key, e.selector)).collect()),
+        entries,
         records
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -448,4 +530,75 @@ async fn a_move_looks_up_only_what_its_copy_could_add_to() {
     let remove: Vec<_> = remove.into_iter().map(|entry| entry.key).collect();
     assert_eq!(remove, ["named", "tree/a"]);
     assert_eq!(new, ["absent", "tree/new"]);
+}
+
+/// Every version is found once however the prefix is divided, also where a
+/// directory holds only delete markers, or one key fills several pages.
+#[tokio::test(start_paused = true)]
+async fn version_histories_are_listed_by_directory_and_whole() {
+    let mut history = Vec::new();
+    let mut add = |key: String, version: usize, marker| {
+        history.push((key, format!("v{version}"), marker));
+    };
+    add("tree-other/file".into(), 0, false);
+    add("tree/".into(), 0, false);
+    for directory in 0..8 {
+        for i in 0..1500 {
+            let (key, version) = match directory {
+                2 => ("many".to_owned(), i),
+                _ => (format!("k{:04}", i / 3), i % 3),
+            };
+            let marker = directory == 5 || (directory != 2 && i % 3 == 0);
+            add(format!("tree/d{directory}/{key}"), version, marker);
+        }
+    }
+    add("tree/last".into(), 1, true);
+    add("tree/last".into(), 0, false);
+    let expected: Vec<_> = history[1..].to_vec();
+    let one: fn(&mut Args) = |args| {
+        args.transfer.tuning_options = Some("s3-requests=1".parse().unwrap());
+    };
+    let pages = expected.len().div_ceil(1000);
+    // A policy may refuse the directories, or a service the delimiter.
+    for (limit, allowed, delimiter, most, requests) in [
+        (None, None, None, 8, 8 * 2 + 2),
+        (Some(one), None, None, 1, pages),
+        (None, Some("tree/"), None, 8, pages + 2 + 8),
+        (None, None, Some(501), 2, pages + 1),
+        (None, None, Some(403), 2, pages + 1),
+    ] {
+        let bucket = Arc::new(Bucket {
+            history: history.clone(),
+            allowed,
+            delimiter,
+            ..Default::default()
+        });
+        let (entries, _) = planned_entries(&bucket, &["--src-dir=tree"], None, |args| {
+            args.storage.remove.s3_all_versions = true;
+            if let Some(limit) = limit {
+                limit(args);
+            }
+        })
+        .await;
+        let entries: Vec<_> = entries
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.key, entry.version.unwrap(), entry.marker))
+            .collect();
+        // Delete markers go last. Each kind keeps the order of the listing.
+        let (markers, data): (Vec<_>, Vec<_>) = expected.iter().cloned().partition(|e| e.2);
+        assert!(
+            entries == [data, markers].concat(),
+            "{allowed:?} {delimiter:?}"
+        );
+        let sent = bucket.log.lock().unwrap().len();
+        assert!(
+            sent <= requests,
+            "{sent} requests, {allowed:?} {delimiter:?}"
+        );
+        assert!(bucket.most.load(Relaxed) <= most);
+        if limit.is_none() && allowed.is_none() && delimiter.is_none() {
+            assert_eq!(bucket.most.load(Relaxed), most);
+        }
+    }
 }

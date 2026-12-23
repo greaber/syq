@@ -108,6 +108,35 @@ def check():
         assert len(versions('many')) == 1003
         run(['many', '--s3-all-versions'])
         assert not versions('many')
+        # Directories are listed side by side, also one that holds only delete markers.
+        large = root / 'large'
+        for name in 'abcd':
+            (large / name).mkdir(parents=True)
+            for i in range(1100):
+                (large / name / f'{i:04}').touch()
+        copy = [c.SYQ, 'cp', '--no-progress', *c.header_args(), '--srcs-in', large,
+                '--to', 's3://' + c.BUCKET, '--into', 'large', '--s3-directory-markers', 'none']
+        subprocess.run([*map(str, copy)], check=True, timeout=120)
+        for i in range(20):
+            c.request('PUT', f'large/c-marked/{i}', b'')
+        run(['--src-dir', 'large/b', '--src-dir', 'large/c-marked'])
+        for key, version, marker in versions('large/c-marked/'):
+            if not marker:
+                c.request('DELETE', key, query={'versionId': version})
+        c.request('PUT', 'large/file', b'direct')
+        stored = versions('large/')
+        assert len(stored) == 5521 and sum(e[2] for e in stored) == 1120
+        results = root / 'large.ndjson'
+        os.environ['SYQ_TEST_S3_REPORT_SPLITS'] = '1'
+        preview = run(['--src-dir', 'large', '--s3-all-versions', '--dry-run', '--results', results])
+        del os.environ['SYQ_TEST_S3_REPORT_SPLITS']
+        assert 'listing split by directory' in preview.stderr, preview.stderr
+        records = [json.loads(line) for line in results.read_text().splitlines()]
+        traces = [(r['path']['value'], r['s3_version_id'], r['s3_delete_marker'])
+                  for r in records if r['type'] == 'removal_trace']
+        assert sorted(traces) == sorted(stored)
+        run(['--src-dir', 'large', '--s3-all-versions'])
+        assert not versions('large/')
         # The literal null version ID remains usable after versioning is suspended.
         c.request('PUT', query={'versioning': ''}, data=b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>')
         c.request('PUT', 'null-version', b'x')
