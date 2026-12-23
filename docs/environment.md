@@ -66,6 +66,7 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 | `.syq-install.json` beside a standalone install's `syq` | Install receipt that `syq --self-update` reads. Installs made before 0.6.0 keep theirs in `~/.config/syq/install.json`, and the next self-update copies it here |
 | `~/.local/lib/syq/` | [Stored releases and helpers](#stored-releases-and-helpers) |
 | `$XDG_RUNTIME_DIR/syq-persist-UID/` | Persistent connection sockets |
+| `$TMPDIR/syq-persist-UID/`, or in `/tmp` on macOS | Sockets of other SSH connections, during a command and [for five seconds after it](security.md#after-a-command) |
 | `$XDG_RUNTIME_DIR/syq-UID/` | Sockets of copies that are running |
 | `~/.syq-destinations-v3/` | Registered receiving names on a server |
 | `~/.local/state/syq/enrollments/` | Your [restricted-copy enrollments](remote-reference.md#enrollment), with their entry keys |

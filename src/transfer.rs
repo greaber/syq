@@ -1192,6 +1192,18 @@ fn print_benchmark_observations(opts: &Opts) {
     }
 }
 
+/// How far a command shares its SSH connection. The default is within the
+/// command.
+#[derive(Default)]
+struct Sharing {
+    /// An `--rsh` command's own ssh options.
+    ssh: Option<crate::persistence::SshOptions>,
+    /// With persistence on, the connection stays open.
+    persist: bool,
+    /// Otherwise, the login may go on to the next command.
+    keep: bool,
+}
+
 pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
     if let Some(spec) = crate::destination::account_copy::operation(loc, args)? {
         return Ok(Endpoint::Remote(spec));
@@ -1212,7 +1224,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 .clone()
                 .or_else(|| args.receiver.restricted_grant.clone())
                 .or_else(|| args.receiver.source_directive.clone());
-            let rsh = parse_rsh(&args.rsh)?;
+            let mut rsh = parse_rsh(&args.rsh)?;
             if loc.port.is_some() && args.rsh.is_some() && !rsh[0].ends_with("ssh") {
                 bail!(
                     "an explicit endpoint SSH port requires the default ssh or an --rsh command whose executable is ssh"
@@ -1224,26 +1236,41 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
             // it by the invoking machine and never persists a login on the
             // server. An enrolled receiver's connections log in with the
             // copy's entry key, and share a connection as a copy without
-            // persistence does: one of the copy's own, which ends with it.
+            // persistence does: one of the copy's own, which ends with it. The
+            // same goes for whether the login may go on to the next command,
+            // except that a coordinator on a server never leaves one there.
             let named = crate::destination::is_named(&restricted_grant);
-            let sharing: Option<(Option<crate::persistence::SshOptions>, bool)> = match &args.rsh {
+            let sharing = match &args.rsh {
                 _ if restricted_grant.is_some() && !named => {
-                    crate::conn::shareable_ssh_options(&rsh).map(|_| (None, false))
+                    crate::conn::shareable_ssh_options(&rsh).map(|_| Sharing::default())
                 }
-                None => Some((None, true)),
+                None => Some(Sharing {
+                    ssh: None,
+                    persist: true,
+                    keep: !args.route.delegated,
+                }),
                 Some(_) if args.route.delegated || restricted_grant.is_some() => None,
                 Some(_) => crate::conn::shareable_ssh_options(&rsh).map(|sharing| {
-                    if sharing.options.is_empty() {
-                        return (None, sharing.persist);
-                    }
-                    let directory = std::env::current_dir().ok();
-                    match crate::conn::persistent_ssh_options(sharing.options, directory.as_deref())
-                    {
-                        Some(options) => (Some(options), sharing.persist),
-                        // A relative path or command directory that cannot be
-                        // recorded cannot be keyed safely; share only within
-                        // this run.
-                        None => (None, false),
+                    let ssh = if sharing.options.is_empty() {
+                        None
+                    } else {
+                        let directory = std::env::current_dir().ok();
+                        let options = crate::conn::persistent_ssh_options(
+                            sharing.options,
+                            directory.as_deref(),
+                        );
+                        if options.is_none() {
+                            // A relative path or command directory that cannot
+                            // be recorded cannot be keyed safely; share only
+                            // within this run.
+                            return Sharing::default();
+                        }
+                        options
+                    };
+                    Sharing {
+                        ssh,
+                        persist: sharing.persist,
+                        keep: sharing.keep,
                     }
                 }),
             };
@@ -1252,7 +1279,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 // A receiving machine's route keeps a private connection for
                 // this run.
                 Some(_) if named => Some(Arc::new(SshMultiplexer::new()?)),
-                Some((ssh, persist)) => {
+                Some(Sharing { ssh, persist, keep }) => {
                     // Connection sharing and persistence only save logins. When
                     // their local state cannot be used, connect without them. An
                     // explicit --pscope is a command-line argument, so a bad one
@@ -1286,7 +1313,23 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                             None
                         }
                     };
-                    match persistent {
+                    let handing_on = || {
+                        // Debug output would go on after the command, and an
+                        // operation that handles signals itself might not end
+                        // its login when it is interrupted.
+                        let ends = crate::output::debug()
+                            || crate::process::signals::operation_cancels_on_signals();
+                        let multiplexer = (keep && !ends)
+                            .then(|| SshMultiplexer::handing_on().ok())
+                            .flatten()?;
+                        // Such a login does not run in this directory.
+                        if let Ok(directory) = std::env::current_dir() {
+                            let options = crate::conn::absolute_ssh_files(&rsh[1..], &directory);
+                            rsh.splice(1.., options);
+                        }
+                        Some(multiplexer)
+                    };
+                    match persistent.or_else(handing_on) {
                         Some(multiplexer) => Some(multiplexer),
                         None => SshMultiplexer::new()
                             .inspect_err(|error| {

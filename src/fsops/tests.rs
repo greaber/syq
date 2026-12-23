@@ -7871,6 +7871,26 @@ fn lookups_keep_their_order_and_go_to_the_pool_once_they_take_a_while() {
             assert!(alone < 4, "{alone}");
         }
     }
+    // What is kept for the next item stays on its thread, and is never from
+    // one that comes later.
+    for slow in [false, true] {
+        let found = look_up_each_with(
+            0..100,
+            || (std::thread::current().id(), Vec::new()),
+            |(thread, before), item: usize| {
+                if slow {
+                    std::thread::sleep(POOL_START / 4);
+                }
+                assert_eq!(*thread, std::thread::current().id());
+                assert!(before.last().is_none_or(|last| last + 1 == item));
+                before.push(item);
+                (item, before.len())
+            },
+        );
+        assert!(found.iter().map(|(item, _)| *item).eq(0..100));
+        let starts = found.iter().filter(|(_, count)| *count == 1).count();
+        assert!(starts >= if slow { 2 } else { 1 }, "{starts}");
+    }
     // One, or none, stays here.
     assert_eq!(look_up_each([7], |item| item), [7]);
     assert!(look_up_each([0; 0], |item| item).is_empty());
