@@ -29,6 +29,8 @@ const MARGIN: Duration = Duration::from_millis(20);
 pub(crate) struct BlockedPort {
     /// Exists while they are remembered. None without a cache directory.
     mark: Option<PathBuf>,
+    /// There is a mark, but it may be too old.
+    marked: bool,
     remembered: bool,
 }
 
@@ -46,7 +48,7 @@ impl BlockedPort {
             .unwrap_or_default()
     }
 
-    fn look_up_in<'a>(
+    pub(super) fn look_up_in<'a>(
         cache: &Path,
         host: &str,
         port: Option<u16>,
@@ -62,8 +64,10 @@ impl BlockedPort {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let mark = cache.join("syq/no-tcp").join(name);
+        let marked = open_directory(&mark, false).is_some() && mark.symlink_metadata().is_ok();
         Self {
-            remembered: open_directory(&mark, false).is_some() && is_recent(&mark),
+            marked,
+            remembered: marked && is_recent(&mark),
             mark: Some(mark),
         }
     }
@@ -90,6 +94,9 @@ impl BlockedPort {
 
     /// An address accepted a connection.
     pub(super) fn answered(&self) {
+        if !self.marked {
+            return;
+        }
         let Some((mark, name)) = self.mark_and_name() else {
             return;
         };
@@ -210,6 +217,7 @@ mod tests {
         let wait = |remembered, round_trip: Option<u64>| {
             let port = BlockedPort {
                 mark: None,
+                marked: remembered,
                 remembered,
             };
             port.wait(round_trip.map(Duration::from_millis), usual)

@@ -2497,6 +2497,8 @@ pub(crate) struct PendingTcpSetup {
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
     /// Told what the probes found.
     blocked: blocked_port::BlockedPort,
+    /// How long they would wait if it knew nothing.
+    usual_wait: std::time::Duration,
     /// Dropped with a setup that is not finished.
     _lookup: Option<RouteLookup>,
 }
@@ -3769,7 +3771,8 @@ impl RemoteSpec {
             let addresses = advertised.iter().map(|(address, _)| address.as_str());
             blocked_port::BlockedPort::look_up(&self.host, self.port, ports, addresses)
         };
-        let wait = blocked.wait(round_trip, self.route_probe_wait(round_trip));
+        let usual_wait = self.route_probe_wait(round_trip);
+        let wait = blocked.wait(round_trip, usual_wait);
         let spec = self.clone();
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
@@ -3811,6 +3814,7 @@ impl RemoteSpec {
             remote_congestion_control,
             probe,
             blocked,
+            usual_wait,
             _lookup: Some(lookup),
         })
     }
@@ -3895,6 +3899,7 @@ impl RemoteSpec {
             remote_congestion_control,
             probe,
             blocked,
+            usual_wait,
             _lookup,
         } = pending;
         let ProbedRoutes {
@@ -3917,12 +3922,12 @@ impl RemoteSpec {
             .collect();
         if addrs.is_empty() {
             // A refusal comes back at once and costs a copy no time.
-            if unanswered_after.is_some() {
-                if blocked.is_remembered() {
-                    await_late_answer(blocked, candidates, port);
-                } else {
-                    blocked.did_not_answer();
+            match unanswered_after {
+                Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
+                Some(waited) if waited < usual_wait => {
+                    await_late_answer(blocked, candidates, port, usual_wait);
                 }
+                _ => {}
             }
             return Err(NoTcpRoute { unanswered_after }.into());
         }
@@ -4287,8 +4292,14 @@ fn probe_candidates(
 
 /// This copy sends its data over SSH, after a short wait. Find out meanwhile
 /// whether an address only answers later than that, as one behind a relay may,
-/// so that the next copy waits for it.
-fn await_late_answer(blocked: blocked_port::BlockedPort, candidates: Vec<TcpCandidate>, port: u16) {
+/// so that the next copy waits for it. More than that copy's `usual` wait would
+/// be of no use.
+fn await_late_answer(
+    blocked: blocked_port::BlockedPort,
+    candidates: Vec<TcpCandidate>,
+    port: u16,
+    usual: std::time::Duration,
+) {
     // Each on its own, since the copy may end before the last one. That leaves
     // nothing behind.
     for candidate in candidates {
@@ -4296,7 +4307,7 @@ fn await_late_answer(blocked: blocked_port::BlockedPort, candidates: Vec<TcpCand
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
-                let answers = probe_candidates(vec![candidate], port, TCP_PROBE_CEILING);
+                let answers = probe_candidates(vec![candidate], port, usual);
                 if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
                     blocked.answered();
                 }

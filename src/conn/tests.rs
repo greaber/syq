@@ -4510,12 +4510,14 @@ fn route_probes_give_up_on_a_silent_address_after_their_bound() {
 #[test]
 fn a_blocked_data_port_is_remembered_until_an_address_answers() {
     let cache = crate::test_support::tempdir().unwrap();
-    std::env::set_var("XDG_CACHE_HOME", cache.path());
     let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
-    let look_up =
-        || blocked_port::BlockedPort::look_up("example", None, (1, 2), ["127.0.0.1"].into_iter());
+    let look_up = || {
+        let addresses = ["127.0.0.1"].into_iter();
+        blocked_port::BlockedPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
+    };
+    let usual_wait = std::time::Duration::from_secs(1);
     let finish = |answers: bool| {
         let candidate = TcpCandidate {
             address: "127.0.0.1".into(),
@@ -4539,6 +4541,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
             remote_congestion_control: None,
             probe: std::thread::spawn(move || Ok(probed)),
             blocked: look_up(),
+            usual_wait,
             _lookup: None,
         })
         .is_ok()
