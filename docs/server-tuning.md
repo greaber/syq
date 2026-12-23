@@ -32,11 +32,12 @@ fails, as it does when its TCP connection breaks. Where UDP is blocked, copies
 use TCP, and say so if the sender's TCP is one that loss slows down.
 
 Some networks limit UDP to a low speed. When something seems to hold a copy back,
-a few of its connections try TCP. If that turns out to be faster, the whole copy
-changes to TCP and says so. Over long distances this can take ten seconds or more,
-and up to a minute if the files have a few megabytes each. Every copy starts
-anew, so if you see that message often for a server, use `--no-udp`, which keeps
-data on TCP from the start. Streams from `--src-fd` or to `--as-fd` don't change.
+two of its connections try TCP. If that looks faster, the whole copy changes to
+TCP, and says so once TCP has stayed faster for a while. Over long distances the
+change can take ten seconds or more, and a minute or more if the files have a few
+megabytes each. Every copy starts anew, so if you see that message often for a
+server, use `--no-udp`, which keeps data on TCP from the start. Streams from
+`--src-fd` or to `--as-fd` don't change.
 
 TCP can also be faster on servers with several fast network cards, of which UDP
 uses only one, and on fast routes without loss when the sender runs short of CPU

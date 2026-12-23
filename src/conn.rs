@@ -4430,7 +4430,7 @@ struct Transport<R, W> {
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     worker_setup: Option<SetupWatch>,
     data_socket: Option<DataSocket>,
-    /// The path to give up on when a connection over UDP fails.
+    /// For one over UDP, or in place of one.
     udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,

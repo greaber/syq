@@ -361,7 +361,10 @@ impl Worker {
     /// Whether the worker, which could replace its connections now, should,
     /// because another kind is faster.
     pub(super) fn should_reconnect(&self) -> bool {
-        self.replaceable().any(|conn| conn.should_be_replaced())
+        // One that the tuner parks tries nothing.
+        self.is_outdated()
+            || self.gate.allowed(self.id)
+                && self.replaceable().any(|conn| conn.should_be_replaced())
     }
 
     /// Whether the worker leaves work that it has not begun to others: the
@@ -373,8 +376,9 @@ impl Worker {
     /// Whether the worker is to publish the file, whose last range `h` was.
     fn completes_file(&self, h: &RangeHandle) -> bool {
         if self.src.is_dead() {
-            // It has closed its source, which publishing takes. If the others
-            // have finished meanwhile, one of them does it.
+            // It has closed its source, which publishing takes. Nothing of the
+            // range is left to copy, so if the others have finished meanwhile,
+            // this only leaves the publication to one of them.
             let end = h.lock().unwrap().end;
             self.sched.retry_range(h, end);
             return false;
@@ -382,15 +386,15 @@ impl Worker {
         self.sched.range_done(h)
     }
 
-    /// The largest block to send. A connection that is on trial may turn out to
-    /// be slow, and is to finish what it has begun soon.
-    fn trial_limit(&self) -> u64 {
-        let on_trial = self.replaceable().any(|conn| conn.is_on_trial());
-        if on_trial {
-            256 << 10
-        } else {
-            u64::MAX
-        }
+    /// How large a block to send at most, and how much to have on its way. A
+    /// connection that is on trial may turn out to be slow, and should be able
+    /// to finish what it has begun in about the time it has had so far.
+    fn trial_limits(&self) -> (u64, u64) {
+        let trying = self.dst.replaceable();
+        let carried = trying.and_then(|conn| conn.carried_on_trial());
+        carried.map_or((u64::MAX, u64::MAX), |carried| {
+            (256 << 10, carried.max(512 << 10))
+        })
     }
 
     /// Whether the worker is leaving its connections for that reason.
@@ -446,8 +450,7 @@ impl Worker {
                         let Some(item) = self.take_own_login_before(item)? else {
                             return Ok(());
                         };
-                        self.process_item(item)?;
-                        self.settle_between_items(false)?;
+                        self.work_on(item)?;
                     }
                 }
                 continue;
@@ -478,9 +481,16 @@ impl Worker {
             let Some(item) = self.take_own_login_before(item)? else {
                 return Ok(());
             };
-            self.process_item(item)?;
-            self.settle_between_items(false)?;
+            self.work_on(item)?;
         }
+    }
+
+    fn work_on(&mut self, item: Item) -> Result<()> {
+        self.replaceable().for_each(|conn| conn.works(true));
+        self.process_item(item)?;
+        self.settle_between_items(false)?;
+        self.replaceable().for_each(|conn| conn.works(false));
+        Ok(())
     }
 
     /// Whether the worker's own login has finished: the worker moves to it,
@@ -3460,7 +3470,7 @@ impl Worker {
             return Ok(());
         }
 
-        let block = self.transfer_block().min(self.trial_limit());
+        let block = self.transfer_block().min(self.trial_limits().0);
         // Keep enough acknowledged requests in flight to cover the
         // round trip when a file outgrows the streamed patch pipeline.
         let (block, depth) = if compact
@@ -3870,11 +3880,11 @@ impl Worker {
                 }
                 self.send_range_write(write)?;
                 pending_writes.push_back((slot, expected_len, started));
-                while pending_writes.len() >= write_window
-                    || upload.as_ref().is_some_and(|upload| {
-                        pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>() >= upload.window()
-                    })
-                {
+                while pending_writes.len() >= write_window || {
+                    let most = upload.as_ref().map_or(u64::MAX, |upload| upload.window());
+                    let pending = pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>();
+                    pending >= most.min(self.trial_limits().1)
+                } {
                     let write = pending_writes.pop_front().expect("pending write");
                     slow |= self.receive_range_write(
                         job,
@@ -3982,7 +3992,10 @@ impl Worker {
             .opts
             .tuning
             .streaming_request_size(self.opts.block, self.bwlimit.as_deref());
-        let block = block.min(self.trial_limit());
+        // The worker can only change to another connection between two blocks.
+        // Over a slow one, a large block would take long.
+        let replaceable = self.src.replaceable().is_some();
+        let block = block.min(if replaceable { 512 << 10 } else { u64::MAX });
         // Do not advance the scheduler's claimed position when opening the
         // stream. Other workers may still steal the unread suffix. At a split
         // we notify the source at the next consumer block boundary, then

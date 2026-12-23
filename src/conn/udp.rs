@@ -344,10 +344,17 @@ impl Replaceable {
         connection.is_some_and(|connection| connection.is_outdated())
     }
 
-    /// Whether it is there to find out whether TCP is faster.
-    pub(crate) fn is_on_trial(&self) -> bool {
-        let connection = self.connection.as_ref();
-        connection.is_some_and(|connection| self.route.comparison.is_on_trial(connection))
+    /// Its worker begins to work, or has nothing to do for now.
+    pub(crate) fn works(&self, works: bool) {
+        if let Some(connection) = &self.connection {
+            connection.works(works);
+        }
+    }
+
+    /// How much it has carried if it is there to find out whether TCP is faster.
+    pub(crate) fn carried_on_trial(&self) -> Option<u64> {
+        let connection = self.connection.as_ref()?;
+        self.route.comparison.carried_on_trial(connection)
     }
 
     /// `error` ended it, which goes over UDP.
