@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures_util::{
     future::{Fuse, FusedFuture},
     stream::FuturesUnordered,
-    FutureExt, StreamExt, TryStreamExt,
+    FutureExt, StreamExt, TryFutureExt, TryStreamExt,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -27,7 +27,7 @@ use std::{
     time::Duration,
 };
 pub(crate) use window::{most_parts, part_size};
-use window::{Part, Room, Share, Window};
+use window::{Room, Share, Window};
 
 /// One client/discovery context and shared part/request admission for the
 /// lifetime of a batch. Entry failures do not cancel this client's other jobs.
@@ -56,8 +56,9 @@ impl Session {
             Arc::default(),
             cancellation.clone(),
             authorization.clone(),
-            // A stream is one object; a failing request already ends it.
-            None,
+            // A failing request ends its stream, so nothing waits for this. But
+            // with it, the client tells the request limit of refusals.
+            Some(Arc::default()),
         )
         .await?;
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
@@ -68,7 +69,7 @@ impl Session {
             // concurrent producers.
             window: Arc::new(Window::new(
                 &options,
-                streams,
+                streams.min(controls.s3_objects),
                 controls.s3_requests,
                 controls.s3_request_limit,
             )),
@@ -92,17 +93,17 @@ impl Session {
             return Ok(());
         }
         let key = super::local::key_path(path)?;
-        let _request = self.window.requests.acquire().await;
-        let exact = !key.is_empty()
-            && client::head_output(&self.client, &self.options.bucket, &key, None)
-                .await?
-                .is_some();
+        let exact = !key.is_empty() && {
+            let head = client::head_output(&self.client, &self.options.bucket, &key, None);
+            self.window.request(head).await?.is_some()
+        };
         let prefix = if key.is_empty() {
             key
         } else {
             format!("{key}/")
         };
-        let children = client::prefix_exists(&self.client, &self.options.bucket, &prefix).await?;
+        let children = client::prefix_exists(&self.client, &self.options.bucket, &prefix);
+        let children = self.window.request(children).await?;
         anyhow::ensure!(
             match existence {
                 crate::cli::Existence::Any => true,
@@ -161,6 +162,12 @@ impl Session {
             cancel: None,
         }
     }
+    /// The checksum to send with a body, before that takes a slot: also its MD5
+    /// where the destination has asked for one.
+    async fn checksum(&self, algorithm: Algorithm, body: &Bytes) -> Result<Option<String>> {
+        let md5 = algorithm == Algorithm::None && self.content_md5.load(Relaxed);
+        digest(if md5 { Algorithm::Md5 } else { algorithm }, body).await
+    }
     async fn pace(&self, length: u64) {
         if let Some(limit) = &self.bandwidth {
             if length != 0 {
@@ -169,7 +176,7 @@ impl Session {
             }
         }
     }
-    async fn read(&self, input: Descriptor, share: &Share) -> Result<(Descriptor, Part)> {
+    async fn read(&self, input: Descriptor, share: &Share) -> Result<(Descriptor, Bytes)> {
         // Reserve before reading, so concurrent producers cannot each retain a
         // separate full multipart window. The permit travels with the bytes.
         let room = share.room(self.options.part_size).await?;
@@ -350,11 +357,8 @@ async fn execute(
                 return Ok(());
             }
             if plan.options.route == crate::s3::Route::Upload {
-                {
-                    let _request = plan.session.window.requests.acquire().await;
-                    if prepared.is_none() {
-                        check_placement(client, plan).await?;
-                    }
+                if prepared.is_none() {
+                    check_placement(client, plan).await?;
                 }
                 if controls.report.skipped() || controls.report.dry_run {
                     return Ok(());
@@ -416,14 +420,12 @@ async fn execute(
     if result.is_err() {
         cancelled.store(true, Relaxed);
         if let Some(id) = upload_id {
-            let abort = async {
-                let _request = plan.session.window.requests.acquire().await;
-                super::cancel::abort_upload(client, &plan.options.bucket, &plan.key, &id).await?;
-                Ok::<_, anyhow::Error>(())
-            };
+            // Without a slot, for which it could wait behind other streams'
+            // requests that the service refuses.
+            let abort = super::cancel::abort_upload(client, &plan.options.bucket, &plan.key, &id);
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(5), abort).await,
-                Ok(Ok(()))
+                Ok(Ok(_))
             ) {
                 crate::output::diagnostic!("syq cp: could not confirm multipart cleanup; inspect incomplete uploads for this object");
             }
@@ -462,6 +464,7 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
     if !inspect_placement && !plan.controls.metadata.skip_newer && !reject_existing {
         return Ok(());
     }
+    let window = &plan.session.window;
     // Match ordinary S3 cp: a new target must have neither an exact object
     // nor descendants; an existing container needs at least one prefixed key.
     // Existence checks do not need to decode object metadata.
@@ -476,7 +479,8 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
     let exact_head = if target.is_empty() {
         None
     } else {
-        let head = client::head_output(client, &plan.options.bucket, target, None).await;
+        let head = client::head_output(client, &plan.options.bucket, target, None);
+        let head = window.request(head).await;
         if inspect_placement || plan.controls.metadata.skip_newer {
             head?
         } else {
@@ -496,7 +500,9 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
             format!("{target}/")
         };
         let present = (!(existence == Existence::Existing && container) && exact)
-            || super::client::prefix_exists(client, &plan.options.bucket, &prefix).await?;
+            || window
+                .request(client::prefix_exists(client, &plan.options.bucket, &prefix))
+                .await?;
         if (existence == Existence::New && present)
             || (existence == Existence::Existing && !present)
         {
@@ -504,15 +510,13 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
         }
         if policy {
             let final_present = if container {
-                final_head =
-                    client::head_output(client, &plan.options.bucket, &plan.key, None).await?;
+                let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
+                final_head = window.request(head).await?;
+                let prefix = format!("{}/", plan.key.trim_end_matches('/'));
                 final_head.is_some()
-                    || super::client::prefix_exists(
-                        client,
-                        &plan.options.bucket,
-                        &format!("{}/", plan.key.trim_end_matches('/')),
-                    )
-                    .await?
+                    || window
+                        .request(client::prefix_exists(client, &plan.options.bucket, &prefix))
+                        .await?
             } else {
                 present
             };
@@ -531,7 +535,8 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
         && !policy
         && (plan.controls.metadata.skip_newer || (reject_existing && existence != Existence::New))
     {
-        let head = client::head_output(client, &plan.options.bucket, &plan.key, None).await;
+        let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
+        let head = window.request(head).await;
         final_head = if plan.controls.metadata.skip_newer {
             head?
         } else {
@@ -635,8 +640,9 @@ async fn upload(
     let mut check = controls.expected.start();
     let share = plan.session.window.enter();
     let (mut input, first) = plan.session.read(input, &share).await?;
-    check.add(&first.bytes)?;
-    if first.bytes.len() < size {
+    check.add(&first)?;
+    if first.len() < size {
+        drop(share);
         let length = check.finish()?;
         if let Some(id) = upload_id.as_ref() {
             plan.session.abort(&plan.key, id).await?;
@@ -644,17 +650,17 @@ async fn upload(
         }
         plan.session.pace(length).await;
         crate::descriptor_copy::fd::await_commit(commit).await?;
-        let checksum = algorithm.digest(&first.bytes);
-        let comparison = comparison_digest(plan, &first.bytes);
+        let checksum = plan.session.checksum(algorithm, &first).await?;
+        let comparison = comparison_digest(plan, &first);
         let mut request = plan.session.window.requests.acquire().await;
         let published = plan
             .session
             .upload_request(&plan.key, None, algorithm, checksum.as_deref(), &request)
             .send(
-                async { Ok(Algorithm::Md5.digest(&first.bytes).unwrap()) },
+                async { Ok(digest(Algorithm::Md5, &first).await?.unwrap()) },
                 |content_md5| {
                     let (metadata, checksum) = (&metadata, &checksum);
-                    let body = ByteStream::from(first.bytes.clone());
+                    let body = ByteStream::from(first.clone());
                     async move {
                         Ok(client
                             .put_object()
@@ -710,7 +716,6 @@ async fn upload(
     let id = if let Some(id) = upload_id.as_ref() {
         id.clone()
     } else {
-        let request = plan.session.window.requests.acquire().await;
         let create = client
             .create_multipart_upload()
             .set_metadata(metadata.clone())
@@ -722,12 +727,10 @@ async fn upload(
                     .then_some(aws_sdk_s3::types::ChecksumAlgorithm::Sha256),
             )
             .send();
-        let created = request
-            .run(create)
+        let created = (plan.session.window.request(create))
             .await
             .map_err(|e| e.into_service_error())
             .context("create multipart upload")?;
-        drop(request);
         let id = created
             .upload_id()
             .context("S3 omitted upload ID")?
@@ -743,8 +746,9 @@ async fn upload(
         if number > 10_000 {
             bail!("stream exceeds 10,000 multipart parts; rerun with a larger --performance-tuning s3-part-size=SIZE");
         }
-        let last = data.bytes.len() < size;
-        pending.push(upload_part(client, plan, &id, number, data, algorithm));
+        let last = data.len() < size;
+        let part = upload_part(client, plan, &id, number, data, algorithm);
+        pending.push(share.ask(part));
         number += 1;
         if last {
             break;
@@ -763,8 +767,8 @@ async fn upload(
         };
         input = next.0;
         data = next.1;
-        check.add(&data.bytes)?;
-        if data.bytes.is_empty() {
+        check.add(&data)?;
+        if data.is_empty() {
             drop(data);
             break;
         }
@@ -772,10 +776,10 @@ async fn upload(
     while let Some(part) = pending.try_next().await? {
         completed.push(part);
     }
+    drop(share);
     check.finish()?;
     completed.sort_by_key(|p| p.0.part_number());
     crate::descriptor_copy::fd::await_commit(commit).await?;
-    let request = plan.session.window.requests.acquire().await;
     let publish = client
         .complete_multipart_upload()
         .bucket(&options.bucket)
@@ -795,8 +799,7 @@ async fn upload(
         .customize()
         .config_override(client::long_response_timeouts())
         .send();
-    let published = request.run(publish).await;
-    drop(request);
+    let published = plan.session.window.request(publish).await;
     if let Err(error) = published {
         if protects_existing(plan)
             && plan.placement.existence != crate::cli::Existence::New
@@ -838,24 +841,25 @@ async fn accept_existing(
         "destination already exists: {} (--if-exists=error)",
         plan.key
     );
-    let _request = plan.session.window.requests.acquire().await;
+    let mut request = plan.session.window.requests.acquire().await;
     let expected_len: i64 = parts.iter().map(|(_, len)| *len as i64).sum();
     let mut captured_etag: Option<String> = None;
     let etag = {
         let mut attempt = 0;
         loop {
-            let result = client
+            let get = client
                 .get_object()
                 .bucket(&plan.options.bucket)
                 .key(&plan.key)
                 .customize()
                 .config_override(client::without_sdk_retries())
-                .send()
-                .await;
-            let object = match result {
+                .send();
+            let object = match request.run(get).await {
                 Ok(object) => object,
                 Err(e) if super::transfer::retryable(&e) && attempt < plan.options.retries => {
-                    super::retry::after_error(attempt, &e).await;
+                    request
+                        .back_off(super::retry::error_delay(attempt, &e))
+                        .await;
                     attempt += 1;
                     continue;
                 }
@@ -926,7 +930,7 @@ async fn accept_existing(
             }
             if let Some(error) = retry_error {
                 if attempt < plan.options.retries {
-                    super::backoff(attempt).await;
+                    request.back_off(super::retry::delay(attempt, false)).await;
                     attempt += 1;
                     continue;
                 }
@@ -935,11 +939,12 @@ async fn accept_existing(
             break etag;
         }
     };
-    drop(_request);
+    request.completed(expected_len as u64);
+    drop(request);
+    let window = &plan.session.window;
     if metadata_update_flags(plan) != 0 {
-        let _request = plan.session.window.requests.acquire().await;
-        let head = client::head_output(client, &plan.options.bucket, &plan.key, None)
-            .await?
+        let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
+        let head = (window.request(head).await?)
             .context("S3 destination disappeared before metadata update")?;
         anyhow::ensure!(
             head.e_tag() == Some(&etag),
@@ -956,20 +961,17 @@ async fn accept_existing(
                     plan.session.authorization.is_none(),
                     "S3 destination changed after metadata preparation"
                 );
-                *metadata_update = Some(Box::new(
-                    super::metadata_copy::Prepared::prepare(
-                        client,
-                        &plan.options,
-                        &plan.key,
-                        &head,
-                        fields,
-                        plan.options.part_size,
-                        metadata_copy_limit(plan),
-                    )
-                    .await?,
-                ));
+                let update = super::metadata_copy::Prepared::prepare(
+                    client,
+                    &plan.options,
+                    &plan.key,
+                    &head,
+                    fields,
+                    plan.options.part_size,
+                    metadata_copy_limit(plan),
+                );
+                *metadata_update = Some(Box::new(window.request(update).await?));
             }
-            drop(_request);
             let result = metadata_update
                 .as_ref()
                 .unwrap()
@@ -977,7 +979,7 @@ async fn accept_existing(
                     client,
                     &plan.options.bucket,
                     plan.options.concurrency,
-                    || async { Ok(plan.session.window.requests.acquire().await) },
+                    || async { Ok(window.requests.acquire().await) },
                 )
                 .await;
             metadata_update.take();
@@ -1061,14 +1063,14 @@ async fn upload_part(
     plan: &Plan<'_>,
     id: &str,
     number: i32,
-    data: Part,
+    data: Bytes,
     algorithm: Algorithm,
 ) -> Result<(CompletedPart, Option<String>, u64)> {
     let controls = plan.controls;
-    let length = data.bytes.len() as u64;
+    let length = data.len() as u64;
     plan.session.pace(length).await;
-    let checksum = digest(algorithm, &data.bytes).await?;
-    let comparison = comparison_digest(plan, &data.bytes);
+    let checksum = plan.session.checksum(algorithm, &data).await?;
+    let comparison = comparison_digest(plan, &data);
     let mut request = plan.session.window.requests.acquire().await;
     let output = plan
         .session
@@ -1080,10 +1082,10 @@ async fn upload_part(
             &request,
         )
         .send(
-            async { Ok(digest(Algorithm::Md5, &data.bytes).await?.unwrap()) },
+            async { Ok(digest(Algorithm::Md5, &data).await?.unwrap()) },
             |content_md5| {
                 let checksum = &checksum;
-                let body = ByteStream::from(data.bytes.clone());
+                let body = ByteStream::from(data.clone());
                 async move {
                     Ok(client
                         .upload_part()
@@ -1132,7 +1134,6 @@ async fn download(
 ) -> Result<()> {
     let controls = plan.controls;
     // Read raw objects, including objects carrying another tool's metadata.
-    let request = plan.session.window.requests.acquire().await;
     let head = if let Some(head) = prepared {
         head
     } else {
@@ -1142,14 +1143,11 @@ async fn download(
             .key(&plan.key)
             .set_version_id(plan.options.source_version.clone())
             .send();
-        request
-            .run(head)
-            .await
+        (plan.session.window.request(head).await)
             .map_err(|e| e.into_service_error())
             .context("inspect source object")?
     };
     client::check_version(plan.options.source_version.as_deref(), head.version_id())?;
-    drop(request);
     let size = u64::try_from(
         head.content_length()
             .context("S3 HEAD omitted Content-Length")?,
@@ -1202,7 +1200,7 @@ async fn download(
     let etag = head.e_tag().context("S3 HEAD omitted ETag")?;
     // MinIO omits the header for the literal null version.
     let version = plan.options.source_version.as_deref().or(head.version_id());
-    let part_size = part_size(&plan.options);
+    let part_size = window::download_part(&plan.options, size);
     let count = size.div_ceil(part_size);
     let length = |index: u64| part_size.min(size - index * part_size);
     let mut check = controls.expected.start();
@@ -1214,7 +1212,7 @@ async fn download(
     // those that wait for the one that is being written. The requests go on
     // meanwhile, so that a slow reader does not make them look slow.
     let mut early = BTreeMap::new();
-    let mut ready = VecDeque::<Part>::new();
+    let mut ready = VecDeque::<Bytes>::new();
     let mut expected = 0;
     let mut output = Some(output);
     let mut write = std::pin::pin!(Fuse::terminated());
@@ -1230,7 +1228,7 @@ async fn download(
         if more && share.may_ask(reads.len(), early.len(), waiting) {
             room.set(share.room(length(next)).fuse());
         }
-        if reads.is_empty() && waiting == 0 && room.is_terminated() {
+        if next == count && reads.is_empty() && waiting == 0 && room.is_terminated() {
             break output.unwrap();
         }
         tokio::select! {
@@ -1239,14 +1237,14 @@ async fn download(
                 let range = start..start + length(next);
                 let (index, room) = (next, room?);
                 let part = read_part(client, plan, etag, version, size, range, room);
-                reads.push(async move { part.await.map(|part| (index, part)) });
+                reads.push(share.ask(part.map_ok(move |part| (index, part))));
                 next += 1;
             }
             Some(part) = reads.next(), if !reads.is_empty() => {
                 let (index, part) = part?;
                 early.insert(index, part);
                 while let Some(part) = early.remove(&expected) {
-                    check.add(&part.bytes)?;
+                    check.add(&part)?;
                     ready.push_back(part);
                     expected += 1;
                 }
@@ -1259,6 +1257,7 @@ async fn download(
             () = share.changed(), if next < count => {}
         }
     };
+    drop(share);
     check.finish()?;
     output.apply_metadata(controls.metadata, source_meta)?;
     drop(output); // Consumers must see EOF before their success acknowledgement.
@@ -1269,9 +1268,9 @@ async fn download(
 }
 
 /// Write one part, then give up its room in memory.
-async fn write_part(output: Descriptor, part: Part) -> Result<(Descriptor, u64)> {
-    let length = part.bytes.len() as u64;
-    Ok((output.write_chunk(part.bytes.clone()).await?, length))
+async fn write_part(output: Descriptor, part: Bytes) -> Result<(Descriptor, u64)> {
+    let length = part.len() as u64;
+    Ok((output.write_chunk(part).await?, length))
 }
 
 async fn read_part(
@@ -1282,7 +1281,7 @@ async fn read_part(
     size: u64,
     part: std::ops::Range<u64>,
     room: Room,
-) -> Result<Part> {
+) -> Result<Bytes> {
     let length = part.end - part.start;
     plan.session.pace(length).await;
     let mut request = plan.session.window.requests.acquire().await;
@@ -1355,7 +1354,7 @@ async fn read_part(
         }
         if !failed && buffer.len() as u64 == length {
             request.completed(length);
-            return Ok(room.fill(buffer.into()));
+            return Ok(room.fill(buffer));
         }
         if attempt == plan.options.retries {
             bail!("S3 range was interrupted or truncated");

@@ -293,29 +293,22 @@ impl Descriptor {
         }
     }
     pub async fn read_chunk(self, size: usize) -> Result<(Self, bytes::Bytes)> {
-        self.read(size, true, Vec::new()).await
+        let (input, bytes) = self.read(size, true, Vec::new()).await?;
+        Ok((input, bytes.into()))
     }
     /// As `read_chunk`, into a buffer that may have the space already.
-    pub async fn read_chunk_reusing(
-        self,
-        size: usize,
-        buffer: Vec<u8>,
-    ) -> Result<(Self, bytes::Bytes)> {
+    pub async fn read_chunk_reusing(self, size: usize, buffer: Vec<u8>) -> Result<(Self, Vec<u8>)> {
         self.read(size, true, buffer).await
     }
     /// Return available bytes promptly; only the first read waits for input.
     pub async fn read_available(self, size: usize) -> Result<(Self, bytes::Bytes)> {
-        self.read(size, false, Vec::new()).await
+        let (input, bytes) = self.read(size, false, Vec::new()).await?;
+        Ok((input, bytes.into()))
     }
-    async fn read(
-        mut self,
-        size: usize,
-        fill: bool,
-        buffer: Vec<u8>,
-    ) -> Result<(Self, bytes::Bytes)> {
+    async fn read(mut self, size: usize, fill: bool, buffer: Vec<u8>) -> Result<(Self, Vec<u8>)> {
         tokio::task::spawn_blocking(move || {
-            let data = self.read_reusing(size, fill, buffer)?;
-            Ok((self, bytes::Bytes::from(data)))
+            let bytes = self.read_reusing(size, fill, buffer)?;
+            Ok((self, bytes))
         })
         .await?
     }

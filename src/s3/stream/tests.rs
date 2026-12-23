@@ -252,6 +252,7 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
         bandwidth: None,
         content_md5: Default::default(),
     };
+    let free = session.window.free();
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(
             copy(&session, "a", input(b"abcdefghijklmnopqrstuvw"), true, None),
@@ -314,6 +315,7 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
     assert!(state.parts.is_empty());
     assert_eq!(state.aborted, 2);
     assert_eq!(maximum.load(Relaxed), 1);
+    assert_eq!(session.window.free(), free);
     server.abort();
 }
 
@@ -656,6 +658,45 @@ async fn a_stream_makes_do_with_the_requests_that_are_accepted() {
     }
 }
 
+/// The client of a stream tells the request limit that a service refuses.
+#[tokio::test]
+async fn a_refusal_lowers_the_request_limit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let reply = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            socket.write_all(reply).await.unwrap();
+        }
+    });
+    let args = arguments(false);
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let mut options = args.storage.options.unwrap();
+    options.endpoint = Some(endpoint);
+    options.region = Some("us-east-1".into());
+    options.retries = 0;
+    // Nothing from the environment, as for any prefix but `s3`.
+    options.prefix = "fixture".into();
+    options.credentials = Some(super::super::prefix::Credentials {
+        access_key_id: "fixture".into(),
+        secret_access_key: "fixture".into(),
+        session_token: None,
+    });
+    let session = Session::connect(options, &controls, 1, None).await.unwrap();
+    assert_eq!(session.window.requests.limit(), 8);
+    let output = tempfile::tempfile().unwrap();
+    let copied = copy(&session, "object", output, false, None).await;
+    assert!(copied.is_err());
+    let limit = session.window.requests.limit();
+    assert!(limit < 8, "{limit} after a refusal");
+    server.abort();
+}
+
 /// Parts that a reader leaves waiting take memory, so few more are asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reader_that_stalls_stops_a_stream_from_asking_for_more() {
@@ -665,11 +706,13 @@ async fn a_reader_that_stalls_stops_a_stream_from_asking_for_more() {
     let (mut reader, writer) = std::io::pipe().unwrap();
     let writer = File::from(OwnedFd::from(writer));
     let read = async {
-        let (mut before, mut asked) = (0, 0);
-        while asked == 0 || asked != before {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            before = std::mem::replace(&mut asked, service.seen.asked.load(Relaxed));
+        // It asks for ten if they come in order, and else for as many as a slow
+        // one may hold up.
+        while service.seen.asked.load(Relaxed) < 10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let asked = service.seen.asked.load(Relaxed);
         let got = tokio::task::spawn_blocking(move || {
             let mut got = Vec::new();
             reader.read_to_end(&mut got).unwrap();
@@ -681,5 +724,5 @@ async fn a_reader_that_stalls_stops_a_stream_from_asking_for_more() {
     let (copied, (asked, got)) = tokio::join!(copied, read);
     copied.unwrap();
     assert!(got == *service.object);
-    assert_eq!(asked, 10);
+    assert!((10..=16).contains(&asked), "{asked} asked for");
 }

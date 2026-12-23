@@ -616,10 +616,12 @@ Syq moves a stream in several parts at once and holds them in memory: when
 uploading, until each is sent, and when downloading, until your program has
 read everything before it. It starts with 8 requests at once and adds more as
 long as that makes the stream faster and your program keeps up. The parts of
-one stream take up to 256 MiB. In a [stream mapping](stream-mappings.md), the
-limit is 256 MiB for each stream that can run at once, up to 1 GiB for all of
-them. With a larger `s3-part-size`, there is always room for four parts. To
-use less memory, set `--resource-limits s3-parts-per-object=N`.
+one stream take up to 256 MiB. The streams of a
+[stream mapping](stream-mappings.md) share 256 MiB for each that
+`--stream-concurrency` allows, up to 1 GiB in all. If you set a larger
+`s3-part-size`, there is room for four parts of each stream, up to 64 in all,
+even if they take more. To use less memory, set
+`--resource-limits s3-parts-per-object=N`.
 
 An upload of unknown length stops at 10,000 parts, which is 156.25 GiB at
 the default 16 MiB part size; set a larger

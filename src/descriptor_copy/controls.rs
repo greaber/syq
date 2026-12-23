@@ -30,6 +30,8 @@ pub(crate) fn validate_controls(args: &mut Args) -> Result<()> {
         let limits = args.transfer.resource_limits.clone().unwrap_or_default();
         options.concurrency = options
             .concurrency
+            .min(tuning.s3_requests.unwrap_or(usize::MAX))
+            .min(limits.s3_requests.unwrap_or(usize::MAX))
             .min(limits.s3_part_workers.unwrap_or(usize::MAX));
         // There is exactly one object, so every valid object-worker ceiling
         // is already satisfied.

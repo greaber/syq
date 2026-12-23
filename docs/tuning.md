@@ -120,8 +120,8 @@ request for downloads of 4 GiB or more. A retry can then transfer up to
 
 <a id="s3-streams"></a>
 
-S3 streams download 4 MiB at a time and upload in parts of 16 MiB unless you
-set `s3-part-size`. See [Descriptor copies](object-storage.md#descriptor-copies)
+Unless you set `s3-part-size`, S3 streams upload in parts of 16 MiB and
+usually download 4 MiB per request, or up to 16 MiB with few requests. See [Descriptor copies](object-storage.md#descriptor-copies)
 for the memory they use.
 
 ## Deletion

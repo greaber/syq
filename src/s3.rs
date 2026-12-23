@@ -823,10 +823,6 @@ fn run_on_server(mut args: Args) -> Result<i32> {
     outcome
 }
 
-pub(super) async fn backoff(attempt: u32) {
-    tokio::time::sleep(retry::delay(attempt, false)).await;
-}
-
 #[cfg(test)]
 mod write_header_tests {
     use super::writes_object;

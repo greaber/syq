@@ -15,9 +15,6 @@ fn options(upload: bool) -> Options {
 fn window(options: &Options, streams: usize) -> Arc<Window> {
     Arc::new(Window::new(options, streams, None, None))
 }
-fn free(window: &Window) -> u64 {
-    window.memory.available_permits() as u64 * UNIT
-}
 /// How many parts a download asks for before any arrives.
 fn asked(share: &Share) -> usize {
     (0..).find(|asked| !share.may_ask(*asked, 0, 0)).unwrap()
@@ -34,26 +31,37 @@ fn streams_share_the_limit_and_the_memory() {
     assert_eq!(most_parts(&options(true)), 16);
     let one = window(&options(false), 1);
     assert_eq!((one.requests.limit(), one.requests.capacity()), (8, 64));
-    assert_eq!(free(&one), 256 * MIB);
+    assert_eq!(one.free(), 256 * MIB);
     let share = one.enter();
     assert_eq!((asked(&share), read(&share)), (10, 9));
     // One slow request leaves room for others, but only for so many.
     assert!(share.may_ask(1, 14, 0) && !share.may_ask(1, 15, 0));
     // Each part that waits for the reader takes the place of another request.
     assert!(share.may_ask(2, 0, 7) && !share.may_ask(2, 0, 8));
+    // A small download takes one request.
+    assert_eq!(download_part(&options(false), 8 * MIB), 8 * MIB);
+    assert_eq!(download_part(&options(false), 8 * MIB + 1), 4 * MIB);
     one.requests.set_limit(64);
     assert_eq!((asked(&share), read(&share)), (64, 64));
 
     let four = window(&options(false), 4);
-    assert_eq!((four.requests.limit(), free(&four)), (32, 1 << 30));
+    // Each has room for a part of its own beside what they share.
+    assert_eq!((four.requests.limit(), four.requests.capacity()), (32, 256));
+    assert_eq!(four.free(), (1 << 30) - 4 * 4 * MIB);
     let first = four.enter();
     assert_eq!(asked(&first), 40);
+    // It may go on to use what others leave: here, all they could have.
     let others = [four.enter(), four.enter(), four.enter()];
-    assert_eq!((asked(&first), asked(&others[2])), (10, 10));
-    drop(others);
-    assert_eq!(asked(&first), 40);
+    assert_eq!((asked(&first), read(&first)), (40, 33));
+    let busy: Vec<_> = (0..24).map(|_| others[0].ask(async {})).collect();
+    assert_eq!(read(&first), 9);
+    let more: Vec<_> = (0..24).map(|_| others[1].ask(async {})).collect();
+    // However much they use, each has an equal share.
+    assert_eq!((asked(&first), read(&first)), (10, 9));
+    drop((busy, more));
+    assert_eq!(read(&first), 33);
     let many = window(&options(true), 256);
-    assert_eq!((many.requests.limit(), free(&many)), (64, 1 << 30));
+    assert_eq!((many.requests.limit(), many.free()), (256, 1 << 30));
 }
 
 #[test]
@@ -61,8 +69,11 @@ fn settings_of_the_user_keep_their_meaning() {
     let mut large = options(true);
     (large.part_size, large.automatic_part_size) = (128 * MIB, false);
     assert_eq!(part_size(&large), 128 * MIB);
-    assert_eq!(free(&window(&large, 1)), 512 * MIB);
+    assert_eq!(window(&large, 1).free(), 512 * MIB);
     assert_eq!(most_parts(&large), 4);
+    // Four for each stream, one of them its own, but no more than 64.
+    assert_eq!(window(&large, 8).free(), (32 - 8) * 128 * MIB);
+    assert_eq!(window(&large, 32).free(), (64 - 32) * 128 * MIB);
     large.route = Route::Download;
     assert_eq!(part_size(&large), 128 * MIB);
 
@@ -72,7 +83,14 @@ fn settings_of_the_user_keep_their_meaning() {
     let share = window_of_32.enter();
     assert_eq!(read(&share), 32);
     assert_eq!(window_of_32.requests.limit(), 32);
-    assert_eq!(free(&window_of_32), 512 * MIB);
+    assert_eq!(window_of_32.free(), 512 * MIB);
+    // As many parts at once bring as much as before, in downloads as well.
+    fixed.route = Route::Download;
+    assert_eq!(part_size(&fixed), 16 * MIB);
+    fixed.route = Route::Upload;
+    assert_eq!(window_of_32.requests.capacity(), 32);
+    // It is one for each stream.
+    assert_eq!(window(&fixed, 2).requests.limit(), 64);
     // A smaller count of requests still holds, whether fixed or capped.
     for (fixed_requests, ceiling) in [(Some(3), None), (None, Some(3)), (Some(9), Some(3))] {
         let window = Window::new(&fixed, 1, fixed_requests, ceiling);
@@ -84,34 +102,99 @@ fn settings_of_the_user_keep_their_meaning() {
         (1, 1)
     );
 
-    let mut two_parts = options(false);
-    two_parts.concurrency = 2;
-    let share = window(&two_parts, 1).enter();
+    // Half of the memory that is available, or as much as streams always took.
+    let single = options(true);
+    for (available, limit) in [(4096, 256), (300, 150), (100, 64)] {
+        assert_eq!(memory(&single, 1, available * MIB), limit * MIB);
+    }
+    assert_eq!(memory(&single, 4, 1024 * MIB), 512 * MIB);
+    assert_eq!(memory(&large, 1, 100 * MIB), 512 * MIB);
+    let mut tigris = options(false);
+    tigris.endpoint = Some("https://t3.storage.dev".into());
+    assert_eq!(part_size(&tigris), 16 * MIB);
+    // With few requests, each brings more, as many as four did before.
+    let mut few = options(false);
+    for (most, part) in [(1, 16), (2, 16), (4, 16), (5, 13), (8, 8), (16, 4), (32, 4)] {
+        few.concurrency = most;
+        assert_eq!((part_size(&few), most_parts(&few)), (part * MIB, most));
+    }
+    few.concurrency = 2;
+    let share = window(&few, 1).enter();
     assert_eq!((asked(&share), read(&share)), (2, 2));
+}
+
+/// Two streams whose readers have stopped hold all the memory they can get. A
+/// third still moves on, part by part.
+#[tokio::test]
+async fn streams_that_stand_still_leave_others_room_for_a_part() {
+    use futures_util::FutureExt;
+    let mut options = options(false);
+    (options.part_size, options.automatic_part_size) = (32 * MIB, false);
+    let window = window(&options, 3);
+    let stopped = [window.enter(), window.enter()];
+    let mut held = Vec::new();
+    for share in stopped.iter().cycle() {
+        match share.room(32 * MIB).now_or_never() {
+            Some(room) => held.push(room.unwrap()),
+            None => break,
+        }
+    }
+    // 768 MiB without the part that is kept for the third.
+    assert_eq!(held.len(), 23);
+    let third = window.enter();
+    for _ in 0..3 {
+        let room = third.room(32 * MIB).now_or_never().unwrap().unwrap();
+        assert!(third.room(32 * MIB).now_or_never().is_none());
+        drop(room);
+    }
 }
 
 #[tokio::test]
 async fn a_part_leaves_its_buffer_and_its_room_to_the_next() {
     let window = window(&options(true), 1);
     let share = window.enter();
-    let all = free(&window);
+    let all = window.free();
     let part = |room: Room| {
         let mut buffer = room.buffer(1024);
         buffer.reserve_exact(1024);
         buffer.extend_from_slice(&[7; 1000]);
-        room.fill(buffer.into())
+        room.fill(buffer)
     };
     let first = part(share.room(1024).await.unwrap());
-    assert_eq!(free(&window), all - UNIT);
-    let place = first.bytes.as_ptr();
+    assert_eq!(window.free(), all - UNIT);
+    let place = first.as_ptr();
     drop(first);
-    assert_eq!(free(&window), all);
+    assert_eq!(window.free(), all);
     let second = part(share.room(1024).await.unwrap());
-    assert_eq!(second.bytes.as_ptr(), place);
-    // A request that was given up may still send it.
-    let sending = second.bytes.clone();
+    assert_eq!(second.as_ptr(), place);
+    // Something that goes on after its stream was given up keeps both.
+    let hashed = second.clone();
     drop(second);
+    assert_eq!(window.free(), all - UNIT);
     let third = part(share.room(1024).await.unwrap());
-    assert_ne!(third.bytes.as_ptr(), place);
-    assert_eq!(sending, [7; 1000][..]);
+    assert_ne!(third.as_ptr(), place);
+    assert_eq!(hashed, [7; 1000][..]);
+}
+
+/// Buffers that a download has left take no memory beside an upload's parts.
+#[tokio::test]
+async fn buffers_that_are_left_make_way_for_other_parts() {
+    let window = window(&options(true), 1);
+    let share = window.enter();
+    let mut parts = Vec::new();
+    for (count, size) in [(64, 4 * MIB), (12, 16 * MIB), (16, 4 * MIB)] {
+        for _ in 0..count {
+            let room = share.room(size).await.unwrap();
+            let mut buffer = room.buffer(size as usize);
+            buffer.reserve_exact(size as usize);
+            parts.push(room.fill(buffer));
+            let left = window.buffers.lock().unwrap();
+            let left: u64 = left.iter().map(|buffer| buffer.capacity() as u64).sum();
+            assert!(left <= window.free(), "{left} left, {} free", window.free());
+        }
+        if size == 4 * MIB {
+            parts.clear();
+            assert!(window.buffers.lock().unwrap().len() >= count);
+        }
+    }
 }
