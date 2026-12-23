@@ -135,8 +135,8 @@ pub(crate) use receiver_mode::warm_unmapped_ids;
 pub(crate) use receiver_mode::{with_kept_set_id, Replaced};
 use sidecars::Sidecar;
 pub(crate) use sidecars::{
-    forget as forget_sidecar, sweep as sweep_sidecars, track as track_sidecars, Swept,
-    RESUMABLE_PARTIAL_MIN,
+    forget as forget_sidecar, remove_directories as remove_stage_directories,
+    sweep as sweep_sidecars, track as track_sidecars, Swept, RESUMABLE_PARTIAL_MIN,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use small_batch::with_coarse_change_times;
@@ -674,6 +674,9 @@ pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
     prepared_small_copy: Option<PreparedSmallCopy>,
     small_writers: OnceLock<Option<rayon::ThreadPool>>,
+    /// A new file could not be published by a hard link from a directory of
+    /// its run's own, so that none is made any more.
+    links_refused: bool,
     /// How the current batch's turns in directories went, if they are on a
     /// network filesystem.
     directory_turns: Option<crate::proto::DirectoryTurns>,
@@ -1171,6 +1174,7 @@ impl FsOps {
             inherited_acls: Default::default(),
             prepared_small_copy: None,
             small_writers: OnceLock::new(),
+            links_refused: false,
             directory_turns: None,
             patch_stream: None,
             compared_files: Default::default(),

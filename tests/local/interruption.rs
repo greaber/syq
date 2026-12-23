@@ -274,6 +274,85 @@ fn an_interrupted_local_copy_removes_its_staged_small_files() {
     }
 }
 
+/// The directories that runs have for their temporary files in `directory`.
+fn stage_directories(directory: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(directory).unwrap().flatten();
+    entries
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Copy many files into one directory with several workers, to what counts as a
+/// network filesystem.
+fn copy_into_one_directory(t: &Tmp) -> Command {
+    let mut command = local_copy(t, "workers=8");
+    command.env("SYQ_TEST_NETWORK_FILESYSTEM", "1");
+    command
+}
+
+/// Hold such a copy while it has temporary files in directories of their own.
+fn hold_with_stage_directories(t: &Tmp) -> (Child, PathBuf) {
+    small_tree(t, 600);
+    let (ready, continuation) = (t.path("staged"), t.path("continue"));
+    let mut command = copy_into_one_directory(t);
+    command
+        .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &continuation);
+    let mut child = start_job(&mut command);
+    wait_for_confinement_marker(&mut child, &ready, "staged small files");
+    wait_until("files staged in a directory of their own", || {
+        let directories = stage_directories(&t.path("dst/many"));
+        directories.iter().any(|own| !own_sidecars(own).is_empty())
+    });
+    (child, continuation)
+}
+
+/// Another program can put something into such a directory. The copy says so
+/// if it cannot remove it for that.
+#[test]
+fn a_directory_of_temporary_files_that_cannot_go_is_reported() {
+    let t = Tmp::new();
+    let (child, continuation) = hold_with_stage_directories(&t);
+    let many = t.path("dst/many");
+    let own = stage_directories(&many).remove(0);
+    write(&own.join("notes"), b"not syq's");
+    release_confinement_barrier(&continuation);
+    let (status, stderr, _) = finish(child, Duration::from_secs(60));
+    assert!(status.success(), "{stderr}");
+    let name = own.file_name().unwrap().to_str().unwrap();
+    let expected = format!("could not remove the temporary directory many/{name}");
+    assert!(stderr.contains(&expected), "{stderr}");
+    assert_eq!(stage_directories(&many), std::slice::from_ref(&own));
+    assert_eq!(fs::read_dir(&own).unwrap().count(), 1);
+    fs::remove_dir_all(own).unwrap();
+    assert_published_intact(&t);
+}
+
+/// On a network filesystem, several workers that add files to one directory
+/// have temporary files in directories of their own. They go with an
+/// interruption, too, and a killed copy leaves them for `clean-partials`.
+#[test]
+fn directories_of_temporary_files_go_with_an_interrupted_copy() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGKILL] {
+        let t = Tmp::new();
+        let (child, _) = hold_with_stage_directories(&t);
+        let many = t.path("dst/many");
+        signal_group(&child, signal);
+        let (status, stderr, _) = finish(child, Duration::from_secs(20));
+        assert_eq!(status.signal(), Some(signal), "{stderr}");
+        let left = stage_directories(&many);
+        assert_eq!(!left.is_empty(), signal == libc::SIGKILL, "{left:?}");
+        assert_published_intact(&t);
+        // A rerun leaves them alone.
+        assert_output_ok(&copy_into_one_directory(&t).run().unwrap());
+        assert_eq!(stage_directories(&many), left);
+        run_native_ok(&["clean-partials", &t.s("dst")]);
+        assert!(stage_directories(&many).is_empty());
+        assert_eq!(fs::read_dir(&many).unwrap().count(), 600);
+    }
+}
+
 #[test]
 fn an_interrupted_pull_removes_its_staged_small_files() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
