@@ -24,11 +24,34 @@ syq mv --from s3://bucket --src-dir runs/42 --into results -nv
 
 ## How syq moves
 
-When the sources and the destination are on the same local filesystem and
-nothing exists yet at a destination name, syq renames each source. A rename
-takes no time and keeps everything about the entry, including its inode.
+Syq renames each source that is on the same local filesystem as the
+destination. A rename takes no time, needs no extra space, and keeps
+everything about the entry, including its inode. A file or symlink replaces
+an existing file at the destination name. The replaced file's owner,
+permissions, and other attributes go with it, and the moved file keeps its
+own. `-v` and `--dry-run` show what is replaced.
 
-Otherwise syq copies the sources as `syq cp` would and then removes them as
+Syq copies a source and then removes it when a rename can't do the job:
+
+- it is on another filesystem or machine;
+- it is a directory, and the destination name already exists, so the two
+  directories are merged;
+- a file with its name exists, and you use `--if-exists=error`,
+  `--if-exists=error-if-different`, or `--in-place=update`;
+- it is a special file, such as a named pipe, its name exists, and you don't
+  use `--copy-metadata=specials`;
+- you use `--as-new`, `--if-exists=error`, or
+  `--if-exists=error-if-different` to move files on a filesystem that has no
+  rename that leaves existing files alone, such as NFS, Lustre, or SSHFS;
+- one source holds another, as in `syq mv tree tree/file --into dest`.
+
+If some sources need copying and others don't, syq copies first and renames
+the others once that copy has succeeded. It copies all of them where that
+could make a difference, for example with `--copy-metadata=hardlinks`,
+`--widen-dirs`, or `--if-exists=error`. If a rename fails after others
+succeeded, syq says which sources moved and which are still in place.
+
+The copy works as `syq cp` would, and the removal as
 [`syq rm`](rm.md) would. Before the copy starts, syq notes what the sources
 hold, and afterwards it removes only those entries; if it cannot read part of
 the sources, it stops before copying anything. It removes nothing unless the
@@ -43,7 +66,7 @@ Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
 or removal it is running too; an interrupted copy removes nothing.
 
 The copy keeps what `syq cp` keeps: contents, modification times, and the
-permission bits of new files. Unlike GNU `mv`, it leaves out owners, extended
+permission bits of new files. Unlike a rename, it leaves out owners, extended
 attributes, ACLs, and hard links between the moved files unless you ask for
 them, for example with `--copy-metadata=ownership,xattrs,acls,hardlinks`; see
 [Copy metadata](../copy-files.md#preserve-metadata).
@@ -65,13 +88,14 @@ To move a symlink itself, name it with `--src-non-dir`; other selectors refuse
 it. With `--follow-src`, syq copies what the link names and then removes the
 link, leaving the file or directory it names where it was.
 
-Files and directories added to the sources while the move runs, or replaced
-on a filesystem with a different file type or inode, stay where they are, and
-so does every directory that holds one; syq lists them when it finishes. The
-copy may or may not have taken them. A file changed in place during the copy,
-a same-kind filesystem replacement that reuses the same inode, or an S3
-object overwritten at the same key is still removed, so don't change files
-while a move runs.
+A renamed directory takes along whatever it holds at that moment. In the
+sources that syq copies, files and directories added while the move runs, or
+replaced on a filesystem with a different file type or inode, stay where they
+are, and so does every directory that holds one; syq lists them when it
+finishes. The copy may or may not have taken them. A file changed in place
+during the copy, a same-kind filesystem replacement that reuses the same
+inode, or an S3 object overwritten at the same key is still removed, so don't
+change files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.
@@ -213,7 +237,9 @@ one, or contains one, such as `syq mv tree/inner --as tree`: the removal would
 delete what the copy wrote. It also refuses `--follow-src` with a `--src-dir`
 or `--srcs-in` that names a symlink, since the removal could not remove the
 link as a directory, and a destination that uses `..` after a directory that
-does not exist yet, such as `new/../file`.
+does not exist yet, such as `new/../file`. On a filesystem that ignores the
+case of names, it refuses two sources that would replace the same existing
+entry, such as `a/File` and `b/file`.
 
 On S3, name each source with `--src-dir`, `--src-non-dir`, or `--srcs-in`, so
 that syq knows which keys to remove. `--auth-from @NAME` can authorize a move
