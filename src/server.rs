@@ -1506,10 +1506,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             continue;
         }
         // From here on it is an ordinary scan, with every check of one.
+        let mut contents = 0;
         if let Request::ScanRegistered {
             root,
             follow_root,
             refuses_directory,
+            contents: bytes,
         } = req
         {
             let Some(source) = ops.only_source() else {
@@ -1521,6 +1523,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&Response::ScanDone)?;
                 continue;
             }
+            // An approved source is charged for what it reads.
+            contents = if source_permit.is_none() { bytes } else { 0 };
             req = Request::Scan {
                 root,
                 source: Some(source),
@@ -2029,6 +2033,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 let warns = std::cell::RefCell::new(Vec::new());
                 let wref = std::cell::RefCell::new((&mut w, Vec::new()));
                 let batches = scan_batches(ordinary && source_scan.is_some(), capacity);
+                // A small source is one batch, which comes when all of it is
+                // known. The contents of its files go before it.
+                let first = std::cell::RefCell::new(None);
+                let mut holds_first = contents > 0;
                 let mut sink = |mut batch: Vec<crate::proto::Entry>| {
                     if let Some(permit) = &source_permit {
                         permit.record_scan(
@@ -2048,6 +2056,13 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     for m in warns.borrow_mut().drain(..) {
                         w.flush_scan_tail(tail)?;
                         w.write_msg(&Response::ScanWarnAt(m))?;
+                    }
+                    if std::mem::take(&mut holds_first) && batch.len() < crate::scan::FIRST_BATCH {
+                        first.replace(Some(batch));
+                        return Ok(());
+                    }
+                    if let Some(first) = first.take() {
+                        w.write_scan_batch(first, batches, tail)?;
                     }
                     w.write_scan_batch(batch, batches, tail)?;
                     Ok(())
@@ -2105,6 +2120,19 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     )
                 };
                 let (_, mut tail) = wref.into_inner();
+                if let Some(first) = first.into_inner() {
+                    if let (Ok(_), Some(source)) = (&res, &source) {
+                        // Without them the receiver asks as usual, and then
+                        // learns what is wrong.
+                        let files = ops
+                            .read_listed(source, &first, contents)
+                            .unwrap_or_default();
+                        if !files.is_empty() {
+                            w.write_owned(Response::ScanContents(files))?;
+                        }
+                    }
+                    w.write_scan_batch(first, batches, &mut tail)?;
+                }
                 if res.is_ok() {
                     w.flush_scan_tail(&mut tail)?;
                 }

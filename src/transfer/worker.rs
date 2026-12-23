@@ -1327,6 +1327,8 @@ impl Worker {
             usize,
             std::time::Instant,
             Option<Portion>,
+            // By file, what came with the listing (`early_contents`).
+            Vec<Option<std::result::Result<SmallBlock, WireError>>>,
         )>::new();
         let mut writes = std::collections::VecDeque::<(Vec<usize>, std::time::Instant)>::new();
         let result = (|| -> Result<()> {
@@ -1378,8 +1380,13 @@ impl Worker {
                             started = std::time::Instant::now();
                         }
                     }
+                    let listed =
+                        early_contents::take(&self.opts.listed_contents, &jobs[group.clone()]);
                     let mut requests = Vec::new();
-                    for job in &jobs[group.clone()] {
+                    for (i, job) in jobs[group.clone()].iter().enumerate() {
+                        if listed.get(i).is_some_and(Option::is_some) {
+                            continue;
+                        }
                         requests.push(SmallRead {
                             path: job.src(),
                             source: self.source_reference(job),
@@ -1407,9 +1414,10 @@ impl Worker {
                         self.sched
                             .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)))?;
                     }
-                    reads.push_back((group.clone(), count, started, portion));
+                    reads.push_back((group.clone(), count, started, portion, listed));
                 }
-                let Some((mut group, count, mut started, portion)) = reads.pop_front() else {
+                let Some((mut group, count, mut started, portion, listed)) = reads.pop_front()
+                else {
                     // Old writes can prevent refill before this window is full.
                     // Retire their replies and retry with the updated estimate.
                     if let Some(write) = writes.pop_front() {
@@ -1464,11 +1472,12 @@ impl Worker {
                     read_window = 1;
                 }
                 let mut blocks = blocks.into_iter();
+                let mut listed = listed.into_iter();
                 let mut puts = Vec::new();
                 let mut sent = Vec::new();
                 for idx in group {
                     let job = &jobs[idx];
-                    let block = match blocks.next() {
+                    let block = match listed.next().flatten().or_else(|| blocks.next()) {
                         Some(Ok(block)) if block.data.len() as u64 == job.entry.size => Ok(block),
                         Some(Ok(_)) => Err(anyhow::anyhow!("block size mismatch on read")),
                         Some(Err(error)) => Err(endpoint_error(error).context("read")),

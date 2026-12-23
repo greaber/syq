@@ -611,6 +611,7 @@ fn pipeline_worker(
         capacity: Default::default(),
         ssh_channels: Default::default(),
         hash_policy: Default::default(),
+        listed_contents: Default::default(),
         mapping_metadata: Default::default(),
         mapping_expected_hashes: Default::default(),
         hardlink_expected_hashes: Default::default(),

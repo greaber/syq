@@ -5,6 +5,12 @@ use std::borrow::Cow;
 /// whole comparison blocks, or one block when blocks are larger.
 const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 
+/// The most files that are read as they are listed (`FsOps::read_listed`),
+/// which a receiver would have copied with one worker, and how long that may
+/// delay the listing. Several workers read faster where it takes this long.
+const LISTED_FILES: usize = 128;
+const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// What `--in-place=update` would have done to a file it refuses
 /// (`vouch::replace_required`).
 const UPDATE_IN_PLACE: &str = "update it in place";
@@ -2489,6 +2495,53 @@ impl FsOps {
             hash,
         })?;
         Ok(Response::SmallBlocks(blocks))
+    }
+
+    /// The files among `listed`, which are entries of `source`, if there are
+    /// few and they take no more than `bytes` together. Those that cannot be
+    /// read are left out, and so are the last ones if reading takes long.
+    pub(crate) fn read_listed(
+        &mut self,
+        source: &RegisteredPath,
+        listed: &[Entry],
+        bytes: u32,
+    ) -> Result<Vec<(PathBytes, SmallBlock)>> {
+        let files = || listed.iter().filter(|entry| entry.kind == Kind::File);
+        let total = files().try_fold(0u64, |total, entry| total.checked_add(entry.size));
+        if total.is_none_or(|total| total > u64::from(bytes)) || files().count() > LISTED_FILES {
+            #[cfg(debug_assertions)]
+            record_test_event("SYQ_TEST_LISTED_CONTENTS", format_args!("sent 0"))?;
+            return Ok(Vec::new());
+        }
+        let reads = files()
+            .map(|entry| {
+                Ok(SmallRead {
+                    path: entry.path.clone(),
+                    source: Some(source.join(&entry.path)?),
+                    attempt: 0,
+                    len: entry.size as u32,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if reads.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.small_read_limit = Some(LISTED_READING);
+        let blocks = self.read_small_sources(&reads, |_, _, data, hash| SmallBlock {
+            source: None,
+            data,
+            hash,
+        })?;
+        let files = reads.into_iter().zip(blocks);
+        let files: Vec<_> = files
+            .filter_map(|(read, block)| Some((read.path, block.ok()?)))
+            .collect();
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_LISTED_CONTENTS",
+            format_args!("sent {}", files.len()),
+        )?;
+        Ok(files)
     }
 
     /// Return only the blocks of each source whose comparison hashes differ

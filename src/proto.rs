@@ -1895,6 +1895,10 @@ pub(crate) enum WireRequest<Data> {
         /// The sender refuses a directory, so nothing in one is to be read.
         /// Its scan is empty.
         refuses_directory: bool,
+        /// Also send the contents of the files (`ScanContents`) if together
+        /// they take no more bytes than this. A source that would take long
+        /// to read them sends some or none.
+        contents: u32,
     },
     /// Look files up in the snapshot directories, on the local receiver only,
     /// which can use none but those opened at launch. The files that match
@@ -2457,6 +2461,9 @@ pub(crate) enum WireResponse<Data> {
     ReceiverUser(u32),
     /// A scan warning with its path.
     ScanWarnAt(ScanWarning),
+    /// Files of the scan that follows, by their paths in it, as `SmallBlocks`
+    /// would return them.
+    ScanContents(Vec<(PathBytes, SmallBlock)>),
     /// Reply to NewFileOwner.
     NewFileOwner(NewFileOwner),
     /// The planner should request directory and leaf metadata separately.
@@ -3006,6 +3013,7 @@ impl SizeHint for Response {
             Response::Block { .. }
             | Response::SparseBlock { .. }
             | Response::SmallBlocks(_)
+            | Response::ScanContents(_)
             | Response::ExistingHashes(_)
             | Response::DifferingBlocks(_)
             | Response::Hashes(_)
@@ -3034,6 +3042,18 @@ impl SizeHint for Response {
                                 + 40
                         }
                         Err(error) => error.message.len() + 16,
+                    })
+                    .sum::<usize>()
+                    + 16
+            }
+            Response::ScanContents(files) => {
+                files
+                    .iter()
+                    .map(|(path, block)| {
+                        path.len()
+                            + block.data.len()
+                            + block.source.as_ref().map_or(1, Entry::size_hint)
+                            + 48
                     })
                     .sum::<usize>()
                     + 16
