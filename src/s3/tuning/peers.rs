@@ -63,7 +63,10 @@ impl Peers {
             // If the service named a time to wait, it knows best.
             let early = refused.is_some_and(|wait| wait.is_zero());
             peer.refused.set(early.then(Instant::now));
-            let sent = accepted.then(|| peer.sent.get());
+            if !accepted {
+                return;
+            }
+            let sent = Some(peer.sent.get());
             peer.accepted.send_if_modified(|last| {
                 let later = sent > *last;
                 if later {
@@ -97,8 +100,10 @@ impl Peers {
                     biased;
                     () = sleep => {}
                     Ok(_) = accepted.wait_for(|sent| *sent > Some(refused)) => {
+                        // The timer may be a little late. Then it saved nothing.
                         let saved = until.saturating_duration_since(Instant::now());
-                        let _ = CURRENT.try_with(|peer| peer.saved.set(Some(saved)));
+                        let saved = Some(saved).filter(|saved| !saved.is_zero());
+                        let _ = CURRENT.try_with(|peer| peer.saved.set(saved));
                     }
                 }
             } else {
@@ -227,6 +232,23 @@ mod tests {
         let accepts = |place, at| place < 2 || at >= 2.9;
         let done = send(10, &requests, 0.0, accepts).await;
         assert!(done[2..].iter().all(|done| *done == (4.0, 3)), "{done:?}");
+    }
+
+    /// Timers go off up to a millisecond late.
+    #[tokio::test(start_paused = true)]
+    async fn one_accepted_after_the_wait_has_ended_is_not_an_early_try() {
+        let peers = Peers::new(10);
+        let this = peers.run(async {
+            refused();
+            back_off(Duration::from_micros(1200)).await;
+            CURRENT.with(|peer| peer.saved.get())
+        });
+        tokio::pin!(this);
+        assert!(futures_util::poll!(&mut this).is_pending());
+        tokio::time::advance(Duration::from_micros(1500)).await;
+        assert!(futures_util::poll!(&mut this).is_pending());
+        peers.run(async { accepted() }).await;
+        assert_eq!(this.await, None);
     }
 
     /// An attempt that failed for another reason has cost a retry as well.
