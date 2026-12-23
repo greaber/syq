@@ -3,7 +3,6 @@
 use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 
 /// Try the exact planned range before scheduling any physical source reads.
 /// Both descriptors have already passed the local copy's identity checks.
@@ -27,23 +26,12 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 }
 
 /// Share the regions of `destination` that equal `source`, and return how
-/// many bytes it found shared or shared itself. `length` is that of
-/// `destination`. The kernel alone decides what is equal. After a difference,
-/// the rest of that 16 MiB is left as it is.
+/// many bytes it found shared or shared itself. The kernel alone decides what
+/// is equal. After a difference, the rest of that 16 MiB is left as it is.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
-    // OCFS2 shares whole clusters, of up to 1 MiB, even if the range that was
-    // compared ends inside one. So each range ends at a multiple of that, or
-    // where both files end.
     const FIRST: u64 = 1 << 20;
     const MAX_RANGE: u64 = 16 << 20;
-    let donor = source.metadata()?;
-    let length = if donor.len() == length {
-        length
-    } else {
-        // OCFS2 gives the size of a cluster here, others that of a block.
-        let common = length.min(donor.len());
-        common - common % donor.blksize().max(1)
-    };
+    let length = length.min(source.metadata()?.len());
     if length == 0 {
         return Ok(0);
     }
@@ -53,6 +41,18 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     match share_range(source, destination, 1, 1) {
         Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => return Err(error),
         _ => {}
+    }
+    // OCFS2 shares whole clusters, even if the range that the kernel compared
+    // ends inside one. The rest of that cluster would be replaced unseen. An
+    // overlay does not show whether its files are on OCFS2.
+    let filesystem = syq_rooted::fs_caps::file_system_of(destination)?.magic();
+    if [
+        libc::OCFS2_SUPER_MAGIC as u32,
+        libc::OVERLAYFS_SUPER_MAGIC as u32,
+    ]
+    .contains(&filesystem)
+    {
+        return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
     }
     let mut off = 0;
     let mut shared = 0;
@@ -342,26 +342,6 @@ mod tests {
         assert_eq!(shared as usize, (1 + 5 + 17) * MIB);
         assert!(holds(&donor, &bytes));
         assert!(holds(&target, &changed));
-    }
-
-    #[test]
-    fn dedupe_shares_only_whole_blocks_of_files_of_different_lengths() {
-        let tree = crate::test_support::tempdir().unwrap();
-        let (short, long) = (create(&tree, "short"), create(&tree, "long"));
-        let block = short.metadata().unwrap().blksize();
-        let bytes = noise(3 * block as usize);
-        let start = &bytes[..2 * block as usize + 1];
-        short.write_all_at(start, 0).unwrap();
-        long.write_all_at(&bytes, 0).unwrap();
-        for (donor, target, length) in [(&long, &short, start.len()), (&short, &long, bytes.len())]
-        {
-            let Some(shared) = shared(dedupe(donor, target, length as u64)) else {
-                return;
-            };
-            assert_eq!(shared, 2 * block);
-        }
-        assert!(holds(&short, start));
-        assert!(holds(&long, &bytes));
     }
 
     #[test]
