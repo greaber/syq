@@ -197,9 +197,9 @@ impl Engine {
         })
     }
     /// Remember that a file has the contents of an object, though not its time.
-    pub(super) fn found_same(&self, object: &Object, file: &RootMetadata) {
+    pub(super) fn found_same(&self, key: &str, reported: Option<&Object>, file: &RootMetadata) {
         if let Some(seen) = self.seen.get().filter(|_| !self.args.dry_run) {
-            seen.found_same(object, file, self.tuning.service_clock());
+            seen.found_same(key, reported, file, self.tuning.service_clock());
         }
     }
     fn found_listed(&self, key: &str, listed: Shown, file: &RootMetadata) {

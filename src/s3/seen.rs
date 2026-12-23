@@ -98,7 +98,8 @@ pub(super) fn can_be_md5(etag: &str) -> bool {
 type FileId = [u8; 16];
 fn file_id(file: &RootMetadata) -> FileId {
     let mut hasher = blake3::Hasher::new();
-    for part in [file.ino, file.len, file.mtime as u64, file.ctime as u64] {
+    let times = [file.mtime as u64, file.ctime as u64];
+    for part in [file.dev, file.ino, file.len].into_iter().chain(times) {
         hasher.update(&part.to_le_bytes());
     }
     hasher.update(&file.mtime_nsec.to_le_bytes());
@@ -622,19 +623,22 @@ impl Seen {
         };
         self.find(key).is_some_and(same)
     }
-    /// Remember that `file`, as it is, has the contents of `object`. `clock` is
-    /// the service's time now.
-    pub fn found_same(&self, object: &Object, file: &RootMetadata, clock: i64) {
-        let last = || Some(Record::decode(self.at(self.find(&object.key)?)));
-        let reported = || {
-            let when = (object.mtime, 0);
-            let tag = (object.size, &*object.etag);
-            Record::new(&object.key, tag, when, object.metadata.as_ref())
-        };
-        let record = match object.etag.is_empty() {
-            // This is what is remembered ([`Record::object`]).
-            true => last(),
-            false => has_etag(object).then(reported),
+    /// Remember that `file`, as it is, has the contents of the object at `key`:
+    /// the one just `reported`, or else the one last seen. `clock` is the
+    /// service's time now.
+    pub fn found_same(
+        &self,
+        key: &str,
+        reported: Option<&Object>,
+        file: &RootMetadata,
+        clock: i64,
+    ) {
+        let record = match reported {
+            Some(object) => has_etag(object).then(|| {
+                let (when, tag) = ((object.mtime, 0), (object.size, &*object.etag));
+                Record::new(key, tag, when, object.metadata.as_ref())
+            }),
+            None => self.find(key).map(|index| Record::decode(self.at(index))),
         };
         if let Some(record) = record {
             self.add_same(record, file, clock);
@@ -1013,7 +1017,20 @@ mod tests {
         };
         save(&open(temp.path()));
         assert!(!again(&|_| ()));
-        assert!(again(&|seen| seen.found_same(&plain, &file, clock)));
+        // Images of filesystems can have everything else in common.
+        let elsewhere = RootMetadata {
+            dev: file.dev + 1,
+            ..file
+        };
+        assert!(!again(&|seen| {
+            seen.found_same("k", Some(&plain), &elsewhere, clock)
+        }));
+        assert!(again(&|seen| seen.found_same(
+            "k",
+            Some(&plain),
+            &file,
+            clock
+        )));
         // Asked about once more, also in other letters.
         let capitals = Object {
             etag: etag.to_uppercase(),
@@ -1030,7 +1047,15 @@ mod tests {
             etag: "\"\"".into(),
             ..plain.clone()
         };
-        assert!(!again(&|seen| seen.found_same(&nameless, &file, clock)));
+        for etag in ["", "\"\""] {
+            let nameless = Object {
+                etag: etag.into(),
+                ..plain.clone()
+            };
+            assert!(!again(&|seen| {
+                seen.found_same("k", Some(&nameless), &file, clock)
+            }));
+        }
         assert!(!open(temp.path()).has_contents_of("k", &nameless));
     }
 
