@@ -624,6 +624,13 @@ use `--performance-tuning` to set a larger `s3-part-size`, or a number of
 four, up to 64 in all or the number you set if it is larger. To use less
 memory, set `--resource-limits s3-parts-per-object=N`.
 
+On Linux, the parts take at most half of the memory that is available when syq
+starts, including under a container's limit (cgroup v2). With little memory, a
+stream uses fewer requests at once and can be slower. There is always room for
+four parts, at most 64 MiB unless you set larger ones, and in a mapping for one
+part of each stream and three more. On macOS, syq does not check how much
+memory is available.
+
 An upload of unknown length stops at 10,000 parts, which is 156.25 GiB at
 the default 16 MiB part size; set a larger
 `--performance-tuning s3-part-size=SIZE` before starting a larger upload.

@@ -71,19 +71,29 @@ pub(super) fn download_part(options: &Options, size: u64) -> u64 {
     }
 }
 
+/// The room that `streams` have for themselves, for one part each.
+fn own(options: &Options, streams: usize) -> u64 {
+    let part = part_size(options).max(DOWNLOAD_PART);
+    part.next_multiple_of(UNIT).saturating_mul(streams as u64)
+}
 /// The most bytes in parts that `streams` hold together, on a machine that had
 /// `available` memory at the start. Half of that is left for the rest of the
-/// process, as when files are uploaded.
+/// process, as when files are uploaded. But each stream always has room for a
+/// part of its own, and any of them for `PARTS`.
 fn memory(options: &Options, streams: usize, available: u64) -> u64 {
-    let parts = if options.automatic_concurrency {
-        PARTS
-    } else {
-        options.concurrency
-    };
-    let least = streams.saturating_mul(parts).min(parts.max(MOST));
-    let usual = MEMORY * streams.clamp(1, STREAMS) as u64;
     let part = part_size(options).next_multiple_of(UNIT);
-    (usual.min(available / 2)).max(part.saturating_mul(least as u64))
+    let bytes = |parts: usize| part.saturating_mul(parts as u64);
+    let chosen = (!options.automatic_concurrency).then_some(options.concurrency);
+    let each = chosen.unwrap_or(PARTS);
+    let all = bytes(streams.saturating_mul(each).min(each.max(MOST)));
+    let few = own(options, streams).saturating_add(bytes(PARTS - 1));
+    let least = if chosen.is_some() { all } else { few };
+    let most = all.max(MEMORY * streams.clamp(1, STREAMS) as u64);
+    most.min(least.max(available / 2))
+}
+/// Whether `streams` get less memory than they could use.
+pub(super) fn short_of_memory(streams: usize) -> bool {
+    initial_memory() / 2 < MEMORY * streams.clamp(1, STREAMS) as u64
 }
 /// The most parts that a single stream holds.
 pub(crate) fn most_parts(options: &Options) -> usize {
@@ -144,11 +154,9 @@ impl Window {
             most.min((memory / part) as usize),
             false,
         );
-        let each = part_size(options).max(DOWNLOAD_PART);
-        let each = each.saturating_mul(streams as u64);
-        let own = streams > 1 && each <= memory / 2;
-        let (own, shared) = if own {
-            (streams, memory - each)
+        let own = own(options, streams);
+        let (own, shared) = if streams > 1 && own < memory {
+            (streams, memory - own)
         } else {
             (0, memory)
         };

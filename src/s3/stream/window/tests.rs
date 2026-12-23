@@ -144,6 +144,24 @@ fn settings_of_the_user_keep_their_meaning() {
     }
     assert_eq!(memory(&single, 4, 1024 * MIB), 512 * MIB);
     assert_eq!(memory(&options(false), 4, 256 * MIB), 128 * MIB);
+    // With less, each stream still has room for a part of its own beside three
+    // for any of them, so that none waits for another.
+    for (upload, streams, least) in [
+        (true, 1, 4 * 16),
+        (true, 4, 4 * 16 + 3 * 16),
+        (true, 32, 32 * 16 + 3 * 16),
+        (false, 1, 8 + 3 * 4),
+        (false, 4, 4 * 8 + 3 * 4),
+        (false, 32, 32 * 8 + 3 * 4),
+    ] {
+        let options = options(upload);
+        assert_eq!(memory(&options, streams, MIB), least * MIB);
+        let window = Window::with_memory(&options, streams, None, None, MIB);
+        let own = window.own.available_permits();
+        assert_eq!(own, if streams == 1 { 0 } else { streams });
+    }
+    assert_eq!(memory(&large, 4, MIB), (4 + 3) * 128 * MIB);
+    assert_eq!(memory(&large, 4, 1 << 40), 2048 * MIB);
     assert_eq!(memory(&large, 1, 100 * MIB), 512 * MIB);
     let mut tigris = options(false);
     tigris.endpoint = Some("https://t3.storage.dev".into());

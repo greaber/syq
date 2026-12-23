@@ -51,6 +51,8 @@ impl Session {
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
         let cancellation = Arc::new(super::cancel::Cancellation::default());
+        let streams = streams.min(controls.s3_objects);
+        options.short_of_memory = window::short_of_memory(streams);
         let (client, _, _) = client::connect_authorized(
             &mut options,
             Arc::default(),
@@ -69,7 +71,7 @@ impl Session {
             // concurrent producers.
             window: Arc::new(Window::new(
                 &options,
-                streams.min(controls.s3_objects),
+                streams,
                 controls.s3_requests,
                 controls.s3_request_limit,
             )),
