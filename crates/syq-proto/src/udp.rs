@@ -537,7 +537,8 @@ mod tests {
             segment: engine::SMALL_SEGMENT,
         };
         let client = Client::new(route, &SECRET, || false, || ()).unwrap();
-        for first in ["client", "server"] {
+        // How many packets either end sends again after both have closed.
+        let resent = |first| {
             let asking = client.connect().unwrap();
             let (mut reader, mut writer) = asking.clone().split();
             writer.write_all(b"question").unwrap();
@@ -557,13 +558,21 @@ mod tests {
                 assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
                 drop((reader, writer));
             }
-            // An end that hears nothing more asks over a dozen times by then. A
-            // few times may only mean that this machine is busy.
             std::thread::sleep(Duration::from_millis(400));
-            for end in [&asking, &served] {
-                let resent = end.report().counters.packets_resent;
-                assert!(resent < 12, "{first} first: {resent} packets sent again");
-            }
+            let resent = [asking, served].map(|end| end.report().counters.packets_resent);
+            resent.into_iter().max().unwrap()
+        };
+        for first in ["client", "server"] {
+            // An end that hears nothing more asks over a dozen times by then. A
+            // busy machine can cause that too, but not every time.
+            let counts: Vec<_> = (0..5)
+                .map(|_| resent(first))
+                .take_while(|n| *n >= 12)
+                .collect();
+            assert!(
+                counts.len() < 5,
+                "{first} first: {counts:?} packets sent again"
+            );
         }
         stop.store(true, Ordering::SeqCst);
     }

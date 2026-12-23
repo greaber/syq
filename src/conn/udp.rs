@@ -396,6 +396,15 @@ fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
         || info.pacing.as_ref().is_some_and(TransportPacing::is_over)
 }
 
+/// The shortest round trip to `host` that UDP is used for.
+fn shortest_round_trip(host: &str) -> Duration {
+    if names_this_machine(host) {
+        // This machine is near, even when it is too busy to answer soon.
+        return Duration::MAX;
+    }
+    LONG_ROUND_TRIP
+}
+
 /// Whether TCP with this congestion control slows down for every lost packet.
 fn loss_slows(algorithm: Option<&str>) -> bool {
     !algorithm.is_some_and(|algorithm| algorithm.starts_with("bbr"))
@@ -488,7 +497,7 @@ impl RemoteSpec {
                     shortest: if forced() {
                         Duration::ZERO
                     } else {
-                        LONG_ROUND_TRIP
+                        shortest_round_trip(&self.host)
                     },
                     quiet: self.quiet,
                     no_udp_option: self.no_udp_option.unwrap_or_default(),
@@ -719,6 +728,14 @@ mod tests {
         let _kept = end_unless_dropped(&stream, Duration::from_millis(1)).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert!(ended(stream));
+    }
+
+    #[test]
+    fn udp_is_not_for_this_machine() {
+        for host in ["localhost", "127.0.0.1", "::1"] {
+            assert_eq!(shortest_round_trip(host), Duration::MAX, "{host}");
+        }
+        assert_eq!(shortest_round_trip("example.com"), LONG_ROUND_TRIP);
     }
 
     #[test]

@@ -1264,7 +1264,11 @@ mod tests {
                         fail();
                     }
                 });
-                std::thread::sleep(Duration::from_millis(50));
+                let settled =
+                    || matches!(comparison.state.lock().unwrap().stage, Stage::Settled(_));
+                while !settled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 told.lock().unwrap().push("TCP");
             });
         });
