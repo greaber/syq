@@ -124,9 +124,10 @@ changed networks. That can take a quarter of an hour to notice; if you don't
 want to wait, interrupt the copy and rerun the command. A transfer that keeps
 making progress has no time limit. If 8 requests in a row still fail, syq stops;
 rerun the command once the service is back. If the service refuses requests
-(HTTP 429 or 503), syq first gives it about a minute to answer any other. In an
-upload or a download, one object that the service can't store or read doesn't
-stop the others by itself, however many parts it has.
+(HTTP 429 or 503), syq first gives it about a minute to answer any other, or
+less with fewer retries. In an upload or a download, one object that the service
+can't store or read doesn't stop the others by itself, however many parts it
+has.
 
 A few requests can be much slower than the others, for example on a crowded
 network. If the copy would end up waiting for one, syq sends it again. A
