@@ -537,8 +537,8 @@ mod tests {
             segment: engine::SMALL_SEGMENT,
         };
         let client = Client::new(route, &SECRET, || false, || ()).unwrap();
-        // How many packets either end sends again after both have closed.
-        let resent = |first| {
+        // Which end the other could leave without an answer is up to chance.
+        for attempt in 0..20 {
             let asking = client.connect().unwrap();
             let (mut reader, mut writer) = asking.clone().split();
             writer.write_all(b"question").unwrap();
@@ -549,7 +549,7 @@ mod tests {
             answer.write_all(b"answer").unwrap();
             answer.flush().unwrap();
             reader.read_exact(&mut [0; 6]).unwrap();
-            if first == "client" {
+            if attempt % 2 == 0 {
                 drop((reader, writer));
                 assert_eq!(asked.read(&mut [0; 1]).unwrap(), 0);
                 drop((asked, answer));
@@ -558,21 +558,15 @@ mod tests {
                 assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
                 drop((reader, writer));
             }
-            std::thread::sleep(Duration::from_millis(400));
-            let resent = [asking, served].map(|end| end.report().counters.packets_resent);
-            resent.into_iter().max().unwrap()
-        };
-        for first in ["client", "server"] {
-            // An end that hears nothing more asks over a dozen times by then. A
-            // busy machine can cause that too, but not every time.
-            let counts: Vec<_> = (0..5)
-                .map(|_| resent(first))
-                .take_while(|n| *n >= 12)
-                .collect();
-            assert!(
-                counts.len() < 5,
-                "{first} first: {counts:?} packets sent again"
-            );
+            // An end that hears nothing more gives up after some seconds.
+            let confirmed = |end: &Stream| {
+                let state = end.0.state();
+                assert!(state.confirmed || state.failed.is_none(), "{attempt}");
+                state.confirmed
+            };
+            while !(confirmed(&asking) && confirmed(&served)) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         stop.store(true, Ordering::SeqCst);
     }

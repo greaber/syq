@@ -43,6 +43,9 @@ pub(super) struct State {
     pub(super) read: u64,
     pub(super) reported: u64,
     pub(super) reader_gone: bool,
+    /// Both ends are done, and the other one has everything written.
+    #[cfg(test)]
+    pub(super) confirmed: bool,
     /// The connection is to end with what is still on its way.
     pub(super) aborted: bool,
     /// Reads that still wait then fail.
@@ -77,6 +80,8 @@ impl Shared {
                 read: 0,
                 reported: 0,
                 reader_gone: false,
+                #[cfg(test)]
+                confirmed: false,
                 aborted: false,
                 deadline: None,
                 failed: None,
