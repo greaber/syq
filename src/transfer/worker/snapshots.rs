@@ -27,7 +27,7 @@ impl Worker {
             || !self.opts.src_remote
             || self.opts.dst_remote
             || self.opts.same_host
-            || self.src.tcp_socket().is_some()
+            || self.src.is_direct()
             || self.opts.restricted_source
             || self.opts.restricted_receiver
             || self.opts.dry_run

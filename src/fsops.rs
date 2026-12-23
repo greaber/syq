@@ -2800,6 +2800,7 @@ impl FsOps {
             | Request::ConfigureTransferHashing(_)
             | Request::Hello { .. }
             | Request::TcpListen { .. }
+            | Request::UdpListen { .. }
             | Request::ListDir { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)

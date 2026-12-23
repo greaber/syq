@@ -1,0 +1,190 @@
+//! Copies whose data goes over UDP. Loopback's round trip is too short for
+//! syq to choose UDP itself, so these tests ask for it.
+#![cfg(debug_assertions)]
+
+use super::*;
+
+fn command(t: &Tmp, pull: bool) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_syq"));
+    cmd.args(["cp", "-vv", "--stats", "--no-progress", "--rsh"])
+        .arg(fake_rsh(t))
+        .args([
+            "--syq-path",
+            env!("CARGO_BIN_EXE_syq"),
+            "--tcp-ports",
+            EPHEMERAL_TCP_PORTS,
+        ])
+        .env("SYQ_TEST_UDP", "1")
+        .env("SYQ_TEST_REQUIRE_TCP", "1")
+        .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+        .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"));
+    if pull {
+        cmd.args(["--from", "127.0.0.1"]);
+    }
+    cmd
+}
+
+fn paths(t: &Tmp, pull: bool) -> Vec<String> {
+    let mut args = vec!["--srcs-in".into(), t.s("src")];
+    if !pull {
+        args.extend(["--to".into(), "127.0.0.1".into()]);
+    }
+    args.extend(["--into".into(), t.s("dst")]);
+    args
+}
+
+/// Small files, some large enough to be split between workers, and an empty
+/// one.
+fn tree(t: &Tmp) {
+    for n in 0..200 {
+        write(&t.path(&format!("src/small/{n}")), &prng(n * 37, n as u64));
+    }
+    write(&t.path("src/large"), &prng(20 << 20, 7));
+    write(&t.path("src/other/large"), &prng((9 << 20) + 5, 8));
+}
+
+fn assert_copied(t: &Tmp) {
+    for n in 0..200 {
+        let name = format!("small/{n}");
+        assert_eq!(
+            read(&t.path(&format!("dst/{name}"))),
+            read(&t.path(&format!("src/{name}")))
+        );
+    }
+    for name in ["large", "other/large"] {
+        assert!(read(&t.path(&format!("dst/{name}"))) == read(&t.path(&format!("src/{name}"))));
+    }
+}
+
+#[test]
+fn files_arrive_over_udp_in_both_directions() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        tree(&t);
+        let out = command(&t, pull).args(paths(&t, pull)).run().unwrap();
+        assert_output_ok(&out);
+        assert_copied(&t);
+        let log = stderr_of(&out);
+        assert!(log.contains("transport: encrypted UDP"), "{log}");
+        assert!(!log.contains("over TCP"), "{log}");
+        let stats = String::from_utf8_lossy(&out.stdout);
+        assert!(stats.contains("udp packets sent again:"), "{stats}");
+        // A download reaches this machine's own helper over TCP.
+        assert_eq!(stats.contains("tcp "), pull, "{stats}");
+    }
+}
+
+#[test]
+fn a_changed_tree_is_updated_over_udp() {
+    let t = Tmp::new();
+    tree(&t);
+    assert_output_ok(&command(&t, false).args(paths(&t, false)).run().unwrap());
+    let mut changed = read(&t.path("src/large"));
+    changed[5 << 20..(5 << 20) + 100].fill(1);
+    write(&t.path("src/large"), &changed);
+    write(&t.path("src/small/3"), b"new");
+    let out = command(&t, false).args(paths(&t, false)).run().unwrap();
+    assert_output_ok(&out);
+    assert_copied(&t);
+}
+
+#[test]
+fn a_bandwidth_limit_holds_over_udp() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let data = prng(3 << 20, 11);
+        write(&t.path("src/file"), &data);
+        let started = std::time::Instant::now();
+        let out = command(&t, pull)
+            .args(["--no-compress", "--resource-limits", "bandwidth=2M"])
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(stderr_of(&out).contains("transport: encrypted UDP"));
+        assert_eq!(read(&t.path("dst/file")), data);
+        assert!(started.elapsed() > std::time::Duration::from_millis(1200));
+    }
+}
+
+#[test]
+fn a_copy_goes_on_over_tcp_when_udp_fails() {
+    // UDP stops before a worker is connected, or once data was written. A
+    // lone worker has to connect again then.
+    for (name, value, tuning) in [
+        ("SYQ_TEST_UDP_CONNECT_FAILS", "1", "request-size=1M"),
+        (
+            "SYQ_TEST_DROP_AFTER_REQUEST",
+            "write",
+            "request-size=1M,workers=1",
+        ),
+    ] {
+        let t = Tmp::new();
+        // More than one write, so that the copy has more to do afterwards.
+        let data = prng(40 << 20, 12);
+        write(&t.path("src/file"), &data);
+        let out = command(&t, false)
+            .args(["--no-compress", "--performance-tuning", tuning])
+            .env(name, value)
+            .env("SYQ_TEST_DROP_MARKER", t.path("dropped"))
+            .args(paths(&t, false))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        let log = stderr_of(&out);
+        assert_eq!(log.matches("over TCP from now on").count(), 1, "{log}");
+        assert_eq!(
+            t.path("dropped").exists(),
+            name == "SYQ_TEST_DROP_AFTER_REQUEST"
+        );
+    }
+}
+
+#[test]
+fn a_copy_uses_tcp_where_udp_does_not_get_through() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        tree(&t);
+        let out = command(&t, pull)
+            .env("SYQ_TEST_UDP_BLOCKED", "1")
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_copied(&t);
+        let log = stderr_of(&out);
+        assert!(log.contains("transport: encrypted TCP"), "{log}");
+        // BBR is about as fast, so there would be nothing to gain.
+        let algorithm = fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control");
+        let bbr = algorithm.is_ok_and(|algorithm| algorithm.starts_with("bbr"));
+        let said = log.matches("no answer over UDP").count();
+        assert_eq!(said, usize::from(!bbr), "{log}");
+    }
+}
+
+#[test]
+fn choosing_how_tcp_works_means_tcp() {
+    for option in [
+        &["--no-udp"][..],
+        &["--no-tcp-encryption"],
+        #[cfg(target_os = "linux")]
+        &["--tcp-congestion", "cubic"],
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"data");
+        let out = command(&t, false)
+            .args(option)
+            .args(paths(&t, false))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let log = stderr_of(&out);
+        assert!(!log.contains("UDP"), "{log}");
+    }
+}

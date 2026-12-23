@@ -682,7 +682,8 @@ pub mod flags {
 
 /// Best-effort kernel counters for one end of a TCP data socket. `None` means
 /// the platform or returned kernel structure does not expose that field; a
-/// reported zero is therefore a genuine measurement.
+/// reported zero is therefore a genuine measurement. A connection over UDP
+/// counts for itself, and names its congestion control `UDP`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct TcpSocketStats {
     pub congestion_control: Option<String>,
@@ -700,6 +701,14 @@ pub struct TcpSocketStats {
     pub receive_window_limited_us: Option<u64>,
     pub send_buffer_limited_us: Option<u64>,
     pub ecn_ce_delivered: Option<u64>,
+}
+
+impl TcpSocketStats {
+    pub(crate) const UDP: &str = "syq udp";
+
+    pub(crate) fn is_udp(&self) -> bool {
+        self.congestion_control.as_deref() == Some(Self::UDP)
+    }
 }
 
 /// Helper telemetry decoded after the preamble's build identity check.
@@ -1223,6 +1232,16 @@ pub enum WireRequest<Data> {
         /// Compressed source-response bytes per second across this listener,
         /// for a source. A restricted destination sends no file data and
         /// refuses it; a restricted source paces at the rate it approved.
+        send_rate: Option<u64>,
+    },
+    /// Also accept data connections over UDP (`syq_proto::udp`), at the
+    /// addresses the reply to `TcpListen` gives. `secret` seals every packet;
+    /// the other fields are as for `TcpListen`. Signed copies may not.
+    UdpListen {
+        secret: Vec<u8>,
+        token: Vec<u8>,
+        port_lo: u16,
+        port_hi: u16,
         send_rate: Option<u64>,
     },
     /// `ignore`: gitignore-style patterns relative to `root` (see scan.rs).
@@ -2094,6 +2113,7 @@ impl Request {
                 | Request::ScanFiles(_)
                 | Request::ReadTree(_)
                 | Request::TcpListen { .. }
+                | Request::UdpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)
                 | Request::ListDir { .. }
@@ -2167,6 +2187,9 @@ pub enum WireResponse<Data> {
         port: u16,
         addrs: Vec<(String, u32)>,
         congestion_control: Option<String>,
+    },
+    UdpListening {
+        port: u16,
     },
     /// The peer understood the requested per-socket override but its kernel
     /// could not honor it. Keep this distinct from ordinary TCP reachability

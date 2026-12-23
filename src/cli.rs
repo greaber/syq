@@ -394,6 +394,9 @@ pub struct Args {
     /// Syq extension: send all data over ssh instead of separate TCP data connections
     #[arg(long = "syq-no-tcp")]
     pub no_tcp: bool,
+    /// Syq extension: send data over TCP even on long routes where UDP gets through
+    #[arg(long = "syq-no-udp")]
+    pub no_udp: bool,
     /// Syq extension: port range the remote listens on for TCP data connections
     #[arg(
         long = "syq-tcp-ports",
@@ -1865,6 +1868,9 @@ struct NativeRemoteArgs {
     /// Send file data through SSH rather than separate TCP data connections
     #[arg(long)]
     no_tcp: bool,
+    /// Send file data over TCP even on long routes where UDP gets through
+    #[arg(long)]
+    no_udp: bool,
     /// Port range that remote machines listen on for TCP data connections
     #[arg(long, default_value = "47600-47699", value_name = "LO-HI")]
     tcp_ports: String,
@@ -2541,6 +2547,7 @@ fn parse_descriptor_copy(
                 | "syq_path"
                 | "no_bootstrap"
                 | "no_tcp"
+                | "no_udp"
                 | "no_tcp_encryption"
                 | "tcp_ports"
                 | "tcp_congestion"
@@ -4205,6 +4212,7 @@ fn apply_native_remote(args: &mut Args, remote: NativeRemoteArgs) -> Result<()> 
     args.no_tcp_encryption = remote.no_tcp_encryption;
     args.check_unencrypted_tcp();
     args.no_tcp = remote.no_tcp;
+    args.no_udp = remote.no_udp;
     crate::conn::parse_ports(&remote.tcp_ports)?;
     args.tcp_ports = remote.tcp_ports;
     args.tcp_congestion = remote.tcp_congestion;

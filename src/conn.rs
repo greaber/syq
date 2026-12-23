@@ -21,6 +21,7 @@ pub(crate) use batch_progress::BatchProgress;
 #[cfg(test)]
 pub(crate) use batch_progress::BatchReceipts;
 mod bootstrap;
+mod data_socket;
 mod local;
 mod replies;
 mod reverse_tcp;
@@ -28,14 +29,17 @@ pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
 mod ssh_multiplexer;
 mod tcp_socket;
+mod udp;
 pub(crate) use replies::Replies;
 pub(crate) use reverse_tcp::ReverseTcp;
 
 #[cfg(test)]
 use bootstrap::*;
+pub(crate) use data_socket::DataSocket;
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use tcp_socket::*;
+pub(crate) use udp::UdpRoute;
 
 /// The pacing that `Conn::pace_outgoing` gave a control connection: setting
 /// it lets the paced writer send unpaced (`PacedWriter::unpaced`).
@@ -67,6 +71,10 @@ pub trait Conn: Send {
     /// direct TCP transport. Returns `None` for local and SSH transports.
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
         None
+    }
+    /// Whether data travels over a socket of its own instead of through SSH.
+    fn is_direct(&self) -> bool {
+        false
     }
     fn observe(
         &mut self,
@@ -931,7 +939,9 @@ pub struct RemoteConn {
     label: String,
     dead: bool,
     peer: Option<PeerInfo>,
-    tcp_socket: Option<std::sync::Arc<TcpStream>>,
+    data_socket: Option<DataSocket>,
+    /// The path to give up on when a connection over UDP fails.
+    udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
     /// A session taken from the session pool: no child of ours to wait for,
@@ -1189,7 +1199,8 @@ impl RemoteConn {
             rpc_observation: None,
             write_stream: None,
             peer: None,
-            tcp_socket: None,
+            data_socket: None,
+            udp: None,
             named_socket: None,
             multiplexed_ssh: false,
             detached: true,
@@ -1200,7 +1211,7 @@ impl RemoteConn {
         &mut self,
         timeout: std::time::Duration,
     ) -> Option<TcpPairStats> {
-        let local = self.tcp_socket.as_deref().and_then(tcp_socket_stats);
+        let local = self.data_socket.as_ref().and_then(DataSocket::stats);
         *self.observation.final_tcp.lock().unwrap() = local.clone();
         // Changing SO_RCVTIMEO cannot wake a reader already blocked on another
         // clone. Bound the actual response wait instead. This connection is
@@ -1222,8 +1233,26 @@ impl RemoteConn {
         })
     }
 
-    fn io_err(&mut self, e: anyhow::Error) -> anyhow::Error {
+    /// Note that `error` ended this connection.
+    fn lost(&mut self, error: &anyhow::Error) {
         self.dead = true;
+        if let Some(udp) = &self.udp {
+            udp.connection_failed(error);
+        }
+    }
+
+    /// What `error`, if any, means for streaming writes.
+    fn streaming_outcome(&mut self, error: Option<crate::streaming::Failure>) -> Result<()> {
+        let lost = matches!(error, Some(crate::streaming::Failure::Transport(_)));
+        let outcome = streaming_result(error);
+        if let (true, Err(error)) = (lost, &outcome) {
+            self.lost(error);
+        }
+        outcome
+    }
+
+    fn io_err(&mut self, e: anyhow::Error) -> anyhow::Error {
+        self.lost(&e);
         // The watchers may signal this child. Stop them before try_wait can
         // reap the process and allow the kernel to reuse its PID.
         self.approved_login.take();
@@ -1431,8 +1460,8 @@ impl RemoteConn {
             let rx = self.rx.as_ref().context("response reader missing")?;
             loop {
                 if stop.upgrade().is_none_or(|s| s.is_aborted()) {
-                    if let Some(socket) = &self.tcp_socket {
-                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                    if let Some(socket) = &self.data_socket {
+                        socket.shutdown();
                     }
                     if let Some(child) = &mut self.child {
                         let _ = child.kill();
@@ -1476,7 +1505,7 @@ impl Conn for RemoteConn {
         scheduler: std::sync::Weak<crate::sched::Sched>,
     ) -> Result<OutgoingPacing> {
         anyhow::ensure!(
-            self.transport_stop.is_none() && self.tcp_socket.is_none(),
+            self.transport_stop.is_none() && self.data_socket.is_none(),
             "sender budget already configured or not an SSH control connection"
         );
         let old = std::mem::replace(
@@ -1501,7 +1530,11 @@ impl Conn for RemoteConn {
         self.transport_stop = None;
     }
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
-        self.tcp_socket.as_ref().map(std::sync::Arc::downgrade)
+        let stream = self.data_socket.as_ref()?.tcp()?;
+        Some(std::sync::Arc::downgrade(stream))
+    }
+    fn is_direct(&self) -> bool {
+        self.data_socket.is_some()
     }
     fn observe(
         &mut self,
@@ -1519,7 +1552,7 @@ impl Conn for RemoteConn {
                     self.label
                 ),
                 self.observation.clone(),
-                self.tcp_socket.as_ref().map(std::sync::Arc::downgrade),
+                self.tcp_socket(),
             );
         }
         self.rpc_observation = Some(RpcObservation {
@@ -1765,10 +1798,7 @@ impl Conn for RemoteConn {
             .as_ref()
             .context("no streaming writes are active")?
             .status();
-        if matches!(state.error, Some(crate::streaming::Failure::Transport(_))) {
-            self.dead = true;
-        }
-        streaming_result(state.error)
+        self.streaming_outcome(state.error)
     }
     fn fence_streaming_writes(&mut self) -> Result<()> {
         // The non-writing marker fences every reply, even when a signed grant
@@ -1800,15 +1830,15 @@ impl Conn for RemoteConn {
             || state.count != sent
         {
             self.dead = true;
-            streaming_result(state.error)?;
+            self.streaming_outcome(state.error)?;
             bail!("streaming write completion fence/count mismatch");
         }
         streaming_result(state.error)
     }
     fn tcp_rtt_us(&self) -> Option<u64> {
-        self.tcp_socket
-            .as_deref()
-            .and_then(tcp_socket_stats)
+        self.data_socket
+            .as_ref()
+            .and_then(DataSocket::stats)
             .and_then(|stats| stats.rtt_us)
     }
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
@@ -2132,8 +2162,8 @@ impl Drop for RemoteConn {
         // request reader if either side is wedged or the diagnostic reply
         // timed out. Drop the receiver before joining so a reader blocked on a
         // full response channel can exit as well.
-        if let Some(socket) = &self.tcp_socket {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+        if let Some(socket) = &self.data_socket {
+            socket.shutdown();
         }
         if let Some(socket) = &self.named_socket {
             let _ = socket.shutdown(std::net::Shutdown::Both);
@@ -2471,6 +2501,7 @@ pub(crate) struct RequestedTcpListener {
     /// When the request was sent. Its reply's arrival measures a round trip
     /// over SSH, which bounds how long route probes wait for an answer.
     sent: std::time::Instant,
+    udp: Option<udp::RequestedUdp>,
 }
 
 enum TcpListenReply {
@@ -2527,6 +2558,7 @@ pub(crate) struct ProbedRoutes {
     pub(crate) candidates: Vec<TcpCandidate>,
     /// How long they waited, when some address gave no answer in that time.
     pub(crate) unanswered_after: Option<std::time::Duration>,
+    pub(crate) udp: Option<UdpRoute>,
 }
 
 /// The longest route probes wait for an address to accept a connection.
@@ -2590,6 +2622,7 @@ pub enum DataTransport {
     Ssh,
     EncryptedTcp,
     UnencryptedTcp,
+    Udp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2629,6 +2662,8 @@ pub struct RemoteSpec {
     /// of multiplexing, but workers use it only after the completed plan shows
     /// that every payload is a fresh small file.
     pub(crate) ssh_multiplexer: Option<std::sync::Arc<SshMultiplexer>>,
+    /// The option that would keep data off UDP. Without one, it is.
+    pub(crate) no_udp_option: Option<&'static str>,
     /// `-q`: suppress the "falling back to ssh" notice.
     pub quiet: bool,
     /// Shared across clones so workers see the TCP setup done on the control connection.
@@ -2691,6 +2726,7 @@ impl RemoteSpec {
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            no_udp_option: None,
             quiet: false,
             pacing: Default::default(),
             tcp: Default::default(),
@@ -2720,8 +2756,15 @@ impl RemoteSpec {
         self.diagnostics.lock().unwrap().clone()
     }
 
+    /// The UDP path that data takes, if it does.
+    pub(crate) fn udp_route(&self) -> Option<syq_proto::udp::Route> {
+        let tcp = self.tcp.lock().unwrap();
+        tcp.as_ref().filter(|info| !info.failed)?.udp_route()
+    }
+
     pub fn data_transport(&self) -> DataTransport {
         match self.tcp.lock().unwrap().as_ref() {
+            Some(info) if !info.failed && info.udp_route().is_some() => DataTransport::Udp,
             Some(info) if !info.failed && (info.key.is_some() || info.reverse.is_some()) => {
                 DataTransport::EncryptedTcp
             }
@@ -3695,6 +3738,7 @@ impl RemoteSpec {
                     pacing,
                 )?),
                 sent: std::time::Instant::now(),
+                udp: None,
             });
         }
         let key = if plain {
@@ -3706,17 +3750,20 @@ impl RemoteSpec {
         };
         let token = crate::tcp_records::random_bytes(16);
         let sent = std::time::Instant::now();
+        let send_rate = pacing
+            .as_ref()
+            .filter(|p| p.remote_sender)
+            .map(|p| p.budget.rate());
         let reply = ctl.send_pending(Request::TcpListen {
             key: key.clone(),
             token: token.clone(),
             port_lo: ports.0,
             port_hi: ports.1,
             congestion_control: congestion_control.map(str::to_owned),
-            send_rate: pacing
-                .as_ref()
-                .filter(|p| p.remote_sender)
-                .map(|p| p.budget.rate()),
+            send_rate,
         })?;
+        let udp =
+            self.request_udp_listener(ctl, plain, ports, congestion_control, &token, send_rate)?;
         Ok(RequestedTcpListener {
             pacing,
             ports,
@@ -3725,6 +3772,7 @@ impl RemoteSpec {
             congestion_control: congestion_control.map(str::to_owned),
             reply: TcpListenReply::Pending(reply),
             sent,
+            udp,
         })
     }
 
@@ -3741,6 +3789,7 @@ impl RemoteSpec {
             congestion_control,
             reply,
             sent,
+            udp,
         } = requested;
         let reply = match reply {
             TcpListenReply::Reverse(pending) => return Ok(pending),
@@ -3748,6 +3797,11 @@ impl RemoteSpec {
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
         let wait = self.route_probe_wait(Some(arrived.saturating_duration_since(sent)));
+        // Its reply follows at once, whatever this one says.
+        let udp = match udp {
+            Some(udp) => self.udp_listener(ctl, udp)?,
+            None => None,
+        };
         let (port, advertised, remote_congestion_control) = match reply {
             Response::TcpCongestionRejected(error) => return Err(TcpCongestionError(error).into()),
             response => match ok(response, "tcp listen")? {
@@ -3784,7 +3838,7 @@ impl RemoteSpec {
                     "route probe",
                 )?;
                 let result =
-                    candidates.and_then(|candidates| probe_candidates(candidates, port, wait));
+                    candidates.and_then(|candidates| probe_candidates(candidates, port, wait, udp));
                 diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
                 result
@@ -3818,7 +3872,7 @@ impl RemoteSpec {
         port: u16,
         wait: std::time::Duration,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?, port, wait)
+        probe_candidates(self.route_candidates(advertised)?, port, wait, None)
     }
 
     /// The addresses to probe, best first.
@@ -3888,6 +3942,7 @@ impl RemoteSpec {
         let ProbedRoutes {
             candidates,
             unanswered_after,
+            udp,
         } = probe
             .join()
             .map_err(|_| anyhow!("TCP route probe thread panicked"))??;
@@ -3895,7 +3950,7 @@ impl RemoteSpec {
         self.diagnostics.lock().unwrap().tcp_probe = Some(TcpProbe {
             port,
             encrypted: key.is_some() || reverse.is_some(),
-            congestion_control: remote_congestion_control,
+            congestion_control: remote_congestion_control.clone(),
             candidates: candidates.clone(),
         });
         let addrs: Vec<String> = candidates
@@ -3914,7 +3969,12 @@ impl RemoteSpec {
                 candidates
             );
         }
+        let udp = udp.map(|mut udp| {
+            udp.remote_congestion_control = remote_congestion_control;
+            std::sync::Arc::new(udp)
+        });
         *self.tcp.lock().unwrap() = Some(TcpInfo {
+            udp,
             pacing,
             reverse,
             addrs,
@@ -4003,6 +4063,9 @@ impl RemoteSpec {
         if let Some(reverse) = &info.reverse {
             return self.connect_reverse_tcp(reverse, info.pacing.as_ref(), compress, role);
         }
+        if let Some(conn) = self.try_udp(info, false, compress, &role)? {
+            return Ok(conn);
+        }
         let stream = info.connect_socket().map_err(|error| {
             if is_tcp_congestion_error(&error) {
                 error.context(format!(
@@ -4013,6 +4076,12 @@ impl RemoteSpec {
                 error
             }
         })?;
+        if let Some(udp) = &info.udp {
+            if let Some(conn) = self.try_udp(info, true, compress, &role)? {
+                return Ok(conn);
+            }
+            udp.explain(&self.label(), &stream, &role);
+        }
         let addr_s = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -4032,7 +4101,7 @@ impl RemoteSpec {
         };
         let transport = Transport {
             records: Some(ciphers),
-            tcp_socket: Some(std::sync::Arc::new(stream.try_clone()?)),
+            data_socket: Some(stream.try_clone()?.into()),
             token: info.token.clone(),
             ..Transport::new(
                 stream.try_clone()?,
@@ -4059,7 +4128,9 @@ struct Transport<R, W> {
     child: Option<Child>,
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     worker_setup: Option<SetupWatch>,
-    tcp_socket: Option<std::sync::Arc<TcpStream>>,
+    data_socket: Option<DataSocket>,
+    /// The path to give up on when a connection over UDP fails.
+    udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
     /// What an enrolled receiver reads before the preamble.
@@ -4079,7 +4150,8 @@ impl<R, W> Transport<R, W> {
             child: None,
             approved_login: None,
             worker_setup: None,
-            tcp_socket: None,
+            data_socket: None,
+            udp: None,
             named_socket: None,
             multiplexed_ssh: false,
             admission: Vec::new(),
@@ -4101,7 +4173,7 @@ impl RemoteSpec {
     ) -> Result<RemoteConn>
     where
         R: Read + Send + 'static,
-        W: Write + Send + std::os::fd::AsFd + 'static,
+        W: Write + Send + 'static,
     {
         // Keep network compression, but not on the local receiver's hop:
         // recompressing forwarded blocks there adds CPU work to downloads.
@@ -4111,10 +4183,24 @@ impl RemoteSpec {
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
         let replies = reply_queue(self.read_ahead, &role);
         let started = (|| {
-            // A child's output is its stdin pipe, not a socket.
+            // A child's output is its stdin pipe, which is not watched.
+            let closed: Option<ClosedCheck> =
+                match (&transport.data_socket, &transport.named_socket) {
+                    (Some(socket), _) => {
+                        let socket = socket.clone();
+                        Some(Box::new(move || socket.is_closed()))
+                    }
+                    (None, Some(socket)) => {
+                        let socket = socket.try_clone().context("watch a paced connection")?;
+                        Some(Box::new(move || {
+                            crate::bwlimit::transport::socket_closed(&socket)
+                        }))
+                    }
+                    (None, None) => None,
+                };
             let output = paced_output(
                 transport.writer,
-                transport.child.is_none(),
+                closed,
                 transport.pacing.as_ref(),
                 &handshake,
             )?;
@@ -4168,7 +4254,8 @@ impl RemoteSpec {
             rpc_observation: None,
             write_stream: None,
             peer: None,
-            tcp_socket: transport.tcp_socket,
+            data_socket: transport.data_socket,
+            udp: transport.udp,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
             detached: false,
@@ -4181,28 +4268,27 @@ impl RemoteSpec {
     }
 }
 
-/// `socket` as a connection's output, paced by `pacing` when this machine
+/// Whether a connection's peer has closed it.
+type ClosedCheck = Box<dyn Fn() -> bool + Send>;
+
+/// `output` as a connection's output, paced by `pacing` when this machine
 /// sends on it. Bytes before `handshake` clears count for tuning activity
 /// but wait for no budget, so a connection authenticates in time even at a
-/// tiny cap. A paced socket also stops waiting once its peer has closed it;
-/// a child's pipe (`socket: false`) is not watched.
+/// tiny cap. It also stops waiting once `closed` finds that its peer has
+/// closed it.
 fn paced_output<S>(
     output: S,
-    socket: bool,
+    closed: Option<ClosedCheck>,
     pacing: Option<&TransportPacing>,
     handshake: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Box<dyn Write + Send>>
 where
-    S: Write + Send + std::os::fd::AsFd + 'static,
+    S: Write + Send + 'static,
 {
     let Some(pacing) = pacing.filter(|p| !p.remote_sender) else {
         return Ok(Box::new(output));
     };
     let scheduler = pacing.scheduler.clone();
-    let closed = socket
-        .then(|| output.as_fd().try_clone_to_owned())
-        .transpose()
-        .context("watch a paced connection")?;
     Ok(Box::new(crate::bwlimit::transport::PacedWriter {
         unpaced: Some(handshake.clone()),
         inner: crate::bwlimit::activity::ActivityIo {
@@ -4213,9 +4299,7 @@ where
         budget: pacing.budget.clone(),
         stopped: move || {
             scheduler.upgrade().is_none_or(|s| s.is_aborted())
-                || closed
-                    .as_ref()
-                    .is_some_and(crate::bwlimit::transport::socket_closed)
+                || closed.as_ref().is_some_and(|closed| closed())
         },
     }))
 }
@@ -4251,16 +4335,27 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
 
-/// Whether each of these addresses answers on `port` within `wait`.
+/// Whether each of these addresses answers on `port` within `wait`, and over
+/// UDP if there is a listener.
 fn probe_candidates(
     mut candidates: Vec<TcpCandidate>,
     port: u16,
     wait: std::time::Duration,
+    udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
-    let unanswered = probe_reachable(&mut candidates, port, wait)?;
+    let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
+    let started = std::time::Instant::now();
+    let (unanswered, udp_probes) = probe_resolved(&mut candidates, &resolved, wait, udp.as_ref())?;
+    let udp = udp.zip(udp_probes).and_then(|(listener, probes)| {
+        // UDP takes the path that TCP connections would try first.
+        let chosen = select_tcp_candidates(candidates.clone());
+        let index = chosen.iter().position(|candidate| candidate.selected)?;
+        UdpRoute::new(listener, probes, &resolved[index], started.elapsed())
+    });
     Ok(ProbedRoutes {
         candidates,
         unanswered_after: unanswered.then_some(wait),
+        udp,
     })
 }
 
@@ -4343,29 +4438,42 @@ enum ProbeAnswer {
     NoAnswer,
 }
 
-/// Concurrently probe which (addr, speed) entries accept a TCP connection on
-/// `port` within `wait`, preserving the server's priority order. Used once per
-/// endpoint. Returns whether some address gave no answer at all.
+fn look_up(name: &str, port: u16) -> Vec<SocketAddr> {
+    (name, port)
+        .to_socket_addrs()
+        .map(|addresses| addresses.take(MAX_RESOLVED_TCP_ADDRESSES + 1).collect())
+        .unwrap_or_default()
+}
+
+/// Look up and probe `candidates` in one go.
+#[cfg(test)]
 fn probe_reachable(
     candidates: &mut [TcpCandidate],
     port: u16,
     wait: std::time::Duration,
 ) -> Result<bool> {
-    probe_reachable_with(candidates, port, wait, |name, port| {
-        (name, port)
-            .to_socket_addrs()
-            .map(|addresses| addresses.take(MAX_RESOLVED_TCP_ADDRESSES + 1).collect())
-            .unwrap_or_default()
-    })
+    probe_reachable_with(candidates, port, wait, look_up)
 }
 
 /// [`probe_reachable`], looking names up with `resolve`.
+#[cfg(test)]
 fn probe_reachable_with(
     candidates: &mut [TcpCandidate],
     port: u16,
     wait: std::time::Duration,
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
+    let resolved = resolve_candidates(candidates, port, wait, resolve)?;
+    Ok(probe_resolved(candidates, &resolved, wait, None)?.0)
+}
+
+/// The socket addresses of each candidate, looking names up with `resolve`.
+fn resolve_candidates(
+    candidates: &mut [TcpCandidate],
+    port: u16,
+    wait: std::time::Duration,
+    resolve: fn(&str, u16) -> Vec<SocketAddr>,
+) -> Result<Vec<Vec<SocketAddr>>> {
     // One extra candidate is the coordinator's SSH target.
     if candidates.len() > MAX_ADVERTISED_TCP_ADDRESSES + 1 {
         bail!("too many TCP probe candidates");
@@ -4408,7 +4516,19 @@ fn probe_reachable_with(
     }
 
     mark_ssh_target_addresses(candidates, &resolved);
+    Ok(resolved)
+}
 
+/// Concurrently probe which candidates accept a TCP connection at one of
+/// their `resolved` addresses within `wait`, preserving the server's priority
+/// order. Used once per endpoint. Returns whether some address gave no answer
+/// at all, and the probes of the `udp` listener at the same addresses.
+fn probe_resolved(
+    candidates: &mut [TcpCandidate],
+    resolved: &[Vec<SocketAddr>],
+    wait: std::time::Duration,
+    udp: Option<&udp::UdpListener>,
+) -> Result<(bool, Option<syq_proto::udp::Probes>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
     // for every candidate that led there.
@@ -4448,15 +4568,23 @@ fn probe_reachable_with(
             .map_err(crate::resources::allocation_error)
             .context("start TCP address probe")?;
     }
-    drop(tx);
+    // An answer over UDP shows as well that an address is reachable. The
+    // system repeats a lost TCP request only after a second.
+    let udp = udp.and_then(|udp| {
+        let addresses = targets.iter().map(|(address, _)| *address);
+        udp.probe(addresses, wait, move |target| {
+            let _ = tx.send((target, ProbeAnswer::Accepted));
+        })
+    });
 
-    Ok(collect_probe_results(
+    let unanswered = collect_probe_results(
         candidates,
         &targets,
         remaining,
         rx,
         std::time::Instant::now() + wait + TCP_PROBE_COLLECTION,
-    ))
+    );
+    Ok((unanswered, udp))
 }
 
 /// Note which advertised addresses the SSH target name resolved to, and
@@ -4598,9 +4726,16 @@ pub struct TcpInfo {
     pub failure: Option<String>,
     /// Round-robin cursor so successive data connections use different addresses.
     pub next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The UDP path that data takes instead while it works.
+    pub(crate) udp: Option<std::sync::Arc<UdpRoute>>,
 }
 
 impl TcpInfo {
+    /// The UDP path that data takes, if it does.
+    pub(crate) fn udp_route(&self) -> Option<syq_proto::udp::Route> {
+        self.udp.as_ref()?.route()
+    }
+
     pub(crate) fn connect_socket(&self) -> Result<TcpStream> {
         let n = self.addrs.len();
         let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
