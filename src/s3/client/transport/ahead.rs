@@ -11,7 +11,7 @@
 //! only a few bytes, but no more than `FEW` go on to TLS. If they arrive so soon after
 //! each other that all handshakes fit into the time that these save, the others go on
 //! as well. Otherwise each waits until a request takes it.
-use super::{Connecting, Stream};
+use super::{super::super::diagnostics, Connecting, Stream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Parts, PathAndQuery};
 use std::{
@@ -75,34 +75,51 @@ struct State {
 
 /// Connections that are opened together.
 struct Together {
-    /// When each was there, in the order in which they were opened.
-    there: Mutex<Vec<Option<Instant>>>,
+    seen: Mutex<Seen>,
     /// Tells each that it may go on to TLS.
     go: Vec<Notify>,
     round: Duration,
+}
+struct Seen {
+    /// The places of those that have been started, in that order, and when each was there.
+    started: Vec<usize>,
+    there: Vec<Option<Instant>>,
+    /// Whether the path is so fast that all may go on, once that is known.
+    fast: Option<bool>,
 }
 impl Together {
     fn new(connections: usize, round: Duration) -> Arc<Self> {
         let go: Vec<_> = (0..connections).map(|_| Notify::new()).collect();
         go.iter().take(FEW).for_each(Notify::notify_one);
-        Arc::new(Self {
-            there: Mutex::new(vec![None; connections]),
-            go,
-            round,
-        })
+        let seen = Seen {
+            started: Vec::with_capacity(connections),
+            there: vec![None; connections],
+            fast: None,
+        };
+        let seen = Mutex::new(seen);
+        Arc::new(Self { seen, go, round })
     }
     /// The one at `place` is there. That may show how fast the path is.
     fn comes(&self, place: usize) {
-        let mut there = self.there.lock().unwrap();
-        there[place] = Some(Instant::now());
-        let all = there.len();
-        if there.iter().flatten().count() != all.div_ceil(4) * 3 {
+        let seen = &mut *self.seen.lock().unwrap();
+        seen.there[place] = Some(Instant::now());
+        if seen.fast.is_some() || seen.started.len() < seen.there.len() {
             return;
         }
-        let handshakes = spread(&there).map(|each| each * all as u32 * HANDSHAKE);
-        if handshakes.is_some_and(|took| took <= 2 * self.round) {
+        let times: Vec<_> = seen
+            .started
+            .iter()
+            .map(|place| seen.there[*place])
+            .collect();
+        let Some(each) = spread(&times) else {
+            return;
+        };
+        let fast = each * times.len() as u32 * HANDSHAKE <= 2 * self.round;
+        if fast {
             self.go.iter().for_each(Notify::notify_one);
         }
+        seen.fast = Some(fast);
+        diagnostics::connections_ahead(times.len(), each, self.round, fast);
     }
 }
 /// One of them.
@@ -114,6 +131,10 @@ impl fmt::Debug for Turn {
     }
 }
 impl Turn {
+    /// The connection is opened now. Tasks may run in another order than they were made.
+    pub fn starts(&self) {
+        self.0.seen.lock().unwrap().started.push(self.1);
+    }
     /// The connection is there. Returns when it may go on to TLS.
     pub async fn comes(self) {
         let Self(together, place) = self;

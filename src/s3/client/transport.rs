@@ -252,6 +252,9 @@ impl Service<http::Uri> for Tcp {
         let (connected, ahead) = (connector.call(uri.clone()), self.ahead.clone());
         let turn = self.turn.clone();
         Box::pin(async move {
+            if let Some(turn) = &turn {
+                turn.starts();
+            }
             let stream = connected.await?;
             if let Some(turn) = turn {
                 turn.comes().await;

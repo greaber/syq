@@ -187,6 +187,20 @@ pub(super) fn record(value: Value) {
         }
     }
 }
+/// So many `connections` were opened together, each of which arrived so much later than
+/// the one before. If the path is `fast`, all go on to TLS at once.
+pub(super) fn connections_ahead(connections: usize, each: Duration, round: Duration, fast: bool) {
+    if let Some(trace) = trace() {
+        record(json!({
+            "phase": "connections_ahead",
+            "at_s": trace.start.elapsed().as_secs_f64(),
+            "connections": connections,
+            "each_s": each.as_secs_f64(),
+            "round_s": round.as_secs_f64(),
+            "fast": fast,
+        }));
+    }
+}
 pub(super) fn start() -> Option<Instant> {
     trace().map(|_| Instant::now())
 }

@@ -303,51 +303,62 @@ async fn unused_connections_close_after_a_while() {
 /// copy waits for.
 #[tokio::test(start_paused = true)]
 async fn few_connections_go_on_to_tls_on_a_slow_path() {
-    const ALL: u32 = 255;
     let uri: http::Uri = "https://storage.example/".parse().unwrap();
-    // The clock counts milliseconds.
-    let round = Duration::from_secs(10);
-    // That many handshakes fit into two round trips if each connection comes so soon after
-    // the one before.
-    let fits = 2 * round / (ALL * HANDSHAKE);
-    for (each, varies, go_on) in [
-        (fits - fits / 10, 0, ALL),
-        (fits + fits / 10, 0, FEW as u32),
-        (Duration::ZERO, 100, ALL),
-        (2 * fits, 100, FEW as u32),
-    ] {
-        let kept = 10 * round;
-        let usual = Ahead::default();
-        let ahead = Arc::new(Ahead { kept, ..usual });
-        let gone_on = Arc::new(Mutex::new(Vec::new()));
-        let (opened, went) = (AtomicUsize::new(0), gone_on.clone());
-        ahead.opens_with(move |_, turn| {
-            let place = opened.fetch_add(1, Relaxed) as u32;
-            // Some take longer than others, whenever they were opened. The first come last.
-            let last = if place < 2 { 2 * round } else { Duration::ZERO };
-            let comes = round + place * each + place * 7 % 10 * varies * fits + last;
-            let went = went.clone();
-            Box::pin(async move {
-                tokio::time::sleep(comes).await;
-                turn.comes().await;
-                went.lock().unwrap().push(place);
-                std::future::pending().await
-            })
-        });
-        ahead.expect(ALL as usize + 1);
-        ahead.asked(&uri);
-        assert!(ahead.take(&uri).is_none());
-        ahead.connected(&uri, round);
-        tokio::time::sleep(kept / 2).await;
-        let went_on = || {
-            let mut places = gone_on.lock().unwrap().clone();
-            places.sort_unstable();
-            places
-        };
-        assert_eq!(went_on(), Vec::from_iter(0..go_on), "{each:?} {varies}");
-        // Each of the others goes on when a request takes it.
-        let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri).unwrap()).collect();
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(went_on(), Vec::from_iter(0..go_on.max(taken.len() as u32)));
+    // The clock counts milliseconds, which must not matter.
+    let round = Duration::from_secs(10_000);
+    for all in [255, 252, 128, 40] {
+        // That many handshakes fit into two round trips if each connection comes so soon
+        // after the one before.
+        let fits = 2 * round / (all * HANDSHAKE);
+        for (each, varies, fast) in [
+            (fits - fits / 10, 0, true),
+            (fits + fits / 10, 0, false),
+            (Duration::ZERO, 100, true),
+            (20 * fits, 100, false),
+        ] {
+            let kept = 10 * round;
+            let usual = Ahead::default();
+            let ahead = Arc::new(Ahead { kept, ..usual });
+            let gone_on = Arc::new(Mutex::new(Vec::new()));
+            let (opened, went) = (AtomicUsize::new(0), gone_on.clone());
+            let started = Arc::new(AtomicUsize::new(0));
+            ahead.opens_with(move |_, turn| {
+                let place = opened.fetch_add(1, Relaxed) as u32;
+                let (went, started) = (went.clone(), started.clone());
+                Box::pin(async move {
+                    // They are not started in the order in which they were made.
+                    tokio::time::sleep(Duration::from_millis((place * 71 % all).into())).await;
+                    turn.starts();
+                    let order = started.fetch_add(1, Relaxed) as u32;
+                    // Some take longer than others, and the first two even longer.
+                    let varies = order * 7 % 10 * varies * fits;
+                    let last = if place < 2 { 2 * round } else { Duration::ZERO };
+                    tokio::time::sleep(round + order * each + varies + last).await;
+                    turn.comes().await;
+                    went.lock().unwrap().push(place);
+                    std::future::pending().await
+                })
+            });
+            ahead.expect(all as usize + 1);
+            ahead.asked(&uri);
+            assert!(ahead.take(&uri).is_none());
+            ahead.connected(&uri, round);
+            tokio::time::sleep(kept / 2).await;
+            let went_on = || {
+                let mut places = gone_on.lock().unwrap().clone();
+                places.sort_unstable();
+                places
+            };
+            let go_on = if fast { all } else { FEW as u32 };
+            assert_eq!(
+                went_on(),
+                Vec::from_iter(0..go_on),
+                "{all} {each:?} {varies}"
+            );
+            // Each of the others goes on when a request takes it.
+            let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri).unwrap()).collect();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(went_on(), Vec::from_iter(0..go_on.max(taken.len() as u32)));
+        }
     }
 }
