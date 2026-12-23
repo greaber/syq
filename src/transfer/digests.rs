@@ -43,13 +43,14 @@ impl Worker {
 
     /// Whether the expected hash of a file decides, before anything else, if
     /// its destination is kept: their size and time match
-    /// (`try_expected_match`).
+    /// (`try_expected_match`). A protected file is compared first instead.
     pub(super) fn digest_decides(&self, job: &FileJobData, existing: &Destination) -> bool {
         self.opts.has_expected_for(job)
             && !job.replace
             && !job.compared
             && !job.wrote_in_place
             && !self.opts.checksum
+            && !self.opts.protects_existing_contents()
             && self
                 .opts
                 .metadata_matches(job.rel_bytes(), &job.entry, existing)
@@ -61,7 +62,6 @@ impl Worker {
             || self.opts.same_host
             || self.opts.restricted_receiver
             || self.opts.snapshots.enabled()
-            || self.opts.protects_existing_contents()
             || self.opts.tuning.force_ranges()
         {
             return false;
@@ -268,17 +268,14 @@ impl Worker {
             });
         let entries = match checked {
             Ok(entries) => entries,
-            // Their metadata is in place: only this check is left, which the
-            // next connection makes.
-            Err(error) if self.transport_dead() => {
+            // Their metadata is in place: only this check is left. Each file
+            // is checked on its own, so that one that cannot be fails alone.
+            Err(error) => {
                 for (i, outcome) in kept {
                     self.sched.requeue_finish(files[i], Some(outcome));
                 }
-                return Err(error);
-            }
-            Err(error) => {
-                for (i, _) in kept {
-                    self.record_file_failure(files[i], &error);
+                if self.transport_dead() || crate::conn::is_deferred_request_error(&error) {
+                    return Err(error);
                 }
                 return Ok(());
             }

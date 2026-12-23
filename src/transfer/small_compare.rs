@@ -636,7 +636,12 @@ impl Worker {
         };
         let mut outcomes: Vec<Option<Compared>> = (0..jobs.len()).map(|_| None).collect();
         let mut unissued = std::collections::VecDeque::new();
-        let (_, group_bytes) = self.compare_group_limits();
+        let (_, mut group_bytes) = self.compare_group_limits();
+        // A file with an expected hash is not streamed, so what differs of
+        // its group must fit the source's reply.
+        if self.compact_reads() && jobs.iter().any(|job| self.opts.has_expected_for(job)) {
+            group_bytes = group_bytes.min(COMPACT_PATCH_BYTES);
+        }
         // A group also ends before its files' failures, each naming its
         // destination, could overfill a reply.
         let (mut start, mut bytes) = (0, 0u64);
