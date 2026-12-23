@@ -823,6 +823,9 @@ enum Limit {
     PartRate(usize, f64, f64),
     /// One file in so many until a time in seconds.
     PartUntil(usize, f64),
+    /// One file in so many for good, and one in eight of those only after so
+    /// many seconds from the fourth attempt on.
+    PartNever(usize, u64),
     /// Everything until a time in seconds.
     DownUntil(f64),
     /// At once, but others wait this many seconds before they are refused.
@@ -892,6 +895,7 @@ impl Limiter {
                 !down && !self.seen.is_multiple_of(count)
             }
             Limit::Part(count, most) => !file.is_multiple_of(count) || self.busy < most,
+            Limit::PartNever(count, _) => !file.is_multiple_of(count),
             Limit::PartUntil(count, seconds) => {
                 !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
             }
@@ -954,6 +958,11 @@ async fn copy_from(
                 };
                 let refusal = match service {
                     Limit::Queue(_, seconds) => Duration::from_secs(seconds),
+                    Limit::PartNever(count, seconds)
+                        if attempt >= 3 && file.is_multiple_of(8 * count) =>
+                    {
+                        Duration::from_secs(seconds)
+                    }
                     _ => ROUND_TRIP,
                 };
                 // As random as it needs to be, and the same in each run.
@@ -1236,6 +1245,19 @@ async fn files_that_share_a_rate_keep_their_retries() {
         let best = (files / count) as f64 / rate;
         // Where nothing is saved up, time between two of them is lost.
         assert!(copied.seconds < 2.0 * best, "{copied:?}, best {best}");
+    }
+}
+
+/// A copy that cannot succeed has to end, however late some refusals are.
+#[tokio::test(start_paused = true)]
+async fn files_refused_for_good_do_not_hold_a_copy_up() {
+    for late in [0, 2, 5, 20] {
+        let took = Duration::from_millis(500);
+        let copied = copy(3200, 64, took, Limit::PartNever(8, late)).await;
+        assert_eq!(copied.failed, 400);
+        // Eight late refusals each, a minute, and the backoffs.
+        let most = 8.0 * late as f64 + 60.0 + 100.0;
+        assert!(copied.seconds < most, "{copied:?}, {late} s late");
     }
 }
 

@@ -121,8 +121,9 @@ pub(super) struct Pressure {
     /// longest that one took to arrive lately.
     quiet: Instant,
     slowest: Duration,
-    /// Whether one took longer than `DOWN`. What is in flight does not count as
-    /// accepted then, until the service accepts another.
+    /// Whether one took longer than those before had suggested, or than `DOWN`.
+    /// What is in flight does not count as accepted then, until the service
+    /// accepts another.
     late: bool,
 }
 
@@ -231,9 +232,12 @@ impl Pressure {
             .unwrap_or(later)
             .min(later)
     }
-    /// When it will have been quiet for long enough.
+    /// How long it has to be quiet, and when it will have been.
+    fn long_enough(&self) -> Duration {
+        QUIET.max(self.slowest * 5 / 4)
+    }
     fn quiet_at(&self) -> Instant {
-        self.quiet + QUIET.max(self.slowest * 5 / 4)
+        self.quiet + self.long_enough()
     }
     /// Whether requests go one at a time with a pause in between.
     pub fn paces(&self) -> bool {
@@ -288,7 +292,8 @@ impl Pressure {
         if refused {
             self.quiet = now;
             self.refusals += 1;
-            self.late |= took > DOWN;
+            let longer = self.slowest > Duration::ZERO && took > self.long_enough();
+            self.late |= longer || took > DOWN;
             self.slowest = took.min(DOWN).max(self.slowest / 2);
             // More are in flight than there are slots only once some went for
             // which there was none. The others keep theirs.
@@ -987,25 +992,27 @@ mod tests {
         assert_eq!(idle.pressure.pause, SHORTEST_PAUSE);
     }
 
-    /// The service may refuse some requests at once and others after a minute.
+    /// The service may refuse some requests at once and others much later.
     #[test]
     fn what_is_in_flight_does_not_count_after_a_late_refusal() {
-        let mut client = Client::new(256, 8);
-        client.round(0);
-        let alone = |client: &mut Client| {
-            client.pressure.sent(0, client.now);
-            client.now += QUIET.max(DOWN * 5 / 4);
-            assert_eq!(client.pressure.tick(1, client.now), Change::Round);
-            client.pressure.accepted == Some(client.now)
-        };
-        assert!(alone(&mut client));
-        client.took = Duration::from_secs(60);
-        client.answer(true, 0);
-        assert!(!alone(&mut client));
-        // It does again once the service accepts one.
-        client.took = ROUND_TRIP;
-        client.answer(false, 0);
-        assert!(alone(&mut client));
+        for late in [2, 60] {
+            let mut client = Client::new(256, 8);
+            client.round(0);
+            let alone = |client: &mut Client| {
+                client.pressure.sent(0, client.now);
+                client.now += DOWN * 5 / 4;
+                assert_eq!(client.pressure.tick(1, client.now), Change::Round);
+                client.pressure.accepted == Some(client.now)
+            };
+            assert!(alone(&mut client));
+            client.took = Duration::from_secs(late);
+            client.answer(true, 0);
+            assert!(!alone(&mut client));
+            // It does again once the service accepts one.
+            client.took = ROUND_TRIP;
+            client.answer(false, 0);
+            assert!(alone(&mut client));
+        }
     }
 
     #[test]

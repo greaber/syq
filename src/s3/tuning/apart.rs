@@ -615,23 +615,25 @@ mod tests {
     /// If one was refused late, nothing shows that others will not be.
     #[test]
     fn the_minute_does_not_start_again_once_one_was_refused_late() {
-        let start = Instant::now();
-        let mut now = start;
-        let mut apart = waiting(100, now);
-        round(&mut apart, 0, &mut now);
-        let mut in_flight: Vec<Sent> = Vec::new();
-        while in_flight.len() < 50 {
-            now += Duration::from_secs(1);
-            let ends = |one: &mut Sent| now >= one.at + Duration::from_secs(20);
-            let late: Vec<_> = in_flight.extract_if(.., ends).collect();
-            for one in late {
-                refuse(&mut apart, one, now);
+        for late in [3, 20] {
+            let start = Instant::now();
+            let mut now = start;
+            let mut apart = waiting(100, now);
+            round(&mut apart, 0, &mut now);
+            let mut in_flight: Vec<Sent> = Vec::new();
+            while in_flight.len() < 50 {
+                now += Duration::from_secs(1);
+                let ends = |one: &mut Sent| now >= one.at + Duration::from_secs(late);
+                let ended: Vec<_> = in_flight.extract_if(.., ends).collect();
+                for one in ended {
+                    refuse(&mut apart, one, now);
+                }
+                apart.tick(now);
+                in_flight.extend(send(&mut apart, now));
             }
-            apart.tick(now);
-            in_flight.extend(send(&mut apart, now));
+            let took = now - start;
+            assert!(took < PATIENCE + Duration::from_secs(5), "{took:?}");
         }
-        let took = now - start;
-        assert!(took < PATIENCE + Duration::from_secs(2), "{took:?}");
     }
 
     /// There may be none in line for a while, as each backs off.
