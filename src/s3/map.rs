@@ -177,6 +177,7 @@ enum Keys<'a> {
 impl Keys<'_> {
     async fn next(&mut self) -> Result<Option<Key>> {
         let key = |entry: listing::engine::Entry| Key {
+            shown: None,
             key: entry.key,
             size: entry.size,
             last_modified: entry.last_modified,

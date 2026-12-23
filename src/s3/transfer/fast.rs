@@ -279,7 +279,9 @@ impl Engine {
                 // already available to estimate buffer demand without waiting
                 // for more pages. The upload still checks each object as usual.
                 let upload = match listed(i) {
-                    Some(Listed::Present(n)) => n != size && !self.args.ignore_existing,
+                    Some(Listed::Present(n) | Listed::Copied(n)) => {
+                        n != size && !self.args.ignore_existing
+                    }
                     Some(Listed::Absent) => !self.args.existing,
                     Some(Listed::Unknown) => true,
                     // Pending checks do not need buffer space yet. Leave

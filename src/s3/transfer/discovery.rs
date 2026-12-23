@@ -108,6 +108,9 @@ pub(super) enum Listed {
     Unknown,
     Absent,
     Present(u64),
+    /// Present, and the source's listing shows it to be a copy of its source
+    /// ([`Engine::recognizes_copies`]).
+    Copied(u64),
 }
 
 /// About how many HEAD requests a LIST request costs: S3 bills LIST at about
@@ -132,7 +135,7 @@ pub(super) const LISTINGS: usize = 16;
 
 /// Keys to ask for on the first page of a destination, where they are of use:
 /// as many as arrive without waiting on a new connection.
-const SAMPLE: usize = 40;
+pub(super) const SAMPLE: usize = 40;
 
 /// Pages' worth of shortfall allowed before the listing stops, so one sparse
 /// stretch does not end a listing that pays for itself overall.

@@ -571,8 +571,10 @@ fn serve(
     {
         let path = first.split_whitespace().nth(1).unwrap();
         match (method, path.split('?').next().unwrap()) {
-            ("HEAD", "/source/data" | "/destination/child") =>
-                reply(&mut socket, 404, &[], b"", true),
+            ("HEAD", "/source/data") => reply(&mut socket, 404, &[], b"", true),
+            // Shows that no object needs to be asked about.
+            ("GET", "/destination/") if path.contains("list-type=2") => reply(&mut socket, 200, &[],
+                b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", false),
             ("GET", "/source/") if path.contains("list-type=2") => reply(&mut socket, 200, &[],
                 b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/</Key><Size>0</Size></Contents><Contents><Key>data/child</Key><Size>4</Size></Contents></ListBucketResult>", false),
             ("HEAD", "/source/data/") => {

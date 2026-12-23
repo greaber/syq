@@ -34,6 +34,7 @@ use super::super::listing::{
     self,
     ordered::{Listing, Misordered, Object as Key},
 };
+use super::super::seen::Shown;
 use super::*;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
@@ -244,6 +245,7 @@ struct Marker {
     /// selector's prefix: its path and a slash.
     beneath: String,
     job: Download,
+    shown: Option<Shown>,
     listed: Option<Listed>,
     /// Its place in the plan, where the listing met it.
     mark: Option<Arc<Mark>>,
@@ -256,6 +258,7 @@ struct Entry {
     /// Relative to the selector's source prefix.
     relative: String,
     service_time: Option<(i64, u32)>,
+    shown: Option<Shown>,
     exact: Option<Box<(Object, HeadObjectOutput)>>,
 }
 
@@ -263,7 +266,7 @@ struct Entry {
 enum Joined {
     /// The destination is not listed beside the source.
     Unlisted,
-    Present(u64),
+    Present(u64, Option<Shown>),
     /// The key falls between two the destination lists, or after its last:
     /// in the byte order the store documents, it is absent.
     Absent,
@@ -872,7 +875,7 @@ struct Planner {
     /// For a copy that does not prune, what is known of the destination.
     lookup: lookup::Lookup,
     /// Jobs waiting for the lookup to begin, each with its place in the plan.
-    held: Vec<(Download, Option<Arc<Mark>>)>,
+    held: Vec<(Download, Option<Shown>, Option<Arc<Mark>>)>,
     /// Destination objects to delete, of which this many were found
     /// before the selector in hand.
     found: Vec<pruning::Candidate>,
@@ -938,6 +941,7 @@ impl Planner {
                         size: object.size,
                         relative: String::new(),
                         service_time: None,
+                        shown: None,
                         exact: Some(exact.clone()),
                     };
                     self.begin_selector();
@@ -1057,7 +1061,7 @@ impl Planner {
                 // These policies ask about each key, as when the plan is
                 // listed first: the listing only prunes.
                 _ if engine.args.existing || engine.args.ignore_existing => Joined::Unlisted,
-                (Some(_), Some(key)) => Joined::Present(key.size),
+                (Some(_), Some(key)) => Joined::Present(key.size, key.shown),
                 (Some(_), None) => Joined::Absent,
             };
             self.leave(selector, &source).await?;
@@ -1066,6 +1070,7 @@ impl Planner {
             let entry = Entry {
                 relative: source,
                 size: key.size,
+                shown: key.shown,
                 service_time: key
                     .last_modified
                     .filter(|_| engine.args.selection.expressions.uses_source_s3_time()),
@@ -1125,7 +1130,7 @@ impl Planner {
     async fn send_marker(&mut self) -> Result<()> {
         match self.marker.take() {
             Some(marker) => {
-                self.send(marker.job, marker.listed, None, marker.mark)
+                self.send(marker.job, marker.shown, marker.listed, None, marker.mark)
                     .await
             }
             None => Ok(()),
@@ -1311,6 +1316,7 @@ impl Planner {
             progress.files_excluded.fetch_add(1, Relaxed);
             return Ok(claim);
         }
+        let shown = entry.shown;
         let job = Download {
             expression_path: judged.expression_path,
             expression_destination_path: judged.expression_destination_path,
@@ -1330,7 +1336,9 @@ impl Planner {
         let joined = match joined {
             _ if *server_copy::copy_destination_key(&job) != spelled => None,
             Joined::Unlisted => None,
-            Joined::Present(size) => Some(Listed::Present(size)),
+            Joined::Present(size, copy) => {
+                Some(engine.compare_listed(Listed::Present(size), copy, shown))
+            }
             Joined::Absent => Some(Listed::Absent),
         };
         use super::super::DirectoryMarkers;
@@ -1356,20 +1364,21 @@ impl Planner {
                         // the listing that follows the jobs is here.
                         let listed = match joined {
                             Some(listed) => Some(listed),
-                            None => self.lookup.known(&job, remaining).await?,
+                            None => self.lookup.known(&job, shown, remaining).await?,
                         };
                         self.marker = Some(Marker {
                             beneath,
                             job,
+                            shown,
                             listed,
                             mark,
                         });
                     }
                 } else {
-                    self.send(job, joined, remaining, mark).await?;
+                    self.send(job, shown, joined, remaining, mark).await?;
                 }
             }
-            _ => self.send(job, joined, remaining, mark).await?,
+            _ => self.send(job, shown, joined, remaining, mark).await?,
         }
         Ok(claim)
     }
@@ -1383,20 +1392,22 @@ impl Planner {
         self.lookup.begin(self.held.len()).await?;
         let held = std::mem::take(&mut self.held);
         let count = held.len();
-        for (index, (job, mark)) in held.into_iter().enumerate() {
+        for (index, (job, shown, mark)) in held.into_iter().enumerate() {
             let remaining = ended.then_some(count - index - 1);
-            let listed = self.lookup.listed(&job, remaining).await?;
+            let listed = self.lookup.listed(&job, shown, remaining).await?;
             self.queue(job, listed, mark).await?;
         }
         Ok(())
     }
 
-    /// Queue a job, with what `listed` says of its destination key, or what
+    /// Queue a job, whose source the listing shows as `shown`, with what
+    /// `listed` says of its destination key, or what
     /// the copy's own destination lookup says. `mark` is its place in the
     /// plan, when the copy's jobs are followed.
     async fn send(
         &mut self,
         job: Download,
+        shown: Option<Shown>,
         listed: Option<Listed>,
         remaining: Option<usize>,
         mark: Option<Arc<Mark>>,
@@ -1417,13 +1428,13 @@ impl Planner {
             None if !self.lookup.begun() => {
                 // A copy of one object asks about it directly, and some
                 // lookups are worth a request only for a larger plan.
-                self.held.push((job, mark));
+                self.held.push((job, shown, mark));
                 return match remaining {
                     Some(0) => self.begin_lookup(0, true).await,
                     _ => self.begin_lookup(self.lookup.least(), false).await,
                 };
             }
-            None => self.lookup.listed(&job, remaining).await?,
+            None => self.lookup.listed(&job, shown, remaining).await?,
         };
         self.queue(job, listed, mark).await
     }

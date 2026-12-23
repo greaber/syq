@@ -65,6 +65,11 @@ fn http_date(seconds: i64) -> String {
         .unwrap()
 }
 
+fn decoded(text: &str) -> String {
+    let text = percent_encoding::percent_decode_str(text);
+    text.decode_utf8().unwrap().into_owned()
+}
+
 fn answer(mut socket: TcpStream, state: &State) {
     socket.set_nonblocking(false).unwrap();
     socket
@@ -86,12 +91,7 @@ fn answer(mut socket: TcpStream, state: &State) {
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    let decode = |text: &str| {
-        percent_encoding::percent_decode_str(text)
-            .decode_utf8()
-            .unwrap()
-            .into_owned()
-    };
+    let decode = decoded;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let query: BTreeMap<String, String> = query
         .split('&')
@@ -247,13 +247,21 @@ fn respond(
             }
         }
         "COPY" => {
-            let object = objects.get_mut(&key).unwrap();
+            let source = decoded(copied.unwrap());
+            let source = source.trim_start_matches('/').strip_prefix("bucket/");
+            let mut object = objects[source.unwrap()].clone();
             object.modified = now;
-            object.metadata = metadata();
+            if headers
+                .get("x-amz-metadata-directive")
+                .is_some_and(|v| v == "REPLACE")
+            {
+                object.metadata = metadata();
+            }
             let text = format!(
                 "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
                 object.etag()
             );
+            objects.insert(key, object);
             reply(socket, 200, &[date], text.as_bytes(), false);
         }
         "PUT" => {
@@ -1291,4 +1299,81 @@ fn a_rerun_filters_by_the_time_of_the_object() {
     assert!(asked(&again, "HEAD") <= 1, "{again:?}");
     let said = store.said.lock().unwrap();
     assert!(said.contains("100 matched"), "{said}");
+}
+
+/// The listings of both sides show which objects are copies of their sources.
+#[test]
+fn a_rerun_between_buckets_needs_only_the_listings() {
+    for (count, divides) in [(20, "0"), (300, "0"), (300, "1"), (2100, "1"), (2100, "0")] {
+        let mut store = uploaded(count);
+        store.divides = divides;
+        let copy = |options: &[&str]| {
+            let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+            let into = ["--to", "s3://bucket", "--into", "copy"];
+            store.cp(&[&args[..], &into, options].concat())
+        };
+        store.wait(10);
+        let first = copy(&[]);
+        assert_eq!(
+            (asked(&first, "HEAD"), asked(&first, "COPY")),
+            (1 + count, count)
+        );
+        let case = format!("{count} {divides}");
+        let again = copy(&[]);
+        // One is about the name of the source.
+        assert_eq!(asked(&again, "HEAD"), 1, "{case} {again:?}");
+        assert_eq!(asked(&again, "COPY"), 0, "{case} {again:?}");
+        assert!(
+            asked(&again, "LIST") <= 2 + 2 * count.div_ceil(200),
+            "{case} {again:?}"
+        );
+        only_said(&store, count);
+        // One that changed on either side, and one whose source was written
+        // again with the same contents.
+        store.wait(10);
+        let now = store.state.clock.load(Ordering::Relaxed);
+        let change = |object: &mut Stored| {
+            object.bytes[0] = b'X';
+            object.modified = now;
+            object.metadata.remove("syq-blake3");
+            object.metadata.insert("syq-mtime".into(), "7".into());
+        };
+        store.edit("backup/tree/00003", change);
+        store.edit("copy/00004", change);
+        store.edit("backup/tree/00005", |object| object.modified = now);
+        let again = copy(&[]);
+        assert_eq!(asked(&again, "COPY"), 2, "{case} {again:?}");
+        assert!(asked(&again, "HEAD") <= 1 + 3 * 2, "{case} {again:?}");
+        // What needs more than equal contents asks about each object.
+        for option in [
+            &["--copy-metadata", "content-type"][..],
+            &["--compare", "hash"],
+        ] {
+            let again = copy(option);
+            assert!(asked(&again, "HEAD") >= 2 * count, "{case} {again:?}");
+        }
+    }
+}
+fn only_said(store: &Store, matched: usize) {
+    let said = store.said.lock().unwrap().replace(',', "");
+    assert!(said.contains(&format!("{matched} matched")), "{said}");
+}
+
+/// A source that became another kind of object since is told by its time.
+#[test]
+fn a_copy_between_buckets_older_than_its_source_is_asked_about() {
+    let store = uploaded(20);
+    let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+    let into = ["--to", "s3://bucket", "--into", "copy"];
+    let args = [&args[..], &into].concat();
+    store.wait(10);
+    store.cp(&args);
+    store.wait(10);
+    let now = store.state.clock.load(Ordering::Relaxed);
+    store.edit("backup/tree/00003", |object| {
+        object.modified = now;
+        object.metadata.insert("syq-kind".into(), "symlink".into());
+    });
+    assert_eq!(asked(&store.cp(&args), "COPY"), 1);
+    assert_eq!(store.stored("copy/00003", "syq-kind"), "symlink");
 }

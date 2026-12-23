@@ -505,8 +505,26 @@ impl Expected {
             }
         }
     }
+    /// Only that there are so many keys under `prefix`.
+    pub fn somewhere(prefix: &str, keys: usize) -> Self {
+        Self {
+            levels: vec![prefix.to_owned()],
+            children: Vec::new(),
+            keys,
+        }
+    }
     pub fn prefix(&self) -> &str {
         self.levels.first().map_or("", |prefix| prefix)
+    }
+    /// The same places under another prefix.
+    pub fn moved(&self, prefix: &str) -> Self {
+        let from = self.prefix().len();
+        let moved = |place: &String| format!("{prefix}{}", &place[from..]);
+        Self {
+            levels: self.levels.iter().map(moved).collect(),
+            children: self.children.iter().map(moved).collect(),
+            keys: self.keys,
+        }
     }
     /// Whether both name the same directories, with about as much in them.
     pub fn agrees(&self, other: &Self) -> bool {
@@ -519,7 +537,7 @@ impl Expected {
         let last = self.levels.last()?.len();
         let most = concurrency.min(LISTINGS).saturating_sub(self.levels.len());
         let target = self.keys.div_ceil(EXPECTED_KEYS).min(most);
-        if target < 2 || store.slash_only() {
+        if target < 2 || store.slash_only() || self.children.is_empty() {
             return None;
         }
         let none = vec![false; self.children.len()];

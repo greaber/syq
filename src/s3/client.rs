@@ -1626,6 +1626,9 @@ pub(super) struct ListOptions<'a> {
     /// Whether the prefix probably holds several directories, as when an
     /// earlier copy made one here.
     pub again: bool,
+    /// Whether a page has to say whether it is the last, because the copy goes
+    /// by what the listing leaves out.
+    pub decided: bool,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1653,6 +1656,7 @@ pub(super) async fn list_limited(
         first,
         seen,
         again,
+        decided,
     } = options;
     use super::listing::{
         self,
@@ -1679,6 +1683,7 @@ pub(super) async fn list_limited(
         first: std::sync::Mutex<Option<Page>>,
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
+        decided: bool,
     }
     impl Store for Checked<'_> {
         fn ordered(&self) -> bool {
@@ -1716,6 +1721,12 @@ pub(super) async fn list_limited(
                         self.discovery_denied.store(true, Relaxed);
                     }
                 })
+                .and_then(|page| {
+                    if self.decided && !delimiter {
+                        page.ensure_decided()?;
+                    }
+                    Ok(page)
+                })
         }
     }
     // One that filters does not list everything, and one that has a first page
@@ -1731,6 +1742,7 @@ pub(super) async fn list_limited(
         discovery_denied: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
         slots,
+        decided,
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,

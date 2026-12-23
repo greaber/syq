@@ -217,6 +217,11 @@ pub(super) struct Engine {
     discovery: OnceLock<Discovery>,
     /// What earlier copies learned about the objects this one lists.
     seen: OnceLock<Arc<Seen>>,
+    /// What a listing of the source shows, for a copy between buckets.
+    sources: OnceLock<Arc<Seen>>,
+    /// Told once a copy between buckets lists its source.
+    listing: tokio::sync::Notify,
+    listed_source: std::sync::atomic::AtomicBool,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -610,6 +615,9 @@ impl Engine {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
@@ -629,9 +637,9 @@ impl Engine {
         let work = async move {
             let result = engine.clone().copy().await;
             // What was learned holds however the copy ended.
-            if let Some(seen) = engine.seen.get().filter(|_| !engine.args.dry_run) {
-                seen.save();
-            }
+            let seen = engine.seen.get().into_iter().chain(engine.sources.get());
+            seen.filter(|_| !engine.args.dry_run)
+                .for_each(|seen| seen.save());
             result
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
@@ -730,7 +738,7 @@ impl Engine {
             let unknown = plan
                 .iter()
                 .filter(|source| self.remembered_upload(source).is_none())
-                .filter(|source| !self.comparable(source));
+                .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
             if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
@@ -1428,7 +1436,8 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
-        if plan.len() < 2 {
+        // A copy between buckets may have listed all of it beside the source.
+        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -1883,7 +1892,7 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
-        if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
+        if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
             return Ok(UploadPreparation::Finished(Outcome::existence_skip(
@@ -1900,7 +1909,7 @@ impl Engine {
                 Listed::Unknown => true,
                 // A later listing knows better.
                 Listed::Absent => false,
-                Listed::Present(size) => size == object.size,
+                Listed::Present(size) | Listed::Copied(size) => size == object.size,
             });
         if remembered.is_none() && listed != Listed::Absent {
             let size = match listed {
@@ -1923,7 +1932,7 @@ impl Engine {
                 && match listed {
                     Listed::Unknown => true,
                     Listed::Absent => false,
-                    Listed::Present(listed_size) => listed_size == source.meta.len,
+                    Listed::Present(size) | Listed::Copied(size) => size == source.meta.len,
                 };
             let unresolved = position.filter(|_| {
                 ask_checksums
@@ -3099,6 +3108,8 @@ impl Engine {
         }
         let list = async |prefix: &str, path: &str, first: Option<_>| {
             self.recall_downloads(&base, locations);
+            self.listed_source.store(true, Relaxed);
+            self.listing.notify_one();
             let here = recall::holds_files(destination, path);
             if let Some(seen) = self.seen.get().filter(|_| here) {
                 self.compare(seen);
@@ -3111,15 +3122,22 @@ impl Engine {
                 self.source_endpoint(),
                 source_bucket,
                 prefix,
-                self.source_listing_concurrency()
+                (self
+                    .source_listing_concurrency()
                     .min(self.tuning.request_limit().saturating_sub(beside))
-                    .max(1),
+                    / if self.lists_both() { 2 } else { 1 })
+                .max(1),
                 client::ListOptions {
                     matcher: matcher.as_ref(),
                     retain_times: self.args.selection.expressions.uses_source_s3_time(),
                     slots: None,
                     first,
-                    seen: self.seen.get().map(Arc::as_ref),
+                    decided: false,
+                    seen: match self.options.route.between_buckets() {
+                        true => self.sources.get(),
+                        false => self.seen.get(),
+                    }
+                    .map(Arc::as_ref),
                     // With records but no note, there were not several. What
                     // decides about deletions takes no shortcut without one.
                     again: here
@@ -5839,6 +5857,9 @@ mod tests {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),

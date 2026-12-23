@@ -18,23 +18,35 @@ use super::super::{
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
-    seen::{Listed, Seen, COMPARED, FEW},
+    seen::{Seen, Shown, COMPARED, FEW},
     Route,
 };
-use super::{discovery, discovery::predecessor, Download, Engine, Object, ObjectKind};
+use super::{
+    discovery,
+    discovery::{predecessor, Listed},
+    server_copy::copy_destination_key,
+    Download, Engine, Object, ObjectKind,
+};
 use crate::cli::{CopyCompare, IfExists, Location};
 use crate::rooted::{RelativePath, Root};
-use anyhow::{ensure, Result};
-use futures_util::{stream, StreamExt, TryStreamExt};
-use md5::Digest as _;
+use anyhow::{ensure, Context, Result};
+use futures_util::{
+    future::{select, Either},
+    stream, StreamExt, TryStreamExt,
+};
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     fs::File,
+    future::Future,
     io::Read as _,
     os::{fd::AsRawFd as _, unix::fs::MetadataExt as _},
+    pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc,
     },
+    time::Duration,
 };
 
 /// The most and the fewest keys to ask for on a page. A connection starts out
@@ -53,6 +65,10 @@ const TRIED: usize = 8;
 /// Keys to look for before deciding whether to go on: about what full pages
 /// sent at once show.
 const STAGE: usize = client::LISTING_REQUESTS * (PAGE - PAGE / ROOM);
+/// A destination with so many times the objects of the plan is not listed whole.
+const FAR_MORE: usize = 4;
+/// How often to look whether a listing beside another one is still of use.
+const LOOK: Duration = Duration::from_millis(10);
 /// Bytes in the target of a symlink, with a NUL, at the most on any system.
 const LONGEST_TARGET: usize = 4096;
 /// Files opened at once to check that they are still the ones planned.
@@ -287,54 +303,223 @@ impl Engine {
         Some(self.kept(listed.size(), nothing, MatchBasis::Hash))
     }
     /// List where the objects of `plan`, which is in key order, would be, if
-    /// the first few that the destination showed are its files with the same
-    /// contents: then most of the others are probably there and the same. The
-    /// listing that shows which are absent goes on if many are left.
-    pub(super) async fn compare_plan(&self, plan: &[Source]) -> Result<()> {
+    /// the first few that the destination showed are copies of what is planned:
+    /// then most of the others are probably there and the same. The listing
+    /// that shows which are absent goes on if many are left.
+    pub(super) async fn compare_plan(&self, plan: &[impl Compared]) -> Result<()> {
         let (Some(discovery), Some(seen)) = (self.discovery.get(), self.seen.get()) else {
             return Ok(());
         };
         let Some(sample) = discovery.sample() else {
             return Ok(());
         };
-        let left = match looks_copied(seen, plan, sample) {
+        let left = match self.looks_copied(plan, sample) {
             true => self.compare_pages(plan, seen).await?,
             false => plan.len(),
         };
         discovery.follow(left >= discovery::BACKGROUND_KEYS);
         Ok(())
     }
-    /// Returns how many files of `plan` are left that no page has shown an
-    /// object for that can be compared.
-    async fn compare_pages(&self, plan: &[Source], seen: &Seen) -> Result<usize> {
-        let mut small = plan
-            .iter()
-            .filter(|source| source.object_size() <= COMPARED)
-            .map(|source| source.key.as_str());
+    /// Whether the first few objects of the destination are copies of what is
+    /// planned: of so many that a page showed, these positions.
+    fn looks_copied(&self, plan: &[impl Compared], (shown, planned): (usize, &[usize])) -> bool {
+        // Some services have ETags of this form that are no MD5, and some files
+        // are not in memory. A few of them show that.
+        let telling = planned.iter().map(|at| &plan[*at]);
+        let telling: Vec<_> = telling.filter(|planned| planned.telling()).collect();
+        let tried = telling.iter().step_by(telling.len().div_ceil(TRIED).max(1));
+        let tried: Vec<_> = tried.map(|planned| planned.copied(self)).collect();
+        let copied = tried.iter().filter(|copied| **copied).count();
+        planned.len() * 2 >= shown && copied > 0 && copied * 2 >= tried.len()
+    }
+    /// Returns how much of `plan` is left that no page has shown an object for
+    /// that can be compared.
+    async fn compare_pages(&self, plan: &[impl Compared], seen: &Seen) -> Result<usize> {
+        let mut comparable = plan.iter().filter(|planned| planned.comparable());
         let mut left = plan.len();
         // These pages show again what is still there.
         seen.forget_unknown();
         // The first keys say little about the rest of a large plan.
         loop {
-            let keys: Vec<&str> = small.by_ref().take(STAGE).collect();
+            let stage: Vec<_> = comparable.by_ref().take(STAGE).collect();
+            let keys: Vec<_> = stage.iter().map(|planned| planned.key()).collect();
+            let keys: Vec<_> = keys.iter().map(|key| key.as_ref()).collect();
             if keys.is_empty() || self.read_pages(&keys, seen).await?.is_some() {
                 break;
             }
-            let found = keys
-                .iter()
-                .filter(|key| seen.unknown(key).is_some())
-                .count();
+            let found = stage.iter().filter(|planned| planned.shown(self)).count();
             left -= found;
-            if found * 2 < keys.len() {
+            if found * 2 < stage.len() {
                 break;
             }
         }
         Ok(left)
     }
-    /// Whether a listing has shown an object to compare `source` with.
-    pub(super) fn comparable(&self, source: &Source) -> bool {
-        let seen = self.seen.get();
-        seen.is_some_and(|seen| seen.unknown(&source.key).is_some())
+    /// Keep what listings show of both sides, for a copy that
+    /// [recognizes](Self::recognizes_copies) copies. Where they found the
+    /// objects is remembered, and nothing about these.
+    pub(super) fn compare_buckets(&self) -> Result<()> {
+        let Some(source) = self.options.route.source_bucket() else {
+            return Ok(());
+        };
+        if !self.recognizes_copies() {
+            return Ok(());
+        }
+        let prefix = &self.destination_prefixes()?[0];
+        let locations = &self.args.native.locations;
+        let named: Vec<_> = locations[..locations.len() - 1]
+            .iter()
+            .map(|location| String::from_utf8_lossy(&location.path))
+            .collect();
+        let open = |endpoint: Option<&str>, bucket: &str, names: String| {
+            let seen = Arc::new(Seen::open(endpoint, bucket, &names, None));
+            seen.compare_all();
+            seen
+        };
+        let names = format!("copied from {}", named.join("\n"));
+        let sources = open(self.source_endpoint(), source, names);
+        let names = format!("copied to {prefix}\n{}", named.join("\n"));
+        let copies = open(
+            self.options.endpoint.as_deref(),
+            &self.options.bucket,
+            names,
+        );
+        copies.expect_copies(prefix, &sources);
+        let _ = (self.sources.set(sources), self.seen.set(copies));
+        Ok(())
+    }
+    /// Whether to list the destination beside the source. Then each gets half
+    /// of the requests.
+    pub(super) fn lists_both(&self) -> bool {
+        self.sources.get().is_some() && !self.args.delete && self.tuning.request_limit() > 3
+    }
+    /// List the whole destination, for a copy that lists its source meanwhile.
+    /// Tells `sampled` once a few keys have shown whether there is anything.
+    async fn list_copies(&self, sampled: &AtomicBool) -> Result<()> {
+        let prefix = self.destination_prefixes()?.swap_remove(0);
+        let listed = |keys: HashMap<String, u64>| {
+            let prefixes = vec![prefix.clone()];
+            let _ = self
+                .upload_keys
+                .set(super::DestinationListing { prefixes, keys });
+        };
+        let sources = self.sources.get().context("nothing to compare")?;
+        if !sources.knows_places() {
+            // The source may name an object.
+            self.listing.notified().await;
+            let keys = discovery::SAMPLE;
+            let store = self.destination_pages(keys);
+            let page = store.page(&prefix, false, None, None).await?;
+            sampled.store(true, Relaxed);
+            if page.complete && page.entries.len() <= keys {
+                let entries = page.entries.into_iter();
+                listed(entries.map(|entry| (entry.key, entry.size)).collect());
+                return Ok(());
+            }
+            while sources.kept() < discovery::BACKGROUND_KEYS {
+                tokio::time::sleep(LOOK).await;
+            }
+        }
+        sampled.store(true, Relaxed);
+        let requests = self
+            .destination_listing_concurrency()
+            .min(self.tuning.request_limit());
+        let options = client::ListOptions {
+            seen: self.seen.get().map(Arc::as_ref),
+            again: true,
+            decided: true,
+            ..Default::default()
+        };
+        let endpoint = self.options.endpoint.as_deref();
+        let bucket = &self.options.bucket;
+        let found = client::list_limited(
+            &self.client,
+            endpoint,
+            bucket,
+            &prefix,
+            requests / 2,
+            options,
+        )
+        .await?;
+        listed(found.into_objects().into_iter().collect());
+        Ok(())
+    }
+    /// Run `plan`, and list the destination beside it. A destination that turns
+    /// out to hold far more than what is planned is left to the listing that
+    /// follows the plan.
+    pub(super) async fn plan_beside_copies(
+        &self,
+        plan: impl Future<Output = Result<super::DownloadPlan>>,
+    ) -> Result<super::DownloadPlan> {
+        if !self.lists_both() {
+            return plan.await;
+        }
+        let sampled = AtomicBool::new(false);
+        let copies = pin!(self.list_copies(&sampled));
+        let (plan, listed) = match select(pin!(plan), copies).await {
+            Either::Right((listed, plan)) => (plan.await?, listed),
+            Either::Left((plan, mut copies)) => {
+                let plan = plan?;
+                let planned = plan.jobs.len();
+                let kept = || self.seen.get().map_or(0, |seen| seen.kept());
+                let done = || {
+                    let few = planned < discovery::BACKGROUND_KEYS;
+                    // Objects named one by one are asked about.
+                    !self.listed_source.load(Relaxed)
+                        || sampled.load(Relaxed) && (few || kept() > FAR_MORE * planned)
+                };
+                let listed = loop {
+                    if done() {
+                        break Ok(());
+                    }
+                    match select(copies, pin!(tokio::time::sleep(LOOK))).await {
+                        Either::Left((listed, _)) => break listed,
+                        Either::Right((_, going)) => copies = going,
+                    }
+                };
+                (plan, listed)
+            }
+        };
+        self.optional_listing(listed)?;
+        Ok(plan)
+    }
+    /// Whether a copy between buckets leaves an object as it is if the listings
+    /// show that it has the size and ETag of its source, and was written after
+    /// it. That takes one service, whose ETags are alike, and a copy that needs
+    /// only the contents to match. An object that is older than its source could
+    /// have been there before the source became another kind of object.
+    pub(super) fn recognizes_copies(&self) -> bool {
+        self.options.route.between_buckets()
+            && !self.options.route.is_relay()
+            && self.remembers()
+            && !self.matches_metadata(None)
+            && !self.args.storage.metadata.active()
+            && !self.args.selection.expressions.active()
+    }
+    /// [`Listed::Copied`] instead of a present object, if that is so.
+    pub(super) fn compare_listed(
+        &self,
+        listed: Listed,
+        copy: Option<Shown>,
+        source: Option<Shown>,
+    ) -> Listed {
+        match (listed, copy, source) {
+            (Listed::Present(size), Some(copy), Some(source))
+                if copy.copies(&source) && self.recognizes_copies() =>
+            {
+                Listed::Copied(size)
+            }
+            _ => listed,
+        }
+    }
+    /// Whether the listings have shown that of the object at `key`.
+    pub(super) fn listed_copy(&self, job: &Download, key: &str) -> bool {
+        let shown = || {
+            let source = self.sources.get()?.unknown(&job.key)?;
+            let copy = self.seen.get()?.unknown(key)?;
+            Some(copy.copies(&source))
+        };
+        shown() == Some(true)
     }
     /// Whether the marker of an existing directory has nothing for it.
     pub(super) fn keeps_directory(&self, job: &Download) -> bool {
@@ -397,9 +582,11 @@ impl Engine {
     /// left files here, so that it lists there before it knows that no object
     /// has that name.
     pub(super) fn expects_directory(&self, locations: &[Location], here: bool) -> bool {
+        let remembers = |seen: &Arc<Seen>| here || !seen.is_empty();
         locations.len() == 1
             && self.tuning.request_limit() > 1
-            && self.seen.get().is_some_and(|seen| here || !seen.is_empty())
+            && (self.sources.get().is_some_and(|seen| seen.knows_places())
+                || self.seen.get().is_some_and(remembers))
     }
     /// Keep what listings show of objects to compare with the files here, if
     /// that is all that has to match.
@@ -434,29 +621,59 @@ impl Engine {
     }
 }
 
-/// Whether the first few objects of the destination are copies of files in
-/// `plan`: of so many that a page showed, these positions.
-fn looks_copied(seen: &Seen, plan: &[Source], (shown, planned): (usize, &[usize])) -> bool {
-    let same = |source: &Source| {
-        let listed = seen.unknown(&source.key)?;
-        Some(compare(&source.open().ok()?, &listed)?.0)
-    };
-    // Some services have ETags of this form that are no MD5, and some files
-    // are not in memory. A few of them show that.
-    let files = planned.iter().map(|at| &plan[*at]);
-    let files: Vec<_> = files
-        .filter(|source| source.kind() == ObjectKind::File && source.object_size() <= COMPARED)
-        .collect();
-    let tried = files.iter().step_by(files.len().div_ceil(TRIED).max(1));
-    let tried: Vec<_> = tried.map(|source| same(source) == Some(true)).collect();
-    let copied = tried.iter().filter(|same| **same).count();
-    planned.len() * 2 >= shown && copied > 0 && copied * 2 >= tried.len()
+/// Something planned that can have an object already.
+pub(super) trait Compared {
+    fn key(&self) -> Cow<'_, str>;
+    /// Whether a listing of its object could be of use.
+    fn comparable(&self) -> bool {
+        true
+    }
+    /// Whether a listing has shown an object to compare it with.
+    fn shown(&self, engine: &Engine) -> bool;
+    /// Whether [`Self::copied`] says something about the others.
+    fn telling(&self) -> bool {
+        true
+    }
+    /// Whether the listed object is a copy of it.
+    fn copied(&self, engine: &Engine) -> bool {
+        self.shown(engine)
+    }
+}
+impl Compared for Source {
+    fn key(&self) -> Cow<'_, str> {
+        self.key.as_str().into()
+    }
+    fn comparable(&self) -> bool {
+        self.object_size() <= COMPARED
+    }
+    fn shown(&self, engine: &Engine) -> bool {
+        let seen = engine.seen.get();
+        seen.is_some_and(|seen| seen.unknown(&self.key).is_some())
+    }
+    fn telling(&self) -> bool {
+        self.kind() == ObjectKind::File && self.comparable()
+    }
+    fn copied(&self, engine: &Engine) -> bool {
+        let same = || {
+            let listed = engine.seen.get()?.unknown(&self.key)?;
+            Some(compare(&self.open().ok()?, &listed)?.0)
+        };
+        same() == Some(true)
+    }
+}
+impl Compared for Download {
+    fn key(&self) -> Cow<'_, str> {
+        copy_destination_key(self)
+    }
+    fn shown(&self, engine: &Engine) -> bool {
+        engine.listed_copy(self, &Compared::key(self))
+    }
 }
 
 /// Whether `file` is a copy of a listed object. `None` where only the object
 /// itself can tell, or where telling would take reading from a disk: a request
 /// can be sooner than that.
-fn is_copy(seen: &Seen, file: &File, listed: &Listed) -> Option<bool> {
+fn is_copy(seen: &Seen, file: &File, listed: &Shown) -> Option<bool> {
     let (same, target) = compare(file, listed)?;
     seen.compared(same);
     // A symlink is stored as its target, with the kind in its metadata.
@@ -465,7 +682,7 @@ fn is_copy(seen: &Seen, file: &File, listed: &Listed) -> Option<bool> {
 
 /// Whether `file`, if it is in memory, has the contents of a listed object,
 /// going by its ETag, and whether these could be the target of a symlink.
-fn compare(file: &File, listed: &Listed) -> Option<(bool, bool)> {
+fn compare(file: &File, listed: &Shown) -> Option<(bool, bool)> {
     let size = usize::try_from(listed.size()).ok()?;
     let found = file.metadata().ok()?;
     if found.len() != listed.size() {
@@ -482,8 +699,7 @@ fn compare(file: &File, listed: &Listed) -> Option<(bool, bool)> {
     // No target ends in a line break, though one could.
     let target =
         (1..LONGEST_TARGET).contains(&size) && !bytes.contains(&0) && !bytes.ends_with(b"\n");
-    let same = bytes.len() == size && md5::Md5::digest(&bytes)[..] == listed.md5;
-    Some((same, target))
+    Some((listed.has(&bytes), target))
 }
 
 /// Whether the first `size` bytes of `file` are in the page cache.
