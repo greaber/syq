@@ -513,12 +513,13 @@ change is not found again: remove its parts with provider tools or a
 lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags
-and storage class are copied only when selected with `--copy-metadata`. Syq
-also stores its own metadata with each object: the source's, or for an object
-without it, the source's Last-Modified time as its modification time. It
-checks the data against a hash the source stores, and with
-`--integrity-checking transfer=ALGORITHM` each request also sends a checksum
-of what it writes for the destination to check.
+and storage class are copied only when selected with `--copy-metadata`.
+Backblaze B2 doesn't store tags, so with `tags` selected, copying an object
+that has tags to B2 fails. Syq also stores its own metadata with each object:
+the source's, or for an object without it, the source's Last-Modified time as
+its modification time. It checks the data against a hash the source stores,
+and with `--integrity-checking transfer=ALGORITHM` each request also sends a
+checksum of what it writes for the destination to check.
 
 A rerun compares objects without reading them. Matching sizes and stored
 modification times count as unchanged, as do syq's stored hashes or the

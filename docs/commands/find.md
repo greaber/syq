@@ -142,7 +142,7 @@ syq find [OPTIONS] [PATH]...
 
 | Argument / option | Meaning |
 |---|---|
-| `--performance-tuning <KEY=VALUE,...>` | Simultaneous S3 listing requests: [s3-requests=N](../tuning.md#listing) |
+| `--performance-tuning <KEY=VALUE,...>` | Simultaneous S3 requests: [s3-requests=N](../tuning.md#listing) |
 
 ## SSH and transport
 
