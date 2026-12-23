@@ -2072,6 +2072,7 @@ fn changed_source_retry_uses_unpublished_partial_as_block_basis() {
         .stderr(Stdio::piped())
         .start()
         .unwrap();
+    keep_reading(&mut child);
     // Change the source after all data is written, before it can be published.
     let mut progress = std::time::Instant::now();
     wait_for(
@@ -2142,6 +2143,7 @@ fn changed_source_retry_keeps_local_whole_file_copy() {
         .stderr(Stdio::piped())
         .start()
         .unwrap();
+    keep_reading(&mut child);
     let mut progress = std::time::Instant::now();
     wait_for(
         "first attempt to reach the source recheck",
