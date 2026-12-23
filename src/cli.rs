@@ -1971,6 +1971,7 @@ struct NativeCopyFields {
     /// and time alone. A copy between S3 locations, which never reads
     /// objects, then counts only syq's stored hashes or the provider's
     /// whole-object checksums, and copies the object again otherwise.
+    /// Also tell in the results which sources were copied.
     #[arg(long, hide = true)]
     compare_contents: bool,
     #[command(flatten)]
@@ -2196,9 +2197,10 @@ struct NativeRmCommand {
     #[arg(long, hide = true)]
     any_kind: bool,
     /// Internal, for `syq mv`: list the selected entries first, write `L` to
-    /// this inherited socket, and wait there for `R` once the copy has taken
-    /// them; then remove only the listed entries, keeping what was added
-    /// meanwhile. Anything else ends the removal without removing.
+    /// this inherited socket, and learn there which of them the copy takes
+    /// (`K`), until `R` says that it has ended well; then remove only those,
+    /// keeping what was added or away meanwhile. Anything else ends the
+    /// removal without removing.
     #[arg(long, hide = true, value_name = "FD", conflicts_with_all = ["dry_run", "results", "results_fd"])]
     move_fd: Option<i32>,
     /// Internal, for `syq mv`: the most S3 requests at once, as the copy's

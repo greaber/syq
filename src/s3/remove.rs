@@ -603,8 +603,8 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
 }
 
 /// For `rm --move-fd`: split planned entries into those to remove, which
-/// the listing holds, and the keys created since, which stay. A directory
-/// marker stays too while it holds such a key.
+/// `listed` holds, and the keys created since or not copied, which stay. A
+/// directory marker stays too while it holds such a key.
 fn split_listed(entries: Vec<Entry>, listed: &Listed) -> (Vec<Entry>, Vec<String>) {
     let (listed_entries, new): (Vec<_>, Vec<_>) = entries
         .into_iter()

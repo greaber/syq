@@ -31,7 +31,7 @@ struct RemovalSummary {
     entries_already_absent: u64,
     entries_failed: u64,
     errors: u64,
-    /// Entries `--move-fd` kept because its listing did not hold them.
+    /// Entries `--move-fd` kept: not listed before the copy, or not copied.
     kept: Kept,
 }
 

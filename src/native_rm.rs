@@ -69,9 +69,10 @@ const REPORT_ENTRIES: usize = 64;
 const REPORT_DELAY: Duration = Duration::from_millis(10);
 
 /// The entries a removal may take, listed before something else ran (for
-/// `syq mv`, before its copy): any other entry was created or replaced
-/// since and is kept, and so is every directory that then still holds
-/// something. Each entry is the `listed_key` a dry run reported for it.
+/// `syq mv`, before its copy, which also has to have copied them): any other
+/// entry was created or replaced since, or not copied, and is kept. So is
+/// every directory that then still holds something. Each entry is the
+/// `listed_key` a dry run reported for it.
 ///
 /// The value tells whether the copy of a move has copied the entry so far.
 #[derive(Debug, Default)]
@@ -1035,9 +1036,9 @@ pub(crate) fn remove(
     )
 }
 
-/// `remove`, limited to the entries in `listed` when it is given: others,
-/// created since the listing, are reported as kept, and a directory is
-/// removed only when nothing in it is kept.
+/// `remove`, limited to the entries in `listed` when it is given: others are
+/// reported as kept, and a directory is removed only when nothing in it is
+/// kept.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn remove_listed(
     cwd: Option<&[u8]>,

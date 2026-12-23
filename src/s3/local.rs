@@ -473,8 +473,6 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         }
         let mut stack = vec![(source, selection == SourceSelection::Contents, true)];
         while let Some((mut source, contents, selected_root)) = stack.pop() {
-            let meta = &source.meta;
-            find(&source.label, (meta.dev, meta.ino, meta.mode));
             // Directory roots restart anchoring; explicit leaves match their
             // source basename, independently of destination placement.
             let ignored = if selected_root {
@@ -495,6 +493,8 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 }
                 continue;
             }
+            let meta = &source.meta;
+            find(&source.label, (meta.dev, meta.ino, meta.mode));
             if source.kind() == ObjectKind::File && !source.meta.is_file() {
                 bail!(
                     "special files cannot be uploaded to S3: {:?}",
@@ -526,10 +526,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     }
                     child.path.extend_from_slice(&name);
                     child.meta = child.root.metadata(&RelativePath::new(&child.path)?)?;
-                    if !child.label.is_empty() {
-                        child.label.push(b'/');
-                    }
-                    child.label.extend_from_slice(&name);
+                    child.label = crate::fsops::join(&source.label, &name);
                     child.key = join(
                         &source.key,
                         &key_path(&name).with_context(|| {

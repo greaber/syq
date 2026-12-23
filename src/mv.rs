@@ -14,13 +14,14 @@
 //! The copy path first starts the `syq rm` that removes the sources, which
 //! lists what they hold and waits. Then it runs `syq cp` with the same
 //! arguments, comparing the contents of destination files that already
-//! exist, and reads its result stream. Only when the copy's terminal record
-//! says it succeeded with no errors, left nothing out, and was not a preview
-//! does it let the removal go on, which then removes the listed entries:
-//! every one of them is at the destination. Entries created in the sources
-//! meanwhile, which the copy may not have seen, stay, and so do the
-//! directories that hold them. A failed or partial copy removes nothing, and
-//! a preview only previews the removal.
+//! exist, and reads its result stream. There the copy tells which sources it
+//! has copied, which goes on to the removal. Only when the copy's terminal
+//! record says it succeeded with no errors, left nothing out, and was not a
+//! preview does it let the removal begin, which then removes the entries that
+//! were both listed and copied: every one of them is at the destination.
+//! Entries created in the sources meanwhile, or away when the copy looked,
+//! stay, and so do the directories that hold them. A failed or partial copy
+//! removes nothing, and a preview only previews the removal.
 //!
 //! Where only some sources need the copy, the others are renamed between
 //! that copy and its removal, if they are still what they were. Whether a
@@ -2072,7 +2073,10 @@ fn read_outcome(reader: io::PipeReader, mut removal: Option<UnixStream>) -> Outc
                 break;
             };
             // If the removal has ended, that shows when it is told to begin.
-            let _ = removal.write_all(&message);
+            // If it has not, the word to begin must not end this message.
+            if removal.write_all(&message).is_err() {
+                let _ = removal.shutdown(std::net::Shutdown::Both);
+            }
             told_sources = true;
         } else if record["type"] == "result" {
             return Outcome {
@@ -2172,6 +2176,34 @@ mod tests {
                 assert_eq!(heard, expected.concat());
             }
         }
+    }
+
+    /// Once a message to the removal was cut short, it hears of nothing more:
+    /// neither that it may begin, nor anything that it takes for the rest.
+    #[test]
+    fn a_removal_that_misses_a_source_is_not_told_to_begin() {
+        use base64::Engine as _;
+        let (ours, mut removal) = UnixStream::pair().unwrap();
+        // It does not read, and the message is more than the socket holds.
+        ours.set_write_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
+        let mut control = ours.try_clone().unwrap();
+        let (reader, mut writer) = io::pipe().unwrap();
+        let telling = std::thread::spawn(move || {
+            let keys = base64::engine::general_purpose::STANDARD_NO_PAD.encode(vec![7; 16 << 20]);
+            let result = r#"{"type":"result","status":"success","errors":0,"files_excluded":0,"dry_run":false}"#;
+            write!(
+                writer,
+                "{{\"type\":\"move_sources\",\"keys\":\"{keys}\"}}\n{result}\n"
+            )
+            .unwrap();
+        });
+        assert_eq!(read_outcome(reader, Some(ours)).refusal(false), None);
+        telling.join().unwrap();
+        assert!(control.write_all(b"R").is_err());
+        let mut heard = Vec::new();
+        removal.read_to_end(&mut heard).unwrap();
+        assert!(heard.starts_with(b"K") && heard[5..].iter().all(|&byte| byte == 7));
     }
 
     #[test]
