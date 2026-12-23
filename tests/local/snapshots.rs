@@ -328,23 +328,29 @@ fn ssh_pull_links_against_local_snapshot() {
 /// of 40 files with a match and 40 without runs with one worker, and at most
 /// `open_files` descriptors.
 #[cfg(debug_assertions)]
-fn mixed_pull_source_checks(tcp: bool, open_files: u64) -> Vec<usize> {
+fn mixed_pull_source_checks(transport: &str, open_files: u64) -> Vec<usize> {
     let tree = Tmp::new();
     for i in 0..40 {
         fixture(&tree, &format!("src/{i:02}"), b"same");
         fixture(&tree, &format!("old/{i:02}"), b"same");
         fixture(&tree, &format!("src/new{i:02}"), b"new!");
     }
-    let mut command = if tcp {
-        let tcp = ["--tcp-ports", EPHEMERAL_TCP_PORTS, "--from", "localhost"];
-        let mut command = pull_command(&tree, &tcp);
-        command.env("SYQ_TEST_REQUIRE_TCP", "1");
-        command
-    } else {
+    let mut command = if transport == "SSH" {
         pull_command(&tree, &["--no-tcp", "--from", "host"])
+    } else {
+        let direct = ["--tcp-ports", EPHEMERAL_TCP_PORTS, "--from", "127.0.0.1"];
+        let mut command = pull_command(&tree, &direct);
+        command.env("SYQ_TEST_REQUIRE_TCP", "1");
+        if transport == "UDP" {
+            command
+                .env("SYQ_TEST_UDP", "1")
+                .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+                .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1");
+        }
+        command
     };
     command
-        .args(["--link-dest=old", "--performance-tuning=workers=1"])
+        .args(["-vv", "--link-dest=old", "--performance-tuning=workers=1"])
         .arg("--srcs-in")
         .arg(tree.path("src"))
         .args(["--into", "dst"])
@@ -360,6 +366,8 @@ fn mixed_pull_source_checks(tcp: bool, open_files: u64) -> Vec<usize> {
     }
     let output = command.run().unwrap();
     assert_output_ok(&output);
+    let udp = stderr_of(&output).contains("transport: encrypted UDP");
+    assert_eq!(udp, transport == "UDP", "{output:?}");
     for i in 0..40 {
         let name = format!("{i:02}");
         assert_eq!(
@@ -377,14 +385,15 @@ fn mixed_pull_source_checks(tcp: bool, open_files: u64) -> Vec<usize> {
 
 #[cfg(debug_assertions)]
 #[test]
-fn snapshot_pull_checks_sources_in_groups_over_ssh_and_tcp() {
+fn snapshot_pull_checks_sources_in_groups_over_every_transport() {
     // One check for the files with a match before they are linked, and one
     // for the others after they are read.
-    for tcp in [true, false] {
-        assert_eq!(mixed_pull_source_checks(tcp, 8192), [40, 40]);
+    for transport in ["SSH", "TCP", "UDP"] {
+        let checks = mixed_pull_source_checks(transport, 8192);
+        assert_eq!(checks, [40, 40], "{transport}");
     }
     // With fewer descriptors a worker holds no more than 16 matches open.
-    let checks = mixed_pull_source_checks(false, 512);
+    let checks = mixed_pull_source_checks("SSH", 512);
     assert_eq!(checks.iter().sum::<usize>(), 80, "{checks:?}");
     assert_eq!(checks[..2], [16, 16], "{checks:?}");
 }
