@@ -1,0 +1,632 @@
+//! What copies achieve over simulated paths.
+//!
+//! The ignored tests print tables:
+//! `cargo test -p syq-proto --lib udp::sim::paths::report -- --ignored
+//! --nocapture`.
+
+use super::*;
+
+/// Requests and their replies, as workers copy small files: each connection
+/// sends its next request once the reply to the one before has arrived.
+/// Returns how many round trips the slowest connection's exchanges took.
+fn exchanges(count: usize, request: usize, reply: usize, loss: f64, seed: u64) -> f64 {
+    const CONNECTIONS: usize = 16;
+    let round_trip = 150 * MILLISECOND;
+    let mut links = [(); 2].map(|()| Link::new(500.0, round_trip / 2, 30 * MILLISECOND));
+    for link in &mut links {
+        link.loss = loss;
+    }
+    let mut rng = Rng::new(seed);
+    let mut engines = [
+        Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), 1472),
+        Engine::new(Side::Server, &[9; 32], 0, None, 1472),
+    ];
+    for id in 0..CONNECTIONS {
+        engines[0].open(0, id as u32 + 1);
+        engines[0].connection(id).write(vec![1; request]);
+    }
+    let sizes = [reply, request];
+    // For each end, the bytes that arrived on each connection.
+    let mut arrived = [[0usize; CONNECTIONS]; 2];
+    let mut slots = [0; CONNECTIONS];
+    let mut events: BinaryHeap<Reverse<Scheduled>> = BinaryHeap::new();
+    let mut order = 0;
+    let mut now = 0;
+    let mut out = Vec::new();
+    while arrived[0].iter().any(|bytes| *bytes < count * reply) {
+        for end in 0..2 {
+            while engines[end].transmit(now, &mut out).is_some() {
+                for datagram in out.chunks(engines[end].sent_segment()) {
+                    if let Some(at) = links[1 - end].send(now, datagram.len(), &mut rng) {
+                        order += 1;
+                        let event = Event::Datagram(1 - end, datagram.to_vec());
+                        events.push(Reverse(Scheduled(at, order, event)));
+                    }
+                }
+            }
+            assert!(engines[end].take_failed().is_empty());
+            assert!(engines[end].deadline(now) > now, "end {end} at {now}");
+        }
+        let wake = engines[0].deadline(now).min(engines[1].deadline(now));
+        match events.peek() {
+            Some(Reverse(next)) if next.0 <= wake => now = next.0,
+            _ => {
+                now = wake;
+                continue;
+            }
+        }
+        let Some(Reverse(Scheduled(_, _, Event::Datagram(end, mut datagram)))) = events.pop()
+        else {
+            unreachable!("only datagrams are sent");
+        };
+        let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
+        let slot = match engines[end].receive(now, now, &mut datagram) {
+            Received::Ignored | Received::Probe(_) => continue,
+            Received::Known { slot, .. } => slot,
+            Received::Opened(slot) => {
+                slots[id] = slot;
+                slot
+            }
+        };
+        let connection = engines[end].connection(slot);
+        while let Some(segment) = connection.take() {
+            let before = arrived[end][id] / sizes[end];
+            arrived[end][id] += segment.bytes().len();
+            let whole = arrived[end][id] / sizes[end];
+            // Each whole message calls for the next one.
+            for message in before..whole {
+                if end == 1 || message + 1 < count {
+                    connection.write(vec![1; sizes[1 - end]]);
+                }
+            }
+        }
+    }
+    now as f64 / round_trip as f64
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn exchange_report() {
+    println!("20 exchanges on 16 connections, in round trips: the median and the worst of 21");
+    std::thread::scope(|scope| {
+        let mut rows = Vec::new();
+        for (request, reply) in [(200, 200), (20_000, 200), (200_000, 200), (200, 200_000)] {
+            for loss in [0.0, 0.002, 0.01, 0.05, 0.1] {
+                rows.push(scope.spawn(move || {
+                    let mut trips: Vec<f64> = (0..21)
+                        .map(|seed| exchanges(20, request, reply, loss, seed))
+                        .collect();
+                    trips.sort_by(f64::total_cmp);
+                    let loss = loss * 100.0;
+                    let (median, worst) = (trips[10], trips[20]);
+                    format!("{request:7} {reply:7} {loss:5.1}% | {median:5.1} {worst:5.1}")
+                }));
+            }
+        }
+        for row in rows {
+            println!("{}", row.join().unwrap());
+        }
+    });
+}
+
+#[test]
+fn a_slow_reader_holds_up_the_sender_and_not_much_memory() {
+    // The path carries 125 MB a second and holds 19 MB.
+    let mut copy = Copy::new(200 << 20, 1000.0, 150 * MILLISECOND, 30 * MILLISECOND);
+    copy.connections = 16;
+    let mut slow = copy.clone();
+    slow.reader = Some(40e6);
+    copy.stall = Some((SECOND, 4 * SECOND));
+    for (copy, least) in [(slow, 36e6), (copy, 35e6)] {
+        let outcome = copy.run();
+        assert!(outcome.rate > least, "{:.1} MB/s", outcome.rate / 1e6);
+        assert!(outcome.held < 64 << 20, "held {} bytes", outcome.held);
+    }
+}
+
+#[test]
+fn copies_get_what_a_path_carries() {
+    // Queues shorter than a round trip are the usual case. What a small part
+    // of the copy's data waits for at the end of a long path counts too.
+    let mut cases = Vec::new();
+    for (megabits, round_trip, bytes, least) in [
+        (100.0, 40, 25, 0.90),
+        (100.0, 150, 75, 0.85),
+        (500.0, 40, 100, 0.90),
+    ] {
+        for (queue, loss) in [(10, 0.0), (50, 0.001), (50, 0.05), (200, 0.2)] {
+            let copy = Copy::new(
+                bytes << 20,
+                megabits,
+                round_trip * MILLISECOND,
+                queue * MILLISECOND,
+            );
+            cases.push((
+                format!("{megabits} Mbit/s, {round_trip} ms, {loss}"),
+                best(megabits, loss),
+                least,
+                copy.loss(loss),
+            ));
+        }
+    }
+    check(cases);
+}
+
+#[test]
+fn copies_cope_with_hard_paths() {
+    let cases = hard_paths().into_iter();
+    let cases = cases.filter(|(.., copy)| copy.bytes <= 125 << 20);
+    check(
+        cases
+            .map(|(name, megabits, least, copy)| (name.into(), best(megabits, 0.0), least, copy))
+            .collect(),
+    );
+}
+
+/// Run copies that must each get at least a share of what their path carries.
+fn check(cases: Vec<(String, f64, f64, Copy)>) {
+    let copies = cases.iter().map(|(.., copy)| copy.clone()).collect();
+    let mut slow = Vec::new();
+    for ((name, best, least, _), outcome) in cases.iter().zip(run_all(copies)) {
+        let share = outcome.rate / best;
+        if share < *least {
+            slow.push(format!("{name}: {share:.3} of the path, not {least}"));
+        }
+    }
+    assert!(slow.is_empty(), "{}", slow.join("\n"));
+}
+
+/// Loss, reordering, duplicates, delays and outages of all sizes at once.
+#[test]
+fn every_byte_arrives_whatever_the_network_does() {
+    let cases = (0..60)
+        .map(|seed| {
+            let mut rng = Rng::new(seed);
+            let megabits = 2.0 + rng.below(200) as f64;
+            let round_trip = (1 + rng.below(200)) * MILLISECOND;
+            let queue = (1 + rng.below(100)) * MILLISECOND;
+            let mut copy = Copy::new(1 + rng.below(3 << 20), megabits, round_trip, queue);
+            copy.seed = seed;
+            copy.connections = 1 + rng.below(16) as usize;
+            for link in [&mut copy.there, &mut copy.back] {
+                link.queue = link.queue.max(3000.0);
+                link.loss = [0.0, 0.01, 0.1, 0.3][rng.below(4) as usize];
+                link.burst = 1.0 + rng.below(10) as f64;
+                link.jitter = rng.below(50) * MILLISECOND;
+                link.reorder = rng.below(2) == 0;
+                link.duplicate = rng.below(20) as f64 / 100.0;
+                if rng.below(3) == 0 {
+                    let from = rng.below(500) * MILLISECOND;
+                    link.outage = Some((from, from + rng.below(5000) * MILLISECOND));
+                }
+            }
+            if rng.below(3) == 0 {
+                copy.reader = Some(1e5 + rng.below(3_000_000) as f64);
+            }
+            if rng.below(3) == 0 {
+                copy.writer = Some(1e5 + rng.below(3_000_000) as f64);
+            }
+            copy
+        })
+        .collect();
+    // `Copy::run` checks the data. All that is left is that it ends.
+    for (seed, outcome) in run_all(cases).iter().enumerate() {
+        assert!(
+            outcome.seconds < 120.0,
+            "seed {seed}: {:.1} s",
+            outcome.seconds
+        );
+    }
+}
+
+#[test]
+fn small_exchanges_hardly_notice_loss() {
+    let median = |loss| {
+        let mut trips: Vec<f64> = (0..5)
+            .map(|seed| exchanges(20, 20_000, 200, loss, seed))
+            .collect();
+        trips.sort_by(f64::total_cmp);
+        trips[2]
+    };
+    // Twenty round trips and the time it takes to send the data are the least
+    // possible. Waiting for word of every loss would take forty.
+    assert!(median(0.0) < 21.5);
+    assert!(median(0.05) < 26.0);
+}
+
+#[test]
+fn repeats_take_little_of_a_long_copy() {
+    // The writers leave most of the path idle all the time.
+    let mut copy = Copy::new(400 << 20, 1000.0, 100 * MILLISECOND, 30 * MILLISECOND).loss(0.02);
+    copy.writer = Some(20e6);
+    let outcome = copy.run();
+    // Two in a hundred were lost, and one part in sixteen and 32 MB more may
+    // be repeated.
+    assert!(
+        outcome.resent > 0.02 && outcome.resent < 0.17,
+        "{:.3}",
+        outcome.resent
+    );
+    assert!(outcome.rate > 0.9 * 20e6);
+}
+
+/// Run every case on its own thread, a machine's worth at a time, and return
+/// the outcomes in order.
+fn run_all(cases: Vec<Copy>) -> Vec<Outcome> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let outcomes: Vec<_> = cases.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |count| count.get() / 3 + 1);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(case) = cases.get(index) else { break };
+                *outcomes[index].lock().unwrap() = Some(case.clone().run());
+            });
+        }
+    });
+    outcomes
+        .into_iter()
+        .map(|outcome| outcome.into_inner().unwrap().expect("a finished run"))
+        .collect()
+}
+
+/// The most file data a path can deliver per second: full packets less their
+/// headers, less what it loses.
+fn best(megabits: f64, loss: f64) -> f64 {
+    megabits * 125_000.0 * (1435.0 / 1500.0) * (1.0 - loss)
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn report() {
+    let mut labels = Vec::new();
+    let mut cases = Vec::new();
+    for (megabits, round_trip) in [(100.0, 40), (100.0, 150), (500.0, 40), (500.0, 150)] {
+        for queue in [10, 50, 200] {
+            for loss in [0.0, 0.001, 0.01, 0.05, 0.2] {
+                for bytes in [(megabits * 0.25) as u64, (megabits * 1.5) as u64] {
+                    labels.push((megabits, round_trip, queue, loss, bytes));
+                    cases.push(
+                        Copy::new(
+                            bytes << 20,
+                            megabits,
+                            round_trip * MILLISECOND,
+                            queue * MILLISECOND,
+                        )
+                        .loss(loss),
+                    );
+                }
+            }
+        }
+    }
+    println!("Mbit/s  rtt queue   loss     MiB |     s   share overflow resent queued");
+    for ((megabits, round_trip, queue, loss, bytes), outcome) in
+        labels.into_iter().zip(run_all(cases))
+    {
+        println!(
+            "{megabits:6} {round_trip:4} {queue:5} {loss:6} {bytes:7} | {:5.2} {:6.1}% {:7.2}% {:5.2}% {:5.1}ms",
+            outcome.seconds,
+            100.0 * outcome.rate / best(megabits, loss),
+            100.0 * outcome.overflow,
+            100.0 * outcome.resent,
+            outcome.queued,
+        );
+    }
+}
+
+/// Follow one copy: `SIM="megabits,round trip ms,queue ms,loss,MiB"`, or the
+/// name of a hard path.
+#[test]
+#[ignore = "prints a trace"]
+fn trace() {
+    let case = std::env::var("SIM").unwrap_or_else(|_| "500,150,50,0,125".into());
+    if let Some((_, megabits, _, mut copy)) =
+        hard_paths().into_iter().find(|(name, ..)| *name == case)
+    {
+        copy.trace = true;
+        let outcome = copy.run();
+        println!(
+            "{:.2}s, {:.1}% of the path",
+            outcome.seconds,
+            100.0 * outcome.rate / best(megabits, 0.0)
+        );
+        return;
+    }
+    let part: Vec<f64> = case.split(',').map(|part| part.parse().unwrap()).collect();
+    let mut copy = Copy::new(
+        (part[4] * 1048576.0) as u64,
+        part[0],
+        (part[1] * MILLISECOND as f64) as Time,
+        (part[2] * MILLISECOND as f64) as Time,
+    )
+    .loss(part[3]);
+    copy.trace = true;
+    let outcome = copy.run();
+    println!(
+        "{:.2}s, {:.1}% of the path",
+        outcome.seconds,
+        100.0 * outcome.rate / best(part[0], part[3])
+    );
+}
+
+/// Paths with more wrong with them than a fixed rate of loss: each with what
+/// it carries, in megabits a second, and the share of that a copy must get.
+fn hard_paths() -> Vec<(&'static str, f64, f64, Copy)> {
+    let path = |bytes: u64, megabits: f64, round_trip: u64, queue: u64| {
+        Copy::new(
+            bytes << 20,
+            megabits,
+            round_trip * MILLISECOND,
+            queue * MILLISECOND,
+        )
+    };
+    let with = |mut copy: Copy, change: fn(&mut Copy)| {
+        change(&mut copy);
+        copy
+    };
+    vec![
+        (
+            "jitter 20ms",
+            100.0,
+            0.95,
+            with(path(100, 100.0, 60, 100), |copy| {
+                copy.there.jitter = 20 * MILLISECOND;
+                copy.back.jitter = 20 * MILLISECOND;
+            }),
+        ),
+        (
+            "jitter 20ms, 0.5% loss",
+            99.5,
+            0.95,
+            with(path(100, 100.0, 60, 100).loss(0.005), |copy| {
+                copy.there.jitter = 20 * MILLISECOND;
+                copy.back.jitter = 20 * MILLISECOND;
+            }),
+        ),
+        (
+            "reordering by 5ms",
+            100.0,
+            0.95,
+            with(path(100, 100.0, 60, 100), |copy| {
+                copy.there.jitter = 5 * MILLISECOND;
+                copy.there.reorder = true;
+            }),
+        ),
+        (
+            "2% duplicated",
+            98.0,
+            0.95,
+            with(path(100, 100.0, 60, 100), |copy| {
+                copy.there.duplicate = 0.02;
+                copy.back.duplicate = 0.02;
+            }),
+        ),
+        (
+            "2% loss in runs of 20",
+            98.0,
+            0.94,
+            with(path(100, 100.0, 60, 100).loss(0.02), |copy| {
+                copy.there.burst = 20.0;
+            }),
+        ),
+        (
+            "3s outage",
+            100.0,
+            0.68,
+            with(path(100, 100.0, 60, 100), |copy| {
+                copy.there.outage = Some((3 * SECOND, 6 * SECOND));
+                copy.back.outage = Some((3 * SECOND, 6 * SECOND));
+            }),
+        ),
+        (
+            "takes no large packets after 3s",
+            100.0,
+            0.80,
+            with(path(100, 100.0, 60, 100), |copy| {
+                copy.there.narrow = Some((3 * SECOND, 1300));
+            }),
+        ),
+        (
+            "limited to 100 by a 128KB policer",
+            100.0,
+            0.90,
+            with(path(100, 1000.0, 60, 50), |copy| {
+                copy.there.policer = Some((12.5e6, 128e3));
+            }),
+        ),
+        (
+            "limited to 100 by a 2MB policer",
+            100.0,
+            0.92,
+            with(path(100, 1000.0, 60, 50), |copy| {
+                copy.there.policer = Some((12.5e6, 2e6));
+            }),
+        ),
+        (
+            "shaped to 500, 32KB at once",
+            500.0,
+            0.78,
+            with(path(125, 500.0, 150, 30), |copy| {
+                copy.there.allowance = 32e3;
+            }),
+        ),
+        (
+            "shaped to 500, 1MB at once",
+            500.0,
+            0.78,
+            with(path(125, 500.0, 150, 30), |copy| {
+                copy.there.allowance = 1e6;
+            }),
+        ),
+        (
+            "shaped to 20, 1MB at once",
+            20.0,
+            0.90,
+            with(path(10, 20.0, 150, 100), |copy| {
+                copy.there.allowance = 1e6;
+            }),
+        ),
+        (
+            "falls to 30 after 2s",
+            30.0 + 140.0 / 23.0,
+            0.90,
+            with(path(100, 100.0, 60, 50), |copy| {
+                copy.there.rates.push((2 * SECOND, 30.0 * 125_000.0));
+            }),
+        ),
+        (
+            "rises to 400 after 2s",
+            400.0,
+            0.70,
+            with(path(400, 50.0, 60, 50), |copy| {
+                copy.there.rates.push((2 * SECOND, 400.0 * 125_000.0));
+                copy.there.queue *= 8.0;
+            }),
+        ),
+        (
+            "reader takes 3 MB/s",
+            24.0 * 1500.0 / 1435.0,
+            0.95,
+            with(path(40, 100.0, 60, 50), |copy| {
+                copy.reader = Some(3e6);
+            }),
+        ),
+        (
+            "writer supplies 5 MB/s",
+            40.0 * 1500.0 / 1435.0,
+            0.95,
+            with(path(40, 100.0, 60, 50), |copy| {
+                copy.writer = Some(5e6);
+            }),
+        ),
+        (
+            "way back 2 Mbit/s",
+            200.0,
+            0.93,
+            with(path(200, 200.0, 60, 50), |copy| {
+                copy.back = Link::new(2.0, 30 * MILLISECOND, 100 * MILLISECOND);
+            }),
+        ),
+        ("2 Mbit/s", 2.0, 0.90, path(2, 2.0, 60, 200)),
+        ("10 Mbit/s", 10.0, 0.93, path(10, 10.0, 60, 200)),
+        (
+            "satellite, 100 at 600ms",
+            100.0,
+            0.80,
+            path(100, 100.0, 600, 600),
+        ),
+        (
+            "satellite, 1% loss",
+            99.0,
+            0.75,
+            path(100, 100.0, 600, 600).loss(0.01),
+        ),
+        (
+            "2.5 Gbit/s at 100ms, 0.01% loss",
+            2500.0,
+            0.88,
+            path(2000, 2500.0, 100, 20).loss(0.0001),
+        ),
+        (
+            "one rival, short queue",
+            100.0,
+            0.80,
+            with(path(100, 100.0, 60, 15), |copy| {
+                copy.rivals = vec![0];
+            }),
+        ),
+        (
+            "one rival, long queue",
+            100.0,
+            0.65,
+            with(path(100, 100.0, 60, 200), |copy| {
+                copy.rivals = vec![0];
+            }),
+        ),
+        (
+            "eight rivals, short queue",
+            100.0,
+            0.70,
+            with(path(50, 100.0, 60, 15), |copy| {
+                copy.rivals = vec![0; 8];
+            }),
+        ),
+        (
+            "eight rivals, long queue",
+            100.0,
+            0.60,
+            with(path(50, 100.0, 60, 200), |copy| {
+                copy.rivals = vec![0; 8];
+            }),
+        ),
+    ]
+}
+
+/// How long sixteen Cubic connections would take over the same path, against
+/// the same rivals.
+fn with_tcp(copy: &Copy) -> f64 {
+    const OURS: usize = 16;
+    let mut rng = Rng::new(copy.seed);
+    let mut link = copy.there.clone();
+    let round_trip = link.delay + copy.back.delay;
+    let mut flows: Vec<Cubic> = (0..OURS)
+        .map(|_| Cubic::new(0))
+        .chain(copy.rivals.iter().map(|began| Cubic::new(*began)))
+        .collect();
+    let mut events = BinaryHeap::new();
+    let mut order = 0;
+    let mut now = 0;
+    loop {
+        let ours: u64 = flows[..OURS].iter().map(|flow| flow.delivered).sum();
+        if ours * 1448 >= copy.bytes || now > copy.limit {
+            return now as f64 / SECOND as f64;
+        }
+        for (index, flow) in flows.iter_mut().enumerate() {
+            while now >= flow.began && (flow.inflight as f64) < flow.window {
+                flow.inflight += 1;
+                order += 1;
+                let known = flow.round_trip.max(round_trip);
+                let (at, arrived) = match link.send(now, 1472, &mut rng) {
+                    Some(at) => (at + round_trip / 2, true),
+                    None => (now + known, false),
+                };
+                events.push(Reverse(Scheduled(
+                    at,
+                    order,
+                    Event::Tcp(index, now, arrived),
+                )));
+            }
+        }
+        let Reverse(Scheduled(at, _, event)) = events.pop().expect("a packet in flight");
+        now = at;
+        match event {
+            Event::Tcp(index, sent, true) => flows[index].acknowledged(now, sent),
+            Event::Tcp(index, _, false) => flows[index].lost(now),
+            Event::Datagram(..) => unreachable!(),
+        }
+    }
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn hard_path_report() {
+    let (labels, cases): (Vec<_>, Vec<_>) = hard_paths()
+        .into_iter()
+        .map(|(name, megabits, _, copy)| ((name, megabits, with_tcp(&copy)), copy))
+        .unzip();
+    println!(
+        "path                                 TCPx16      s    share overflow resent queued rivals"
+    );
+    for ((name, megabits, tcp), outcome) in labels.into_iter().zip(run_all(cases)) {
+        println!(
+            "{name:34} {tcp:7.2} {:7.2} {:6.1}% {:7.2}% {:5.2}% {:5.1}ms {:5.1}%",
+            outcome.seconds,
+            100.0 * outcome.rate / best(megabits, 0.0),
+            100.0 * outcome.overflow,
+            100.0 * outcome.resent,
+            outcome.queued,
+            100.0 * outcome.rival_rate / (megabits * 125_000.0),
+        );
+    }
+}

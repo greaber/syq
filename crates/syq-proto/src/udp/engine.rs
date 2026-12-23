@@ -1,0 +1,447 @@
+//! All of one end's connections and the pace they share.
+
+use super::connection::{Broken, Connection, Counters};
+use super::packet::{self, After, Keys, Packet, Side, UDP_OVERHEAD};
+use super::rate::Controller;
+use super::{Time, MILLISECOND};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Datagrams that nearly every path takes: 1280 bytes with the headers of
+/// IPv6, the least it may carry.
+pub(super) const SMALL_SEGMENT: usize = 1232;
+/// What Ethernet carries over IPv4.
+pub(super) const LARGEST_SEGMENT: usize = 1472;
+
+/// What came of a datagram.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Received {
+    /// It was not sealed by the peer, or repeats one that was.
+    Ignored,
+    /// It concerns the connection in this slot. `newest` when it was sent
+    /// after every other that has arrived there.
+    Known { slot: usize, newest: bool },
+    /// It opened a new connection, now in this slot.
+    Opened(usize),
+    /// It asks whether this server can be reached. This is the answer.
+    Probe(Vec<u8>),
+}
+
+/// The most threads that share one end's connections.
+const MOST_THREADS: usize = 4;
+
+/// What the threads that share one end's connections have in common.
+struct Common {
+    keys: Keys,
+    path: Mutex<Controller>,
+    /// How many threads there are, and what each says of its connections:
+    /// whether they have data to send, and how much is ready for readers.
+    threads: AtomicUsize,
+    hungry: [AtomicBool; MOST_THREADS],
+    unread: [AtomicU64; MOST_THREADS],
+}
+
+/// One thread's connections. The pace is the same for all of them.
+pub(super) struct Engine {
+    side: Side,
+    common: Arc<Common>,
+    thread: usize,
+    /// The largest datagram the path takes, and the most to believe it does.
+    segment: usize,
+    segment_limit: usize,
+    /// The size of the packets last filled in.
+    sent_segment: usize,
+    /// Answered probes, which number the answers.
+    probes: u64,
+    connections: Vec<Option<Connection>>,
+    slots: HashMap<u32, usize>,
+    /// Ids a server has seen. One is never served again, so that packets
+    /// captured from a finished connection cannot start it anew, which would
+    /// also repeat the packet numbers the server seals under.
+    used: std::collections::HashSet<u32>,
+    turn: usize,
+    /// Until then no connection has anything to do but send data.
+    attention: Time,
+    /// A packet arrived that the other end's writer sent nothing after.
+    pause: bool,
+    /// Connections that failed since the owner last asked.
+    failed: Vec<(usize, Broken)>,
+}
+
+impl Engine {
+    pub(super) fn new(
+        side: Side,
+        secret: &[u8],
+        now: Time,
+        round_trip: Option<Time>,
+        segment: usize,
+    ) -> Self {
+        Self {
+            side,
+            common: Arc::new(Common {
+                keys: Keys::new(secret, side),
+                path: Mutex::new(Controller::new(now, round_trip)),
+                threads: AtomicUsize::new(1),
+                hungry: Default::default(),
+                unread: Default::default(),
+            }),
+            thread: 0,
+            segment,
+            segment_limit: LARGEST_SEGMENT,
+            sent_segment: segment,
+            probes: 0,
+            connections: Vec::new(),
+            slots: HashMap::new(),
+            used: std::collections::HashSet::new(),
+            turn: 0,
+            attention: 0,
+            pause: false,
+            failed: Vec::new(),
+        }
+    }
+
+    /// An engine for one more thread, or `None` when there are `most` already.
+    pub(super) fn another(&self, most: usize) -> Option<Self> {
+        let most = most.min(MOST_THREADS);
+        let thread = self
+            .common
+            .threads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |threads| {
+                (threads < most).then_some(threads + 1)
+            })
+            .ok()?;
+        Some(Self {
+            side: self.side,
+            common: self.common.clone(),
+            thread,
+            segment: self.segment,
+            segment_limit: self.segment_limit,
+            sent_segment: self.segment,
+            probes: 0,
+            connections: Vec::new(),
+            slots: HashMap::new(),
+            used: std::collections::HashSet::new(),
+            turn: 0,
+            attention: 0,
+            pause: false,
+            failed: Vec::new(),
+        })
+    }
+
+    pub(super) fn path(&self) -> MutexGuard<'_, Controller> {
+        self.common.path.lock().unwrap()
+    }
+
+    /// The size of every packet but the last that `transmit` filled in.
+    pub(super) fn sent_segment(&self) -> usize {
+        self.sent_segment
+    }
+
+    /// The path does not take packets as large as assumed, or not any more.
+    pub(super) fn shrink_packets(&mut self) {
+        self.segment_limit = SMALL_SEGMENT;
+        self.segment = self.segment.min(SMALL_SEGMENT);
+    }
+
+    /// Start connection `id`, which must not have been used before.
+    pub(super) fn open(&mut self, now: Time, id: u32) -> usize {
+        self.adopt(Connection::new(id, self.side, now))
+    }
+
+    /// Hand a connection over to another thread's engine.
+    pub(super) fn release(&mut self, slot: usize) -> Connection {
+        let connection = self.connections[slot].take().expect("an open connection");
+        self.slots.remove(&connection.id());
+        connection
+    }
+
+    pub(super) fn adopt(&mut self, connection: Connection) -> usize {
+        let id = connection.id();
+        let slot = match self.connections.iter().position(Option::is_none) {
+            Some(free) => free,
+            None => {
+                self.connections.push(None);
+                self.connections.len() - 1
+            }
+        };
+        self.connections[slot] = Some(connection);
+        self.slots.insert(id, slot);
+        self.attention = 0;
+        slot
+    }
+
+    pub(super) fn connection(&mut self, slot: usize) -> &mut Connection {
+        self.attention = 0;
+        self.connections[slot].as_mut().expect("an open connection")
+    }
+
+    /// Whether the other end may be waiting for an answer to what has arrived
+    /// since the last call.
+    pub(super) fn take_pause(&mut self) -> bool {
+        std::mem::take(&mut self.pause)
+    }
+
+    pub(super) fn has_delivery(&self, now: Time, slot: usize) -> bool {
+        let connection = self.connections.get(slot).and_then(Option::as_ref);
+        connection
+            .and_then(Connection::delivery)
+            .is_some_and(|at| at <= now)
+    }
+
+    pub(super) fn counters(&self, slot: usize) -> Counters {
+        self.connections[slot]
+            .as_ref()
+            .map_or_else(Counters::default, Connection::counters)
+    }
+
+    pub(super) fn backlog(&self, slot: usize) -> u64 {
+        self.connections[slot]
+            .as_ref()
+            .map_or(0, Connection::backlog)
+    }
+
+    /// Forget a connection. Append a packet that tells the peer to `out` if
+    /// the connection was cut short.
+    pub(super) fn close(&mut self, slot: usize, out: Option<&mut Vec<u8>>) {
+        if let Some(mut connection) = self.connections[slot].take() {
+            if let Some(out) = out {
+                connection.push_reset(out, &self.common.keys);
+            }
+            connection.abandon(&mut self.common.path.lock().unwrap());
+            self.slots.remove(&connection.id());
+        }
+    }
+
+    pub(super) fn take_failed(&mut self) -> Vec<(usize, Broken)> {
+        std::mem::take(&mut self.failed)
+    }
+
+    /// Handle a datagram that arrived at `arrival`.
+    pub(super) fn receive(&mut self, now: Time, arrival: Time, datagram: &mut [u8]) -> Received {
+        let Some((id, number)) = packet::header(datagram) else {
+            return Received::Ignored;
+        };
+        if id == packet::NO_CONNECTION {
+            return self.answer_probe(datagram);
+        }
+        let known = self.slots.get(&id).copied();
+        if known.is_none() && (self.side == Side::Client || self.used.contains(&id)) {
+            return Received::Ignored;
+        }
+        let common = self.common.clone();
+        let Some(packet) = common.keys.open(datagram).and_then(packet::parse) else {
+            return Received::Ignored;
+        };
+        let slot = known.unwrap_or_else(|| {
+            self.used.insert(id);
+            self.open(now, id)
+        });
+        let connection = self.connections[slot].as_mut().expect("an open connection");
+        self.pause |= matches!(packet, Packet::Data { after, .. } if after != After::More);
+        let newest = match connection.receive(now, arrival, number, packet, &common.path) {
+            Ok(newest) => newest,
+            Err(broken) => {
+                self.failed.push((slot, broken));
+                false
+            }
+        };
+        if let Some(segment) = connection.told_segment() {
+            self.segment = segment.clamp(SMALL_SEGMENT / 2, self.segment_limit);
+        }
+        // Timers are looked at once for all that has arrived.
+        self.attention = 0;
+        if known.is_some() {
+            Received::Known { slot, newest }
+        } else {
+            Received::Opened(slot)
+        }
+    }
+
+    fn answer_probe(&mut self, datagram: &mut [u8]) -> Received {
+        let length = datagram.len();
+        let packet = self.common.keys.open(datagram).and_then(packet::parse);
+        let (Side::Server, Some(Packet::Probe { sent })) = (self.side, packet) else {
+            return Received::Ignored;
+        };
+        self.probes += 1;
+        let keys = &self.common.keys;
+        Received::Probe(packet::probe(keys, self.probes, sent, true, length))
+    }
+
+    /// Fill `out` with the next packets to send, all for the connection whose
+    /// slot is returned. Every packet but the last is `segment` bytes long.
+    /// `None` when there is nothing to send before `deadline`.
+    pub(super) fn transmit(&mut self, now: Time, out: &mut Vec<u8>) -> Option<usize> {
+        out.clear();
+        self.sent_segment = self.segment;
+        let common = self.common.clone();
+        let mut path = common.path.lock().unwrap();
+        path.caught_up();
+        if now >= self.attention {
+            if let Some(slot) = self.attend(now, out, &mut path) {
+                return Some(slot);
+            }
+        }
+        let sent = self.send_data(now, out, path);
+        if let Some(connection) = sent.and_then(|slot| self.connections[slot].as_ref()) {
+            let deadline = connection.deadline(&common.path.lock().unwrap());
+            self.attention = self.attention.min(deadline);
+        }
+        sent
+    }
+
+    /// Run timers, and send what they and arrivals call for.
+    fn attend(&mut self, now: Time, out: &mut Vec<u8>, path: &mut Controller) -> Option<usize> {
+        let mut unread = None;
+        let keys = &self.common.keys;
+        for slot in 0..self.connections.len() {
+            let Some(connection) = &mut self.connections[slot] else {
+                continue;
+            };
+            if connection.deadline(path) <= now {
+                if let Err(broken) = connection.tick(now, path) {
+                    self.failed.push((slot, broken));
+                    continue;
+                }
+                if connection.doubts_size() {
+                    self.segment_limit = SMALL_SEGMENT;
+                    self.segment = self.segment.min(SMALL_SEGMENT);
+                }
+            }
+            if connection.ack_is_due(now) {
+                let unread = *unread.get_or_insert_with(|| self.unread());
+                let connection = self.connections[slot].as_mut().expect("still open");
+                connection.push_ack(now, out, self.segment, unread, keys);
+                return Some(slot);
+            }
+            if connection.wants_probe() {
+                connection.push_probe(now, out, self.segment, path, keys);
+                return Some(slot);
+            }
+        }
+        self.attention = self
+            .connections
+            .iter()
+            .flatten()
+            .map(|connection| connection.deadline(path))
+            .min()
+            .unwrap_or(Time::MAX);
+        None
+    }
+
+    /// Bytes that readers could read now, on all threads.
+    fn unread(&self) -> u64 {
+        let own = self.connections.iter().flatten();
+        let own = own.map(Connection::unread).sum();
+        self.common.unread[self.thread].store(own, Ordering::Relaxed);
+        let all = self.common.unread.iter();
+        all.map(|unread| unread.load(Ordering::Relaxed)).sum()
+    }
+
+    fn send_data(
+        &mut self,
+        now: Time,
+        out: &mut Vec<u8>,
+        mut path: MutexGuard<'_, Controller>,
+    ) -> Option<usize> {
+        let count = self.connections.len();
+        let ready = |slot: &usize| {
+            self.connections[*slot]
+                .as_ref()
+                .is_some_and(Connection::has_data)
+        };
+        let ready = (0..count)
+            .map(|step| (self.turn + step) % count)
+            .find(ready);
+        self.common.hungry[self.thread].store(ready.is_some(), Ordering::Relaxed);
+        if path.may_send_at().is_none_or(|at| at > now) {
+            return None;
+        }
+        let Some(slot) = ready else {
+            if self.others_hungry() {
+                return None;
+            }
+            path.starved();
+            return self.repeat(now, out, &mut path);
+        };
+        self.turn = slot + 1;
+        let keys = &self.common.keys;
+        let connection = self.connections[slot].as_mut().expect("an open connection");
+        if connection.wants_window(&path) {
+            connection.push_ping(now, out, self.segment, &mut path, keys);
+            return Some(slot);
+        }
+        let limit = path.quantum(now).min(path.allowance()) as usize;
+        let (mut bytes, mut packets) = (0, 0);
+        connection.begin_burst();
+        loop {
+            let length = connection.plan_data(now, self.segment, &mut path);
+            bytes += length;
+            packets += 1;
+            if length < self.segment || !connection.has_data() || bytes + self.segment > limit {
+                break;
+            }
+        }
+        path.paced(now, (bytes + packets * UDP_OVERHEAD) as u64);
+        // Other threads need not wait while this one encrypts.
+        drop(path);
+        connection.fill(connection.planned(), out, keys);
+        Some(slot)
+    }
+
+    /// Whether other threads have data to send.
+    fn others_hungry(&self) -> bool {
+        let threads = self.common.hungry.iter().enumerate();
+        threads
+            .filter(|(thread, _)| *thread != self.thread)
+            .any(|(_, hungry)| hungry.load(Ordering::Relaxed))
+    }
+
+    /// Use capacity the writers leave idle.
+    fn repeat(&mut self, now: Time, out: &mut Vec<u8>, path: &mut Controller) -> Option<usize> {
+        for (slot, connection) in self.connections.iter_mut().enumerate() {
+            let Some(connection) = connection else {
+                continue;
+            };
+            if connection.push_repeat(now, out, path, &self.common.keys) {
+                path.paced(now, (out.len() + UDP_OVERHEAD) as u64);
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Bytes received and not read, in order or not.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> u64 {
+        self.connections
+            .iter()
+            .flatten()
+            .map(Connection::held)
+            .sum()
+    }
+
+    /// When `transmit` next has something to do if nothing arrives and
+    /// nothing more is written.
+    pub(super) fn deadline(&self, now: Time) -> Time {
+        let path = self.path();
+        let open = || self.connections.iter().flatten();
+        let ready = if open().any(Connection::has_data) {
+            Some(0)
+        } else if self.others_hungry() {
+            None
+        } else {
+            open()
+                .filter_map(|connection| connection.repeat_deadline(&path))
+                .min()
+        };
+        let data = ready.and_then(|at| match path.may_send_at() {
+            Some(next) => Some(at.max(next)),
+            // An acknowledgement that reaches another thread may make room.
+            None if self.common.threads.load(Ordering::Relaxed) > 1 => Some(now + MILLISECOND),
+            None => None,
+        });
+        self.attention.min(data.unwrap_or(Time::MAX))
+    }
+}
