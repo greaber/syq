@@ -733,6 +733,7 @@ impl<'a> DirectoryAncestry<'a> {
         Ok(SourceDirectoryRelations {
             relations,
             shared: combined,
+            directory: source.identity,
         })
     }
 
