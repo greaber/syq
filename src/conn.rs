@@ -33,6 +33,7 @@ pub(crate) use kept_login::end as end_open_login;
 mod ssh_multiplexer;
 mod tcp_socket;
 mod udp;
+mod udp_or_tcp;
 pub(crate) use replies::Replies;
 pub(crate) use reverse_tcp::ReverseTcp;
 
@@ -42,7 +43,7 @@ pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use tcp_socket::*;
-pub(crate) use udp::UdpRoute;
+pub(crate) use udp::{Replaceable, UdpRoute};
 
 /// The pacing that `Conn::pace_outgoing` gave a control connection: setting
 /// it lets the paced writer send unpaced (`PacedWriter::unpaced`).
@@ -226,6 +227,12 @@ pub trait Conn: Send {
     fn shares_ssh_login(&self) -> bool {
         false
     }
+    /// For one that a worker may have to replace by one of another kind.
+    fn replaceable(&self) -> Option<&Replaceable> {
+        None
+    }
+    /// Close without reading what is still on its way.
+    fn end_early(&mut self) {}
     /// Whether sending several requests before receiving their responses can
     /// overlap useful work. LocalConn executes requests synchronously, so
     /// queueing several block responses there only retains their buffers.
@@ -970,8 +977,8 @@ pub struct RemoteConn {
     dead: bool,
     peer: Option<PeerInfo>,
     data_socket: Option<DataSocket>,
-    /// The path to give up on when a connection over UDP fails.
-    udp: Option<std::sync::Arc<UdpRoute>>,
+    /// For one over UDP, or in place of one.
+    udp: Option<Replaceable>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
     /// The child is an ssh whose connection no other command can share
@@ -1347,12 +1354,11 @@ impl RemoteConn {
         // Stopping the copy cuts its connections short as well.
         let stop = self.transport_stop.as_ref();
         let stopped = stop.is_some_and(|stop| stop.upgrade().is_none_or(|s| s.is_aborted()));
+        let Some(DataSocket::Udp(stream)) = &self.data_socket else {
+            return;
+        };
         if let Some(udp) = self.udp.as_ref().filter(|_| !stopped) {
-            let unanswered = self.data_socket.as_ref().is_some_and(|socket| {
-                matches!(socket, DataSocket::Udp(stream)
-                    if stream.report().counters.packets_received == 0)
-            });
-            if unanswered {
+            if stream.report().counters.packets_received == 0 {
                 // This error would blame a server that speaks another protocol.
                 udp.connection_failed(&anyhow!("a new connection got no answer"));
             } else {
@@ -1907,6 +1913,15 @@ impl Conn for RemoteConn {
     fn shares_ssh_login(&self) -> bool {
         self.multiplexed_ssh
     }
+    fn replaceable(&self) -> Option<&Replaceable> {
+        self.udp.as_ref()
+    }
+    fn end_early(&mut self) {
+        self.dead = true;
+        if let Some(socket) = &self.data_socket {
+            socket.abort();
+        }
+    }
     fn begin_streaming_writes(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.write_stream.is_none(),
@@ -2434,6 +2449,8 @@ pub(crate) struct WorkerSetups {
     closed: std::sync::atomic::AtomicBool,
     /// The copy's round trip to its remote endpoint, once measured.
     round_trip: std::sync::OnceLock<std::time::Duration>,
+    #[cfg(test)]
+    patience: std::sync::OnceLock<std::time::Duration>,
 }
 
 #[derive(Default)]
@@ -2441,6 +2458,8 @@ struct SetupState {
     next: u64,
     /// A thread will terminate the logins that outlast `login_patience`.
     ending: bool,
+    #[cfg(test)]
+    ending_rounds: u64,
     /// Unreaped login processes and whether each leads its own process group;
     /// None for one that is about to start.
     logins: std::collections::HashMap<u64, Option<(libc::pid_t, bool)>>,
@@ -2486,6 +2505,19 @@ impl WorkerSetups {
         let _ = self.round_trip.set(time);
     }
 
+    #[cfg(test)]
+    fn set_patience(&self, patience: std::time::Duration) {
+        let _ = self.patience.set(patience);
+    }
+
+    fn patience(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(&patience) = self.patience.get() {
+            return patience;
+        }
+        login_patience(self.round_trip.get().copied().unwrap_or_default())
+    }
+
     /// The copy has ended, so the setups under way cannot be used: wake
     /// their waits, and end the logins that do not finish soon.
     pub(crate) fn cancel(self: &std::sync::Arc<Self>) {
@@ -2500,7 +2532,7 @@ impl WorkerSetups {
         if state.logins.is_empty() || state.ending {
             return;
         }
-        let patience = login_patience(self.round_trip.get().copied().unwrap_or_default());
+        let patience = self.patience();
         let setups = self.clone();
         state.ending = std::thread::Builder::new()
             .name("syq-end-logins".into())
@@ -2514,6 +2546,10 @@ impl WorkerSetups {
                     state.end_logins();
                 }
                 state.ending = false;
+                #[cfg(test)]
+                {
+                    state.ending_rounds += 1;
+                }
                 drop(state);
                 setups.wake.notify_all();
             })
@@ -2840,6 +2876,12 @@ enum SshConnection {
     /// The first session on a login that the command before left. If it does
     /// not work, ssh ends, and syq makes a login of its own.
     TakenControl,
+    /// A login that the copy can do without and that can outlast syq. OpenSSH
+    /// counts one that ends before it is through against this address, so it
+    /// goes on by itself, finds its input closed, and ends. It cannot reach the
+    /// user or what syq was given. A server that does not answer has ten
+    /// seconds, and one that does ends a login that takes too long.
+    Separate,
     Worker,
 }
 
@@ -3018,6 +3060,15 @@ impl RemoteSpec {
         ) {
             cmd.args(["-o", "BatchMode=yes"]);
         }
+        if connection == SshConnection::Separate {
+            // A jump host's ssh knows nothing of BatchMode, but finds no
+            // terminal either.
+            cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+                .args(PERSISTENT_NO_FORWARDING)
+                .env("SSH_ASKPASS_REQUIRE", "never")
+                .env_remove("SSH_ASKPASS")
+                .env_remove("DISPLAY");
+        }
         if connection == SshConnection::TakenControl {
             cmd.args(["-q", "-o", "ProxyCommand=false"]);
         }
@@ -3154,6 +3205,7 @@ impl RemoteSpec {
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         match connection {
             SshConnection::Independent | SshConnection::OptionalUpload => {}
+            SshConnection::Separate => return None,
             SshConnection::Control => match mux {
                 Some(mux) if mux.persistent => {
                     let connections = &self.connections;
@@ -3783,8 +3835,13 @@ impl RemoteSpec {
             // Its watcher ends the whole group.
             std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         }
+        if ssh_connection == SshConnection::Separate {
+            crate::process::new_session(&mut cmd);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-            if matches!(
+            if ssh_connection == SshConnection::Separate {
+                Stdio::null()
+            } else if matches!(
                 ssh_connection,
                 SshConnection::OptionalUpload | SshConnection::OptionalChannel
             ) && self.quiet
@@ -4168,6 +4225,8 @@ impl RemoteSpec {
         };
         let usual_wait = self.route_probe_wait(Some(round_trip));
         let wait = blocked.wait(Some(round_trip), usual_wait);
+        // A shorter wait has no time for that.
+        let again = wait == usual_wait;
         let spec = self.clone();
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
@@ -4192,7 +4251,7 @@ impl RemoteSpec {
                     "route probe",
                 )?;
                 let result =
-                    candidates.and_then(|candidates| probe_candidates(candidates, port, wait, udp));
+                    candidates.and_then(|found| probe_candidates(found, port, wait, again, udp));
                 diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
                 result
@@ -4228,7 +4287,7 @@ impl RemoteSpec {
         port: u16,
         wait: std::time::Duration,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?, port, wait, None)
+        probe_candidates(self.route_candidates(advertised)?, port, wait, true, None)
     }
 
     /// The addresses to probe, best first.
@@ -4430,6 +4489,9 @@ impl RemoteSpec {
         if let Some(reverse) = &info.reverse {
             return self.connect_reverse_tcp(reverse, info.pacing.as_ref(), compress, role);
         }
+        if let Some(conn) = self.try_tcp_instead_of_udp(info, compress, &role)? {
+            return Ok(conn);
+        }
         if let Some(conn) = self.try_udp(info, false, compress, &role)? {
             return Ok(conn);
         }
@@ -4447,8 +4509,21 @@ impl RemoteSpec {
             if let Some(conn) = self.try_udp(info, true, compress, &role)? {
                 return Ok(conn);
             }
-            udp.explain(&self.label(), &stream, &role);
+            udp.explain(&stream, &role);
         }
+        self.open_tcp(info, stream, None, compress, role)
+    }
+
+    /// Open a data connection over `stream`, in place of one over `udp` if that
+    /// is given.
+    fn open_tcp(
+        &self,
+        info: &TcpInfo,
+        stream: TcpStream,
+        udp: Option<std::sync::Arc<UdpRoute>>,
+        compress: bool,
+        role: ConnectionRole,
+    ) -> Result<RemoteConn> {
         let addr_s = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -4469,6 +4544,7 @@ impl RemoteSpec {
         let transport = Transport {
             records: Some(ciphers),
             data_socket: Some(stream.try_clone()?.into()),
+            udp,
             token: info.token.clone(),
             ..Transport::new(
                 stream.try_clone()?,
@@ -4496,7 +4572,7 @@ struct Transport<R, W> {
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     worker_setup: Option<SetupWatch>,
     data_socket: Option<DataSocket>,
-    /// The path to give up on when a connection over UDP fails.
+    /// For one over UDP, or in place of one.
     udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
@@ -4606,6 +4682,8 @@ impl RemoteSpec {
                 return Err(error);
             }
         };
+        let udp = (transport.udp.zip(transport.data_socket.as_ref()))
+            .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
         let conn = RemoteConn {
             batch_receipts,
             transport_stop: transport.pacing.as_ref().map(|p| p.scheduler.clone()),
@@ -4624,7 +4702,7 @@ impl RemoteSpec {
             write_stream: None,
             peer: None,
             data_socket: transport.data_socket,
-            udp: transport.udp,
+            udp,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
             own_ssh: transport.own_ssh,
@@ -4705,12 +4783,14 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
 
-/// Whether each of these addresses answers on `port` within `wait`, and which
-/// ones answer over UDP as well if there is a listener.
+/// Whether each of these addresses answers on `port` within `wait`, if it is
+/// asked `again` when no answer comes (`probe_address`), and which ones answer
+/// over UDP as well if there is a listener.
 fn probe_candidates(
     mut candidates: Vec<TcpCandidate>,
     port: u16,
     wait: std::time::Duration,
+    again: bool,
     udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
@@ -4718,7 +4798,7 @@ fn probe_candidates(
         let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
         Some((listener, probes))
     });
-    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait)?;
+    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again)?;
     let udp = udp.and_then(|(listener, probes)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
@@ -4755,7 +4835,7 @@ fn await_late_answer(
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
-                let answers = probe_candidates(vec![candidate], port, usual, None);
+                let answers = probe_candidates(vec![candidate], port, usual, true, None);
                 if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
                     blocked.answered();
                 }
@@ -4842,6 +4922,86 @@ enum ProbeAnswer {
     NoAnswer,
 }
 
+/// Whether `address` accepts a connection within `wait`. The system sends a lost
+/// packet again only after a second, which is longer than probes wait. So they
+/// ask `again` themselves once an answer is overdue, and then once more.
+fn probe_address(address: SocketAddr, wait: std::time::Duration, again: bool) -> ProbeAnswer {
+    probe_with(wait, again, || begin_to_connect(address))
+}
+
+/// A connection to `address` that may still be opening.
+fn begin_to_connect(address: SocketAddr) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = Domain::for_address(address);
+    let socket = crate::process::with_inheritance_guard(|| {
+        Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+    })?;
+    socket.set_nonblocking(true)?;
+    match socket.connect(&address.into()) {
+        Err(error) if error.raw_os_error() != Some(libc::EINPROGRESS) => Err(error),
+        _ => Ok(socket),
+    }
+}
+
+/// [`probe_address`], with the connections that `ask` begins to open.
+fn probe_with(
+    wait: std::time::Duration,
+    again: bool,
+    mut ask: impl FnMut() -> std::io::Result<socket2::Socket>,
+) -> ProbeAnswer {
+    let begun = std::time::Instant::now();
+    let mut asked = Vec::new();
+    let parts: &[f64] = if again { &[0.4, 0.7, 1.0] } else { &[1.0] };
+    for part in parts {
+        let until = wait.mul_f64(*part);
+        if !asked.is_empty() && begun.elapsed() >= until {
+            // A busy machine can hold this up. It is too late for more.
+            continue;
+        }
+        match ask() {
+            Ok(socket) => asked.push(socket),
+            Err(_) if asked.is_empty() => return ProbeAnswer::Failed,
+            Err(_) => {}
+        }
+        loop {
+            let left = until.saturating_sub(begun.elapsed());
+            let mut waiting: Vec<_> = asked
+                .iter()
+                .map(|socket| libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                })
+                .collect();
+            let milliseconds = left.as_micros().div_ceil(1000) as i32;
+            let polled =
+                unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, milliseconds) };
+            let error = std::io::Error::last_os_error();
+            if polled < 0 && error.kind() != std::io::ErrorKind::Interrupted {
+                return ProbeAnswer::Failed;
+            }
+            // One that is refused says nothing about those that still wait.
+            let mut accepted = false;
+            let mut states = waiting.iter();
+            asked.retain(|socket| {
+                let events = states.next().map_or(0, |state| state.revents);
+                accepted |= events == libc::POLLOUT && matches!(socket.take_error(), Ok(None));
+                events == 0
+            });
+            if accepted {
+                return ProbeAnswer::Accepted;
+            }
+            if asked.is_empty() {
+                return ProbeAnswer::Failed;
+            }
+            if left.is_zero() {
+                break;
+            }
+        }
+    }
+    ProbeAnswer::NoAnswer
+}
+
 fn look_up(name: &str, port: u16) -> Vec<SocketAddr> {
     (name, port)
         .to_socket_addrs()
@@ -4868,7 +5028,7 @@ fn probe_reachable_with(
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
     let resolved = resolve_candidates(candidates, port, wait, resolve)?;
-    Ok(probe_resolved(candidates, &resolved, wait)?.0)
+    Ok(probe_resolved(candidates, &resolved, wait, true)?.0)
 }
 
 /// The socket addresses of each candidate, looking names up with `resolve`.
@@ -4931,6 +5091,7 @@ fn probe_resolved(
     candidates: &mut [TcpCandidate],
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
+    again: bool,
 ) -> Result<(bool, Vec<SocketAddr>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
@@ -4961,16 +5122,10 @@ fn probe_resolved(
         let accepted = accepted.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let answer = match TcpStream::connect_timeout(&addr, wait) {
-                    Ok(_) => {
-                        accepted.lock().unwrap().push(addr);
-                        ProbeAnswer::Accepted
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                        ProbeAnswer::NoAnswer
-                    }
-                    Err(_) => ProbeAnswer::Failed,
-                };
+                let answer = probe_address(addr, wait, again);
+                if answer == ProbeAnswer::Accepted {
+                    accepted.lock().unwrap().push(addr);
+                }
                 let _ = tx.send((t, answer));
             })
             .map_err(crate::resources::allocation_error)
@@ -5295,6 +5450,27 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
     Ok(conn)
 }
 
+/// Makes logins that hold nothing of the copy that they are for.
+#[derive(Clone)]
+pub(crate) struct SeparateLogins(RemoteSpec);
+
+impl SeparateLogins {
+    pub(crate) fn connect(
+        &self,
+        compress: bool,
+        ticket: crate::descriptor_broker::DescriptorTicket,
+        settings: crate::descriptor_copy::Settings,
+    ) -> Result<Box<dyn Conn>> {
+        let _slot = connect_slot(None)?;
+        let role = ConnectionRole::StreamWorker { ticket, settings };
+        let login = SshConnection::Separate;
+        let mut conn = self.0.connect_once(compress, login, role, false, None)?;
+        // Nobody needs to wait for its end, either.
+        conn.detach();
+        Ok(Box::new(conn))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Endpoint {
     Local {
@@ -5452,7 +5628,63 @@ impl Endpoint {
     }
 
     pub(crate) fn connect_control(&self, compress: bool) -> Result<Box<dyn Conn>> {
-        self.connect_with_role(compress, ConnectionRole::Control, false, None)
+        match self {
+            Endpoint::Remote(spec) => Ok(Box::new(spec.connect(compress)?)),
+            Endpoint::Local { .. } => {
+                self.connect_with_role(compress, ConnectionRole::Control, false, None)
+            }
+        }
+    }
+
+    /// For logins of a stream's workers that the stream need not wait for
+    /// (`SshConnection::Separate`). None if its workers do not log in with
+    /// plain ssh, or with options that must not outlast the command.
+    pub(crate) fn separate_logins(&self) -> Option<SeparateLogins> {
+        let Endpoint::Remote(spec) = self else {
+            return None;
+        };
+        let mux = spec.ssh_multiplexer.as_ref()?;
+        if spec.local_process
+            || spec.data_transport() != DataTransport::Ssh
+            || spec.restricted_grant.is_some()
+            || mux.existing_only
+            || mux.approved_workers.is_some()
+            || !shareable_ssh_options(&spec.rsh).is_some_and(|ssh| ssh.persist && ssh.keep)
+        {
+            return None;
+        }
+        let mut spec = spec.clone();
+        // The copy's own of these have files to remove at its end, which must
+        // not wait for such a login.
+        spec.ssh_multiplexer = None;
+        spec.connections = Default::default();
+        Some(SeparateLogins(spec))
+    }
+
+    /// Another session on the copy's own login for a stream's worker. None if
+    /// there can be none.
+    pub(crate) fn connect_stream_channel(
+        &self,
+        compress: bool,
+        ticket: crate::descriptor_broker::DescriptorTicket,
+        settings: crate::descriptor_copy::Settings,
+    ) -> Result<Option<Box<dyn Conn>>> {
+        let Some(spec) = self.private_ssh_login() else {
+            return Ok(None);
+        };
+        // If the server refuses the session, ssh would make a login itself.
+        let mut rsh = spec.rsh.clone();
+        rsh.splice(1..1, ["-o".into(), "ProxyCommand=false".into()]);
+        let spec = RemoteSpec {
+            rsh,
+            quiet: true,
+            ..spec.clone()
+        };
+        let _slot = connect_slot(None)?;
+        let role = ConnectionRole::StreamWorker { ticket, settings };
+        let channel = SshConnection::OptionalChannel;
+        let conn = spec.connect_once(compress, channel, role, false, None)?;
+        Ok(Some(Box::new(conn)))
     }
 
     pub(crate) fn connect_stream(

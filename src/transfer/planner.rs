@@ -1,3 +1,4 @@
+use super::spelling::spelling;
 use super::*;
 
 /// A control connection. The planner alone uses it during the scan and
@@ -47,9 +48,9 @@ pub(super) struct Planner<'a> {
     /// The destination was missing or empty at preflight. Its root may
     /// still have metadata to preserve; only descendants are known absent.
     pub(super) destination_children_known_missing: bool,
-    /// Whether the file system there is known to give each file and directory
-    /// a number of its own, and always the same.
-    pub(super) inode_numbers_trusted: bool,
+    /// The device of the file system there, if it is known to give each file
+    /// and directory a number of its own, and always the same.
+    pub(super) numbered_device: Option<u64>,
     /// The destination root itself was missing at preflight. Until this copy
     /// creates it, planning treats it as absent without another lookup.
     pub(super) destination_root_known_missing: bool,
@@ -612,15 +613,24 @@ pub(super) fn path_is_inside(path: &[u8], root: &[u8]) -> bool {
     path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/'))
 }
 
-/// `name` in a spelling that is the same for all names that only differ from it
-/// in case. There is none if a file system could take it for yet another name:
-/// with letters composed in another way, as a short name, without its end, or
-/// by what a Windows server makes of a character.
-fn spelling(name: &[u8]) -> Option<PathBytes> {
-    let plain =
-        |byte: &u8| byte.is_ascii_alphanumeric() || b" !#$%&'()+,-.;=@[]^_`{}".contains(byte);
-    let clear = name.iter().all(plain) && !matches!(name.last(), None | Some(b'.' | b' '));
-    clear.then(|| name.to_ascii_lowercase())
+/// Whether no source before this one has its `name`, or it and those are all new
+/// files. Workers create files whenever they get to them, so that one does not
+/// find another before it anyway. A directory or link is created at once, and
+/// can be there when a file is judged that comes before it. `names` holds
+/// whether each is that of a new file.
+fn is_another<Name: Eq + std::hash::Hash>(
+    names: &mut std::collections::HashMap<Name, bool>,
+    name: Name,
+    new_file: bool,
+) -> bool {
+    use std::collections::hash_map::Entry::{Occupied, Vacant};
+    match names.entry(name) {
+        Vacant(entry) => {
+            entry.insert(new_file);
+            true
+        }
+        Occupied(other) => new_file && *other.get(),
+    }
 }
 
 /// How many of these sources lead to entries of their own at the destination,
@@ -639,7 +649,7 @@ fn spelling(name: &[u8]) -> Option<PathBytes> {
 /// in several places. Each is judged by what that file was before the batch, as
 /// in a scan of the parent.
 fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> usize {
-    let mut names = std::collections::HashSet::new();
+    let mut names = std::collections::HashMap::new();
     let mut directories = std::collections::HashMap::new();
     let mut others = std::collections::HashMap::new();
     let identity = |entry: &Entry| (entry.dev, entry.ino);
@@ -652,13 +662,17 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         if source.dirs.is_empty() && leaf.is_none() {
             continue;
         }
-        let name = spelling(&source.name);
-        let clear = name.is_some();
-        let mut apart = name.map_or(numbers, |name| names.insert(name));
         let dirs = source.dir_stats.as_deref().unwrap_or_default();
         let leaves = source.other_stats.as_deref().unwrap_or_default();
         let itself = leaf.map_or(dirs, |_| leaves).first();
         let itself = itself.and_then(Option::as_ref);
+        let new_file = itself.is_none() && source.is_named_file();
+        let name = spelling(&source.name);
+        let clear = name.is_some();
+        let mut apart = name.map_or(numbers, |name| {
+            let name = (itself.filter(|_| numbers).map(identity), name);
+            is_another(&mut names, name, new_file)
+        });
         let is_directory = |entry: &&Entry| entry.kind == Kind::Dir;
         // One can also be where the source has something else.
         let all = dirs.iter().chain(leaves).flatten();
@@ -676,8 +690,8 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         if !apart {
             return index.max(1);
         }
-        // Files are only created once all of this is done.
-        if itself.is_none() && leaf.is_none_or(|leaf| leaf.e.kind != Kind::File) {
+        // No source can rely on a file, which a worker creates at some time.
+        if itself.is_none() && !new_file {
             creates = true;
             creates_unclear |= !clear;
         }
@@ -832,6 +846,11 @@ impl Mapped {
     /// The source, if it is not a directory.
     fn named_leaf(&self) -> Option<&Planned> {
         self.others.first().filter(|_| self.dirs.is_empty())
+    }
+
+    fn is_named_file(&self) -> bool {
+        self.named_leaf()
+            .is_some_and(|leaf| leaf.e.kind == Kind::File)
     }
 
     fn join(&mut self, next: Mapped) {
@@ -1276,6 +1295,19 @@ impl Planner<'_> {
                     }
                 }
                 pl.progress.scanned.fetch_add(batch.len() as u64, Relaxed);
+                if let Some(results) = pl.progress.results_writer() {
+                    // What the scan has seen of these is what is copied. A file is
+                    // told of once that has been read (`Opts::settled_source_job`).
+                    // A source whose contents are copied stays where it is, unless
+                    // another source holds it, and that one has to find it.
+                    let copied = |entry: &&Entry| {
+                        entry.kind != Kind::File && !(contents && entry.path.is_empty())
+                    };
+                    results.emit_sources(batch.iter().filter(copied).map(|entry| {
+                        let identity = (entry.dev, entry.ino, entry.mode);
+                        crate::native_rm::source_key(src_root, &entry.path, identity)
+                    }));
+                }
                 pl.handle_scanned_batch(batch, src_root, &sub, dst_root, shown)
             },
         )?;
@@ -1650,7 +1682,8 @@ impl Planner<'_> {
         let mut overlaps = HashSet::new();
         let mut checked_list = false;
 
-        let mut chunks = lines.chunks(crate::scan::BATCH).peekable();
+        let chunk_size = crate::scan::batch_entries();
+        let mut chunks = lines.chunks(chunk_size).peekable();
         let mut prepared: VecDeque<PreparedChunk<'list>> = VecDeque::new();
         let mut preparation_error = None;
         let result: Result<()> = (|| {
@@ -1793,7 +1826,7 @@ impl Planner<'_> {
                     // Only queue roots known to be independent of the entire
                     // list. A completed ancestor can suppress a child, and a
                     // partial walk can leave that same child to scan later.
-                    let single_chunk = lines.len() <= crate::scan::BATCH;
+                    let single_chunk = lines.len() <= chunk_size;
                     let queue_scans = read_ahead
                         && current.subtrees.len() > 1
                         && (single_chunk || checked_list || state.possible_pair(&current.subtrees));
@@ -2150,7 +2183,7 @@ impl Planner<'_> {
                     // out the root or any directories already selected.
                     let short = files.is_some()
                         && !shown
-                        && batch.len() < crate::scan::FIRST_BATCH
+                        && batch.len() < crate::scan::FIRST_BATCH.min(crate::scan::batch_entries())
                         && batch
                             .first()
                             .is_some_and(|e| e.path.is_empty() && e.kind == Kind::Dir)
@@ -2758,17 +2791,22 @@ impl Planner<'_> {
         }
         before_apply();
         // Nothing is looked up in a new or empty destination. But where names
-        // only differ in case, a later one may be there by then.
-        if self.destination_children_known_missing {
-            let mut names = std::collections::HashSet::new();
+        // count as one, a later one may be there by then, unless this is a
+        // preview. What the contents of a directory bring is not compared, so
+        // next to them new files count as well.
+        if self.destination_children_known_missing && !self.opts.dry_run {
+            let contents = buffered.iter().any(|batch| batch.name.is_empty());
+            let mut names = std::collections::HashMap::new();
             let mut named = buffered.iter().filter(|batch| {
                 batch.starts_named_source() && batch.destinations().next().is_some()
             });
-            self.destination_children_known_missing =
-                named.all(|batch| spelling(&batch.name).is_none_or(|name| names.insert(name)));
+            self.destination_children_known_missing = named.all(|batch| {
+                let new_file = batch.is_named_file() && !contents;
+                spelling(&batch.name).is_none_or(|name| is_another(&mut names, name, new_file))
+            });
         }
         // Rather than remove a source because of a wrong number, go by names.
-        let numbers = self.inode_numbers_trusted && self.opts.source_removals.is_none();
+        let numbers = self.numbered_device.is_some() && self.opts.source_removals.is_none();
         let mut buffered = buffered.into_iter();
         let mut into = None;
         // How many of those that are left have been looked up, and how many to
@@ -2825,10 +2863,11 @@ impl Planner<'_> {
         if self.mapping_mode {
             return 1;
         }
+        let max_entries = crate::scan::batch_entries();
         let (mut entries, mut bytes) = (0, 0);
         let together = batches.iter().take_while(|batch| {
             entries += batch.dirs.len() + batch.others.len();
-            if entries > crate::scan::BATCH || !batch.starts_named_source() {
+            if entries > max_entries || !batch.starts_named_source() {
                 return false;
             }
             let paths = batch.destinations();
@@ -4221,7 +4260,7 @@ impl Planner<'_> {
         self.destination_root_known_missing = false;
         self.destination_children_known_missing = false;
         // The file system was looked up without it.
-        self.inode_numbers_trusted = false;
+        self.numbered_device = None;
         // The root was missing, so the copy creates what goes into it.
         self.container_access =
             selected_container_access(self.widen_container, root, selection, 0o300);
@@ -7001,6 +7040,7 @@ impl Planner<'_> {
         if !changes && !representative {
             return false;
         }
+        self.ask_about_receiver(dst);
         // Without the receiving account the receiver decides alone.
         let Ok(uid) = self.receiver_uid() else {
             return false;
@@ -7141,6 +7181,7 @@ impl Planner<'_> {
         // or -g, those a new file would get (`vouch::owner_vouches`). Its
         // owner could read what is written. Without the receiving account,
         // or whom its files show, the receiver decides alone.
+        self.ask_about_receiver(dst);
         let receiver = self.receiver_uid().ok();
         if let Some(uid) = receiver {
             let dry_run = self.opts.dry_run;
@@ -7240,24 +7281,48 @@ impl Planner<'_> {
     /// asked once, of the directory `dst` is in. A preview asks without
     /// letting the receiver create anything anyone could see.
     fn new_file_owner(&mut self, dst: &[u8]) -> Option<crate::proto::NewFileOwner> {
+        if self.new_file_owner.is_none() {
+            let request = self.new_file_owner_request(dst)?;
+            self.announce_before_asking(true);
+            let response = self.dst.call(request).ok()?;
+            self.new_file_owner = new_file_owner_reply(response);
+        }
+        self.new_file_owner
+    }
+
+    fn new_file_owner_request(&self, dst: &[u8]) -> Option<Request> {
         if self.opts.restricted_receiver && dst == self.dst_root {
             // The grant for an exact file excludes observations of its parent.
             return None;
         }
-        if self.new_file_owner.is_none() {
-            self.announce_before_asking(true);
-            let request = Request::NewFileOwner {
-                // Exact placement retains the parent, including "." for a bare name.
-                path: parent_path(dst),
-                probe: !self.opts.dry_run,
-                check_link_counts: self.opts.dry_run && dst == self.dst_root,
-            };
-            self.new_file_owner = match ok(self.dst.call(request).ok()?, "new file owner").ok()? {
-                Response::NewFileOwner(owner) => Some(owner),
-                _ => None,
-            };
+        Some(Request::NewFileOwner {
+            // Exact placement retains the parent, including "." for a bare name.
+            path: parent_path(dst),
+            probe: !self.opts.dry_run,
+            check_link_counts: self.opts.dry_run && dst == self.dst_root,
+        })
+    }
+
+    /// Ask for the receiving account and for `new_file_owner` in one round
+    /// trip, if neither is known yet. What this does not learn is asked again.
+    fn ask_about_receiver(&mut self, dst: &[u8]) {
+        if self.receiver_uid.is_some() || self.new_file_owner.is_some() {
+            return;
         }
-        self.new_file_owner
+        let Some(request) = self.new_file_owner_request(dst) else {
+            return;
+        };
+        self.announce_before_asking(true);
+        let Ok(account) = self.dst.send_pending(Request::ReceiverUser) else {
+            return;
+        };
+        let owner = self.dst.send_pending(request);
+        if let Ok(Response::ReceiverUser(uid)) = self.dst.take_reply(account) {
+            self.receiver_uid = Some(uid);
+        }
+        if let Ok(response) = owner.and_then(|owner| self.dst.take_reply(owner)) {
+            self.new_file_owner = new_file_owner_reply(response);
+        }
     }
 
     /// Whether a file a root receiver creates at `dst` might get a group
@@ -7915,6 +7980,13 @@ fn request_sized(mut ops: Vec<Op>) -> Vec<Vec<Op>> {
     vec![ops]
 }
 
+fn new_file_owner_reply(response: Response) -> Option<crate::proto::NewFileOwner> {
+    match ok(response, "new file owner").ok()? {
+        Response::NewFileOwner(owner) => Some(owner),
+        _ => None,
+    }
+}
+
 /// Metadata or link operations of a kind that each used to go in a request
 /// of its own, such as hard-link representatives' checks and links, as the
 /// requests they go in: each small enough that the failures of all its
@@ -7970,6 +8042,20 @@ impl<'a> Iterator for DirectoryMetadataRequests<'a> {
 /// (`directory_stream`).
 const DIRECTORIES_PER_REQUEST: usize = 4096;
 
+fn directories_per_request() -> usize {
+    // Debug tests lower this to exercise multi-request final metadata
+    // pipelining without creating tens of thousands of directories.
+    #[cfg(debug_assertions)]
+    if let Some(limit) = std::env::var("SYQ_TEST_FINAL_METADATA_BATCH")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&limit| limit > 0)
+    {
+        return limit.min(DIRECTORIES_PER_REQUEST);
+    }
+    DIRECTORIES_PER_REQUEST
+}
+
 /// How many of `entries`, deepest first, go in the next request.
 ///
 /// Ordinary metadata fills a request, even across directory depths. Only a
@@ -7983,7 +8069,7 @@ const DIRECTORIES_PER_REQUEST: usize = 4096;
 /// (`proto::METADATA_REPLY_BYTES`). Each failure's error names its
 /// directory, so a request of very long paths holds fewer.
 fn directory_metadata_batch_len(entries: &[DirectoryMetadata]) -> usize {
-    let maximum = entries.len().min(DIRECTORIES_PER_REQUEST);
+    let maximum = entries.len().min(directories_per_request());
     let deepest = entries[0].3;
     let (mut request, mut reply) = (0, 0);
     entries[..maximum]
@@ -8812,22 +8898,46 @@ mod joined_source_tests {
         }
         // One new directory with any name next to others that are there, and
         // new files with any names, which are created later.
-        let one = [("a", Dir), ("é", Dir), ("b", Dir)];
+        let one = [("a", Dir), ("b.", Dir), ("b", Dir)];
         let (a, b) = ([directory(1), None], [directory(2), None]);
         assert_eq!(joined(&one, &[&a, &GONE, &b], true), 3);
-        let files = ["é", "è", "a", "日"].map(|name| (name, File));
-        assert_eq!(
-            joined(&files, &[&[None], &[None], &[None], &[None]], true),
-            4
-        );
+        for files in [["é", "è", "a", "日"], ["a.", "a", "A", "~"]] {
+            let files = files.map(|name| (name, File));
+            assert_eq!(
+                joined(&files, &[&[None], &[None], &[None], &[None]], true),
+                4
+            );
+        }
+        // Names that only differ in case or accents, of different entries.
+        let alike = [("Photo", Dir), ("photo", Dir), ("PHOTO", Dir)];
+        let found: [&[Found]; 3] = [&[directory(1), None], &GONE, &[directory(2), None]];
+        assert_eq!(joined(&alike, &found, true), 3);
+        assert_eq!(joined(&alike, &found, false), 1);
+        // New ones with letters of any script.
+        for kind in [Dir, Symlink] {
+            let new = ["é", "a", "Müller", "日", "本", "İ"].map(|name| (name, kind));
+            for numbers in [false, true] {
+                assert_eq!(joined(&new, &[], numbers), 6);
+            }
+        }
     }
 
     #[test]
     fn sources_that_may_share_something_do_not_go_together() {
-        // Names that only differ in case, whatever is found.
-        for (kind, other) in [(Dir, Dir), (File, File), (File, Symlink), (Dir, File)] {
-            let names = [("x", Dir), ("Photo", kind), ("photo", other), ("y", Dir)];
-            assert_eq!(joined(&names, &[], true), 2);
+        // Something new and a name for it that only differs in case, or in what
+        // else a file system can overlook.
+        for (kind, other) in [
+            (Dir, Dir),
+            (Symlink, Symlink),
+            (Symlink, File),
+            (Dir, File),
+            (File, Symlink),
+            (File, Dir),
+        ] {
+            for alike in [["Photo", "photo"], ["é", "e\u{301}"], ["Straße", "STRASSE"]] {
+                let names = [("x", Dir), (alike[0], kind), (alike[1], other), ("y", Dir)];
+                assert_eq!(joined(&names, &[], true), 2, "{alike:?}");
+            }
         }
         // One directory in two places, the sources themselves or in them, or
         // the destination itself.
@@ -8862,21 +8972,21 @@ mod joined_source_tests {
         // One entry by two names, or one file with several.
         for links in [1, 3] {
             let found: [&[Found]; 2] = [&[link(1, links)], &[link(1, links)]];
-            for names in [["é", "e\u{301}"], ["a", "é"], ["é", "a"]] {
+            for names in [["é", "e\u{301}"], ["a", "b."], ["b.", "a"]] {
                 let names = [(names[0], Symlink), (names[1], File)];
                 assert_eq!(joined(&names, &found, true), 1, "{names:?}");
             }
         }
         // Unclear names where numbers do not tell what they lead to.
         let found: [&[Found]; 2] = [&[link(1, 1)], &[link(2, 1)]];
-        assert_eq!(joined(&[("a", File), ("é", File)], &found, false), 1);
-        assert_eq!(joined(&[("é", File), ("a", File)], &found, false), 1);
+        assert_eq!(joined(&[("a", File), ("b.", File)], &found, false), 1);
+        assert_eq!(joined(&[("b.", File), ("a", File)], &found, false), 1);
         // Something new that may have the name of something else that is new,
         // which can be a file too.
         for names in [
-            ["é", "a"],
-            ["a", "é"],
-            ["日", "本"],
+            ["é", "É"],
+            ["a", "é:"],
+            ["日．", "本"],
             ["a.", "a"],
             ["LONGNA~1", "b"],
             ["a ", "b"],

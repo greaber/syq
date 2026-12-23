@@ -297,6 +297,75 @@ fn assert_unchecked_upload(headers: &std::collections::HashMap<String, String>) 
     assert_eq!(headers["x-amz-content-sha256"], "UNSIGNED-PAYLOAD");
 }
 
+/// What a client sent up to the end of its headers, and nothing of the body
+/// after them. It is cut short if the connection ends or fails first. Taking
+/// them byte by byte would need a system call for each, which was most of what
+/// these tests cost.
+fn read_head(socket: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    // Not on the stack: some servers keep those of all their threads to the end.
+    let mut chunk = vec![0; 4096];
+    while let Ok(ready @ 1..) = socket.peek(&mut chunk) {
+        let before = head.len();
+        head.extend_from_slice(&chunk[..ready]);
+        // The end can have begun in what came before.
+        let from = before.saturating_sub(3);
+        let end = head[from..].windows(4).position(|four| four == b"\r\n\r\n");
+        if let Some(at) = end {
+            head.truncate(from + at + 4);
+        }
+        let taken = head.len() - before;
+        if socket.read_exact(&mut chunk[..taken]).is_err() {
+            head.truncate(before);
+            break;
+        }
+        if end.is_some() {
+            break;
+        }
+    }
+    head
+}
+
+#[test]
+fn read_head_takes_the_headers_and_leaves_the_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The pieces that arrive one after another, and the headers to expect. A
+    // look at the socket shows 4 KiB, so longer headers take several.
+    let mut cases = Vec::new();
+    let body = b"\r\n\r\n\0\xffbody\r\n\r\n";
+    for filler in [0, 4070, 4096, 70_000] {
+        let head = format!("PUT /k HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(filler)).into_bytes();
+        for cut in head.len() - 4..=head.len() {
+            let sent = [&head[..], body].concat();
+            cases.push((
+                vec![sent[..cut].to_vec(), sent[cut..].to_vec()],
+                head.clone(),
+            ));
+        }
+        cases.push((vec![[&head[..], body].concat()], head.clone()));
+        // The connection ends in the middle of the headers.
+        let part = head[..head.len() - 1].to_vec();
+        cases.push((vec![part.clone()], part));
+    }
+    for (pieces, expected) in cases {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nodelay(true).unwrap();
+        let mut server = listener.accept().unwrap().0;
+        let whole = expected.ends_with(b"\r\n\r\n");
+        let sending = thread::spawn(move || {
+            for piece in pieces {
+                client.write_all(&piece).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert!(read_head(&mut server) == expected);
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, if whole { &body[..] } else { b"" });
+        sending.join().unwrap();
+    }
+}
+
 /// An AWS bucket with an Object Lock default retention period rejects
 /// uploads without Content-MD5 or a checksum.
 fn reply_checksum_required(socket: &mut TcpStream) {
@@ -326,16 +395,9 @@ fn serve(
     socket
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut raw = Vec::new();
-    let mut byte = [0];
-    while !raw.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).unwrap_or(0) == 0 {
-            return;
-        }
-        raw.push(byte[0]);
-        if raw.len() > 65536 {
-            return;
-        }
+    let raw = read_head(&mut socket);
+    if !raw.ends_with(b"\r\n\r\n") || raw.len() > 65536 {
+        return;
     }
     requests.fetch_add(1, Ordering::Relaxed);
     let text = String::from_utf8(raw).unwrap();
@@ -3223,8 +3285,12 @@ fn s3_killed_multipart_download_goes_on_with_its_recorded_parts() {
             .spawn_guarded()
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while recorded_parts(temp.path()).is_empty() {
-            assert!(std::time::Instant::now() < deadline, "not recorded");
+        // The server holds the first request for the other part. That must not be the
+        // one of the rerun.
+        let held = || server.gate.0.load(Ordering::SeqCst);
+        while recorded_parts(temp.path()).is_empty() || !held() {
+            let waited = std::time::Instant::now() >= deadline;
+            assert!(!waited, "no part recorded, or the other not requested");
             thread::sleep(Duration::from_millis(5));
         }
         killed.kill().unwrap();
@@ -5686,81 +5752,97 @@ fn one_object_that_cannot_be_read_does_not_stop_the_others() {
     assert_eq!(server.probes.load(Ordering::Relaxed), 8);
 }
 
-#[test]
-fn copies_stop_when_requests_keep_failing_after_their_retries() {
-    // Upload PUTs and download GETs are retried by syq; the HEADs that start
-    // server-side copies by the SDK, including with SDK retries disabled. A
-    // service-side timeout counts like a 503. Either way, eight
-    // requests in a row that exhaust their retries without an answer stop the
-    // copy before the remaining objects are tried, and each request counts
-    // once however many attempts it made.
-    for (fault, retries) in [
-        ("unavailable-put", 1),
-        ("unavailable-copy", 1),
-        ("unavailable-copy", 0),
-        ("timeout-get", 1),
-    ] {
-        let temp = crate::test_support::tempdir().unwrap();
-        std::fs::create_dir(temp.path().join("source")).unwrap();
-        for n in 0..40 {
-            std::fs::write(temp.path().join("source").join(format!("f{n}")), b"x").unwrap();
-        }
-        let server = Server::start(fault);
-        let mut command = server.command_with_retries(temp.path(), retries);
-        command
-            .args(["--s3-endpoint", &server.address])
-            .args(["--performance-tuning", "s3-objects=1"]);
-        let output = match fault {
-            "unavailable-copy" => command.args([
-                "--from",
-                "s3://source",
-                "--srcs-in",
-                "data",
-                "--to",
-                "s3://bucket",
-                "--into",
-                "prefix",
-            ]),
-            "timeout-get" => command.args([
-                "--from",
-                "s3://bucket",
-                "--srcs-in",
-                "data",
-                "--into",
-                "copy",
-            ]),
-            _ => command.args([
-                "--srcs-in",
-                "source",
-                "--to",
-                "s3://bucket",
-                "--into",
-                "prefix",
-            ]),
-        }
-        .capture_output()
-        .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{fault}: {}",
-            output_text(&output)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("8 S3 requests in a row failed after all their retries"),
-            "{fault}: {}",
-            output_text(&output)
-        );
-        // One object at a time: the copy stops at the eighth failed request,
-        // give or take the next object already started.
-        let failing = server.probes.load(Ordering::Relaxed) as u32;
-        let per_request = retries + 1;
-        assert!(
-            (8 * per_request..=9 * per_request).contains(&failing),
-            "{fault} with {retries} retries: {failing} failing attempts"
-        );
+/// Upload PUTs and download GETs are retried by syq; the HEADs that start
+/// server-side copies by the SDK, including with SDK retries disabled. A
+/// service-side timeout counts like a 503. Either way, eight requests in a
+/// row that exhaust their retries without an answer stop the copy before the
+/// remaining objects are tried, and each request counts once however many
+/// attempts it made.
+fn assert_copy_stops_after_repeated_failures(fault: &'static str, retries: u32) {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("source")).unwrap();
+    for n in 0..40 {
+        std::fs::write(temp.path().join("source").join(format!("f{n}")), b"x").unwrap();
     }
+    let server = Server::start(fault);
+    let mut command = server.command_with_retries(temp.path(), retries);
+    command
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-objects=1"]);
+    let output = match fault {
+        "unavailable-copy" => command.args([
+            "--from",
+            "s3://source",
+            "--srcs-in",
+            "data",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "prefix",
+        ]),
+        "timeout-get" => command.args([
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "data",
+            "--into",
+            "copy",
+        ]),
+        _ => command.args([
+            "--srcs-in",
+            "source",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "prefix",
+        ]),
+    }
+    .capture_output()
+    .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{fault}: {}",
+        output_text(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("8 S3 requests in a row failed after all their retries"),
+        "{fault}: {}",
+        output_text(&output)
+    );
+    // One object at a time: the copy stops at the eighth failed request,
+    // give or take the next object already started.
+    let failing = server.probes.load(Ordering::Relaxed) as u32;
+    let per_request = retries + 1;
+    assert!(
+        (8 * per_request..=9 * per_request).contains(&failing),
+        "{fault} with {retries} retries: {failing} failing attempts"
+    );
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_unavailable_put() {
+    assert_copy_stops_after_repeated_failures("unavailable-put", 1);
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_unavailable_copy() {
+    assert_copy_stops_after_repeated_failures("unavailable-copy", 1);
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_unavailable_copy_no_retries() {
+    assert_copy_stops_after_repeated_failures("unavailable-copy", 0);
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_timeout_get() {
+    assert_copy_stops_after_repeated_failures("timeout-get", 1);
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_concurrent_objects() {
     // Objects still in flight when the copy stops share its one message.
     let temp = crate::test_support::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("source")).unwrap();
@@ -9020,6 +9102,8 @@ fn parallel_listing_failure_stops_copy_and_removal_before_mutation() {
         let mut process = server.command_for(temp.path(), command);
         process.args(["--s3-endpoint", &server.address]);
         if command == "cp" {
+            // A download to a new directory begins before everything is listed.
+            std::fs::create_dir(temp.path().join("out")).unwrap();
             process.args([
                 "--from",
                 "s3://bucket",
@@ -9254,103 +9338,127 @@ fn a_divided_listing_out_of_order_is_listed_again_whole() {
     }
 }
 
-#[test]
-fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency() {
-    // An ignored first directory makes a filtered copy probe with a
-    // delimiter (denied by one policy) and then list its other child
-    // (denied by the other).
-    for (command, ignore) in [("cp", false), ("cp", true), ("rm", false)] {
-        for fault in [
-            "parallel-prefix-policy",
-            "parallel-delimiter-policy",
-            "parallel-serial",
-        ] {
-            // S3 removal has no discovery-concurrency override. One request
-            // slot still lets a filtered copy probe past ignored directories.
-            if (command == "rm" || ignore) && fault == "parallel-serial" {
-                continue;
-            }
-            let temp = crate::test_support::tempdir().unwrap();
-            let server = Server::start(fault);
-            let template = server.command_for(temp.path(), command);
-            let mut process = Command::new(template.get_program());
-            process.current_dir(temp.path());
-            for (name, value) in template.get_envs() {
-                if let Some(value) = value {
-                    process.env(name, value);
-                } else {
-                    process.env_remove(name);
-                }
-            }
-            process.args(template.get_args().map(|arg| {
-                if fault == "parallel-serial" && arg == "s3-parts-per-object=3" {
-                    std::ffi::OsStr::new("s3-parts-per-object=1")
-                } else {
-                    arg
-                }
-            }));
-            process.args([
-                "--s3-endpoint",
-                &server.address,
-                "--dry-run",
-                "--results",
-                "results.ndjson",
-            ]);
-            if command == "cp" {
-                process.args([
-                    "--from",
-                    "s3://bucket",
-                    "--srcs-in",
-                    "tree",
-                    "--into",
-                    "out",
-                ]);
-                if ignore {
-                    process.args(["--ignore", "a/"]);
-                }
-            } else {
-                process.args(["--on", "s3://bucket", "--srcs-in", "tree"]);
-            }
-            let output = process.capture_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{command}/{fault}: {}",
-                output_text(&output)
-            );
-            let records: Vec<serde_json::Value> =
-                std::fs::read_to_string(temp.path().join("results.ndjson"))
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-            let key = if command == "cp" { "src" } else { "path" };
-            let kind = if command == "cp" {
-                "trace"
-            } else {
-                "removal_trace"
-            };
-            let actual: Vec<_> = records
-                .iter()
-                .filter(|record| record["type"] == kind)
-                .map(|record| record[key]["value"].as_str().unwrap())
-                .collect();
-            let expected: std::collections::BTreeSet<_> = (if ignore { 2000 } else { 0 }..4000)
-                .map(|i| format!("tree/{}/{i:04}", if i < 2000 { "a" } else { "b" }))
-                .collect();
-            assert_eq!(actual.len(), expected.len());
-            if ignore {
-                let terminal = records.last().unwrap();
-                assert_eq!(terminal["files_excluded"], 1, "{fault}: {terminal}");
-            }
-            assert_eq!(
-                actual
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<std::collections::BTreeSet<_>>(),
-                expected
-            );
+/// An ignored first directory makes a filtered copy probe with a
+/// delimiter (denied by one policy) and then list its other child
+/// (denied by the other). S3 removal has no discovery-concurrency override,
+/// and one request slot still lets a filtered copy probe past ignored
+/// directories.
+fn assert_parallel_listing_policy(command: &str, ignore: bool, fault: &'static str) {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start(fault);
+    let template = server.command_for(temp.path(), command);
+    let mut process = Command::new(template.get_program());
+    process.current_dir(temp.path());
+    for (name, value) in template.get_envs() {
+        if let Some(value) = value {
+            process.env(name, value);
+        } else {
+            process.env_remove(name);
         }
     }
+    process.args(template.get_args().map(|arg| {
+        if fault == "parallel-serial" && arg == "s3-parts-per-object=3" {
+            std::ffi::OsStr::new("s3-parts-per-object=1")
+        } else {
+            arg
+        }
+    }));
+    process.args([
+        "--s3-endpoint",
+        &server.address,
+        "--dry-run",
+        "--results",
+        "results.ndjson",
+    ]);
+    if command == "cp" {
+        process.args([
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "tree",
+            "--into",
+            "out",
+        ]);
+        if ignore {
+            process.args(["--ignore", "a/"]);
+        }
+    } else {
+        process.args(["--on", "s3://bucket", "--srcs-in", "tree"]);
+    }
+    let output = process.capture_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command}/{fault}: {}",
+        output_text(&output)
+    );
+    let records: Vec<serde_json::Value> =
+        std::fs::read_to_string(temp.path().join("results.ndjson"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    let key = if command == "cp" { "src" } else { "path" };
+    let kind = if command == "cp" {
+        "trace"
+    } else {
+        "removal_trace"
+    };
+    let actual: Vec<_> = records
+        .iter()
+        .filter(|record| record["type"] == kind)
+        .map(|record| record[key]["value"].as_str().unwrap())
+        .collect();
+    let expected: std::collections::BTreeSet<_> = (if ignore { 2000 } else { 0 }..4000)
+        .map(|i| format!("tree/{}/{i:04}", if i < 2000 { "a" } else { "b" }))
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    if ignore {
+        let terminal = records.last().unwrap();
+        assert_eq!(terminal["files_excluded"], 1, "{fault}: {terminal}");
+    }
+    assert_eq!(
+        actual
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_prefix() {
+    assert_parallel_listing_policy("cp", false, "parallel-prefix-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_delimiter() {
+    assert_parallel_listing_policy("cp", false, "parallel-delimiter-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_serial() {
+    assert_parallel_listing_policy("cp", false, "parallel-serial");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_ignore_prefix() {
+    assert_parallel_listing_policy("cp", true, "parallel-prefix-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_ignore_delimiter(
+) {
+    assert_parallel_listing_policy("cp", true, "parallel-delimiter-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_rm_prefix() {
+    assert_parallel_listing_policy("rm", false, "parallel-prefix-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_rm_delimiter() {
+    assert_parallel_listing_policy("rm", false, "parallel-delimiter-policy");
 }
 
 #[test]

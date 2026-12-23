@@ -24,7 +24,7 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 |---|---|---|
 | `workers` | Automatic | 1 through 65536 filesystem workers, fewer when there is less work |
 | `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB. Larger blocks can use more memory per worker |
-| `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges and 2 MiB for streaming | 512 bytes through 64 MiB |
+| `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges, 2 MiB for streaming, and 512 KiB for streaming over UDP | 512 bytes through 64 MiB |
 | `pipeline-depth` | Normally 4. Automatic for uploads, large comparisons and copies with limited memory | 1 through 64 outstanding range requests per endpoint per worker |
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |
@@ -82,12 +82,16 @@ Other metadata requests count only for individual objects in copies between
 buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
 the count, both to list the sources and to delete them. Each request in flight
 has an HTTP/1.1 connection of its own, also with services that offer HTTP/2.
-Idle connections don't count.
+Idle connections don't count. An upload to a distant service opens some while
+it looks at what is there already, up to 256 for small files, so that it can
+then send many at once.
 
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
-fast, some of them wait for a second. If such an upload is slow, try a lower
-limit, such as `--resource-limits s3-requests=512`.
+fast, some of them wait for a second. Files of up to about 14 KB on average
+start with fewer connections where that is enough, such as over a slow link. If
+an upload is slow, try a lower limit, such as
+`--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling

@@ -118,15 +118,17 @@ impl ReceiveBuffer {
             .map_or(self.taken, |range| range.1)
     }
 
-    /// Store `data`, which belongs at stream offset `offset`.
-    pub(super) fn write(&mut self, offset: u64, data: &[u8]) {
+    /// Store `data`, which belongs at stream offset `offset`. Returns how many
+    /// of its bytes are new.
+    pub(super) fn write(&mut self, offset: u64, data: &[u8]) -> u64 {
         let skip = self.taken.saturating_sub(offset).min(data.len() as u64);
         let (mut offset, mut data) = (offset + skip, &data[skip as usize..]);
         if data.is_empty() {
-            return;
+            return 0;
         }
-        if self.present.insert(offset, offset + data.len() as u64) == 0 {
-            return;
+        let new = self.present.insert(offset, offset + data.len() as u64);
+        if new == 0 {
+            return 0;
         }
         let first = self.taken / BLOCK as u64;
         while !data.is_empty() {
@@ -144,6 +146,7 @@ impl ReceiveBuffer {
             offset += take as u64;
             data = &data[take..];
         }
+        new
     }
 
     /// Use the storage of data that was read again.

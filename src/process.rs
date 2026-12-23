@@ -175,7 +175,7 @@ fn require_started_file(path: &std::path::Path) -> std::io::Result<()> {
 /// checks a helper's or an update's.
 #[cfg(target_os = "macos")]
 fn reports_this_build(path: &std::path::Path) -> bool {
-    file_build(path).is_ok_and(|build| build == env!("SYQ_BUILD_IDENTITY"))
+    file_build(path).is_ok_and(|build| build == crate::identity::build())
 }
 
 /// The file this process runs, read from the kernel once (`running_file`).

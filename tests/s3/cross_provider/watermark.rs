@@ -909,10 +909,7 @@ fn an_interrupted_copy_goes_on_with_its_keys_and_its_unfinished_upload() {
             .args(sized),
         runs.temp.path(),
         || {
-            runs.destination
-                .log()
-                .iter()
-                .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
+            resume::recorded_first_part(runs.temp.path(), &runs.source)
                 && runs.destination.object("backup", "tree/z").is_some()
         },
     );

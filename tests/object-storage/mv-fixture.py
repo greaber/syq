@@ -35,6 +35,12 @@ UPLOADS = {}
 # A key whose first download changes an object: (key, data), or None as data
 # to delete it.
 ON_GET = {}
+# A prefix whose second listing leaves out an object: its key. Of a move's
+# sources, the removal asks for the first and the third, and the copy for that.
+LEFT_OUT = {}
+LISTED = collections.Counter()
+# A key whose first upload calls a function.
+ON_PUT = {}
 # The keys of every deletion.
 DELETED = []
 # How often each key's metadata was asked for.
@@ -139,7 +145,10 @@ class Handler(fake_s3.Handler):
         delimiter = query.get('delimiter', [''])[0]
         after = query.get('start-after', [''])[0] or query.get('continuation-token', [''])[0]
         with LOCK:
-            keys = sorted(key for key in OBJECTS if key.startswith(prefix) and key > after)
+            LISTED[prefix] += 1
+            missing = LEFT_OUT.get(prefix) if LISTED[prefix] == 2 else None
+            keys = sorted(key for key in OBJECTS
+                          if key.startswith(prefix) and key > after and key != missing)
             PAGES['asked'] += 1
             unsaid = PAGES['unsaid'] in ('all', PAGES['asked'])
             size = PAGES['size']
@@ -183,6 +192,9 @@ class Handler(fake_s3.Handler):
             self.copy(key)
             return
         with LOCK:
+            uploaded = ON_PUT.pop(key, None)
+            if uploaded:
+                uploaded()
             if self.headers.get('If-None-Match') == '*' and key in OBJECTS:
                 self.reply(412, b'<Error><Code>PreconditionFailed</Code></Error>')
                 return
@@ -272,7 +284,7 @@ def connection(port):
     return ['--s3-endpoint', f'http://127.0.0.1:{port}', '--s3-region', 'us-east-1', '--s3-retries=1']
 
 
-def changed_during_comparison(s3):
+def stand_in_for_ssh():
     # The remote half runs the same executable without storage credentials.
     # The ssh command ends in the shell command for the server.
     ssh = Path(TEMP, 'ssh')
@@ -285,6 +297,10 @@ exec /bin/sh -c "$arg"
 """)
     ssh.chmod(0o700)
     ENV['PATH'] = TEMP + os.pathsep + ENV['PATH']
+
+
+def changed_during_comparison(s3):
+    stand_in_for_ssh()
     key = 'moving/source'
     target = Path(TEMP, 'target')
     for destination in ([], ['--to', 'server', '--syq-path', SYQ]):
@@ -311,6 +327,19 @@ def mv_case(s3):
     run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'moved/outgoing', '--into', 'back'])
     assert Path(TEMP, 'back', 'outgoing', 'sub', 'two').read_bytes() == b'second'
     assert not any(key.startswith('moved/outgoing/') for key in OBJECTS), OBJECTS.keys()
+    # Between a server and the bucket, where the copy runs on the server.
+    stand_in_for_ssh()
+    (tree / 'sub').mkdir(parents=True)
+    (tree / 'sub' / 'two').write_bytes(b'second')
+    server = ['--syq-path', SYQ]
+    run(['mv', '--from', 'server', *server, '--src-dir', 'outgoing', '--to', 's3://bucket', *s3,
+         '--into', 'there'])
+    assert not tree.exists()
+    assert OBJECTS['there/outgoing/sub/two'] == b'second'
+    run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'there/outgoing',
+         '--to', 'server', *server, '--into', 'here'])
+    assert Path(TEMP, 'here', 'outgoing', 'sub', 'two').read_bytes() == b'second'
+    assert not any(key.startswith('there/') for key in OBJECTS), OBJECTS.keys()
     # A key added under the sources once the copy is downloading stays: the
     # move lists its sources before the copy and removes only those.
     OBJECTS['growing/one'] = b'one'
@@ -320,8 +349,30 @@ def mv_case(s3):
     assert 'growing/one' not in OBJECTS, OBJECTS.keys()
     assert OBJECTS['growing/added'] == b'added', OBJECTS.keys()
     assert not Path(TEMP, 'grown', 'growing', 'added').exists()
-    assert b'kept 1 entry added to the sources during the copy' in result.stderr, result.stderr
+    assert b'kept 1 entry added, replaced or moved in the sources during the move' in result.stderr, result.stderr
     assert b'growing/added' in result.stderr, result.stderr
+    # An object that the listing of the copy leaves out is not copied, and stays.
+    # So does the marker of a prefix, although the copy also lists what that
+    # holds: that does not take the marker along.
+    OBJECTS.update({'away/one': b'one', 'away/other': b'other', 'away/sub/': b'', 'away/sub/two': b'two'})
+    sources = ['--from', 's3://bucket', *s3, '--src-dir', 'away', '--srcs-in', 'away/sub']
+    for left_out, home in ('away/other', 'home1'), ('away/sub/', 'home2'):
+        there = {key: data for key, data in OBJECTS.items() if key.startswith('away/')}
+        LISTED.clear()
+        LEFT_OUT['away/'] = left_out
+        result = run(['mv', *sources, '--into', home])
+        assert LISTED['away/'] == 3, LISTED
+        copied = {str(path.relative_to(TEMP)) for path in Path(TEMP, home).rglob('*') if path.is_file()}
+        expected = {f'{home}/{key}' for key in there if key not in (left_out, 'away/sub/')}
+        assert copied == expected | {f'{home}/two'}, copied
+        assert [key for key in OBJECTS if key.startswith('away/')] == [left_out], OBJECTS.keys()
+        assert left_out.encode() in result.stderr, result.stderr
+        OBJECTS.update(there)
+    LEFT_OUT.clear()
+    # A prefix that holds nothing but its marker keeps that.
+    OBJECTS['hollow/'] = b''
+    run(['mv', '--from', 's3://bucket', *s3, '--srcs-in', 'hollow', '--into', 'hollow'])
+    assert 'hollow/' in OBJECTS, OBJECTS.keys()
     # The removal looks a named key up again after the copy. What was created
     # beneath it since was not selected, and stays. One that someone else has
     # deleted is not deleted again.
@@ -391,6 +442,51 @@ def mv_case(s3):
              '--into', 'kept'])
         assert OBJECTS['kept/pair/x'] == contents, OBJECTS['kept/pair/x']
         assert not any(key.startswith('pair/') for key in OBJECTS), OBJECTS.keys()
+
+
+def away_during_upload(s3):
+    """Once the move has listed its sources, take a file away, and put another
+    link in the place of one that it follows. Both are back before they are
+    removed, but the upload has seen neither. Only a debug build waits for this."""
+    away, aside = Path(TEMP, 'away'), Path(TEMP, 'aside')
+    for directory in away, aside:
+        directory.mkdir()
+    for name in 'one', 'other', 'target', 'another':
+        (away / name).write_bytes(name.encode())
+    Path(TEMP, 'link').symlink_to('away/target')
+    Path(TEMP, 'followed').symlink_to('away/target')
+    listed, go_on = Path(TEMP, 'listed'), Path(TEMP, 'go-on')
+    ENV.update(SYQ_TEST_HOLD_MOVE_REMOVAL='listing', SYQ_TEST_MOVE_REMOVAL_READY_FILE=str(listed),
+               SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE=str(go_on))
+
+    def leave():
+        for _ in range(3000):
+            if listed.exists():
+                break
+            time.sleep(0.01)
+        (away / 'other').rename(aside / 'other')
+        Path(TEMP, 'link').rename(aside / 'link')
+        Path(TEMP, 'link').symlink_to('away/another')
+        go_on.touch()
+
+    def come_back():
+        (aside / 'other').rename(away / 'other')
+        (aside / 'link').rename(Path(TEMP, 'link'))
+
+    ON_PUT['moved/away/one'] = come_back
+    leaving = threading.Thread(target=leave, daemon=True)
+    leaving.start()
+    result = run(['mv', '--follow-src', '--src-non-dirs', 'link', 'followed', '--src-dir', 'away',
+                  '--to', 's3://bucket', *s3, '--into', 'moved'])
+    leaving.join()
+    moved = {key: data for key, data in OBJECTS.items() if not key.endswith('/')}
+    assert moved == {'moved/away/one': b'one', 'moved/away/target': b'target', 'moved/away/another': b'another',
+                     'moved/link': b'another', 'moved/followed': b'target'}, moved
+    assert os.listdir(away) == ['other'] and (away / 'other').read_bytes() == b'other'
+    assert os.readlink(Path(TEMP, 'link')) == 'away/target'
+    assert not Path(TEMP, 'followed').is_symlink()
+    for name in 'away/other', 'link':
+        assert name.encode() in result.stderr, result.stderr
 
 
 def undecided(s3):
@@ -493,5 +589,6 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=os.devnull,
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
-    {'mv': mv_case, 'changed': changed_during_comparison, 'undecided': undecided}[CASE](connection(server.server_port))
+    {'mv': mv_case, 'away': away_during_upload, 'changed': changed_during_comparison,
+     'undecided': undecided}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

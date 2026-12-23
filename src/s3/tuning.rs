@@ -27,6 +27,9 @@
 //! - The limit no longer grows once the last long requests will soon have a slot
 //!   anyway. They end sooner on connections that are up to speed than on new
 //!   ones.
+//! - Uploads and checks of tiny files at a distant service have as many requests in
+//!   flight as can be sent while a usual one waits for its answer (`opening`), instead
+//!   of all this.
 //!
 //! A refused request gives its slot up and waits in line for another, rather
 //! than sleep through a backoff of its own in it. The backoffs of requests
@@ -58,8 +61,10 @@
 use super::{Options, Route};
 use apart::Apart;
 use early::Early;
+use opening::Opening;
 pub(super) use overdue::Attempt;
 use overdue::Overdue;
+pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use std::{
     collections::VecDeque,
@@ -77,7 +82,9 @@ use tokio::{
 
 mod apart;
 mod early;
+mod opening;
 mod overdue;
+mod peers;
 mod pressure;
 
 /// Requests in flight when a batch starts, unless planning chooses another
@@ -128,7 +135,10 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
-const FAR_SMALL_REQUESTS: usize = 256;
+pub(super) const FAR_SMALL_REQUESTS: usize = 256;
+/// With fewer retries, the limit does not go back soon after an outage. It may
+/// have been a quota that was used up, and then many requests are refused again.
+const ENOUGH_RETRIES: u32 = 4;
 /// The requests in flight when lookups or downloads of small objects start,
 /// and whether they grow from there gradually.
 pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
@@ -231,6 +241,8 @@ pub(super) struct Tuning {
     tigris: bool,
     upload: bool,
     pub requests: Arc<Budget>,
+    /// The requests that complete the multipart uploads of files. They take no slots.
+    pub completions: Peers,
     pub reads: crate::s3::read_recovery::Recovery,
     retained_upload_files: std::sync::OnceLock<UploadFiles>,
     pub upload_buffer_bytes: u64,
@@ -291,6 +303,7 @@ impl Tuning {
             // same starts for all providers.
             tigris: !options.route.is_server_copy() && options.is_tigris(),
             requests,
+            completions: Peers::new(options.retries),
             object_parts: AtomicUsize::new(OBJECT_PARTS),
             upload_part: AtomicU64::new(UPLOAD_PART),
             download_part: AtomicU64::new(DOWNLOAD_PART),
@@ -362,6 +375,28 @@ impl Tuning {
     /// rather than doubling when `gradual`.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
+    }
+    /// Open connections for so many requests, which will be sent at once when the
+    /// first ones are answered.
+    pub fn expect(&self, requests: usize) {
+        let requests = requests.min(self.request_capacity());
+        self.control.ahead.expect(requests);
+    }
+    /// Start a batch of `files` tiny uploads of `size` bytes on average, whose memory
+    /// and descriptors allow `ceiling` requests in flight at once. Returns whether
+    /// the connections that were opened ahead tell how many of these pay.
+    pub fn open(&self, files: usize, size: u64, ceiling: usize) -> bool {
+        let ahead = self.control.ahead.clone();
+        let Some(round) = ahead.tells() else {
+            return false;
+        };
+        let opening = Opening::new(files, size, round);
+        self.requests.open(opening, ceiling, move || ahead.cost());
+        true
+    }
+    #[cfg(test)]
+    pub fn ahead(&self) -> &Arc<super::client::Ahead> {
+        &self.control.ahead
     }
     /// Plan a batch from the usual parts, whatever the last one used.
     pub fn usual_parts(&self) {
@@ -435,6 +470,8 @@ impl Tuning {
 /// endpoint's wide start.
 #[derive(Debug)]
 pub(super) struct ControlSamples {
+    /// Connections for the requests that planning expects.
+    pub ahead: Arc<super::client::Ahead>,
     first: AtomicU64,
     warm: AtomicU64,
     /// The latest `Date` of a response: the service's clock, in seconds since
@@ -444,6 +481,7 @@ pub(super) struct ControlSamples {
 impl Default for ControlSamples {
     fn default() -> Self {
         Self {
+            ahead: Arc::default(),
             first: AtomicU64::new(u64::MAX),
             warm: AtomicU64::new(u64::MAX),
             clock: AtomicI64::new(i64::MIN),
@@ -724,6 +762,8 @@ struct Control {
     ceiling: Option<usize>,
     policy: Policy,
     window: Window,
+    /// Sets the limit for a batch of tiny files, until a request is refused.
+    opening: Option<Opening>,
 }
 impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
@@ -732,6 +772,7 @@ impl Control {
             ceiling,
             policy: Policy::default(),
             window: Window::new(now),
+            opening: None,
         }
     }
 }
@@ -814,6 +855,9 @@ impl State {
         let Some(control) = &mut self.control else {
             return;
         };
+        if control.opening.is_some() {
+            return;
+        }
         let window = &mut control.window;
         // A request that finished as the window started belongs before it.
         let Some(start) = window.start.filter(|start| *start != now) else {
@@ -1010,6 +1054,8 @@ pub(super) struct Budget {
     changed: Notify,
     /// The limit for objects in progress to follow (see `room`).
     room: watch::Sender<usize>,
+    /// The most objects in progress since `fit`, or 0 before.
+    objects: AtomicUsize,
     /// Wakes `keep_time` when a pause ends before it means to look.
     earlier: Arc<Notify>,
     /// How often a request is sent again at most.
@@ -1093,16 +1139,18 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
 }
 
 /// Wait `delay` before the SDK sends the current request again. One the
-/// service refused gives its slot up and waits for its turn.
+/// service refused gives its slot up and waits for its turn, or for its `Peers`.
 pub(super) fn back_off(delay: Duration) -> impl Future<Output = ()> + Send + Sync {
     let turn = CURRENT.try_with(Arc::clone).ok();
     let refused = turn.as_ref().is_some_and(|turn| turn.refused());
     // The SDK also sleeps for its timeouts, during an attempt. Nothing is
     // owed any more then.
     let owed = turn.as_ref().filter(|_| !refused).map(|turn| turn.owed());
+    let peers = Peers::back_off(delay);
     async move {
-        match turn {
-            Some(turn) if refused => turn.back_off(delay).await,
+        match (turn, peers) {
+            (Some(turn), _) if refused => turn.back_off(delay).await,
+            (None, Some(peers)) => peers.await,
             _ => tokio::time::sleep(delay + owed.unwrap_or_default()).await,
         }
     }
@@ -1288,6 +1336,7 @@ impl Budget {
             }),
             changed: Notify::new(),
             room: watch::Sender::new(limit),
+            objects: AtomicUsize::new(0),
             earlier: Default::default(),
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
@@ -1327,6 +1376,10 @@ impl Budget {
     /// say little about this one's, nor do earlier refusals, which the
     /// requests that drew them have answered.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
+        self.start(initial, ceiling, |control| control.policy.settled = gradual);
+    }
+    fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
+        self.objects.store(0, Relaxed);
         let mut state = self.state.lock().unwrap();
         let Some(control) = &mut state.control else {
             return;
@@ -1334,7 +1387,7 @@ impl Budget {
         let max = ceiling.min(control.ceiling.unwrap_or(usize::MAX)).max(1);
         let now = Instant::now();
         *control = Control::new(max, control.ceiling, now);
-        control.policy.settled = gradual;
+        with(control);
         state.pressure = None;
         state.apart.restart(max, now);
         state.early.restart();
@@ -1342,6 +1395,34 @@ impl Budget {
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
+    }
+    /// Go on with the batch under another `ceiling`, and with up to `objects` in
+    /// progress: it turned out to hold others than it began with.
+    pub fn fit(&self, ceiling: usize, objects: usize) {
+        if objects.max(1) != self.objects.swap(objects.max(1), Relaxed) {
+            // Admission looks again, also where the limit stays.
+            self.room.send_modify(|_| {});
+        }
+        let mut state = self.state.lock().unwrap();
+        let (now, before) = (Instant::now(), state.limit);
+        let Some(control) = &mut state.control else {
+            return;
+        };
+        let max = ceiling.min(control.ceiling.unwrap_or(usize::MAX)).max(1);
+        if max == std::mem::replace(&mut control.max, max) {
+            return;
+        }
+        if let Some(pressure) = &mut state.pressure {
+            let change = pressure.lower(max, now);
+            state.apply(change, now);
+        } else if before > max {
+            state.changed(max, now);
+        }
+        self.publish(&mut state, before, now);
+    }
+    /// The most objects in progress, if that has changed since the batch began.
+    pub fn objects(&self) -> Option<usize> {
+        Some(self.objects.load(Relaxed)).filter(|objects| *objects > 0)
     }
     /// Start with as many requests as lookups of single objects do on an
     /// endpoint that is `far` away or not. A lookup holds a connection and no
@@ -1468,12 +1549,14 @@ impl Budget {
         };
         control.policy.refused();
         control.window.start = None;
+        control.opening = None;
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
         let in_flight = state.active;
+        let soon = self.retries >= ENOUGH_RETRIES;
         state
             .pressure
-            .get_or_insert_with(|| Pressure::new(before, in_flight, now));
+            .get_or_insert_with(|| Pressure::new(before, in_flight, soon, now));
         place.retries = place.retries.saturating_sub(1);
         place.until = now + wait;
         place.status = Status::Refused {
@@ -1595,8 +1678,11 @@ impl Budget {
 // this is not a total process-memory bound. Upload buffers have a separate budget.
 fn small_capacity(soft: u64, open: usize, largest: u64) -> usize {
     let descriptors = soft.saturating_sub(open as u64).saturating_sub(64) / 4;
-    let payloads = UPLOAD_BUFFER_BYTES / largest.max(1);
-    descriptors.min(payloads).min(4096) as usize
+    small_object_room(largest).min(descriptors as usize)
+}
+/// How many objects of up to `largest` bytes can be in memory at once.
+pub(super) fn small_object_room(largest: u64) -> usize {
+    (UPLOAD_BUFFER_BYTES / largest.max(1)).min(4096) as usize
 }
 pub(super) fn small_object_capacity(largest: u64) -> anyhow::Result<usize> {
     small_object_capacity_reserving(largest, 0)

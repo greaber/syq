@@ -89,13 +89,19 @@ it. With `--follow-src`, syq copies what the link names and then removes the
 link, leaving the file or directory it names where it was.
 
 A renamed directory takes along whatever it holds at that moment. In the
-sources that syq copies, files and directories added while the copy runs, or
-replaced on a filesystem with a different file type or inode, stay where they are, and
-so does every directory that holds one; syq lists them when it finishes. The
-copy may or may not have taken them. A file changed in place during the copy,
-a same-kind filesystem replacement that reuses the same inode, or an S3
-object overwritten at the same key is still removed, so don't change files
-while a move runs.
+sources that syq copies, files and directories stay where they are if they are
+added while the move runs or replaced on a filesystem with a different file type
+or inode. They also stay if they were away, or another file was in their place,
+when syq copied the sources. So does every directory that holds one. When it
+finishes, syq says how many of them it came across and names the first 20. The
+copy may or may not have taken them. A file changed in place during the copy, a
+same-kind filesystem replacement that reuses the same inode, one that takes a
+file's place in the instant before it is removed, or an S3 object overwritten at
+the same key is still removed. So is a file, a symlink, or what a directory
+holds, if something else takes its place just for the moment in which syq reads
+it. On filesystems such as SSHFS, which don't tell files apart by inode, the
+same goes for a file that another one of its size and time stands in for. Don't
+change files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.

@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) use transport::http_client;
+use transport::http_client_for;
+pub(super) use transport::{Ahead, Cost};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -227,7 +229,12 @@ impl Intercept for ObserveOutage {
             Some(429 | 503) => response.and_then(super::retry::server_delay),
             _ => None,
         };
-        super::tuning::attempted(status, wait.unwrap_or_default());
+        let wait = wait.unwrap_or_default();
+        super::tuning::attempted(status, wait);
+        // An answer that begins with 200 can end with an error.
+        let accepted = context.output_or_error().is_some_and(|r| r.is_ok());
+        let refused = matches!(status, Some(429 | 503)).then_some(wait);
+        super::tuning::Peers::attempted(accepted, refused);
         Ok(())
     }
     fn read_after_execution(
@@ -758,6 +765,15 @@ pub(super) type DiscoveredRegion = std::sync::Arc<std::sync::OnceLock<String>>;
 
 type Connection = (Client, Option<String>, Option<DiscoveredRegion>);
 
+/// True when the resolved S3 endpoint uses plain HTTP. Unlike
+/// `checksum::plain_http`, this inspects the real scheme regardless of test
+/// overrides so plain-HTTP endpoints never pay to load system TLS roots.
+fn is_plain_http_endpoint(endpoint: Option<&str>) -> bool {
+    endpoint
+        .and_then(|url| url::Url::parse(url).ok())
+        .is_some_and(|url| url.scheme() == "http")
+}
+
 async fn connect_with(
     options: &mut Options,
     shared: aws_types::SdkConfig,
@@ -767,8 +783,41 @@ async fn connect_with(
     outage: Option<std::sync::Arc<super::outage::Outage>>,
     fixed_region: bool,
 ) -> Result<Connection> {
+    // Let the SDK resolve configured endpoints so its environment and profile
+    // ignore settings apply. Record the endpoint actually used for recovery.
+    let endpoint = options
+        .endpoint
+        .clone()
+        .or_else(|| {
+            shared.service_config().and_then(|service| {
+                service.load_config(
+                    aws_types::service_config::ServiceConfigKey::builder()
+                        .service_id("S3")
+                        .env("AWS_ENDPOINT_URL")
+                        .profile("endpoint_url")
+                        .build()
+                        .expect("all service configuration key fields are set"),
+                )
+            })
+        })
+        .or_else(|| shared.endpoint_url().map(str::to_owned));
+    options.endpoint = endpoint.clone();
+    if let Some(endpoint) = &endpoint {
+        super::validate_endpoint(endpoint)?;
+    }
+
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
-    let transport = transport::http_client_for(options.short_of_memory);
+    // Pre-warm system TLS roots before the first request on HTTPS endpoints so
+    // root loading neither blocks a Tokio worker nor inflates ControlLatency,
+    // while plain-HTTP endpoints avoid loading system roots altogether.
+    let tls = match is_plain_http_endpoint(endpoint.as_deref()) {
+        true => None,
+        false => {
+            let tls = tokio::task::spawn_blocking(crate::tls::client_config);
+            Some(tls.await.context("load system TLS roots")?)
+        }
+    };
+    let transport = http_client_for(control.ahead.clone(), tls, options.short_of_memory);
     let transport = super::cancel::client(transport, uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
@@ -799,28 +848,7 @@ async fn connect_with(
     if let Some(outage) = outage {
         config = config.interceptor(ObserveOutage(outage));
     }
-
-    // Let the SDK resolve configured endpoints so its environment and profile
-    // ignore settings apply. Record the endpoint actually used for recovery.
-    let endpoint = options
-        .endpoint
-        .clone()
-        .or_else(|| {
-            shared.service_config().and_then(|service| {
-                service.load_config(
-                    aws_types::service_config::ServiceConfigKey::builder()
-                        .service_id("S3")
-                        .env("AWS_ENDPOINT_URL")
-                        .profile("endpoint_url")
-                        .build()
-                        .expect("all service configuration key fields are set"),
-                )
-            })
-        })
-        .or_else(|| shared.endpoint_url().map(str::to_owned));
-    options.endpoint = endpoint.clone();
     if let Some(endpoint) = endpoint {
-        super::validate_endpoint(&endpoint)?;
         config = config.endpoint_url(endpoint).force_path_style(true);
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)
@@ -1522,16 +1550,23 @@ impl ListingObjects {
             Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
-    /// Where these objects are, once sorted.
-    fn places(&self, store: &impl Store, prefix: &str) -> Option<Expected> {
+    /// Where these objects are, once sorted, and those with the keys `taken`.
+    fn places(&self, taken: &[String], store: &impl Store, prefix: &str) -> Option<Expected> {
         let count = match self {
             Self::Plain(objects) => objects.len(),
             Self::Timed(objects) => objects.len(),
         };
-        Expected::new(store, prefix, count, |at| match self {
-            Self::Plain(objects) => &objects[at].0,
-            Self::Timed(objects) => &objects[at].0,
-        })
+        let key = |at: usize| match self {
+            Self::Plain(objects) => objects[at].0.as_str(),
+            Self::Timed(objects) => objects[at].0.as_str(),
+        };
+        if taken.is_empty() {
+            return Expected::new(store, prefix, count, key);
+        }
+        let taken = taken.iter().map(String::as_str);
+        let mut keys: Vec<_> = (0..count).map(key).chain(taken).collect();
+        keys.sort_unstable();
+        Expected::new(store, prefix, keys.len(), |at| keys[at])
     }
 }
 impl Listing {
@@ -1628,6 +1663,79 @@ pub(super) struct ListOptions<'a> {
     /// last page has to show that it is the last beyond doubt
     /// ([`super::listing::engine::Page::ensure_decided`]).
     pub decided: bool,
+    /// Given each object as its page arrives, if more pages follow the first.
+    /// The listing then returns only the others.
+    ///
+    /// A directory's marker comes before anything in the directory. So this gets
+    /// nothing from a store whose listings are divided otherwise than by
+    /// directory. Once a page is out of order, it only gets more markers.
+    pub each: Option<&'a mut Each<'a>>,
+    /// The request limit that all pages but the first count against, as copies
+    /// can run beside them.
+    pub beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+}
+/// What takes the objects of a listing as they arrive.
+pub(super) type Each<'a> = dyn FnMut(&super::listing::engine::Entry) -> Result<()> + Send + 'a;
+
+/// What a listing gives to `each`, and the keys that it has given.
+struct Given<'a, 'b> {
+    each: Option<&'a mut Each<'b>>,
+    /// Whether it has got anything, and whether it has failed.
+    any: bool,
+    failed: bool,
+    /// Whether the listing has kept anything back since it started.
+    kept: bool,
+    keys: Vec<String>,
+    /// Those from before the listing started over, sorted. It shows them again.
+    before: Vec<String>,
+    /// How many are directly under the prefix, and whether `keys` leaves any out.
+    direct: usize,
+    forgotten: bool,
+}
+impl Given<'_, '_> {
+    /// Give `entry` to `each` if the listing `offers` it, or return it. What was
+    /// returned can include the marker of a directory. So from then on this only
+    /// gives other markers, which the copies that have begun need at once.
+    fn offer(
+        &mut self,
+        entry: super::listing::engine::Entry,
+        prefix: &str,
+        offers: bool,
+    ) -> Result<Option<super::listing::engine::Entry>> {
+        if self.before.binary_search(&entry.key).is_ok() {
+            return Ok(None);
+        }
+        let offers =
+            (offers && !self.kept) || (self.any && is_directory_marker(&entry.key, entry.size));
+        let Some(each) = self.each.as_mut().filter(|_| offers) else {
+            self.kept = true;
+            return Ok(Some(entry));
+        };
+        self.failed = true;
+        each(&entry)?;
+        (self.any, self.failed) = (true, false);
+        // A prefix with more objects directly in it than a page shows is not
+        // listed by directory, now or later. So it will not start over, and
+        // where these are is of no use.
+        self.direct += usize::from(!entry.key[prefix.len()..].contains('/'));
+        self.forgotten |= self.direct > super::listing::engine::split::PAGE;
+        if self.forgotten {
+            self.keys = Vec::new();
+        } else {
+            self.keys.push(entry.key);
+        }
+        Ok(None)
+    }
+    fn start_over(&mut self) {
+        self.kept = false;
+        self.before.append(&mut self.keys);
+        self.before.sort_unstable();
+    }
+    /// All keys that were given.
+    fn all(&mut self) -> &[String] {
+        self.keys.append(&mut self.before);
+        &self.keys
+    }
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1658,6 +1766,8 @@ pub(super) async fn list_limited(
         again,
         beside,
         decided,
+        each,
+        beside_copies,
     } = options;
     use super::listing::{
         self,
@@ -1685,7 +1795,45 @@ pub(super) async fn list_limited(
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+        beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         decided: bool,
+        /// Whether a page has shown that more follow, and whether one was out of
+        /// order. For that, the last key of each listing that goes on, if anything
+        /// takes its objects as they arrive.
+        goes_on: AtomicBool,
+        disordered: AtomicBool,
+        last: Option<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+        /// Whether copies can have begun.
+        began: AtomicBool,
+    }
+    impl Checked<'_> {
+        /// Note a page of everything under `prefix`, and whether it is the first.
+        fn note(&self, page: &Page, prefix: &str, first: bool) {
+            let Some(last) = &self.last else { return };
+            let mut last = last.lock().unwrap();
+            let before = last.remove(prefix).filter(|_| !first);
+            let follows =
+                |entry: &engine::Entry| before.as_ref().is_none_or(|key| *key < entry.key);
+            if !page.entries.is_sorted_by(|a, b| a.key < b.key)
+                || !page.entries.first().is_none_or(follows)
+            {
+                self.disordered.store(true, Relaxed);
+            }
+            if page.next.is_some() {
+                self.goes_on.store(true, Relaxed);
+                if let Some(key) = page
+                    .entries
+                    .last()
+                    .map(|entry| entry.key.clone())
+                    .or(before)
+                {
+                    last.insert(prefix.to_owned(), key);
+                }
+            }
+        }
+        fn offers(&self) -> bool {
+            self.goes_on.load(Relaxed) && !self.disordered.load(Relaxed)
+        }
     }
     impl Store for Checked<'_> {
         fn ordered(&self) -> bool {
@@ -1706,8 +1854,10 @@ pub(super) async fn list_limited(
         ) -> Result<Page> {
             // The engine still validates, filters and orders the page.
             // A retry or fallback starts a new listing.
-            if prefix == self.root && !delimiter && token.is_none() && start_after.is_none() {
+            let first = !delimiter && token.is_none();
+            if prefix == self.root && first && start_after.is_none() {
                 if let Some(page) = self.first.lock().unwrap().take() {
+                    self.note(&page, prefix, true);
                     return Ok(page);
                 }
             }
@@ -1716,7 +1866,15 @@ pub(super) async fn list_limited(
                 None => None,
             };
             let page = self.inner.page(prefix, delimiter, token, start_after);
-            let page = match self.requests {
+            let began = self.began.load(Relaxed);
+            let page = async {
+                match began {
+                    true => transport::apart(page).await,
+                    false => page.await,
+                }
+            };
+            let alone = prefix == self.root && first && !began;
+            let page = match self.requests.or(self.beside_copies.filter(|_| !alone)) {
                 Some(requests) => requests.acquire().await.run(page).await,
                 None => page.await,
             };
@@ -1729,6 +1887,9 @@ pub(super) async fn list_limited(
                 if self.decided && !delimiter {
                     page.ensure_decided()?;
                 }
+                if !delimiter {
+                    self.note(&page, prefix, first);
+                }
                 Ok(page)
             })
         }
@@ -1737,18 +1898,37 @@ pub(super) async fn list_limited(
     // all there is has no use for this.
     let goes_on = first.as_ref().is_none_or(|page| page.next.is_some());
     let mut places = seen.filter(|_| matcher.is_none() && goes_on);
+    let inner = listing::S3 {
+        client: client.clone(),
+        bucket: bucket.into(),
+        divides: listing::lists_in_byte_order(endpoint, bucket),
+    };
+    // A listing in parts, and any of a directory bucket, can reach what is in a
+    // directory before its marker.
+    let each = each.filter(|_| !inner.divides && !inner.slash_only());
     let store = Checked {
-        inner: listing::S3 {
-            client: client.clone(),
-            bucket: bucket.into(),
-            divides: listing::lists_in_byte_order(endpoint, bucket),
-        },
+        inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
         slots,
         requests,
+        beside_copies,
         decided,
+        goes_on: AtomicBool::new(false),
+        disordered: AtomicBool::new(false),
+        last: each.is_some().then(Default::default),
+        began: AtomicBool::new(false),
+    };
+    let mut given = Given {
+        each,
+        any: false,
+        failed: false,
+        kept: false,
+        keys: Vec::new(),
+        before: Vec::new(),
+        direct: 0,
+        forgotten: false,
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -1785,10 +1965,15 @@ pub(super) async fn list_limited(
         let mut objects = ListingObjects::new(retain_times);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
+                // This takes several pages.
+                store.goes_on.store(true, Relaxed);
                 if let Some(seen) = seen {
                     seen.listed(&entry);
                 }
-                objects.push(entry.key, entry.size, entry.last_modified);
+                if let Some(entry) = given.offer(entry, prefix, store.offers())? {
+                    objects.push(entry.key, entry.size, entry.last_modified);
+                }
+                store.began.store(given.any, Relaxed);
                 Ok(())
             };
             let noted = plan.is_some();
@@ -1812,14 +1997,16 @@ pub(super) async fn list_limited(
                 Ok(None) => {
                     objects.sort();
                     if let Some(seen) = places {
-                        seen.found(prefix, objects.places(&store, prefix));
+                        seen.found(prefix, objects.places(given.all(), &store, prefix));
                     }
                     return Ok(Listing {
-                        found: !objects.is_empty(),
+                        found: !objects.is_empty() || given.any,
                         objects,
                         excluded: 0,
                     });
                 }
+                // An object that cannot be copied cannot be in any other listing.
+                Err(error) if given.failed => return Err(error),
                 // Without a note, this was only one of two ways to list.
                 Err(error) if noted && unanswered(&error) => return Err(error),
                 // The ordinary listing can still find out what is there. A
@@ -1837,6 +2024,7 @@ pub(super) async fn list_limited(
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
+        given.start_over();
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
@@ -1857,7 +2045,10 @@ pub(super) async fn list_limited(
                         if let Some(seen) = seen {
                             seen.listed(&entry);
                         }
-                        objects.push(entry.key, entry.size, entry.last_modified);
+                        if let Some(entry) = given.offer(entry, prefix, store.offers())? {
+                            objects.push(entry.key, entry.size, entry.last_modified);
+                        }
+                        store.began.store(given.any, Relaxed);
                     }
                 }
                 Ok(())
@@ -1875,13 +2066,15 @@ pub(super) async fn list_limited(
                 // which concurrent subtrees complete.
                 objects.sort();
                 if let Some(seen) = places {
-                    let places = objects.places(&store, prefix);
+                    let places = (!given.forgotten)
+                        .then(|| objects.places(given.all(), &store, prefix))
+                        .flatten();
                     // Where a policy refuses such requests, they are no use.
                     let refused = store.discovery_denied.load(Relaxed);
                     seen.found(prefix, places.filter(|_| !refused));
                 }
                 return Ok(Listing {
-                    found: !objects.is_empty() || excluded > 0,
+                    found: !objects.is_empty() || given.any || excluded > 0,
                     objects,
                     excluded,
                 });
@@ -1889,7 +2082,12 @@ pub(super) async fn list_limited(
             // Exact-prefix IAM policies can permit the original LIST while
             // denying discovery or child prefixes. No caller has consumed the
             // plan yet.
-            Err(error) if !fallback && store.discovery_denied.load(Relaxed) && denied(&error) => {
+            Err(error)
+                if !fallback
+                    && !given.forgotten
+                    && store.discovery_denied.load(Relaxed)
+                    && denied(&error) =>
+            {
                 fallback = true;
                 forget();
             }
@@ -2413,6 +2611,67 @@ mod tests {
         );
     }
 
+    /// Whoever gets a file early has got every marker that was listed by then. So
+    /// nothing overtakes what a listing has kept back, unless it is a marker that
+    /// can be of use.
+    #[test]
+    fn a_listing_gives_no_object_before_a_marker_that_it_has_shown() {
+        use super::{super::listing::engine::Entry, Given};
+        let mut got = Vec::new();
+        let mut each = |entry: &Entry| {
+            got.push(entry.key.clone());
+            anyhow::ensure!(entry.key != "bad", "refused");
+            Ok(())
+        };
+        let mut given = Given {
+            each: Some(&mut each),
+            any: false,
+            failed: false,
+            kept: false,
+            keys: Vec::new(),
+            before: Vec::new(),
+            direct: 0,
+            forgotten: false,
+        };
+        let offer = |given: &mut Given, key: &str, offers| {
+            let entry = Entry {
+                key: key.into(),
+                size: 0,
+                last_modified: None,
+                etag: None,
+                storage_class: None,
+            };
+            given.offer(entry, "", offers).map(|left| left.is_none())
+        };
+        for (key, offers, taken) in [
+            ("p/", false, false),
+            ("p/a", true, false),
+            ("q/", true, false),
+        ] {
+            assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
+        }
+        given.start_over();
+        for (key, offers, taken) in [
+            ("p/", true, true),
+            ("p/a", true, true),
+            ("p/b", false, false),
+            ("p/c", true, false),
+            ("q/", false, true),
+            ("q/a", true, false),
+        ] {
+            assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
+        }
+        // It shows the same again, and the rest.
+        given.start_over();
+        for (key, taken) in [("p/", true), ("p/a", true), ("p/b", true), ("q/", true)] {
+            assert_eq!(offer(&mut given, key, true).unwrap(), taken, "{key}");
+        }
+        assert!(!given.failed);
+        assert!(offer(&mut given, "bad", true).is_err());
+        assert!(given.failed);
+        assert_eq!(got, ["p/", "p/a", "q/", "p/b", "bad"]);
+    }
+
     #[test]
     fn marker_keys_hold_only_directories() {
         let values = HashMap::from([
@@ -2555,6 +2814,98 @@ mod tests {
         assert!(looks_up_region(None, None));
         assert!(!looks_up_region(Some("eu-central-1"), None));
         assert!(!looks_up_region(None, Some("https://storage.example")));
+    }
+
+    #[test]
+    fn plain_http_endpoint_detection_matches_actual_scheme() {
+        assert!(is_plain_http_endpoint(Some("http://127.0.0.1:9000")));
+        assert!(is_plain_http_endpoint(Some("HTTP://storage.example:8080")));
+        assert!(!is_plain_http_endpoint(Some("https://storage.example")));
+        assert!(!is_plain_http_endpoint(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_with_prewarms_tls_for_https_and_skips_it_for_plain_http() {
+        use crate::process::CommandExt as _;
+        const CHILD: &str = "SYQ_TEST_S3_CONNECT_TLS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(!crate::tls::roots_loaded());
+            let shared = aws_types::SdkConfig::builder()
+                .behavior_version(aws_config::BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .build();
+            let mut plain = Options::for_bucket(
+                "bucket".into(),
+                crate::s3::prefix::Service {
+                    prefix: "s3".into(),
+                    endpoint: Some("http://127.0.0.1:1".into()),
+                    region: Some("us-east-1".into()),
+                    ..Default::default()
+                },
+            );
+            connect_with(
+                &mut plain,
+                shared.clone(),
+                std::sync::Arc::default(),
+                std::sync::Arc::default(),
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !crate::tls::roots_loaded(),
+                "plain HTTP endpoint must not load TLS roots even with SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS"
+            );
+
+            let mut https = Options::for_bucket(
+                "bucket".into(),
+                crate::s3::prefix::Service {
+                    prefix: "s3".into(),
+                    endpoint: Some("https://127.0.0.1:1".into()),
+                    region: Some("us-east-1".into()),
+                    ..Default::default()
+                },
+            );
+            connect_with(
+                &mut https,
+                shared,
+                std::sync::Arc::default(),
+                std::sync::Arc::default(),
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(
+                crate::tls::roots_loaded(),
+                "HTTPS endpoint must pre-warm TLS roots before the first request"
+            );
+            return;
+        }
+        let temp = crate::test_support::tempdir().unwrap();
+        let empty = temp.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "s3::client::tests::connect_with_prewarms_tls_for_https_and_skips_it_for_plain_http",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS", "1")
+            .env("SSL_CERT_FILE", &empty)
+            .env_remove("SSL_CERT_DIR")
+            .capture_output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]

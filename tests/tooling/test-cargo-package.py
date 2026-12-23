@@ -138,9 +138,12 @@ def main():
         identity_target = Path(target_dir, "package-identity")
         # Resolve the checkout's intermediate directory before entering the temporary
         # package: a workspace-path template would otherwise create a cold cache each time.
+        # This build only checks `--build-identity` (and, in CI, manifest
+        # canonicalization in test-release-tools.py), not transfer throughput.
         build_env = {**os.environ, "CARGO_TARGET_DIR": str(identity_target),
                      "CARGO_BUILD_BUILD_DIR": str(Path(directories["build_directory"],
-                                                       "package-identity"))}
+                                                       "package-identity")),
+                     "CARGO_PROFILE_DEV_OPT_LEVEL": "0"}
         run("cargo", "clean", "--manifest-path", source_dir / "Cargo.toml", "--package", "syq",
             *patch_args, env=build_env)
         run("cargo", "build", "--locked", "--manifest-path", source_dir / "Cargo.toml",

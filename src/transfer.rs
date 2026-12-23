@@ -48,6 +48,7 @@ mod previews;
 mod publication;
 mod small_compare;
 mod source_removal;
+mod spelling;
 mod summary;
 pub(crate) use summary::print_transfer_summary;
 mod work_budget;
@@ -808,6 +809,11 @@ pub struct Opts {
     /// `syq rsync --remove-source-files`: the source files this copy
     /// settled, removed once it finishes.
     pub source_removals: Option<source_removal::SourceRemovals>,
+    /// This copy belongs to a `syq mv`, which then removes what it copied.
+    pub moving: bool,
+    /// The devices of a move's sources on which another inode number is another
+    /// file (`fsops::kind_numbers_files`).
+    pub numbered_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
 }
 
 impl Opts {
@@ -1110,6 +1116,39 @@ impl Opts {
                     .is_none_or(|m| m.mtime.is_none())
                     && self.flags & flags::TIMES != 0
                     && self.mtime_matches(source.mtime(), destination.mtime())))
+    }
+
+    /// Whether the source file found as `before` has changed, now `now`.
+    ///
+    /// A move goes on to remove the file, so what was read has to be the file's
+    /// own contents. Another one can stand in for it for a while, and be just as
+    /// large and old. That one has another inode number. If the file is back by
+    /// now, its change time tells, because renaming it gives it a new one. So
+    /// does making or removing another link of it. Then the same file has
+    /// another number of them, which is no reason to read it again.
+    ///
+    /// This misses what stands in for a file just while that is read and also
+    /// gets another link or loses one. It misses a directory that stands in for
+    /// the file's own, since renaming that changes nothing about the files in
+    /// it. And it misses more on filesystems that have no such numbers and times
+    /// of their own, such as SSHFS.
+    fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
+        let (dev, ino, changed, changed_nsec) = before.identity();
+        let another = |now: &Entry| {
+            let same_number = (now.dev, now.ino) == (dev, ino);
+            let relinked = same_number && now.nlink != before.nlink();
+            let renamed = (now.ctime, now.ctime_nsec) != (changed, changed_nsec) && !relinked;
+            renamed || (!same_number && self.numbers_files(dev))
+        };
+        source_changed(before, now) || (self.moving && now.is_some_and(another))
+    }
+
+    /// Whether another inode number is another file on `device`. Elsewhere, as on
+    /// a FAT memory card, a file that is not in use can get a new one.
+    fn numbers_files(&self, device: u64) -> bool {
+        self.numbered_devices
+            .get()
+            .is_some_and(|devices| devices.contains(&device))
     }
 
     pub(crate) fn two_second_mtimes(&self) -> bool {
@@ -2403,6 +2442,9 @@ fn attempt_small_copy(
                 crate::output::diagnostic!("syq: small copy declined: {error}");
             }
             return Ok(SmallCopy::Declined);
+        }
+        Response::SmallCopyRefused(error) => {
+            return Err(endpoint_error(error).context("create destination directory"));
         }
         Response::EndpointError(error) => {
             if debug() {
@@ -3887,6 +3929,8 @@ fn run_transfer(
         itemize: args.itemize_changes > 0 && !args.quiet,
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
+        moving: args.copy_policy.moving,
+        numbered_devices: Default::default(),
     };
     // A private upload control may become a destination worker. Its reader
     // is created before planning, so allow the full comparison queue in case
@@ -4570,6 +4614,11 @@ fn run_transfer(
                             worker.dst.detach();
                             gate.mark_warming(id);
                         }
+                        Ok(()) if worker.is_outdated() => {
+                            worker.src.detach();
+                            worker.dst.detach();
+                            gate.mark_warming(id);
+                        }
                         Ok(()) => {
                             gate.mark_absent(id);
                             worker.src.detach();
@@ -4785,6 +4834,17 @@ fn run_transfer(
                 .iter()
                 .all(|root| root.filesystem.as_ref() == Some(first))
         });
+    if opts.moving {
+        let filesystems = registered_sources
+            .iter()
+            .filter_map(|root| root.filesystem.as_ref());
+        let numbered = filesystems
+            .filter(|filesystem| crate::fsops::kind_numbers_files(&filesystem.kind))
+            .map(|filesystem| filesystem.device);
+        opts.numbered_devices
+            .set(numbered.collect())
+            .expect("source devices set once");
+    }
     source_roots
         .set(registered_sources)
         .expect("source roots set once");
@@ -5559,9 +5619,10 @@ fn run_transfer(
         opts.destination_link_counts_trusted.store(false, Relaxed);
     }
     // Not known when it was not looked up, as under --existing.
-    let mut inode_numbers_trusted = initial_destination_filesystem
+    let mut numbered_device = initial_destination_filesystem
         .as_ref()
-        .is_some_and(|info| info.inode_numbers_trusted);
+        .filter(|info| info.inode_numbers_trusted)
+        .map(|info| info.device);
     let network_destination = initial_destination_filesystem
         .as_ref()
         .is_some_and(|info| info.network);
@@ -5899,7 +5960,7 @@ fn run_transfer(
                 private_root = None;
                 dst_initially_missing = false;
                 fresh_destination = false;
-                inode_numbers_trusted = false;
+                numbered_device = None;
                 container_access = selected_container_access(
                     widen_container,
                     &request_prefix,
@@ -6171,7 +6232,7 @@ fn run_transfer(
         progress.tuning_transport.store(transport_activity, Relaxed);
         let mut selected_history = None;
         if let Some(history) = progress.tuning_history.get() {
-            let key = tune::history::context_key(
+            let key = tune::history::endpoint_context_key(
                 history,
                 &src_ep,
                 &dst_ep,
@@ -6620,7 +6681,7 @@ fn run_transfer(
         // --existing, --inplace, --copy-if) need no per-entry lookup: each
         // makes the default decision for an absent destination.
         destination_children_known_missing: fresh_destination,
-        inode_numbers_trusted,
+        numbered_device,
         destination_root_known_missing: dst_initially_missing,
         // A single local descriptor scan maps unique relative names under a
         // fixed prefix, and local `--files-from` maps unique relative names
@@ -6807,6 +6868,14 @@ fn run_transfer(
     for (source_index, src) in srcs.iter().filter(|_| scans_sources).enumerate() {
         st.active_source = Some(roots[source_index].selection.clone());
         let src_root = src.path.clone();
+        if let Some(results) = progress.results_writer() {
+            // A move removes a link that led to this source, and not the source.
+            let link = roots[source_index].followed_link;
+            results.emit_sources(link.into_iter().map(|(dev, ino)| {
+                let identity = (dev, ino, crate::sys::MODE_SYMLINK);
+                crate::native_rm::source_key(&src_root, b"", identity)
+            }));
+        }
         let contents = src.copies_contents();
         let follow_root = src.follows_root(args.follows_native_source_paths());
         // A bare directory source goes to dest/basename even when dest doesn't

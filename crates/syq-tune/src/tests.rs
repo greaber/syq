@@ -2873,3 +2873,536 @@ fn the_first_search_ends_when_nothing_is_left_to_judge() {
         assert_eq!(policy.first_files, parallel && !limited);
     }
 }
+
+#[test]
+fn first_files_recheck_caps_only_the_first_recheck_of_quick_copies() {
+    let s = Duration::from_secs;
+    // Very short copies still use AGAIN * age.
+    assert_eq!(first_files::next_search(s(1), false, false), s(4));
+    assert_eq!(first_files::next_search(s(2), false, false), s(8));
+    // Copies that settle quickly below max cap the first recheck to age + 6s.
+    assert_eq!(first_files::next_search(s(7), false, false), s(13));
+    assert_eq!(first_files::next_search(s(15), false, false), s(21));
+    // Older copies, confirmed unchanged counts, and max counts return to AGAIN * age.
+    assert_eq!(first_files::next_search(s(16), false, false), s(64));
+    assert_eq!(first_files::next_search(s(7), true, false), s(28));
+    assert_eq!(first_files::next_search(s(7), false, true), s(28));
+}
+
+#[test]
+fn became_fast_and_reopen_upward_require_both_bytes_and_files_and_preserve_pause_stability() {
+    let speed = |bytes, files| history::Speed { bytes, files };
+    let mut policy = Policy::new(32, 1, 256).with_transport(TransportProfile::Local);
+    policy.settle(speed(4e6, 1000.0));
+    // A transient dip does not lower the recorded best settled speed, so
+    // returning to normal after a pause cannot trigger became_fast.
+    policy.settle(speed(1e6, 250.0));
+    // Not while exploring or initial.
+    assert!(!policy.became_fast(&speed(8e6, 2000.0)));
+    policy.state = State::Hold;
+    // Returning to pre-pause speed is not a speedup.
+    assert!(!policy.became_fast(&speed(4e6, 1000.0)));
+    // Only bytes or only files jumping (e.g. a file-size change) does not trigger.
+    assert!(!policy.became_fast(&speed(8e6, 1200.0)));
+    assert!(!policy.became_fast(&speed(5e6, 2000.0)));
+    // Both bytes and files >= 1.5x triggers.
+    assert!(policy.became_fast(&speed(6e6, 1500.0)));
+    // Zero baseline speed (e.g. empty files) cannot trigger spuriously.
+    let mut empty = Policy::new(32, 1, 256).with_transport(TransportProfile::Local);
+    empty.settle(speed(0.0, 1000.0));
+    empty.state = State::Hold;
+    assert!(!empty.became_fast(&speed(0.0, 2000.0)));
+    // Already at max never triggers.
+    let mut at_max = Policy::new(256, 1, 256).with_transport(TransportProfile::Local);
+    at_max.settle(speed(4e6, 1000.0));
+    at_max.state = State::Hold;
+    assert!(!at_max.became_fast(&speed(8e6, 2000.0)));
+
+    // search_after_speedup starts a clean first-files search without stale remembered speed.
+    let mut fast = policy.clone();
+    fast.search_after_speedup();
+    assert!(fast.first_files);
+    assert!(fast.local_discovery);
+    assert!(matches!(fast.state, State::Initial));
+    assert!(fast.found.is_none());
+    assert!(fast.remembered.is_none());
+
+    // reopen_upward clears upward backoff so the very next Hold observation doubles.
+    let up = Direction::Up.index();
+    policy.startup_doubling = false;
+    policy.fails[up] = 3;
+    policy.due[up] = policy.tick + 40;
+    policy.reopen_upward();
+    assert!(policy.startup_doubling);
+    assert_eq!(policy.fails[up], 0);
+    assert_eq!(policy.due[up], policy.tick);
+    assert!(policy.found.is_none());
+}
+
+#[test]
+fn finish_first_files_preserves_discovery_during_explore_and_hold_downward_schedule() {
+    // Exiting first_files mid-Explore keeps local_discovery alive so the
+    // ongoing trial can still halve if it collapses under ordinary scoring.
+    let mut exploring = Policy::new(32, 1, 256).with_transport(TransportProfile::Local);
+    exploring.score_first_files();
+    measure(&mut exploring, 100.0);
+    assert_eq!(exploring.active(), 64);
+    assert!(matches!(exploring.state, State::Explore { .. }));
+    exploring.finish_first_files();
+    assert!(!exploring.first_files);
+    assert!(exploring.local_discovery);
+
+    // A scheduled recheck from Hold that settles back at the same count
+    // restores an earlier downward Hold schedule instead of starving it.
+    let down = Direction::Down.index();
+    let mut held = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+    held.state = State::Hold;
+    held.tick = 10;
+    held.due[down] = 12;
+    held.fails[down] = 0;
+    held.search_again(false);
+    // Simulate a recheck that tried 32 (collapsed), halved to 8 (failed),
+    // settled back at 16, and pushed due[Down] far forward.
+    held.state = State::Hold;
+    held.n = 16;
+    held.due[down] = 30;
+    held.fails[down] = 2;
+    held.finish_first_files();
+    assert!(!held.first_files);
+    assert!(!held.local_discovery);
+    assert_eq!(held.due[down], 12);
+    assert_eq!(held.fails[down], 0);
+
+    // Nonzero downward backoff must also be restored verbatim when the recheck
+    // only probed upward (leaving fails[down] == 0) or failed a wide reduction
+    // (which resets due[down] to tick + PROBE_EVERY).
+    for (recheck_due, recheck_fails) in [(34, 0), (16, 1)] {
+        let mut backed_off = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+        backed_off.state = State::Hold;
+        backed_off.tick = 10;
+        backed_off.due[down] = 34;
+        backed_off.fails[down] = 2;
+        backed_off.search_again(false);
+        backed_off.state = State::Hold;
+        backed_off.n = 16;
+        backed_off.due[down] = recheck_due;
+        backed_off.fails[down] = recheck_fails;
+        backed_off.finish_first_files();
+        assert_eq!(backed_off.due[down], 34);
+        assert_eq!(backed_off.fails[down], 2);
+    }
+
+    // If the recheck settled at a different count, the old Hold schedule is discarded.
+    let mut moved = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+    moved.state = State::Hold;
+    moved.tick = 10;
+    moved.due[down] = 12;
+    moved.search_again(false);
+    moved.state = State::Hold;
+    moved.n = 32;
+    moved.due[down] = 30;
+    moved.fails[down] = 1;
+    moved.finish_first_files();
+    assert_eq!(moved.due[down], 30);
+    assert_eq!(moved.fails[down], 1);
+}
+
+#[test]
+fn driver_became_fast_dispatches_search_after_speedup_and_reopen_upward() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct SpeedupDriver {
+        now: Mutex<Instant>,
+        bytes: AtomicU64,
+        files: AtomicU64,
+        step: AtomicUsize,
+        slow_until: Mutex<Instant>,
+        slow_since: Instant,
+        gate: Arc<Gate>,
+        stop_on_first_files: bool,
+        saw_fast_poll: AtomicBool,
+    }
+    impl WorkSource for SpeedupDriver {
+        fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: true,
+                sufficient: true,
+                scan_done: true,
+                ..Sched::default().tuning_work(workers, minimum_activity, credit)
+            }
+        }
+        fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+            true
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            if timeout <= first_files::POLL {
+                self.saw_fast_poll.store(true, Ordering::Relaxed);
+            }
+            let step = self.step.fetch_add(1, Ordering::Relaxed);
+            let mut now = self.now.lock().unwrap();
+            *now += timeout;
+            *self.gate.simulated_now.lock().unwrap() = Some(*now);
+            // Deliver 4000 KB/s + 1000 files/s (>2x the 1600 KB/s, 400 files/s settled speed).
+            let secs = timeout.as_secs_f64();
+            self.bytes
+                .fetch_add((4_000_000.0 * secs) as u64, Ordering::Relaxed);
+            self.files
+                .fetch_add((1_000.0 * secs).round() as u64, Ordering::Relaxed);
+            // Keep slow_until 500ms behind now so still_slow (250ms) does not
+            // fire the initial due=0 scheduled recheck, while slow_within (2.5s)
+            // is true when the 2.5s sequential_evidence window completes.
+            if self.stop_on_first_files && step < 20 {
+                *self.slow_until.lock().unwrap() = *now - Duration::from_millis(500);
+            }
+        }
+        fn is_aborted(&self) -> bool {
+            false
+        }
+        fn finished(&self) -> bool {
+            if self.stop_on_first_files {
+                self.saw_fast_poll.load(Ordering::Relaxed)
+                    || self.step.load(Ordering::Relaxed) >= 40
+            } else {
+                self.gate.active() > 32 || self.step.load(Ordering::Relaxed) >= 40
+            }
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn slow_reads(&self) -> Option<SlowReads> {
+            Some(SlowReads {
+                since: self.slow_since,
+                delivered: (0, 0),
+                until: *self.slow_until.lock().unwrap(),
+            })
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            false
+        }
+        fn abort(&self) {}
+    }
+    impl Meter for SpeedupDriver {
+        fn bytes(&self) -> u64 {
+            self.bytes.load(Ordering::Relaxed)
+        }
+        fn files(&self) -> u64 {
+            self.files.load(Ordering::Relaxed)
+        }
+        fn set_active(&self, _: usize) {}
+    }
+
+    // 1. When reads are still slow within the sample window, became_fast
+    // enters first_files via search_after_speedup.
+    let origin = Instant::now();
+    let gate = Gate::new(32);
+    for id in 0..64 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let source = Arc::new(SpeedupDriver {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        slow_until: Mutex::new(origin),
+        slow_since: origin,
+        gate: gate.clone(),
+        stop_on_first_files: true,
+        saw_fast_poll: AtomicBool::new(false),
+    });
+    let mut policy = Policy::new(32, 1, 64).with_transport(TransportProfile::Local);
+    policy.settle(history::Speed {
+        bytes: 1_600_000.0,
+        files: 400.0,
+    });
+    policy.state = State::Hold;
+    policy.due = [100, 100];
+    let after = run_with_interval(
+        policy,
+        gate.clone(),
+        source.clone(),
+        source.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(source.saw_fast_poll.load(Ordering::Relaxed));
+    assert!(after.first_files);
+    assert!(after.found.is_none());
+    assert!(after.remembered.is_none());
+
+    // 2. When reads are no longer slow (slow_until is far in the past),
+    // became_fast calls reopen_upward and immediately doubles from 32 -> 64
+    // even though due[Up] was 100 ticks away.
+    let origin = Instant::now();
+    let gate = Gate::new(32);
+    for id in 0..64 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let stale_slow = origin
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or(origin);
+    let source = Arc::new(SpeedupDriver {
+        now: Mutex::new(origin + Duration::from_secs(60)),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        slow_until: Mutex::new(stale_slow),
+        slow_since: stale_slow,
+        gate: gate.clone(),
+        stop_on_first_files: false,
+        saw_fast_poll: AtomicBool::new(false),
+    });
+    *gate.simulated_now.lock().unwrap() = Some(origin + Duration::from_secs(60));
+    let mut policy = Policy::new(32, 1, 64).with_transport(TransportProfile::Local);
+    policy.settle(history::Speed {
+        bytes: 1_600_000.0,
+        files: 400.0,
+    });
+    policy.state = State::Hold;
+    policy.startup_doubling = false;
+    policy.fails = [3, 0];
+    policy.due = [100, 100];
+    let after = run_with_interval(
+        policy,
+        gate.clone(),
+        source.clone(),
+        source.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(!source.saw_fast_poll.load(Ordering::Relaxed));
+    assert_eq!(after.active(), 64);
+    assert!(after.startup_doubling);
+}
+
+#[test]
+fn driver_interrupted_first_files_schedules_from_rolled_back_count_and_clears_recheck_down() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct InterruptDriver {
+        now: Mutex<Instant>,
+        origin: Instant,
+        gate: Arc<Gate>,
+        step: AtomicUsize,
+        bytes: AtomicU64,
+        files: AtomicU64,
+        has_slow: AtomicBool,
+        interrupted: AtomicBool,
+        reentered_at: Mutex<Option<Duration>>,
+    }
+    impl WorkSource for InterruptDriver {
+        fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: true,
+                sufficient: true,
+                scan_done: true,
+                ..Sched::default().tuning_work(workers, minimum_activity, credit)
+            }
+        }
+        fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+            true
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            let step = self.step.fetch_add(1, Ordering::Relaxed);
+            let mut now = self.now.lock().unwrap();
+            if !self.interrupted.load(Ordering::Relaxed) {
+                if self.gate.active() == 256 {
+                    // Jump to age = 7s while the 128->256 trial is active, then drop slow_reads.
+                    *now = self.origin + Duration::from_secs(7);
+                    self.has_slow.store(false, Ordering::Relaxed);
+                    self.interrupted.store(true, Ordering::Relaxed);
+                } else {
+                    *now += timeout;
+                    // Deliver enough files (256 files over >= 50ms) so first_files
+                    // scores 128 and starts the 128->256 trial.
+                    if step >= 6 {
+                        self.bytes.fetch_add(1 << 20, Ordering::Relaxed);
+                        self.files.fetch_add(256, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                *now += timeout;
+                // Keep delivering near the pre-interrupt rate (~1.8 MB/s, ~450 files/s)
+                // so neither became_slow nor became_fast triggers before the 13s recheck.
+                let secs = timeout.as_secs_f64();
+                self.bytes
+                    .fetch_add((1_800_000.0 * secs) as u64, Ordering::Relaxed);
+                self.files
+                    .fetch_add((450.0 * secs).round() as u64, Ordering::Relaxed);
+                if !self.has_slow.load(Ordering::Relaxed) && self.gate.active() == 128 {
+                    // Restore slow_reads once rollback to 128 has taken effect.
+                    self.has_slow.store(true, Ordering::Relaxed);
+                } else if self.has_slow.load(Ordering::Relaxed) && timeout <= first_files::POLL {
+                    let mut at = self.reentered_at.lock().unwrap();
+                    if at.is_none() {
+                        *at = Some(now.duration_since(self.origin));
+                    }
+                }
+            }
+            *self.gate.simulated_now.lock().unwrap() = Some(*now);
+        }
+        fn is_aborted(&self) -> bool {
+            false
+        }
+        fn finished(&self) -> bool {
+            self.reentered_at.lock().unwrap().is_some() || self.step.load(Ordering::Relaxed) >= 80
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn slow_reads(&self) -> Option<SlowReads> {
+            self.has_slow.load(Ordering::Relaxed).then(|| {
+                let now = *self.now.lock().unwrap();
+                SlowReads {
+                    since: self.origin,
+                    delivered: (0, 0),
+                    until: now,
+                }
+            })
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            false
+        }
+        fn abort(&self) {}
+    }
+    impl Meter for InterruptDriver {
+        fn bytes(&self) -> u64 {
+            self.bytes.load(Ordering::Relaxed)
+        }
+        fn files(&self) -> u64 {
+            self.files.load(Ordering::Relaxed)
+        }
+        fn set_active(&self, _: usize) {}
+    }
+
+    // 1. An active 128->256 trial (at max=256) interrupted by slow_reads().is_none()
+    // at age=7s rolls back to 128 and must schedule the capped recheck (~13s),
+    // not 4*7=28s as if it had settled at max=256.
+    let origin = Instant::now();
+    let gate = Gate::new(128);
+    for id in 0..256 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let source = Arc::new(InterruptDriver {
+        now: Mutex::new(origin),
+        origin,
+        gate: gate.clone(),
+        step: AtomicUsize::new(0),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        has_slow: AtomicBool::new(true),
+        interrupted: AtomicBool::new(false),
+        reentered_at: Mutex::new(None),
+    });
+    let policy = Policy::new(128, 1, 256).with_transport(TransportProfile::Local);
+    let _ = run_with_interval(
+        policy,
+        gate.clone(),
+        source.clone(),
+        source.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    let reentered = source
+        .reentered_at
+        .lock()
+        .unwrap()
+        .expect("recheck should have re-entered first_files");
+    assert!(
+        reentered >= Duration::from_secs(13) && reentered < Duration::from_secs(20),
+        "expected capped recheck near 13s after rollback to 128, got {reentered:?}"
+    );
+
+    // 2. Dropping slow_reads in State::Initial clears any saved recheck_down.
+    struct InitialDropDriver {
+        now: Mutex<Instant>,
+        origin: Instant,
+        gate: Arc<Gate>,
+        step: AtomicUsize,
+        has_slow: AtomicBool,
+    }
+    impl WorkSource for InitialDropDriver {
+        fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: true,
+                sufficient: true,
+                scan_done: true,
+                ..Sched::default().tuning_work(workers, minimum_activity, credit)
+            }
+        }
+        fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+            true
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            let step = self.step.fetch_add(1, Ordering::Relaxed);
+            let mut now = self.now.lock().unwrap();
+            *now += timeout;
+            if step == 1 {
+                self.has_slow.store(false, Ordering::Relaxed);
+            }
+            *self.gate.simulated_now.lock().unwrap() = Some(*now);
+        }
+        fn is_aborted(&self) -> bool {
+            false
+        }
+        fn finished(&self) -> bool {
+            self.step.load(Ordering::Relaxed) >= 3
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn slow_reads(&self) -> Option<SlowReads> {
+            self.has_slow.load(Ordering::Relaxed).then(|| {
+                let now = *self.now.lock().unwrap();
+                SlowReads {
+                    since: self.origin,
+                    delivered: (0, 0),
+                    until: now,
+                }
+            })
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            false
+        }
+        fn abort(&self) {}
+    }
+    impl Meter for InitialDropDriver {
+        fn bytes(&self) -> u64 {
+            0
+        }
+        fn files(&self) -> u64 {
+            0
+        }
+        fn set_active(&self, _: usize) {}
+    }
+    let origin = Instant::now();
+    let gate = Gate::new(32);
+    for id in 0..32 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let source = Arc::new(InitialDropDriver {
+        now: Mutex::new(origin),
+        origin,
+        gate: gate.clone(),
+        step: AtomicUsize::new(0),
+        has_slow: AtomicBool::new(true),
+    });
+    let mut initial_recheck = Policy::new(32, 1, 64).with_transport(TransportProfile::Local);
+    initial_recheck.state = State::Hold;
+    initial_recheck.due[Direction::Down.index()] = 12;
+    initial_recheck.fails[Direction::Down.index()] = 2;
+    initial_recheck.search_again(false);
+    assert!(initial_recheck.recheck_down.is_some());
+    let after = run_with_interval(
+        initial_recheck,
+        gate.clone(),
+        source.clone(),
+        source,
+        |_| {},
+        SAMPLE,
+    );
+    assert!(after.recheck_down.is_none());
+}

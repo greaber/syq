@@ -175,7 +175,7 @@ the usual baseline is:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo nextest run --locked --bin syq
+cargo nextest run --locked -p syq --lib
 ```
 
 Code gated to one platform, such as tests that only run on Linux, can leave an

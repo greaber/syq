@@ -38,6 +38,12 @@ In particular:
 - **A directory becomes a symlink during copying.** Syq either continues
   through the directory it already opened or refuses to traverse the link. It
   does not write into the link's target.
+- **A new destination is swapped.** When a local copy, one over your own SSH
+  login, or a download from S3 creates the directory that `--into` names, it
+  checks who owns the one it then opens. If that is another account, the copy
+  stops. On a network drive syq knows only the owner that the drive shows, and
+  goes on if that does not settle it. Once open, that directory gets the whole
+  copy, whatever happens to its name.
 - **An entry changes during removal.** If a file selected for removal becomes
   a symlink, removing it leaves the link's target alone. If it becomes a
   directory, syq does not delete that directory's contents.
@@ -121,8 +127,10 @@ instead of publishing it.
 entries in a directory can swap in a new entry between syq's check and its
 removal, so syq removes the new entry instead, and publishing a copied file
 can replace another writer's new file. Syq never follows a swapped-in symlink,
-but a concurrent writer's changes can be lost. If they matter, copy into a
-destination other processes cannot modify.
+but a concurrent writer's changes can be lost. A directory inside the
+destination that is swapped for another one can receive what is copied there
+afterwards. If this matters, copy into a destination other processes cannot
+modify.
 
 **Named pipes.** Swapping an input file for a named pipe just before syq opens
 it can discard data the pipe's writer sends. Keep pipes used by sensitive
@@ -422,6 +430,10 @@ does one made with SSH debug output or a log file, or with SSH settings that
 forward ports or name a file by a relative path. To close another connection
 with its command, add `--rsh 'ssh -o ControlPersist=no'` if the command takes
 `--rsh`. Each of its data connections over SSH then logs in separately.
+
+An upload from a pipe can end while more of its logins are under way, also
+through a jump host. Each of these connections closes as soon as it has logged
+in. Nothing can use it, and it forwards nothing.
 
 Scopes keep separate connections, authorization choices,
 receiving profiles, and remembered account permissions, but share your

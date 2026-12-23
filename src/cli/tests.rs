@@ -2801,9 +2801,8 @@ mod coordinator_argv_roundtrip {
         assert!(native_results.is_none());
         assert_eq!(*suppress_summary, topology.suppress_summary, "{}", ctx());
         assert_eq!(*relay_results, topology.relay_results, "{}", ctx());
-        // A move's copy stays on the invoking machine; its coordinator gets
-        // the comparison as --compare hash.
-        assert!(!*moving);
+        // The coordinator of a move's copy has to tell what it copies.
+        assert_eq!(*moving, original.copy_policy.moving, "{}", ctx());
         assert_eq!(
             results_token.as_deref(),
             topology.relay_results.then_some(TEST_RESULTS_TOKEN),
@@ -3204,6 +3203,26 @@ mod coordinator_argv_roundtrip {
             },
         ));
 
+        // 10. The copy of a move, with either comparison.
+        for comparison in ["--compare=hash", "--hash-or-copy"] {
+            record(round_trip_case(
+                &os(&[
+                    "cp",
+                    "--compare-contents",
+                    comparison,
+                    "--from",
+                    "hosta",
+                    "--src",
+                    "a",
+                    "--to",
+                    "hostb",
+                    "--into",
+                    "/dst/moved",
+                ]),
+                CaseOptions::default(),
+            ));
+        }
+
         // Verify short flags emitted for dry-run / quiet / verbose.
         assert_eq!(saw_short_flags, BTreeSet::from(['n', 'q', 'v']));
 
@@ -3228,8 +3247,6 @@ mod coordinator_argv_roundtrip {
             "srcs",
             "src-dirs",
             "src-non-dirs",
-            // `syq mv`'s comparison, forwarded as --compare hash.
-            "compare-contents",
             // Deprecated hidden flag refused during parse.
             "inplace",
             // Consumed on the invoking machine (not forwarded to coordinator).

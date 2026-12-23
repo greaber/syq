@@ -1034,6 +1034,45 @@ fn operator_resolver_follows_only_components_requested_by_the_caller() {
     assert_eq!(hops[0].target, b"real");
 }
 
+/// The link that a path names is told apart from those on the way to it, and
+/// from those that it leads to.
+#[test]
+fn operator_resolver_tells_which_named_link_it_followed() {
+    let tree = TestDir::new("operator-followed");
+    fs::create_dir_all(tree.path().join("real/directory")).unwrap();
+    fs::write(tree.path().join("real/file"), b"file").unwrap();
+    for (target, link) in [
+        ("real", "container"),
+        ("file", "real/second"),
+        ("second", "real/first"),
+        ("directory", "real/to-directory"),
+    ] {
+        symlink(target, tree.path().join(link)).unwrap();
+    }
+    let base = File::open(tree.path()).unwrap();
+    let resolver =
+        OperatorResolver::beneath(&base, true, OperatorSymlinkPolicy::FollowAll).unwrap();
+    for (path, follow_symlink, link) in [
+        ("container/first", true, Some("real/first")),
+        ("container/to-directory", true, Some("real/to-directory")),
+        ("container", true, Some("container")),
+        ("container/file", true, None),
+        ("container/directory", true, None),
+        ("container/first", false, None),
+    ] {
+        let last = OperatorFinalComponent::Entry { follow_symlink };
+        let pinned = resolver
+            .resolve(path.as_bytes(), last, false, &mut Vec::new())
+            .unwrap();
+        let followed = pinned.followed_link().map(|link| (link.dev, link.ino));
+        let expected = link.map(|link| {
+            let link = fs::symlink_metadata(tree.path().join(link)).unwrap();
+            (link.dev(), link.ino())
+        });
+        assert_eq!(followed, expected, "{path}");
+    }
+}
+
 #[test]
 fn operator_resolver_reports_the_missing_suffix_from_a_retained_parent() {
     let tree = TestDir::new("operator-missing");
@@ -3485,6 +3524,45 @@ fn hardlink_publication_removes_a_temporary_that_names_another_file() {
     }
 }
 
+/// What the filesystem gives a new file can depend on the permissions it is
+/// created with, as an NFSv4 access list does. Nothing is left of the file.
+#[test]
+fn a_probe_is_created_with_the_permissions_asked_for() {
+    let tree = TestDir::new("probe-mode");
+    let directory = File::open(tree.path()).unwrap();
+    for mode in [0o600, 0o700, 0o400] {
+        let seen = with_new_file(&directory, mode, |file| file.metadata().unwrap().mode());
+        assert_eq!(seen.unwrap() & 0o7777, mode);
+    }
+    assert_eq!(fs::read_dir(tree.path()).unwrap().count(), 0);
+}
+
+/// On Linux a name that is not there is linked at once, whatever the
+/// condition allows it to replace.
+#[cfg(target_os = "linux")]
+#[test]
+fn hardlink_publication_makes_no_temporary_for_a_new_name() {
+    let tree = TestDir::new("hardlink-new-name");
+    let root = Root::open(tree.path()).unwrap();
+    fs::write(tree.path().join("source"), b"payload").unwrap();
+    let source = relative(b"source");
+    let original = root.metadata(&source).unwrap();
+    let identity = (original.dev, original.ino);
+    for condition in [crate::TargetCondition::Any, crate::TargetCondition::Absent] {
+        let target = relative(b"new");
+        let _hook = install_publication_test_hook(
+            root.identity(),
+            &target,
+            PublicationTestPoint::AfterHardlinkTemporary,
+            || panic!("a temporary was made"),
+        );
+        root.publish_hardlink(&source, &target, identity, condition)
+            .unwrap();
+        assert_eq!(root.metadata(&target).unwrap().ino, original.ino);
+        fs::remove_file(tree.path().join("new")).unwrap();
+    }
+}
+
 /// A restricted receiver binds a new name to its existing-object policy:
 /// no replacement, or replacement of exactly the object it observed.
 #[test]
@@ -3595,6 +3673,192 @@ fn the_owner_new_files_show_is_learned_and_never_assumed() {
         );
     }
     fs::set_permissions(&read_only, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A new directory is taken for this process's own if it shows the owner that
+/// a new file beside it shows, whichever that is.
+#[test]
+fn a_created_directory_shows_the_owner_that_new_files_show() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // The system's directories are root's own.
+    }
+    let directory = crate::test_support::tempdir().unwrap();
+    let parent = File::open(directory.path()).unwrap();
+    let root = Root::from_directory(File::open(directory.path()).unwrap()).unwrap();
+    let path = |name: &[u8]| RelativePath::new(name).unwrap();
+    let new = root.create_open_directory(&path(b"a/b"), 0o755).unwrap();
+    assert!(root.create_open_directory(&path(b"a/b"), 0o755).is_err());
+    let foreign = File::open("/").unwrap();
+    let check = || {
+        check_created_directory(&parent, &new).unwrap();
+        let error = check_created_directory(&parent, &foreign).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("it belongs to user ID 0, not"), "{error}");
+    };
+    check();
+    let probes = probes_for_test();
+    // Where owners can differ, a new file says what to expect. It is not
+    // left behind.
+    let distrusted = crate::fs_caps::distrust_owners_for_test();
+    check();
+    assert_eq!(probes_for_test(), probes + 1);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    // Where none can be created, nothing is known.
+    let closed = directory.path().join("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o555)).unwrap();
+    check_created_directory(&File::open(&closed).unwrap(), &foreign).unwrap();
+    drop(distrusted);
+}
+
+/// Every way to reach what is in a destination that was missing goes through
+/// the directory that was created for it, whatever its name leads to by then.
+#[test]
+fn a_new_destination_stays_the_directory_that_was_created() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let at = |name: &str| directory.path().join(name);
+    let path = |name: &str| RelativePath::new(name.as_bytes()).unwrap();
+    let open = |new| {
+        let nearest = File::open(directory.path()).unwrap();
+        Root::from_nearest_directory(nearest, &path("a/new"), new).unwrap()
+    };
+    let root = open(true);
+    // Until it exists, it is looked for by its name.
+    assert!(root.metadata_optional(&path("a")).unwrap().is_none());
+    assert!(root.open_directory(&path("a/new")).is_err());
+    let mut made = Vec::new();
+    root.create_missing_parents_with(&path("a/new/sub/file"), &mut |parent| {
+        made.push(String::from_utf8(parent.to_vec()).unwrap());
+        0o755
+    })
+    .unwrap();
+    assert_eq!(made, ["a", "a/new", "a/new/sub"]);
+    fs::write(at("a/new/sub/kept"), b"kept").unwrap();
+
+    // Another tree takes the place of the first one, and of only its last
+    // directory.
+    fs::rename(at("a"), at("moved")).unwrap();
+    fs::create_dir_all(at("a/new/sub")).unwrap();
+    fs::write(at("a/new/sub/other"), b"other").unwrap();
+    let ours = fs::metadata(at("moved/new")).unwrap().ino();
+    assert_eq!(root.metadata(&path("a/new")).unwrap().ino, ours);
+    let found = root.metadata_optional(&path("a/new")).unwrap().unwrap();
+    assert_eq!(found.ino, ours);
+    for file in [
+        root.open_directory(&path("a/new")).unwrap(),
+        root.open_metadata(&path("a/new")).unwrap(),
+        root.open_directory_for_metadata(&path("a/new")).unwrap(),
+        root.parent_directory(&path("a/new/x")).unwrap(),
+    ] {
+        assert_eq!(file.metadata().unwrap().ino(), ours);
+    }
+    let names = root.read_directory(&path("a/new/sub")).unwrap();
+    assert_eq!(names, [b"kept".to_vec()]);
+    assert!(root.open_regular_read(&path("a/new/sub/other")).is_err());
+    root.open_regular_read(&path("a/new/sub/kept")).unwrap();
+    root.create_missing_parents(&path("a/new/deep/er/file"), 0o755)
+        .unwrap();
+    root.create_directory(&path("a/new/made"), 0o755).unwrap();
+    drop(root.create_file(&path("a/new/sub/file"), 0o644).unwrap());
+    let mut held = None;
+    root.open_metadata_held(&path("a/new/sub/file"), &mut held)
+        .unwrap();
+    root.rename(&path("a/new/sub/file"), &path("a/new/made/file"))
+        .unwrap();
+    root.unlink(&path("a/new/sub/kept")).unwrap();
+    assert!(at("moved/new/deep/er").is_dir() && at("moved/new/made/file").exists());
+    assert_eq!(fs::read_dir(at("a/new")).unwrap().count(), 1);
+    // A name that only starts like it is another one.
+    root.create_directory(&path("a/newer"), 0o755).unwrap();
+    assert!(at("moved/newer").is_dir());
+
+    // One that another program creates first is taken, unless it must be
+    // new. Then it is as if nothing were there, and later it stays refused.
+    let kind = |error: anyhow::Error| {
+        let mut causes = error.chain();
+        causes.find_map(|cause| Some(cause.downcast_ref::<io::Error>()?.kind()))
+    };
+    for (new, name) in [(false, "one"), (true, "two")] {
+        let nearest = File::open(directory.path()).unwrap();
+        let root = Root::from_nearest_directory(nearest, &path(name), new).unwrap();
+        fs::create_dir(at(name)).unwrap();
+        let file = path(&format!("{name}/file"));
+        fs::write(at(name).join("file"), b"theirs").unwrap();
+        for path in [&path(name), &file] {
+            let found = root.metadata_optional(path);
+            assert_eq!(found.is_ok_and(|found| found.is_some()), !new, "{name}");
+        }
+        assert_eq!(root.read_directory(&path(name)).is_err(), new, "{name}");
+        assert_eq!(root.open_regular_read(&file).is_err(), new, "{name}");
+        assert!(root.destination_lost().is_none());
+        let created = root.create_missing_parents(&file, 0o755);
+        assert_eq!(created.is_err(), new, "{name}");
+        assert_eq!(root.destination_lost().is_some(), new);
+        fs::rename(at(name), at("other")).unwrap();
+        fs::remove_file(at("other/file")).unwrap();
+        fs::rename(at("other"), at(name)).unwrap();
+        let again = root.create_directory(&path(name), 0o755).unwrap_err();
+        assert_eq!(kind(again), Some(io::ErrorKind::AlreadyExists), "{name}");
+        assert_eq!(root.metadata(&path(name)).is_err(), new, "{name}");
+        assert_eq!(root.create_file(&file, 0o644).is_err(), new, "{name}");
+    }
+    // It can be created by itself, and only once. Its parents are not
+    // created with it.
+    let nearest = File::open(directory.path()).unwrap();
+    let root = Root::from_nearest_directory(nearest, &path("b/three"), true).unwrap();
+    let orphan = root.create_directory(&path("b/three"), 0o700).unwrap_err();
+    assert_eq!(kind(orphan), Some(io::ErrorKind::NotFound));
+    assert!(!at("b").exists() && root.destination_lost().is_none());
+    root.create_missing_parents(&path("b/three"), 0o755)
+        .unwrap();
+    root.create_directory(&path("b/three"), 0o700).unwrap();
+    assert!(root.opened_at(&path("b/three")).unwrap().is_some());
+    assert!(root.create_directory(&path("b/three"), 0o700).is_err());
+    assert!(root.destination_lost().is_none());
+    // Each of the awaited directories can be created so.
+    let nearest = File::open(directory.path()).unwrap();
+    let root = Root::from_nearest_directory(nearest, &path("d/five"), true).unwrap();
+    for name in ["d", "d/five"] {
+        // What is not there yet can hold any name that its parent can.
+        let limit = root.name_max_for_parent(&path("d/five/file")).unwrap();
+        assert!(limit >= 100, "{limit}");
+        root.create_directory(&path(name), 0o755).unwrap();
+        assert!(root.opened_at(&path(name)).unwrap().is_some());
+        let again = root.create_directory(&path(name), 0o755).unwrap_err();
+        assert_eq!(kind(again), Some(io::ErrorKind::AlreadyExists));
+    }
+    // A failure once one was created is final. It keeps its error code, also
+    // for those who come later and for a directory further down.
+    let long = "n".repeat(300);
+    for new in [false, true] {
+        let first = format!("e-{new}");
+        let nearest = File::open(directory.path()).unwrap();
+        let place = path(&format!("{first}/{long}/last"));
+        let root = Root::from_nearest_directory(nearest, &place, new).unwrap();
+        let file = path(&format!("{first}/{long}/last/file"));
+        let code = |error: anyhow::Error| {
+            let mut causes = error.chain();
+            causes.find_map(|cause| cause.downcast_ref::<io::Error>()?.raw_os_error())
+        };
+        let too_long = Some(libc::ENAMETOOLONG);
+        let failed = root.create_missing_parents(&file, 0o755).unwrap_err();
+        assert_eq!(code(failed), too_long);
+        assert!(at(&first).is_dir());
+        assert_eq!(code(root.destination_lost().unwrap()), too_long);
+        assert_eq!(code(root.metadata_optional(&file).unwrap_err()), too_long);
+        assert_eq!(code(root.metadata(&place).unwrap_err()), too_long);
+        let again = root.create_directory(&place, 0o755).unwrap_err();
+        assert_eq!(code(again), too_long);
+    }
+    // A file in the way of its parents leaves it possible.
+    let nearest = File::open(directory.path()).unwrap();
+    let root = Root::from_nearest_directory(nearest, &path("c/four"), true).unwrap();
+    fs::write(at("c"), b"").unwrap();
+    root.create_missing_parents(&path("c/four/file"), 0o755)
+        .unwrap_err();
+    fs::remove_file(at("c")).unwrap();
+    root.create_missing_parents(&path("c/four/file"), 0o755)
+        .unwrap();
 }
 
 /// A matched replacement whose target is gone or another file before the

@@ -6068,18 +6068,71 @@ fn partial_discovery_is_exact_and_directory_cache_is_bounded() {
 }
 
 #[test]
+fn partial_cache_production_limits_stay_intact() {
+    assert_eq!(PARTIAL_DIRECTORY_CACHE_MAX, 64);
+    assert_eq!(PARTIAL_CACHE_NAMES, 256 * PARTIAL_DIRECTORY_CACHE_MAX);
+    assert_eq!(
+        PartialDirectories::default().limits(),
+        (PARTIAL_DIRECTORY_CACHE_MAX, PARTIAL_CACHE_NAMES)
+    );
+}
+
+#[test]
+fn partial_discovery_does_not_truncate_large_or_multi_buffer_directories() {
+    // Preserve coverage for the historical 256-entry candidate truncation
+    // boundary (255/256/257) and for multi-buffer directory reads (>64 KiB of
+    // dirents on Linux via getdents64) under the production cache limits.
+    let dir = crate::test_support::tempdir().unwrap();
+    let ops = destination_ops(dir.path());
+    let sizes = [255, 256, 257, 2048];
+    let mut total = 0;
+    for n in sizes {
+        let folder = dir.path().join(n.to_string());
+        fs::create_dir(&folder).unwrap();
+        for i in 0..n {
+            fs::write(folder.join(format!(".f{i}.syq-tmp.abcdefghijklmnop")), []).unwrap();
+        }
+        let absent = ops
+            .destination_mutation_target(format!("{n}/absent").as_bytes())
+            .unwrap();
+        assert_eq!(
+            ops.descriptor_session.partials.contains(&absent),
+            Some(false)
+        );
+        for i in 0..n {
+            let target = ops
+                .destination_mutation_target(format!("{n}/f{i}").as_bytes())
+                .unwrap();
+            assert_eq!(
+                ops.candidate_partials(&target),
+                [format!("{n}/.f{i}.syq-tmp.abcdefghijklmnop").into_bytes()]
+            );
+        }
+        total += n;
+    }
+    assert_eq!(ops.descriptor_session.partials.scans(), sizes.len());
+    assert_eq!(ops.descriptor_session.partials.size(), (sizes.len(), total));
+}
+
+#[test]
 fn partial_cache_evicts_directories_without_truncating_discovery() {
     let dir = crate::test_support::tempdir().unwrap();
     let ops = destination_ops(dir.path());
+    let max_directories = 16;
+    let max_names = 64;
+    ops.descriptor_session
+        .partials
+        .set_limits_for_test(max_directories, max_names);
+    let per_directory = max_names / max_directories;
     for n in [
-        255,
-        256,
-        257,
-        PARTIAL_CACHE_NAMES - 1,
-        PARTIAL_CACHE_NAMES,
-        PARTIAL_CACHE_NAMES + 1,
-        PARTIAL_CACHE_NAMES * 2,
-        64,
+        per_directory - 1,
+        per_directory,
+        per_directory + 1,
+        max_names - 1,
+        max_names,
+        max_names + 1,
+        max_names * 2,
+        max_directories,
     ] {
         let folder = dir.path().join(n.to_string());
         fs::create_dir(&folder).unwrap();
@@ -6106,7 +6159,7 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
         }
         // Move on to other directories. Repeated lookups in the same
         // directory do not tell us that a neighbouring listing is idle.
-        for other in 0..PARTIAL_DIRECTORY_CACHE_MAX * 2 {
+        for other in 0..max_directories * 2 {
             let path = format!("empty-{n}-{other}");
             fs::create_dir(dir.path().join(&path)).unwrap();
             let missing = ops
@@ -6122,9 +6175,9 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
             );
         }
         let (directories, cached) = ops.descriptor_session.partials.size();
-        assert!(directories <= PARTIAL_DIRECTORY_CACHE_MAX);
-        assert!(cached <= PARTIAL_CACHE_NAMES.max(n));
-        if n > PARTIAL_CACHE_NAMES {
+        assert!(directories <= max_directories);
+        assert!(cached <= max_names.max(n));
+        if n > max_names {
             assert_eq!(cached, n);
         }
     }
@@ -6182,12 +6235,11 @@ fn interleaving_large_directories_scans_each_only_once() {
     let dir = crate::test_support::tempdir().unwrap();
     let ops = destination_ops(dir.path());
     let partials = &ops.descriptor_session.partials;
-    // Each directory individually reaches the old aggregate cache size.
-    let sizes = [
-        PARTIAL_CACHE_NAMES - 1,
-        PARTIAL_CACHE_NAMES,
-        PARTIAL_CACHE_NAMES + 1,
-    ];
+    let max_directories = 16;
+    let max_names = 64;
+    partials.set_limits_for_test(max_directories, max_names);
+    // Each directory individually reaches the aggregate cache size.
+    let sizes = [max_names - 1, max_names, max_names + 1];
     for n in sizes {
         let folder = dir.path().join(n.to_string());
         fs::create_dir(&folder).unwrap();
@@ -6195,7 +6247,7 @@ fn interleaving_large_directories_scans_each_only_once() {
             fs::write(folder.join(format!(".f{i}.syq-tmp.abcdefghijklmnop")), []).unwrap();
         }
     }
-    for i in 0..=PARTIAL_CACHE_NAMES {
+    for i in 0..=max_names {
         for n in sizes {
             let target = ops
                 .destination_mutation_target(format!("{n}/f{i}").as_bytes())
@@ -8129,9 +8181,15 @@ fn read_sources_are_rechecked_on_the_reading_thread() {
     for index in 0..count {
         fs::write(temporary.path().join(format!("f{index}")), b"data").unwrap();
     }
-    // The batches the calling thread hands to the pool while `request` runs.
-    let pooled = |request: &dyn Fn(Vec<RegisteredPath>) -> Request| {
-        let (mut worker, selections, _control) = registered_source_worker(&[temporary.path()]);
+    // The batches the calling thread hands to the pool while `request` runs,
+    // for a worker or for the planner's connection.
+    let pooled = |by_worker: bool, request: &dyn Fn(Vec<RegisteredPath>) -> Request| {
+        let (worker, selections, control) = registered_source_worker(&[temporary.path()]);
+        let (mut worker, _other) = if by_worker {
+            (worker, control)
+        } else {
+            (control, worker)
+        };
         let sources = (0..count)
             .map(|index| selections[0].join(format!("f{index}").as_bytes()).unwrap())
             .collect();
@@ -8157,7 +8215,7 @@ fn read_sources_are_rechecked_on_the_reading_thread() {
     // The worker read every file itself before statting it again, which
     // costs less than waking the pool.
     assert_eq!(
-        pooled(&|sources| {
+        pooled(true, &|sources| {
             Request::ReadSmallBatch(
                 sources
                     .into_iter()
@@ -8172,15 +8230,16 @@ fn read_sources_are_rechecked_on_the_reading_thread() {
         }),
         0
     );
-    // Sources nothing has read yet, such as a list's, share the pool.
-    assert_eq!(
-        pooled(&|sources| Request::StatMany {
+    // So does statting others on a local filesystem, which the scan has read,
+    // while other workers do the same. The planner has the pool to itself.
+    for (by_worker, batches) in [(true, 0), (false, 1)] {
+        let stats = |sources: Vec<_>| Request::StatMany {
             paths: vec![b"/display/path/is/not/authority".to_vec(); sources.len()],
             sources: Some(sources),
             follow: false,
-        }),
-        1
-    );
+        };
+        assert_eq!(pooled(by_worker, &stats), batches);
+    }
 }
 
 #[test]

@@ -327,6 +327,13 @@ impl std::error::Error for LinkUnavailable {}
 /// An existing directory opened once as the authority boundary.
 pub struct Root {
     directory: File,
+    /// Directories on the way to a destination that was missing when this
+    /// root was opened, the shorter path first, and whether the last of them
+    /// must be new: until it is created here, nothing is there.
+    awaited: Vec<AwaitedDirectory>,
+    awaited_must_be_new: bool,
+    /// Held while one of them is created and opened.
+    awaiting: Mutex<()>,
     identity: RootIdentity,
     /// Different for each opened root, which `identity` is not: bind mounts
     /// of one directory share it, and can show different entries below.
@@ -362,6 +369,50 @@ pub struct Root {
     pub test_name_limit: std::sync::atomic::AtomicUsize,
     #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
     pub test_name_queries: std::sync::atomic::AtomicUsize,
+}
+
+/// A directory beneath a root that stays open from when it is created, so
+/// that its name can no longer lead anywhere else. One that was lost stays
+/// lost, whatever its name leads to later.
+struct AwaitedDirectory {
+    path: Vec<u8>,
+    directory: OnceLock<std::result::Result<File, Lost>>,
+}
+
+/// Why a directory cannot serve as the destination that a copy created. It
+/// never looks like a name that leads nowhere, for which there would still be
+/// hope.
+#[derive(Debug)]
+struct Lost {
+    reason: String,
+    kind: io::ErrorKind,
+    os: Option<i32>,
+}
+
+impl Lost {
+    fn new(error: &anyhow::Error) -> Self {
+        let os = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+            .filter(|code| ![libc::ENOENT, libc::ENOTDIR, libc::ELOOP].contains(code));
+        let causes: Vec<_> = error.chain().map(ToString::to_string).collect();
+        // `error` adds what the system said.
+        let said_here = causes.len() - usize::from(os.is_some());
+        Self {
+            reason: causes[..said_here].join(": "),
+            kind: io::ErrorKind::Other,
+            os,
+        }
+    }
+
+    fn error(&self) -> anyhow::Error {
+        match self.os {
+            Some(code) => {
+                anyhow::Error::from(io::Error::from_raw_os_error(code)).context(self.reason.clone())
+            }
+            None => io::Error::new(self.kind, self.reason.clone()).into(),
+        }
+    }
 }
 
 impl Root {
@@ -421,6 +472,9 @@ impl Root {
         static INSTANCES: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             directory,
+            awaited: Vec::new(),
+            awaited_must_be_new: false,
+            awaiting: Mutex::new(()),
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             #[cfg(target_os = "linux")]
             partial_name_limits: OnceLock::new(),
@@ -443,6 +497,134 @@ impl Root {
                 ino: metadata.ino(),
             },
         })
+    }
+
+    /// `from_directory` for a destination at `path` beneath it that does not
+    /// exist yet. Once the directory at `path` or the one that holds it is
+    /// created, it stays open, and everything in it is reached through it.
+    /// If it `must_be_new`, a directory that another program creates at
+    /// `path` is refused.
+    pub fn from_nearest_directory(
+        directory: File,
+        path: &RelativePath,
+        must_be_new: bool,
+    ) -> Result<Self> {
+        let mut root = Self::from_directory(directory)?;
+        let (parents, _) = path.leaf()?;
+        root.awaited = [parents, &path.bytes]
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .map(|path| AwaitedDirectory {
+                path: path.to_vec(),
+                directory: OnceLock::new(),
+            })
+            .collect();
+        root.awaited_must_be_new = must_be_new;
+        Ok(root)
+    }
+
+    /// The nearest directory above or at `path` that is open already, and
+    /// the path from there. An error if the destination there was lost.
+    fn nearest<'p>(&self, path: &'p [u8]) -> Result<(&File, &'p [u8])> {
+        for awaited in self.awaited.iter().rev() {
+            if let (Some(rest), Some(directory)) =
+                (beneath_or_at(path, &awaited.path), awaited.directory.get())
+            {
+                let directory = directory.as_ref().map_err(Lost::error)?;
+                return Ok((directory, rest));
+            }
+        }
+        Ok((&self.directory, path))
+    }
+
+    /// `nearest`, for what must exist. Another program's directory in the
+    /// place of one that must be new is not looked into.
+    fn nearest_to_existing<'p>(&self, path: &'p [u8]) -> Result<(&File, &'p [u8])> {
+        // Looked at first: it can be created meanwhile, and `nearest` would
+        // still lead to its name.
+        let pending = self.awaited_must_be_new
+            && self.awaited.last().is_some_and(|new| {
+                new.directory.get().is_none() && beneath_or_at(path, &new.path).is_some()
+            });
+        let nearest = self.nearest(path)?;
+        if pending {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT).into());
+        }
+        Ok(nearest)
+    }
+
+    /// The awaited directory at `path`, if it is open. An error if it was
+    /// lost, or must be new and was not created yet.
+    fn opened_at(&self, path: &RelativePath) -> Result<Option<&File>> {
+        if self.awaited.is_empty() || path.is_empty() {
+            return Ok(None);
+        }
+        let (directory, rest) = self.nearest_to_existing(&path.bytes)?;
+        Ok(rest.is_empty().then_some(directory))
+    }
+
+    /// Why the destination this root waited for is not the copy's own, if
+    /// that is so. Nothing can be written to it any more.
+    pub fn destination_lost(&self) -> Option<anyhow::Error> {
+        let mut settled = self.awaited.iter().filter_map(|a| a.directory.get());
+        settled.find_map(|directory| directory.as_ref().err().map(Lost::error))
+    }
+
+    /// Create and open each awaited directory above or at `path`. Says
+    /// whether the last of them was created just now.
+    fn open_awaited(&self, path: &[u8], mode_for: &mut dyn FnMut(&[u8]) -> u32) -> Result<bool> {
+        let mut created = false;
+        // The shorter path comes first.
+        let above = |awaited: &&AwaitedDirectory| beneath_or_at(path, &awaited.path).is_some();
+        for awaited in self.awaited.iter().take_while(above) {
+            created = self.open_one_awaited(awaited, mode_for)?;
+        }
+        Ok(created)
+    }
+
+    fn open_one_awaited(
+        &self,
+        awaited: &AwaitedDirectory,
+        mode_for: &mut dyn FnMut(&[u8]) -> u32,
+    ) -> Result<bool> {
+        if let Some(directory) = awaited.directory.get() {
+            return directory.as_ref().map(|_| false).map_err(Lost::error);
+        }
+        let _turn = self.awaiting.lock().unwrap();
+        if let Some(directory) = awaited.directory.get() {
+            return directory.as_ref().map(|_| false).map_err(Lost::error);
+        }
+        let must_be_new = self.awaited_must_be_new
+            && self
+                .awaited
+                .last()
+                .is_some_and(|last| last.path == awaited.path);
+        let (start, rest) = self.nearest(&awaited.path)?;
+        let mut any_created = false;
+        let opened =
+            create_components(start, &awaited.path, rest, mode_for, true, &mut any_created);
+        let settled = match opened {
+            Ok((_, false)) if must_be_new => Err(Lost {
+                reason: "another program created the destination, which has to be new".into(),
+                kind: io::ErrorKind::AlreadyExists,
+                os: None,
+            }),
+            Ok((directory, created)) => Ok((directory, created)),
+            // Another attempt would find what was created by its name.
+            Err(error) if any_created => Err(Lost::new(&error)),
+            Err(error) => return Err(error),
+        };
+        let (directory, created) = match settled {
+            Ok((directory, created)) => (Ok(directory), Ok(created)),
+            Err(lost) => {
+                let error = lost.error();
+                #[cfg(debug_assertions)]
+                crate::record_test_event("SYQ_TEST_LOST_DESTINATION", format_args!("{error:#}"))?;
+                (Err(lost), Err(error))
+            }
+        };
+        let _ = awaited.directory.set(directory);
+        created
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -867,7 +1049,8 @@ impl Root {
     /// Open the root or a descendant directory without following any
     /// descendant symlink.
     pub fn open_directory(&self, path: &RelativePath) -> Result<File> {
-        open_directory_components(&self.directory, &path.bytes)
+        self.nearest_to_existing(&path.bytes)
+            .and_then(|(start, rest)| Ok(open_directory_components(start, rest)?))
             .with_context(|| format!("open confined directory {}", path.label()))
     }
 
@@ -933,7 +1116,7 @@ impl Root {
     /// owner is about to restore. The empty path already has a pinned handle.
     pub fn open_directory_for_metadata(&self, path: &RelativePath) -> Result<File> {
         #[cfg(target_os = "macos")]
-        if !path.is_empty() {
+        if !path.is_empty() && self.opened_at(path)?.is_none() {
             // O_SEARCH would require search permission on the leaf itself.
             return self.open_leaf(
                 path,
@@ -945,6 +1128,11 @@ impl Root {
     }
 
     pub fn open_metadata(&self, path: &RelativePath) -> Result<File> {
+        if let Some(directory) = self.opened_at(path)? {
+            return directory
+                .try_clone()
+                .context("duplicate confined directory metadata handle");
+        }
         if path.is_empty() {
             // The root is already selected and pinned. Reopening it through
             // "." requires search permission, including when this handle is
@@ -966,7 +1154,7 @@ impl Root {
         path: &RelativePath,
         held: &mut Option<HeldParent>,
     ) -> Result<File> {
-        if path.is_empty() {
+        if path.is_empty() || self.opened_at(path)?.is_some() {
             return self.open_metadata(path);
         }
         let (parents, leaf) = path.leaf()?;
@@ -979,6 +1167,28 @@ impl Root {
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
+    /// Look at `path` itself without opening it, with `held` as for
+    /// `open_metadata_held`.
+    pub fn metadata_held(
+        &self,
+        path: &RelativePath,
+        held: &mut Option<HeldParent>,
+    ) -> Result<RootMetadata> {
+        let (parent, leaf) = self.hold_parent(path, held)?;
+        metadata_at(parent.directory.as_raw_fd(), &component_cstring(leaf))
+            .with_context(|| format!("stat confined path {}", path.label()))
+    }
+
+    /// The directory `path` is in, which `held` keeps open for the next name
+    /// in it.
+    pub fn held_parent<'a>(
+        &self,
+        path: &RelativePath,
+        held: &'a mut Option<HeldParent>,
+    ) -> Result<&'a mut HeldParent> {
+        Ok(self.hold_parent(path, held)?.0)
+    }
+
     // The Linux syscall resolves the parent and opens the leaf under the same
     // no-symlink restrictions, without allocating a temporary parent fd. Keep
     // the descriptor walk for unsupported syscalls and paths it cannot handle
@@ -987,11 +1197,17 @@ impl Root {
         #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
         self.check_test_name_limit(path)?;
         path.leaf()?;
+        if let Some(directory) = self.opened_at(path)? {
+            return open_at(directory.as_raw_fd(), c".", flags, mode).map_err(Into::into);
+        }
         #[cfg(target_os = "linux")]
-        match open_components_openat2(&self.directory, &path.bytes, flags, mode) {
-            Ok(file) => return Ok(file),
-            Err(error) if expected_open_failure(&error) => return Err(error.into()),
-            Err(_) => {}
+        {
+            let (start, rest) = self.nearest(&path.bytes)?;
+            match open_components_openat2(start, rest, flags, mode) {
+                Ok(file) => return Ok(file),
+                Err(error) if expected_open_failure(&error) => return Err(error.into()),
+                Err(_) => {}
+            }
         }
         let parent = self.resolve_parent(path)?;
         open_at(parent.directory.as_raw_fd(), &parent.leaf, flags, mode).map_err(Into::into)
@@ -1613,9 +1829,39 @@ impl Root {
     /// Create exactly one directory. Parents must already exist and be real
     /// directories beneath this root.
     pub fn create_directory(&self, path: &RelativePath, mode: u32) -> Result<()> {
+        if self
+            .awaited
+            .iter()
+            .any(|awaited| awaited.path == path.bytes)
+        {
+            // Its parents are for the caller to create.
+            drop(self.resolve_parent(path)?);
+            let created = self
+                .open_awaited(&path.bytes, &mut |_| mode)
+                .with_context(|| format!("create confined directory {}", path.label()))?;
+            return if created {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                    .with_context(|| format!("create confined directory {}", path.label()))
+            };
+        }
         self.resolve_parent(path)?
             .create_directory(mode)
             .with_context(|| format!("create confined directory {}", path.label()))
+    }
+
+    /// `create_directory` and its missing parents, and open that very
+    /// directory.
+    pub fn create_open_directory(&self, path: &RelativePath, mode: u32) -> Result<File> {
+        let parent = self.resolve_parent_creating_with(path, &mut |_| mode, true)?;
+        let create = || -> Result<File> {
+            parent.create_directory(mode)?;
+            let directory = open_directory_at(parent.directory(), parent.leaf.as_bytes())?;
+            check_created_directory(parent.directory(), &directory)?;
+            Ok(directory)
+        };
+        create().with_context(|| format!("create confined directory {}", path.label()))
     }
 
     /// Create any missing parents of `path`, walking only through real
@@ -1633,7 +1879,8 @@ impl Root {
         path: &RelativePath,
         mode_for: &mut dyn FnMut(&[u8]) -> u32,
     ) -> Result<()> {
-        self.resolve_parent_creating_with(path, mode_for).map(drop)
+        self.resolve_parent_creating_with(path, mode_for, false)
+            .map(drop)
     }
 
     /// Keep the parent opened while creating missing ancestors so the caller
@@ -1643,13 +1890,15 @@ impl Root {
         path: &RelativePath,
         mode: u32,
     ) -> Result<ResolvedParent<'_>> {
-        self.resolve_parent_creating_with(path, &mut |_| mode)
+        self.resolve_parent_creating_with(path, &mut |_| mode, false)
     }
 
+    /// With `check`, each directory created here must be the one opened.
     fn resolve_parent_creating_with(
         &self,
         path: &RelativePath,
         mode_for: &mut dyn FnMut(&[u8]) -> u32,
+        check: bool,
     ) -> Result<ResolvedParent<'_>> {
         let (parents, leaf) = path.leaf()?;
         if parents.is_empty() {
@@ -1657,53 +1906,17 @@ impl Root {
         }
         #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
         self.check_test_name_limit(path)?;
-        if let Ok(directory) = open_directory_components_fast(&self.directory, parents) {
-            return Ok(ResolvedParent {
-                directory: DirectoryHandle::Owned(directory),
-                leaf: component_cstring(leaf),
-            });
-        }
-        let mut directory = self.directory.try_clone().context("duplicate root fd")?;
-        let mut end = 0;
-        for component in parents.split(|&b| b == b'/') {
-            end += component.len() + usize::from(end != 0);
-            match open_directory_at(&directory, component) {
-                Ok(child) => {
-                    directory = child;
-                    continue;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("resolve confined parent for {}", path.label()));
-                }
+        self.open_awaited(parents, mode_for)
+            .with_context(|| format!("create confined parent for {}", path.label()))?;
+        let (start, rest) = self.nearest(parents)?;
+        let directory = match open_directory_components_fast(start, rest) {
+            Ok(directory) => directory,
+            Err(_) => {
+                create_components(start, parents, rest, mode_for, check, &mut false)
+                    .with_context(|| format!("resolve confined parent for {}", path.label()))?
+                    .0
             }
-            let mode = mode_for(&parents[..end]);
-            let component = component_cstring(component);
-            loop {
-                let result = unsafe {
-                    libc::mkdirat(
-                        directory.as_raw_fd(),
-                        component.as_ptr(),
-                        (mode & 0o777) as libc::mode_t,
-                    )
-                };
-                if result == 0 {
-                    break;
-                }
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error)
-                        .with_context(|| format!("create confined parent for {}", path.label()));
-                }
-                break;
-            }
-            directory = open_directory_at(&directory, component.as_bytes())
-                .with_context(|| format!("open created confined parent for {}", path.label()))?;
-        }
+        };
         Ok(ResolvedParent {
             directory: DirectoryHandle::Owned(directory),
             leaf: component_cstring(leaf),
@@ -1713,6 +1926,12 @@ impl Root {
     pub fn metadata(&self, path: &RelativePath) -> Result<RootMetadata> {
         if path.is_empty() {
             return root_metadata_from_std(&self.directory.metadata()?);
+        }
+        let opened = self
+            .opened_at(path)
+            .with_context(|| format!("stat confined path {}", path.label()))?;
+        if let Some(directory) = opened {
+            return root_metadata_from_std(&directory.metadata()?);
         }
         let parent = self.resolve_parent(path)?;
         metadata_at(parent.directory.as_raw_fd(), &parent.leaf)
@@ -1761,19 +1980,21 @@ impl Root {
 
     /// The directory `path` is in.
     pub fn parent_directory(&self, path: &RelativePath) -> Result<File> {
-        let (parents, _) = path.leaf()?;
-        open_directory_components(&self.directory, parents)
-            .with_context(|| format!("resolve confined parent for {}", path.label()))
+        self.open_parent(path)
     }
 
     /// The permission bits a file created at `path` may have: its
     /// directory's default ACL's, when it has one, and otherwise those the
     /// umask leaves.
     pub fn creation_permissions(&self, path: &RelativePath) -> Result<u32> {
+        crate::inode_metadata::default_permissions(&self.open_parent(path)?)
+    }
+
+    fn open_parent(&self, path: &RelativePath) -> Result<File> {
         let (parents, _) = path.leaf()?;
-        let directory = open_directory_components(&self.directory, parents)
-            .with_context(|| format!("resolve confined parent for {}", path.label()))?;
-        crate::inode_metadata::default_permissions(&directory)
+        self.nearest_to_existing(parents)
+            .and_then(|(start, rest)| Ok(open_directory_components(start, rest)?))
+            .with_context(|| format!("resolve confined parent for {}", path.label()))
     }
 
     fn hold_parent<'a, 'p>(
@@ -1792,17 +2013,26 @@ impl Root {
             *held = Some(HeldParent {
                 root,
                 components: parents.to_vec(),
-                directory: open_directory_components(&self.directory, parents)
-                    .with_context(|| format!("resolve confined parent for {}", path.label()))?,
+                directory: self.open_parent(path)?,
                 permitted: None,
+                metadata: None,
+                inherited: None,
             });
         }
         Ok((held.as_mut().expect("the parent was just held"), leaf))
     }
 
     pub fn metadata_optional(&self, path: &RelativePath) -> Result<Option<RootMetadata>> {
-        if path.is_empty() {
-            return self.metadata(path).map(Some);
+        match self.opened_at(path) {
+            Ok(None) if !path.is_empty() => {}
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None)
+            }
+            _ => return self.metadata(path).map(Some),
         }
         let parent = self.resolve_parent(path)?;
         match metadata_at(parent.directory.as_raw_fd(), &parent.leaf) {
@@ -2077,11 +2307,14 @@ impl Root {
             let directory = if candidate.is_empty() {
                 Ok(DirectoryHandle::Borrowed(&self.directory))
             } else {
-                self.resolve_parent(&candidate).and_then(|parent| {
-                    open_directory_metadata_at(&parent.directory, parent.leaf.as_bytes())
-                        .map(DirectoryHandle::Owned)
-                        .map_err(anyhow::Error::from)
-                })
+                let directory = self.opened_at(&candidate).and_then(|opened| match opened {
+                    Some(directory) => directory.try_clone().map_err(anyhow::Error::from),
+                    None => self.resolve_parent(&candidate).and_then(|parent| {
+                        open_directory_metadata_at(&parent.directory, parent.leaf.as_bytes())
+                            .map_err(anyhow::Error::from)
+                    }),
+                });
+                directory.map(DirectoryHandle::Owned)
             };
             match directory {
                 Ok(directory) => {
@@ -2580,8 +2813,9 @@ impl Root {
         identity_relied_on: bool,
     ) -> Result<()> {
         let file = self.open_metadata(source)?;
+        let opened = root_metadata_from_std(&file.metadata()?)?;
         self.publish_open_hardlink(
-            (self, source, &file),
+            (self, source, &file, opened),
             target,
             identity,
             condition,
@@ -2589,16 +2823,17 @@ impl Root {
         )
     }
 
+    /// `publish_hardlink_to` from an open file, below another root perhaps,
+    /// whose metadata have just been read.
     pub fn publish_open_hardlink(
         &self,
-        (source_root, source, file): (&Root, &RelativePath, &File),
+        (source_root, source, file, opened): (&Root, &RelativePath, &File, RootMetadata),
         target: &RelativePath,
         identity: (u64, u64),
         condition: crate::TargetCondition,
         identity_relied_on: bool,
     ) -> Result<()> {
         use crate::TargetCondition::{Absent, Any, Matches, MatchesFingerprint};
-        let opened = root_metadata_from_std(&file.metadata()?)?;
         let parent = self.resolve_parent(target)?;
         // A hard link names its file on the file's own filesystem, so the
         // profile is that filesystem's, read through the file itself. A
@@ -2645,6 +2880,7 @@ impl Root {
         // the file.
         let euid = unsafe { libc::geteuid() };
         if euid != 0
+            && Some(opened.uid) != known_created_owner(opened.dev)
             && parent.directory.metadata()?.dev() == opened.dev
             && Some(opened.uid) != created_owner(&parent.directory, opened.dev)
         {
@@ -2653,6 +2889,63 @@ impl Root {
                 target.label(),
                 source.label()
             );
+        }
+        let refused = |error: anyhow::Error| {
+            let Some(cause) = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<io::Error>())
+            else {
+                return error;
+            };
+            if !std::ptr::eq(self, source_root)
+                && (publication::links_unsupported(cause)
+                    || matches!(
+                        cause.raw_os_error(),
+                        Some(libc::EXDEV | libc::EMLINK | libc::EPERM | libc::EACCES | libc::EROFS)
+                    ))
+            {
+                error.context(LinkUnavailable)
+            } else if publication::links_unsupported(cause) {
+                unsupported("does not support hard links")
+            } else if cause.raw_os_error() == Some(libc::EIO) && !profile.audited {
+                // As for publication (`publication::link_falls_back`), EIO
+                // may mean an I/O error or no hard links here.
+                unsupported(&format!("may not support hard links: {cause}"))
+            } else {
+                error
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let source_name = CString::new(crate::sys::proc_fd_path(file))?;
+        #[cfg(not(target_os = "linux"))]
+        let source_parent = source_root.resolve_parent(source)?;
+        #[cfg(any(target_os = "linux", test))]
+        let _permit = self.mutation_permit(target)?;
+        // On Linux the link is made from the descriptor checked above, so a
+        // new name needs no temporary: one link to the final name, which the
+        // kernel refuses while the name exists. Elsewhere the source is
+        // linked by name, and the temporary lets the receiver check what it
+        // linked before publishing it.
+        #[cfg(target_os = "linux")]
+        let link_final_name = || {
+            retry_zero(|| unsafe {
+                libc::linkat(
+                    libc::AT_FDCWD,
+                    source_name.as_ptr(),
+                    parent.directory.as_raw_fd(),
+                    parent.leaf.as_ptr(),
+                    libc::AT_SYMLINK_FOLLOW,
+                )
+            })
+        };
+        let publishing = || format!("publish hardlink {}", target.label());
+        // Most names are new. What has this one is replaced below.
+        #[cfg(target_os = "linux")]
+        if condition == Any {
+            match link_final_name() {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                linked => return linked.with_context(publishing).map_err(refused),
+            }
         }
         let existing = match metadata_at(parent.directory.as_raw_fd(), &parent.leaf) {
             Ok(existing) => Some(existing),
@@ -2696,55 +2989,9 @@ impl Root {
             }
             (Any | Absent | Matches { .. }, _) => {}
         }
-        let refused = |error: anyhow::Error| {
-            let Some(cause) = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<io::Error>())
-            else {
-                return error;
-            };
-            if !std::ptr::eq(self, source_root)
-                && (publication::links_unsupported(cause)
-                    || matches!(
-                        cause.raw_os_error(),
-                        Some(libc::EXDEV | libc::EMLINK | libc::EPERM | libc::EACCES | libc::EROFS)
-                    ))
-            {
-                error.context(LinkUnavailable)
-            } else if publication::links_unsupported(cause) {
-                unsupported("does not support hard links")
-            } else if cause.raw_os_error() == Some(libc::EIO) && !profile.audited {
-                // As for publication (`publication::link_falls_back`), EIO
-                // may mean an I/O error or no hard links here.
-                unsupported(&format!("may not support hard links: {cause}"))
-            } else {
-                error
-            }
-        };
-        #[cfg(target_os = "linux")]
-        let source_name = CString::new(crate::sys::proc_fd_path(file))?;
-        #[cfg(not(target_os = "linux"))]
-        let source_parent = source_root.resolve_parent(source)?;
-        #[cfg(any(target_os = "linux", test))]
-        let _permit = self.mutation_permit(target)?;
-        // On Linux the link is made from the descriptor checked above, so a
-        // new name needs no temporary: one link to the final name, which the
-        // kernel refuses while the name exists. Elsewhere the source is
-        // linked by name, and the temporary lets the receiver check what it
-        // linked before publishing it.
         #[cfg(target_os = "linux")]
         if condition == Absent {
-            return retry_zero(|| unsafe {
-                libc::linkat(
-                    libc::AT_FDCWD,
-                    source_name.as_ptr(),
-                    parent.directory.as_raw_fd(),
-                    parent.leaf.as_ptr(),
-                    libc::AT_SYMLINK_FOLLOW,
-                )
-            })
-            .with_context(|| format!("publish hardlink {}", target.label()))
-            .map_err(refused);
+            return link_final_name().with_context(publishing).map_err(refused);
         }
         let temporary = create_temporary(&parent, |fd, name| {
             #[cfg(target_os = "linux")]
@@ -2810,7 +3057,7 @@ impl Root {
                         0,
                     )
                 })
-                .with_context(|| format!("publish hardlink {}", target.label())),
+                .with_context(publishing),
                 Matches { dev, ino } => {
                     if !self
                         .exchange(
@@ -2821,7 +3068,7 @@ impl Root {
                             directory,
                             &parent.leaf,
                         )
-                        .with_context(|| format!("publish hardlink {}", target.label()))?
+                        .with_context(publishing)?
                     {
                         let aside = self.publish_over_moved_aside(
                             &mut profile,
@@ -2855,7 +3102,7 @@ impl Root {
                         parent.leaf.as_ptr(),
                     )
                 })
-                .with_context(|| format!("publish hardlink {}", target.label())),
+                .with_context(publishing),
             }
         })();
         match (&result, condition) {
@@ -3543,10 +3790,7 @@ impl Root {
         let directory = if parents.is_empty() {
             DirectoryHandle::Borrowed(&self.directory)
         } else {
-            DirectoryHandle::Owned(
-                open_directory_components(&self.directory, parents)
-                    .with_context(|| format!("resolve confined parent for {}", path.label()))?,
-            )
+            DirectoryHandle::Owned(self.open_parent(path)?)
         };
         Ok(ResolvedParent {
             directory,
@@ -3580,17 +3824,39 @@ impl std::ops::Deref for DirectoryHandle<'_> {
     }
 }
 
-/// A directory `Root::receiver_file_mode` or `Root::open_metadata_held`
-/// keeps open between names, with the permissions its default ACL lets new
-/// entries have, once read.
+/// A directory that is kept open between names in it, as by
+/// `Root::receiver_file_mode`, with what has been read of it: the permissions
+/// its default ACL lets new entries have, its metadata, and what they inherit.
 pub struct HeldParent {
     root: u64,
     components: Vec<u8>,
     directory: File,
     permitted: Option<u32>,
+    metadata: Option<std::fs::Metadata>,
+    inherited: Option<crate::inode_metadata::Inherited>,
 }
 
 impl HeldParent {
+    pub fn directory(&self) -> &File {
+        &self.directory
+    }
+
+    /// The directory's metadata, as the first name in it found them.
+    pub fn metadata(&mut self) -> io::Result<&std::fs::Metadata> {
+        if self.metadata.is_none() {
+            self.metadata = Some(self.directory.metadata()?);
+        }
+        Ok(self.metadata.as_ref().expect("read above"))
+    }
+
+    /// The same for what a new file in it gets of its ACL.
+    pub fn inherited_acl(&mut self) -> Result<crate::inode_metadata::Inherited> {
+        if self.inherited.is_none() {
+            self.inherited = Some(crate::inode_metadata::inherited_acl(&self.directory)?);
+        }
+        Ok(self.inherited.clone().expect("read above"))
+    }
+
     fn creation_mode(&mut self, proposed: u32) -> Result<u32> {
         let permitted = if let Some(permitted) = self.permitted {
             permitted
@@ -4188,6 +4454,69 @@ fn open_directory_components(parent: &File, path: &[u8]) -> io::Result<File> {
     }
 }
 
+/// The rest of `path` beneath `directory`, empty if they are the same.
+fn beneath_or_at<'p>(path: &'p [u8], directory: &[u8]) -> Option<&'p [u8]> {
+    match path.strip_prefix(directory)? {
+        [] => Some(&[]),
+        [b'/', rest @ ..] => Some(rest),
+        _ => None,
+    }
+}
+
+/// Open the directory `rest` beneath `start`, creating what is missing of
+/// it. `path`, which ends with `rest`, is how `mode_for` knows it. With
+/// `check`, each directory created here must be the one opened. Says whether
+/// the last component was created here, and `any_created` whether any was,
+/// also when this fails.
+fn create_components(
+    start: &File,
+    path: &[u8],
+    rest: &[u8],
+    mode_for: &mut dyn FnMut(&[u8]) -> u32,
+    check: bool,
+    any_created: &mut bool,
+) -> Result<(File, bool)> {
+    let mut directory = start.try_clone().context("duplicate directory fd")?;
+    let mut end = path.len() - rest.len();
+    let mut created = false;
+    for component in rest.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
+        end += component.len() + usize::from(end != 0 && path[end - 1] != b'/');
+        created = false;
+        match open_directory_at(&directory, component) {
+            Ok(child) => {
+                directory = child;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("open a directory on the way"),
+        }
+        let mode = mode_for(&path[..end]);
+        let name = component_cstring(component);
+        match retry_zero(|| unsafe {
+            libc::mkdirat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                (mode & 0o777) as libc::mode_t,
+            )
+        }) {
+            Ok(()) => created = true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("create a directory on the way"),
+        }
+        *any_created |= created;
+        #[cfg(debug_assertions)]
+        if created {
+            crate::hold_created_directory_for_test(&path[..end])?;
+        }
+        let child = open_directory_at(&directory, component).context("open a new directory")?;
+        if created && check {
+            check_created_directory(&directory, &child)?;
+        }
+        directory = child;
+    }
+    Ok((directory, created))
+}
+
 fn open_directory_components_one_at_a_time(parent: &File, path: &[u8]) -> io::Result<File> {
     if path.is_empty() {
         return parent.try_clone();
@@ -4395,18 +4724,22 @@ fn probe_created_owner_unnamed(directory: &File) -> Option<(u64, u32)> {
     None
 }
 
-/// Create a file in `directory` and call `read` with it, to learn what the
-/// filesystem gives new files there, such as a security label. Linux makes
-/// the file unnamed where the filesystem can; elsewhere a named file is
-/// created, closed and removed, which leaves the directory's modification
-/// time changed.
-pub fn with_new_file<T>(directory: &File, read: impl FnOnce(&File) -> T) -> io::Result<T> {
+/// Create a file in `directory` with the permissions `mode` and call `read`
+/// with it, to learn what the filesystem gives such files there: a security
+/// label, or on NFSv4 an access list. Linux makes the file unnamed where the
+/// filesystem can; elsewhere a named file is created, closed and removed,
+/// which leaves the directory's modification time changed.
+pub fn with_new_file<T>(
+    directory: &File,
+    mode: u32,
+    read: impl FnOnce(&File) -> T,
+) -> io::Result<T> {
     #[cfg(target_os = "linux")]
     if let Ok(file) = open_at(
         directory.as_raw_fd(),
         c".",
         libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
-        0o600,
+        mode,
     ) {
         note_probe_for_test();
         return Ok(read(&file));
@@ -4426,16 +4759,17 @@ pub fn with_new_file<T>(directory: &File, read: impl FnOnce(&File) -> T) -> io::
         directory.as_raw_fd(),
         &name,
         libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0o600,
+        mode,
     )?;
     let created = file.metadata()?;
     let value = read(&file);
-    // Closed first, so that a network filesystem need not keep it under
-    // another name; then only the file created is removed.
+    // Only the file created is removed. Some network filesystems number a
+    // file anew once nobody has it open, and others keep an open one under
+    // another name.
+    let same = metadata_at(directory.as_raw_fd(), &name)
+        .is_ok_and(|named| (named.dev, named.ino) == (created.dev(), created.ino()));
     drop(file);
-    if metadata_at(directory.as_raw_fd(), &name)
-        .is_ok_and(|named| (named.dev, named.ino) == (created.dev(), created.ino()))
-    {
+    if same {
         let _ = retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) });
     }
     Ok(value)
@@ -4500,6 +4834,40 @@ pub fn created_owner(directory: &File, dev: u64) -> Option<u32> {
     }
     let (probed, uid) = probe_created_owner(directory).ok()?;
     (probed == dev).then_some(uid)
+}
+
+/// Check that `directory`, just opened by its name in `parent`, is the one
+/// this process created there. Creating a directory does not open it, so
+/// another account that can rename entries in `parent` can put a directory of
+/// its own in its place in between. That one shows its owner, wherever the
+/// filesystem shows any.
+pub fn check_created_directory(parent: &File, directory: &File) -> Result<()> {
+    let shown = directory
+        .metadata()
+        .context("inspect the new directory")?
+        .uid();
+    if shown == own_uid() {
+        return Ok(());
+    }
+    // Some filesystems show another owner for what this account creates, and
+    // Samba's `inherit owner` a different one in each directory. A new file
+    // in this one shows which. Creating it opens it too, so that nothing can
+    // take its place.
+    let expected = if crate::fs_caps::reports_owners_for_set_id(parent) {
+        own_uid()
+    } else {
+        match with_new_file(parent, 0o600, |file| file.metadata()) {
+            Ok(Ok(file)) => file.uid(),
+            // Nobody can say. An owner is never assumed.
+            _ => return Ok(()),
+        }
+    };
+    if shown != expected {
+        bail!(
+            "another directory took the place of the new one (it belongs to user ID {shown}, not {expected})"
+        );
+    }
+    Ok(())
 }
 
 /// Create a file in `directory` to learn the owner files this process

@@ -77,6 +77,19 @@ fn stream_ready(fd: i32, events: i16, timeout_ms: i32) -> i32 {
     unsafe { libc::poll(&mut poll, 1, timeout_ms) }
 }
 
+/// How a read that has some bytes goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum More {
+    /// Read more, however long that takes.
+    Read,
+    /// Read what is there, or wait a little and ask again.
+    Wait,
+    /// Read what is there, and stop.
+    Stop,
+}
+
+const WAIT_MS: i32 = 5;
+
 /// A caller-owned descriptor, or an explicitly selected local FIFO.
 #[derive(Clone, Debug)]
 pub(crate) enum Source {
@@ -167,7 +180,6 @@ pub(crate) struct Descriptor {
     retired: Arc<Retirement>,
     metadata: Option<std::fs::Metadata>,
     original: i32,
-    descriptor_flags: i32,
     cancelled: Arc<AtomicBool>,
 }
 impl Descriptor {
@@ -185,8 +197,7 @@ impl Descriptor {
                     .context("make owned stream cancellable");
             }
         }
-        // The original is now ours to close, not a caller descriptor whose
-        // close-on-exec flags must be restored when the duplicate is dropped.
+        // The original is ours to close, not a caller's.
         result.original = -1;
         Ok(result)
     }
@@ -220,18 +231,16 @@ impl Descriptor {
         if kind.is_fifo() {
             enlarge_pipe(&file);
         }
-        let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         let result = Self {
             file,
             retired: Arc::default(),
             metadata: kind.is_file().then_some(metadata),
             original: fd,
-            descriptor_flags,
             cancelled,
         };
-        if fd > 2
-            && unsafe { libc::fcntl(fd, libc::F_SETFD, descriptor_flags | libc::FD_CLOEXEC) } < 0
-        {
+        // No program that syq starts may get the original, however late. This
+        // flag is syq's own, so its caller need not get it back.
+        if fd > 2 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(std::io::Error::last_os_error())
                 .context("protect stream descriptor inheritance");
         }
@@ -320,7 +329,17 @@ impl Descriptor {
         &mut self,
         size: usize,
         fill: bool,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.read_while(size, bytes, |_| if fill { More::Read } else { More::Stop })
+    }
+    /// Read up to `size` bytes. Once there are some, `more` says how to go on,
+    /// from how many there are.
+    pub(crate) fn read_while(
+        &mut self,
+        size: usize,
         mut bytes: Vec<u8>,
+        more: impl Fn(usize) -> More,
     ) -> Result<Vec<u8>> {
         bytes.clear();
         bytes
@@ -328,9 +347,18 @@ impl Descriptor {
             .context("allocate stream part")?;
         while bytes.len() < size {
             self.check_cancelled()?;
-            if !bytes.is_empty() && !fill {
-                let ready = stream_ready(self.file.as_raw_fd(), libc::POLLIN, 0);
+            let how = if bytes.is_empty() {
+                More::Read
+            } else {
+                more(bytes.len())
+            };
+            if how != More::Read {
+                let wait = if how == More::Wait { WAIT_MS } else { 0 };
+                let ready = stream_ready(self.file.as_raw_fd(), libc::POLLIN, wait);
                 if ready == 0 {
+                    if how == More::Wait {
+                        continue;
+                    }
                     break;
                 }
                 if ready < 0 {
@@ -395,11 +423,6 @@ impl Drop for Descriptor {
             .done
             .store(true, std::sync::atomic::Ordering::Release);
         self.retired.changed.notify_waiters();
-        unsafe {
-            if self.original > 2 {
-                libc::fcntl(self.original, libc::F_SETFD, self.descriptor_flags);
-            }
-        }
     }
 }
 
@@ -427,7 +450,10 @@ mod tests {
             let (source, mut producer) = UnixStream::pair().unwrap();
             source.set_nonblocking(nonblocking).unwrap();
             let original = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFL) };
-            let inherited_flags = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(
+                unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETFD, 0) },
+                0
+            );
             let input = Descriptor::open(source.as_raw_fd(), true, Arc::default()).unwrap();
             assert_eq!(
                 unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFL) },
@@ -446,9 +472,10 @@ mod tests {
                 assert_eq!(&data[..], b"payload");
                 drop(input);
             });
+            // Programs that syq starts later must not get it either.
             assert_eq!(
                 unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFD) },
-                inherited_flags
+                libc::FD_CLOEXEC
             );
             assert_eq!(
                 unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFL) },

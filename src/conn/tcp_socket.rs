@@ -168,6 +168,10 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
         receive_window_limited_us: field!(tcpi_rwnd_limited, info.tcpi_rwnd_limited),
         send_buffer_limited_us: field!(tcpi_sndbuf_limited, info.tcpi_sndbuf_limited),
         ecn_ce_delivered: field!(tcpi_delivered_ce, info.tcpi_delivered_ce.into()),
+        bytes_delivered: field!(
+            tcpi_bytes_received,
+            info.tcpi_bytes_acked + info.tcpi_bytes_received
+        ),
     })
 }
 
@@ -258,6 +262,12 @@ pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
         receive_window_limited_us: None,
         send_buffer_limited_us: None,
         ecn_ce_delivered: None,
+        // Darwin does not count what was acknowledged, so this has what is on
+        // its way too.
+        bytes_delivered: field!(
+            tcpi_rxbytes,
+            (info.tcpi_txbytes + info.tcpi_rxbytes).saturating_sub(info.tcpi_txretransmitbytes)
+        ),
     })
 }
 

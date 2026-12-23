@@ -180,6 +180,28 @@ class GroupTests(unittest.TestCase):
             self.assertFalse(name.startswith("#"), name)
         self.assertEqual(len(names), len(set(names)))
 
+    def test_schedule_groups_puts_heavy_groups_first(self):
+        groups = self.groups()
+        scheduled = real_ssh.schedule_groups(groups)
+        self.assertEqual(sorted(scheduled), sorted(groups))
+        # Known heavy groups that appear late in scenarios.sh must start early.
+        names = [group[0] for group in scheduled]
+        self.assertLess(names.index("login keys sign restricted copies"), 6)
+        self.assertLess(names.index("forward copies authorized through the return connection"), 3)
+        self.assertLess(names.index("storage authorization through the return connection"), 8)
+        # Every weighted case name still exists in scenarios.sh.
+        all_cases = {name for group in groups for name in group}
+        self.assertTrue(set(real_ssh.HEAVY_CASE_WEIGHTS).issubset(all_cases),
+                        set(real_ssh.HEAVY_CASE_WEIGHTS) - all_cases)
+
+    def test_default_jobs_scales_for_small_hosts(self):
+        self.assertEqual(real_ssh.default_jobs(1), 2)
+        self.assertEqual(real_ssh.default_jobs(2), 2)
+        self.assertEqual(real_ssh.default_jobs(4), 4)
+        self.assertEqual(real_ssh.default_jobs(6), 6)
+        self.assertEqual(real_ssh.default_jobs(8), 6)
+        self.assertEqual(real_ssh.default_jobs(0), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

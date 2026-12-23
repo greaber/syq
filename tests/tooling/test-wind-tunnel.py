@@ -9,8 +9,13 @@ import math
 import os
 from pathlib import Path
 import random
+import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -400,6 +405,11 @@ class Situations(unittest.TestCase):
                 cases = situations.cases(situation.dials, 1, workers)
                 json.dumps(cases)
                 self.assertEqual("workers=8" in cases[-1]["arguments"], workers == 8)
+
+    def test_data_goes_the_way_the_place_says(self):
+        for place, refused in (("ssh", {"--no-tcp"}), ("tcp", {"--no-udp"}), ("disk", set())):
+            arguments = situations.cases({"files": 10, "place": place}, 1, None)[-1]["arguments"]
+            self.assertEqual({"--no-tcp", "--no-udp"} & set(arguments), refused, msg=place)
 
     def test_dials_that_would_not_do_what_they_say_are_refused(self):
         for dials in ({"flies": 3},
@@ -931,6 +941,64 @@ class Simulator(unittest.TestCase):
         self.assertRegex(text, others[1].name + r" .*1\.50× as long  simulator: no real difference")
 
 
+class Machines(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("setpriv"), "the wind tunnel needs Linux")
+    def test_none_outlives_a_run_that_was_killed(self):
+        """Neither one that runs already nor one that is only just starting."""
+        code = """
+import sys, threading
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from wind_tunnel import machine, situations
+machine.WORK = Path(sys.argv[2])
+tunnel = object.__new__(machine.Tunnel)
+tunnel.__dict__.update(real=True, preload="", processes=set(), stopping=False, lock=threading.Lock())
+tunnel._command = lambda *_: ["sh", "-c", 'echo $$ > "$0.new"; mv "$0.new" "$0"; exec sleep 300',
+                              sys.argv[2] + "/running"]
+tunnel._run(machine.Copy(machine.Build("x", "", Path("x")), situations.cases({"files": 10}, 1, 8)))
+"""
+        def until(condition):
+            limit = time.monotonic() + 30
+            while not condition():
+                self.assertLess(time.monotonic(), limit)
+                time.sleep(0.01)
+
+        def ended(pid):
+            try:
+                stat = Path("/proc", pid, "stat").read_text(encoding="ascii")
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            return stat.rpartition(")")[2].split()[0] == "Z"
+        for when in ("running", "starting"):
+            with self.subTest(when), tempfile.TemporaryDirectory() as directory:
+                pid, go_on = Path(directory, when), Path(directory, "go-on")
+                # Holds the start back before the system is told to end it.
+                slow = Path(directory, "bin", "setpriv")
+                slow.parent.mkdir()
+                slow.write_text(f"""#!/bin/sh
+echo $$ > '{directory}/starting.new'; mv '{directory}/starting.new' '{directory}/starting'
+while [ ! -e '{go_on}' ]; do sleep 0.01; [ -d '{directory}' ] || exit 1; done
+exec '{shutil.which("setpriv")}' "$@"
+""", encoding="utf-8")
+                slow.chmod(0o755)
+                if when == "running":
+                    go_on.touch()
+                path = f"{slow.parent}{os.pathsep}{os.environ['PATH']}"
+                with subprocess.Popen([sys.executable, "-c", code, str(support.SCRIPTS), directory],
+                                      env=os.environ | {"PATH": path}) as run:
+                    try:
+                        until(lambda: pid.exists() or run.poll() is not None)
+                    finally:
+                        run.kill()
+                go_on.touch()
+                machine_pid = pid.read_text(encoding="ascii").strip()
+                try:
+                    until(lambda: ended(machine_pid))
+                finally:
+                    if not ended(machine_pid):
+                        os.kill(int(machine_pid), signal.SIGKILL)
+
+
 class Builds(unittest.TestCase):
     def test_a_copy_that_went_wrong_is_tried_again(self):
         """A server that did not start once must not fail every later run."""
@@ -990,6 +1058,161 @@ class Builds(unittest.TestCase):
                 with self.assertRaisesRegex(ToolError, "neither a Git revision"):
                     machine.source_of("no-such-branch")
 
+    def test_tree_digest_ignores_commits_outside_binary_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return output("git", "-C", directory, "-c", "user.name=a", "-c", "user.email=b",
+                              *args).strip()
+            git("init", "-q")
+            Path(directory, "src").mkdir()
+            Path(directory, "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            Path(directory, "README.md").write_text("one\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "first")
+            first = git("rev-parse", "HEAD")
+            Path(directory, "README.md").write_text("two\n", encoding="utf-8")
+            git("commit", "-qam", "docs only")
+            docs = git("rev-parse", "HEAD")
+            Path(directory, "src/main.rs").write_text("fn main() { let _ = 1; }\n", encoding="utf-8")
+            git("commit", "-qam", "code change")
+            code = git("rev-parse", "HEAD")
+            with mock.patch.object(machine, "ROOT", Path(directory)):
+                d_first = machine.tree_digest(first, machine.BINARY_INPUTS)
+                d_docs = machine.tree_digest(docs, machine.BINARY_INPUTS)
+                d_code = machine.tree_digest(code, machine.BINARY_INPUTS)
+            self.assertEqual(len(d_first), 40)
+            self.assertEqual(d_first, d_docs)
+            self.assertNotEqual(d_first, d_code)
+
+    def test_cache_directory_uses_shared_env_or_xdg_cache(self):
+        with mock.patch.dict(os.environ, {"SYQ_WIND_TUNNEL_CACHE": "/custom/wt"}, clear=False):
+            self.assertEqual(machine.cache_directory(), Path("/custom/wt"))
+        with mock.patch.dict(os.environ, {"SYQ_WIND_TUNNEL_CACHE": "relative/wt"}, clear=False):
+            self.assertTrue(machine.cache_directory().is_absolute())
+            self.assertEqual(machine.cache_directory(), Path("relative/wt").resolve())
+        env = {k: v for k, v in os.environ.items() if k != "SYQ_WIND_TUNNEL_CACHE"}
+        env["XDG_CACHE_HOME"] = "/xdg/cache"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(machine.cache_directory(), Path("/xdg/cache/syq/wind-tunnel"))
+
+    def test_compare_no_sweep_skips_fixed_counts_and_reports_changes(self):
+        ran = []
+
+        class Tunnel:
+            def __init__(self, jobs=None, real=False):
+                self.jobs, self.real = jobs, real
+
+            def run(self, copies, _label):
+                for copy in copies:
+                    ran.append((copy.build.name, copy.cases[-1]["arguments"]))
+                return [result(10 if copy.build.name == "old" else 20) for copy in copies]
+
+        def build(name, _source, release=False):
+            return machine.Build(name, name, Path(f"{name}-{release}"))
+
+        cli = command_line()
+        options = argparse.Namespace(only=["far"], build="new", base="old", draws=1, jobs=2,
+                                     html=None, no_sweep=True)
+        with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
+                                  WORK=Path("/var/tmp/wt")),
+              contextlib.redirect_stdout(io.StringIO()) as said):
+            cli.compare(options)
+        self.assertEqual(len(ran), 2)
+        self.assertTrue(all("workers=" not in args[-1] for _, args in ran))
+        self.assertIn("Slower in 1", said.getvalue())
+        self.assertNotIn("best fixed count", said.getvalue())
+        with mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
+                                 WORK=Path("/var/tmp/wt")):
+            with self.assertRaisesRegex(ToolError, "omit --no-sweep"):
+                cli.compare(argparse.Namespace(**(vars(options) | {"html": "out.html"})))
+            with self.assertRaisesRegex(ToolError, "two different builds"):
+                cli.compare(argparse.Namespace(**(vars(options) | {"base": "new"})))
+        with (mock.patch.object(machine, "build", side_effect=AssertionError("should not build")),
+              mock.patch.object(machine, "source_of", str)):
+            with self.assertRaisesRegex(ToolError, "omit --no-sweep"):
+                cli.compare(argparse.Namespace(**(vars(options) | {"html": "out.html"})))
+            with mock.patch.object(machine, "WORK", Path("/tmp/wt")):
+                with self.assertRaisesRegex(ToolError, "SYQ_WIND_TUNNEL_CACHE"):
+                    cli.compare(options)
+        with tempfile.TemporaryDirectory() as directory:
+            html = Path(directory) / "missing-parent/report.html"
+            with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
+                                      WORK=Path("/var/tmp/wt")),
+                  contextlib.redirect_stdout(io.StringIO())):
+                cli.compare(argparse.Namespace(only=["far"], build="new", base="old", draws=1,
+                                               jobs=2, html=str(html), no_sweep=False))
+            self.assertTrue(html.is_file())
+
+    def test_guest_visible_rejects_masked_directories(self):
+        for bad in ("/tmp/wt", "/root/.cache/syq", "/run/wt", "/proc/self", "/sys/fs"):
+            with self.assertRaisesRegex(ToolError, "SYQ_WIND_TUNNEL_CACHE"):
+                machine.require_guest_visible(bad, "wind-tunnel cache")
+        machine.require_guest_visible("/var/tmp/wt", "wind-tunnel cache")
+        with tempfile.TemporaryDirectory() as directory:
+            real_tmp = Path(directory) / "private-tmp"
+            real_tmp.mkdir()
+            link_tmp = Path(directory) / "tmp-link"
+            link_tmp.symlink_to(real_tmp)
+            with mock.patch.object(machine, "GUEST_MASKED", (link_tmp,)):
+                with self.assertRaisesRegex(ToolError, "SYQ_WIND_TUNNEL_CACHE"):
+                    machine.require_guest_visible(link_tmp / "wt", "wind-tunnel cache")
+
+    def test_build_recipe_includes_toolchain_and_build_script_env(self):
+        seen = []
+
+        def fake_rustc(compiler, tc, _path):
+            seen.append((compiler, tc))
+            return f"{compiler} {tc}"
+
+        with mock.patch.object(machine, "_rustc_version", side_effect=fake_rustc):
+            with mock.patch.dict(os.environ, {}, clear=True):
+                plain = machine.build_recipe(release=False)
+            with mock.patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "nightly"}, clear=True):
+                nightly = machine.build_recipe(release=False)
+            with mock.patch.dict(os.environ, {"CARGO_BUILD_RUSTC": "/alt/rustc"}, clear=True):
+                alt_compiler = machine.build_recipe(release=False)
+            with mock.patch.dict(os.environ, {"LIBSQLITE3_FLAGS": "-DFOO"}, clear=True):
+                sqlite_flags = machine.build_recipe(release=False)
+            with mock.patch.dict(os.environ, {"SYQ_RELEASE_BUILD": "1"}, clear=True):
+                release_flag = machine.build_recipe(release=False)
+        self.assertEqual(len({plain, nightly, alt_compiler, sqlite_flags, release_flag}), 5)
+        self.assertIn(("/alt/rustc", None), seen)
+
+    def test_binary_inputs_match_build_rs(self):
+        text = (machine.ROOT / "build.rs").read_text(encoding="utf-8")
+        block = text.split("const BINARY_INPUTS: &[&str] = &[", 1)[1].split("];", 1)[0]
+        from_rust = tuple(line.strip().strip('",') for line in block.splitlines()
+                          if line.strip().startswith('"'))
+        self.assertEqual(machine.BINARY_INPUTS, from_rust)
+
+    def test_guest_reuses_cached_binaries_and_isolates_cargo_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "checkout"
+            work = Path(directory) / "cache"
+            (root / "tests/wind-tunnel/src").mkdir(parents=True)
+            (root / "tests/wind-tunnel/Cargo.toml").write_text("[package]\nname='g'\n", encoding="utf-8")
+            (root / "tests/wind-tunnel/Cargo.lock").write_text("", encoding="utf-8")
+            (root / "tests/wind-tunnel/src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            built_targets = []
+
+            def fake_cargo(*args, cwd=None, env=None, **_kwargs):
+                target = Path(env["CARGO_TARGET_DIR"])
+                built_targets.append((target, cwd))
+                (target / "release").mkdir(parents=True, exist_ok=True)
+                (target / "release/wind-tunnel").write_bytes(b"guest-bin")
+                (target / "release/libwind_tunnel_preload.so").write_bytes(b"preload-so")
+                return ""
+
+            with (mock.patch.multiple(machine, ROOT=root, GUEST=root / "tests/wind-tunnel", WORK=work),
+                  mock.patch.object(machine, "_rustc_version", return_value="rustc 1.94.1"),
+                  mock.patch.object(machine, "output", side_effect=fake_cargo)):
+                first = machine.guest()
+                second = machine.guest()
+            self.assertEqual(first, second)
+            self.assertEqual(built_targets, [(root / "target/wind-tunnel/guest", root)])
+            self.assertTrue((root / "target/wind-tunnel/guest.lock").exists())
+            self.assertTrue(all(path.is_relative_to(work / "guest") for path in first))
+
 
 class CommandLine(unittest.TestCase):
     def test_situations_that_cannot_be_run_are_refused_by_name(self):
@@ -1028,7 +1251,7 @@ class CommandLine(unittest.TestCase):
         options = argparse.Namespace(only=["far", "fast-small"], build="new", base="old", draws=1,
                                      jobs=8)
         with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
-                                  say=lambda _text: None),
+                                  WORK=Path("/var/tmp/wt"), say=lambda _text: None),
               contextlib.redirect_stdout(io.StringIO()) as said):
             command_line().real(options)
         # Real copies: two builds and the best fixed count, then two builds.

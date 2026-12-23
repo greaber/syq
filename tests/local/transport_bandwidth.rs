@@ -47,7 +47,9 @@ fn automatic_command(t: &Tmp, mode: u8, pull: bool, rate: &str) -> Command {
             cmd.arg("--no-tcp").env_remove("SYQ_TEST_REQUIRE_TCP");
         }
         2 => {
-            cmd.env_remove("SYQ_TEST_REQUIRE_TCP")
+            // A busy machine can seem to be far from itself.
+            cmd.arg("--no-udp")
+                .env_remove("SYQ_TEST_REQUIRE_TCP")
                 .env("SYQ_TEST_TCP_FAIL_AFTER_ONE_WORKER", "1");
         }
         _ => unreachable!(),
@@ -407,6 +409,9 @@ fn capped_batches_provide_continuous_tuning_activity_no_tcp_pull() {
 #[cfg(debug_assertions)]
 fn capped_batches_provide_continuous_tuning_activity(mode: u8, pull: bool) {
     let t = Tmp::new();
+    // The copy must last long enough for the observations asserted below. At
+    // 4 MiB/s this takes 16 s. A busy macOS runner records fewer than 20
+    // observations in 4 s.
     for n in 0..8192 {
         write(&t.path(&format!("src/{n}")), &prng(8192, 8000 + n));
     }

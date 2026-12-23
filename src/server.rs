@@ -2643,6 +2643,7 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
         "prepare" => matches!(request, Request::Prepare { .. }),
         "put-small-batch" => matches!(request, Request::PutSmallBatch(_)),
         "read-small-batch" => matches!(request, Request::ReadSmallBatch(_)),
+        "file-hash" => matches!(request, Request::FileHash { .. }),
         "finalize" => matches!(request, Request::Finalize { .. }),
         "patch-data" => matches!(request, Request::PatchData { .. }),
         _ => false,

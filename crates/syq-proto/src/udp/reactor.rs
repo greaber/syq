@@ -29,7 +29,8 @@ const DOUBT: Time = if cfg!(test) {
 } else {
     20 * SECOND
 };
-/// How often to check whether to stop when nothing else happens.
+/// How often to check whether to stop when nothing else happens, and whether
+/// something holds packets back.
 const CHECK: Time = 50 * MILLISECOND;
 /// A server that nobody has asked for anything after this long is not needed.
 const UNASKED: Time = 30 * SECOND;
@@ -72,6 +73,15 @@ struct Entry {
 
 /// Whether to give up on a server that has gone silent.
 pub(super) type GiveUp = Arc<dyn Fn() -> bool + Send + Sync>;
+/// What to do when something on the way seems to hold packets back.
+pub(super) type HeldBack = Arc<dyn Fn() + Send + Sync>;
+
+/// What a client leaves to its owner to decide.
+#[derive(Clone)]
+pub(super) struct Doubts {
+    pub(super) give_up: GiveUp,
+    pub(super) held_back: HeldBack,
+}
 
 /// A connection on its way from one reactor to another.
 pub(super) struct Moved {
@@ -93,11 +103,13 @@ pub(super) struct Reactor {
     entries: Vec<Option<Entry>>,
     slots: HashMap<u32, usize>,
     accepting: Option<Accepting>,
-    /// What decides whether to give up, when it was last asked, and whether it
-    /// has yet to answer.
-    give_up: Option<GiveUp>,
+    doubts: Option<Doubts>,
+    /// When it was last asked whether to give up, and whether that is yet to be
+    /// answered.
     asked_at: Time,
     asking: bool,
+    /// When it was last checked whether something seems to hold packets back.
+    checked_at: Time,
     sender: Sender,
     receiver: Receiver,
     /// Packets the socket had no room for: whose they are, from where, and
@@ -120,7 +132,7 @@ impl Reactor {
         engine: Engine,
         mailbox: Arc<Mailbox>,
         accepting: Option<Accepting>,
-        give_up: Option<GiveUp>,
+        doubts: Option<Doubts>,
     ) -> Self {
         Self {
             engine,
@@ -129,9 +141,10 @@ impl Reactor {
             entries: Vec::new(),
             slots: HashMap::new(),
             accepting,
-            give_up,
+            doubts,
             asked_at: 0,
             asking: false,
+            checked_at: 0,
             sender: Sender::new(),
             receiver: Receiver::new(),
             unsent: None,
@@ -153,6 +166,7 @@ impl Reactor {
             self.send();
             self.drop_failed();
             self.consider_giving_up();
+            self.notice_held_back();
             self.seek_help();
             let slots = self.watch(&mut watched);
             let limit = self.limit();
@@ -205,7 +219,7 @@ impl Reactor {
         let Some(engine) = self.engine.another(cores / 2) else {
             return;
         };
-        let Ok(helper) = spawn(engine, None, self.give_up.clone()) else {
+        let Ok(helper) = spawn(engine, None, self.doubts.clone()) else {
             return;
         };
         for slot in movable.into_iter().step_by(2) {
@@ -224,7 +238,7 @@ impl Reactor {
     /// out. But if only this way to the server is closed, there is a better one.
     fn consider_giving_up(&mut self) {
         let now = now();
-        let Some(give_up) = &self.give_up else {
+        let Some(Doubts { give_up, .. }) = &self.doubts else {
             return;
         };
         if self.asking || now < self.asked_at + DOUBT || !self.engine.is_silent(now, DOUBT) {
@@ -237,6 +251,21 @@ impl Reactor {
             .name("syq-udp-doubt".into())
             .spawn(move || mailbox.post(Message::GiveUp(give_up())));
         self.asking = asked.is_ok();
+    }
+
+    /// Tell the owner while something seems to hold packets back. There may be a
+    /// faster way to the server.
+    fn notice_held_back(&mut self) {
+        let Some(Doubts { held_back, .. }) = &self.doubts else {
+            return;
+        };
+        let now = now();
+        if now >= self.checked_at + CHECK {
+            self.checked_at = now;
+            if self.engine.is_held_back() {
+                held_back();
+            }
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -325,6 +354,11 @@ impl Reactor {
         let connection = self.engine.connection(slot);
         let mut state = entry.shared.state();
         state.listed = false;
+        if state.aborted {
+            drop(state);
+            self.remove(slot, true);
+            return;
+        }
         for chunk in state.outgoing.drain(..) {
             connection.write(chunk);
         }
@@ -362,6 +396,10 @@ impl Reactor {
         }
         if entry.closed_at.is_some() && connection.all_acknowledged() && connection.input_ended() {
             entry.finished_at.get_or_insert(now);
+            #[cfg(test)]
+            {
+                state.confirmed = true;
+            }
         }
         drop(state);
         if read {
@@ -710,19 +748,19 @@ pub(super) fn start(
     round_trip: Option<Time>,
     segment: usize,
     accepting: Option<Accepting>,
-    give_up: Option<GiveUp>,
+    doubts: Option<Doubts>,
 ) -> io::Result<Arc<Mailbox>> {
     let engine = Engine::new(side, secret, now(), round_trip, segment);
-    spawn(engine, accepting, give_up)
+    spawn(engine, accepting, doubts)
 }
 
 fn spawn(
     engine: Engine,
     accepting: Option<Accepting>,
-    give_up: Option<GiveUp>,
+    doubts: Option<Doubts>,
 ) -> io::Result<Arc<Mailbox>> {
     let mailbox = Mailbox::new()?;
-    let reactor = Reactor::new(engine, mailbox.clone(), accepting, give_up);
+    let reactor = Reactor::new(engine, mailbox.clone(), accepting, doubts);
     std::thread::Builder::new()
         .name("syq-udp".into())
         .spawn(move || reactor.run())?;

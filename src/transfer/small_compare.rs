@@ -696,7 +696,7 @@ impl Worker {
         entries: Vec<Option<Entry>>,
     ) -> Result<()> {
         for ((i, job, file), now) in group.into_iter().zip(entries) {
-            if !source_changed(&job.entry, now.as_ref()) {
+            if !self.opts.source_changed(&job.entry, now.as_ref()) {
                 self.complete_compared(i, Compared::Kept(file))?;
                 continue;
             }
@@ -895,7 +895,7 @@ impl Worker {
                     self.src.send(request)?;
                     source.push_back((group, Stage::Read, std::time::Instant::now()));
                 }
-                while in_flight < window && self.gate.allowed(self.id) && !self.sched.is_aborted() {
+                while in_flight < window && !self.retires() && !self.sched.is_aborted() {
                     let Some(files) = unissued.pop_front() else {
                         break;
                     };
@@ -1277,6 +1277,7 @@ impl Worker {
                         break;
                     }
                     if self.sched.is_aborted()
+                        || self.should_reconnect()
                         || !self.take_back_patch(batch, compared_in, streams, states, outcomes)
                     {
                         take_back = None;
@@ -1459,7 +1460,9 @@ impl Worker {
                     // too.
                     match now {
                         Some(now)
-                            if source_changed(&jobs[streams[index].file].entry, now.as_ref()) =>
+                            if self
+                                .opts
+                                .source_changed(&jobs[streams[index].file].entry, now.as_ref()) =>
                         {
                             state.changed = Some(now);
                         }
@@ -1822,7 +1825,7 @@ impl Worker {
                     else {
                         continue;
                     };
-                    if source_changed(&job.entry, source.as_ref()) {
+                    if self.opts.source_changed(&job.entry, source.as_ref()) {
                         outcomes[i] = Some(Compared::SourceChanged(source));
                         continue;
                     }
