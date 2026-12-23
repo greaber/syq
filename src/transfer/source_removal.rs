@@ -21,6 +21,7 @@
 use super::Opts;
 use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
+use crate::native_rm::{source_key, source_lookalike_key, Looks};
 use crate::proto::{Entry, Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
@@ -49,9 +50,29 @@ struct PinnedRoot {
     root: Arc<Root>,
 }
 
-/// A file of a move that can be its own destination: its path, its source and its
-/// destination, and the device, inode and change time that it was copied with.
-pub(crate) type Doubtful = (PathBytes, RegisteredPath, PathBytes, (u64, u64, i64, u32));
+/// A file of a move that can be its own destination.
+#[derive(Debug)]
+pub(crate) struct Doubtful {
+    pub path: PathBytes,
+    pub source: RegisteredPath,
+    pub destination: PathBytes,
+    /// Its device, inode and change time as it was copied, and its looks.
+    pub copied: (u64, u64, i64, u32),
+    pub looks: Option<Looks>,
+}
+
+/// What a last look at a doubtful file and at its destination says.
+#[derive(Debug, PartialEq)]
+pub(super) enum Verdict {
+    /// It is its own destination.
+    Itself,
+    /// It has changed since it was copied. It can have done so just now, after its
+    /// destination was looked at.
+    Changed,
+    /// It is another file. If it can get another inode number and still is, it is
+    /// also known by its looks.
+    Another(Option<Looks>),
+}
 
 /// A source file the copy settled, as it was when the copy read it.
 #[derive(Debug)]
@@ -139,7 +160,15 @@ impl Opts {
         if self.moving {
             let found = destination.map(|found| (found.identity().0, found.identity().1));
             let ends = || (job.source(), job.dst());
-            self.moved_file(progress, job.src(), ends, job.entry.identity(), found);
+            let looks = Some((job.entry.size(), job.entry.mtime()));
+            self.moved_file(
+                progress,
+                job.src(),
+                ends,
+                job.entry.identity(),
+                looks,
+                found,
+            );
         }
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
@@ -148,8 +177,8 @@ impl Opts {
 
     /// Tell `syq mv`, if this is its copy, that the file that it was to copy from
     /// `path` is at the destination. `source` is that file's device, inode and
-    /// change time, and `found` the device and inode of what was at its destination
-    /// before. `ends` gives both places.
+    /// change time, `looks` what else it is known by, and `found` the device and
+    /// inode of what was at its destination before. `ends` gives both places.
     ///
     /// What was there with the file's inode number can be the file itself, even if
     /// `is_itself` said no: something can have changed the file before that was
@@ -162,16 +191,48 @@ impl Opts {
         path: PathBytes,
         ends: impl FnOnce() -> (RegisteredPath, PathBytes),
         source: (u64, u64, i64, u32),
+        looks: Option<Looks>,
         found: Option<(u64, u64)>,
     ) {
-        let doubtful = |(dev, ino)| ino == source.1 && !self.are_apart(source.0, dev);
-        if found.is_some_and(doubtful) {
-            let (from, to) = ends();
-            let mut files = self.doubtful.lock().unwrap();
-            files.push((path, from, to, source));
-        } else {
-            tell_moved(progress, &path, source);
+        let same_number = |(dev, ino)| ino == source.1 && !self.are_apart(source.0, dev);
+        // A memory card can have given the file another number before that.
+        let card = self.is_card(source.0);
+        if found.is_some_and(|found| card || same_number(found)) {
+            let (from, destination) = ends();
+            self.doubtful.lock().unwrap().push(Doubtful {
+                path,
+                source: from,
+                destination,
+                copied: source,
+                looks,
+            });
+            return;
         }
+        // So can SSHFS, and the destination can show the same file with a number of
+        // its own. If anything was there, only the file's number is certain enough.
+        let looks = looks.filter(|_| found.is_none() && !self.numbers_files(source.0));
+        tell_moved(progress, &path, source, looks);
+    }
+
+    /// What `file` is, going by a last look at it and at its destination.
+    pub(super) fn judge(&self, file: &Doubtful, now: &Entry, there: &Entry) -> Verdict {
+        if self.is_itself(now, there) {
+            return Verdict::Itself;
+        }
+        let card = self.is_card(now.dev) && now.dev == file.copied.0;
+        let looks = (now.size, (now.mtime, now.mtime_nsec));
+        let same = match file.looks {
+            Some(known) => known == looks && (card || now.identity() == file.copied),
+            None => now.identity() == file.copied,
+        };
+        if !same {
+            return Verdict::Changed;
+        }
+        // On one card, the file can even have got another number between these two
+        // looks. Then only the number that it has when it is removed can still save
+        // it, so the move must not know it by its looks.
+        let elsewhere = now.dev != there.dev || self.numbered_destination.get() == Some(&there.dev);
+        Verdict::Another(file.looks.filter(|_| card && elsewhere))
     }
 
     /// Tell of those of the `doubtful` files that are not their own destinations.
@@ -185,7 +246,7 @@ impl Opts {
         if files.is_empty() {
             return Ok(());
         }
-        let targets = files.iter().map(|file| file.2.clone()).collect();
+        let targets = files.iter().map(|file| file.destination.clone()).collect();
         let there = super::stat_many(destination, targets, false)?;
         #[cfg(debug_assertions)]
         crate::fsops::test_race_barrier(
@@ -194,27 +255,23 @@ impl Opts {
             "second look at the sources",
         )?;
         // The sources come last. One that is still as it was copied then was so all
-        // the time, also when its destination was looked at.
-        let paths = files.iter().map(|file| file.0.clone()).collect();
-        let sources = files.iter().map(|file| file.1.clone()).collect();
+        // the time, also when its destination was looked at (`Verdict::Changed`).
+        let paths = files.iter().map(|file| file.path.clone()).collect();
+        let sources = files.iter().map(|file| file.source.clone()).collect();
         let now = super::stat_many_registered(source, paths, Some(sources), false);
         // A named one that is gone by now fails the lookup of all. Then all stay.
         let now = now.unwrap_or_else(|_| vec![None; files.len()]);
-        for ((path, _, _, copied), (now, there)) in files.iter().zip(now.iter().zip(&there)) {
-            let (Some(now), Some(there)) = (now, there) else {
+        for (file, looks) in files.iter().zip(now.iter().zip(&there)) {
+            let (Some(now), Some(there)) = looks else {
                 continue;
             };
-            let itself = same_file(self.same_host, now, there);
-            if itself && !self.quiet {
-                progress.eprintln(&format!(
+            match self.judge(file, now, there) {
+                Verdict::Itself if !self.quiet => progress.eprintln(&format!(
                     "syq: keeping {}: it looks like its own destination",
-                    crate::output::display_name(path)
-                ));
-            }
-            // One that has changed since stays as well. It can have changed after
-            // its destination was looked at.
-            if !itself && now.identity() == *copied {
-                tell_moved(progress, path, *copied);
+                    crate::output::display_name(&file.path)
+                )),
+                Verdict::Itself | Verdict::Changed => {}
+                Verdict::Another(looks) => tell_moved(progress, &file.path, file.copied, looks),
             }
         }
         Ok(())
@@ -295,14 +352,18 @@ impl Opts {
 
 /// Tell `syq mv`, if this is its copy, that the file it was to copy from `path`
 /// is at the destination. `source` is that file's device, inode and change time.
+/// The file is also known by its `looks`, if it can get another inode number.
 fn tell_moved(
     progress: &crate::progress::Progress,
     path: &[u8],
     (dev, ino, ..): (u64, u64, i64, u32),
+    looks: Option<Looks>,
 ) {
     if let Some(results) = progress.results_writer() {
         let identity = (dev, ino, crate::sys::MODE_REGULAR);
-        results.emit_source(|| crate::native_rm::source_key(path, b"", identity));
+        results.emit_source(|| source_key(path, b"", identity));
+        let other = looks.and_then(|looks| source_lookalike_key(path, b"", identity, looks));
+        results.emit_sources(other.into_iter());
     }
 }
 

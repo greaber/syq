@@ -23,6 +23,7 @@ use crate::sys::{
     open_at, visit_directory_entries, MODE_DIRECTORY, MODE_REGULAR, MODE_SYMLINK, MODE_TYPE_MASK,
 };
 use anyhow::{bail, Context, Result};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
@@ -33,6 +34,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::{mpsc, Condvar};
 use std::time::{Duration, Instant};
@@ -71,8 +73,8 @@ const REPORT_DELAY: Duration = Duration::from_millis(10);
 /// The entries a removal may take, listed before something else ran (for
 /// `syq mv`, before its copy, which also has to have copied them): any other
 /// entry was created or replaced since, or not copied, and is kept. So is
-/// every directory that then still holds something. Each entry is the
-/// `listed_key` a dry run reported for it.
+/// every directory that then still holds something. Each entry has the keys
+/// that a dry run reported for it, of which one is enough.
 ///
 /// The value tells whether the copy of a move has copied the entry so far.
 #[derive(Debug, Default)]
@@ -92,10 +94,29 @@ pub(crate) fn source_key(
         ino,
         file_type: mode & MODE_TYPE_MASK,
     };
+    listed_key(identity, &source_label(source, relative))
+}
+
+/// The `lookalike_key` of the same.
+pub(crate) fn source_lookalike_key(
+    source: &[u8],
+    relative: &[u8],
+    (dev, ino, mode): (u64, u64, u32),
+    looks: Looks,
+) -> Option<EntryKey> {
+    let identity = Identity {
+        dev,
+        ino,
+        file_type: mode & MODE_TYPE_MASK,
+    };
+    lookalike_key(identity, looks, &source_label(source, relative))
+}
+
+fn source_label<'a>(source: &'a [u8], relative: &[u8]) -> Cow<'a, [u8]> {
     if relative.is_empty() {
-        return listed_key(identity, source);
+        return source.into();
     }
-    listed_key(identity, &join_label(source, relative))
+    join_label(source, relative).into()
 }
 
 /// The key of an object in a bucket, which has no other identity.
@@ -118,6 +139,34 @@ fn listed_key(identity: Identity, path: &[u8]) -> EntryKey {
     let mut key = [0; 16];
     key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
     key
+}
+
+/// What else tells a file from another one: its size, and its modification time in
+/// seconds and nanoseconds.
+pub(crate) type Looks = (u64, (i64, u32));
+
+/// The key of a file or directory that can get another inode number while nobody
+/// has it open, as on a memory card (`fs_caps::renumbers_files`). It goes by what a
+/// file looks like instead. A directory has only its name, since its time changes
+/// with what it holds. Nothing else has such a key: a memory card holds nothing
+/// else, and another symlink of the same age can lead anywhere.
+fn lookalike_key(identity: Identity, looks: Looks, path: &[u8]) -> Option<EntryKey> {
+    let (size, (seconds, nanoseconds)) = match identity.file_type {
+        MODE_REGULAR => looks,
+        MODE_DIRECTORY => Looks::default(),
+        _ => return None,
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"looks\0");
+    hasher.update(&identity.dev.to_le_bytes());
+    hasher.update(&size.to_le_bytes());
+    hasher.update(&seconds.to_le_bytes());
+    hasher.update(&nanoseconds.to_le_bytes());
+    hasher.update(&identity.file_type.to_le_bytes());
+    hasher.update(path);
+    let mut key = [0; 16];
+    key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    Some(key)
 }
 
 impl Listed {
@@ -145,8 +194,9 @@ impl Listed {
         self.0.keys()
     }
 
-    fn holds(&self, identity: Identity, path: &[u8]) -> bool {
+    fn holds(&self, identity: Identity, looks: Looks, path: &[u8]) -> bool {
         self.contains(&listed_key(identity, path))
+            || lookalike_key(identity, looks, path).is_some_and(|key| self.contains(&key))
     }
 }
 
@@ -180,6 +230,7 @@ struct PinnedName {
     parent: PinnedParent,
     name: CString,
     identity: Identity,
+    looks: Looks,
 }
 
 enum PinnedParent {
@@ -493,6 +544,7 @@ fn pinned_name_from_root(leaf: RootedPinnedLeaf) -> (PinnedName, Option<File>) {
             parent: PinnedParent::File(parent.into()),
             name,
             identity: identity_from_root(metadata),
+            looks: looks_from_root(metadata),
         },
         object,
     )
@@ -504,6 +556,10 @@ fn identity_from_root(metadata: RootMetadata) -> Identity {
         ino: metadata.ino,
         file_type: metadata.file_type(),
     }
+}
+
+fn looks_from_root(metadata: RootMetadata) -> Looks {
+    (metadata.len, (metadata.mtime, metadata.mtime_nsec))
 }
 
 use crate::cli::validate_native_source_selector as validate_selector;
@@ -626,6 +682,9 @@ struct DirectoryJob {
     /// Something beneath it is kept, so it stays too.
     descendant_kept: AtomicBool,
     emptied: Mutex<Emptied>,
+    /// `fs_caps::renumbers_files`. A directory takes it over from the one that it
+    /// is in, if both are on one device.
+    renumbers: OnceLock<bool>,
 }
 
 impl Drop for DirectoryJob {
@@ -653,9 +712,29 @@ impl DirectoryJob {
 
     /// Whether `syq mv` has copied what has this label now. Other removals take
     /// everything.
-    fn copied(&self, identity: Identity, label: &[u8]) -> bool {
+    fn copied(&self, identity: Identity, looks: Looks, label: &[u8]) -> bool {
         let listed = self.shared.listed.as_ref();
-        listed.is_none_or(|listed| listed.holds(identity, label))
+        listed.is_none_or(|listed| listed.holds(identity, looks, label))
+    }
+
+    /// `would_remove` for something in this directory, or for the directory itself.
+    fn would_remove(
+        &self,
+        label: PathBytes,
+        identity: Identity,
+        looks: Looks,
+    ) -> NativeRemoveOutcome {
+        would_remove(
+            self.selector,
+            label,
+            identity,
+            self.renumbers().then_some(looks),
+        )
+    }
+
+    fn renumbers(&self) -> bool {
+        let renumbers = || syq_rooted::fs_caps::renumbers_files(&self.directory);
+        *self.renumbers.get_or_init(renumbers)
     }
 }
 
@@ -958,7 +1037,7 @@ fn failed_outcome(
         disposition: NativeRemoveDisposition::Failed,
         attempts: Some(attempts),
         failure: Some(removal_failure(error)),
-        listed_key: None,
+        listed_keys: None,
     }
 }
 
@@ -974,7 +1053,7 @@ fn kept_outcome(selector: u64, path: PathBytes, kind: Kind) -> NativeRemoveOutco
         disposition: NativeRemoveDisposition::Kept,
         attempts: None,
         failure: None,
-        listed_key: None,
+        listed_keys: None,
     }
 }
 
@@ -992,16 +1071,23 @@ fn removal_outcome(
         disposition,
         attempts,
         failure: None,
-        listed_key: None,
+        listed_keys: None,
     }
 }
 
-/// A dry run's outcome for `identity` at `path`, with the key that limits a
-/// later removal to that same entry.
-fn would_remove(selector: u64, path: PathBytes, identity: Identity) -> NativeRemoveOutcome {
-    let listed_key = Some(listed_key(identity, &path));
+/// A dry run's outcome for `identity` at `path`, with the keys that limit a
+/// later removal to that same entry: also by its `looks`, if it can get another
+/// inode number.
+fn would_remove(
+    selector: u64,
+    path: PathBytes,
+    identity: Identity,
+    looks: Option<Looks>,
+) -> NativeRemoveOutcome {
+    let other = looks.and_then(|looks| lookalike_key(identity, looks, &path));
+    let listed_keys = Some((listed_key(identity, &path), other));
     NativeRemoveOutcome {
-        listed_key,
+        listed_keys,
         ..removal_outcome(
             selector,
             path,
@@ -1086,7 +1172,7 @@ pub(crate) fn remove_listed(
                 disposition: NativeRemoveDisposition::Missing,
                 attempts: None,
                 failure: None,
-                listed_key: None,
+                listed_keys: None,
             }),
             selected => {
                 let kind = match &selected {
@@ -1101,7 +1187,7 @@ pub(crate) fn remove_listed(
                     disposition: NativeRemoveDisposition::Resolved,
                     attempts: None,
                     failure: None,
-                    listed_key: None,
+                    listed_keys: None,
                 });
                 resolved.push(selected);
             }
@@ -1118,21 +1204,21 @@ pub(crate) fn remove_listed(
     if let Some(listed) = &listed {
         let mut kept = Vec::new();
         resolved.retain(|selected| {
-            let (selector, label, identity) = match selected {
-                ResolvedSelection::Leaf(leaf) => (leaf.selector, &leaf.label, leaf.name.identity),
+            let (selector, label, name) = match selected {
+                ResolvedSelection::Leaf(leaf) => (leaf.selector, &leaf.label, &leaf.name),
                 ResolvedSelection::Directory(PinnedDirectory {
                     selector,
                     label,
                     name: Some(name),
                     remove_selected_directory: true,
                     ..
-                }) => (*selector, label, name.identity),
+                }) => (*selector, label, name),
                 _ => return true,
             };
-            if listed.holds(identity, label) {
+            if listed.holds(name.identity, name.looks, label) {
                 return true;
             }
-            kept.push(kept_outcome(selector, label.clone(), identity.kind()));
+            kept.push(kept_outcome(selector, label.clone(), name.identity.kind()));
             false
         });
         if !kept.is_empty() {
@@ -1165,6 +1251,7 @@ pub(crate) fn remove_listed(
             retries: AtomicUsize::new(0),
             descendant_failed: AtomicBool::new(false),
             emptied: Mutex::default(),
+            renumbers: OnceLock::new(),
         })),
     });
 
@@ -1205,7 +1292,9 @@ fn do_task(worker: &mut Worker, task: Task) {
         }) => {
             let kind = name.identity.kind();
             worker.report(if pool.dry_run {
-                would_remove(selector, label, name.identity)
+                let renumbers = syq_rooted::fs_caps::renumbers_files(name.parent.file());
+                let looks = renumbers.then_some(name.looks);
+                would_remove(selector, label, name.identity, looks)
             } else {
                 match unlink_pinned(&name, false) {
                     Ok(removed) => removal_outcome(selector, label, kind, removed.into(), Some(1)),
@@ -1273,7 +1362,7 @@ fn look_up(
         if !current.is_dir() && !job.selects(name.to_bytes(), current.file_type) {
             return None;
         }
-        if !job.copied(current, label) {
+        if !job.copied(current, looks_from_root(metadata), label) {
             worker.report_kept(job, label.to_vec(), current.kind());
             return None;
         }
@@ -1300,10 +1389,11 @@ fn remove_entry(
     job: &DirectoryJob,
     name: &CStr,
     label: PathBytes,
-    current: Identity,
+    metadata: RootMetadata,
 ) {
+    let current = identity_from_root(metadata);
     if worker.pool.dry_run {
-        return worker.report(would_remove(job.selector, label, current));
+        return worker.report(job.would_remove(label, current, looks_from_root(metadata)));
     }
     let kind = current.kind();
     match unlink(&job.directory, name, false) {
@@ -1326,7 +1416,7 @@ fn enter_directory(worker: &mut Worker, parent: Arc<DirectoryJob>, name: CString
     let found = identity_from_root(metadata);
     if !found.is_dir() {
         // Something else has its name by now.
-        remove_entry(worker, &parent, &name, label, found);
+        remove_entry(worker, &parent, &name, label, metadata);
         return parts_done(worker, parent, 1);
     }
     match open_found(&parent, name, &label, found) {
@@ -1357,6 +1447,12 @@ fn open_found(
         Err(error) => return Err(error.into()),
     };
     require_same_identity(found, identity_from_file(&directory)?, "directory")?;
+    let above = parent.removal.as_ref().map(|above| above.identity.dev);
+    let renumbers = if above == Some(found.dev) {
+        parent.renumbers().into()
+    } else {
+        OnceLock::new()
+    };
     Ok(Some(Arc::new(DirectoryJob {
         selector: parent.selector,
         partials_only: parent.partials_only,
@@ -1365,6 +1461,7 @@ fn open_found(
             parent: PinnedParent::Directory(parent.clone()),
             name,
             identity: found,
+            looks: Looks::default(),
         }),
         label: label.to_vec(),
         parent: Some(parent.clone()),
@@ -1374,6 +1471,7 @@ fn open_found(
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         emptied: Mutex::default(),
+        renumbers,
     })))
 }
 
@@ -1491,8 +1589,7 @@ fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, name: &CStr) -> bool
         reports || stepped_out
     });
     if let Some(metadata) = found {
-        let current = identity_from_root(metadata);
-        if current.is_dir() {
+        if identity_from_root(metadata).is_dir() {
             job.remaining.fetch_add(1, Ordering::SeqCst);
             let directory = Task::Directory {
                 parent: job.clone(),
@@ -1500,7 +1597,7 @@ fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, name: &CStr) -> bool
             };
             worker.later.extend(pool.submit(directory).err());
         } else {
-            remove_entry(worker, job, name, label, current);
+            remove_entry(worker, job, name, label, metadata);
         }
     }
     stepped_out
@@ -1591,7 +1688,7 @@ fn finish_directory(worker: &mut Worker, job: Arc<DirectoryJob>) -> bool {
             Some(remove_directory(removal, &job.directory))
         };
         worker.report(match removed {
-            None => would_remove(job.selector, label, removal.identity),
+            None => job.would_remove(label, removal.identity, removal.looks),
             Some(Ok(removed)) => removal_outcome(
                 job.selector,
                 label,
