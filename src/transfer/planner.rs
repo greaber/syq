@@ -613,6 +613,26 @@ pub(super) fn path_is_inside(path: &[u8], root: &[u8]) -> bool {
     path.starts_with(root) && (root.ends_with(b"/") || path.get(root.len()) == Some(&b'/'))
 }
 
+/// Whether no source before this one has its `name`, or it and those are all new
+/// files. Workers create files whenever they get to them, so that one does not
+/// find another before it anyway. A directory or link is created at once, and
+/// can be there when a file is judged that comes before it. `names` holds
+/// whether each is that of a new file.
+fn is_another<Name: Eq + std::hash::Hash>(
+    names: &mut std::collections::HashMap<Name, bool>,
+    name: Name,
+    new_file: bool,
+) -> bool {
+    use std::collections::hash_map::Entry::{Occupied, Vacant};
+    match names.entry(name) {
+        Vacant(entry) => {
+            entry.insert(new_file);
+            true
+        }
+        Occupied(other) => new_file && *other.get(),
+    }
+}
+
 /// How many of these sources lead to entries of their own at the destination,
 /// so that none of them finds or replaces what another one puts there.
 ///
@@ -629,7 +649,7 @@ pub(super) fn path_is_inside(path: &[u8], root: &[u8]) -> bool {
 /// in several places. Each is judged by what that file was before the batch, as
 /// in a scan of the parent.
 fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> usize {
-    let mut names = std::collections::HashSet::new();
+    let mut names = std::collections::HashMap::new();
     let mut directories = std::collections::HashMap::new();
     let mut others = std::collections::HashMap::new();
     let identity = |entry: &Entry| (entry.dev, entry.ino);
@@ -646,16 +666,12 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         let leaves = source.other_stats.as_deref().unwrap_or_default();
         let itself = leaf.map_or(dirs, |_| leaves).first();
         let itself = itself.and_then(Option::as_ref);
-        // Files are only created once all of this is done.
-        let new_file = itself.is_none() && leaf.is_some_and(|leaf| leaf.e.kind == Kind::File);
+        let new_file = itself.is_none() && source.is_named_file();
         let name = spelling(&source.name);
         let clear = name.is_some();
         let mut apart = name.map_or(numbers, |name| {
             let name = (itself.filter(|_| numbers).map(identity), name);
-            match new_file {
-                true => !names.contains(&name),
-                false => names.insert(name),
-            }
+            is_another(&mut names, name, new_file)
         });
         let is_directory = |entry: &&Entry| entry.kind == Kind::Dir;
         // One can also be where the source has something else.
@@ -674,6 +690,7 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         if !apart {
             return index.max(1);
         }
+        // No source can rely on a file, which a worker creates at some time.
         if itself.is_none() && !new_file {
             creates = true;
             creates_unclear |= !clear;
@@ -829,6 +846,11 @@ impl Mapped {
     /// The source, if it is not a directory.
     fn named_leaf(&self) -> Option<&Planned> {
         self.others.first().filter(|_| self.dirs.is_empty())
+    }
+
+    fn is_named_file(&self) -> bool {
+        self.named_leaf()
+            .is_some_and(|leaf| leaf.e.kind == Kind::File)
     }
 
     fn join(&mut self, next: Mapped) {
@@ -2755,14 +2777,17 @@ impl Planner<'_> {
         }
         before_apply();
         // Nothing is looked up in a new or empty destination. But where names
-        // only differ in case, a later one may be there by then.
-        if self.destination_children_known_missing {
-            let mut names = std::collections::HashSet::new();
+        // only differ in case, a later one may be there by then, unless this is
+        // a preview.
+        if self.destination_children_known_missing && !self.opts.dry_run {
+            let mut names = std::collections::HashMap::new();
             let mut named = buffered.iter().filter(|batch| {
                 batch.starts_named_source() && batch.destinations().next().is_some()
             });
-            self.destination_children_known_missing =
-                named.all(|batch| spelling(&batch.name).is_none_or(|name| names.insert(name)));
+            self.destination_children_known_missing = named.all(|batch| {
+                spelling(&batch.name)
+                    .is_none_or(|name| is_another(&mut names, name, batch.is_named_file()))
+            });
         }
         // Rather than remove a source because of a wrong number, go by names.
         let numbers = self.inode_numbers_trusted && self.opts.source_removals.is_none();
@@ -8837,7 +8862,14 @@ mod joined_source_tests {
     fn sources_that_may_share_something_do_not_go_together() {
         // Something new and a name for it that only differs in case, or in what
         // else a file system can overlook.
-        for (kind, other) in [(Dir, Dir), (Symlink, Symlink), (Symlink, File), (Dir, File)] {
+        for (kind, other) in [
+            (Dir, Dir),
+            (Symlink, Symlink),
+            (Symlink, File),
+            (Dir, File),
+            (File, Symlink),
+            (File, Dir),
+        ] {
             for alike in [["Photo", "photo"], ["é", "e\u{301}"], ["Straße", "STRASSE"]] {
                 let names = [("x", Dir), (alike[0], kind), (alike[1], other), ("y", Dir)];
                 assert_eq!(joined(&names, &[], true), 2, "{alike:?}");
