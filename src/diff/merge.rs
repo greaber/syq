@@ -204,7 +204,7 @@ impl Sides<'_> {
     }
 
     fn found(&mut self, found: Found) -> Result<()> {
-        if self.found.push(found) {
+        if self.found.push(found) && !self.found.try_flush()? {
             self.flush()?;
         }
         Ok(())

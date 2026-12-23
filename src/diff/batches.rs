@@ -46,19 +46,28 @@ impl<T> Sender<T> {
     }
     /// Send on what was pushed, once there is room.
     pub(super) fn flush(&mut self) -> Result<()> {
-        let batch = std::mem::take(&mut self.batch);
-        if batch.is_empty() {
-            return Ok(());
+        self.send(true).map(drop)
+    }
+    /// Send on what was pushed if there is room, and return whether there was.
+    pub(super) fn try_flush(&mut self) -> Result<bool> {
+        self.send(false)
+    }
+    fn send(&mut self, wait: bool) -> Result<bool> {
+        if self.batch.is_empty() {
+            return Ok(true);
         }
         let mut items = self.waiting.items.lock().unwrap();
-        while !items.1 && items.0 > 0 && items.0 + batch.len() > self.room {
+        while !items.1 && items.0 > 0 && items.0 + self.batch.len() > self.room {
+            if !wait {
+                return Ok(false);
+            }
             items = self.waiting.changed.wait(items).unwrap();
         }
         ensure!(!items.1, "comparison ended");
-        items.0 += batch.len();
+        items.0 += self.batch.len();
         drop(items);
-        let _ = self.send.send(batch);
-        Ok(())
+        let _ = self.send.send(std::mem::take(&mut self.batch));
+        Ok(true)
     }
 }
 
@@ -105,10 +114,9 @@ mod tests {
             send.flush().unwrap();
         }
         std::thread::scope(|scope| {
-            let more = scope.spawn(move || {
-                send.push(1000);
-                send.flush().unwrap();
-            });
+            send.push(1000);
+            assert!(!send.try_flush().unwrap());
+            let more = scope.spawn(move || send.flush().unwrap());
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert!(!more.is_finished(), "there was no room");
             assert!(receive.by_ref().eq(0..=1000));

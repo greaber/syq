@@ -178,7 +178,7 @@ pub(crate) fn read(
         .map(drop)
     };
     if let Some(window) = tree.on_request {
-        let undecided = Undecided::new(window);
+        let undecided = Undecided::new(window.min(REMOTE_WINDOW));
         return hash_on_request(
             &queue, threads, &hash, walk, &undecided, abandoned, wants, sink,
         );
@@ -284,17 +284,20 @@ impl Undecided {
     fn decide(&self, wanted: Vec<bool>) -> Result<Vec<Entry>> {
         let mut rows = self.rows.lock().unwrap();
         ensure!(wanted.len() <= rows.len(), "a row was asked for too early");
-        let decided = rows.drain(..wanted.len()).zip(wanted);
-        let (files, others): (Vec<_>, Vec<_>) = decided.partition(|(_, wanted)| *wanted);
+        let (mut files, mut settled) = (Vec::new(), 0);
+        for (entry, wanted) in rows.drain(..wanted.len()).zip(wanted) {
+            if wanted {
+                files.push(entry);
+            } else {
+                settled += rows_size(std::slice::from_ref(&entry));
+            }
+        }
         drop(rows);
-        let entries = |rows: Vec<(Entry, bool)>| rows.into_iter().map(|(entry, _)| entry);
-        let files: Vec<_> = entries(files).collect();
-        let others: Vec<_> = entries(others).collect();
         ensure!(
             files.iter().all(|entry| entry.kind == Kind::File),
             "only files have digests"
         );
-        self.settle(rows_size(&others));
+        self.settle(settled);
         Ok(files)
     }
 }
@@ -303,6 +306,7 @@ impl Undecided {
 fn part<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     name: &str,
+    queue: &'scope Queue,
     events: &Sender<Event>,
     work: impl FnOnce() -> Result<()> + Send + 'scope,
 ) -> Result<()> {
@@ -314,6 +318,8 @@ fn part<'scope>(
             let done = done.unwrap_or_else(|_| Err(anyhow!("comparison panicked")));
             if let Err(error) = done {
                 let _ = events.send(Event::Failed(error));
+                // Only then, so that this failure comes before those it causes.
+                queue.closed.store(true, Relaxed);
             }
         })
         .context("start comparison thread")?;
@@ -342,7 +348,7 @@ fn hash_on_request(
             sent.map_err(|_| anyhow!("comparison ended"))
         };
         let rows = events.clone();
-        part(scope, "syq-compare-walk", &events, move || {
+        part(scope, "syq-compare-walk", queue, &events, move || {
             walk(&mut |entries| {
                 undecided.add(&entries, ended)?;
                 let entries = entries.into_iter().map(|entry| (entry, None));
@@ -352,7 +358,7 @@ fn hash_on_request(
         })?;
         // `None` says that no more are asked for.
         let (ask, asked) = channel::<Option<Arc<Batch>>>();
-        part(scope, "syq-compare-asked", &events, move || loop {
+        part(scope, "syq-compare-asked", queue, &events, move || loop {
             ensure!(!ended(), "comparison ended");
             match wants(ATTENTION)? {
                 Wanted::Nothing => {}
@@ -375,7 +381,7 @@ fn hash_on_request(
             }
         })?;
         let digests = events.clone();
-        part(scope, "syq-compare-digest", &events, move || {
+        part(scope, "syq-compare-digest", queue, &events, move || {
             // Otherwise the asking failed, and says so itself.
             while let Ok(asked) = asked.recv() {
                 let Some(batch) = asked else {
@@ -391,6 +397,8 @@ fn hash_on_request(
         })?;
         loop {
             match received.recv_timeout(ATTENTION) {
+                // A failure follows, and makes these useless.
+                Ok(Event::Reply(..)) if queue.closed.load(Relaxed) => {}
                 Ok(Event::Reply(reply, settles)) => {
                     sink(reply)?;
                     if settles > 0 {
@@ -896,8 +904,8 @@ mod tests {
     /// How many rows came at most before any was decided, and the digests.
     type Read = (usize, Vec<(Vec<u8>, ContentDigest)>);
 
-    /// A reader that asks for the files whose names `wanted` picks, once it has
-    /// `patience` rows or all of them.
+    /// A reader that asks for the files whose names `wanted` picks whenever it has
+    /// `patience` rows or all of them, the first time once no more come.
     fn on_request(
         root: &Path,
         window: usize,
@@ -920,10 +928,12 @@ mod tests {
             match told.recv_timeout(wait) {
                 Ok(Some(entry)) => entries.push_back(entry),
                 Ok(None) => complete = true,
+                Err(_) if entries.len() < patience => {}
                 // No more come before some of these are decided.
                 Err(_) => _ = most.fetch_max(entries.len(), Relaxed),
             }
-            if entries.len() < patience && !complete && most.load(Relaxed) == 0 {
+            let seen = entries.len() >= patience && most.load(Relaxed) > 0;
+            if !seen && !complete {
                 return Ok(Wanted::Nothing);
             }
             let ask = |entry: Entry| {
@@ -1013,9 +1023,10 @@ mod tests {
             let name = format!("d{:03}/f{:03}", index / 1000, index % 1000);
             fs::write(root.path().join(name), b"").unwrap();
         }
-        let (most, hashed) = on_request(root.path(), window, usize::MAX, |_| true).unwrap();
+        let (most, hashed) = on_request(root.path(), window, 5000, |_| true).unwrap();
         assert_eq!(hashed.len(), files);
-        assert!((2000..=window_rows(window)).contains(&most), "{most}");
+        assert_eq!(most, 5000);
+        assert!(most <= window_rows(window));
     }
 
     /// A reader that ends before the walk does keeps nothing running.

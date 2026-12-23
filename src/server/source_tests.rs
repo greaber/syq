@@ -454,7 +454,7 @@ fn tree_reads_require_an_ordinary_control() {
         control.request(wants()),
         Response::TreeDigests(_)
     ));
-    let mut read = |wanted: Vec<bool>| {
+    let read = |control: &mut Channel, wanted: Vec<bool>| {
         let mut request = request(&roots[0].selection);
         let Request::ReadTree(tree) = &mut request else {
             unreachable!()
@@ -468,12 +468,19 @@ fn tree_reads_require_an_ordinary_control() {
         assert!(matches!(end, Response::TreeRows(rows) if rows.is_empty()));
         control.request(Request::TreeWants(wanted))
     };
-    assert!(matches!(read(vec![false, true]), Response::TreeDigests(digests) if digests == [hash]));
+    assert!(
+        matches!(read(&mut control, vec![false, true]), Response::TreeDigests(digests) if digests == [hash])
+    );
     assert!(matches!(
         control.request(Request::TreeWants(vec![])),
         Response::ScanDone
     ));
-    control.shutdown();
+    // After a failure, requests that are still on their way find no one.
+    assert!(
+        matches!(read(&mut control, vec![true; 5]), Response::Err(error) if error.contains("too early"))
+    );
+    assert!(control.reader.read_msg::<Response>().is_err());
+    control.thread.take().unwrap().join().unwrap().unwrap();
 }
 
 #[test]

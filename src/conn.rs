@@ -1251,6 +1251,25 @@ impl RemoteConn {
         })
     }
 
+    /// Give the connection up after a failure. Its peer may neither read nor
+    /// answer any more, so nothing waits for that.
+    fn abandon(&mut self) {
+        self.dead = true;
+        // The watchers may signal the child too.
+        self.approved_login.take();
+        self.worker_setup.take();
+        self.rx.take();
+        if let Some(socket) = &self.tcp_socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(socket) = &self.named_socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
+    }
+
     /// Pass on the replies to a `ReadTree`.
     fn receive_tree(
         &mut self,
@@ -2063,19 +2082,31 @@ impl Conn for RemoteConn {
         std::thread::scope(|scope| {
             let sending = std::thread::Builder::new()
                 .name("syq-compare-want".into())
-                .spawn_scoped(scope, || send_wants(writer, wants, &received))?;
+                .spawn_scoped(scope, || send_wants(writer, wants, &received));
+            let sending = match sending {
+                Ok(sending) => sending,
+                Err(error) => {
+                    self.abandon();
+                    return Err(error).context("start comparison thread");
+                }
+            };
             let result = {
                 // Set even if this panics.
                 let _received = SetOnDrop(&received);
                 self.receive_tree(matcher.as_ref(), sink)
             };
+            if result.is_err() {
+                // Requests may fill the pipe that they wait in.
+                self.abandon();
+            }
             let sent = sending
                 .join()
                 .unwrap_or_else(|_| Err(anyhow!("requesting digests panicked")));
             match sent {
-                Ok(writer) => self.w = writer,
+                Ok(writer) if result.is_ok() => self.w = writer,
+                Ok(_) => {}
                 Err(error) => {
-                    self.dead = true;
+                    self.abandon();
                     // If the connection broke, receiving told more about it.
                     return result.and(Err(error));
                 }

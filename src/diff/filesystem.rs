@@ -4,9 +4,10 @@ use crate::{
     proto::{ContentDigest, Kind},
 };
 use anyhow::{anyhow, bail, ensure, Context};
+use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering::Relaxed},
     mpsc::{Receiver, RecvTimeoutError, Sender},
+    Mutex,
 };
 
 /// Which files to hash, and how the merge asks for them.
@@ -14,6 +15,35 @@ pub(super) struct Requests<'a> {
     pub(super) hashes: Hashes,
     pub(super) wanted: Receiver<Vec<bool>>,
     pub(super) hashed: &'a Sender<Result<Vec<ContentDigest>>>,
+}
+
+/// What a helper has sent ahead. Nothing here keeps it waiting, so it must keep
+/// to its window and to what it was asked for.
+#[derive(Default)]
+struct Ahead {
+    /// The sizes of the rows without a decision, and their sum.
+    rows: VecDeque<usize>,
+    size: usize,
+    /// The digests that were asked for and have not come.
+    digests: usize,
+}
+
+impl Ahead {
+    fn sent(&mut self, rows: &[Row], window: usize) -> Result<()> {
+        self.rows.extend(rows.iter().map(row_size));
+        self.size += rows.iter().map(row_size).sum::<usize>();
+        ensure!(self.size <= window, "more entries than may be sent ahead");
+        Ok(())
+    }
+    fn decided(&mut self, wanted: &[bool]) {
+        self.size -= self.rows.drain(..wanted.len()).sum::<usize>();
+        self.digests += wanted.iter().filter(|wanted| **wanted).count();
+    }
+    fn hashed(&mut self, digests: usize) -> Result<()> {
+        let left = self.digests.checked_sub(digests).filter(|_| digests > 0);
+        self.digests = left.context("not the digests that were asked for")?;
+        Ok(())
+    }
 }
 
 pub(super) fn scan(
@@ -66,13 +96,11 @@ pub(super) fn scan(
         ensure!(found, "the scan of {} is empty", display(&location.path));
         send(None)
     };
-    // Nothing here keeps a helper waiting, so it must keep to what it was asked.
-    let (undecided, awaited) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
+    let ahead = &Mutex::new(Ahead::default());
     let mut wants = move |wait| {
         Ok(match wanted.recv_timeout(wait) {
             Ok(wanted) => {
-                undecided.fetch_sub(wanted.len(), Relaxed);
-                awaited.fetch_add(wanted.iter().filter(|wanted| **wanted).count(), Relaxed);
+                ahead.lock().unwrap().decided(&wanted);
                 Wanted::Rows(wanted)
             }
             Err(RecvTimeoutError::Timeout) => Wanted::Nothing,
@@ -82,9 +110,7 @@ pub(super) fn scan(
     ctl.read_tree(tree, &mut wants, &mut |reply| {
         let rows = match reply {
             Reply::Digests(digests) => {
-                let left = awaited.load(Relaxed).checked_sub(digests.len());
-                ensure!(left.is_some(), "more digests than were asked for");
-                awaited.fetch_sub(digests.len(), Relaxed);
+                ahead.lock().unwrap().hashed(digests.len())?;
                 let sent = hashed.send(Ok(digests));
                 return sent.map_err(|_| anyhow!("comparison ended"));
             }
@@ -97,11 +123,7 @@ pub(super) fn scan(
         };
         found |= !rows.is_empty();
         if let Some(window) = on_request {
-            let open = undecided.fetch_add(rows.len(), Relaxed) + rows.len();
-            ensure!(
-                open <= endpoint::window_rows(window),
-                "more entries than may be sent ahead"
-            );
+            ahead.lock().unwrap().sent(&rows, window)?;
         }
         let row = |(entry, digest): Row| -> Result<Entry> {
             let hashed = hashes == Hashes::All && entry.kind == Kind::File;
@@ -144,4 +166,32 @@ pub(super) fn scan(
         return Ok(());
     }
     end(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_helper_keeps_to_its_window_and_to_what_it_was_asked() {
+        let row = |path: usize| -> Row {
+            let root = std::path::Path::new("/");
+            let metadata = std::fs::metadata(root).unwrap();
+            let path = vec![b'a'; path];
+            (crate::fsops::entry_from_meta(path, root, &metadata), None)
+        };
+        let size = row_size(&row(807));
+        assert_eq!(size, 1000);
+        let mut ahead = Ahead::default();
+        ahead.sent(&[row(807), row(807)], 3500).unwrap();
+        ahead.sent(&[row(807)], 3500).unwrap();
+        ahead.decided(&[true, false]);
+        ahead.sent(&[row(807), row(807)], 3500).unwrap();
+        // Few rows with long paths take as much room as many others.
+        assert!(ahead.sent(&[row(807)], 3500).is_err());
+        assert!(ahead.hashed(0).is_err());
+        assert!(ahead.hashed(2).is_err());
+        ahead.hashed(1).unwrap();
+        assert!(ahead.hashed(1).is_err());
+    }
 }
