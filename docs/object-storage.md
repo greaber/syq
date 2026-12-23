@@ -149,6 +149,12 @@ narrower prefixes, copies and removals fall back to a sequential listing.
 `syq find` does the same if nothing has printed yet; otherwise it fails and
 tells you to rerun with `--performance-tuning s3-requests=1`.
 
+Each answer to a listing says whether more keys follow. If a service leaves
+that out, syq can't tell whether it has seen every key. Unless it can find out
+in another way, it then fails and deletes nothing. A copy to a bucket can
+usually do without the listing of its destination: it asks about each object
+instead, and with `--prune` it reports an error and doesn't prune.
+
 ## Upload and download
 
 Preview uploading `photos` under `s3://backups/laptop/photos/`.

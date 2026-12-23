@@ -750,6 +750,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .is_some_and(|e| e.is::<prune::Limit>());
     let fatal = result.is_err();
     if let Err(error) = result {
+        let error = match args.delete {
+            true => listing::before_deleting(error),
+            false => error,
+        };
         report::explain_error(&args, &error);
         if limited {
             progress.eprintln(&format!("syq: {error:#}"));
