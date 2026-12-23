@@ -879,6 +879,7 @@ fn a_panicking_worker_fails_the_copy() {
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = command.start().unwrap();
+    keep_reading(&mut child);
     let group = -(child.id() as i32);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while child.try_wait().unwrap().is_none() {
