@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn places_last_until_a_listing_finds_others() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::tempdir().unwrap();
         let open = || Seen::open_in(temp.path(), "p/");
         let place = |prefix: &str, names: [&str; 2], count: usize| {
             let keys = names
