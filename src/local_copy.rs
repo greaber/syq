@@ -3,6 +3,7 @@
 use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 
 /// Try the exact planned range before scheduling any physical source reads.
 /// Both descriptors have already passed the local copy's identity checks.
@@ -30,42 +31,37 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 /// is equal. After a difference, the rest of that 16 MiB is left as it is.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
     const MAX_RANGE: u64 = 16 << 20;
-    let length = length.min(source.metadata()?.len());
-    if length == 0 {
-        return Ok(0);
-    }
-    // No filesystem shares single bytes, so this only finds out whether these
-    // two files can share at all, before anything is read for them.
-    if let Err(error) = share_range(source, destination, 1, 1) {
-        if matches!(
-            error.raw_os_error(),
-            Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOTTY)
-        ) {
-            return Err(error);
-        }
-    }
+    let donor = source.metadata()?;
+    let length = length.min(donor.len());
+    // The kernel shares whole blocks, of at most 64 KiB.
+    let block = donor.blksize().clamp(4 << 10, 64 << 10);
     let mut off = 0;
     let mut shared = 0;
-    // Start small and double after each match. The kernel stops at the first
-    // difference, and what was read past it is wasted.
-    let mut next = ADVICE_BYTES;
+    let mut next = block;
     while off < length {
         let end = length.min((off / MAX_RANGE + 1) * MAX_RANGE);
+        // The kernel has accepted these two files once it has compared a
+        // block, so the places of their extents are on the same device.
+        if off > 0 && share_extents(source, destination, off, end - off) {
+            shared += end - off;
+            off = end;
+            next = block;
+            continue;
+        }
+        // What is read past a difference is wasted, so read nothing ahead for
+        // the first block, then a little, and twice as much after each match.
         let n = next.min(end - off);
-        let matched = if share_extents(source, destination, off, n) {
-            Some(n)
-        } else {
+        if next > block {
             read_ahead(source, off, n);
             read_ahead(destination, off, n);
-            share_range(source, destination, off, n)?
-        };
-        if let Some(bytes) = matched {
+        }
+        if let Some(bytes) = share_range(source, destination, off, n)? {
             off += bytes;
             shared += bytes;
-            next = (next * 2).min(MAX_RANGE);
+            next = (next * 2).clamp(ADVICE_BYTES, MAX_RANGE);
         } else {
             off = end;
-            next = ADVICE_BYTES;
+            next = block;
         }
     }
     Ok(shared)
@@ -153,27 +149,17 @@ fn share_range(
 }
 
 /// Whether both files already keep a range in the same place on disk, as
-/// clones of one file do. Then there is nothing to compare or share.
+/// clones of one file do. Then there is nothing to compare or share. This
+/// does not see a change that is still in the page cache. Finding out would
+/// mean flushing the whole file, and missing it only leaves the range alone.
 fn share_extents(source: &File, destination: &File, offset: u64, length: u64) -> bool {
-    let same = |flags| {
-        let extents = shared_extents(destination, offset, length, flags);
-        extents.is_some() && extents == shared_extents(source, offset, length, flags)
-    };
-    // A write still in the page cache shows the old extents. Look again with
-    // such writes on disk, but do not flush files that differ anyway.
-    same(0) && same(FIEMAP_FLAG_SYNC)
+    let extents = shared_extents(destination, offset, length);
+    extents.is_some() && extents == shared_extents(source, offset, length)
 }
-
-const FIEMAP_FLAG_SYNC: u32 = 1;
 
 /// The (offset, place on disk, length) of each piece of data in a range, if
 /// the filesystem marks all of it as shared and gives its exact place.
-fn shared_extents(
-    file: &File,
-    offset: u64,
-    length: u64,
-    flags: u32,
-) -> Option<Vec<(u64, u64, u64)>> {
+fn shared_extents(file: &File, offset: u64, length: u64) -> Option<Vec<(u64, u64, u64)>> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Extent {
@@ -208,7 +194,7 @@ fn shared_extents(
         header: Header {
             start: offset,
             length,
-            flags,
+            flags: 0,
             mapped: 0,
             capacity: CAPACITY as u32,
             reserved: 0,
@@ -305,9 +291,11 @@ mod tests {
             }
             result => result.unwrap() as usize,
         };
-        // Each difference is met after 128 + 256 + 512 KiB, or that and
-        // 1 + 2 MiB. The rest of its 16 MiB is not compared.
-        assert_eq!(shared, 896 * KIB + (3 * MIB + 896 * KIB) + 17 * MIB);
+        // Each difference is met after one block and 128 + 256 + 512 KiB, or
+        // that and 1 + 2 MiB. The rest of its 16 MiB is not compared.
+        let block = (donor.metadata().unwrap().blksize() as usize).clamp(4 * KIB, 64 * KIB);
+        let ahead = 2 * block + 2 * 896 * KIB + 3 * MIB;
+        assert_eq!(shared, ahead + 17 * MIB);
         for (file, expected) in [(&donor, &bytes), (&target, &changed)] {
             let mut held = vec![0; expected.len()];
             file.read_exact_at(&mut held, 0).unwrap();
@@ -332,15 +320,15 @@ mod tests {
         // ZFS clones files but does not support FIDEDUPERANGE.
         let unsupported = |e: std::io::Error| e.raw_os_error() == Some(libc::EOPNOTSUPP);
         if !try_clone(&donor, &target, size)
-            || share_range(&donor, &target, 1, 1).is_err_and(unsupported)
+            || dedupe(&donor, &target, size).is_err_and(unsupported)
         {
             eprintln!("skipped: filesystem cannot clone and share");
             return;
         }
         donor.sync_all().unwrap();
         assert!(share_extents(&donor, &target, 0, size));
-        // Still in the page cache, over an extent the two share.
         target.write_all_at(&[!bytes[8]], 8).unwrap();
+        target.sync_all().unwrap();
         assert!(!share_extents(&donor, &target, 0, size));
         assert!(share_extents(&donor, &target, size / 2, size / 2));
         assert_eq!(dedupe(&donor, &target, size).unwrap(), 0);
