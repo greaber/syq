@@ -873,7 +873,7 @@ impl Worker {
             && !job.compared
             && !job.inplace
             && matches!(job.target_condition, TargetCondition::Any)
-            && !self.inspects_destination(job)
+            && !self.inspects_destination(job, None)
             && self.automatic_remote_batches()
     }
 
@@ -911,16 +911,16 @@ impl Worker {
     /// share nothing with its destination: it was compared first
     /// (`compare_candidate`), or it is a single block whose size changed.
     /// Explicit comparison, protected contents, conditional placement,
-    /// hardlink representatives and files too large to compare in groups
-    /// keep the per-file path, which inspects the destination before
-    /// deciding what to write.
+    /// hardlink representatives kept unread and files too large to compare
+    /// in groups keep the per-file path, which inspects the destination
+    /// before deciding what to write.
     fn replaces_in_batch(&self, job: &FileJobData, existing: &Destination) -> bool {
         // `--in-place=update` writes the file where it is, on the per-file
         // path.
         if job.inplace {
             return false;
         }
-        let inspects_destination = self.inspects_destination(job)
+        let inspects_destination = self.inspects_destination(job, Some(existing))
             || (!job.compared
                 && (self.compares_first(job, existing)
                     || (self.opts.reuses_blocks()
@@ -935,10 +935,25 @@ impl Worker {
             && !inspects_destination
     }
 
-    fn inspects_destination(&self, job: &FileJobData) -> bool {
+    fn inspects_destination(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
         job.compare_per_file
             || self.opts.protects_existing_contents()
-            || (self.opts.hardlinks && job.entry.nlink > 1)
+            || existing.is_some_and(|existing| self.keeps_unread(job, existing))
+    }
+
+    /// Whether `job` is a hardlink representative that is kept for its size
+    /// and time once its other metadata is changed in place, as the planner
+    /// does for other files (`try_expected_match`). A grouped comparison
+    /// would read it.
+    fn keeps_unread(&self, job: &FileJobData, existing: &Destination) -> bool {
+        self.opts.hardlinks
+            && job.entry.nlink > 1
+            && !job.replace
+            && !job.compared
+            && self.opts.trusts_size_and_time()
+            && self
+                .opts
+                .metadata_matches(job.rel_bytes(), &job.entry, existing)
     }
 
     /// Whether to compare a file with its destination before copying it:
@@ -997,7 +1012,7 @@ impl Worker {
                 j.target_condition,
                 TargetCondition::Any | TargetCondition::Matches { .. }
             )
-            && !self.inspects_destination(j)
+            && !self.inspects_destination(j, jobs.destination(idx))
             && jobs.destination(idx).map_or_else(|| {
                 self.streams_new_file(j)
                     && !self.split_new_upload(idx)
@@ -1819,7 +1834,8 @@ impl Worker {
         // when a destination cannot be read. Larger files already go
         // directly to the per-file comparison.
         let per_file = job.compare_per_file
-            || (job.entry.size > self.compare_group_limits().0 && !self.inspects_destination(job));
+            || (job.entry.size > self.compare_group_limits().0
+                && !self.inspects_destination(job, jobs.destination(idx)));
         per_file
             && job.entry.size > self.whole_reply_limit()
             && self.whole_file_hashes(job.entry.size)

@@ -1767,3 +1767,194 @@ fn small_ssh_upload_does_not_replace_a_protected_link_on_a_quick_match() {
         }
     }
 }
+
+/// Groups of two names that a copy finds changed at the destination in
+/// different ways, and what they are there.
+#[cfg(debug_assertions)]
+fn changed_groups(t: &Tmp) {
+    let name = |side: &str, group: &str, name: &str| t.path(&format!("{side}/{group}/{name}"));
+    let pair = |side: &str, group: &str, data: &[u8], time: i64| {
+        write(&name(side, group, "a"), data);
+        set_mtime(&name(side, group, "a"), time);
+        fs::hard_link(name(side, group, "a"), name(side, group, "b")).unwrap();
+    };
+    let source = prng(300_000, 5);
+    let mut edited = source.clone();
+    edited[150_000] ^= 1;
+    for group in [
+        "times", "edited", "longer", "separate", "set-id", "missing", "shared-1", "shared-2",
+        "modes", "new",
+    ] {
+        pair("src", group, &source, 1_600_000_000);
+    }
+    pair("dst", "times", &source, 1_500_000_000);
+    pair("dst", "edited", &edited, 1_500_000_000);
+    pair(
+        "dst",
+        "longer",
+        &[&source[..], b"more"].concat(),
+        1_500_000_000,
+    );
+    pair("dst", "set-id", &edited, 1_500_000_000);
+    fs::set_permissions(
+        name("dst", "set-id", "a"),
+        fs::Permissions::from_mode(0o6755),
+    )
+    .unwrap();
+    for file in ["a", "b"] {
+        write(&name("dst", "separate", file), &source);
+        set_mtime(&name("dst", "separate", file), 1_500_000_000);
+    }
+    write(&name("dst", "missing", "b"), &source);
+    // Two groups of the source are one file at the destination.
+    pair("dst", "shared-1", &source, 1_500_000_000);
+    fs::create_dir_all(t.path("dst/shared-2")).unwrap();
+    for file in ["a", "b"] {
+        fs::hard_link(name("dst", "shared-1", "a"), name("dst", "shared-2", file)).unwrap();
+    }
+    // Kept for its size and time, although its contents differ.
+    write(&name("dst", "modes", "a"), &edited);
+    set_mtime(&name("dst", "modes", "a"), 1_600_000_000);
+    fs::set_permissions(name("dst", "modes", "a"), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Each name with its mode, time and contents, and the first name of the
+/// same file.
+#[cfg(debug_assertions)]
+fn linked_names(root: &Path) -> Vec<(String, String, u32, i64, Vec<u8>)> {
+    let mut first = std::collections::HashMap::new();
+    let mut names = Vec::new();
+    let mut directories: Vec<_> = fs::read_dir(root).unwrap().map(|e| e.unwrap()).collect();
+    directories.sort_by_key(|entry| entry.file_name());
+    for directory in directories {
+        for file in ["a", "b"] {
+            let name = format!("{}/{file}", directory.file_name().to_str().unwrap());
+            let path = root.join(&name);
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            let first = first.entry(identity(&path)).or_insert(name.clone()).clone();
+            names.push((
+                name,
+                first,
+                metadata.mode() & 0o7777,
+                metadata.mtime(),
+                read(&path),
+            ));
+        }
+    }
+    names
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn changed_hardlink_groups_end_the_same_compared_together_or_one_by_one() {
+    // `-rtH` keeps the set-ID bits of a file it replaces, as `-aH` does not.
+    for options in [
+        &["-aH"][..],
+        &["-aH", "-W"],
+        &["-aH", "--checksum"],
+        &["-rtH"],
+    ] {
+        let copy = |together: bool| {
+            let t = Tmp::new();
+            changed_groups(&t);
+            let (src, dst) = (t.s("src/"), format!("host:{}", t.s("dst/")));
+            let mut args = options.to_vec();
+            args.extend(["--rsync-path", env!("CARGO_BIN_EXE_syq"), &src, &dst]);
+            let mut command = remote_syq_command(&t, &fake_rsh(&t), &args);
+            command.env("SYQ_TEST_REGISTERED_STATS", t.path("stats"));
+            if !together {
+                command.env("SYQ_TEST_PER_FILE_COMPARISON", "1");
+            }
+            let output = command.run().unwrap();
+            assert_output_ok(&output);
+            let source = linked_names(&t.path("src"));
+            let names = linked_names(&t.path("dst"));
+            let links = |names: &[(String, String, u32, i64, Vec<u8>)]| -> Vec<_> {
+                names
+                    .iter()
+                    .map(|(name, first, ..)| (name.clone(), first.clone()))
+                    .collect()
+            };
+            assert_eq!(links(&names), links(&source), "{options:?}");
+            for (copied, expected) in names.iter().zip(&source) {
+                // Not read, unless asked to compare contents.
+                if !copied.0.starts_with("modes/") || options.contains(&"--checksum") {
+                    assert!(copied.4 == expected.4, "{options:?} {}", copied.0);
+                }
+            }
+            let checks: Vec<usize> = fs::read_to_string(t.path("stats"))
+                .unwrap()
+                .lines()
+                .map(|line| line.parse().unwrap())
+                .collect();
+            (names, checks)
+        };
+        let (together, grouped_checks) = copy(true);
+        let (alone, single_checks) = copy(false);
+        assert!(together == alone, "{options:?}");
+        // Without block reuse nothing is compared first.
+        assert!(
+            options.contains(&"-W") || grouped_checks.len() < single_checks.len(),
+            "{options:?}: {grouped_checks:?} {single_checks:?}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_representative_replaced_while_its_group_is_compared_ends_the_same_either_way() {
+    // At its last check, the source of a representative is either rewritten
+    // or replaced by a file of its own. Its other name is then linked to the
+    // new contents, or fails.
+    for replaced in [false, true] {
+        let copy = |together: bool| {
+            let t = Tmp::new();
+            for group in ["one", "two"] {
+                let source = t.path(&format!("src/{group}/a"));
+                write(&source, b"first contents");
+                set_mtime(&source, 1_600_000_000);
+                fs::hard_link(&source, t.path(&format!("src/{group}/b"))).unwrap();
+                write(&t.path(&format!("dst/{group}/a")), b"older contents");
+                set_mtime(&t.path(&format!("dst/{group}/a")), 1_500_000_000);
+            }
+            let (ready, go) = (t.path("ready"), t.path("continue"));
+            let mut command = copy_recording_hardlinks(&t, &[], true);
+            command
+                .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+                .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+                .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if !together {
+                command.env("SYQ_TEST_PER_FILE_COMPARISON", "1");
+            }
+            let mut child = command.spawn().unwrap();
+            wait_for_confinement_marker(&mut child, &ready, "representative compared");
+            for group in ["one", "two"] {
+                let source = t.path(&format!("src/{group}/a"));
+                if replaced {
+                    fs::remove_file(&source).unwrap();
+                }
+                write(&source, b"other contents");
+            }
+            release_confinement_barrier(&go);
+            let output = child.wait_with_output().unwrap();
+            let names = linked_names(&t.path("dst"))
+                .into_iter()
+                .map(|(name, first, mode, _, data)| (name, first, mode, data))
+                .collect::<Vec<_>>();
+            for (name, _, _, data) in &names {
+                assert_eq!(
+                    data, b"other contents",
+                    "{name}, replaced {replaced}, together {together}: {output:?}"
+                );
+            }
+            (output.status.code(), names)
+        };
+        let together = copy(true);
+        assert_eq!(together, copy(false), "replaced {replaced}");
+        assert_eq!(together.0 == Some(0), !replaced);
+    }
+}
