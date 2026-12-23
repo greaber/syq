@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from urllib.parse import quote
 
 from release_test_inputs import candidates, fingerprint
 from tooling import ToolError, cargo_version, check_conclusion, json_output, output
@@ -55,13 +56,12 @@ def failed_checks(repository, commit, checks, certification=None):
     `commit` itself without a certification report."""
     evidence = {workflow["workflow"]: workflow["evidence_commit"]
                 for workflow in (certification or {}).get("workflows", [])}
-    check_runs = {}
     for check in checks:
         checked = evidence.get("rsync-compat.yml" if check == "conformance" else "ci.yml", commit)
-        if checked not in check_runs:
-            check_runs[checked] = json_output("gh", "api", f"repos/{repository}/commits/{checked}"
-                                              "/check-runs?filter=latest&per_page=100")
-        conclusion = check_conclusion(check_runs[checked], check)
+        # Ask by name: a commit can have more check runs than fit in one page.
+        check_runs = json_output("gh", "api", f"repos/{repository}/commits/{checked}/check-runs"
+                                 f"?check_name={quote(check)}&filter=latest&per_page=100")
+        conclusion = check_conclusion(check_runs, check)
         if conclusion != "success":
             yield check, conclusion, checked
 
