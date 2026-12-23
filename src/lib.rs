@@ -1,8 +1,8 @@
 //! Reusable internal library layers and CLI implementation for `syq`.
 //!
 //! Public modules (`expr`, `proto`, `rooted`, `tune`) expose workspace layers
-//! for fuzzers, microbenchmarks, SDK tooling, and slim helper binaries. APIs
-//! are internal to `syq` releases.
+//! for fuzzers, microbenchmarks, and SDK tooling. APIs are internal to `syq`
+//! releases.
 // Product code writes stdout and stderr through crate::output, never std's
 // print!, println!, eprint! or eprintln!, which panic when the stream is
 // closed (see clippy.toml).
@@ -13,10 +13,9 @@ pub use syq_rooted as rooted;
 
 // Cargo attaches `build.rs` native link directives (`syq_macos_link_speed` and
 // its Apple frameworks) to the package's library target when both `[lib]` and
-// `[[bin]]` exist; hosting the FFI shim here ensures the binary links them.
+// `[[bin]]` exist; keeping the FFI shim in the library ensures the binary links them.
 #[cfg(target_os = "macos")]
-#[doc(hidden)]
-pub fn macos_link_speed(name: &std::ffi::CStr) -> f64 {
+pub(crate) fn macos_link_speed(name: &std::ffi::CStr) -> f64 {
     unsafe extern "C" {
         fn syq_macos_link_speed(name: *const libc::c_char) -> f64;
     }
@@ -277,8 +276,15 @@ fn reaches_ssh(args: &cli::Args) -> bool {
             .any(|path| cli::Location::parse(path).is_ok_and(|location| ssh(&location)))
 }
 
+/// Entry point for the `syq` executable.
+///
+/// # Safety
+///
+/// Must be called once at process startup before any other threads exist:
+/// startup mutates process-wide state including environment variables
+/// (`std::env::remove_var`) and the C allocator (`libc::mallopt`).
 #[doc(hidden)]
-pub fn cli_main() {
+pub unsafe fn cli_main() {
     run();
     // A command that returned normally succeeds, unless its output could
     // not all be written (crate::output::exit).

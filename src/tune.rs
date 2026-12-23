@@ -1,5 +1,5 @@
-//! Root binary adapter around [`syq_tune`], connecting the adaptive tuner to
-//! [`crate::conn::Endpoint`], [`crate::sched::Sched`], user cache paths, build
+//! Root library adapter around [`syq_tune`], connecting the adaptive tuner to
+//! `crate::conn::Endpoint`, `crate::sched::Sched`, user cache paths, build
 //! identity, and the `syq tuning-cache` CLI command.
 pub use syq_tune::*;
 
