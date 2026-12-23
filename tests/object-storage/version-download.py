@@ -34,6 +34,13 @@ class Source(Handler):
             return self.reply(403)
         if name == '/get-only-unsized':
             return self.reply(403, b'forbidden') if self.command == 'HEAD' else self.unsized(PAYLOAD)
+        if name in ('/unsized-longer', '/unsized-empty', '/unsized-changed'):
+            # HEAD disagrees with what GET sends until it closes.
+            tag, length = {'/unsized-longer': ('one', 4), '/unsized-empty': ('one', 0),
+                           '/unsized-changed': ('two', len(PAYLOAD))}[name]
+            if self.command == 'HEAD':
+                return self.reply(200, headers={**headers, 'ETag': f'"{tag}"'}, length=length)
+            return self.unsized(PAYLOAD, {**headers, 'ETag': '"one"', 'Accept-Ranges': 'bytes'})
         if name == '/unsized' and self.command == 'HEAD':
             return self.unsized(b'')
         if name == '/start':
@@ -118,9 +125,11 @@ class Source(Handler):
                 'x-amz-restore': 'ongoing-request="false", expiry-date="Sun, 13 Sep 2020 00:00:00 GMT"'})
         return self.reply(404)
 
-    def unsized(self, data):
+    def unsized(self, data, headers=None):
         """Send `data` delimited only by closing the connection."""
         self.send_response(200)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -195,6 +204,11 @@ def check(binary, directory, server, case):
         target.write_bytes(b'keep this file')
         cp(url + '/no-validator', '--as', target, error='length differs')
         assert target.read_bytes() == b'keep this file'
+        for name, error in (('longer', 'length differs'), ('empty', 'length differs'), ('changed', 'source changed')):
+            cp(f'{url}/unsized-{name}', '--as', target, error=error)
+            assert target.read_bytes() == b'keep this file'
+            # One that serves a single request at a time is done with GET first.
+            assert [method for method, _, _ in server.requests[-2:]] == ['GET', 'HEAD']
         # Different redirect fragments name the same resource for the length.
         cp(url + '/fragments', '--as', target, error='length differs')
         assert target.read_bytes() == b'keep this file'

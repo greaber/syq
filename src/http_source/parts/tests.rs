@@ -22,7 +22,7 @@ fn simulate(size: u64, lines: &[(f64, u64)], wait: Duration) -> (f64, usize) {
     const STEP: Duration = Duration::from_millis(10);
     let start = Instant::now();
     let mut now = start;
-    let mut plan = Plan::new(size, lines.len());
+    let mut plan = Plan::new(size, lines.len(), wait);
     plan.running = lines.len();
     assert!(plan.go_on(0, now));
     let mut lines: Vec<_> = (lines.iter().enumerate())
@@ -129,7 +129,7 @@ fn stalled_connections_are_relieved() {
 #[test]
 fn what_a_connection_gives_back_joins_what_is_free() {
     let now = Instant::now();
-    let mut plan = Plan::new(8 * MIB, 4);
+    let mut plan = Plan::new(8 * MIB, 4, Duration::ZERO);
     let known = Experience {
         pace: None,
         wait: Duration::ZERO,
@@ -158,7 +158,7 @@ fn the_first_connection_waits_for_no_range_before_one_has_arrived() {
         wait: Duration::ZERO,
     };
     for arrived in [false, true] {
-        let mut plan = Plan::new(8 * MIB, 4);
+        let mut plan = Plan::new(8 * MIB, 4, Duration::ZERO);
         assert!(plan.go_on(0, now));
         plan.claim(FIRST, 0, MIB, now);
         assert_eq!(plan.take(2, known, now), Some(7 * MIB..8 * MIB));
@@ -185,7 +185,7 @@ fn bytes_can_reach_into_what_is_free_behind_a_part() {
         pace: None,
         wait: Duration::ZERO,
     };
-    let mut plan = Plan::new(8 * MIB, 4);
+    let mut plan = Plan::new(8 * MIB, 4, Duration::ZERO);
     assert!(plan.go_on(0, now));
     assert_eq!(plan.take(2, known, now), Some(7 * MIB..8 * MIB));
     let (wanted, more) = plan.arrived(FIRST, 0..7 * MIB - 5, true, now);
@@ -199,7 +199,7 @@ fn bytes_can_reach_into_what_is_free_behind_a_part() {
                 (FIRST, Part::new(&(7 * MIB - 5..7 * MIB), now)),
                 (2, Part::new(&(7 * MIB..8 * MIB), now)),
             ]),
-            ..Plan::new(8 * MIB, 4)
+            ..Plan::new(8 * MIB, 4, Duration::ZERO)
         };
         if refused {
             plan.give_back(2);
@@ -216,9 +216,9 @@ fn bytes_can_reach_into_what_is_free_behind_a_part() {
 
 #[test]
 fn another_version_ends_the_sharing() {
-    let mut plan = Plan::new(MIB, 8);
+    let mut plan = Plan::new(MIB, 8, Duration::ZERO);
     plan.running = 8;
-    plan.failed(Changed.into(), false, Instant::now());
+    plan.failed(Refusal::Changed.into(), false, Instant::now());
     assert_eq!((plan.limit, plan.most), (1, 1));
 }
 
@@ -227,7 +227,7 @@ fn another_version_ends_the_sharing() {
 #[test]
 fn the_first_connection_reads_across_a_gap_only_alone() {
     let now = Instant::now();
-    let mut plan = Plan::new(8 * MIB, 2);
+    let mut plan = Plan::new(8 * MIB, 2, Duration::ZERO);
     plan.free = BTreeMap::from([(4 * MIB, 8 * MIB)]);
     plan.ranged = true;
     assert!(!plan.go_on(MIB, now));
@@ -240,21 +240,160 @@ fn the_first_connection_reads_across_a_gap_only_alone() {
     );
 }
 
+fn refused() -> Error {
+    Refusal::Status(StatusCode::SERVICE_UNAVAILABLE).into()
+}
+
 #[test]
-fn refusals_lower_the_number_of_connections_and_failures_end_the_download() {
+fn refusals_lower_the_number_of_connections() {
     let now = Instant::now();
-    let mut plan = Plan::new(MIB, 4);
+    let mut plan = Plan::new(MIB, 4, Duration::ZERO);
     plan.running = 4;
     plan.failed(anyhow::anyhow!("broken"), true, now);
     assert_eq!((plan.limit, plan.most), (4, MOST));
-    plan.failed(anyhow::anyhow!("refused"), false, now);
+    plan.failed(refused(), false, now);
     assert_eq!((plan.limit, plan.most, plan.running), (2, 2, 2));
     assert!(!plan.wanted(now));
-    plan.failed(anyhow::anyhow!("refused"), false, now);
-    plan.failed(anyhow::anyhow!("refused"), false, now);
-    // The last one tries again, after a while.
-    assert_eq!((plan.limit, plan.most, plan.running), (1, 1, 0));
-    assert!(!plan.wanted(now) && plan.wanted(now + Duration::from_secs(5)));
+}
+
+#[test]
+fn many_refusals_at_once_leave_all_attempts_to_the_last_connection() {
+    let now = Instant::now();
+    let mut plan = Plan::new(MIB, 16, Duration::ZERO);
+    plan.running = 16;
+    for _ in 0..16 {
+        plan.failed(refused(), false, now);
+    }
+    assert_eq!((plan.limit, plan.running, plan.failures), (1, 0, 1));
+    assert!(plan.wanted(now) && !plan.restart());
+    // It waits longer each time, and then asks for the whole file.
+    plan.running = 1;
+    plan.failed(refused(), false, now);
+    assert!(!plan.wanted(now) && plan.wanted(now + Duration::from_millis(250)));
+    assert!(plan.restart());
+    // A network that is down is no reason to read everything again.
+    plan.running = 1;
+    plan.failed(anyhow::anyhow!("unreachable"), false, now);
+    assert!(!plan.restart() && plan.failures < ATTEMPTS);
+}
+
+fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+    let pair = |(name, value): &(&'static str, &str)| {
+        (HeaderName::from_static(name), value.parse().unwrap())
+    };
+    pairs.iter().map(pair).collect()
+}
+
+fn source(pairs: &[(&'static str, &str)]) -> Option<Source> {
+    let (named, place) = (
+        "https://example.test/file",
+        "https://cdn.test/a?signature=1",
+    );
+    Source::new(
+        &ureq::Agent::new_with_defaults(),
+        &named.parse().unwrap(),
+        &place.parse().unwrap(),
+        &headers(pairs),
+        100,
+        Duration::ZERO,
+    )
+}
+
+#[test]
+fn ranges_need_something_that_tells_versions_apart() {
+    let ranges = ("accept-ranges", "bytes");
+    let (old, new) = (
+        "Sun, 13 Sep 2020 12:26:40 GMT",
+        "Sun, 13 Sep 2020 12:26:50 GMT",
+    );
+    let (date, modified) = (("date", "Sun, 13 Sep 2020 12:28:00 GMT"), "last-modified");
+    assert!(source(&[ranges, ("etag", "\"one\"")]).is_some());
+    assert!(source(&[ranges, date, (modified, old)]).is_some());
+    for unfit in [
+        &[("etag", "\"one\"")][..],
+        &[("accept-ranges", "none"), ("etag", "\"one\"")],
+        &[ranges],
+        &[ranges, (modified, old)],
+        &[ranges, ("date", new), (modified, old)],
+        &[ranges, date, (modified, old), ("etag", "W/\"one\"")],
+        &[ranges, ("etag", "\"one\""), ("content-encoding", "gzip")],
+    ] {
+        assert!(source(unfit).is_none(), "{unfit:?}");
+    }
+}
+
+#[test]
+fn a_part_has_to_be_what_was_asked_for() {
+    let source = source(&[("accept-ranges", "bytes"), ("etag", "\"one\"")]).unwrap();
+    let accept = |url: &str, status: u16, pairs: &[(&'static str, &str)]| {
+        let status = StatusCode::from_u16(status).unwrap();
+        source.accept(&url.parse().unwrap(), status, &headers(pairs), &(20..40))
+    };
+    let here = "https://cdn.test/a?signature=2";
+    let (tag, range, length) = (
+        ("etag", "\"one\""),
+        ("content-range", "bytes 20-39/100"),
+        ("content-length", "20"),
+    );
+    assert_eq!(accept(here, 206, &[tag, range, length]), Ok(40));
+    let shorter = [
+        tag,
+        ("content-range", "bytes 20-29/100"),
+        ("content-length", "10"),
+    ];
+    assert_eq!(accept(here, 206, &shorter), Ok(30));
+    let unfit =
+        |pairs: &[(&'static str, &str)]| matches!(accept(here, 206, pairs), Err(Refusal::Unfit(_)));
+    assert!(unfit(&[range, length]));
+    assert!(unfit(&[tag, length]));
+    assert!(unfit(&[tag, range]));
+    assert!(unfit(&[tag, range, ("content-length", "100")]));
+    assert!(unfit(&[tag, range, length, ("content-encoding", "gzip")]));
+    assert!(unfit(&[
+        tag,
+        range,
+        length,
+        ("transfer-encoding", "chunked")
+    ]));
+    assert!(unfit(&[tag, ("content-range", "bytes 19-38/100"), length]));
+    assert!(unfit(&[
+        tag,
+        ("content-range", "bytes 20-40/100"),
+        ("content-length", "21")
+    ]));
+    for other in [
+        "https://cdn.test/b",
+        "http://cdn.test/a",
+        "https://example.test/a",
+    ] {
+        let moved = accept(other, 206, &[tag, range, length]);
+        assert!(matches!(moved, Err(Refusal::Unfit(_))), "{other}");
+    }
+    let resized = [tag, ("content-range", "bytes 20-39/101"), length];
+    let other = ("etag", "\"two\"");
+    assert_eq!(accept(here, 206, &resized), Err(Refusal::Changed));
+    assert_eq!(
+        accept(here, 206, &[other, range, length]),
+        Err(Refusal::Changed)
+    );
+    assert_eq!(accept(here, 200, &[other]), Err(Refusal::Changed));
+    assert_eq!(
+        accept(here, 200, &[tag]),
+        Err(Refusal::Status(StatusCode::OK))
+    );
+}
+
+/// Nothing may write once the file is no longer the download's own.
+#[test]
+fn the_stage_takes_no_writes_after_the_end() {
+    let file = tempfile::tempfile().unwrap();
+    let stage = Stage(RwLock::new(Some(file.as_raw_fd())));
+    stage.write(b"part", 4).unwrap();
+    stage.end();
+    assert!(stage.write(b"late", 0).is_err());
+    let mut bytes = [1; 8];
+    file.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"\0\0\0\0part");
 }
 
 #[test]

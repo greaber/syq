@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Thread
 import time
 
 MIB = 1 << 20
@@ -17,6 +17,11 @@ CONTENT = b''.join(number.to_bytes(4, 'big') * 256 for number in range(SIZE // 1
 # Each connection gets this many bytes a second, so that others get a chance.
 PACE = 16 * MIB
 OLD = 'Sun, 13 Sep 2020 12:26:40 GMT'
+
+
+# So many requests come before the first response goes on, however slow the
+# machine is. Of those not named here, one more than the first.
+REQUESTS = {'plain': 3, 'dated': 3, 'interrupted': 3, 'weak': 1, 'unversioned': 1, 'fresh': 1, 'unannounced': 1}
 
 
 class Source(BaseHTTPRequestHandler):
@@ -33,6 +38,7 @@ class Source(BaseHTTPRequestHandler):
             seen = server.seen.setdefault(name, [])
             seen.append((self.path, self.client_address, asked))
             number = len(seen)
+            server.lock.notify_all()
             server.active[name] = active = server.active.get(name, 0) + 1
         try:
             self.answer(name, asked, number, active)
@@ -56,20 +62,29 @@ class Source(BaseHTTPRequestHandler):
             return self.send(503)
         if name == 'dated':
             del headers['ETag']
+        if name == 'weak':
+            headers['ETag'] = f'W/"{number}"'
         if name == 'unversioned':
             headers = {'Accept-Ranges': 'bytes', 'ETag': 'W/"one"'}
         if name == 'fresh':
             headers = {'Accept-Ranges': 'bytes', 'Last-Modified': self.date_time_string()}
         if name == 'unannounced':
             del headers['Accept-Ranges']
+        if name == 'replaced' and number > 1:
+            return self.send(200, {**headers, 'ETag': '"two"'}, CONTENT[::-1])
         if asked is None or name == 'ignores':
             length = {'broken': 5 * MIB, 'replaced': 5 * MIB}.get(name) if asked is None else None
             return self.send(200, headers, CONTENT, length)
         condition = self.headers['If-Range']
         assert condition == headers.get('ETag', OLD), condition
         first, last = map(int, asked.removeprefix('bytes=').split('-'))
-        if name == 'replaced':
-            return self.send(200, {**headers, 'ETag': '"two"'}, CONTENT[::-1])
+        if name == 'moved' and self.path == '/moved':
+            return self.send(302, {'Location': '/moved/elsewhere'})
+        if name == 'turned' and number > 2:
+            return self.send(429)
+        if name == 'overlong':
+            headers['Content-Range'] = f'bytes {first}-{last}/{SIZE}'
+            return self.send(206, headers, CONTENT)
         if name == 'shifted':
             first += 1
         if name == 'mixed' and number % 2:
@@ -81,7 +96,10 @@ class Source(BaseHTTPRequestHandler):
         length = MIB // 2 if name == 'broken' else None
         if name == 'stalled' and number == 2:
             length = -1
-        return self.send(206, headers, CONTENT[first:last + 1], length)
+        if name == 'turned':
+            length = MIB // 4
+        content = CONTENT[::-1] if self.path == '/moved/elsewhere' else CONTENT
+        return self.send(206, headers, content[first:last + 1], length)
 
     def send(self, status, headers=None, data=b'', length=None):
         """Close the connection after `length` bytes, or stall soon if that is negative."""
@@ -93,6 +111,12 @@ class Source(BaseHTTPRequestHandler):
         if length is not None:
             self.close_connection = True
             data = data[:length if length >= 0 else MIB // 8]
+        if self.headers['Range'] is None and len(data) > MIB:
+            self.wfile.write(data[:MIB])
+            data = data[MIB:]
+            name = self.path.split('/')[1]
+            with self.server.lock:
+                self.server.lock.wait_for(lambda: len(self.server.seen[name]) >= REQUESTS.get(name, 2), 30)
         began = time.monotonic()
         for start in range(0, len(data), MIB // 4):
             self.wfile.write(data[start:start + MIB // 4])
@@ -130,8 +154,8 @@ def download(binary, directory, server, name, error=None):
 
 
 def check(binary, directory, server):
-    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'mixed', 'broken', 'expiring', 'stalled',
-             'unversioned', 'fresh', 'unannounced']
+    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'overlong', 'mixed',
+             'broken', 'turned', 'expiring', 'stalled', 'weak', 'unversioned', 'fresh', 'unannounced']
     with ThreadPoolExecutor(len(names) + 1) as pool:
         replaced = pool.submit(download, binary, directory, server, 'replaced', 'changed during the download')
         results = dict(zip(names, pool.map(lambda name: download(binary, directory, server, name), names)))
@@ -146,15 +170,18 @@ def check(binary, directory, server):
     assert any(reused), results
     # A server that refuses more is not asked again and again.
     assert len(results['limited'][1]) < 40, len(results['limited'][1])
-    for name in ('ignores', 'shifted', 'unlabelled'):
+    for name in ('ignores', 'shifted', 'unlabelled', 'moved', 'overlong'):
         whole, ranged, _ = results[name]
-        assert len(whole) == 1 and 1 <= len(ranged) <= 3, (name, len(whole), len(ranged))
+        # A redirect takes two requests for each.
+        assert len(whole) == 1 and 1 <= len(ranged) <= 6, (name, len(whole), len(ranged))
     assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 2)
     assert sum(path == '/expiring' for path, _, _ in results['expiring'][1]) >= 1
+    # The server sent part of a range and then nothing but whole files.
+    assert len(results['turned'][0]) >= 1, results['turned']
     # Others took over long before the connection would have timed out.
     assert results['stalled'][2] < 30, results['stalled'][2]
     # Nothing would show that the ranges belong to the same version.
-    for name in ('unversioned', 'fresh', 'unannounced'):
+    for name in ('weak', 'unversioned', 'fresh', 'unannounced'):
         assert not results[name][1], (name, results[name][1])
     interrupt(binary, directory, server)
     assert not list(directory.glob('.*syq-tmp*'))
@@ -165,7 +192,7 @@ def interrupt(binary, directory, server):
     target = directory / 'interrupted'
     process = command(binary, directory, server, 'interrupted', target)
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while len(server.seen.get('interrupted', [])) < 3:
             assert process.poll() is None and time.monotonic() < deadline, 'no further connection'
             time.sleep(0.01)
@@ -179,7 +206,7 @@ def interrupt(binary, directory, server):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), Source) as server:
-        server.seen, server.active, server.lock, server.release = {}, {}, Lock(), Event()
+        server.seen, server.active, server.lock, server.release = {}, {}, Condition(), Event()
         server.daemon_threads = True
         thread = Thread(target=server.serve_forever)
         thread.start()

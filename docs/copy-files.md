@@ -42,9 +42,9 @@ one from HTTPS to HTTP.
 
 If the server supports it, syq downloads a large file over several
 connections. It opens more only while that makes the download faster, up to
-32, and asks again for what is missing when one breaks. If the file changes on
-the server during the download, or arrives at a different length than
-announced, the copy fails.
+32, and asks again for what is missing when one breaks. The copy fails if the
+file changes on the server and syq can't get the rest of the version it began
+with, or if the file arrives at a different length than announced.
 
 To copy a local path that starts with `http://` or `https://`, write it as
 `./http://…` or `./https://…`.

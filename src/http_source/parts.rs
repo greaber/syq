@@ -15,20 +15,25 @@
 //! - A connection that breaks gives back what it had not read. One that is
 //!   refused also lowers the number of connections for good.
 //! - Until a range has arrived, the first connection stays ready to read all
-//!   of the file.
+//!   of the file. If the server stops sending ranges later, the last
+//!   connection asks for the whole file again.
 //!
 //! Every range names the version of the file that the first response had, and
 //! its response has to confirm it, so two versions never mix.
-use super::{last_modified, request, validator};
+use super::{content_length, last_modified, request, validator};
 use anyhow::{bail, ensure, Context, Error, Result};
 use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use std::{
     collections::BTreeMap,
     fs::File,
     io::Read,
+    mem::ManuallyDrop,
     ops::Range,
-    os::unix::fs::FileExt,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::fs::FileExt,
+    },
+    sync::{Arc, Condvar, Mutex, MutexGuard, RwLock},
     time::{Duration, Instant},
 };
 use tuner::Tuner;
@@ -51,13 +56,15 @@ const ATTEMPTS: u32 = 5;
 /// How often to look for a signal.
 const POLL: Duration = Duration::from_millis(100);
 /// How long a connection has to be silent to count as stalled, at least.
-const STALLED: Duration = Duration::from_secs(2);
+const STALLED: Duration = Duration::from_millis(500);
 
 /// What every range has to belong to.
 pub(super) struct Source {
     agent: ureq::Agent,
     named: Url,
-    /// Where `named` led. A signed address there can expire.
+    /// Where `named` led.
+    place: Url,
+    /// The same with a current signature, as those can expire.
     resolved: Mutex<Url>,
     version: (HeaderName, HeaderValue),
     size: u64,
@@ -87,6 +94,9 @@ impl Source {
         let (condition, value) = validator(headers)?;
         let name = if condition == header::IF_MATCH {
             header::ETAG
+        } else if headers.contains_key(header::ETAG) {
+            // A weak one says that a time would not tell all versions apart.
+            return None;
         } else {
             // A file can change twice within the second that a time names.
             let settled = date(headers)?.checked_sub(last_modified(headers)?)?;
@@ -98,6 +108,7 @@ impl Source {
         Some(Self {
             agent: agent.clone(),
             named: named.clone(),
+            place: resolved.clone(),
             resolved: Mutex::new(resolved.clone()),
             version: (name, value),
             size,
@@ -114,9 +125,8 @@ impl Source {
         let mut url = lock(&self.resolved).clone();
         let first = self.ask(&mut url, range);
         let expired = |error: &Error| {
-            error.downcast_ref::<Refused>().is_some_and(|refused| {
-                refused.0.is_client_error() && refused.0 != StatusCode::TOO_MANY_REQUESTS
-            })
+            matches!(error.downcast_ref(), Some(Refusal::Status(status))
+                if status.is_client_error() && *status != StatusCode::TOO_MANY_REQUESTS)
         };
         if url == self.named || !first.as_ref().is_err_and(expired) {
             return first;
@@ -134,57 +144,100 @@ impl Source {
             (header::IF_RANGE, self.version.1.clone()),
         ];
         let (response, _) = request(&self.agent, url, false, &headers)?;
-        let end = self.accept(response.status(), response.headers(), range)?;
+        let end = self.accept(url, response.status(), response.headers(), range)?;
         Ok((response.into_body(), end))
     }
 
-    /// Where the response ends, if it holds the start of `range` in the
-    /// version that the download began with.
-    fn accept(&self, status: StatusCode, headers: &HeaderMap, range: &Range<u64>) -> Result<u64> {
-        let (name, version) = &self.version;
-        let sent = headers.get(name);
-        ensure!(sent.is_none_or(|value| value == version), Changed);
-        ensure!(status == StatusCode::PARTIAL_CONTENT, Refused(status));
-        // It may have ignored the condition.
-        ensure!(
-            sent.is_some(),
-            "HTTP source returned part of the file without its {name}"
-        );
+    /// Ask for the whole file again.
+    fn open_whole(&self) -> Result<ureq::Body> {
+        let mut url = self.named.clone();
+        let (response, _) = request(&self.agent, &mut url, false, &[])?;
+        let status = response.status();
+        ensure!(status == StatusCode::OK, Refusal::Status(status));
+        self.same_version(&url, response.headers(), self.size)?;
+        Ok(response.into_body())
+    }
+
+    /// Where the response from `url` ends, if it holds the start of `range`
+    /// in the version that the download began with.
+    fn accept(
+        &self,
+        url: &Url,
+        status: StatusCode,
+        headers: &HeaderMap,
+        range: &Range<u64>,
+    ) -> Result<u64, Refusal> {
+        if status != StatusCode::PARTIAL_CONTENT {
+            let (name, version) = &self.version;
+            let changed = headers.get(name).is_some_and(|sent| sent != version);
+            return Err(match changed {
+                true => Refusal::Changed,
+                false => Refusal::Status(status),
+            });
+        }
         let content = headers
             .get(header::CONTENT_RANGE)
-            .and_then(|value| content_range(value.to_str().ok()?))
-            .context("HTTP source returned part of the file without a valid Content-Range")?;
-        let (start, end, size) = content;
-        ensure!(size == self.size, Changed);
-        ensure!(
-            start == range.start && (start + 1..=range.end).contains(&end),
-            "HTTP source returned another part of the file than requested"
-        );
+            .and_then(|value| content_range(value.to_str().ok()?));
+        let Some((start, end, size)) = content else {
+            return Err(Refusal::Unfit("without a valid Content-Range"));
+        };
+        if start != range.start || !(start + 1..=range.end).contains(&end) {
+            return Err(Refusal::Unfit("other than the one requested"));
+        }
+        self.same_version(url, headers, end - start)?;
+        if size != self.size {
+            return Err(Refusal::Changed);
+        }
         Ok(end)
     }
-}
 
-/// Another version than the one that the download began with.
-#[derive(Debug)]
-struct Changed;
-impl std::error::Error for Changed {}
-impl std::fmt::Display for Changed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("HTTP source changed during the download; retry the copy")
+    /// Check that a response from `url` with `length` bytes belongs to the
+    /// version that the download began with. The server may have ignored the
+    /// condition, and an ETag only tells versions of one resource apart.
+    fn same_version(&self, url: &Url, headers: &HeaderMap, length: u64) -> Result<(), Refusal> {
+        let (name, version) = &self.version;
+        match headers.get(name) {
+            Some(sent) if sent == version => {}
+            Some(_) => return Err(Refusal::Changed),
+            None => return Err(Refusal::Unfit("without its version")),
+        }
+        // Only the signature in the query of an address may be another one.
+        let place = |url: &Url| {
+            let (host, port) = (
+                url.host_str().map(str::to_owned),
+                url.port_or_known_default(),
+            );
+            (url.scheme().to_owned(), host, port, url.path().to_owned())
+        };
+        if place(url) != place(&self.place) {
+            return Err(Refusal::Unfit("from another address"));
+        }
+        let framed = headers.contains_key(header::TRANSFER_ENCODING);
+        let encoded = headers.contains_key(header::CONTENT_ENCODING);
+        if framed || encoded || content_length(headers).ok().flatten() != Some(length) {
+            return Err(Refusal::Unfit("of another length than announced"));
+        }
+        Ok(())
     }
 }
 
-/// Another status than the one for part of a file.
-#[derive(Debug)]
-struct Refused(StatusCode);
-impl std::error::Error for Refused {}
-impl std::fmt::Display for Refused {
+/// A response that the download cannot use.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// It is of another version than the one that the download began with.
+    Changed,
+    Status(StatusCode),
+    /// It holds a part of the file as described here.
+    Unfit(&'static str),
+}
+impl std::error::Error for Refusal {}
+impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let status = self.0;
-        write!(
-            f,
-            "HTTP source returned {status} for part of the file, expected 206 Partial Content"
-        )
+        match self {
+            Self::Changed => f.write_str("HTTP source changed during the download; retry the copy"),
+            Self::Status(status) => write!(f, "HTTP source returned {status} for more of the file"),
+            Self::Unfit(how) => write!(f, "HTTP source returned a part of the file {how}"),
+        }
     }
 }
 
@@ -260,19 +313,22 @@ struct Plan {
     running: usize,
     limit: usize,
     most: usize,
-    /// Failed attempts since a byte last arrived, and why the last one failed.
+    /// Attempts of the only connection left that failed since a byte was last
+    /// written, and why the last one failed.
     failures: u32,
     error: Option<Error>,
     /// The file could not be written, which no other connection could do either.
     fatal: Option<Error>,
     /// No connection is opened before this.
     resume: Option<Instant>,
+    /// How long a new connection takes to be answered.
+    setup: Duration,
     /// The download has ended. Nothing may be written any more.
     ended: bool,
 }
 
 impl Plan {
-    fn new(size: u64, limit: usize) -> Self {
+    fn new(size: u64, limit: usize, setup: Duration) -> Self {
         Self {
             free: BTreeMap::from([(0, size)]),
             parts: BTreeMap::new(),
@@ -285,6 +341,7 @@ impl Plan {
             error: None,
             fatal: None,
             resume: None,
+            setup,
             ended: false,
         }
     }
@@ -359,7 +416,7 @@ impl Plan {
         let new = known.pace.is_none();
         let ours = known.pace.unwrap_or(0.0).max(1.0);
         let wait = known.wait.as_secs_f64();
-        let silence = STALLED.max(known.wait * 4);
+        let silence = STALLED.max(known.wait * 4).max(self.setup * 2);
         let pace = |part: &Part| part.pace(now).unwrap_or(ours).max(1.0);
         let seconds = |part: &Part| match now - part.heard >= silence {
             true => f64::INFINITY,
@@ -467,16 +524,25 @@ impl Plan {
             // The server may allow only so many connections. If it is several
             // machines that have different versions, only one connection is
             // sure to get all of the same.
-            let changed = error.is::<Changed>();
+            let changed = error.downcast_ref() == Some(&Refusal::Changed);
             self.most = if changed { 1 } else { self.running.max(1) };
             self.limit = self.limit.min(self.most);
         }
-        self.failures += 1;
-        self.error = Some(error);
-        if self.running == 0 && self.failures > 1 {
-            let backoff = Duration::from_millis(250) * (1 << (self.failures - 2).min(4));
-            self.resume = Some(now + backoff);
+        if self.running == 0 {
+            self.failures += 1;
+            if self.failures > 1 {
+                let backoff = Duration::from_millis(250) * (1 << (self.failures - 2).min(4));
+                self.resume = Some(now + backoff);
+            }
         }
+        self.error = Some(error);
+    }
+
+    /// Whether to ask for the whole file again and read past what is there,
+    /// since the server has stopped sending parts.
+    fn restart(&self) -> bool {
+        let refused = (self.error.as_ref()).is_some_and(|error| error.is::<Refusal>());
+        self.running == 0 && self.most == 1 && self.failures >= 2 && refused
     }
 
     /// Whether a further connection would find something to do.
@@ -485,9 +551,30 @@ impl Plan {
     }
 }
 
+/// The file to write, for as long as the download lasts. The threads have no
+/// descriptor of their own: some filesystems report an earlier write error
+/// only when one is closed, and only once.
+struct Stage(RwLock<Option<RawFd>>);
+impl Stage {
+    fn write(&self, bytes: &[u8], at: u64) -> std::io::Result<()> {
+        let open = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let Some(fd) = *open else {
+            return Err(std::io::Error::other("the download has ended"));
+        };
+        // SAFETY: `End` waits for this lock before `download` returns, and the
+        // file stays open until then. It is not closed here.
+        let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        file.write_all_at(bytes, at)
+    }
+    /// Wait for writes under way, and allow no more.
+    fn end(&self) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 struct Download {
     source: Source,
-    file: File,
+    stage: Stage,
     plan: Mutex<Plan>,
     /// The download ended, or a connection did.
     changed: Condvar,
@@ -508,12 +595,12 @@ pub(super) fn download(
         return Ok(0);
     }
     let mut tuner = Tuner::new(size, source.setup, Instant::now());
-    let mut plan = Plan::new(size, tuner.limit());
+    let mut plan = Plan::new(size, tuner.limit(), source.setup);
     plan.running = 1;
     plan.go_on(0, Instant::now());
     let shared = Arc::new(Download {
         source,
-        file: file.try_clone().context("open download stage")?,
+        stage: Stage(RwLock::new(Some(file.as_raw_fd()))),
         plan: Mutex::new(plan),
         changed: Condvar::new(),
         work: Condvar::new(),
@@ -538,21 +625,28 @@ pub(super) fn download(
         }
         let now = Instant::now();
         let before = plan.limit;
+        let mut pause = POLL;
         // Do not ask for even more while the server has yet to send a range.
         if plan.ranged || plan.limit == 1 {
             plan.limit = tuner.observe(plan.done, plan.most, now);
+            pause = pause.min(tuner.pause(now));
         }
         if plan.limit != before && crate::output::debug() {
             crate::output::diagnostic!("HTTP connections: {before} → {}", plan.limit);
         }
         while plan.wanted(now) {
+            if plan.restart() && plan.go_on(0, now) {
+                plan.running += 1;
+                spawn(&shared, FIRST, None)?;
+                continue;
+            }
             plan.running += 1;
             spawn(&shared, opened, None)?;
             opened += 1;
         }
         plan = shared
             .changed
-            .wait_timeout(plan, tuner.pause(now).min(POLL))
+            .wait_timeout(plan, pause)
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
@@ -562,6 +656,7 @@ struct End(Arc<Download>);
 impl Drop for End {
     fn drop(&mut self) {
         lock(&self.0.plan).ended = true;
+        self.0.stage.end();
         self.0.work.notify_all();
     }
 }
@@ -590,8 +685,8 @@ impl Download {
         self.changed.notify_one();
     }
 
-    /// Read the first response, if there is one, and then one range after
-    /// another.
+    /// Read the whole file, from the `first` response if that is there, or
+    /// else one range after another.
     fn connection(
         &self,
         id: &mut usize,
@@ -602,7 +697,8 @@ impl Download {
             pace: None,
             wait: self.source.setup,
         };
-        if let Some(body) = first {
+        if *id == FIRST {
+            let body = first.map_or_else(|| self.source.open_whole(), Ok)?;
             self.read(*id, body, 0..self.source.size, delivered)?;
             known = self.finished(*id, self.source.setup);
             // What it asks for from now on ends before the file does.
@@ -703,7 +799,7 @@ impl Download {
     }
 
     fn write(&self, bytes: &[u8], at: u64) -> Result<()> {
-        let written = self.file.write_all_at(bytes, at);
+        let written = self.stage.write(bytes, at);
         let mut plan = lock(&self.plan);
         if let Err(error) = written {
             plan.fatal = Some(Error::new(error).context("write download stage"));

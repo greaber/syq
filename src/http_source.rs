@@ -166,9 +166,13 @@ fn length_from_head(agent: &ureq::Agent, url: &Url, get: &http::HeaderMap) -> Re
     let same = [header::ETAG, header::LAST_MODIFIED]
         .iter()
         .all(|name| (get.get(name).zip(head.get(name))).is_none_or(|(a, b)| a == b));
-    if inspected != *url || !same {
+    if inspected != *url {
         return Ok(None);
     }
+    ensure!(
+        same,
+        "HTTP source changed during the download; retry the copy"
+    );
     content_length(head)
 }
 
@@ -198,10 +202,7 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
             get
         }
     };
-    let mut length = content_length(response.headers())?;
-    if length.is_none() && !args.dry_run && !framed(response.headers()) {
-        length = length_from_head(&agent, &url, response.headers())?;
-    }
+    let length = content_length(response.headers())?;
     if args.verbose != 0 && !args.quiet {
         if let Some(tag) = response.headers().get(header::ETAG) {
             crate::output::diagnostic!("HTTP ETag {tag:?}");
@@ -227,7 +228,8 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
     let source = length.and_then(|size| {
         parts::Source::new(&agent, &plan.url, &url, response.headers(), size, setup)
     });
-    let body = response.into_body();
+    let (parts, body) = response.into_parts();
+    let headers = parts.headers;
     let copied = crate::descriptor_copy::write_local_stream(
         args,
         &plan.destination,
@@ -240,6 +242,10 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                 return parts::download(source, body, stage, || check_cancelled(&cancelled));
             }
             let bytes = copy_body(body, stage, &cancelled)?;
+            let length = match length {
+                None if !framed(&headers) => length_from_head(&agent, &url, &headers)?,
+                length => length,
+            };
             ensure!(
                 length.is_none_or(|size| bytes == size),
                 "HTTP download length differs from Content-Length"
