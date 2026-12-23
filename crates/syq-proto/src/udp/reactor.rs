@@ -14,8 +14,11 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-/// How long a closed connection may take to deliver what was written.
+/// How long a closed connection waits for word of what was written.
 const LINGER: Time = 5 * SECOND;
+/// How long, at least, a finished one still answers the other end, which may
+/// have missed the last answer.
+const AFTERLIFE: Time = SECOND;
 /// How often to check whether to stop when nothing else happens.
 const CHECK: Time = 50 * MILLISECOND;
 
@@ -42,7 +45,9 @@ struct Entry {
     socket: Option<UdpSocket>,
     listener: usize,
     peer: Option<SocketAddr>,
+    /// When this end was done with it, and when both were.
     closed_at: Option<Time>,
+    finished_at: Option<Time>,
     /// Something arrived that the reader does not know of.
     touched: bool,
 }
@@ -219,6 +224,7 @@ impl Reactor {
             listener,
             peer,
             closed_at: None,
+            finished_at: None,
             touched: false,
         };
         self.settle_in(slot, entry);
@@ -275,13 +281,11 @@ impl Reactor {
         if state.finished && state.reader_gone && entry.closed_at.is_none() {
             entry.closed_at = Some(now);
         }
-        let done =
-            entry.closed_at.is_some() && connection.all_acknowledged() && connection.input_ended();
+        if entry.closed_at.is_some() && connection.all_acknowledged() && connection.input_ended() {
+            entry.finished_at.get_or_insert(now);
+        }
         drop(state);
         self.report(slot);
-        if done {
-            self.remove(slot, false);
-        }
     }
 
     /// Tell the writer how much of what it wrote is still waiting.
@@ -499,14 +503,18 @@ impl Reactor {
             }
         }
         let now = now();
+        let afterlife = AFTERLIFE.max(4 * self.engine.path().round_trip());
         for slot in 0..self.entries.len() {
-            let overdue = self.entries[slot].as_ref().is_some_and(|entry| {
-                entry
-                    .closed_at
-                    .is_some_and(|closed_at| now > closed_at + LINGER)
-            });
-            if overdue {
-                self.remove(slot, true);
+            let Some(entry) = &self.entries[slot] else {
+                continue;
+            };
+            let over = match (entry.finished_at, entry.closed_at) {
+                (Some(at), _) => now > at + afterlife,
+                (None, Some(at)) => now > at.max(self.engine.heard_at(slot)) + LINGER,
+                (None, None) => false,
+            };
+            if over {
+                self.remove(slot, entry.finished_at.is_none());
             }
         }
     }
@@ -534,9 +542,9 @@ impl Reactor {
         self.unsent = None;
         self.send();
         for slot in 0..self.entries.len() {
-            if self.entries[slot].is_some() {
+            if let Some(entry) = &self.entries[slot] {
                 self.unsent = None;
-                self.remove(slot, true);
+                self.remove(slot, entry.finished_at.is_none());
             }
         }
     }

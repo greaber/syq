@@ -201,6 +201,8 @@ pub(super) struct Controller {
     up_best: f64,
     up_tally: Tally,
 
+    /// When it last answered anything.
+    heard_at: Time,
     /// The path stopped answering. Losses of packets sent before it answers
     /// again say nothing about its capacity.
     outage: bool,
@@ -301,6 +303,7 @@ impl Controller {
             up_from: 0.0,
             up_best: 0.0,
             up_tally: Tally::default(),
+            heard_at: now,
             outage: false,
             outage_over: 0,
             next_send: now,
@@ -643,6 +646,7 @@ impl Controller {
     /// An acknowledgement arrived for a packet sent at `at`.
     pub(super) fn heard(&mut self, now: Time, at: Time, round_trip: Time, ack: &Ack) {
         let now = self.in_order(now);
+        self.heard_at = now;
         self.arrived_at = self.arrived_at.max(ack.arrival);
         self.trip.add(now, ack.arrival.wrapping_sub(at) as i64);
         let round_trip = round_trip.max(1);
@@ -676,9 +680,11 @@ impl Controller {
         }
     }
 
-    /// Nothing the path was asked has been answered for a while.
-    pub(super) fn unanswered(&mut self) {
-        self.outage = true;
+    /// Nothing one connection asked has been answered for a while. If the
+    /// others hear nothing either, the path is down.
+    pub(super) fn unanswered(&mut self, now: Time) {
+        let now = self.in_order(now);
+        self.outage |= now > self.heard_at + 2 * self.round_trip;
     }
 
     /// Update the model after an acknowledgement and any losses it showed.
@@ -1241,5 +1247,27 @@ impl ShortestTrip {
         let base = self.previous.map_or(shortest, |other| other.min(shortest));
         let quickest = self.recent.iter().min().copied().unwrap_or(base);
         (quickest - base).max(0) as Time
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_silent_connection_is_no_outage() {
+        let mut path = Controller::new(0, Some(100 * MILLISECOND));
+        // Others are answered all the time.
+        for number in 1..20 {
+            let now = number * 50 * MILLISECOND;
+            let sent = path.sent(now - 40 * MILLISECOND, 1500);
+            path.acknowledged(&sent, 1500);
+            path.heard(now, sent.at, 40 * MILLISECOND, &Ack::default());
+            path.unanswered(now);
+            assert!(!path.outage);
+        }
+        // Then nobody is.
+        path.unanswered(3 * SECOND);
+        assert!(path.outage);
     }
 }

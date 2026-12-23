@@ -195,6 +195,13 @@ impl Engine {
             .map_or_else(Counters::default, Connection::counters)
     }
 
+    /// When the other end last sent anything on this connection.
+    pub(super) fn heard_at(&self, slot: usize) -> Time {
+        self.connections[slot]
+            .as_ref()
+            .map_or(0, Connection::heard_at)
+    }
+
     pub(super) fn backlog(&self, slot: usize) -> u64 {
         self.connections[slot]
             .as_ref()

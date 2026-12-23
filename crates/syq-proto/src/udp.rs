@@ -327,6 +327,55 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_connection_leaves_nothing_unanswered() {
+        let (port, listeners) = bind(0, 0, true).unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (taken, streams) = std::sync::mpsc::channel();
+        let accept = move |stream| taken.send(stream).is_ok();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        serve(listeners, &SECRET, accept, move || {
+            stopped.load(Ordering::SeqCst)
+        })
+        .unwrap();
+        let route = Route {
+            address,
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+        };
+        let client = Client::new(route, &SECRET).unwrap();
+        for first in ["client", "server"] {
+            let asking = client.connect().unwrap();
+            let (mut reader, mut writer) = asking.clone().split();
+            writer.write_all(b"question").unwrap();
+            writer.flush().unwrap();
+            let served = streams.recv().unwrap();
+            let (mut asked, mut answer) = served.clone().split();
+            asked.read_exact(&mut [0; 8]).unwrap();
+            answer.write_all(b"answer").unwrap();
+            answer.flush().unwrap();
+            reader.read_exact(&mut [0; 6]).unwrap();
+            if first == "client" {
+                drop((reader, writer));
+                assert_eq!(asked.read(&mut [0; 1]).unwrap(), 0);
+                drop((asked, answer));
+            } else {
+                drop((asked, answer));
+                assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+                drop((reader, writer));
+            }
+            // An end that hears nothing more asks over a dozen times by then. A
+            // few times may only mean that this machine is busy.
+            std::thread::sleep(Duration::from_millis(400));
+            for end in [&asking, &served] {
+                let resent = end.report().counters.packets_resent;
+                assert!(resent < 6, "{first} first: {resent} packets sent again");
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
     fn streams_end_when_the_thread_behind_them_panics() {
         let (port, listeners) = bind(0, 0, true).unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));

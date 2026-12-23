@@ -234,6 +234,11 @@ impl Connection {
         self.id
     }
 
+    /// When the peer last sent anything.
+    pub(super) fn heard_at(&self) -> Time {
+        self.heard_at
+    }
+
     pub(super) fn counters(&self) -> Counters {
         self.counters
     }
@@ -635,7 +640,7 @@ impl Connection {
             self.backoff += 1;
             self.asked_at = now;
             if self.backoff >= 2 {
-                path.unanswered();
+                path.unanswered(now);
             }
         }
         if self.side == Side::Client && now >= self.asked_at + KEEPALIVE {
