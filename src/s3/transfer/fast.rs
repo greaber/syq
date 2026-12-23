@@ -201,6 +201,11 @@ impl RangeHasher {
     }
 }
 
+/// With smaller parts, an object of this size would have more than S3 allows.
+fn least_part(size: u64) -> u64 {
+    size.div_ceil(10_000).next_multiple_of(1 << 20)
+}
+
 impl Engine {
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
         self.batch_workers(sizes, |_| Some(Listed::Unknown))
@@ -557,7 +562,7 @@ impl Engine {
                 Route::Download => tuning::DOWNLOAD_PART,
             }
         };
-        seed.max(size.div_ceil(10_000).next_multiple_of(1024 * 1024))
+        seed.max(least_part(size))
     }
 
     /// Only a lone object needs to fill the path by itself. Keep existing
@@ -593,13 +598,16 @@ impl Engine {
             })
     }
 
-    /// The HEAD needed for recovery can change the latency estimate. Keep
-    /// the original plan outside the window where balancing changes it. The
-    /// rest of a batch, which may have changed, only divides parts further.
+    /// Whether a download that is `planned` with parts of this size can go on
+    /// with parts of the `saved` size. Of the sizes that syq chooses, any will
+    /// do: the rest of a batch changes how far parts are divided, and a nearby
+    /// endpoint, which gets larger parts, can seem farther away in another run.
     pub(super) fn reusable_part(&self, size: u64, planned: u64, saved: u64) -> bool {
+        let least = least_part(size).max(tuning::MIN_DOWNLOAD_PART);
+        let automatic =
+            |part| tuning::automatic_download_part(part) || [LOCAL_PART, least].contains(&part);
         saved == planned
-            || (self.options.automatic_part_size
-                && [planned, saved].map(tuning::automatic_download_part) == [true; 2])
+            || (self.options.automatic_part_size && [planned, saved].map(automatic) == [true; 2])
             || self.balanced_part(size).is_some_and(|balanced| {
                 (saved == balanced || planned == balanced)
                     && (tuning::automatic_download_part(saved)
