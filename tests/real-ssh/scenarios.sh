@@ -383,7 +383,7 @@ path = "/tmp/syq-real-ssh/stream 'with spaces'"
 # Fixed workers plus pacing give both workers time to carry payload. Verify the
 # actual per-worker byte counters, not just that two connections were opened.
 import re
-for transport, extra in (("EncryptedTcp", []), ("Ssh", ["--no-tcp"])):
+for transport, extra in (("EncryptedTcp", ["--no-udp"]), ("Ssh", ["--no-tcp"])):
     parallel = [*controls, "--performance-tuning", "workers=2", "--resource-limits", "bandwidth=8M", *extra]
     policy = '--if-exists=keep' if transport == 'EncryptedTcp' else '--only-existing'
     upload = subprocess.run(['syq', 'cp', '--src-fd', '0', '--to', 'destination', '--as', path, policy, *parallel],

@@ -2,7 +2,8 @@
 //! machine apart from a real one. It has one CPU, and syq chooses its starting
 //! worker count from the number it sees.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ffi::CStr;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// The number of CPUs in `WIND_TUNNEL_CPUS`.
 ///
@@ -32,7 +33,40 @@ pub unsafe extern "C" fn sched_getaffinity(
 }
 
 fn in_virtual_time() -> bool {
-    std::env::var_os("WIND_TUNNEL_VIRTUAL").is_some_and(|value| value == "true")
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            // Read directly via libc::getenv to avoid Rust std's env lock and
+            // heap allocation inside interposed syscalls such as `sched_yield`.
+            // SAFETY: constant NUL-terminated name; the returned pointer, if
+            // non-null, is a NUL-terminated string in the process environment.
+            let value = unsafe { libc::getenv(c"WIND_TUNNEL_VIRTUAL".as_ptr()) };
+            let virtual_time =
+                !value.is_null() && unsafe { CStr::from_ptr(value) }.to_bytes() == b"true";
+            CACHED.store(if virtual_time { 2 } else { 1 }, Ordering::Relaxed);
+            virtual_time
+        }
+    }
+}
+
+/// Thread-pool spin loops call `sched_yield` dozens of times before parking.
+/// Under User-Mode Linux every call traps to the host kernel and switches
+/// contexts twice, while zero virtual time passes. Let most calls return
+/// immediately in virtual time so idle threads park promptly, while yielding
+/// periodically so an unbounded spin loop cannot livelock the single-CPU guest.
+///
+/// # Safety
+/// Called in place of the C library's function.
+#[no_mangle]
+pub unsafe extern "C" fn sched_yield() -> libc::c_int {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if in_virtual_time() && (CALLS.fetch_add(1, Ordering::Relaxed) & 63) != 0 {
+        return 0;
+    }
+    // SAFETY: `sched_yield` takes no arguments.
+    unsafe { libc::syscall(libc::SYS_sched_yield) as libc::c_int }
 }
 
 /// No time passes while programs work in the virtual machine, so connections

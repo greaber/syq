@@ -78,6 +78,7 @@ impl Place {
         volume: &Value,
         files: &FileSet,
         version: Option<u64>,
+        virtual_time: bool,
     ) -> io::Result<Self> {
         if volume.is_null() || volume["far"].is_string() {
             if let Some(version) = version {
@@ -93,7 +94,7 @@ impl Place {
         if let Some(version) = version {
             tree.fill(files, version);
         }
-        let mount = Mounted::new(&path, tree, volume["disk"].as_u64())?;
+        let mount = Mounted::new(&path, tree, volume["disk"].as_u64(), virtual_time)?;
         Ok(Self {
             path,
             mount: Some((mount, timing(volume))),
@@ -448,13 +449,21 @@ impl Trees {
         let root = work.join("case");
         fs::create_dir_all(&root)?;
         let update = case["update"] == true;
+        let virtual_time = case["virtual"] == true;
         let mut trees = Self {
-            source: Place::new(root.join("source"), &case["source"], files, Some(version))?,
+            source: Place::new(
+                root.join("source"),
+                &case["source"],
+                files,
+                Some(version),
+                virtual_time,
+            )?,
             destination: Place::new(
                 root.join("destination"),
                 &case["destination"],
                 files,
                 update.then(|| version - 1),
+                virtual_time,
             )?,
             far: None,
             nfs: work.join("nfs"),
@@ -554,8 +563,10 @@ fn program(case: &Value, work: &Path) -> Command {
     command
 }
 
-/// Run one case under `work`, a directory only this harness uses.
-pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
+/// Run one case under `work`, a directory only this harness uses. When
+/// `cleanup` is false, the caller is about to power off the virtual machine
+/// and discard the tmpfs anyway.
+pub fn measure(case: &Value, work: &Path, traces: &Path, cleanup: bool) -> io::Result<Value> {
     let files = file_set(&case["files"]);
     let version = case["version"].as_u64().unwrap_or(1);
     let mut trees = Trees::new(case, &files, version, work)?;
@@ -611,7 +622,10 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         (None, Some(watched)) => watched.finish(),
         (None, None) => unreachable!("a plain destination is watched"),
     };
-    let (wrong, extra) = verify(&destination.path, &files, version)?;
+    let (wrong, extra) = match &destination.mount {
+        Some((mount, _)) => mount.verify(&files, version),
+        None => verify(&destination.path, &files, version)?,
+    };
     if let Some(trace) = case["trace"].as_str() {
         let export = program(case, work)
             .args(["tuning-cache", "export"])
@@ -648,7 +662,9 @@ pub fn measure(case: &Value, work: &Path, traces: &Path) -> io::Result<Value> {
         });
     }
     drop(trees);
-    fs::remove_dir_all(work.join("case"))?;
+    if cleanup {
+        fs::remove_dir_all(work.join("case"))?;
+    }
     Ok(result)
 }
 
