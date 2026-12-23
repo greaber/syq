@@ -923,12 +923,15 @@ fn many_hard_links_are_asked_about_and_made_ahead() {
             .collect()
     };
     let t = Tmp::new();
-    // 4,200 files with two names, and one with 4,200 more.
+    // One file with 8,000 names, and 300 with two.
     write(&t.path("src/many"), b"many names");
-    for index in 0..4200 {
-        let name = |name: &str| t.path(&format!("src/d{}/{name}{index}", index / 100));
-        write(&name("a"), format!("{index}").as_bytes());
-        fs::hard_link(name("a"), name("b")).unwrap();
+    for index in 0..8000 {
+        let name = |name: &str| t.path(&format!("src/d{}/{name}{index}", index / 200));
+        if index < 300 {
+            write(&name("a"), format!("{index}").as_bytes());
+            fs::hard_link(name("a"), name("b")).unwrap();
+        }
+        fs::create_dir_all(name("m").parent().unwrap()).unwrap();
         fs::hard_link(t.path("src/many"), name("m")).unwrap();
     }
     let (from, to) = (format!("host:{}", t.s("src/")), t.s("dst/"));
@@ -942,25 +945,34 @@ fn many_hard_links_are_asked_about_and_made_ahead() {
         assert_output_ok(&output);
     };
     download();
+    let total = |events: &[(usize, usize)]| events.iter().map(|event| event.0).sum::<usize>();
+    let ahead = |events: &[(usize, usize)]| {
+        // Long paths can make a request smaller.
+        assert!((2..=6).contains(&events.len()), "{events:?}");
+        assert!(events.iter().all(|event| event.0 <= 2 * 4096), "{events:?}");
+        assert!(events.iter().any(|event| event.1 > 0), "{events:?}");
+    };
     let links = events(&t, "link");
-    let counts = |events: &[(usize, usize)]| events.iter().map(|e| e.0).collect::<Vec<_>>();
-    assert_eq!(counts(&links), [4096, 4096, 208]);
+    ahead(&links);
+    assert_eq!(total(&links), 8300);
     let sources = events(&t, "sources");
-    assert_eq!(sources.iter().map(|e| e.1).collect::<Vec<_>>(), [0, 1, 2]);
-    // The file with many names is asked about once in each request.
-    let asked: usize = counts(&sources).iter().sum();
-    assert!((12_600..12_610).contains(&asked), "{sources:?}");
+    ahead(&sources);
+    // Each file is asked about once for all its links in a request.
+    let asked = total(&sources) - 8300;
+    assert!((301..=300 + sources.len()).contains(&asked), "{sources:?}");
     let many = identity(&t.path("dst/many"));
-    for index in 0..4200 {
-        let name = |name: &str| t.path(&format!("dst/d{}/{name}{index}", index / 100));
-        assert_eq!(identity(&name("a")), identity(&name("b")));
+    for index in 0..8000 {
+        let name = |name: &str| t.path(&format!("dst/d{}/{name}{index}", index / 200));
         assert_eq!(identity(&name("m")), many);
-        assert_eq!(read(&name("b")), format!("{index}").as_bytes());
+        if index < 300 {
+            assert_eq!(identity(&name("a")), identity(&name("b")));
+            assert_eq!(read(&name("b")), format!("{index}").as_bytes());
+        }
     }
     // With all names in place, only the files are asked about.
     download();
     assert!(events(&t, "link").is_empty() && events(&t, "sources").is_empty());
-    assert_eq!(events(&t, "recheck"), [(4096, 0), (105, 1)]);
+    assert_eq!(events(&t, "recheck"), [(301, 0)]);
 }
 
 #[cfg(debug_assertions)]
