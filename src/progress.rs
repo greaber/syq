@@ -332,11 +332,14 @@ impl Progress {
     /// Start with the first selected file operation.
     /// Retries and reconnects after this point remain part of the transfer.
     pub fn begin_transfer(&self) {
+        self.begin_transfer_at(Instant::now());
+    }
+
+    fn begin_transfer_at(&self, start: Instant) {
         let mut term = self.term.lock().unwrap();
         if self.transfer_start.get().is_none() {
-            let now = Instant::now();
-            let _ = self.transfer_start.set(now);
-            term.samples = VecDeque::from([(now, self.bytes_done.load(Relaxed))]);
+            let _ = self.transfer_start.set(start);
+            term.samples = VecDeque::from([(start, self.bytes_done.load(Relaxed))]);
         }
     }
 
@@ -423,6 +426,13 @@ impl Progress {
         if self.transfer_start.get().is_none() {
             self.begin_transfer();
         }
+        CopyingInterval(self)
+    }
+
+    /// `copying_interval` for file work that began at `start`, before it was
+    /// known to be needed.
+    pub fn copying_interval_since(&self, start: Instant) -> CopyingInterval<'_> {
+        self.begin_transfer_at(start);
         CopyingInterval(self)
     }
 

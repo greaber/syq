@@ -68,14 +68,14 @@ impl Engine {
     fn matches_metadata(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
         self.args.matching_meta_flags() | explicit.map_or(0, |m| m.apply_flags()) != 0
     }
-    fn open_seen(&self, names: &str, plan: Option<usize>) -> Seen {
+    fn open_seen(&self, names: &str, plan: Option<usize>) -> Arc<Seen> {
         let endpoint = self.options.endpoint.as_deref();
         // Records of uploads and downloads differ in what they can show.
         let names = match self.options.route {
             Route::Download => format!("from {names}"),
             _ => format!("to {names}"),
         };
-        Seen::open(endpoint, &self.options.bucket, &names, plan)
+        Arc::new(Seen::open(endpoint, &self.options.bucket, &names, plan))
     }
     /// Remember what a request reported. `clock` is the service's time
     /// before the request was sent.
@@ -86,7 +86,7 @@ impl Engine {
         }
     }
 
-    /// Look for the objects that an upload expects to need nothing. Returns
+    /// Look for the objects that an upload expects to find as they were. Returns
     /// whether that listed the destination.
     pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
         if !self.remembers() || plan.len() < FEW {
@@ -100,9 +100,13 @@ impl Engine {
         if seen.is_empty() || self.args.delete {
             return Ok(false);
         }
+        // Of a changed file, that its object is still there tells as much.
+        let find = |key: &str, metadata| seen.object(key, metadata);
         let mut keys: Vec<&str> = plan
             .iter()
-            .filter(|source| self.upload_matches(source, |key, m| seen.object(key, m)))
+            .filter(|source| {
+                self.upload_matches(source, find) || self.compared_upload(source, find).is_some()
+            })
             .map(|source| source.key.as_str())
             .collect();
         if keys.len() < FEW {
@@ -179,6 +183,37 @@ impl Engine {
         let most = limits.and_then(|limits| limits.s3_object_workers);
         fixed.into_iter().chain(most).min()
     }
+    /// The object that a listing has just shown at `source`'s key, if what is
+    /// remembered of it tells whether the file replaces it.
+    pub(super) fn remembered_upload(&self, source: &Source) -> Option<Object> {
+        let seen = self.seen.get()?;
+        self.compared_upload(source, |key, metadata| seen.current(key, metadata))
+    }
+    /// The object that `find` gives for `source`, if it differs in size or its
+    /// hash can be compared. One that only needs other metadata is asked for,
+    /// since changing that takes all it has.
+    fn compared_upload(
+        &self,
+        source: &Source,
+        find: impl Fn(&str, bool) -> Option<Object>,
+    ) -> Option<Object> {
+        if source.kind() == ObjectKind::Dir || source.expected_hash.is_some() {
+            return None;
+        }
+        let object = find(&source.key, false)?;
+        let size = source.object_size();
+        if object.size != size {
+            return Some(object);
+        }
+        // Right after an upload of its bytes, it may have become another kind
+        // of object.
+        let sure = object.kind() == source.kind() || find(&source.key, true).is_some();
+        if !sure || self.matches_metadata(source.metadata) {
+            return None;
+        }
+        let hashed = object.metadata.as_ref().is_some_and(|m| m.hash.is_some());
+        (hashed && !self.upload_contents_match(source, size, &object)).then_some(object)
+    }
     pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
         let objects = self.object_limit().map_or(CHECKS, |most| most.min(CHECKS));
         let workers = Concurrency {
@@ -224,20 +259,12 @@ impl Engine {
             });
         }
     }
-    /// The first page under `path`, for a download of that one name where an
-    /// earlier one found a directory. Without it, or if it cannot be read, the
-    /// download lists the directory once it knows that no object has its name.
-    pub(super) async fn expected_page(&self, path: &str, locations: &[Location]) -> Option<Page> {
-        let found = self.seen.get().is_some_and(|seen| !seen.is_empty());
-        if !found || locations.len() != 1 || self.tuning.request_limit() < 2 {
-            return None;
-        }
-        let store = listing::S3 {
-            client: self.client.clone(),
-            bucket: self.options.bucket.as_str().into(),
-            divides: false,
-        };
-        listing::engine::read(&store, path, false, None).await.ok()
+    /// Whether an earlier copy found objects under what this download names, so
+    /// that it lists there before it knows that no object has that name.
+    pub(super) fn expects_directory(&self, locations: &[Location]) -> bool {
+        locations.len() == 1
+            && self.tuning.request_limit() > 1
+            && self.seen.get().is_some_and(|seen| !seen.is_empty())
     }
     /// The listed object of `job`, from what is remembered about it, if the
     /// existing file or directory at its path needs no contents from it.

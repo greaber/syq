@@ -2641,6 +2641,203 @@ exit {status}
     }
 }
 
+/// An ssh that says it would connect straight to `server`, or as `differs`
+/// says for some of its arguments, and logs each time it is asked.
+#[cfg(debug_assertions)]
+fn ssh_with_configuration(
+    directory: &std::path::Path,
+    server: &std::net::TcpListener,
+    differs: &str,
+) -> String {
+    std::env::set_var("SYQ_TEST_SSH_SCRIPT", "1");
+    let script = directory.join("ssh");
+    crate::test_support::write_executable(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo lookup >> {lookups}
+{differs}
+case "$*" in *ProxyCommand=*)
+    echo 'proxycommand syq --ssh-connect'
+    echo 'proxyusefdpass yes'
+esac
+echo 'hostname 127.0.0.1
+port {port}
+addressfamily any
+canonicalizehostname false
+checkhostip no
+nohostauthenticationforlocalhost no
+permitlocalcommand no
+stricthostkeychecking accept-new
+tcpkeepalive true
+connectionattempts 1
+connecttimeout none'
+"#,
+            lookups = shell_words::quote(directory.join("lookups").to_str().unwrap()),
+            port = server.local_addr().unwrap().port(),
+        ),
+        0o700,
+    );
+    script.to_string_lossy().into_owned()
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn syq_connects_only_for_new_ssh_logins() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let mut spec = RemoteSpec::local_receiver(true);
+    spec.local_process = false;
+    spec.rsh = vec![
+        ssh_with_configuration(temporary.path(), &server, ""),
+        "-o".into(),
+        "ProxyUseFdpass=no".into(),
+    ];
+    let offered = |spec: &RemoteSpec, connection| {
+        let mut login = spec.ssh_command(connection, false);
+        login.arg("syq --server");
+        let offered = spec.offer_connection(connection, &login, None);
+        offered.map(|(command, _)| command)
+    };
+    assert!(offered(&spec, SshConnection::Independent).is_none());
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::new().unwrap()));
+    for login in [
+        SshConnection::Control,
+        SshConnection::Independent,
+        SshConnection::OptionalUpload,
+    ] {
+        let command = offered(&spec, login).unwrap();
+        // ssh takes the first value, so these come before the user's own.
+        let arguments: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(arguments[..3], ["-o", "ProxyUseFdpass=yes", "-o"]);
+        assert!(arguments[3].contains(crate::ssh_connect::FLAG));
+        assert_eq!(arguments.last().unwrap(), "syq --server");
+    }
+    for session in [SshConnection::Worker, SshConnection::OptionalChannel] {
+        assert!(offered(&spec, session).is_none(), "{session:?}");
+    }
+    // A control may join a persistent master and need no connection.
+    let directory = crate::test_support::short_tempdir().unwrap();
+    let base = directory.path().join("scope");
+    crate::persistence::initialize_scope(&base).unwrap();
+    let scope = crate::persistence::CheckedScope::check(&base).unwrap();
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(
+        SshMultiplexer::persistent(&scope, None, "example", None, None).unwrap(),
+    ));
+    assert!(offered(&spec, SshConnection::Control).is_none());
+    assert!(offered(&spec, SshConnection::Independent).is_some());
+    // A server counts connections that do not log in.
+    assert!(
+        server.accept().is_err(),
+        "no ssh has asked for any of these"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn ssh_connects_when_its_configuration_depends_on_the_login() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let left_to_ssh = |script: &str| {
+        let connections = crate::ssh_connect::Connections::default();
+        let ssh = ssh_with_configuration(temporary.path(), &server, script);
+        ["one", "proxied", "one"].map(|remote| {
+            let mut login = Command::new(&ssh);
+            login.args(["--", "example", remote]);
+            connections
+                .offer(&login, "example", None, &|| false)
+                .is_none()
+        })
+    };
+    assert_eq!(left_to_ssh(""), [false; 3]);
+    // As with `Match command`. After that ssh makes every later login.
+    let by_command = "case \"$*\" in *proxied) echo 'proxyjump bastion' ;; esac";
+    assert_eq!(left_to_ssh(by_command), [false, true, true]);
+    // As with `Match exec`, for which ssh needs a shell.
+    let by_shell = "[ -x \"$SHELL\" ] || exit 255";
+    assert_eq!(left_to_ssh(by_shell), [true; 3]);
+    // As with `IdentityAgent ~/${SHELL}`, which ssh prints with the path.
+    let names_shell = "echo \"identityagent /home/alice/$SHELL\"";
+    assert_eq!(left_to_ssh(names_shell), [true; 3]);
+    // As with `-J none`, which ssh does not take next to a `ProxyCommand`.
+    let refused = "case \"$*\" in *ProxyCommand=*) exit 255 ;; esac";
+    assert_eq!(left_to_ssh(refused), [true; 3]);
+    // As with an ssh that gets its own `ProxyCommand` first.
+    let ignored = "echo 'proxycommand none'";
+    assert_eq!(left_to_ssh(ignored), [true; 3]);
+    // A preloaded library may give ssh its connections.
+    std::env::set_var("LD_PRELOAD", "");
+    assert_eq!(left_to_ssh(""), [true; 3]);
+    std::env::remove_var("LD_PRELOAD");
+}
+
+/// What an ssh's helper does with the offered socket.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, PartialEq)]
+enum Helper {
+    Asks,
+    AsksAndEnds,
+    Fails,
+}
+
+/// Stands in for an ssh with such a helper, and tells whether it got a
+/// connection and whether it had to be ended.
+#[cfg(debug_assertions)]
+fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: bool) -> (bool, bool) {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let ssh = ssh_with_configuration(temporary.path(), server, "");
+    let mut login = Command::new(&ssh);
+    login.args(["--", "example", "syq --server"]);
+    let connections = crate::ssh_connect::Connections::default();
+    let (command, offer) = connections
+        .offer(&login, "example", None, &|| false)
+        .unwrap();
+    let fetch = command.get_args().nth(3).unwrap().to_str().unwrap();
+    let socket = fetch.rsplit(' ').next().unwrap().to_owned();
+    let (output, ssh_output) = std::os::unix::net::UnixStream::pair().unwrap();
+    let ssh = std::thread::spawn(move || {
+        let connections = (helper != Helper::Fails).then(|| {
+            let syq = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            if helper == Helper::AsksAndEnds {
+                return 0;
+            }
+            crate::descriptor_broker::receive_message(&syq, 1).map_or(0, |(_, found)| found.len())
+        });
+        drop(ssh_output);
+        connections == Some(1)
+    });
+    if helper == Helper::AsksAndEnds {
+        while !ssh.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let mut ended = false;
+    let served = offer.serve(&output, &|| cancelled, || ended = true);
+    assert_eq!(served, !ended);
+    (ssh.join().unwrap(), ended)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_connection_is_made_only_for_an_ssh_that_asks_for_it() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    // A server counts connections that do not log in. The last one here is
+    // for a copy that has ended.
+    for (helper, cancelled) in [
+        (Helper::Fails, false),
+        (Helper::AsksAndEnds, false),
+        (Helper::Asks, true),
+    ] {
+        assert_eq!(serve_an_offer(&server, helper, cancelled), (false, true));
+        assert!(server.accept().is_err());
+    }
+    let served = serve_an_offer(&server, Helper::Asks, false);
+    assert_eq!(served, (true, false));
+    assert!(server.accept().is_ok());
+}
+
 #[test]
 fn first_ssh_worker_retries_independently_after_mux_rejection() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -2897,7 +3094,7 @@ fn verbose_ssh_is_limited_to_nonpersistent_unrestricted_helpers() {
     spec.restricted_grant = None;
     spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer {
         domain: None,
-        _directory: None,
+        directory: None,
         path: PathBuf::from("/tmp/syq-test-socket"),
         persistent: true,
         existing_only: false,
@@ -2907,6 +3104,7 @@ fn verbose_ssh_is_limited_to_nonpersistent_unrestricted_helpers() {
         session_pool: true,
         reuse_for_workers: AtomicBool::new(false),
         workers_rejected: AtomicBool::new(false),
+        connections: Default::default(),
         starting_master: AtomicBool::new(false),
     }));
     assert!(!verbose(&spec, true));
@@ -2925,7 +3123,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
     ));
     let multiplexer = SshMultiplexer {
         domain: None,
-        _directory: None,
+        directory: None,
         path,
         persistent: true,
         existing_only: false,
@@ -2935,6 +3133,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         session_pool: true,
         reuse_for_workers: AtomicBool::new(false),
         workers_rejected: AtomicBool::new(false),
+        connections: Default::default(),
         starting_master: AtomicBool::new(false),
     };
     let spec = RemoteSpec {

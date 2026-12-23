@@ -3545,7 +3545,7 @@ struct NativeFindCommand {
     #[arg(
         long = "performance-tuning",
         value_name = "KEY=VALUE,...",
-        long_help = "Fix the number of simultaneous S3 listing requests, normally 32: s3-requests=N, 1..256 (larger values count as 256). s3-requests=1 lists a prefix with one request at a time, which a policy that allows listing only the prefix itself needs. Leave it unset unless you are investigating a performance problem."
+        long_help = "Fix the number of simultaneous S3 requests, normally automatic: s3-requests=N, 1..256 (larger values count as 256). Listing requests and those for the metadata or tags of single objects share it. s3-requests=1 lists a prefix with one request at a time, which a policy that allows listing only the prefix itself needs. Leave it unset unless you are investigating a performance problem."
     )]
     performance_tuning: Vec<String>,
     /// Remote shell command (default: ssh)

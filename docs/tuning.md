@@ -137,11 +137,14 @@ and with `s3-requests=1` syq lists each prefix without splitting it.
 
 ## Listing
 
-`syq find` and `syq ls` send up to 32 S3 listing requests at a time. Use
-`--performance-tuning s3-requests=N` to change that (1–256; larger values
-count as 256); per-object HEAD requests are not affected. With `s3-requests=1`,
-`syq find` without a depth lists one request at a time without splitting the
-prefix; see [Listing large prefixes](object-storage.md#listing-large-prefixes).
+`syq find` and `syq ls` send up to 32 S3 listing requests at a time. Where they
+also need [the metadata or tags of each object](object-storage.md#list-objects), they
+adjust the number of those requests as they run, as copies do. To fix the
+number of requests of both kinds together, use
+`--performance-tuning s3-requests=N` (1–256; larger values count as 256). With
+`s3-requests=1`, `syq find` without a depth lists one request at a time without
+splitting the prefix; see
+[Listing large prefixes](object-storage.md#listing-large-prefixes).
 Filesystem listings have no tuning keys.
 
 ## Remembered connection counts
@@ -165,9 +168,9 @@ With automatic tuning, a small copy between this machine and a server
 usually opens no further connections. One worker copies the files over the
 connection that planned the copy, and `--stats` reports no data connections.
 Small means up to 128 files, of which up to 16 replace existing ones, with a
-few hundred KiB of data at most and less when data would travel over TCP. On
-Linux, copies from or to a network filesystem keep their workers, since each
-file can take a while there.
+few hundred KiB of data at most, and less when uploading over TCP. Copies from
+a network filesystem keep their workers, since each file can take a while
+there, and so do copies to one on Linux.
 
 When a larger copy's data travels over SSH, several workers can share a login
 during the copy. Those of a small update usually do, in either direction, and fewer

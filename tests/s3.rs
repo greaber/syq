@@ -16,6 +16,9 @@ mod mv;
 #[path = "s3/listing.rs"]
 mod listing;
 
+#[path = "support/nofile.rs"]
+mod nofile;
+
 #[path = "s3/compare.rs"]
 mod compare;
 
@@ -377,6 +380,7 @@ fn serve(
             first.split_whitespace().nth(1).unwrap(),
             &headers,
             &gate,
+            &requests,
         );
         return;
     }
@@ -1332,6 +1336,26 @@ fn serve(
             br#"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>ghost[opaque-cache-state]</NextKeyMarker><NextVersionIdMarker>old</NextVersionIdMarker><Version><Key>ghost</Key><VersionId>old</VersionId><IsLatest>false</IsLatest></Version></ListVersionsResult>"#.as_slice()
         };
         reply(&mut socket, 200, &[], body, false);
+        return;
+    }
+    if fault == "remove-refused-batches" {
+        // One data version cannot be deleted, so no delete marker may be.
+        let body = if method == "GET" && !first.contains("delimiter=") {
+            "<ListVersionsResult><IsTruncated>false</IsTruncated><DeleteMarker><Key>tree/key</Key><VersionId>marker</VersionId></DeleteMarker><Version><Key>tree/key</Key><VersionId>v1</VersionId></Version><Version><Key>tree/key</Key><VersionId>v2</VersionId></Version></ListVersionsResult>"
+        } else {
+            "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>"
+        };
+        let status = match method {
+            "GET" => 200,
+            "POST" => 501,
+            _ if first.contains("versionId=v1") => 403,
+            _ => {
+                assert!(first.contains("versionId=v2"), "{first}");
+                204
+            }
+        };
+        let body = if status == 200 { body } else { "" };
+        reply(&mut socket, status, &[], body.as_bytes(), false);
         return;
     }
     if fault == "remove-ghost" {
@@ -5443,6 +5467,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
         ("remove-marker-created", 23, 3),
         ("remove-mixed", 23, 3),
         ("remove-omitted", 23, 3),
+        ("remove-refused-batches", 23, 4),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
         let server = Server::start(fault);
@@ -5519,6 +5544,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
                 "remove-ok" | "remove-null" => 3,
                 "remove-mixed"
                 | "remove-omitted"
+                | "remove-refused-batches"
                 | "remove-null-marker-created"
                 | "remove-null-marker-ambiguous"
                 | "remove-marker-created" => 1,
@@ -5531,6 +5557,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
                 "remove-denied" => 3,
                 "remove-mixed"
                 | "remove-omitted"
+                | "remove-refused-batches"
                 | "remove-null-marker-created"
                 | "remove-null-marker-ambiguous"
                 | "remove-marker-created" => 2,
