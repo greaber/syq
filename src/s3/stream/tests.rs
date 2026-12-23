@@ -658,6 +658,25 @@ async fn a_stream_makes_do_with_the_requests_that_are_accepted() {
     }
 }
 
+/// Objects of many sizes go through the same few buffers.
+#[tokio::test(start_paused = true)]
+async fn small_downloads_of_any_size_reuse_buffers() {
+    let (_, first) = service(1, 4096, Duration::from_millis(1), false);
+    for size in 1..50 {
+        let (service, mut session) = service(1, size * 1000, Duration::from_millis(1), false);
+        session.options.automatic_part_size = true;
+        session.window = first.window.clone();
+        let output = tempfile::tempfile().unwrap();
+        let other = output.try_clone().unwrap();
+        copy(&session, "object", other, false, None).await.unwrap();
+        assert_eq!(
+            output.metadata().unwrap().len(),
+            service.object.len() as u64
+        );
+        assert_eq!(first.window.left(), 1);
+    }
+}
+
 /// The client of a stream tells the request limit that a service refuses.
 #[tokio::test]
 async fn a_refusal_lowers_the_request_limit() {

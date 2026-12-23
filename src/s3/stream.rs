@@ -181,7 +181,7 @@ impl Session {
         // separate full multipart window. The permit travels with the bytes.
         let room = share.room(self.options.part_size).await?;
         let size = usize::try_from(self.options.part_size)?;
-        let (input, bytes) = input.read_chunk_reusing(size, room.buffer(size)).await?;
+        let (input, bytes) = input.read_chunk_reusing(size, room.buffer()?).await?;
         Ok((input, room.fill(bytes)))
     }
 }
@@ -424,8 +424,13 @@ async fn execute(
                 // It could wait long behind other streams' requests that the
                 // service refuses. Then it goes without a slot.
                 let slot = plan.session.window.requests.acquire();
-                let _slot = tokio::time::timeout(Duration::from_secs(2), slot).await;
-                super::cancel::abort_upload(client, &plan.options.bucket, &plan.key, &id).await
+                let slot = tokio::time::timeout(Duration::from_secs(2), slot).await;
+                let abort =
+                    super::cancel::abort_upload(client, &plan.options.bucket, &plan.key, &id);
+                match slot {
+                    Ok(slot) => slot.run(abort).await,
+                    Err(_) => abort.await,
+                }
             };
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(5), abort).await,
@@ -1230,7 +1235,8 @@ async fn download(
         let waiting = ready.len() + usize::from(output.is_none());
         let more = next < count && room.is_terminated();
         if more && share.may_ask(reads.len(), early.len(), waiting) {
-            room.set(share.room(length(next)).fuse());
+            // All of one size, however short, so that buffers fit the next part.
+            room.set(share.room(part_size).fuse());
         }
         if next == count && reads.is_empty() && waiting == 0 && room.is_terminated() {
             break output.unwrap();
@@ -1287,6 +1293,7 @@ async fn read_part(
     room: Room,
 ) -> Result<Bytes> {
     let length = part.end - part.start;
+    let mut buffer = room.buffer()?;
     plan.session.pace(length).await;
     let mut request = plan.session.window.requests.acquire().await;
     let range = format!("bytes={}-{}", part.start, part.end - 1);
@@ -1329,10 +1336,7 @@ async fn read_part(
         {
             bail!("S3 object changed or returned an unexpected range");
         }
-        let mut buffer = room.buffer(usize::try_from(length)?);
-        buffer
-            .try_reserve_exact(usize::try_from(length)?)
-            .context("allocate download part")?;
+        buffer.clear();
         let mut failed = false;
         loop {
             let next = match client::body_read(response.body.next()).await {

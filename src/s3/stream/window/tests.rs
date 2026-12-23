@@ -54,7 +54,7 @@ fn streams_share_the_limit_and_the_memory() {
     let four = window(&options(false), 4);
     // Each has room for a part of its own beside what they share.
     assert_eq!((four.requests.limit(), four.requests.capacity()), (32, 256));
-    assert_eq!(four.free(), (1 << 30) - 4 * 4 * MIB);
+    assert_eq!(four.free(), (1 << 30) - 4 * 8 * MIB);
     let first = four.enter();
     assert_eq!(asked(&first), 40);
     // It may go on to use what others leave: here, all they could have.
@@ -68,6 +68,12 @@ fn streams_share_the_limit_and_the_memory() {
     drop((busy, more));
     assert_eq!(read(&first), 33);
     let many = window(&options(true), 256);
+    // Between buckets of one service, some streams are downloads.
+    let mut both = options(true);
+    both.route = Route::ServerCopy {
+        source_bucket: "a".into(),
+    };
+    assert_eq!(window(&both, 4).requests.capacity(), 256);
     // The larger parts of uploads leave room for no more than 64.
     assert_eq!((many.requests.limit(), many.free()), (64, 1 << 30));
 }
@@ -99,6 +105,9 @@ fn settings_of_the_user_keep_their_meaning() {
     assert_eq!(window_of_32.requests.capacity(), 32);
     // It is one for each stream.
     assert_eq!(window(&fixed, 2).requests.limit(), 64);
+    fixed.concurrency = 4;
+    assert_eq!(window(&fixed, 16).requests.limit(), 64);
+    fixed.concurrency = 32;
     // A smaller count of requests still holds, whether fixed or capped.
     for (fixed_requests, ceiling) in [(Some(3), None), (None, Some(3)), (Some(9), Some(3))] {
         let window = Window::new(&fixed, 1, fixed_requests, ceiling);
@@ -116,6 +125,7 @@ fn settings_of_the_user_keep_their_meaning() {
         assert_eq!(memory(&single, 1, available * MIB), limit * MIB);
     }
     assert_eq!(memory(&single, 4, 1024 * MIB), 512 * MIB);
+    assert_eq!(memory(&options(false), 4, 256 * MIB), 128 * MIB);
     assert_eq!(memory(&large, 1, 100 * MIB), 512 * MIB);
     let mut tigris = options(false);
     tigris.endpoint = Some("https://t3.storage.dev".into());
@@ -163,8 +173,7 @@ async fn a_part_leaves_its_buffer_and_its_room_to_the_next() {
     let share = window.enter();
     let all = window.free();
     let part = |room: Room| {
-        let mut buffer = room.buffer(1024);
-        buffer.reserve_exact(1024);
+        let mut buffer = room.buffer().unwrap();
         buffer.extend_from_slice(&[7; 1000]);
         room.fill(buffer)
     };
@@ -193,8 +202,7 @@ async fn buffers_that_are_left_make_way_for_other_parts() {
     for (count, size) in [(64, 4 * MIB), (12, 16 * MIB), (16, 4 * MIB)] {
         for _ in 0..count {
             let room = share.room(size).await.unwrap();
-            let mut buffer = room.buffer(size as usize);
-            buffer.reserve_exact(size as usize);
+            let buffer = room.buffer().unwrap();
             parts.push(room.fill(buffer));
             let left = window.buffers.lock().unwrap();
             let left: u64 = left.iter().map(|buffer| buffer.capacity() as u64).sum();

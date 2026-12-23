@@ -13,7 +13,7 @@ use crate::s3::{
     tuning::{initial_memory, Budget, DOWNLOAD_PART, MIN_DOWNLOAD_PART},
     Options, Route,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use std::{
     future::Future,
@@ -45,8 +45,11 @@ const MOST: usize = (MEMORY / MIN_DOWNLOAD_PART) as usize;
 /// accepts parts of one size, and says so once all of them are there. Tigris
 /// keeps the larger ranges that files are downloaded in there.
 pub(crate) fn part_size(options: &Options) -> u64 {
+    part_size_of(options, options.route == Route::Download)
+}
+fn part_size_of(options: &Options, download: bool) -> u64 {
     let automatic = options.automatic_part_size && options.automatic_concurrency;
-    if automatic && options.route == Route::Download && !options.is_tigris() {
+    if automatic && download && !options.is_tigris() {
         let part = (PARTS as u64 * options.part_size).div_ceil(options.concurrency as u64);
         part.next_multiple_of(1 << 20)
             .clamp(MIN_DOWNLOAD_PART, options.part_size)
@@ -77,7 +80,7 @@ fn memory(options: &Options, streams: usize, available: u64) -> u64 {
     };
     let least = streams.saturating_mul(parts).min(parts.max(MOST));
     let usual = MEMORY * streams.clamp(1, STREAMS) as u64;
-    let part = options.part_size.next_multiple_of(UNIT);
+    let part = part_size(options).next_multiple_of(UNIT);
     (usual.min(available / 2)).max(part.saturating_mul(least as u64))
 }
 /// The most parts that a single stream holds.
@@ -114,19 +117,20 @@ impl Window {
     ) -> Self {
         let fixed = fixed.map(|fixed| fixed.min(ceiling.unwrap_or(usize::MAX)));
         let requests = Budget::new(fixed, ceiling).retries(options.retries);
-        let (memory, part) = (
-            memory(options, streams, initial_memory()),
-            part_size(options),
-        );
+        let memory = memory(options, streams, initial_memory());
+        // Within one service, streams can go both ways.
+        let part = part_size_of(options, options.route != Route::Upload);
         // Streams start with a number of parts that the user set.
         let chosen = (!options.automatic_concurrency).then_some(options.concurrency);
-        let most = chosen.unwrap_or(MOST) * streams.clamp(1, STREAMS);
+        let most = chosen.unwrap_or(MOST).saturating_mul(streams);
+        let most = most.min((MOST * STREAMS).max(options.concurrency));
         requests.configure(
             chosen.unwrap_or(START).saturating_mul(streams),
             most.min((memory / part) as usize),
             false,
         );
-        let each = part.saturating_mul(streams as u64);
+        let each = part_size(options).max(DOWNLOAD_PART);
+        let each = each.saturating_mul(streams as u64);
         let own = streams > 1 && each <= memory / 2;
         let shared = if own { memory - each } else { memory };
         Self {
@@ -153,6 +157,11 @@ impl Window {
     pub async fn request<F: Future>(&self, call: F) -> F::Output {
         let slot = self.requests.acquire().await;
         slot.run(call).await
+    }
+    /// The buffers that parts have left.
+    #[cfg(test)]
+    pub fn left(&self) -> usize {
+        self.buffers.lock().unwrap().len()
     }
     /// The bytes that are left for all streams.
     pub fn free(&self) -> u64 {
@@ -227,7 +236,12 @@ impl Share {
                 own = own.acquire_owned() => own?,
                 shared = window.memory.clone().acquire_many_owned(units) => shared?,
             };
-            Ok(Room { window, _permit })
+            let size = usize::try_from(bytes)?;
+            Ok(Room {
+                window,
+                size,
+                _permit,
+            })
         }
     }
 }
@@ -235,24 +249,32 @@ impl Share {
 /// Room in memory for one part.
 pub(super) struct Room {
     window: Arc<Window>,
+    size: usize,
     _permit: OwnedSemaphorePermit,
 }
 impl Room {
-    /// An empty buffer, which has space for `size` bytes if another part left
-    /// one like that.
-    pub fn buffer(&self, size: usize) -> Vec<u8> {
+    /// An empty buffer with space for the part, if possible one that another part
+    /// has left.
+    pub fn buffer(&self) -> Result<Vec<u8>> {
         let mut left = self.window.buffers.lock().unwrap();
-        // Uploads and downloads can have parts of different sizes. The buffers
-        // that are left must not take memory beside the parts that need it.
-        let fits = left.iter().position(|buffer| buffer.capacity() == size);
+        let fits = left.iter().position(|left| left.capacity() == self.size);
         let mut buffer = fits.map(|at| left.swap_remove(at)).unwrap_or_default();
+        // Uploads and downloads have parts of different sizes. Buffers that are
+        // left must not take memory beside the parts of another size.
         let free = self.window.free();
-        let mut kept: u64 = left.iter().map(|buffer| buffer.capacity() as u64).sum();
+        let mut kept: u64 = left.iter().map(|left| left.capacity() as u64).sum();
         while kept > free {
-            kept -= left.pop().unwrap().capacity() as u64;
+            let Some(at) = left.iter().position(|left| left.capacity() != self.size) else {
+                break;
+            };
+            kept -= left.swap_remove(at).capacity() as u64;
         }
+        drop(left);
         buffer.clear();
         buffer
+            .try_reserve_exact(self.size)
+            .context("allocate stream part")?;
+        Ok(buffer)
     }
     /// The contents of a part. They keep the room for as long as anything uses
     /// them, even a write or a hash that goes on after its stream was given up.
