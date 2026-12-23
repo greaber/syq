@@ -484,9 +484,8 @@ mod tests {
             round(&mut apart, usize::MAX, &mut now);
             apart.limit.limit()
         });
-        // It doubles once they need no pause, up to half of those that went
-        // together at first.
-        assert_eq!(sizes, [1, 1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 36]);
+        // It doubles once they need no pause, but only up to eight.
+        assert_eq!(sizes, [1, 1, 1, 1, 1, 1, 2, 4, 8, 9, 10, 11]);
     }
 
     #[test]
