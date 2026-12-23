@@ -32,8 +32,7 @@ permissions:
   contents: read
 
 # One run at a time. While one runs, only the last to arrive waits, and it
-# replaces any other that has not started. That is the newest merge, unless
-# someone reruns an older run.
+# replaces any other that has not started. That is normally the newest merge.
 concurrency:
   group: after-merge
   cancel-in-progress: false
