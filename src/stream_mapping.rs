@@ -227,6 +227,8 @@ fn run_callback_phase(
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, term) = &mut *signals;
+        let mut left = entries.len();
+        shared.sessions.still_to_run(left);
         let entries = stream::iter(entries)
             .map(|entry| run_callback(args, entry, &shared, &progress, cancelled.clone()))
             .buffer_unordered(args.streams.concurrency);
@@ -249,6 +251,8 @@ fn run_callback_phase(
             let Some((controls, success)) = next else {
                 break;
             };
+            left -= 1;
+            shared.sessions.still_to_run(left);
             let skipped = success && controls.report.skipped();
             let totals = &mut totals.0;
             totals.files_transferred += u64::from(success && !skipped);
@@ -591,6 +595,14 @@ impl Sessions {
             self.prepared.lock().unwrap().insert(entry.id, prepared);
         }
         Ok(())
+    }
+
+    /// No more than `entries` can still run.
+    fn still_to_run(&self, entries: usize) {
+        // Sessions with storage share what they hold.
+        if let Some(session) = self.objects.values().next() {
+            session.still_to_run(entries);
+        }
     }
 
     async fn cleanup_storage(&self, args: &Args) {

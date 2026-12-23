@@ -140,10 +140,10 @@ fn settings_of_the_user_keep_their_meaning() {
     // Half of the memory that is available, or as much as streams always took.
     let single = options(true);
     for (available, limit) in [(4096, 256), (300, 150), (100, 64)] {
-        assert_eq!(memory(&single, 1, available * MIB), limit * MIB);
+        assert_eq!(memory(&single, 1, 1, available * MIB), limit * MIB);
     }
-    assert_eq!(memory(&single, 4, 1024 * MIB), 512 * MIB);
-    assert_eq!(memory(&options(false), 4, 256 * MIB), 128 * MIB);
+    assert_eq!(memory(&single, 4, 4, 1024 * MIB), 512 * MIB);
+    assert_eq!(memory(&options(false), 4, 4, 256 * MIB), 128 * MIB);
     // With less, each stream still has room for a part of its own beside three
     // for any of them, so that none waits for another.
     for (upload, streams, least) in [
@@ -155,14 +155,14 @@ fn settings_of_the_user_keep_their_meaning() {
         (false, 32, 32 * 8 + 3 * 4),
     ] {
         let options = options(upload);
-        assert_eq!(memory(&options, streams, MIB), least * MIB);
+        assert_eq!(memory(&options, streams, streams, MIB), least * MIB);
         let window = Window::with_memory(&options, streams, None, None, MIB);
         let own = window.own.available_permits();
         assert_eq!(own, if streams == 1 { 0 } else { streams });
     }
-    assert_eq!(memory(&large, 4, MIB), (4 + 3) * 128 * MIB);
-    assert_eq!(memory(&large, 4, 1 << 40), 2048 * MIB);
-    assert_eq!(memory(&large, 1, 100 * MIB), 512 * MIB);
+    assert_eq!(memory(&large, 4, 4, MIB), (4 + 3) * 128 * MIB);
+    assert_eq!(memory(&large, 4, 4, 1 << 40), 2048 * MIB);
+    assert_eq!(memory(&large, 1, 1, 100 * MIB), 512 * MIB);
     let mut tigris = options(false);
     tigris.endpoint = Some("https://t3.storage.dev".into());
     assert_eq!(part_size(&tigris), 16 * MIB);
@@ -283,4 +283,46 @@ async fn a_part_that_outlives_its_stream_keeps_its_room() {
     drop(hashed);
     take(&mut held);
     assert_eq!(held.len() as u64, all + 2);
+}
+
+/// With little memory, the rooms of streams that will not run any more are for
+/// those that do.
+#[tokio::test]
+async fn the_last_streams_get_the_rooms_of_the_others() {
+    use futures_util::FutureExt;
+    let options = options(false);
+    let window = Arc::new(Window::with_memory(&options, 32, None, None, 512 * MIB));
+    let parts = |share: &Share| {
+        // Tokio would pretend after so many that there is none, for others' sake.
+        let room = || tokio::task::unconstrained(share.room(4 * MIB)).now_or_never();
+        let rooms = std::iter::from_fn(room);
+        rooms.map(|room| room.unwrap()).collect::<Vec<_>>().len()
+    };
+    let last = window.enter();
+    assert_eq!(parts(&last), 1 + 3);
+    window.still_to_run(40);
+    assert_eq!(parts(&last), 1 + 3);
+    // Something still uses the room of a stream that has ended.
+    let ended = window.enter();
+    let used = ended.room(4 * MIB).now_or_never().unwrap().unwrap();
+    drop(ended);
+    window.still_to_run(0);
+    // All of it is half of the available memory again.
+    assert_eq!(window.free(), (256 - 8) * MIB);
+    drop(used);
+    window.still_to_run(0);
+    assert_eq!(window.free(), 256 * MIB);
+    assert_eq!(parts(&last), 64);
+
+    // With plenty, the last stream gets all that a mapping can use.
+    let window = self::window(&options, 4);
+    window.still_to_run(1);
+    assert_eq!(window.free(), (1024 - 8) * MIB);
+
+    // Parts that the user made small take no more room than they need.
+    let mut small = self::options(true);
+    (small.part_size, small.automatic_part_size) = (5 * MIB, false);
+    small.concurrency = 2;
+    let window = Window::with_memory(&small, 4, None, None, 80 * MIB);
+    assert_eq!(window.free(), (40 - 4 * 5) * MIB);
 }

@@ -86,6 +86,10 @@ impl Session {
         self.window = other.window.clone();
         self.objects = other.objects.clone();
     }
+    /// No more than `streams` can still run in all sessions that share admission.
+    pub(crate) fn still_to_run(&self, streams: usize) {
+        self.window.still_to_run(streams);
+    }
     pub(crate) async fn check_container(
         &self,
         path: &[u8],

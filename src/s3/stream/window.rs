@@ -73,20 +73,20 @@ pub(super) fn download_part(options: &Options, size: u64) -> u64 {
 
 /// The room that `streams` have for themselves, for one part each.
 fn own(options: &Options, streams: usize) -> u64 {
-    let part = part_size(options).max(DOWNLOAD_PART);
+    let part = part_size(options).max(download_part(options, 0));
     part.next_multiple_of(UNIT).saturating_mul(streams as u64)
 }
 /// The most bytes in parts that `streams` hold together, on a machine that had
 /// `available` memory at the start. Half of that is left for the rest of the
-/// process, as when files are uploaded. But each stream always has room for a
-/// part of its own, and any of them for `PARTS`.
-fn memory(options: &Options, streams: usize, available: u64) -> u64 {
+/// process, as when files are uploaded. But each of those that can still `run`
+/// always has room for a part of its own, and any of them for `PARTS`.
+fn memory(options: &Options, streams: usize, run: usize, available: u64) -> u64 {
     let part = part_size(options).next_multiple_of(UNIT);
     let bytes = |parts: usize| part.saturating_mul(parts as u64);
     let chosen = (!options.automatic_concurrency).then_some(options.concurrency);
     let each = chosen.unwrap_or(PARTS);
     let all = bytes(streams.saturating_mul(each).min(each.max(MOST)));
-    let few = own(options, streams).saturating_add(bytes(PARTS - 1));
+    let few = own(options, run).saturating_add(bytes(PARTS - 1));
     let least = if chosen.is_some() { all } else { few };
     let most = all.max(MEMORY * streams.clamp(1, STREAMS) as u64);
     most.min(least.max(available / 2))
@@ -100,7 +100,7 @@ pub(crate) fn most_parts(options: &Options) -> usize {
     most_parts_in(options, initial_memory())
 }
 fn most_parts_in(options: &Options, available: u64) -> usize {
-    let room = memory(options, 1, available) / part_size(options);
+    let room = memory(options, 1, 1, available) / part_size(options);
     options.concurrency.min(room as usize)
 }
 
@@ -110,8 +110,9 @@ pub(super) struct Window {
     /// itself where that leaves enough. Streams whose readers have stopped could
     /// otherwise take all of it, while a reader waits for another stream.
     memory: Arc<Semaphore>,
-    /// The rooms that streams have for themselves, or none.
+    /// The rooms that streams have for themselves. There may be none.
     own: Arc<Semaphore>,
+    division: Mutex<Division>,
     /// The streams that share them, and the parts for which they have asked for
     /// a request that is not done.
     streams: AtomicUsize,
@@ -121,6 +122,15 @@ pub(super) struct Window {
     /// Buffers that parts have left, for the next ones. The allocator would
     /// keep freed ones in the heaps of several threads, beside those in use.
     buffers: Mutex<Vec<Vec<u8>>>,
+}
+/// How the memory is divided.
+struct Division {
+    options: Options,
+    streams: usize,
+    available: u64,
+    /// The rooms that streams have for themselves, and what all share.
+    rooms: usize,
+    shared: u64,
 }
 impl Window {
     /// `streams` can run at once. `fixed` is a number of requests the user set,
@@ -142,7 +152,7 @@ impl Window {
     ) -> Self {
         let fixed = fixed.map(|fixed| fixed.min(ceiling.unwrap_or(usize::MAX)));
         let requests = Budget::new(fixed, ceiling).retries(options.retries);
-        let memory = memory(options, streams, available);
+        let memory = memory(options, streams, streams, available);
         // Within one service, streams can go both ways.
         let part = part_size_of(options, options.route != Route::Upload);
         // Streams start with a number of parts that the user set.
@@ -154,21 +164,46 @@ impl Window {
             most.min((memory / part) as usize),
             false,
         );
-        let own = own(options, streams);
-        let (own, shared) = if streams > 1 && own < memory {
-            (streams, memory - own)
+        let all = own(options, streams);
+        let (rooms, shared) = if streams > 1 && all < memory {
+            (streams, memory - all)
         } else {
             (0, memory)
         };
         Self {
             requests: Arc::new(requests),
             memory: Arc::new(Semaphore::new(shared.div_ceil(UNIT) as usize)),
-            own: Arc::new(Semaphore::new(own)),
+            own: Arc::new(Semaphore::new(rooms)),
+            division: Mutex::new(Division {
+                options: options.clone(),
+                streams,
+                available,
+                rooms,
+                shared,
+            }),
             streams: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             parts: options.concurrency,
             buffers: Mutex::default(),
         }
+    }
+    /// No more than `streams` can still run, those that do included. The others'
+    /// rooms are for all of them now.
+    pub fn still_to_run(&self, streams: usize) {
+        let mut now = self.division.lock().unwrap();
+        // Something may still use one of a stream that has ended. The next call
+        // gets it.
+        let given = self.own.forget_permits(now.rooms.saturating_sub(streams));
+        if given == 0 {
+            return;
+        }
+        now.rooms -= given;
+        // Little memory may have had to be exceeded for so many rooms.
+        let all = memory(&now.options, now.streams, now.rooms, now.available);
+        let shared = all.saturating_sub(own(&now.options, now.rooms));
+        let more = shared.saturating_sub(now.shared) / UNIT;
+        self.memory.add_permits(more as usize);
+        now.shared += more * UNIT;
     }
     /// Take part with one more stream.
     pub fn enter(self: &Arc<Self>) -> Share {
