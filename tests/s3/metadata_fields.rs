@@ -166,7 +166,7 @@ pub(super) fn serve(
         }
         "PUT" => {
             assert!(!source);
-            assert!(!fault.contains("same-tags"));
+            assert!(!fault.ends_with("same-tags"));
             assert!(!fault.contains("missing") || (fresh && !large));
             let copy = percent_encoding::percent_decode_str(&headers["x-amz-copy-source"])
                 .decode_utf8()
@@ -303,6 +303,7 @@ fn selected_s3_metadata_keeps_destination_contents_and_unselected_attributes() {
         ("metadata-fields-tags", "tags"),
         ("metadata-fields-tags-empty", "tags"),
         ("metadata-fields-same-tags", "tags"),
+        ("metadata-fields-same-tags-type", "content-type,tags"),
         ("metadata-fields-all-missing", "user-metadata"),
         ("metadata-fields-fresh", "storage-class"),
         ("metadata-fields-fresh-missing", "storage-class,user-metadata"),
@@ -332,7 +333,7 @@ fn selected_s3_metadata_keeps_destination_contents_and_unselected_attributes() {
         } else {
             assert!(out.status.success(), "{fault}: {}", output_text(&out));
         }
-        assert_eq!(server.gate.1.load(Ordering::Relaxed), !fault.contains("same-tags") && !incomplete_copy && !unsupported_read, "{fault}");
+        assert_eq!(server.gate.1.load(Ordering::Relaxed), !fault.ends_with("same-tags") && !incomplete_copy && !unsupported_read, "{fault}");
     }
 }
 

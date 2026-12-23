@@ -703,10 +703,6 @@ impl Engine {
                         self.selected_tags(&self.options.bucket, &key, old_head, true),
                     )?;
                     tags_differ = source_tags != destination_tags;
-                    anyhow::ensure!(
-                        !tags_differ || !self.options.is_backblaze(),
-                        "Backblaze B2 does not store object tags; copy without --copy-metadata=tags"
-                    );
                     selected_tags = Some(source_tags);
                 }
                 if same_metadata(&desired_head, old_head) && !tags_differ {
@@ -765,7 +761,8 @@ impl Engine {
                 old_head,
                 Desired {
                     head: desired_head,
-                    tags: selected_tags,
+                    // Backblaze B2 refuses a header for tags, even an empty one.
+                    tags: selected_tags.filter(|_| tags_differ),
                 },
                 self.part_size(source.size),
                 self.copy_request_limit(source.size),
@@ -1107,6 +1104,10 @@ impl Engine {
             .await
             .context("read explicitly selected S3 tags")?
             .tag_set;
+        anyhow::ensure!(
+            destination || tags.is_empty() || !self.options.is_backblaze(),
+            "Backblaze B2 does not store object tags; copy without --copy-metadata=tags"
+        );
         tags.sort_by(|a, b| a.key().cmp(b.key()).then_with(|| a.value().cmp(b.value())));
         Ok(tags)
     }

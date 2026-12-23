@@ -398,7 +398,8 @@ impl Options {
 
     fn endpoint_host(&self) -> Option<String> {
         let endpoint = url::Url::parse(self.endpoint.as_deref()?).ok()?;
-        endpoint.host_str().map(str::to_owned)
+        let host = endpoint.host_str()?;
+        Some(host.strip_suffix('.').unwrap_or(host).to_owned())
     }
 
     pub fn is_tigris(&self) -> bool {
@@ -880,6 +881,7 @@ mod directory_marker_tests {
         for (endpoint, expected) in [
             ("https://s3.eu-central-003.backblazeb2.com", true),
             ("https://s3.us-west-004.backblazeb2.com/", true),
+            ("https://S3.us-west-004.BackblazeB2.com.:443", true),
             ("https://backblazeb2.com.example.org", false),
             ("https://t3.storage.dev", false),
         ] {
