@@ -65,7 +65,7 @@ To move a symlink itself, name it with `--src-non-dir`; other selectors refuse
 it. With `--follow-src`, syq copies what the link names and then removes the
 link, leaving the file or directory it names where it was.
 
-Files and directories added to the sources while the copy runs, or replaced
+Files and directories added to the sources while the move runs, or replaced
 on a filesystem with a different file type or inode, stay where they are, and
 so does every directory that holds one; syq lists them when it finishes. The
 copy may or may not have taken them. A file changed in place during the copy,

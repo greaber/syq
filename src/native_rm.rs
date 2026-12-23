@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 
 const RMDIR_RETRIES: usize = 3;
 
-/// A worker takes this many of a directory's entries at a time. Those it has
-/// not come to after this long it leaves to others.
+/// A worker takes up to this many of a directory's entries at a time. Those it
+/// has not come to after this long it leaves to others.
 const TURN_ENTRIES: usize = 64;
 const TURN: Duration = Duration::from_micros(250);
 
@@ -53,10 +53,11 @@ const DIRECTORY_WORKERS: usize = 4;
 /// others meanwhile leave those to them.
 const DIRECTORY_REMOVERS: usize = 2;
 /// Each directory left to others stays open meanwhile, so no more than this
-/// many are at a time.
+/// many are at a time, and fewer where few descriptors are allowed.
 const WAITING_DIRECTORIES: usize = 64;
 /// Freeing the blocks of files from this size on takes longer than removing
-/// their names, and needs no lock.
+/// their names, and needs no lock. A worker that does it does not count as
+/// one of the few in the directory, and another can take its place.
 const LARGE_FILE: u64 = 128 << 10;
 
 /// Outcomes go to the coordinator together: waking it for each one costs
@@ -450,6 +451,16 @@ struct DirectoryJob {
     emptied: Mutex<Emptied>,
 }
 
+impl DirectoryJob {
+    /// Whether an entry in it is to go or, if it is a directory, to be looked
+    /// into.
+    fn selects(&self, name: &[u8], file_type: u32) -> bool {
+        !self.partials_only
+            || file_type == MODE_DIRECTORY
+            || file_type == MODE_REGULAR && is_cleanable_partial(name)
+    }
+}
+
 /// What all directories of one removal share.
 #[derive(Default)]
 struct Shared {
@@ -457,6 +468,8 @@ struct Shared {
     listed: Option<Arc<Listed>>,
     /// How many emptied directories are left to other workers.
     waiting: AtomicUsize,
+    /// How many may be.
+    waiting_limit: usize,
 }
 
 /// Directories found in one, that are empty now and can be removed.
@@ -482,6 +495,8 @@ struct Contents {
     entries: Vec<Found>,
     /// The entries that no worker has taken yet.
     left: Mutex<Vec<Range<usize>>>,
+    /// How many workers are on them or were asked to join, without those that
+    /// are freeing a large file.
     workers: AtomicUsize,
     look_up: Option<LookUp>,
 }
@@ -515,13 +530,16 @@ impl Contents {
         found_name(&self.names, entry)
     }
 
-    /// The next entries for one worker, if any are left.
+    /// The next entries for one worker, if any are left: only its share of the
+    /// last ones, so that those who join in find some too.
     fn take(&self) -> Option<Range<usize>> {
         let mut left = self.left.lock().unwrap();
         let mut taken = left.pop()?;
-        if taken.len() > TURN_ENTRIES {
-            left.push(taken.start + TURN_ENTRIES..taken.end);
-            taken.end = taken.start + TURN_ENTRIES;
+        let workers = self.workers.load(Ordering::Relaxed);
+        let share = taken.len().div_ceil(workers).min(TURN_ENTRIES);
+        if taken.len() > share {
+            left.push(taken.start + share..taken.end);
+            taken.end = taken.start + share;
         }
         Some(taken).filter(|taken| !taken.is_empty())
     }
@@ -533,26 +551,38 @@ impl Contents {
         }
     }
 
+    /// Count one more worker in, unless there are enough. Entries leave a
+    /// directory one at a time, but any number of workers can look them up.
+    fn step_in(&self) -> bool {
+        let enough = match self.look_up {
+            Some(_) => usize::MAX,
+            None => DIRECTORY_WORKERS,
+        };
+        let one_more = |workers| (workers < enough).then_some(workers + 1);
+        self.workers
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)
+            .is_ok()
+    }
+
+    fn step_out(&self) {
+        self.workers.fetch_sub(1, Ordering::Relaxed);
+    }
+
     /// Have idle workers join in, as many as the entries left are worth if
-    /// each takes this long. Entries leave a directory one at a time, but
-    /// looking them up or freeing large files any number of workers can do.
-    fn share(self: &Arc<Self>, pool: &Arc<Pool>, each: Duration, parallel: bool) {
+    /// each takes this long.
+    fn share(self: &Arc<Self>, pool: &Pool, each: Duration) {
         let left: usize = self.left.lock().unwrap().iter().map(Range::len).sum();
         let turns = each.as_nanos() * left as u128 / TURN.as_nanos();
-        let workers = self.workers.load(Ordering::Relaxed);
-        let most = if parallel {
-            usize::MAX
-        } else {
-            DIRECTORY_WORKERS.saturating_sub(workers)
-        };
-        let joining = usize::try_from(turns)
-            .unwrap_or(usize::MAX)
-            .min(left)
-            .min(most);
-        for _ in 0..joining.min(pool.wanted_tasks()) {
-            self.workers.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..usize::try_from(turns).unwrap_or(usize::MAX).min(left) {
+            if !self.step_in() {
+                break;
+            }
             self.job.remaining.fetch_add(1, Ordering::SeqCst);
-            pool.submit(Task::Contents(self.clone()));
+            if !pool.offer(Task::Contents(self.clone())) {
+                self.step_out();
+                self.job.remaining.fetch_sub(1, Ordering::SeqCst);
+                break;
+            }
         }
     }
 }
@@ -580,9 +610,11 @@ type Pool = crate::deletion::workers::Pool<Task>;
 
 impl crate::deletion::workers::Work for Task {
     type Outcome = Vec<NativeRemoveOutcome>;
-    const BATCH: usize = 200usize.div_ceil(REPORT_ENTRIES);
     fn run(self, pool: &Arc<Pool>) {
         process_task(pool, self);
+    }
+    fn count(outcomes: &Self::Outcome) -> usize {
+        outcomes.len()
     }
     fn completed(outcomes: &Self::Outcome) -> u64 {
         let removed = |outcome: &&NativeRemoveOutcome| {
@@ -625,11 +657,13 @@ impl<'a> Report<'a> {
     }
 
     /// Pause this worker if fewer are wanted now, which can be for long.
-    fn retire_excess(&mut self) {
+    /// Returns false if the removal is cancelled by then.
+    fn goes_on(&mut self) -> bool {
         if self.pool.has_excess() {
             self.send();
             self.pool.retire_excess();
         }
+        !self.pool.is_cancelled()
     }
 }
 
@@ -844,9 +878,11 @@ pub(crate) fn remove_listed(
         }
     }
 
+    let concurrency = crate::deletion::Concurrency::filesystem(workers);
     let shared = Arc::new(Shared {
         listed,
         waiting: AtomicUsize::new(0),
+        waiting_limit: WAITING_DIRECTORIES.min(concurrency.maximum / 4),
     });
     let tasks = resolved.into_iter().map(|selected| match selected {
         ResolvedSelection::Missing => unreachable!(),
@@ -872,14 +908,11 @@ pub(crate) fn remove_listed(
         })),
     });
 
-    crate::deletion::workers::Executor::new(
-        crate::deletion::Concurrency::filesystem(workers),
-        dry_run,
-    )
-    .run(tasks, false, &mut |batches| {
-        sink(batches.into_iter().flatten().collect())
-    })
-    .map_err(endpoint_failure)
+    crate::deletion::workers::Executor::new(concurrency, dry_run)
+        .run(tasks, false, &mut |batches| {
+            sink(batches.into_iter().flatten().collect())
+        })
+        .map_err(endpoint_failure)
 }
 
 fn process_task(pool: &Arc<Pool>, task: Task) {
@@ -984,7 +1017,7 @@ fn is_mount_point(parent: &File, name: &CStr) -> bool {
     let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: statx reads the NUL-terminated name and writes only into the
     // local structure, which is plain data.
-    let asked = unsafe {
+    let asked = retry_zero(|| unsafe {
         libc::statx(
             parent.as_raw_fd(),
             name.as_ptr(),
@@ -992,9 +1025,9 @@ fn is_mount_point(parent: &File, name: &CStr) -> bool {
             0,
             stat.as_mut_ptr(),
         )
-    };
+    });
     let root = libc::STATX_ATTR_MOUNT_ROOT as u64;
-    asked == 0 && unsafe { stat.assume_init() }.stx_attributes & root != 0
+    asked.is_ok() && unsafe { stat.assume_init() }.stx_attributes & root != 0
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1048,7 +1081,9 @@ fn remove_entry(
 
 /// Empty a directory that is open, as one part of its removal.
 fn empty_directory(report: &mut Report, job: Arc<DirectoryJob>) {
-    report.retire_excess();
+    if !report.goes_on() {
+        return part_done(report, job);
+    }
     match read_directory(&job, report.pool.dry_run) {
         Ok(Listing {
             names,
@@ -1076,8 +1111,7 @@ fn empty_directory(report: &mut Report, job: Arc<DirectoryJob>) {
     }
 }
 
-/// Hand out the directories among the entries found, and remove the others
-/// that are to go.
+/// Hand out the directories among the entries found, and remove the others.
 fn remove_found(
     report: &mut Report,
     job: &Arc<DirectoryJob>,
@@ -1085,24 +1119,18 @@ fn remove_found(
     mut entries: Vec<Found>,
 ) {
     let pool = report.pool;
-    let mut seen = 0;
+    let (mut seen, mut goes_on) = (0, true);
     entries.retain(|entry| {
         // Check at bounded intervals. Reading shared admission state for
         // every name adds cache traffic to scanning.
         if seen % TURN_ENTRIES == 0 {
-            report.retire_excess();
+            goes_on = report.goes_on();
         }
         seen += 1;
-        if pool.is_cancelled() {
+        if !goes_on {
             return false;
         }
         let (name, identity) = (found_name(names, entry), entry.identity);
-        if job.partials_only
-            && !identity.is_dir()
-            && (identity.kind() != Kind::File || !is_cleanable_partial(name.to_bytes()))
-        {
-            return false;
-        }
         if let Some(listed) = &job.shared.listed {
             let label = join_label(&job.label, name.to_bytes());
             if !listed.holds(identity, &label) {
@@ -1130,9 +1158,7 @@ fn remove_found(
 /// and have idle workers join in when enough is left to be worth it. Whoever
 /// looks up the last one goes on to remove what was found.
 fn work_through(report: &mut Report, contents: Arc<Contents>) {
-    let pool = report.pool;
-    while !pool.is_cancelled() {
-        report.retire_excess();
+    while report.goes_on() {
         let Some(taken) = contents.take() else {
             break;
         };
@@ -1149,12 +1175,18 @@ fn work_through(report: &mut Report, contents: Arc<Contents>) {
                 }
                 done
             }
-            None => remove_entries(report, &contents, taken, began),
+            None => {
+                let (done, stepped_out) = remove_entries(report, &contents, taken, began);
+                if stepped_out && !contents.step_in() {
+                    // Enough others are on what is left.
+                    return;
+                }
+                done
+            }
         };
-        let each = began.elapsed() / done as u32;
-        contents.share(pool, each, contents.look_up.is_some());
+        contents.share(report.pool, began.elapsed() / done as u32);
     }
-    contents.workers.fetch_sub(1, Ordering::Relaxed);
+    contents.step_out();
 }
 
 /// Look up entries until the turn that `began` is over, and leave out those
@@ -1173,10 +1205,15 @@ fn look_up_entries(
         let entry = &contents.entries[index];
         let name = contents.name(entry);
         match stat_at_cstring(job.directory.as_raw_fd(), name) {
-            Ok(stat) => found.push(Found {
-                name: entry.name,
-                identity: identity_from_stat(&stat),
-            }),
+            Ok(stat) => {
+                let identity = identity_from_stat(&stat);
+                if job.selects(name.to_bytes(), identity.file_type) {
+                    found.push(Found {
+                        name: entry.name,
+                        identity,
+                    });
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 job.descendant_failed.store(true, Ordering::SeqCst);
@@ -1218,30 +1255,40 @@ fn still_to_go(
 }
 
 /// Remove entries that are not directories, until the turn that `began` is
-/// over. Returns how many were done.
+/// over. Returns how many were done, and whether the last was a large file, for
+/// which this worker stepped out.
 fn remove_entries(
     report: &mut Report,
     contents: &Arc<Contents>,
     mut taken: Range<usize>,
     began: Instant,
-) -> usize {
+) -> (usize, bool) {
     let pool = report.pool;
     let job = &contents.job;
     let mut done = 0;
+    let mut large = false;
     while let Some(index) = taken.next() {
         let entry = &contents.entries[index];
         let (name, mut identity) = (contents.name(entry), entry.identity);
-        let removed = remove_entry(pool, &job.directory, name, |current, size| {
-            if size >= LARGE_FILE {
-                // Freeing it takes a while. Neither the other entries nor what
-                // is there to report need wait for that.
-                report.send();
-                contents.give_back(std::mem::take(&mut taken));
-                contents.share(pool, TURN, true);
-            }
+        let mut check = |current| {
             let found = std::mem::replace(&mut identity, current);
             still_to_go(job, name, found, current)
+        };
+        let mut removed = remove_entry(pool, &job.directory, name, |current, size| {
+            let goes = check(current)?;
+            large = goes && size >= LARGE_FILE;
+            Ok(goes && !large)
         });
+        if large {
+            // Neither the other entries nor what is there to report need wait
+            // until it is freed. Asking others to join takes a moment, so what
+            // has the name is checked again.
+            report.send();
+            contents.give_back(std::mem::take(&mut taken));
+            contents.step_out();
+            contents.share(pool, TURN);
+            removed = remove_entry(pool, &job.directory, name, |current, _| check(current));
+        }
         match removed {
             Err(_) => job.descendant_failed.store(true, Ordering::SeqCst),
             Ok(Some(RemovePinnedOutcome::Kept)) => {
@@ -1256,7 +1303,7 @@ fn remove_entries(
             contents.give_back(std::mem::take(&mut taken));
         }
     }
-    done
+    (done, large)
 }
 
 /// One part of a directory's removal is done: its scan, a helper, or a
@@ -1299,7 +1346,8 @@ fn remove_emptied(
     {
         let mut emptied = parent.emptied.lock().unwrap();
         let waiting = &parent.shared.waiting;
-        let one_more = |waiting| (waiting < WAITING_DIRECTORIES).then_some(waiting + 1);
+        let limit = parent.shared.waiting_limit;
+        let one_more = |waiting| (waiting < limit).then_some(waiting + 1);
         if emptied.workers >= DIRECTORY_REMOVERS
             && waiting
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)
@@ -1612,6 +1660,9 @@ fn read_directory(job: &DirectoryJob, dry_run: bool) -> Result<Listing> {
     let vouches = job.lists_inodes;
     let mut listing = Listing::default();
     visit_directory_entries(directory, |name, file_type, ino| {
+        if file_type.is_some_and(|file_type| !job.selects(name, file_type)) {
+            return;
+        }
         let known = file_type.filter(|&kind| kind != MODE_DIRECTORY && (vouches || !by_inode));
         let entry = Found {
             name: listing.names.len(),
