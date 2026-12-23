@@ -2040,8 +2040,8 @@ impl FsOps {
         #[cfg(not(target_os = "macos"))]
         let turn = || root.mutation_turn(&directory).ok();
         let source = |index: usize| sources.get(index).and_then(Option::as_ref);
-        // Only a coordinator that spreads its workers over directories wants to
-        // know, and only of a root on a network filesystem.
+        // A coordinator on this machine spreads its workers over the
+        // directories of a network filesystem by what this tells.
         let told = !built && !self.restricted_destination() && root.on_network_file_system();
         let mut clock = TurnClock(told.then(|| (Instant::now(), Default::default())));
         let mut stages = Vec::with_capacity(run.len());

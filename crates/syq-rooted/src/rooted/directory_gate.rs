@@ -82,7 +82,8 @@ impl Gate {
     }
 
     /// `acquire`, with another limit from now on. It holds for those who wait
-    /// as well, so that whoever is woken is one who can go.
+    /// as well, so that whoever is woken is one who can go. A limit of two
+    /// instead of one leaves room for the caller, not for anyone who waits.
     fn acquire_among(self: &Arc<Self>, limit: Option<usize>) -> Permit {
         let mut state = self.state.lock().unwrap();
         state.limit = limit.unwrap_or(state.limit);
