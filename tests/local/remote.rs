@@ -3925,21 +3925,21 @@ fn a_request_of_a_lost_connection_leaves_the_finished_file_alone() {
         let t = Tmp::new();
         let rsh = t.path("rsh");
         // The second login is the worker's. It goes through two processes that
-        // the test can end. A source falls silent in its second file.
+        // the test can end. Later ones wait for the sources to change.
         executable(
             &rsh,
             br#"#!/bin/sh
 shift
 echo >> "$LOGINS"
-[ "$(wc -l < "$LOGINS")" -eq 2 ] || exec /bin/sh -c "$1"
+if [ "$(wc -l < "$LOGINS")" -ne 2 ]; then
+    while [ "$(wc -l < "$LOGINS")" -gt 2 ] && [ ! -e "$LOGINS.changed" ]; do
+        sleep 0.1
+    done
+    exec /bin/sh -c "$1"
+fi
 mkfifo "$LOGINS.in" "$LOGINS.out"
 /bin/sh -c "$1" < "$LOGINS.in" > "$LOGINS.out" &
-if [ "$DOWNLOAD" = true ]; then
-    dd bs=1024 count=4000 2> /dev/null
-    exec sleep 600
-else
-    exec cat
-fi < "$LOGINS.out" &
+cat < "$LOGINS.out" &
 echo $! $$ > "$LOGINS.relay"
 exec cat > "$LOGINS.in"
 "#,
@@ -3965,9 +3965,12 @@ exec cat > "$LOGINS.in"
             .args(["-a", "--no-progress", "--syq-no-tcp", one_worker])
             .args([from, to])
             .env("LOGINS", t.path("logins"))
-            .env("DOWNLOAD", download.to_string())
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
+            // A remote source ends in the second of its two files.
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "5")
+            .env("SYQ_TEST_DROP_MARKER", t.path("source-ended"))
             .env("SYQ_TEST_HANDED_WORKER_EVENTS", t.path("events"))
             .env("SYQ_TEST_HOLD_REQUEST", request)
             .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
@@ -3978,9 +3981,12 @@ exec cat > "$LOGINS.in"
             .unwrap();
         wait_for_confinement_marker(&mut child, &held, "the request");
         write_sources(2);
-        let relay = fs::read_to_string(t.path("logins.relay")).unwrap();
-        let ended = Command::new("kill").args(relay.split_whitespace()).status();
-        assert!(ended.unwrap().success(), "{relay}");
+        write(&t.path("logins.changed"), b"");
+        if !download {
+            let relay = fs::read_to_string(t.path("logins.relay")).unwrap();
+            let ended = Command::new("kill").args(relay.split_whitespace()).status();
+            assert!(ended.unwrap().success(), "{relay}");
+        }
 
         let copies = [0, 1].map(|file| t.path(&format!("dst/{file}")));
         let none_finished = || {
