@@ -44,6 +44,11 @@ impl ExpressionServer {
                     }
                     request.push(byte[0]);
                 }
+                // A copy that no longer needs an answer can close a connection
+                // before it has asked for one.
+                if !request.ends_with(b"\r\n\r\n") {
+                    continue;
+                }
                 let request = String::from_utf8(request).unwrap();
                 let first = request.lines().next().unwrap_or("").to_owned();
                 observed.lock().unwrap().push(first.clone());
