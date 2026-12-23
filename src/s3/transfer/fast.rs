@@ -6,11 +6,11 @@ use crate::s3::{admission::Concurrency, tuning, writer};
 const SMALL_UPLOAD: u64 = 1 << 20;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
-const MULTIPART_OBJECTS: usize = 32;
+pub(super) const MULTIPART_OBJECTS: usize = 32;
 /// The parts that the objects in progress have together where they have few
 /// each. That is several times the requests that a batch starts with, as an
 /// object sends no parts while it is started or completed.
-const PARTS_IN_PROGRESS: usize = 256;
+pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;

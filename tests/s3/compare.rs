@@ -634,6 +634,8 @@ fn one_object_issues_more_than_four_ranges_before_first_tail_read_finishes() {
     assert!(s.gate.1.load(Ordering::SeqCst));
     let manifest = std::fs::read_to_string(dir.path().join("digest")).unwrap();
     assert!(manifest.contains(blake3::hash(&data(0, (24 << 20) + 17)).to_hex().as_str()));
+    let verify = ["manifest", "verify", "--on", "s3://bucket", "digest", "."];
+    invoke(&s, dir.path(), &verify, 0);
 }
 
 #[test]

@@ -206,8 +206,8 @@ syq cp --from s3://backups/backup/project notes.txt --into pulled -nv
 To check the whole upload, [`syq diff`](commands/diff.md) with
 `--compare hash` can use a hash stored with an object, and downloads objects
 [without one](integrity-checking.md#comparison), such as most large files. Use
-`--compare hash,rehash` to read the current bytes of every object. Downloads
-can incur charges.
+`--compare hash,rehash` to read the current bytes of every object whose size
+matches. Downloads can incur charges.
 
 ```sh
 syq diff project --to s3://backups --into backup --compare hash,rehash

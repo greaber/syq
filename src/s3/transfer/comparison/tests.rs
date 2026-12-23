@@ -83,7 +83,7 @@ fn reader(service: &Service, algorithm: HashAlgorithm, rehash: bool, waiting: us
         stored: Stored::default(),
         waiting: Arc::new(Semaphore::new(waiting)),
         spare: Default::default(),
-        divided: Semaphore::new(DIVIDED),
+        parts: Semaphore::new(fast::PARTS_IN_PROGRESS),
     }
 }
 
@@ -213,5 +213,30 @@ async fn buffers_of_all_sizes_share_the_memory() {
         assert_eq!(used.len(), 256 / mib as usize);
         let returned = used.into_iter().map(|(buffer, _)| buffer);
         reader.spare.lock().unwrap().extend(returned);
+    }
+}
+
+/// Objects of few parts are read many at a time, and those of many parts not.
+#[tokio::test(start_paused = true)]
+async fn as_many_objects_are_read_as_their_parts_allow() {
+    // The most requests include those that ask about the objects.
+    for (mib, objects, least, most) in [(9, 100, 180, 200), (72, 40, 200, 328)] {
+        let service = Service {
+            bytes: vec![7; mib << 20].into(),
+            ..Default::default()
+        };
+        let reader = reader(&service, HashAlgorithm::Blake3, true, WAITING_MIB);
+        reader
+            .engine
+            .tuning
+            .observe_control(Duration::from_millis(30));
+        reader.engine.tuning.configure(512, 512, false);
+        let listed = listed("object", &service);
+        let all = (0..objects).map(|_| reader.describe(&listed, None, DIGEST));
+        for found in futures_util::future::join_all(all).await {
+            assert!(found.unwrap().digest.is_some());
+        }
+        let peak = service.most.load(Relaxed);
+        assert!((least..=most).contains(&peak), "{peak} of {objects}");
     }
 }

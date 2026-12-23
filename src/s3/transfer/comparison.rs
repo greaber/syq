@@ -16,8 +16,6 @@ const RANGES: usize = 32;
 const TINY: u64 = 16 << 10;
 /// Asking first costs a larger object little next to getting it in vain.
 const SMALL: u64 = 1 << 20;
-/// The most objects that are read in several ranges at once.
-const DIVIDED: usize = 32;
 
 /// Whether the object described last came with a digest that we can use. Those
 /// that syq uploaded do, and others do not, and most trees are all one or the
@@ -54,7 +52,9 @@ pub(in crate::s3) struct Reader {
     /// The memory of ranges that have been hashed, for others. The allocator
     /// would keep it for each of the many threads.
     spare: std::sync::Mutex<Vec<Vec<u8>>>,
-    divided: Semaphore,
+    /// A permit for each part that objects read in several have together, as far
+    /// as `fast::plan_batch` counts them.
+    parts: Semaphore,
 }
 
 pub(in crate::s3) struct Description {
@@ -85,7 +85,7 @@ impl Reader {
             stored: Stored::default(),
             waiting: Arc::new(Semaphore::new(WAITING_MIB)),
             spare: Default::default(),
-            divided: Semaphore::new(DIVIDED),
+            parts: Semaphore::new(fast::PARTS_IN_PROGRESS),
         };
         Ok((reader, note))
     }
@@ -104,7 +104,7 @@ impl Reader {
     pub fn workers(&self, sizes: impl Iterator<Item = u64>, digests: bool) -> Result<Concurrency> {
         let read = |size| if digests { size } else { 0 };
         let mut workers = self.engine.object_workers(sizes.map(read))?;
-        // Many large objects only take a question. `divided` bounds the rest.
+        // Many large objects only take a question. `parts` bounds the rest.
         let requests = self.engine.tuning.request_capacity();
         let sockets = tuning::small_object_capacity(1).unwrap_or(0);
         workers.objects = workers.objects.max(requests.min(sockets));
@@ -218,9 +218,15 @@ impl Reader {
         }
         // BLAKE3 hashes ranges by themselves, whatever their order.
         let in_order = self.algorithm != HashAlgorithm::Blake3;
-        let divided = body.is_none() && object.size > self.single_request(object.size);
+        let single = self.single_request(object.size);
+        let divided = body.is_none() && object.size > single;
+        // As many objects as a copy has in progress: more if each has few parts.
+        let most = (fast::PARTS_IN_PROGRESS / fast::MULTIPART_OBJECTS) as u64;
         let _turn = match divided {
-            true => Some(self.divided.acquire().await?),
+            true => {
+                let parts = object.size.div_ceil(single).min(most) as u32;
+                Some(self.parts.acquire_many(parts).await?)
+            }
             false => None,
         };
         if divided && in_order {
