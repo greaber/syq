@@ -408,6 +408,19 @@ async fn refused_early(budget: &Arc<Budget>, times: usize) -> Permit {
     request
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_is_judged_apart_once_it_was_refused_three_times() {
+    let budget = new_budget(None, None);
+    budget.configure(8, 4096, false);
+    let mut apart = Vec::new();
+    for times in 1..5 {
+        let request = refused_early(&budget, times).await;
+        apart.push(request.turn.place.lock().unwrap().apart.is_some());
+        assert_eq!(budget.state.lock().unwrap().apart.is_idle(), times < 3);
+    }
+    assert_eq!(apart, [false, false, true, true]);
+}
+
 /// The limit can be back where it was long before a request has rested, and
 /// even before it backs off. Nothing else is in flight then.
 #[tokio::test(start_paused = true)]
