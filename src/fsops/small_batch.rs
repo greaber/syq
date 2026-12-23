@@ -386,13 +386,24 @@ enum Updated {
     Absent,
 }
 
+/// Write `data` at `off` over old bytes, which zeros must replace too.
+fn write_over(file: &File, data: &[u8], off: u64, sparse: bool) -> io::Result<()> {
+    if sparse {
+        crate::sparse::write_at(file, data, off, true)
+    } else {
+        file.write_all_at(data, off)
+    }
+}
+
 /// Write each run of a patch's new blocks into `file` at its offset, over
 /// whatever old bytes lie there, calling `each` with its offset and length
-/// once it is written. Returns the bytes written. `label` names the file.
+/// once it is written. Returns the bytes written. `label` names the file, and
+/// `padding` zeros follow the patch's end (`write_padded`).
 fn write_new_blocks(
     file: &File,
     patch: &SmallPatch,
     sparse: bool,
+    padding: usize,
     label: &Path,
     mut each: impl FnMut(u64, usize) -> Result<()>,
 ) -> Result<u64> {
@@ -412,12 +423,14 @@ fn write_new_blocks(
             .data
             .get(taken..taken + len)
             .context("patch contents end early")?;
-        // Old bytes lie under these blocks: zeros must replace them.
-        if sparse {
-            crate::sparse::write_at(file, bytes, off, true)
+        let padding = if index == patch.reuse.len() {
+            padding
         } else {
-            file.write_all_at(bytes, off)
-        }
+            0
+        };
+        write_padded(bytes, off, padding, |bytes, off| {
+            write_over(file, bytes, off, sparse)
+        })
         .with_context(|| format!("write {} @{off}", label.display()))?;
         each(off, len)?;
         taken += len;
@@ -738,6 +751,28 @@ pub(crate) fn reproduces_basis(patch: &SmallPatch) -> bool {
         && patch.reuse.iter().all(Option::is_some)
 }
 
+/// Whether a patch carries the last bytes of its file.
+fn writes_end(patch: &SmallPatch) -> bool {
+    patch.reuse.last().is_some_and(Option::is_none)
+}
+
+/// Refuse a patch that reuses a last block shorter than a unit
+/// (`proto::MIN_HASH_BLOCK_BYTES`) unless the file it takes the block from,
+/// `len` bytes long, ends there too, as well as the one it was compared with,
+/// whose lease can make that the file the stage is seeded from (`seed_from`).
+/// Otherwise the block is part of a unit, and whether the patch gave its hash
+/// right, or the hash of the new file, would show what the file holds there. A
+/// comparison gives no hash for such a block.
+fn reuses_own_end(patch: &SmallPatch, len: u64) -> Result<()> {
+    anyhow::ensure!(
+        patch.reuse.last().is_none_or(Option::is_none)
+            || !ends_short(patch.len, patch.block)
+            || (len == patch.len && patch.basis.is_none_or(|basis| basis.len == len)),
+        "the destination changed after it was compared"
+    );
+    Ok(())
+}
+
 /// The file a patch's stage is seeded from, holding the blocks the patch
 /// reuses as they were compared, and the guard that vouches for them: the
 /// descriptor its comparison leased, while the lease holds and that file is
@@ -821,7 +856,16 @@ impl FsOps {
         expected: &[Option<ContentDigest>],
     ) -> Result<bool> {
         debug_assert_eq!(bytes.len().div_ceil(block as usize), expected.len());
-        if !self.observed_basis_read(file, off, bytes)? {
+        let len = bytes.len() as u64;
+        let held = if ends_short(len, block) {
+            let known = file.metadata()?;
+            let read = || self.observed_basis_read(file, off, bytes);
+            self.read_end(file, &known, off + len, read)?
+                .unwrap_or(false)
+        } else {
+            self.observed_basis_read(file, off, bytes)?
+        };
+        if !held {
             return Ok(false);
         }
         let _hash = self
@@ -1069,13 +1113,16 @@ impl FsOps {
             )?;
         }
         let algorithm = self.hash_policy.algorithm;
-        // Only blocks the file holds whole are hashed: every block up to the
-        // source's length, or those before the file ends. They are read, and
-        // then hashed, a chunk at a time.
-        let end = if fingerprint.len >= read.len {
+        // Only blocks both files hold whole are hashed, and the source's last
+        // one if the file ends there too or it is whole units
+        // (`proto::ends_short`). They are read, and then hashed, a chunk at a
+        // time.
+        let end = if fingerprint.len == read.len
+            || (fingerprint.len > read.len && !ends_short(read.len, block))
+        {
             read.len
         } else {
-            fingerprint.len / block * block
+            fingerprint.len.min(read.len) / block * block
         };
         let chunk = chunk_blocks(block) as u64 * block;
         let mut hashes = Vec::with_capacity(blocks);
@@ -1090,7 +1137,13 @@ impl FsOps {
                 if buffer.len() < len {
                     buffer.resize(len, 0);
                 }
-                if !self.observed_basis_read(&file, off, &mut buffer[..len])? {
+                let mut read = || self.observed_basis_read(&file, off, &mut buffer[..len]);
+                let held = if off + len as u64 == end && ends_short(end, block) {
+                    self.read_end(&file, &metadata, end, read)?.unwrap_or(false)
+                } else {
+                    read()?
+                };
+                if !held {
                     break 'blocks;
                 }
                 let _hash = self
@@ -1386,6 +1439,7 @@ impl FsOps {
         if let Some((reason, _)) = refused {
             return Ok(Updated::Refused(reason));
         }
+        reuses_own_end(patch, opened.len()).map_err(failed(false, false))?;
         let unchanged = patch.basis == Some(fingerprint(&opened))
             && match shown {
                 Shown::Unwritten(dev, ino) => (dev, ino) == (opened.dev(), opened.ino()),
@@ -1430,18 +1484,41 @@ impl FsOps {
         let writing = self
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
-        let written = write_new_blocks(file, patch, self.sparse, &target.label, |_off, _len| {
-            #[cfg(debug_assertions)]
-            record_test_event(
-                "SYQ_TEST_DESTINATION_WRITES",
-                format_args!("write {_off} {_len}"),
-            )?;
-            Ok(())
-        })?;
+        let length = self.guarded_length(file, None)?;
+        let mut declared = length.as_ref().map(|length| length.alone());
+        if let Some(declared) = &mut declared {
+            declared.declare(patch.len);
+        }
+        let mut padding = 0;
+        if self.whole_unit_writes {
+            if writes_end(patch) {
+                padding = end_padding(target, file, patch.len)?;
+            } else {
+                // The file may have grown since its blocks were checked.
+                reuses_own_end(patch, file.metadata()?.len())?;
+            }
+        }
+        let written = write_new_blocks(
+            file,
+            patch,
+            self.sparse,
+            padding,
+            &target.label,
+            |_off, _len| {
+                #[cfg(debug_assertions)]
+                record_test_event(
+                    "SYQ_TEST_DESTINATION_WRITES",
+                    format_args!("write {_off} {_len}"),
+                )?;
+                Ok(())
+            },
+        )?;
         writing.bytes(written);
         drop(writing);
         check_written_file(&target.root, Some(dev), file, &target.label)?;
-        let current = self.finish_update_length(target, file, file.metadata()?, patch.len)?;
+        let written_end = writes_end(patch).then_some(patch.len);
+        let current =
+            self.finish_update_length(target, file, file.metadata()?, patch.len, written_end)?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
         if patch.condition != TargetCondition::Any
             || target.root.link_counts_trusted_on(current.dev(), file)
@@ -1502,7 +1579,11 @@ impl FsOps {
         // without another check, so it carries no payload hash.
         // The file it replaces is open here, so its mode is known.
         let scanned = match &old {
-            Some(old) => ScannedDestination::File(old.metadata()?.mode() & 0o7777),
+            Some(old) => {
+                let metadata = old.metadata()?;
+                reuses_own_end(patch, metadata.len())?;
+                ScannedDestination::File(metadata.mode() & 0o7777)
+            }
             None => ScannedDestination::Unknown,
         };
         let put = |data: Vec<u8>| SmallPut {
@@ -1559,6 +1640,8 @@ impl FsOps {
         let file = &stage.file;
         let copied = self.seed_patch_stage(source, stage)?;
         if !copied {
+            let length = self.stage_length(stage)?;
+            let taking = || length.as_ref().map(|length| length.alone());
             file.set_len(0)?;
             self.preallocate_stage(stage, patch.len)?;
             #[cfg(target_os = "linux")]
@@ -1571,6 +1654,7 @@ impl FsOps {
                     let bytes = buf.len() as u64;
                     if bytes >= HASH_CHUNK_BYTES || end == patch.len {
                         let offset = end - bytes;
+                        let _taking = taking();
                         match unobserved {
                             None => observed_write(&self.operation, file, buf, offset, false),
                             Some(total) => write_data(file, buf, offset, false).inspect(|()| {
@@ -1587,6 +1671,7 @@ impl FsOps {
                 return Ok(());
             }
             let data = self.assemble(Some(&source.old), patch)?;
+            let _taking = taking();
             match unobserved {
                 None => observed_write(&self.operation, file, &data, 0, self.sparse),
                 Some(bytes) => write_data(file, &data, 0, self.sparse).inspect(|()| {
@@ -1609,7 +1694,7 @@ impl FsOps {
             self.operation
                 .span(crate::transfer_observations::Stage::DestinationWrite)
         });
-        let taken = write_new_blocks(file, patch, self.sparse, &stage.label, |_, _| Ok(()))?;
+        let taken = write_new_blocks(file, patch, self.sparse, 0, &stage.label, |_, _| Ok(()))?;
         match (&writing, unobserved) {
             (Some(writing), _) => writing.bytes(taken),
             (None, Some(bytes)) => {
@@ -1625,6 +1710,15 @@ impl FsOps {
             }
         }
         Ok(())
+    }
+
+    /// The length of a patch's stage. What writes old contents into it holds
+    /// the length alone: the stage has a name that other connections can find.
+    fn stage_length(
+        &self,
+        stage: &SmallStage,
+    ) -> io::Result<Option<Arc<crate::write_gate::Length>>> {
+        self.guarded_length(&stage.file, Some(&stage.created))
     }
 
     /// Seed a patch's stage from the file it replaces, cloned or copied in
@@ -1644,6 +1738,10 @@ impl FsOps {
     /// reused from its stage.
     fn seed_patch_stage(&self, source: &PatchSource<'_>, stage: &SmallStage) -> Result<bool> {
         let patch = source.patch;
+        if stage.cloned && self.whole_unit_writes {
+            // It is the whole old file, before any new block is written.
+            keep_reusable(&stage.file, patch.len, true)?;
+        }
         let unchanged =
             || -> Result<bool> { Ok(fingerprint(&source.old.metadata()?) == source.basis) };
         let lease = source.guard.as_ref().and_then(Guard::intact_lease);
@@ -1696,16 +1794,25 @@ impl FsOps {
         #[cfg(target_os = "linux")]
         {
             let patch = source.patch;
-            let reusable = patch
-                .len
-                .div_ceil(MIN_HASH_BLOCK_BYTES)
-                .saturating_mul(MIN_HASH_BLOCK_BYTES);
-            let len = source.basis.len.min(reusable);
+            // The blocks an ordinary patch reuses can end past the last whole
+            // unit. Nothing hashes its stage.
+            let len = if self.whole_unit_writes {
+                reusable_len(source.basis.len, patch.len, true)
+            } else {
+                let reusable = patch
+                    .len
+                    .div_ceil(MIN_HASH_BLOCK_BYTES)
+                    .saturating_mul(MIN_HASH_BLOCK_BYTES);
+                source.basis.len.min(reusable)
+            };
             let target = self.writeback_target(stage);
+            let length = self.stage_length(stage)?;
+            let taking = || length.as_ref().map(|length| length.alone());
             // Preserve a whole-file offload on NFS. The copy still accounts
             // for writes if it needs the client's buffered path instead.
             let selective = target.is_some_and(|t| t != writeback::Target::Nfs);
             if !check && !selective {
+                let _taking = taking();
                 return Ok(super::basis_copy::seed_stage(
                     &source.old,
                     &stage.file,
@@ -1732,7 +1839,11 @@ impl FsOps {
                     }
                 });
             }
-            if len > 0 && super::basis_copy::try_clone(&source.old, &stage.file, len) {
+            let cloned = len > 0 && {
+                let _taking = taking();
+                super::basis_copy::try_clone(&source.old, &stage.file, len)
+            };
+            if cloned {
                 return if check {
                     self.stage_holds_reused(stage, patch)
                 } else {
@@ -1771,8 +1882,11 @@ impl FsOps {
                 }
                 let start = first as u64 * patch.block;
                 let end = (last as u64 * patch.block).min(len);
-                if start < end && copy.data(start, end, probe).is_err() {
-                    return Ok(false);
+                if start < end {
+                    let _taking = taking();
+                    if copy.data(start, end, probe).is_err() {
+                        return Ok(false);
+                    }
                 }
                 if check {
                     if !self.holds_reused_between(&stage.file, patch, first..last)? {
@@ -2545,8 +2659,12 @@ impl FsOps {
             self.operation
                 .span(crate::transfer_observations::Stage::DestinationWrite)
         });
+        // Assembled contents can be the old file's in part.
+        let length = self.stage_length(stage)?;
+        let taking = length.as_ref().map(|length| length.alone());
         write_data(&stage.file, data, 0, self.sparse)
             .with_context(|| format!("write {}", stage.label.display()))?;
+        drop(taking);
         let bytes = data.len() as u64;
         if let Some(writing) = writing {
             writing.bytes(bytes);
@@ -3119,6 +3237,30 @@ mod tests {
             assert!(results[1].is_err(), "{case}: {:?}", results[1]);
             assert_eq!(fs::read(directory.join("raced")).unwrap(), raced, "{case}");
             assert_eq!(entries(directory), 2, "{case}");
+        }
+    }
+
+    /// The last block of a file that is shorter than the old one is compared if
+    /// it is whole units, even if it is not a whole block.
+    #[test]
+    fn a_last_block_of_whole_units_is_compared_inside_a_longer_file() {
+        let unit = MIN_HASH_BLOCK_BYTES;
+        let temporary = crate::test_support::tempdir().unwrap();
+        fs::write(temporary.path().join("file"), vec![7; 6 * unit as usize]).unwrap();
+        let mut ops = receiver(temporary.path());
+        for (len, hashed) in [
+            (3 * unit, 1),
+            (3 * unit + 1, 0),
+            (5 * unit, 2),
+            (6 * unit, 2),
+        ] {
+            let read = ExistingRead {
+                path: b"file".to_vec(),
+                len,
+                condition: TargetCondition::Any,
+            };
+            let found = ops.hash_existing_batch(4 * unit, &[read], 0);
+            assert_eq!(found[0].as_ref().unwrap().hashes.len(), hashed, "{len}");
         }
     }
 
@@ -4250,6 +4392,141 @@ mod tests {
         assert_eq!(fs::read(directory.join("file")).unwrap(), b"good");
         drop(stage);
         assert_eq!(entries(directory), 1);
+    }
+
+    /// A lost connection leaves the stage of its patch behind, also in a restricted
+    /// copy. The retry replaces it, whichever way it sends the file.
+    #[test]
+    fn a_retried_patch_of_a_restricted_copy_leaves_no_stage_behind() {
+        let block = MIN_HASH_BLOCK_BYTES;
+        let old: Vec<u8> = (0..32 * block).map(|i| (i % 241) as u8 | 1).collect();
+        let mut new = old.clone();
+        new[..4 * block as usize].fill(3);
+        for retry in ["stream", "batch", "whole"] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            fs::write(directory.join("file"), &old).unwrap();
+            for given_up in [true, false] {
+                let mut ops = receiver(directory);
+                ops.require_whole_unit_writes();
+                let algorithm = ops.hash_policy.algorithm;
+                let read = ExistingRead {
+                    path: b"file".to_vec(),
+                    len: new.len() as u64,
+                    condition: TargetCondition::Any,
+                };
+                let hashed = ops.hash_existing_batch(block, &[read], 0);
+                let patch = patch_from("file", &new, block, hashed[0].as_ref().unwrap(), algorithm);
+                if !given_up && retry != "stream" {
+                    let mut whole = put("file", &new);
+                    whole.copy_id = patch.copy_id;
+                    let failed = if retry == "batch" {
+                        let done = ops.patch_small_batch(&[patch]).unwrap();
+                        done.into_iter()
+                            .next()
+                            .unwrap()
+                            .err()
+                            .map(|failed| failed.error)
+                    } else {
+                        let done = ops.put_small_batch(&mut [whole]);
+                        done.into_iter().next().unwrap().err()
+                    };
+                    assert!(failed.is_none(), "{retry}: {failed:?}");
+                    continue;
+                }
+                let pieces = pieces(&patch, 2);
+                let mut begin = requested(patch);
+                let data_len = std::mem::take(&mut begin.data).len() as u64;
+                let begun = ops.handle(&Request::PatchBegin {
+                    patch: Box::new(begin),
+                    data_len,
+                    compared_in: 0,
+                });
+                assert!(matches!(begun, Response::Ok), "{begun:?}");
+                assert_eq!(sidecars(directory).len(), 1);
+                if given_up {
+                    ops.stop().set();
+                    continue;
+                }
+                let payload = ops.hash_policy.payload_algorithm();
+                for piece in pieces {
+                    let reply = ops.handle(&Request::PatchData {
+                        hash: payload.hash(&piece),
+                        data: piece.into(),
+                    });
+                    assert!(matches!(reply, Response::Ok), "{reply:?}");
+                }
+                let reply = ops.handle(&Request::PatchEnd { commit: true });
+                assert!(
+                    matches!(&reply, Response::PatchedBatch(outcome) if outcome[0].is_ok()),
+                    "{reply:?}"
+                );
+            }
+            assert!(fs::read(directory.join("file")).unwrap() == new, "{retry}");
+            assert!(sidecars(directory).is_empty(), "{retry}");
+        }
+    }
+
+    /// Two operations of a restricted copy never write the same stage, though both
+    /// find it empty. One could fill it with a block of the file it replaces,
+    /// beside the new bytes of the other, and the sender can ask for its hash. On a
+    /// network filesystem, also one mounted below the root, that would cost a
+    /// request for each, and they can.
+    #[test]
+    fn operations_of_a_restricted_copy_share_no_stage() {
+        let mounted = cfg!(all(debug_assertions, target_os = "linux"));
+        for (small_first, network) in [(false, false), (true, false), (false, true), (true, true)] {
+            if network && !mounted {
+                continue;
+            }
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = &temporary.path().canonicalize().unwrap().join("mount");
+            fs::create_dir(directory).unwrap();
+            if network {
+                std::env::set_var("SYQ_TEST_NETWORK_DIRECTORY", directory);
+            }
+            let [mut first, mut second] = [(); 2].map(|()| receiver(temporary.path()));
+            // The tests' own directory can be on one, or where none are shared.
+            let network = first.destination_on_network_file_system(&[b"mount/file"])
+                && first
+                    .destination_root
+                    .as_ref()
+                    .is_some_and(|root| root.link_counts_trusted());
+            first.require_whole_unit_writes();
+            second.require_whole_unit_writes();
+            let small = put("mount/file", b"new");
+            let prepare = Request::Prepare {
+                path: b"logical/mount/file".to_vec(),
+                size: 0,
+                inplace: false,
+                copy_id: small.copy_id,
+                mode: 0o600,
+                flags: 0,
+                acl: false,
+                scanned: ScannedDestination::Unknown,
+                attempt: 0,
+                create_if_missing: true,
+                group: None,
+                update: None,
+            };
+            let mut found = Vec::new();
+            let mut held = Vec::new();
+            for small_now in [small_first, !small_first] {
+                if small_now {
+                    let target = first.destination_mutation_target(b"mount/file").unwrap();
+                    held.push(first.create_small_stage(&small, target).unwrap());
+                } else {
+                    let prepared = second.handle(&prepare);
+                    assert!(matches!(prepared, Response::Prepared(_)), "{prepared:?}");
+                }
+                assert_eq!(entries(directory), 1);
+                let entry = fs::read_dir(directory).unwrap().next().unwrap().unwrap();
+                found.push(entry.metadata().unwrap().ino());
+            }
+            // Both are still open, so no inode number was used again.
+            assert_eq!(found[0] == found[1], network, "{small_first}");
+            std::env::remove_var("SYQ_TEST_NETWORK_DIRECTORY");
+        }
     }
 
     #[test]

@@ -4158,6 +4158,7 @@ impl Worker {
         // Over a slow one, a large block would take long.
         let smaller = self.src.replaceable().is_some() && !self.opts.tuning.sets_request_size();
         let block = block.min(if smaller { 512 << 10 } else { u64::MAX });
+        let block = self.opts.write_size(block);
         // Do not advance the scheduler's claimed position when opening the
         // stream. Other workers may still steal the unread suffix. At a split
         // we notify the source at the next consumer block boundary, then
@@ -4377,9 +4378,11 @@ impl Worker {
     }
 
     pub(super) fn transfer_block(&self) -> u64 {
-        self.opts
-            .tuning
-            .request_size(self.opts.block, self.bwlimit.as_deref())
+        self.opts.write_size(
+            self.opts
+                .tuning
+                .request_size(self.opts.block, self.bwlimit.as_deref()),
+        )
     }
 
     /// Pace `bytes` under `--bwlimit`, as `BandwidthLimit::wait` does, but

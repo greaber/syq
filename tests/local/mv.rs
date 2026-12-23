@@ -863,6 +863,230 @@ fn mv_does_not_mind_other_links_of_its_files() {
     }
 }
 
+/// Put another entry in the place of the one at `path` that looks the same: a
+/// file with its contents and time, a symlink with its target and time, or a
+/// directory that holds what the other one held.
+#[cfg(debug_assertions)]
+pub(super) fn renumber(path: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{symlink, MetadataExt as _};
+    let was = fs::symlink_metadata(path).unwrap();
+    let old = path.with_extension("old");
+    fs::rename(path, &old).unwrap();
+    if was.is_dir() {
+        fs::create_dir(path).unwrap();
+        for entry in fs::read_dir(&old).unwrap() {
+            let name = entry.unwrap().file_name();
+            fs::rename(old.join(&name), path.join(&name)).unwrap();
+        }
+        fs::remove_dir(&old).unwrap();
+        return;
+    }
+    if was.is_symlink() {
+        symlink(fs::read_link(&old).unwrap(), path).unwrap();
+    } else {
+        fs::copy(&old, path).unwrap();
+    }
+    let time = libc::timespec {
+        tv_sec: was.mtime(),
+        tv_nsec: was.mtime_nsec(),
+    };
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    let set = unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), [time; 2].as_ptr(), flags) };
+    assert_eq!(set, 0);
+    fs::remove_file(&old).unwrap();
+}
+
+/// A file on a memory card has no inode number of its own, and can get another
+/// one while nobody has it open. There, a move knows its files by their size and
+/// time as well.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_knows_files_that_got_other_inode_numbers() {
+    use std::os::unix::fs::symlink;
+    for (remote, card) in [(false, true), (true, true), (false, false)] {
+        let t = Tmp::new();
+        let home = t.s("remote-home");
+        let source = |path: &str| {
+            if remote {
+                t.path(&format!("remote-home/{path}"))
+            } else {
+                t.path(path)
+            }
+        };
+        let files = [
+            "tree/a",
+            "tree/sub/b",
+            "tree/changes",
+            "tree/there",
+            "named",
+        ];
+        for file in files {
+            write(&source(file), file.as_bytes());
+        }
+        for link in ["tree/link", "tree/other-link"] {
+            symlink("a", source(link)).unwrap();
+        }
+        symlink("tree/a", source("followed")).unwrap();
+        // This one is there already, on the same card.
+        write(&t.path("dest/tree/there"), b"tree/there");
+        // With this, even a local move copies everything.
+        let mut args = vec!["mv", "--widen-dirs=rsync"];
+        if remote {
+            args.extend(["--from", "fake", "-C", &home]);
+        }
+        let dest = t.s("dest");
+        args.extend(["--follow-src", "--srcs", "tree", "named", "followed"]);
+        args.extend(["--into", &dest]);
+        let mut command = if remote {
+            remote_verb(&t, &args)
+        } else {
+            verb(&t, &args)
+        };
+        if card {
+            command.env("SYQ_TEST_RENUMBERED_FILES", "1");
+        }
+        let removal = (t.path("removal-ready"), t.path("removal-continue"));
+        let mut child = command
+            .env("SYQ_TEST_HOLD_MOVE_REMOVAL", "removal")
+            .env("SYQ_TEST_MOVE_REMOVAL_READY_FILE", &removal.0)
+            .env("SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE", &removal.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &removal.0, "removal");
+        let known = ["named", "tree/a", "tree/sub/b"];
+        // What was at its destination before could be the file itself, and another
+        // symlink could lead anywhere, so these are known only by their numbers.
+        let unknown = ["tree/there", "tree/other-link"];
+        for name in known.iter().chain(&unknown).chain(&["tree/sub", "tree"]) {
+            renumber(&source(name));
+        }
+        // This one is another file, wherever it is. The one before it is only put
+        // aside, because ext4 can give a new file the number of one that is gone.
+        fs::rename(source("tree/changes"), t.path("aside")).unwrap();
+        write(&source("tree/changes"), b"something else");
+        release_confinement_barrier(&removal.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+
+        let stderr = stderr_of(&output);
+        let stays = |name: &str| fs::symlink_metadata(source(name)).is_ok();
+        for name in known.iter().chain(&["tree/sub"]) {
+            assert_eq!(stays(name), !card, "remote={remote}: {name}: {stderr}");
+        }
+        for name in unknown {
+            assert!(stays(name), "remote={remote}: {name}: {stderr}");
+        }
+        // These still have their numbers, but their directory needs to be known.
+        assert!(!stays("followed"), "{stderr}");
+        assert_eq!(stays("tree/link"), !card, "{stderr}");
+        assert_eq!(read(&source("tree/changes")), b"something else");
+        assert!(stderr.contains("tree/changes") == card, "{stderr}");
+        assert_eq!(read(&t.path("dest/tree/sub/b")), b"tree/sub/b");
+        assert_eq!(read(&t.path("dest/followed")), b"tree/a");
+    }
+}
+
+/// So can a directory, before the scan gets to it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_scan_enters_a_directory_that_got_another_inode_number() {
+    for card in [true, false] {
+        let t = Tmp::new();
+        write(&t.path("tree/later/file"), b"file");
+        let mut command = verb(&t, &["cp", "--src-dir", "tree", "--into", "dest"]);
+        if card {
+            command.env("SYQ_TEST_RENUMBERED_FILES", "1");
+        }
+        let scan = (t.path("scan-ready"), t.path("scan-continue"));
+        let mut child = command
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &scan.0)
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &scan.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &scan.0, "source scan of later");
+        renumber(&t.path("tree/later"));
+        release_confinement_barrier(&scan.1);
+        let output = child.wait_with_output().unwrap();
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.success(), card, "{stderr}");
+        assert_eq!(stderr.contains("changed identity"), !card, "{stderr}");
+        assert_eq!(t.path("dest/tree/later/file").exists(), card, "{stderr}");
+    }
+}
+
+/// Pruning must not enter another directory than the one it has listed, though:
+/// that can hold what nobody has asked it to delete.
+#[cfg(debug_assertions)]
+#[test]
+fn pruning_a_card_does_not_enter_a_directory_with_another_inode_number() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
+    write(&t.path("dst/extra/file"), b"extra");
+    let scan = (t.path("scan-ready"), t.path("scan-continue"));
+    let mut child = verb(&t, &["cp", "--prune", "--srcs-in", "src", "--into", "dst"])
+        .env("SYQ_TEST_RENUMBERED_FILES", "1")
+        .env("SYQ_TEST_HOLD_DESTINATION_SCAN_DIRECTORY", "extra")
+        .env("SYQ_TEST_DESTINATION_SCAN_DIRECTORY_READY_FILE", &scan.0)
+        .env("SYQ_TEST_DESTINATION_SCAN_DIRECTORY_CONTINUE_FILE", &scan.1)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &scan.0, "destination scan of extra");
+    fs::rename(t.path("dst/extra"), t.path("aside")).unwrap();
+    write(&t.path("dst/extra/another"), b"another");
+    release_confinement_barrier(&scan.1);
+    let output = child.wait_with_output().unwrap();
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(23), "{stderr}");
+    assert!(stderr.contains("changed identity"), "{stderr}");
+    assert_eq!(read(&t.path("dst/extra/another")), b"another", "{stderr}");
+}
+
+/// Of two sources, one is copied and the other then only renamed. That one can
+/// get another inode number during the copy as well.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_renames_a_file_that_got_another_inode_number_during_the_copy() {
+    for card in [true, false] {
+        let t = Tmp::new();
+        write(&t.path("merge/a"), b"a");
+        write(&t.path("file"), b"file");
+        fs::create_dir_all(t.path("dest/merge")).unwrap();
+        let mut command = verb(&t, &["mv", "merge", "file", "--into", "dest"]);
+        if card {
+            command.env("SYQ_TEST_RENUMBERED_FILES", "1");
+        }
+        let copied = (t.path("copied-ready"), t.path("copied-continue"));
+        let mut child = command
+            .env("SYQ_TEST_FINALIZATION_READY_FILE", &copied.0)
+            .env("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &copied.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &copied.0, "end of the copy");
+        renumber(&t.path("file"));
+        release_confinement_barrier(&copied.1);
+        let output = child.wait_with_output().unwrap();
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.success(), card, "{stderr}");
+        assert_eq!(read(&t.path("dest/merge/a")), b"a");
+        assert_eq!(t.path("dest/file").exists(), card);
+        assert_eq!(t.path("file").exists(), !card);
+        assert_eq!(t.path("merge").exists(), !card);
+        let refused = stderr.contains("it changed after the move was planned");
+        assert_eq!(refused, !card, "{stderr}");
+    }
+}
+
 /// A directory whose contents a source selects stays where it is. If another
 /// source selects the directory as well, that has to have found it.
 #[cfg(debug_assertions)]

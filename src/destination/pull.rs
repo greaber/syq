@@ -96,7 +96,7 @@ pub(crate) fn source_request(
                 .unwrap_or(crate::directive::DEFAULT_MAX_ENTRIES),
             max_total_bytes,
             max_file_bytes,
-            hash_block_bytes: args.block_size,
+            hash_block_bytes: crate::proto::whole_units(args.block_size),
             // The source authority counts its one control connection too.
             max_connections: u16::try_from(workers + 1)?,
             max_deletions: 0,

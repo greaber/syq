@@ -12573,6 +12573,176 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
     assert!(ops.destination_root.is_none());
 }
 
+/// The same for a stage that is resumed for a shorter file, whose blocks can end
+/// inside the unit where it is cut.
+#[test]
+fn seeded_hashes_match_a_stage_that_gets_shorter() {
+    for block in [100_000, MIN_HASH_BLOCK_BYTES] {
+        let tree = crate::test_support::tempdir().unwrap();
+        let path = tree.path().join("file");
+        let old: Vec<u8> = (0..2_300_000).map(|at| (at % 251 + 1) as u8).collect();
+        fs::write(&path, &old).unwrap();
+        let mut ops = destination_ops(tree.path());
+        for len in [old.len(), 2_200_000, 2_150_123] {
+            let reply = ops.handle(&Request::SeedBasis {
+                path: path_bytes(&path),
+                copy_id: [7; 16],
+                len: len as u64,
+                final_ranges: None,
+                block,
+                attempt: 0,
+                clone_final: false,
+            });
+            let Response::SeededBasis(basis) = reply else {
+                panic!("{reply:?}");
+            };
+            let held = fs::read(partial_path(&path, &[7; 16]).unwrap()).unwrap();
+            assert_eq!(held.len(), len);
+            assert!(basis.hashes.len() as u64 >= len as u64 / block - 1, "{len}");
+            for (at, (hash, held)) in basis
+                .hashes
+                .iter()
+                .zip(held.chunks(block as usize))
+                .enumerate()
+            {
+                let kept = ops.hash_policy.algorithm.hash(held);
+                assert_eq!(*hash, kept, "block {at} of {block} bytes, {len} in all");
+            }
+        }
+    }
+}
+
+/// Seeding a stage returns the hashes of what the stage holds, also when the
+/// file it is seeded from grows meanwhile: after its last block was read, or
+/// before.
+#[cfg(debug_assertions)]
+#[test]
+fn seeding_from_a_growing_file_hashes_what_the_stage_keeps() {
+    let unit = MIN_HASH_BLOCK_BYTES as usize;
+    for (len, hashed) in [(100, 1), (2 * unit + 100, 2)] {
+        let tree = crate::test_support::tempdir().unwrap();
+        let path = tree.path().join("file");
+        let old: Vec<u8> = (0..len).map(|at| (at % 251 + 1) as u8).collect();
+        fs::write(&path, &old).unwrap();
+        // Held after the first block was read and hashed.
+        let (ready, resume) = (tree.path().join("ready"), tree.path().join("resume"));
+        std::env::set_var("SYQ_TEST_REUSE_READY_FILE", &ready);
+        std::env::set_var("SYQ_TEST_REUSE_CONTINUE_FILE", &resume);
+        let mut ops = destination_ops(tree.path());
+        ops.require_whole_unit_writes();
+        let reply = std::thread::scope(|scope| {
+            let seeding = scope.spawn(|| {
+                ops.handle(&Request::SeedBasis {
+                    path: path_bytes(&path),
+                    copy_id: [7; 16],
+                    len: len as u64,
+                    final_ranges: None,
+                    block: MIN_HASH_BLOCK_BYTES,
+                    attempt: 0,
+                    clone_final: false,
+                })
+            });
+            while !ready.exists() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut growing = File::options().append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut growing, b"more").unwrap();
+            fs::write(&resume, b"").unwrap();
+            seeding.join().unwrap()
+        });
+        let Response::SeededBasis(basis) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(basis.hashes.len(), hashed);
+        let stage = fs::read_dir(tree.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains(PARTIAL_MARKER))
+            .unwrap();
+        let held = fs::read(stage).unwrap();
+        assert_eq!(held.len(), len);
+        for (hash, block) in basis.hashes.iter().zip(held.chunks(unit)) {
+            assert_eq!(*hash, ops.hash_policy.algorithm.hash(block), "{len}");
+        }
+    }
+}
+
+/// The same for an ordinary receiver, whose stage takes blocks from another
+/// copy's growing partial, or from a file that something appends to.
+#[cfg(debug_assertions)]
+#[test]
+fn seeded_hashes_match_the_stage_when_the_donor_grows() {
+    const UNIT: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
+    // (old length, new length, what another process appends meanwhile)
+    let mut wrong = Vec::new();
+    for (name, old_len, len, ranges) in [
+        ("grown partial", UNIT + 9, 4 * UNIT, None),
+        (
+            "same end, final",
+            3 * UNIT + 9,
+            3 * UNIT + 9,
+            Some(vec![(0u64, (3 * UNIT + 9) as u64)]),
+        ),
+    ] {
+        let dir = crate::test_support::tempdir().unwrap();
+        let new: Vec<u8> = (0..4 * UNIT).map(|at| (at % 251 + 1) as u8).collect();
+        let path = dir.path().join("file");
+        let donor = if ranges.is_none() {
+            dir.path().join(".file.syq-tmp.abcdefghijklmnop")
+        } else {
+            path.clone()
+        };
+        fs::write(&donor, &new[..old_len]).unwrap();
+        fs::set_permissions(&donor, fs::Permissions::from_mode(0o600)).unwrap();
+        let (ready, go) = (dir.path().join("ready"), dir.path().join("go"));
+        std::env::set_var("SYQ_TEST_REUSE_READY_FILE", &ready);
+        std::env::set_var("SYQ_TEST_REUSE_CONTINUE_FILE", &go);
+        let id = [3; 16];
+        let basis = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The first block has been read and hashed by now.
+                while !ready.exists() {
+                    std::thread::yield_now();
+                }
+                let mut file = File::options().append(true).open(&donor).unwrap();
+                std::io::Write::write_all(&mut file, &new[old_len..]).unwrap();
+                File::create(&go).unwrap();
+            });
+            let mut ops = destination_ops(dir.path());
+            ops.seed_basis(
+                PartialTarget {
+                    path: b"file",
+                    id: &id,
+                },
+                len as u64,
+                if ranges.is_some() {
+                    4 * UNIT as u64
+                } else {
+                    UNIT as u64
+                },
+                ranges.as_deref(),
+                0,
+            )
+            .unwrap()
+        });
+        let stage = fs::read(partial_path(&path, &id).unwrap()).unwrap();
+        let block = if ranges.is_some() { 4 * UNIT } else { UNIT };
+        let bad = stage
+            .chunks(block)
+            .zip(&basis.hashes)
+            .filter(|(held, hash)| content_digest(held) != **hash)
+            .count();
+        eprintln!(
+            "{name}: {} hashes, {bad} not what the stage holds",
+            basis.hashes.len()
+        );
+        if bad != 0 {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// Others wait for their end, and nobody needs what they find out. What
 /// finishes a file, or many small ones, does not end early.
 #[test]
