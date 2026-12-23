@@ -148,14 +148,10 @@ impl Engine {
     /// Have connections opened for the files of `plan` that will be sent at once. Those
     /// that need nothing according to the records will not.
     fn expect_uploads(&self, plan: &[Source]) {
-        // A copy that keeps what is there has mostly been made before.
-        if self.args.dry_run || self.args.ignore_existing {
-            return;
-        }
         // The connections must not take descriptors that the files need.
         let limit = self.object_limit();
         let room = tuning::small_object_capacity(0).unwrap_or(0);
-        if room < limit.unwrap_or(0) + ROOM_TO_SPARE {
+        if self.args.dry_run || room < limit.unwrap_or(0) + ROOM_TO_SPARE {
             return;
         }
         // The start of a long plan has enough of the files.

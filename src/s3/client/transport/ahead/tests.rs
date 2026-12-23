@@ -125,8 +125,11 @@ async fn connections_lead_to_where_the_last_request_went() {
         tokio::join!(first, service.answer(1, 3)).0.unwrap();
         assert_eq!(unused(&ahead), 2);
     }
-    // The client keeps the one that is of use.
+    // The client keeps the one that is of use. A request may still go there.
     Service::settle(&service.open, 1).await;
+    let late = get(&client, &service.url);
+    tokio::join!(late, service.answer(1, 3)).0.unwrap();
+    assert_eq!(unused(&ahead), 2);
     Service::settle(&other.open, 3).await;
     drop((client, ahead));
     Service::settle(&service.open, 0).await;
@@ -153,7 +156,7 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     let stalled = tokio::spawn(std::future::pending());
     for one in [failed, stalled] {
         let unused = &mut ahead.state.lock().unwrap().unused;
-        unused.push_back((Instant::now(), one));
+        unused.push_back((Instant::now(), Opening(one)));
     }
     let others = futures_util::future::join_all((0..4).map(|_| get(&client, &service.url)));
     let (others, ()) = tokio::join!(others, service.answer(4, 7));
@@ -204,18 +207,22 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
     assert!(*ready.0.lock().unwrap() <= CONNECTIONS + 1);
 }
 
-/// The connections that `ahead` opens to `uri` while requests go there. They never get
-/// ready.
-fn asked(ahead: &Arc<Ahead>, uri: &http::Uri) -> Arc<AtomicUsize> {
-    let opened = Arc::new(AtomicUsize::new(0));
-    let count = opened.clone();
-    ahead.asked(uri, || {
-        Box::new(move || {
-            count.fetch_add(1, Relaxed);
-            Box::pin(std::future::pending())
+/// Counts the connections that `ahead` opens and has not given up. They never get ready.
+fn counted(ahead: &Ahead) -> Arc<()> {
+    let count = Arc::new(());
+    let one = count.clone();
+    ahead.opens_with(move |_| {
+        let one = one.clone();
+        Box::pin(async move {
+            let _one = one;
+            std::future::pending().await
         })
     });
-    opened
+    count
+}
+/// How many there are.
+fn count(connections: &Arc<()>) -> usize {
+    Arc::strong_count(connections) - 2
 }
 
 /// Later connections may have waited for others that were opened at the same time.
@@ -226,19 +233,17 @@ async fn the_first_connection_tells_how_far_away_the_service_is() {
     let near = FAR - Duration::from_nanos(1);
     for (first, then, connections) in [(near, FAR, 0), (FAR, near, 5)] {
         let ahead = Arc::new(Ahead::default());
+        let open = counted(&ahead);
         ahead.expect(4);
-        let opened = asked(&ahead, &uri);
+        ahead.asked(&uri);
         assert!(ahead.take(&uri).is_none());
         ahead.connected(&elsewhere, FAR);
-        assert_eq!(opened.load(Relaxed), 0);
+        assert_eq!(count(&open), 0);
         ahead.connected(&uri, first);
         ahead.connected(&uri, then);
         ahead.expect(6);
-        asked(&ahead, &uri);
-        assert_eq!(
-            (opened.load(Relaxed), unused(&ahead)),
-            (connections, connections)
-        );
+        ahead.asked(&uri);
+        assert_eq!((count(&open), unused(&ahead)), (connections, connections));
     }
 }
 
@@ -259,10 +264,11 @@ async fn looking_up_a_name_does_not_count() {
     let (service, ahead) = (Service::start().await, ahead(ANY));
     let url = service.url.replace("127.0.0.1", "storage.example");
     let uri: http::Uri = url.parse().unwrap();
-    ahead.expect(1);
-    asked(&ahead, &uri);
-    let names = CoalescingDns::new(SharedDnsResolver::new(Slow));
-    let mut tcp = Tcp::new(names, &ahead);
+    ahead.asked(&uri);
+    let mut tcp = Tcp {
+        names: CoalescingDns::new(SharedDnsResolver::new(Slow)),
+        ahead: Arc::downgrade(&ahead),
+    };
     tower_service::Service::call(&mut tcp, uri).await.unwrap();
     assert!(ahead.state.lock().unwrap().round.unwrap() < TOOK);
 }
@@ -272,16 +278,16 @@ async fn looking_up_a_name_does_not_count() {
 async fn unused_connections_close_after_a_while() {
     let uri: http::Uri = "https://storage.example/".parse().unwrap();
     let ahead = Arc::new(Ahead::default());
+    let open = counted(&ahead);
     ahead.expect(4);
-    asked(&ahead, &uri);
+    ahead.asked(&uri);
     ahead.connected(&uri, FAR);
-    assert_eq!(unused(&ahead), 4);
     tokio::time::sleep(KEPT - Duration::from_millis(1)).await;
-    assert_eq!(unused(&ahead), 4);
+    assert_eq!((count(&open), unused(&ahead)), (4, 4));
     tokio::time::sleep(Duration::from_millis(2)).await;
-    assert_eq!(unused(&ahead), 0);
+    assert_eq!((count(&open), unused(&ahead)), (0, 0));
     // No others take their place.
-    asked(&ahead, &uri);
+    ahead.asked(&uri);
     assert_eq!(unused(&ahead), 0);
     assert!(ahead.take(&uri).is_none());
 }

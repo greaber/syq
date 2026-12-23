@@ -42,7 +42,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
 };
 use tokio::{net::TcpStream, time::Instant};
@@ -58,19 +58,27 @@ pub(in crate::s3) fn http_client(ahead: Arc<Ahead>) -> SharedHttpClient {
 
 fn with_trust(mut config: rustls::ClientConfig, ahead: Arc<Ahead>) -> SharedHttpClient {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let tcp = Tcp::new(CoalescingDns::default(), &ahead);
+    let tcp = Tcp {
+        names: CoalescingDns::default(),
+        ahead: Arc::downgrade(&ahead),
+    };
     let connector = HttpsConnector::from((tcp, config));
-    let connect = Connect { connector, ahead };
+    let opener = connector.clone();
+    ahead.opens_with(move |to| within_time(opener.clone().call(to)));
+    let connect = Connect {
+        connector,
+        ahead: ahead.clone(),
+    };
     let client = legacy::Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
-        .build(connect.clone());
-    SharedHttpClient::new(Transport { client, connect })
+        .build(connect);
+    SharedHttpClient::new(Transport { client, ahead })
 }
 
 #[derive(Clone, Debug)]
 struct Transport {
     client: legacy::Client<Connect, SdkBody>,
-    connect: Connect,
+    ahead: Arc<Ahead>,
 }
 impl HttpClient for Transport {
     fn http_connector(
@@ -93,11 +101,7 @@ impl HttpConnector for Transport {
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             capture.set_connection_retriever(move || metadata(&connection));
         }
-        let connector = &self.connect.connector;
-        self.connect.ahead.asked(request.uri(), || {
-            let (connector, uri) = (connector.clone(), request.uri().clone());
-            Box::new(move || within_time(connector.clone().call(uri.clone())))
-        });
+        self.ahead.asked(request.uri());
         let response = self.client.request(request);
         HttpConnectorFuture::new(async move {
             let response = response.await.map_err(classify)?;
@@ -192,7 +196,7 @@ impl Service<http::Uri> for Connect {
         let connect = async move {
             if let Some(ahead) = ahead {
                 // If it was lost, there is time left for another.
-                if let Ok(Ok(Ok(mut stream))) = tokio::time::timeout(kept, ahead).await {
+                if let Ok(Some(mut stream)) = tokio::time::timeout(kept, ahead).await {
                     if is_open(&mut stream) {
                         return Ok(stream);
                     }
@@ -216,42 +220,31 @@ fn is_open(stream: &mut Stream) -> bool {
 /// Connects without TLS, and tells how far away the service is.
 #[derive(Clone, Debug)]
 struct Tcp {
-    connector: TcpConnector<Names>,
-    looked_up: LookedUp,
+    names: CoalescingDns,
     ahead: Weak<Ahead>,
 }
-/// When the last name was looked up.
-type LookedUp = Arc<Mutex<Option<Instant>>>;
-impl Tcp {
-    fn new(names: CoalescingDns, ahead: &Arc<Ahead>) -> Self {
-        let looked_up = LookedUp::default();
-        let mut connector = TcpConnector::new_with_resolver(Names(names, looked_up.clone()));
-        connector.set_nodelay(true);
-        // The TLS connector handles both kinds of addresses.
-        connector.enforce_http(false);
-        Self {
-            connector,
-            looked_up,
-            ahead: Arc::downgrade(ahead),
-        }
-    }
-}
+/// When the name of the service was known.
+type LookedUp = Arc<OnceLock<Instant>>;
 impl Service<http::Uri> for Tcp {
     type Response = TokioIo<TcpStream>;
     type Error = BoxError;
     type Future = Connecting<TokioIo<TcpStream>>;
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        self.connector.poll_ready(cx).map_err(Into::into)
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        Poll::Ready(Ok(()))
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let began = Instant::now();
-        let connected = self.connector.call(uri.clone());
-        let (looked_up, ahead) = (self.looked_up.clone(), self.ahead.clone());
+        let (began, looked_up) = (Instant::now(), LookedUp::default());
+        let names = Names(self.names.clone(), looked_up.clone());
+        let mut connector = TcpConnector::new_with_resolver(names);
+        connector.set_nodelay(true);
+        // The TLS connector handles both kinds of addresses.
+        connector.enforce_http(false);
+        let (connected, ahead) = (connector.call(uri.clone()), self.ahead.clone());
         Box::pin(async move {
             let stream = connected.await?;
-            let looked_up = looked_up.lock().unwrap().unwrap_or(began);
             if let Some(ahead) = ahead.upgrade() {
-                ahead.connected(&uri, looked_up.max(began).elapsed());
+                let began = looked_up.get().copied().unwrap_or(began);
+                ahead.connected(&uri, began.elapsed());
             }
             Ok(stream)
         })
@@ -272,7 +265,7 @@ impl Service<Name> for Names {
         let (dns, looked_up) = (self.0.clone(), self.1.clone());
         Box::pin(async move {
             let found = dns.resolve_dns(name.as_str()).await?;
-            *looked_up.lock().unwrap() = Some(Instant::now());
+            let _ = looked_up.set(Instant::now());
             // The connector sets the port.
             let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));
             Ok(addresses.collect::<Vec<_>>().into_iter())

@@ -5999,8 +5999,6 @@ mod tests {
             ("--resource-limits=s3-objects=40", 40),
             // These start with fewer requests.
             ("--s3-endpoint=https://t3.storage.dev", 64),
-            // Most files may be there already, and need no request then.
-            ("--if-exists=keep", 0),
         ] {
             assert_eq!(expected(extra).await.0, connections, "{extra}");
         }
