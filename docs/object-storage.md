@@ -52,6 +52,9 @@ Pass customer-provided encryption key headers
 need them too. See [S3 copies](tuning.md#s3-copies) for concurrency and part
 sizes.
 
+Syq sends all requests over HTTP/1.1, so a service that accepts only HTTP/2
+doesn't work.
+
 ## Other storage services
 
 Name any S3-compatible service with a prefix of your choosing, such as
@@ -289,6 +292,23 @@ with one HEAD request for the bucket itself.
   change to succeed. Changing an existing object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
+- **Unchanged files:** Syq remembers the objects a copy uploaded, downloaded
+  or checked. When you repeat the copy on the same machine, it finds
+  unchanged files from the bucket listing, without a request for each. It
+  still checks a file that changed, an object the listing shows was replaced,
+  and any it doesn't remember. With `--copy-metadata`, the first repeat after
+  an upload checks every object once.
+
+  A repeated copy therefore doesn't notice an object that someone else
+  replaces after syq has listed it, or that the listing doesn't show as
+  replaced yet; the next copy does. If someone else stores the same contents
+  with other metadata within seconds of syq's own upload, later copies can
+  miss that too. A repeated copy doesn't report an unchanged object that you
+  may no longer read. `--compare hash`, `--integrity-checking`, `--copy-if`,
+  `--only-existing`, any `--if-exists` other than `update`, `syq mv`,
+  `--auth-from` and copies between buckets don't use what syq remembers. To
+  make one copy check every object, delete `~/.cache/syq/s3-seen/`, which
+  holds 64 bytes per object.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.
