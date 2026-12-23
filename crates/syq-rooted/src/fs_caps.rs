@@ -255,6 +255,12 @@ pub struct TypeFacts {
     pub direct_io_tested: bool,
     /// Replacing files is bounded per filesystem (`Root::replacement_turn`).
     pub bounds_replacement: bool,
+    /// New files are staged beside their names on this network filesystem,
+    /// never in a directory of their own to be linked from there
+    /// (`Root::stages_apart`). CephFS keeps an inode with its first name,
+    /// so its server moves each one later when that name goes, and how SMB
+    /// servers link a file that is still open was not tested.
+    pub stages_beside: bool,
     /// Closing a descriptor reports no write error here, so a written file
     /// need not be checked by closing a duplicate of its descriptor
     /// (`Root::close_reports_writes_on`). `close` returns only what the
@@ -286,6 +292,7 @@ pub const UNKNOWN_TYPE: TypeFacts = TypeFacts {
     measured_local_source: false,
     direct_io_tested: false,
     bounds_replacement: true,
+    stages_beside: false,
     quiet_close: false,
 };
 
@@ -323,6 +330,7 @@ const NETWORK_WITHOUT_RENAME_FLAGS: TypeFacts = TypeFacts {
 #[cfg(target_os = "linux")]
 const SMB_TYPE: TypeFacts = TypeFacts {
     network: true,
+    stages_beside: true,
     owners: Owners::Fixed,
     renames: Renames::RefuseUnsupported {
         atomic_no_replace: false,
@@ -480,6 +488,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
     TypeFacts {
         magic: CEPH_SUPER_MAGIC,
         kind: "ceph",
+        stages_beside: true,
         links: Links::TrustedWithout(b"ino32"),
         ..NETWORK_WITHOUT_RENAME_FLAGS
     },
@@ -496,6 +505,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
     TypeFacts {
         magic: libc::SMB_SUPER_MAGIC as u32,
         network: true,
+        stages_beside: true,
         owners: Owners::Fixed,
         ..UNKNOWN_TYPE
     },
@@ -1436,6 +1446,16 @@ mod tests {
             .map(|facts| facts.kind)
             .collect();
         assert_eq!(trusted, ["ext", "xfs", "btrfs", "tmpfs", "zfs"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_files_are_staged_apart_only_on_nfs_and_fuse() {
+        let apart = |facts: &&TypeFacts| facts.network && !facts.stages_beside;
+        let types: Vec<_> = (KNOWN_TYPES.iter().filter(apart))
+            .map(|facts| facts.magic)
+            .collect();
+        assert_eq!(types, [NFS_SUPER_MAGIC, FUSE_SUPER_MAGIC]);
     }
 
     #[cfg(target_os = "linux")]

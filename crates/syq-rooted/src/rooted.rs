@@ -307,6 +307,23 @@ pub struct MutationTurn {
     _turn: directory_gate::Turn,
 }
 
+/// Scheduling only, like a turn: a run of changes to one directory
+/// (`Root::visit_directory`).
+pub struct DirectoryVisit {
+    #[cfg(any(target_os = "linux", test))]
+    visit: directory_gate::Visit,
+}
+
+impl DirectoryVisit {
+    /// How many other visits to the directory there are in this process now.
+    pub fn others(&self) -> usize {
+        #[cfg(any(target_os = "linux", test))]
+        return self.visit.others();
+        #[cfg(not(any(target_os = "linux", test)))]
+        0
+    }
+}
+
 /// Scheduling only, like a turn: admission to replacing files on the root's
 /// filesystem.
 pub struct ReplacementTurn {
@@ -870,6 +887,13 @@ impl Root {
         publication::CHECKED_RENAMES.replace(0)
     }
 
+    /// Stand in for a filesystem whose links fail with `error`, on this
+    /// thread.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fail_links_for_test(error: Option<i32>) {
+        publication::LINK_ERROR.set(error);
+    }
+
     /// Stand in for a filesystem with `profile`.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn assume_profile_for_test(&self, profile: crate::fs_caps::Profile) {
@@ -1022,6 +1046,41 @@ impl Root {
             #[cfg(any(target_os = "linux", test))]
             _turn: directory_gate::turn(self.identity, _parents, self.on_network_file_system()),
         })
+    }
+
+    /// A turn for changes to a directory that only this caller knows, which
+    /// waits for nobody and keeps nobody waiting.
+    pub fn turn_alone(&self) -> MutationTurn {
+        MutationTurn {
+            #[cfg(any(target_os = "linux", test))]
+            _turn: directory_gate::turn_alone(),
+        }
+    }
+
+    /// Begin a run of changes to the directory that holds `path`, which goes
+    /// on until the visit is dropped. It waits for nobody: its changes take
+    /// turns (`mutation_turn`).
+    pub fn visit_directory(&self, path: &RelativePath) -> Result<DirectoryVisit> {
+        let (_parents, _) = path.leaf()?;
+        Ok(DirectoryVisit {
+            #[cfg(any(target_os = "linux", test))]
+            visit: directory_gate::visit(self.identity, _parents),
+        })
+    }
+
+    /// Whether a new file beneath this root can be staged in a directory of
+    /// its own and linked from there, to spare its directory a change that
+    /// waits a round trip: on network filesystems that have hard links, but
+    /// for those with `TypeFacts::stages_beside`.
+    pub fn stages_apart(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.on_network_file_system()
+            && !self.type_facts().stages_beside
+            && self
+                .profile_on(self.identity.dev, &self.directory)
+                .hard_links;
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// Limit batches only on the root's own APFS volume. Check a nested
@@ -3299,6 +3358,57 @@ impl Root {
         }))
     }
 
+    /// Give the file `staged` the new name `target` in `directory` by a hard
+    /// link from its descriptor, which links exactly that file and replaces
+    /// nothing. This is `publish_new_staged` without a look at anything else,
+    /// for a caller that holds the directory's turn. It says no more than that
+    /// it failed: what to do then, `publish_new_staged` finds out. `source`
+    /// is the staged name, which is left.
+    #[cfg(target_os = "linux")]
+    pub fn link_staged(
+        &self,
+        directory: &SiblingDirectory<'_>,
+        source: &RelativePath,
+        target: &RelativePath,
+        staged: &File,
+    ) -> Option<StagedLink> {
+        let (parent, leaf) = target.leaf().ok()?;
+        if !std::ptr::eq(self, directory.root) || parent != directory.path {
+            return None;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if publication::LINK_ERROR.get().is_some() {
+            return None;
+        }
+        let descriptor = CString::new(crate::sys::proc_fd_path(staged)).ok()?;
+        let leaf = component_cstring(leaf);
+        // SAFETY: both paths are NUL-terminated strings that outlive the call.
+        let linked = retry_zero(|| unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                descriptor.as_ptr(),
+                directory.directory.as_raw_fd(),
+                leaf.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        });
+        linked.is_ok().then(|| StagedLink {
+            source: source.clone(),
+        })
+    }
+
+    /// Only on Linux are files staged in other directories (`stages_apart`).
+    #[cfg(not(target_os = "linux"))]
+    pub fn link_staged(
+        &self,
+        _: &SiblingDirectory<'_>,
+        _: &RelativePath,
+        _: &RelativePath,
+        _: &File,
+    ) -> Option<StagedLink> {
+        None
+    }
+
     /// Remove the staged name a publication by hard link left
     /// (`publish_new_staged`). The name is this receiver's own, made for
     /// the stage alone, so whatever is there goes without another look:
@@ -3767,7 +3877,6 @@ impl Root {
 
     /// Remove one empty directory. Recursive deletion is intentionally not part
     /// of this foundation.
-    #[cfg(any(test, feature = "test-hooks"))]
     pub fn remove_directory(&self, path: &RelativePath) -> Result<()> {
         self.unlink_with_flags(path, libc::AT_REMOVEDIR, "remove directory")
     }
@@ -3957,6 +4066,11 @@ impl ResolvedParent<'_> {
     /// `metadata`. Directories are refused by the kernel.
     pub fn unlink(&self) -> io::Result<()> {
         retry_zero(|| unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.leaf.as_ptr(), 0) })
+    }
+
+    /// The same for an empty directory.
+    pub fn remove_directory(&self) -> io::Result<()> {
+        unlink_at(self.directory.as_raw_fd(), &self.leaf, libc::AT_REMOVEDIR)
     }
 }
 

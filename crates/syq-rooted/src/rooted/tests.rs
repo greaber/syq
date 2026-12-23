@@ -4079,3 +4079,50 @@ fn any_number_of_threads_replace_files_on_a_network_filesystem() {
     let turns: Vec<_> = (0..64).map(|_| root.replacement_turn()).collect();
     assert_eq!(turns.len(), 64);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_staged_file_is_linked_from_its_descriptor_and_replaces_nothing() {
+    let tree = crate::test_support::tempdir().unwrap();
+    for directory in ["to", "to/own", "elsewhere"] {
+        fs::create_dir(tree.path().join(directory)).unwrap();
+    }
+    let root = Root::open(tree.path()).unwrap();
+    let staged_name = relative(b"to/own/staged");
+    fs::write(tree.path().join("to/own/staged"), b"new").unwrap();
+    let staged = File::open(tree.path().join("to/own/staged")).unwrap();
+    let first = relative(b"to/first");
+    let siblings = root.sibling_directory(&first).unwrap();
+    let link =
+        |target: &[u8]| root.link_staged(&siblings, &staged_name, &relative(target), &staged);
+    // Something else took the staged name.
+    fs::rename(tree.path().join("to/own/staged"), tree.path().join("kept")).unwrap();
+    fs::write(tree.path().join("to/own/staged"), b"other").unwrap();
+    let linked = link(b"to/first").unwrap();
+    assert_eq!(fs::read(tree.path().join("to/first")).unwrap(), b"new");
+    // A name that exists stays, and only names in that directory are made.
+    fs::write(tree.path().join("to/taken"), b"taken").unwrap();
+    assert!(link(b"to/taken").is_none());
+    assert_eq!(fs::read(tree.path().join("to/taken")).unwrap(), b"taken");
+    assert!(link(b"elsewhere/second").is_none());
+    assert!(sorted_names(&tree.path().join("elsewhere")).is_empty());
+    root.remove_staged_link(linked).unwrap();
+    assert!(sorted_names(&tree.path().join("to/own")).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn files_are_staged_apart_only_where_hard_links_are_known_to_work() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let root = Root::open(tree.path()).unwrap();
+    // Unless `SYQ_TEST_NETWORK_FILESYSTEM` is set.
+    assert_eq!(root.stages_apart(), root.on_network_file_system());
+    let root = Root::open(tree.path()).unwrap();
+    root.assume_network_file_system_for_test();
+    assert!(root.stages_apart());
+    root.assume_profile_for_test(crate::fs_caps::Profile {
+        hard_links: false,
+        ..crate::fs_caps::Profile::LOCAL
+    });
+    assert!(!root.stages_apart());
+}
