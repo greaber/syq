@@ -2098,10 +2098,12 @@ fn attempt_small_copy(
             Ok(Some(payloads))
         };
     // Contents this small go out with the offer. A source that cannot be read
-    // now is offered alone, since the receiver may not need it. A restricted
-    // receiver and a bandwidth cap both settle first what is to be sent, and
-    // `--stats` observes the two ends in between.
+    // now is offered alone, since the receiver may not need it. `--copy-if`
+    // can still exclude a file at the receiver, and what it excludes is not
+    // to be sent. A restricted receiver and a bandwidth cap both settle first
+    // what is to be sent, and `--stats` observes the two ends in between.
     if total <= OFFERED_CONTENT_BYTES
+        && args.selection.copy_if.is_none()
         && pacing.is_none()
         && native_actor.is_none()
         && args.receiver.restricted_grant.is_none()
@@ -2114,6 +2116,11 @@ fn attempt_small_copy(
                 Ok(payloads.map(|payloads| (reader, payloads)))
             });
         if let Ok(Some((reader, payloads))) = read {
+            #[cfg(debug_assertions)]
+            crate::fsops::record_test_event(
+                "SYQ_TEST_OFFERED_CONTENTS",
+                format_args!("{}", payloads.len()),
+            )?;
             request.payloads = payloads;
             source_reader = Some(reader);
             drop(planning.take());

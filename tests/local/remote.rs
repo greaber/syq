@@ -195,6 +195,37 @@ fn named_file_pulls_validate_held_leaves_before_creating_the_destination() {
     assert!(!t.path("dst").exists());
 }
 
+/// With a single source nothing holds back the destination directory, but what
+/// took the source's name is not copied into it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_named_file_pull_refuses_its_only_source_once_replaced() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"original");
+    let ready = t.path("registered");
+    let release = t.path("continue");
+    let mut child = named_file_pull(&t)
+        .arg(t.path("src/file"))
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "remote source registration");
+    fs::rename(t.path("src/file"), t.path("src/saved")).unwrap();
+    write(&t.path("src/file"), b"substitute");
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("registered source leaf changed identity"),
+        "{out:?}"
+    );
+    assert!(!t.path("dst/file").exists());
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn pull_scans_queue_only_independent_selected_roots() {
@@ -6589,6 +6620,55 @@ fn named_file_push(t: &Tmp, names: &[String]) -> Command {
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
     command
+}
+
+/// Contents that fit with the offer save the round trip that asks which
+/// files are needed. What `--copy-if` excludes at the receiver is never sent.
+#[cfg(debug_assertions)]
+#[test]
+fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
+    for (size, condition, with_offer, copied) in [
+        (6 << 10, None, true, true),
+        ((6 << 10) + 1, None, false, true),
+        (10, Some("not dst.exists"), false, true),
+        (10, Some("dst.exists"), false, false),
+    ] {
+        let t = Tmp::new();
+        let names = ["a", "b"].map(String::from);
+        for (seed, name) in names.iter().enumerate() {
+            write(&t.path(&format!("src/{name}")), &prng(size, seed as u64));
+        }
+        fs::create_dir(t.path("dst")).unwrap();
+        let mut command = named_file_push(&t, &names);
+        if let Some(condition) = condition {
+            command.args(["--copy-if", condition]);
+        }
+        let offered = t.path("offered");
+        let out = command
+            .env("SYQ_TEST_OFFERED_CONTENTS", &offered)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(
+            fs::read_to_string(&offered).unwrap_or_default(),
+            if with_offer { "2\n" } else { "" },
+            "{size} {condition:?}"
+        );
+        let report = String::from_utf8_lossy(&out.stdout);
+        let count = if copied { 2 } else { 0 };
+        assert!(
+            report.contains(&format!("transferred {count} files")),
+            "{report}"
+        );
+        for (seed, name) in names.iter().enumerate() {
+            let file = t.path(&format!("dst/{name}"));
+            if copied {
+                assert_eq!(read(&file), prng(size, seed as u64));
+            } else {
+                assert!(!file.exists());
+            }
+        }
+    }
 }
 
 #[cfg(debug_assertions)]
