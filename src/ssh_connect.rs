@@ -78,11 +78,12 @@ const ROUTE: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 pub(crate) struct Connections {
     known: Mutex<Known>,
-    as_patient_as_ssh: bool,
 }
 
 #[derive(Debug, Default)]
 struct Known {
+    /// Only ssh finds out about dead connections, as in a session of the user's.
+    as_patient_as_ssh: bool,
     /// ssh had to connect for one login, so it does for the ones after it.
     left_to_ssh: bool,
     /// By the arguments of a login, whether ssh `waits_for_good`. The first
@@ -110,9 +111,12 @@ struct Direct {
 impl Connections {
     /// For a session of the user's, which goes on for as long as with ssh.
     pub(crate) fn as_patient_as_ssh() -> Self {
-        Self {
+        let known = Known {
             as_patient_as_ssh: true,
-            ..Self::default()
+            ..Known::default()
+        };
+        Self {
+            known: Mutex::new(known),
         }
     }
 
@@ -157,10 +161,10 @@ impl Connections {
             let Some((mut route, socket)) = prepared else {
                 let deadline = Instant::now() + CONFIGURATION;
                 let waits = self.known().waits_for_good(login, deadline, cancelled);
-                let options = [options, &self.signs_of_life(waits)].concat();
+                let options = [options, &signs_of_life(waits)].concat();
                 return Some((with_options(login, &options), None));
             };
-            route.as_patient_as_ssh = self.as_patient_as_ssh;
+            route.as_patient_as_ssh = self.known().as_patient_as_ssh;
             let command = with_connection_from(&socket, &program, options, login)?;
             let listener =
                 crate::process::with_inheritance_guard(|| UnixListener::bind(&socket)).ok()?;
@@ -215,38 +219,35 @@ impl Connections {
     ) -> Option<(Command, Option<Offer>)> {
         let deadline = Instant::now() + CONFIGURATION;
         let waits = self.known().waits_for_good(login, deadline, cancelled);
-        self.asking(waits, login)
+        asking(waits, login)
     }
 
     /// The same for a `session` that joins a login. If the server refuses it, ssh
     /// makes a connection of its own.
     pub(crate) fn joining(&self, session: &Command) -> Option<(Command, Option<Offer>)> {
         let login = self.known().asked.first().map(|(_, waits)| *waits);
-        self.asking(login == Some(true) && !choose(session.get_args()), session)
-    }
-
-    fn asking(&self, waits: bool, login: &Command) -> Option<(Command, Option<Offer>)> {
-        let options = self.signs_of_life(waits);
-        (!options.is_empty()).then(|| (with_options(login, &options), None))
-    }
-
-    /// Have an ssh that would `wait` for good do over its own connection what the
-    /// system does over those that syq makes (`conn::ask_for_signs_of_life`).
-    fn signs_of_life(&self, wait: bool) -> Vec<String> {
-        if self.as_patient_as_ssh || !wait {
-            return Vec::new();
-        }
-        let options = [
-            format!("ServerAliveInterval={}", crate::conn::ASKS_EVERY.as_secs()),
-            format!("ServerAliveCountMax={}", crate::conn::ASKS),
-        ];
-        let options = options.into_iter();
-        options.flat_map(|option| ["-o".into(), option]).collect()
+        asking(login == Some(true) && !choose(session.get_args()), session)
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(|error| error.into_inner())
     }
+}
+
+/// `login` with `signs_of_life`, if it `waits` for good without them.
+fn asking(waits: bool, login: &Command) -> Option<(Command, Option<Offer>)> {
+    waits.then(|| (with_options(login, &signs_of_life(true)), None))
+}
+
+/// Have an ssh that would `wait` for good do over its own connection what the
+/// system does over those that syq makes (`conn::ask_for_signs_of_life`).
+fn signs_of_life(wait: bool) -> Vec<String> {
+    let options = [
+        format!("ServerAliveInterval={}", crate::conn::ASKS_EVERY.as_secs()),
+        format!("ServerAliveCountMax={}", crate::conn::ASKS),
+    ];
+    let options = options.into_iter().filter(|_| wait);
+    options.flat_map(|option| ["-o".into(), option]).collect()
 }
 
 /// A connection for one ssh, made when that asks for it. Only this user's
@@ -531,9 +532,10 @@ impl Known {
     }
 
     /// Note whether ssh `waits` for good for a login with these `arguments`, unless
-    /// they `choose`.
+    /// that is as it should be or they `choose`.
     fn note(&mut self, arguments: &[OsString], waits: impl FnOnce() -> bool) -> bool {
-        let waits = !choose(arguments.iter().map(|argument| &**argument)) && waits();
+        let chosen = choose(arguments.iter().map(|argument| &**argument));
+        let waits = !self.as_patient_as_ssh && !chosen && waits();
         match self.asked.iter_mut().find(|(same, _)| same == arguments) {
             Some((_, known)) => *known = waits,
             None => self.asked.push((arguments.to_vec(), waits)),

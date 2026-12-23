@@ -2950,6 +2950,17 @@ fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
         assert_eq!(options(&depends(condition, chosen), None), None);
     }
     assert!(!ran.exists());
+    // A session of the user's asks nothing of the server. So ssh is only asked
+    // how to connect, for one with a connection from syq and for one without.
+    let ssh = &endpoint(&depends("", "true"), None).rsh[0];
+    std::fs::remove_file(temporary.path().join("lookups")).unwrap();
+    let patient = crate::ssh_connect::Connections::as_patient_as_ssh();
+    let mut login = Command::new(ssh);
+    login.args(["--", "example"]);
+    assert!(patient.offer(&login, &[], None, &|| false).is_none());
+    assert!(patient.by_itself(&login, &|| false).is_none());
+    let lookups = std::fs::read_to_string(temporary.path().join("lookups")).unwrap();
+    assert_eq!(lookups.lines().count(), 2);
     // As with `Match command`, each login has settings of its own.
     let differs = format!("case \"$*\" in *chosen) {chosen} ;; esac\n{unset}");
     let spec = endpoint(&differs, None);
