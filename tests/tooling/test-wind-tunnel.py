@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -991,7 +992,11 @@ exec '{shutil.which("setpriv")}' "$@"
                         run.kill()
                 go_on.touch()
                 machine_pid = pid.read_text(encoding="ascii").strip()
-                until(lambda: ended(machine_pid))
+                try:
+                    until(lambda: ended(machine_pid))
+                finally:
+                    if not ended(machine_pid):
+                        os.kill(int(machine_pid), signal.SIGKILL)
 
 
 class Builds(unittest.TestCase):
