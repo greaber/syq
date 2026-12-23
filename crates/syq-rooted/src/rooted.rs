@@ -1618,6 +1618,19 @@ impl Root {
             .with_context(|| format!("create confined directory {}", path.label()))
     }
 
+    /// `create_directory` and its missing parents, and open that very
+    /// directory.
+    pub fn create_open_directory(&self, path: &RelativePath, mode: u32) -> Result<File> {
+        let parent = self.resolve_parent_creating(path, mode)?;
+        let create = || -> Result<File> {
+            parent.create_directory(mode)?;
+            let directory = open_directory_at(parent.directory(), parent.leaf.as_bytes())?;
+            check_created_directory(parent.directory(), &directory)?;
+            Ok(directory)
+        };
+        create().with_context(|| format!("create confined directory {}", path.label()))
+    }
+
     /// Create any missing parents of `path`, walking only through real
     /// directories retained beneath this root. Concurrent creators are
     /// accepted only when the resulting component opens as a directory.
@@ -1680,6 +1693,7 @@ impl Root {
             }
             let mode = mode_for(&parents[..end]);
             let component = component_cstring(component);
+            let mut created = false;
             loop {
                 let result = unsafe {
                     libc::mkdirat(
@@ -1689,6 +1703,7 @@ impl Root {
                     )
                 };
                 if result == 0 {
+                    created = true;
                     break;
                 }
                 let error = io::Error::last_os_error();
@@ -1701,8 +1716,13 @@ impl Root {
                 }
                 break;
             }
-            directory = open_directory_at(&directory, component.as_bytes())
+            let child = open_directory_at(&directory, component.as_bytes())
                 .with_context(|| format!("open created confined parent for {}", path.label()))?;
+            if created {
+                check_created_directory(&directory, &child)
+                    .with_context(|| format!("create confined parent for {}", path.label()))?;
+            }
+            directory = child;
         }
         Ok(ResolvedParent {
             directory: DirectoryHandle::Owned(directory),
@@ -4500,6 +4520,34 @@ pub fn created_owner(directory: &File, dev: u64) -> Option<u32> {
     }
     let (probed, uid) = probe_created_owner(directory).ok()?;
     (probed == dev).then_some(uid)
+}
+
+/// Check that `directory`, just opened by its name in `parent`, is the one
+/// this process created there. Creating a directory does not open it, so
+/// another account that can rename entries in `parent` can put a directory of
+/// its own in its place in between. That one shows its owner, wherever the
+/// filesystem shows any.
+pub fn check_created_directory(parent: &File, directory: &File) -> Result<()> {
+    let shown = directory
+        .metadata()
+        .context("inspect the new directory")?
+        .uid();
+    let dev = parent
+        .metadata()
+        .context("inspect the parent of the new directory")?
+        .dev();
+    // Where nothing says otherwise, this account's directory is ours. That
+    // saves creating a file to learn the owner on most network filesystems.
+    let expected = match known_created_owner(dev) {
+        None if shown == own_uid() => return Ok(()),
+        _ => created_owner(parent, dev),
+    };
+    if let Some(expected) = expected.filter(|expected| *expected != shown) {
+        bail!(
+            "another directory took the place of the new one (it belongs to user ID {shown}, not {expected})"
+        );
+    }
+    Ok(())
 }
 
 /// Create a file in `directory` to learn the owner files this process

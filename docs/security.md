@@ -38,6 +38,9 @@ In particular:
 - **A directory becomes a symlink during copying.** Syq either continues
   through the directory it already opened or refuses to traverse the link. It
   does not write into the link's target.
+- **A new directory is swapped.** When syq creates the directory that a copy
+  goes into, it checks that the one it then opens belongs to it. If another
+  account's directory took its place in between, the copy stops.
 - **An entry changes during removal.** If a file selected for removal becomes
   a symlink, removing it leaves the link's target alone. If it becomes a
   directory, syq does not delete that directory's contents.

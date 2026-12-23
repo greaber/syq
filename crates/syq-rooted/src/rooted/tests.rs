@@ -3597,6 +3597,34 @@ fn the_owner_new_files_show_is_learned_and_never_assumed() {
     fs::set_permissions(&read_only, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// A new directory is taken for this process's own if it shows the owner that
+/// its files show, whichever that is.
+#[test]
+fn a_created_directory_shows_the_owner_that_new_files_show() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let parent = File::open(directory.path()).unwrap();
+    let root = Root::from_directory(File::open(directory.path()).unwrap()).unwrap();
+    let path = |name: &[u8]| RelativePath::new(name).unwrap();
+    let new = root.create_open_directory(&path(b"a/b"), 0o755).unwrap();
+    check_created_directory(&parent, &new).unwrap();
+    assert!(root.create_open_directory(&path(b"a/b"), 0o755).is_err());
+    // Here files show another owner, so a directory that shows this account
+    // is someone else's.
+    let dev = parent.metadata().unwrap().dev();
+    let own = new.metadata().unwrap().uid();
+    note_created_owner(dev, own + 1);
+    let error = check_created_directory(&parent, &new).unwrap_err();
+    assert!(
+        error.to_string().contains(&format!("user ID {own}, not")),
+        "{error}"
+    );
+    assert!(root
+        .create_missing_parents(&path(b"c/file"), 0o755)
+        .is_err());
+    note_created_owner(dev, own);
+    check_created_directory(&parent, &new).unwrap();
+}
+
 /// A matched replacement whose target is gone or another file before the
 /// exchange changes nothing, and says so: its condition was not met.
 #[test]

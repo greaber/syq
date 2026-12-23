@@ -281,6 +281,83 @@ fn with_mounts(
     Some(run(mounts, command).unwrap())
 }
 
+/// Creating a directory does not open it. A directory of another account that
+/// takes its place in between gets nothing, whether the copy needs a new one
+/// or not.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_new_destination_swapped_for_another_accounts_directory_gets_nothing() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // system directories are root's own
+    }
+    // The mount stands in for a rename, which takes a second account.
+    let script = r#"
+"$@" 2> errors &
+copy=$!
+while [ ! -e ready ]; do kill -0 $copy; sleep 0.01; done
+mount --bind /usr dst
+touch continue
+wait $copy"#;
+    for placement in ["--into", "--into-new"] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"private");
+        let hook = "SYQ_TEST_CREATED_DIRECTORY";
+        let command = [
+            "env",
+            &format!("{hook}_SUFFIX=dst"),
+            &format!("{hook}_READY_FILE=ready"),
+            &format!("{hook}_CONTINUE_FILE=continue"),
+            env!("CARGO_BIN_EXE_syq"),
+        ];
+        let command = [&["sh", "-euc", script, "sh"], &command[..]].concat();
+        let command = [&command[..], &["cp", "--srcs-in", "src", placement, "dst"]].concat();
+        let Some(out) = with_mounts(&t, &["--map-root-user"], &[], &command) else {
+            return;
+        };
+        let errors = fs::read_to_string(t.path("errors")).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{placement}: {out:?} {errors}");
+        assert!(
+            errors.contains("another directory took the place of the new one"),
+            "{placement}: {errors}"
+        );
+        assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+    }
+}
+
+/// Some filesystems show another owner than the account that creates a file.
+/// A new directory there is still the copy's own.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_destination_may_show_another_owner_as_all_new_files_do() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
+    let other = (unsafe { libc::geteuid() } + 1).to_string();
+    let syq = env!("CARGO_BIN_EXE_syq");
+    for command in [
+        "cp --srcs-in src --into-new a/b",
+        "cp --src-fd 0 --as c/d/file < src/file",
+        "mv src/file --into-new e/f",
+    ] {
+        let out = Command::new("sh")
+            .args(["-c", &format!("exec '{syq}' {command}")])
+            .current_dir(t.path(""))
+            .env("SYQ_TEST_OWN_UID", &other)
+            .env("SYQ_TEST_PROBE_LOG", t.path("probes"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+    }
+    for copy in ["a/b/file", "c/d/file", "e/f/file"] {
+        assert_eq!(read(&t.path(copy)), b"file", "{copy}");
+    }
+    // Each asked once what owner new files show.
+    let probes = fs::read_to_string(t.path("probes")).unwrap();
+    assert!(probes.lines().count() >= 3, "{probes}");
+    let hidden = fs::read_dir(t.path("")).unwrap().filter_map(Result::ok);
+    let hidden = hidden.filter(|entry| entry.file_name().to_string_lossy().starts_with(".syq"));
+    assert_eq!(hidden.count(), 0);
+}
+
 /// A second mount gives a source directory a path in the destination that its
 /// own path and parents do not show. Pruning there would delete the source.
 #[cfg(target_os = "linux")]

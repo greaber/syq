@@ -307,6 +307,7 @@ impl OperatorDirectorySelection {
                 continue;
             }
             let final_component = self.missing.len() == 1;
+            let mut new = false;
             match operator_lstat_at(&self.directory, &component) {
                 Ok(metadata)
                     if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR
@@ -329,12 +330,13 @@ impl OperatorDirectorySelection {
                         component_mode,
                     ) {
                         Ok(()) if final_component => {
+                            new = true;
                             created = true;
                             apply::hold_after_directory_creation_for_test(Path::new(
                                 OsStr::from_bytes(&self.path),
                             ))?;
                         }
-                        Ok(()) => {}
+                        Ok(()) => new = true,
                         Err(error)
                             if error.kind() == io::ErrorKind::AlreadyExists
                                 && final_component
@@ -358,7 +360,11 @@ impl OperatorDirectorySelection {
                 }
                 Err(error) => return Err(error.into()),
             }
-            self.directory = open_operator_directory_at(&self.directory, &component)?;
+            let directory = open_operator_directory_at(&self.directory, &component)?;
+            if new {
+                crate::rooted::check_created_directory(&self.directory, &directory)?;
+            }
+            self.directory = directory;
             self.missing.pop_front();
         }
         Ok((self.anchor()?, created))
