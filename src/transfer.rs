@@ -7858,25 +7858,6 @@ fn selected_container_access(
     })
 }
 
-/// Create the checked operator directory, returning it and whether the
-/// receiver created it rather than finding a directory at its name.
-fn create_operator_directory(
-    conn: &mut dyn Conn,
-    condition: TargetCondition,
-    mode: u32,
-) -> Result<(DirectoryAnchor, bool)> {
-    match ok(
-        conn.call(Request::CreateOperatorDirectory {
-            mode,
-            require_absent: condition == TargetCondition::Absent,
-        })?,
-        "create destination directory",
-    )? {
-        Response::OperatorDirectoryCreated { anchor, created } => Ok((anchor, created)),
-        other => bail!("unexpected response {other:?}"),
-    }
-}
-
 fn destination_filesystem_info(
     conn: &mut dyn Conn,
     check_empty: bool,
@@ -7894,9 +7875,10 @@ fn destination_filesystem_info(
     }
 }
 
-/// `create_operator_directory`, then `activate_control_destination` for it
-/// and a look at it, all in one round trip. The receiver anchors the
-/// directory it created, which it still holds open.
+/// Create the checked operator directory, `activate_control_destination` for
+/// it and look at it, all in one round trip. The receiver anchors the directory
+/// it created, which it still holds open. The flag says whether it did create
+/// it, rather than finding a directory at its name.
 fn create_anchored_directory(
     conn: &mut dyn Conn,
     condition: TargetCondition,

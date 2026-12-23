@@ -2448,14 +2448,14 @@ impl Planner<'_> {
                         .filter(|_| is_destination_root)
                         .unwrap_or(NEW_DIRECTORY_MODE),
                 };
-                let (selection, created) =
-                    create_operator_directory(&mut *self.dst, condition, mode)
+                let (selection, created, anchor, entry) =
+                    create_anchored_directory(&mut *self.dst, condition, mode, root.clone())
                         .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))
                         .map_err(|error| with_failure_hint(self.opts, error))?;
                 if is_destination_root && !created {
                     self.adopt_existing_root(&root, &selection);
                 }
-                let anchor = activate_control_destination(&mut *self.dst, selection, root.clone())?;
+                self.held_root = Some(entry).filter(|_| is_destination_root);
                 if is_destination_root && created {
                     self.progress.container_created.store(true, Relaxed);
                     self.mutation_root_condition = TargetCondition::Matches {
@@ -2546,7 +2546,7 @@ impl Planner<'_> {
             && self.container_access.is_none()
             && self.dst.requests_sent().is_some()
             && self.root_access_check.is_none()
-            && self.mutation_root_condition == TargetCondition::Any
+            && (self.mutation_root_condition == TargetCondition::Any || self.held_root.is_some())
             && !opts.src_remote
             && !opts.restricted_receiver
             && !opts.hardlinks

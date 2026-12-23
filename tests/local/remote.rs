@@ -6771,6 +6771,102 @@ fn named_uploads_batch_directory_runs_in_an_empty_container() {
     }
 }
 
+/// The receiver holds a destination directory that the copy created, so
+/// however many sources are named, nothing asks for that directory again,
+/// and directories are created together as in one that was empty.
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_into_a_new_directory_take_no_request_each() {
+    let files: Vec<_> = (0..90).map(|i| format!("file{i:02}")).collect();
+    let directories: Vec<_> = (0..70).map(|i| format!("dir{i:02}")).collect();
+    let both: Vec<_> = files.iter().chain(&directories).cloned().collect();
+    for (names, creations) in [(&files, ""), (&directories, "64\n6\n"), (&both, "64\n6\n")] {
+        let t = Tmp::new();
+        for name in names {
+            let inner = if name.starts_with("dir") { "/in" } else { "" };
+            write(&t.path(&format!("src/{name}{inner}")), name.as_bytes());
+        }
+        let logs = ["lookups", "requests"].map(|name| t.path(name));
+        for log in &logs {
+            fs::write(log, b"").unwrap();
+        }
+        let out = named_file_push(&t, names)
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", &logs[1])
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let [lookups, requests] = logs.map(|log| fs::read_to_string(log).unwrap());
+        assert!(destination_lookup_count(&lookups) <= 5, "{lookups}");
+        assert_eq!(requests, creations);
+        for name in names {
+            let copied = t.path(&format!("dst/{name}"));
+            let copied = if copied.is_dir() {
+                copied.join("in")
+            } else {
+                copied
+            };
+            assert_eq!(read(&copied), name.as_bytes());
+        }
+    }
+}
+
+/// Several sources can each name what goes into the new directory itself. It
+/// gets the metadata of the last one.
+#[cfg(debug_assertions)]
+#[test]
+fn sources_for_a_new_directory_itself_find_it_as_the_first_left_it() {
+    let t = Tmp::new();
+    for (name, mode) in [("one", 0o750), ("two", 0o705)] {
+        write(&t.path(&format!("src/{name}/{name}")), name.as_bytes());
+        fs::set_permissions(
+            t.path(&format!("src/{name}")),
+            fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+    }
+    let out = confinement_remote_command(&t, false)
+        .args(["-a", &t.s("src/one/"), &t.s("src/two/")])
+        .arg(format!("fake:{}", t.s("dst")))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let mode = fs::metadata(t.path("dst")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o705);
+    for name in ["one", "two"] {
+        assert_eq!(read(&t.path(&format!("dst/{name}"))), name.as_bytes());
+    }
+}
+
+/// A directory the copy created stays its destination when another takes its
+/// name.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    }
+    fs::create_dir(t.path("outside")).unwrap();
+    let (ready, continuation) = (t.path("ready"), t.path("continue"));
+    let mut child = named_file_push(&t, &names)
+        .env("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready)
+        .env("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the new destination");
+    fs::rename(t.path("dst"), t.path("moved")).unwrap();
+    std::os::unix::fs::symlink(t.path("outside"), t.path("dst")).unwrap();
+    release_confinement_barrier(&continuation);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    for name in &names {
+        assert_eq!(read(&t.path(&format!("moved/{name}"))), name.as_bytes());
+    }
+    assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn named_uploads_keep_empty_container_lookups_off_for_short_or_alternating_runs() {
