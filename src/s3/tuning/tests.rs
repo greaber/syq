@@ -1928,6 +1928,7 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
         reads: crate::s3::read_recovery::Recovery::default(),
         retained_upload_files: Default::default(),
         upload_buffer_bytes: 1,
+        relay_room: false,
         upload_buffers: Arc::new(tokio::sync::Semaphore::new(1)),
         object_parts: AtomicUsize::new(OBJECT_PARTS),
         upload_part: AtomicU64::new(UPLOAD_PART),

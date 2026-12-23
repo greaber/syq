@@ -102,6 +102,9 @@ impl WorkSource for Copy {
         s.slow_since = Some(s.now);
         target.min(s.queued / 8)
     }
+    fn clear_batch_start(&self) {
+        self.state.lock().unwrap().batch_start = 0;
+    }
     fn slow_reads(&self) -> Option<SlowReads> {
         let s = self.state.lock().unwrap();
         let (since, delivered, until) = s.slow_portion.filter(|_| s.visible == s.spec.files)?;
@@ -163,7 +166,7 @@ pub(super) fn run(
         fixed
     };
     let mut state = Transfer::new(spec.clone(), seed, limit, target, learned);
-    state.portions = automatic && spec.portions();
+    state.portions = automatic && spec.portions() && (spec.new || limit > 1);
     let initial = if automatic {
         spec.start(state.visible, target, learned.is_some())
     } else {
