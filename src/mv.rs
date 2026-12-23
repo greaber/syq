@@ -1164,7 +1164,7 @@ impl Renamer {
                 crate::rooted::metadata_at(to, &rename.target_name)
                     .is_ok_and(|there| shows(there) == shows(left))
             };
-            if id(left) == id(rename.source) || (replaced && !self.numbered && same()) {
+            if id(left) == id(rename.source) || (!self.numbered && same()) {
                 return Err(same_file());
             }
         }
@@ -1230,7 +1230,7 @@ fn shows(file: RootMetadata) -> (u32, u64, i64, u32) {
 }
 
 fn same_file() -> io::Error {
-    io::Error::other("both names are links to the same file")
+    io::Error::other("both names lead to the same file")
 }
 
 /// Hold the rename of the source that `SYQ_TEST_HOLD_MOVE_RENAME` numbers,
@@ -1405,9 +1405,12 @@ fn rename(plan: Plan, copy: &Args) -> Result<Renamed> {
         let hopeless = denied(&error)
             && (!writable(&rename.parent)
                 || (rename.replaces.is_none() && copy.widen_dirs == WidenDirs::None));
+        // A reason of our own, not the system's, is no reason to copy: where
+        // both names lead to one file, removing the source would remove it.
+        let refused = error.raw_os_error().is_none();
         if index == 0 {
             remove_created(&created);
-            if !hopeless && !deferred {
+            if !hopeless && !refused && !deferred {
                 // Another mount of one filesystem, a filesystem without the
                 // rename this needs, or an entry that changed meanwhile. The
                 // copy decides.

@@ -1307,11 +1307,14 @@ fn mv_loses_nothing_when_a_destination_changes_before_the_rename() {
         assert_eq!(read(&t.path(held)), held.as_bytes(), "{case}");
         match change {
             "directory" => assert_eq!(read(&destination.join("inside")), b"inside", "{case}"),
-            "link" => assert_eq!(read(&destination), held.as_bytes(), "{case}"),
+            "link" => {
+                assert_eq!(read(&destination), held.as_bytes(), "{case}");
+                assert!(case.contains("both names lead to the same file"), "{case}");
+            }
             _ => assert_eq!(read(&destination), b"someone else's", "{case}"),
         }
         if index == 0 {
-            // The copy took over and refused, so the other source stays too.
+            // Nothing has moved, so the other source stays too.
             assert_eq!(read(&t.path("second")), b"second", "{case}");
         } else {
             assert_eq!(read(&t.path("dest/first")), b"first", "{case}");

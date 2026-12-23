@@ -38,7 +38,8 @@ Syq copies a source and then removes it when a rename can't do the job:
   directories are merged;
 - a file with its name exists, and you use `--if-exists=error`,
   `--if-exists=error-if-different`, or `--in-place=update`;
-- it is a special file, such as a named pipe, and its name exists;
+- it is a special file, such as a named pipe, its name exists, and you don't
+  use `--copy-metadata=specials`;
 - you use `--as-new`, `--if-exists=error`, or
   `--if-exists=error-if-different` to move files on a filesystem that has no
   rename that leaves existing files alone, such as NFS, Lustre, or SSHFS;
