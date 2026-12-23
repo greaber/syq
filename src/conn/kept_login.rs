@@ -360,11 +360,14 @@ fn can_outlast_command(rsh: &[String], config: &str, variables: &[(String, Strin
         "identityagent",
         "identityfile",
         "pkcs11provider",
-        "revokedhostkeys",
         "securitykeyprovider",
         "xauthlocation",
     ];
-    const FILES: &[&str] = &["globalknownhostsfile", "userknownhostsfile"];
+    const FILES: &[&str] = &[
+        "globalknownhostsfile",
+        "revokedhostkeys",
+        "userknownhostsfile",
+    ];
     // Where a `%` in it leads, only ssh knows.
     let absolute =
         |path: &str| (path.starts_with('/') || path.starts_with("~/")) && !path.contains('%');
@@ -751,6 +754,7 @@ syslogfacility USER
             "identityfile none",
             "identityagent none",
             "revokedhostkeys none",
+            "revokedhostkeys /etc/ssh/revoked /etc/ssh/more",
             "userknownhostsfile none",
         ] {
             assert!(kept("ssh", line, none), "{line}");
@@ -794,6 +798,7 @@ syslogfacility USER
             "certificatefile key-cert.pub",
             "userknownhostsfile /known_hosts known_hosts",
             "revokedhostkeys revoked",
+            "revokedhostkeys /etc/ssh/revoked revoked",
             "knownhostscommand /bin/keys %H",
             "forwardagent agent.sock",
             "loglevel DEBUG",
