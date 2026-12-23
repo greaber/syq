@@ -5871,7 +5871,7 @@ mod tests {
             pieces.extend([first.to_vec(), second.to_vec()]);
         };
         type Change = fn(&mut Vec<Vec<u8>>);
-        let cases: [(&str, Option<Change>, bool, bool, bool); 9] = [
+        let cases: [(&str, Option<Change>, bool, bool, bool); 10] = [
             // Name, how its pieces change, whether it commits, whether its
             // stage is seeded, and whether the file changes once begun.
             ("abandoned", None, false, true, false),
@@ -5882,6 +5882,7 @@ mod tests {
             ("changed", None, true, false, true),
             ("dropped", None, true, true, false),
             ("given up", None, true, true, false),
+            ("given up, restricted", None, true, true, false),
             ("seeded-changed", None, true, true, true),
         ];
         for (name, change, commit, seeds, changes) in cases {
@@ -5889,6 +5890,9 @@ mod tests {
             let directory = temporary.path();
             let mut ops = receiver(directory);
             ops.hash_policy.transfer_integrity = true;
+            if name == "given up, restricted" {
+                ops.require_whole_unit_writes();
+            }
             let algorithm = ops.hash_policy.algorithm;
             fs::write(directory.join("file"), &old).unwrap();
             let read = ExistingRead {
@@ -5945,15 +5949,17 @@ mod tests {
                     failed = true;
                 }
             }
-            let given_up = name == "given up";
+            let given_up = name.starts_with("given up");
             if name == "dropped" || given_up {
                 // A connection that closes with the patch open drops it. Once
-                // it was given up, a retry can have the stage's name already.
+                // it was given up, a retry can have the stage's name already,
+                // unless each attempt of a restricted copy has its own.
                 if given_up {
                     ops.stop().set();
                 }
                 drop(ops);
-                assert_eq!(sidecars(directory).is_empty(), !given_up, "{name}");
+                let stays = name == "given up";
+                assert_eq!(sidecars(directory).is_empty(), !stays, "{name}");
                 assert_eq!(fs::read(directory.join("file")).unwrap(), old, "{name}");
                 continue;
             }
