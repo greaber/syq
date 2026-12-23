@@ -465,6 +465,11 @@ impl Engine {
         local::key_path(key.trim_end_matches('/').as_bytes())?;
         anyhow::ensure!(key.len() <= 1024, "S3 key exceeds 1024 bytes");
         let relay = self.options.route.is_relay();
+        if self.skips_listed(listed, &key) {
+            return Ok(CopyPreparation::Skipped(Outcome::existence_skip(
+                &self.args,
+            )));
+        }
         let copied = match listed {
             Listed::Copied(_) => true,
             Listed::Absent => false,

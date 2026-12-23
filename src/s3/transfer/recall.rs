@@ -86,12 +86,16 @@ impl Engine {
     /// metadata stored with it and no more: not its contents, nor a policy
     /// that judges what is there.
     fn remembers(&self) -> bool {
+        self.goes_by_metadata() && !self.args.existing
+    }
+    /// The same, but also for `--only-existing`, which treats an object that is
+    /// there as other copies do.
+    fn goes_by_metadata(&self) -> bool {
         self.authorization.is_none()
             && !self.args.copy_policy.moving
             && !self.args.checksum
             && !self.args.hashing.transfer_integrity
             && !self.args.update
-            && !self.args.existing
             && !self.args.ignore_existing
             && self.args.selection.expressions.update.is_none()
             && matches!(
@@ -442,13 +446,14 @@ impl Engine {
         Ok(left)
     }
     /// Keep what listings show of both sides, for a copy that
-    /// [recognizes](Self::recognizes_copies) copies. Where they found the
+    /// [recognizes](Self::recognizes_copies) copies or
+    /// [goes by what exists](Self::goes_by_existence). Where they found the
     /// objects is remembered, and nothing about these.
     pub(super) fn compare_buckets(&self) -> Result<()> {
         let Some(source) = self.options.route.source_bucket() else {
             return Ok(());
         };
-        if !self.recognizes_copies() {
+        if !self.recognizes_copies() && !self.goes_by_existence() {
             return Ok(());
         }
         let prefix = &self.destination_prefixes()?[0];
@@ -512,7 +517,12 @@ impl Engine {
         let one = self.args.native.locations.len() == 2
             && self.options.directory_markers != super::super::DirectoryMarkers::None;
         let listed = |keys: HashMap<String, u64>| {
-            let prefixes = vec![prefix.clone()];
+            // A copy that must not take a key to be absent still learns what
+            // is there.
+            let prefixes = match self.trusts_complete() {
+                true => vec![prefix.clone()],
+                false => Vec::new(),
+            };
             let _ = self
                 .upload_keys
                 .set(super::DestinationListing { prefixes, keys });
@@ -640,7 +650,8 @@ impl Engine {
         copied: bool,
     ) -> Result<Option<Expected>> {
         let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
-        let new = self.upload_keys.get().is_some_and(new);
+        // --only-existing adds nothing to them.
+        let new = !self.args.existing && self.upload_keys.get().is_some_and(new);
         if self.sources.get().is_none() || !(new || copied) || plan.len() < FEW {
             return Ok(None);
         }
@@ -663,11 +674,39 @@ impl Engine {
     pub(super) fn recognizes_copies(&self) -> bool {
         self.options.route.between_buckets()
             && !self.options.route.is_relay()
-            && self.remembers()
+            && self.goes_by_metadata()
             && !self.matches_metadata(None)
             && !self.args.storage.metadata.active()
             && !self.args.selection.expressions.active()
             && self.args.mapping.input.is_none()
+    }
+    /// Whether a copy between buckets skips objects by what exists alone, which
+    /// listings show: those that are there with `--if-exists=keep`, and those
+    /// that are not with `--only-existing`. An expression is evaluated first,
+    /// and what a mapping names need not exist at the source.
+    pub(super) fn goes_by_existence(&self) -> bool {
+        (self.args.ignore_existing || self.args.existing)
+            && self.options.route.between_buckets()
+            && self.authorization.is_none()
+            && !self.args.copy_policy.moving
+            && self.options.source_version.is_none()
+            && !self.args.selection.expressions.active()
+            && self.args.mapping.input.is_none()
+    }
+    /// Whether such a copy skips the object that goes to `key`, of which it knows
+    /// what is `listed`.
+    pub(super) fn skips_listed(&self, listed: Listed, key: &str) -> bool {
+        let skips = match listed {
+            Listed::Present(_) | Listed::Copied(_) => self.args.ignore_existing,
+            Listed::Absent => self.args.existing,
+            // A listing that did not come to its end shows what is there too.
+            Listed::Unknown => self.args.ignore_existing && self.shows_existing(key),
+        };
+        skips && self.goes_by_existence()
+    }
+    /// Whether a listing has shown an object at `key` to such a copy.
+    fn shows_existing(&self, key: &str) -> bool {
+        self.goes_by_existence() && self.seen.get().is_some_and(|seen| seen.shows(key))
     }
     /// [`Listed::Copied`] instead of a present object, if that is so.
     pub(super) fn compare_listed(
@@ -688,6 +727,10 @@ impl Engine {
     /// Whether the listings have shown that of the object at `key`.
     pub(super) fn listed_copy(&self, job: &Download, key: &str) -> bool {
         let shown = || {
+            // The ETags of two services are not alike.
+            if !self.recognizes_copies() {
+                return None;
+            }
             let source = self.sources.get()?.unknown(&job.key)?;
             let copy = self.seen.get()?.unknown(key)?;
             Some(copy.copies(&source))
@@ -853,7 +896,8 @@ impl Compared for Download {
         copy_destination_key(self)
     }
     fn shown(&self, engine: &Engine) -> bool {
-        engine.listed_copy(self, &Compared::key(self))
+        let key = Compared::key(self);
+        engine.shows_existing(&key) || engine.listed_copy(self, &key)
     }
 }
 

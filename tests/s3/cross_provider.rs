@@ -106,6 +106,8 @@ struct Faults {
     deny_listing: bool,
     /// Listings of this exact prefix are refused.
     deny_listing_prefix: Option<String>,
+    /// Listings of this bucket are refused.
+    deny_listing_bucket: Option<&'static str>,
     /// Listing pages hold at most this many entries.
     page_size: Option<usize>,
     /// Listings return their first entry last, on their last page: out of
@@ -547,6 +549,7 @@ fn serve_store(
             if query.contains_key("list-type") && {
                 let faults = faults.lock().unwrap();
                 faults.deny_listing
+                    || faults.deny_listing_bucket == Some(bucket.as_str())
                     || faults.deny_listing_prefix.as_deref().is_some_and(|prefix| {
                         query.get("prefix").map(String::as_str) == Some(prefix)
                     })
@@ -2730,6 +2733,10 @@ mod parts;
 #[cfg(debug_assertions)]
 #[path = "cross_provider/streaming.rs"]
 mod streaming;
+
+#[cfg(debug_assertions)]
+#[path = "cross_provider/existence.rs"]
+mod existence;
 
 // And these tell from a debug build's report that a copy planned as it read
 // its mapping.

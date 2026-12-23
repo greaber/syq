@@ -2,15 +2,14 @@
 //! its destination keys without asking about each.
 //!
 //! The rules are those of the plan listed first (`discover_destination`,
-//! [`discovery`]): a copy of one object lists nothing; `--only-existing` and
-//! `--if-exists=keep` at most learn from one request that the destination
-//! holds nothing, and go on if it is refused; where the policy may not rely
-//! on a listed absence, one request still shows an empty destination;
-//! otherwise the destination is listed for the jobs' keys, by a listing
-//! that follows them where the store documents byte order ([`Follower`])
-//! and by a short complete listing elsewhere. Here the jobs arrive one at a
-//! time, so the first of them wait until there are enough to tell which of
-//! these applies.
+//! [`discovery`]): a copy of one object lists nothing; where the policy may
+//! not rely on a listed absence, one request still shows an empty
+//! destination; otherwise the destination is listed for the jobs' keys, by a
+//! listing that follows them where the store documents byte order
+//! ([`Follower`]) and by a short complete listing elsewhere. A copy with
+//! `--only-existing` or `--if-exists=keep` goes on without a listing that is
+//! refused. Here the jobs arrive one at a time, so the first of them wait
+//! until there are enough to tell which of these applies.
 use super::*;
 use crate::s3::listing::engine::{Page, Store};
 
@@ -19,9 +18,8 @@ use crate::s3::listing::engine::{Page, Store};
 enum Mode {
     /// Ask about each key.
     Unlisted,
-    /// One request shows whether the destination holds anything at all. A
-    /// copy that `needs` it fails when it is refused.
-    Probe { needs: bool },
+    /// One request shows whether the destination holds anything at all.
+    Probe,
     /// The destination is listed whole, if that takes a few requests.
     Whole,
     /// The listing follows the jobs.
@@ -54,6 +52,9 @@ pub(super) struct Lookup {
     /// The destination bucket, as each listing request names it.
     bucket: Arc<str>,
     mode: Mode,
+    /// Whether the copy goes on without the listing if it is refused: one with
+    /// `--only-existing` or `--if-exists=keep` needs no permission to list.
+    optional: bool,
     state: State,
     /// For a copy whose jobs come in any order, whether any has begun
     /// ([`Self::unordered_jobs`]).
@@ -64,15 +65,16 @@ impl Lookup {
     pub(super) fn new(engine: Arc<Engine>) -> Result<Self> {
         let args = &engine.args;
         let options = &engine.options;
-        let mode = if args.existing || args.ignore_existing {
-            // These policies work with object-only permissions.
+        let optional = args.existing || args.ignore_existing;
+        let mode = if optional && !engine.goes_by_existence() {
+            // A listing would settle none of these.
             if engine.trusts_empty() {
-                Mode::Probe { needs: false }
+                Mode::Probe
             } else {
                 Mode::Unlisted
             }
-        } else if !discovery::lists_destination(args, &options.bucket) {
-            Mode::Probe { needs: true }
+        } else if !optional && !discovery::lists_destination(args, &options.bucket) {
+            Mode::Probe
         } else if listing::lists_in_byte_order(options.endpoint.as_deref(), &options.bucket) {
             Mode::Follow
         } else {
@@ -83,6 +85,7 @@ impl Lookup {
             bucket: options.bucket.as_str().into(),
             engine,
             mode,
+            optional,
             state: State::Waiting,
             started: None,
         })
@@ -114,8 +117,8 @@ impl Lookup {
     pub(super) fn least(&self) -> usize {
         match self.mode {
             Mode::Unlisted => 0,
-            Mode::Probe { needs: true } | Mode::Follow => 2,
-            Mode::Probe { needs: false } => discovery::EMPTY_PROBE_KEYS,
+            _ if self.optional => discovery::EMPTY_PROBE_KEYS,
+            Mode::Probe | Mode::Follow => 2,
             Mode::Whole => discovery::BACKGROUND_KEYS,
         }
     }
@@ -136,32 +139,49 @@ impl Lookup {
             Mode::Unlisted => State::Unknown,
             // A copy of one object asks about it directly.
             _ if planned < 2 => State::Unknown,
-            Mode::Probe { needs: false } if planned < discovery::EMPTY_PROBE_KEYS => State::Unknown,
-            Mode::Probe { needs } => {
-                let probed =
-                    client::list_one(&engine.client, &engine.options.bucket, &self.prefix).await;
-                match probed {
-                    Ok(page) if discovery::shows_empty(&page) && engine.trusts_empty() => {
-                        State::Empty
-                    }
-                    Ok(_) => State::Unknown,
-                    Err(error) if needs => return Err(error),
-                    Err(error) => {
-                        engine.optional_listing(Err(error))?;
-                        State::Unknown
-                    }
+            // Nor is a listing worth it for few that can go without.
+            _ if self.optional && planned < self.least() => State::Unknown,
+            _ => match self.look(planned).await {
+                Err(error) if self.optional => {
+                    engine.optional_listing(Err(error))?;
+                    State::Unknown
                 }
+                state => state?,
+            },
+        };
+        Ok(())
+    }
+
+    /// Send the first requests for a plan of `planned` jobs.
+    async fn look(&self, planned: usize) -> Result<State> {
+        let engine = &self.engine;
+        // Only an empty destination shows a key absent to --if-exists=keep.
+        let probes = match self.mode {
+            Mode::Probe => true,
+            Mode::Follow => engine.args.ignore_existing && engine.trusts_empty(),
+            Mode::Unlisted | Mode::Whole => false,
+        };
+        if probes {
+            let page = client::list_one(&engine.client, &engine.options.bucket, &self.prefix);
+            if discovery::shows_empty(&page.await?) && engine.trusts_empty() {
+                return Ok(State::Empty);
             }
+        }
+        Ok(match self.mode {
+            Mode::Unlisted | Mode::Probe => State::Unknown,
             Mode::Whole => self.whole(planned).await?,
             Mode::Follow => {
                 let mut follower = Follower::new(self.prefix.clone());
                 if self.started.is_some() {
                     follower = follower.in_any_order();
                 }
+                // One that recognizes copies need not ask about these either.
+                if self.optional && !engine.recognizes_copies() {
+                    follower.saves = discovery::HeadSavings::of(&engine.args);
+                }
                 State::Following(Box::new(follower))
             }
-        };
-        Ok(())
+        })
     }
 
     /// The whole destination, where the store's order is not documented:
@@ -293,6 +313,15 @@ impl Lookup {
             State::Complete(found) => match found.get(key) {
                 Some((size, _)) => Listed::Present(*size),
                 None if beneath && trusted => Listed::Absent,
+                // --if-exists=keep relies on a complete listing as on one
+                // that shows nothing at all.
+                None if beneath
+                    && args.ignore_existing
+                    && self.engine.trusts_complete()
+                    && discovery::trusts_absence_of(args, key) =>
+                {
+                    Listed::Absent
+                }
                 None => Listed::Unknown,
             },
             State::Following(follower) => {
@@ -318,6 +347,14 @@ impl Lookup {
                             "{}; checking each destination key with its own request instead",
                             error.root_cause()
                         ));
+                        Listed::Unknown
+                    }
+                    // Without its order, it would have shown keys absent that
+                    // are there, which --if-exists=keep does not rely on.
+                    Err(Stopped::Fatal(error))
+                        if self.optional && !(follower.unordered && args.existing) =>
+                    {
+                        self.engine.optional_listing(Err(error))?;
                         Listed::Unknown
                     }
                     Err(Stopped::Fatal(error)) => return Err(error),
@@ -367,6 +404,8 @@ pub(super) struct Follower {
     unordered: bool,
     /// Whether keys are asked about in any order, not only in theirs.
     any_order: bool,
+    /// Which of the keys decided count as `saved`.
+    saves: discovery::HeadSavings,
 }
 
 impl Follower {
@@ -384,6 +423,7 @@ impl Follower {
             stopped: false,
             unordered: false,
             any_order: false,
+            saves: discovery::HeadSavings::AnyDecision,
         }
     }
 
@@ -448,14 +488,15 @@ impl Follower {
                     continue;
                 }
                 if self.complete || key <= self.passed.as_str() {
-                    self.saved += 1;
                     let found = self
                         .entries
                         .binary_search_by(|(listed, _)| listed.as_str().cmp(key));
-                    return Ok(match found {
+                    let listed = match found {
                         Ok(at) => Listed::Present(self.entries[at].1 .0),
                         Err(_) => Listed::Absent,
-                    });
+                    };
+                    self.saved += usize::from(self.saves.count(listed));
+                    return Ok(listed);
                 }
                 // The page in hand does not reach the key. Pages that
                 // decide few keys cost more than the HEADs they save.

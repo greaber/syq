@@ -6967,13 +6967,13 @@ fn s3_bucket_copy_into_an_empty_prefix_checks_keys_it_must_not_replace() {
     // protects existing objects asks about each key, however empty the
     // destination looked; one that writes nothing over a key it finds absent
     // does not.
-    for (flags, heads, lists) in [
-        (&["--if-exists=keep"][..], 64, false),
-        (&["--if-exists=update-if-older"], 64, true),
-        (&["--copy-if", "not dst.exists"], 64, true),
-        (&["--if-exists=error-if-different"], 64, true),
-        (&["--only-existing"], 0, true),
-        (&["--if-exists=error", "--dry-run"], 0, true),
+    for (flags, heads) in [
+        (&["--if-exists=keep"][..], 64),
+        (&["--if-exists=update-if-older"], 64),
+        (&["--copy-if", "not dst.exists"], 64),
+        (&["--if-exists=error-if-different"], 64),
+        (&["--only-existing"], 0),
+        (&["--if-exists=error", "--dry-run"], 0),
     ] {
         let server = Server::start("copy-empty");
         let temp = test_support::tempdir().unwrap();
@@ -6995,8 +6995,7 @@ fn s3_bucket_copy_into_an_empty_prefix_checks_keys_it_must_not_replace() {
             output_text(&output)
         );
         assert_eq!(server.probes.load(Ordering::Relaxed), heads, "{flags:?}");
-        // Under --if-exists=keep no listing is sent at all.
-        assert_eq!(server.gate.0.load(Ordering::Relaxed), lists, "{flags:?}");
+        assert!(server.gate.0.load(Ordering::Relaxed), "{flags:?}");
     }
 }
 

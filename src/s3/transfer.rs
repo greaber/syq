@@ -1674,6 +1674,8 @@ impl Engine {
                 // absent still gets a HEAD under --if-exists=keep.
                 let probes = (self.args.ignore_existing || !walks)
                     && self.trusts_empty()
+                    // A copy between buckets may have found objects there.
+                    && self.sampled.lock().unwrap().is_none()
                     && plan
                         .iter()
                         .filter(|planned| key(planned).starts_with(prefix))
@@ -1832,6 +1834,14 @@ impl Engine {
                 || args.dry_run
                 || !(args.ignore_existing
                     || args.copy_policy.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)))
+    }
+    /// Whether a copy between buckets may also take a key to be absent that a
+    /// complete listing of the destination leaves out. A preview of a copy
+    /// between services with `--if-exists=keep` asks about it: only a request
+    /// for the source tells a new symlink from a file, and it sends no other.
+    fn trusts_complete(&self) -> bool {
+        self.trusts_empty()
+            && !(self.args.dry_run && self.args.ignore_existing && self.options.route.is_relay())
     }
     /// The result of a listing the copy can do without: its failure leaves
     /// each key to its HEAD. A wrong region still gets the normal diagnostic.

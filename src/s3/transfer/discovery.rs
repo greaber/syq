@@ -383,11 +383,14 @@ impl Decisions {
         if self.withdrawn.load(Relaxed) {
             return Listed::Unknown;
         }
-        match self.sizes[index].load(Relaxed) {
-            UNKNOWN => Listed::Unknown,
-            ABSENT => Listed::Absent,
-            size => Listed::Present(size),
-        }
+        decision(self.sizes[index].load(Relaxed))
+    }
+}
+fn decision(size: u64) -> Listed {
+    match size {
+        UNKNOWN => Listed::Unknown,
+        ABSENT => Listed::Absent,
+        size => Listed::Present(size),
     }
 }
 
@@ -409,19 +412,30 @@ struct Walk {
     token: Option<String>,
 }
 
+/// Which decisions of a listing spare a request.
 #[derive(Clone, Copy)]
-enum HeadSavings {
+pub(super) enum HeadSavings {
     AnyDecision,
     Present,
     Absent,
 }
 
 impl HeadSavings {
-    fn counts(self, size: u64) -> bool {
-        match self {
-            Self::AnyDecision => size != UNKNOWN,
-            Self::Present => size < ABSENT,
-            Self::Absent => size == ABSENT,
+    /// For a copy that skips objects by what exists alone.
+    pub(super) fn of(args: &Args) -> Self {
+        if args.ignore_existing {
+            Self::Present
+        } else if args.existing {
+            Self::Absent
+        } else {
+            Self::AnyDecision
+        }
+    }
+    pub(super) fn count(self, listed: Listed) -> bool {
+        match listed {
+            Listed::Unknown => false,
+            Listed::Absent => !matches!(self, Self::Present),
+            Listed::Present(_) | Listed::Copied(_) => !matches!(self, Self::Absent),
         }
     }
 }
@@ -517,7 +531,7 @@ impl Walk {
                 _ => UNKNOWN,
             };
             self.decisions.store(self.decided, size);
-            saved_heads += usize::from(self.saves_head.counts(size));
+            saved_heads += usize::from(self.saves_head.count(decision(size)));
             self.decided += 1;
         }
         if complete || self.decided == end {
@@ -719,13 +733,7 @@ impl Discovery {
             .map(|(index, segment)| (segment.range.clone(), index % listings))
             .collect();
         let keys = Arc::new(keys);
-        let saves_head = if args.ignore_existing {
-            HeadSavings::Present
-        } else if args.existing {
-            HeadSavings::Absent
-        } else {
-            HeadSavings::AnyDecision
-        };
+        let saves_head = HeadSavings::of(args);
         let mut walks: Vec<Walk> = (0..listings)
             .map(|listing| {
                 let segments = segments.iter().skip(listing).step_by(listings);
