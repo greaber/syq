@@ -6401,6 +6401,9 @@ fn run_transfer(
     // Whether every file queued so far fits a small-file batch, checking each
     // queued job once as planning proceeds.
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
+    if local_batches {
+        sched.set_small_file_limit(streaming_batch_limit);
+    }
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);
     let next_job_check = std::cell::Cell::new(0);
@@ -6515,8 +6518,13 @@ fn run_transfer(
                 (checked..jobs.len()).all(|idx| jobs[idx].entry.size <= streaming_batch_limit),
             );
             streaming_checked_jobs.set(jobs.len());
+            if local_batches && !streaming_all_batched.get() {
+                sched.set_mixed_small_limit(streaming_batch_limit);
+            }
             sched.read_in_portions(
-                local_batches && streaming_all_batched.get() && !streaming_replacement.get(),
+                local_batches
+                    && (maximum_workers.min(gate.resource_limit()) > 1
+                        || (streaming_all_batched.get() && !streaming_replacement.get())),
             );
         }
         let all_batched =
@@ -7040,7 +7048,16 @@ fn run_transfer(
                     // tree share one login just because the tail is small.
                     let share = streaming_all_shareable.get()
                         && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
-                    sched.read_in_portions(local_batches && share);
+                    let all_small_jobs = local_batches
+                        && streaming_all_batched.get()
+                        && (streaming_checked_jobs.get()..jobs.len())
+                            .all(|idx| jobs[idx].entry.size <= streaming_batch_limit);
+                    if local_batches && !all_small_jobs {
+                        sched.set_mixed_small_limit(streaming_batch_limit);
+                    }
+                    sched.read_in_portions(
+                        local_batches && (share || maximum_workers.min(gate.resource_limit()) > 1),
+                    );
                     if local_batches && share {
                         // Only new files, none too large for a batch.
                         sched.set_batch_start(slow_first_copy);
@@ -7048,11 +7065,9 @@ fn run_transfer(
                         // Without streaming only new files get more workers.
                         // Something can still have appeared to be replaced.
                         && (!streaming_ready()
-                            || !streaming_all_batched.get()
+                            || !all_small_jobs
                             || (!streaming_replacement.get()
-                                && !has_batch_replacement(&jobs, streaming_checked_jobs.get()))
-                            || (streaming_checked_jobs.get()..jobs.len())
-                                .any(|idx| jobs[idx].entry.size > streaming_batch_limit))
+                                && !has_batch_replacement(&jobs, streaming_checked_jobs.get())))
                     {
                         sched.set_batch_start(0);
                     }

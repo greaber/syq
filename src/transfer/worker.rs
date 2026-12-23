@@ -373,17 +373,18 @@ impl Worker {
         !self.gate.allowed(self.id) || self.should_reconnect()
     }
 
-    /// Whether the worker is to publish the file, whose last range `h` was.
-    fn completes_file(&self, h: &RangeHandle) -> bool {
+    /// Mark `h` finished. Returns what publishing its file takes, if that is
+    /// what the worker is to do next.
+    fn completes_file(&self, h: &RangeHandle) -> Option<crate::sched::PublicationGuard> {
         if self.src.is_dead() {
             // It has closed its source, which publishing takes. Nothing of the
             // range is left to copy, so if the others have finished meanwhile,
             // this only leaves the publication to one of them.
             let end = h.lock().unwrap().end;
             self.sched.retry_range(h, end);
-            return false;
+            return None;
         }
-        self.sched.range_done(h)
+        self.sched.range_done_for_publish(h)
     }
 
     /// How large a block to send at most, and how much to have on its way. A
@@ -841,8 +842,8 @@ impl Worker {
                     self.sched.range_done(&h);
                     return Ok(());
                 }
-                if self.completes_file(&h) {
-                    self.publish(idx, None)?;
+                if let Some(guard) = self.completes_file(&h) {
+                    self.publish_with(idx, None, guard)?;
                 }
             }
             Item::Patch(patch) => {
@@ -2467,8 +2468,9 @@ impl Worker {
                 return self.complete_link(job);
             }
             Plan::Copied => {
+                let guard = self.sched.begin_publication(idx);
                 self.sched.ranges_ready(idx, vec![]);
-                return self.publish(idx, None);
+                return self.publish_with(idx, None, guard);
             }
         };
         let to_send: u64 = ranges.iter().map(|(o, e)| e - o).sum();
@@ -2481,6 +2483,7 @@ impl Worker {
                 .fetch_add(size - to_send, Relaxed);
         }
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
+        let empty_guard = ranges.is_empty().then(|| self.sched.begin_publication(idx));
         match self.sched.start_ranges(idx, ranges, upload_piece) {
             Some(h) => {
                 let start = h.lock().unwrap().pos;
@@ -2495,11 +2498,15 @@ impl Worker {
                     self.sched.range_done(&h);
                     return Ok(());
                 }
-                if self.completes_file(&h) {
-                    self.publish(idx, None)?;
+                if let Some(guard) = self.completes_file(&h) {
+                    self.publish_with(idx, None, guard)?;
                 }
             }
-            None => self.publish(idx, matched)?,
+            None => self.publish_with(
+                idx,
+                matched,
+                empty_guard.unwrap_or_else(|| self.sched.begin_publication(idx)),
+            )?,
         }
         Ok(())
     }

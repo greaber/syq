@@ -767,7 +767,8 @@ impl Engine {
             // asked about at once.
             let unknown = plan
                 .iter()
-                .filter(|source| self.remembered_upload(source).is_none());
+                .filter(|source| self.remembered_upload(source).is_none())
+                .filter(|source| !self.comparable(source));
             let many = discovery::BACKGROUND_KEYS;
             if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
@@ -775,6 +776,7 @@ impl Engine {
                 })
                 .await?;
             }
+            self.compare_plan(&plan).await?;
             // The complete listing that pruning needs shows these too.
             if self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
@@ -961,7 +963,9 @@ impl Engine {
                 mut prune,
                 mut service_times,
                 single_object: _,
-            } = self.download_plan(&destination.prefix).await?;
+            } = self
+                .download_plan(&destination.prefix, Some(&destination))
+                .await?;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
@@ -1997,6 +2001,16 @@ impl Engine {
                 Listed::Absent => false,
                 Listed::Present(size) => size == object.size,
             });
+        if remembered.is_none() && listed != Listed::Absent {
+            let size = match listed {
+                Listed::Present(size) => size,
+                _ => source.object_size(),
+            };
+            let outcome = (size == source.object_size()).then(|| self.listed_upload(&source));
+            if let Some(outcome) = outcome.flatten() {
+                return Ok(UploadPreparation::Finished(outcome));
+            }
+        }
         let head = if listed == Listed::Absent || remembered.is_some() {
             None
         } else {
@@ -2096,11 +2110,17 @@ impl Engine {
             }
         });
         let mut basis = MatchBasis::quick(source.kind(), self.args.copy_policy.compare);
-        if requested_algorithm.is_none()
-            && existing
-                .as_ref()
-                .is_some_and(|o| self.upload_contents_match(&source, size, o))
-        {
+        let quick = existing
+            .as_ref()
+            .is_some_and(|object| self.upload_contents_match(&source, size, object));
+        let known = !quick
+            && existing.as_ref().is_some_and(|object| {
+                object.kind() == source.kind() && self.known_same(object, &source.meta)
+            });
+        if requested_algorithm.is_none() && (quick || known) {
+            if known {
+                basis = MatchBasis::StoredHash;
+            }
             if source.kind() == ObjectKind::File {
                 // Opening validates the pinned scan identity without reading the
                 // body. Explicit content checks still take the hashing path.
@@ -2156,12 +2176,33 @@ impl Engine {
         // existing object, or checksums that all requests carry. Whether the
         // service has asked for Content-MD5 in this run must not matter: a
         // rerun could not go on with an upload that began the other way.
-        let unread = size > part_size
+        let mut unread = size > part_size
             && source.kind() == ObjectKind::File
             && requested_algorithm.is_none()
-            && comparison_algorithm.is_none()
             && algorithm == Algorithm::None
             && !super::checksum::plain_http(self.options.endpoint.as_deref());
+        // Comparing with a checksum of the service takes a read of its own, which
+        // most often finds that there is nothing to send. A file that differs
+        // is read again as it is sent. Where the object has a stored hash, one
+        // read finds that and the one to store.
+        let of_service = stored_hash.is_some()
+            && comparable
+                .and_then(|object| object.metadata.as_ref()?.hash.as_ref())
+                .is_none();
+        let compared = match comparison_algorithm {
+            Some(algorithm) if unread && of_service => {
+                let turn = self.turn_to_read_first().await?;
+                let source = source.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    let _turn = turn;
+                    let hash = local::hash_file_as(source.open()?, algorithm)?;
+                    source.open().map(|_| hash)
+                });
+                Some(read.await??)
+            }
+            _ => None,
+        };
+        unread &= comparison_algorithm.is_none() || compared.is_some();
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
         let reservation = if self.authorization.is_none()
@@ -2206,6 +2247,13 @@ impl Engine {
                 ));
             }
             let file = source_clone.open()?;
+            #[cfg(debug_assertions)]
+            if !unread {
+                crate::fsops::record_test_event(
+                    "SYQ_TEST_LOCAL_HASHES",
+                    format_args!("hash {size}"),
+                )?;
+            }
             if let Some(reservation) = reservation {
                 let trace = super::diagnostics::upload_buffer(reservation.num_permits() as u64);
                 let held = super::file_body::Held::read(&file, size, (reservation, trace))?;
@@ -2249,7 +2297,7 @@ impl Engine {
         .await??;
         let (whole_digest, comparison_digest, checksums) = match hashes {
             Some(hashes) => (Some(hashes.whole), hashes.comparison, hashes.checksums),
-            None => (None, None, Vec::new()),
+            None => (None, compared, Vec::new()),
         };
         if let Some(expected) = expected_hash {
             if !whole_digest
@@ -2271,6 +2319,7 @@ impl Engine {
         } else {
             upload_identity(algorithm, size, part_size, &checksums, &metadata)
         };
+        let mut asked = None;
         let mut same_contents = existing
             .as_ref()
             .is_some_and(|object| self.upload_contents_match(&source, size, object));
@@ -2301,13 +2350,13 @@ impl Engine {
                         .map(|head| client::from_head(&source.key, &head))
                         .transpose()?
                         .inspect(|object| self.learn(object, clock));
-                    same_contents = object.is_some_and(|object| {
-                        let hash = self.stored_comparison_hash(&object);
-                        (object.kind(), object.size) == (source.kind(), size)
-                            && hash.is_some_and(|(stored, hash)| {
-                                stored == algorithm && hash.eq_ignore_ascii_case(&source_hash)
-                            })
-                    });
+                    let still = |object: &Object| {
+                        let seen = self.seen.get();
+                        object.kind() == source.kind()
+                            && seen.is_some_and(|seen| seen.has_contents_of(&source.key, object))
+                    };
+                    same_contents = object.as_ref().is_some_and(still);
+                    asked = object;
                 }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
@@ -2327,6 +2376,11 @@ impl Engine {
             ))
         );
         if same_contents {
+            if source.kind() == ObjectKind::File {
+                let reported = existing.as_ref().filter(|_| head.is_some());
+                let reported = asked.as_ref().or(reported);
+                self.found_same(&source.key, reported, &source.meta);
+            }
             return self
                 .prepare_accepted_upload(
                     source,
@@ -3015,17 +3069,22 @@ impl Engine {
     }
 
     /// Everything under a source prefix, from its `first` page on where that has
-    /// been read.
+    /// been read. `here` tells whether a download goes to a directory that has
+    /// something in it.
     async fn list_source(
         &self,
         base: &str,
         matcher: Option<&ignore::gitignore::Gitignore>,
         prefix: &str,
         first: Option<Page>,
+        here: bool,
     ) -> Result<client::Listing> {
         let locations = &self.args.native.locations;
         let sources = &locations[..locations.len() - 1];
         self.recall_downloads(base, sources);
+        if let Some(seen) = self.seen.get().filter(|_| here) {
+            self.compare(seen);
+        }
         let bucket = self.options.route.source_bucket();
         // The names after this one are looked up meanwhile.
         let requests = (sources.len() > 1).then(|| self.source_requests());
@@ -3047,12 +3106,23 @@ impl Engine {
                 requests,
                 first,
                 seen: self.seen.get().map(Arc::as_ref),
+                // With records but no note, there were not several. What
+                // decides about deletions takes no shortcut without one.
+                again: here
+                    && !self.args.delete
+                    && self.seen.get().is_some_and(|seen| seen.is_empty()),
             },
         )
         .await
     }
 
-    async fn download_plan(self: &Arc<Self>, destination_prefix: &str) -> Result<DownloadPlan> {
+    /// Plan a copy from the objects it names. A download gives its
+    /// `destination`, which can show that it has been there before.
+    async fn download_plan(
+        self: &Arc<Self>,
+        destination_prefix: &str,
+        destination: Option<&Arc<Destination>>,
+    ) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
         let count = self.args.native.locations.len() - 1;
         let base: Arc<str> = local::key_path(
@@ -3174,8 +3244,9 @@ impl Engine {
         if locations.len() == 1 {
             self.recall_downloads(&base, locations);
         }
-        let list = async |prefix: &str, first| {
-            self.list_source(&base, matcher.as_deref(), prefix, first)
+        let list = async |prefix: &str, path: &str, first| {
+            let here = recall::holds_files(destination, path);
+            self.list_source(&base, matcher.as_deref(), prefix, first, here)
                 .await
         };
         // Look up several names side by side, and read the first page of each
@@ -3197,6 +3268,7 @@ impl Engine {
         };
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
+            let destination = destination.cloned();
             async move {
                 engine.check_cancelled()?;
                 let selector = selector?;
@@ -3231,12 +3303,13 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let head = engine.source_head(key, ask_checksums);
-                    let expected = maybe && engine.expects_directory(sources);
+                    let here = maybe && recall::holds_files(destination.as_ref(), &selector.1);
+                    let expected = maybe && engine.expects_directory(sources, here);
                     let listing = async {
                         match expected {
                             true => {
                                 let matcher = matcher.as_deref();
-                                let list = engine.list_source(&base, matcher, &path, None);
+                                let list = engine.list_source(&base, matcher, &path, None, here);
                                 // Listing takes much state, which the other
                                 // lookups have no use for.
                                 Some(Box::pin(list).await)
@@ -3263,6 +3336,13 @@ impl Engine {
                         copy_source = source;
                     } else {
                         exact = source.map(|(object, _)| object);
+                        // Its file need not be read again if that was compared.
+                        if exact
+                            .as_ref()
+                            .is_some_and(|object| object.size > super::seen::LARGE)
+                        {
+                            engine.recall_downloads(&base, sources);
+                        }
                     }
                 }
                 if maybe && exact.is_none() && ahead() {
@@ -3297,12 +3377,12 @@ impl Engine {
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
                 if let Some(first) = first.take() {
-                    Some(list(&prefix, Some(first)).await?)
+                    Some(list(&prefix, &path, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
                     let ((), listed) = tokio::try_join!(
                         self.check_prefix(source_bucket, &key),
-                        list(&prefix, None)
+                        list(&prefix, &path, None)
                     )?;
                     Some(listed)
                 }
@@ -3369,7 +3449,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, first.take()).await?,
+                        None => list(&prefix, &path, first.take()).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -3805,6 +3885,11 @@ impl Engine {
         let mut marker = (selected == Some(true) && permitted == Some(true))
             .then(|| self.unchanged_download(job, existing))
             .flatten();
+        let directory = job.kind == ObjectKind::Dir && existing.is_some_and(|m| m.is_dir());
+        let wanted = selected == Some(true) && permitted == Some(true);
+        if directory && marker.is_none() && wanted && self.keeps_directory(job) {
+            return Ok(Outcome::ExistingDirectory);
+        }
         if let Some(object) = marker.take_if(|object| object.kind() == ObjectKind::File) {
             let metadata = object.metadata_or_plain();
             let (args, preview) = (&self.args, self.args.dry_run);
@@ -3819,6 +3904,11 @@ impl Engine {
             )? {
                 let basis = MatchBasis::quick(ObjectKind::File, args.copy_policy.compare);
                 return Ok(self.kept(object.size, change, basis));
+            }
+        }
+        if marker.is_none() && wanted {
+            if let Some(outcome) = self.listed_download(job, root, &path, existing) {
+                return Ok(outcome);
             }
         }
         let mut initial_slot = None;
@@ -4074,6 +4164,10 @@ impl Engine {
             unchanged = !self.args.checksum
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
                     || (explicit.mtime.is_none() && same_time));
+            if !unchanged && self.known_same(&object, &m) {
+                basis = MatchBasis::StoredHash;
+                unchanged = true;
+            }
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
                 match self.verify_download(root, &path, &object, same_time).await {
@@ -4089,6 +4183,11 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
                 unchanged = checked.is_some();
+                // It could be another file than the one seen before.
+                let same = |hashed: &Hashed| hashed.state == FileState::from(&m);
+                if !same_time && checked.as_ref().is_some_and(same) {
+                    self.found_same(&object.key, Some(&object), &m);
+                }
             }
         }
         anyhow::ensure!(
@@ -5319,6 +5418,12 @@ impl Engine {
                     .as_deref()
                     .map(|sha256| (ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256))
             })
+            .or_else(|| {
+                // Where the ETag is something else, no file matches it, and is
+                // copied as without it.
+                let md5 = checksums.md5.as_deref()?;
+                Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), md5))
+            })
     }
     async fn remote_hash_as(
         self: &Arc<Self>,
@@ -5894,6 +5999,17 @@ impl FileState {
     }
 }
 
+impl From<&crate::rooted::RootMetadata> for FileState {
+    fn from(metadata: &crate::rooted::RootMetadata) -> Self {
+        Self {
+            identity: (metadata.dev, metadata.ino),
+            len: metadata.len,
+            mtime: (metadata.mtime, metadata.mtime_nsec.into()),
+            ctime: (metadata.ctime, metadata.ctime_nsec.into()),
+        }
+    }
+}
+
 /// The digests a file was found to match, and the file as it was before
 /// they were computed.
 #[derive(Clone, Debug)]
@@ -6312,6 +6428,7 @@ mod tests {
                     checksums: crate::s3::checksum::ProviderChecksums {
                         sha256: sha256.map(str::to_owned),
                         crc64_nvme: crc64.map(str::to_owned),
+                        md5: None,
                     },
                     mtime: 10,
                 }
@@ -6359,9 +6476,25 @@ mod tests {
             default.stored_comparison_hash(&crc_only),
             Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
         );
+        // Nor does anything else go by an MD5, which comes last.
+        let with_md5 = |object: &Object| {
+            let mut object = object.clone();
+            object.checksums.md5 = Some("m".into());
+            object
+        };
+        let crc = with_md5(&crc_only);
+        assert_eq!(
+            default.stored_comparison_hash(&with_md5(&make_object(None, None, None))),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), "m"))
+        );
+        assert_eq!(
+            default.stored_comparison_hash(&crc),
+            Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
+        );
         for engine in strict {
             assert_eq!(engine.stored_comparison_hash(&sha_and_crc), None);
             assert_eq!(engine.stored_comparison_hash(&crc_only), None);
+            assert_eq!(engine.stored_comparison_hash(&crc), None);
         }
     }
 }

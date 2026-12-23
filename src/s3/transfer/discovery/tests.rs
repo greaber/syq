@@ -173,7 +173,9 @@ async fn at_copy_start(bucket: &Bucket, prefix: &str, plan: &[String]) -> Discov
         decisions: walk.decisions,
         reach: vec![reach],
         waits: true,
-        tasks: Vec::new(),
+        tasks: Default::default(),
+        later: Default::default(),
+        sample: Default::default(),
     }
 }
 
@@ -325,7 +327,9 @@ async fn keys_outside_every_named_prefix_are_decided_at_once() {
         decisions,
         reach: vec![reach],
         waits: true,
-        tasks: Vec::new(),
+        tasks: Default::default(),
+        later: Default::default(),
+        sample: Default::default(),
     };
     let at = |key: &str| plan.iter().position(|planned| planned == key).unwrap();
     // A named file and a lone key are checked with HEAD, whatever the walk.
@@ -369,7 +373,9 @@ async fn keys_the_listing_has_not_decided_are_presigned() {
         decisions: discovery.decisions.clone(),
         reach: vec![reach],
         waits: true,
-        tasks: Vec::new(),
+        tasks: Default::default(),
+        later: Default::default(),
+        sample: Default::default(),
     };
     assert_eq!(
         presigned(&cp(&[]), None, Some(&ended), &plan).await,
@@ -1345,7 +1351,9 @@ async fn in_another_order_no_key_waits_for_the_listing() {
         decisions: Arc::new(Decisions::new(2)),
         reach: vec![reach],
         waits: false,
-        tasks: Vec::new(),
+        tasks: Default::default(),
+        later: Default::default(),
+        sample: Default::default(),
     };
     let lookup = discovery.lookup(1);
     let listed = tokio::time::timeout(std::time::Duration::from_secs(5), lookup).await;
@@ -1437,7 +1445,9 @@ async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
         decisions: decisions.clone(),
         reach: vec![reach],
         waits: false,
-        tasks: Vec::new(),
+        tasks: Default::default(),
+        later: Default::default(),
+        sample: Default::default(),
     };
     assert!(engine.discovery.set(discovery).is_ok());
     let engine = Arc::new(engine);
@@ -1480,14 +1490,25 @@ async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
 }
 
 #[test]
-fn a_listing_of_at_most_one_object_settles_every_key() {
+fn a_short_complete_listing_settles_every_key() {
     let plan = ["d/a".to_owned(), "d/b".to_owned()];
-    for (object, expected) in [
-        (None, [Listed::Absent, Listed::Absent]),
-        (Some(("d/a", 3)), [Listed::Present(3), Listed::Absent]),
+    let entry = |(key, size): (&str, u64)| listing::engine::Entry {
+        key: key.to_owned(),
+        size,
+        last_modified: None,
+        etag: None,
+        storage_class: None,
+    };
+    for (objects, expected) in [
+        (&[][..], [Listed::Absent, Listed::Absent]),
+        (&[("d/a", 3)], [Listed::Present(3), Listed::Absent]),
+        (
+            &[("d/z", 1), ("d/b", 4)],
+            [Listed::Absent, Listed::Present(4)],
+        ),
     ] {
         let mut walk = walk("d/", &plan);
-        walk.settle(object);
+        walk.settle(&objects.iter().copied().map(entry).collect::<Vec<_>>());
         assert_eq!(walk.decided, 2);
         assert_eq!([0, 1].map(|index| walk.decisions.get(index)), expected);
     }

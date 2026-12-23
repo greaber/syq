@@ -1618,6 +1618,9 @@ pub(super) struct ListOptions<'a> {
     pub first: Option<super::listing::engine::Page>,
     /// Told of each listed object, and tells where a listing found them.
     pub seen: Option<&'a super::seen::Seen>,
+    /// Whether the prefix probably holds several directories, as when an
+    /// earlier copy made one here.
+    pub again: bool,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1645,6 +1648,7 @@ pub(super) async fn list_limited(
         requests,
         first,
         seen,
+        again,
     } = options;
     use super::listing::{
         self,
@@ -1743,6 +1747,10 @@ pub(super) async fn list_limited(
     let mut plan = places
         .and_then(|seen| seen.expected(prefix))
         .and_then(|expected| expected.plan(&store, concurrency));
+    let mut ahead = again
+        && places.is_some()
+        && plan.is_none()
+        && engine::split::goes_ahead(&store, concurrency);
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {
@@ -1755,7 +1763,7 @@ pub(super) async fn list_limited(
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
         let mut objects = ListingObjects::new(retain_times);
-        if let Some(plan) = plan.take() {
+        if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
                 if let Some(seen) = seen {
                     seen.listed(&entry);
@@ -1763,8 +1771,19 @@ pub(super) async fn list_limited(
                 objects.push(entry.key, entry.size, entry.last_modified);
                 Ok(())
             };
-            match engine::split::list_expected(&store, plan, concurrency, &mut emit).await {
-                Ok(()) => {
+            let noted = plan.is_some();
+            let listed = match plan.take() {
+                Some(plan) => engine::split::list_expected(&store, plan, concurrency, &mut emit)
+                    .await
+                    .map(|()| None),
+                None => {
+                    ahead = false;
+                    engine::split::list_ahead(&store, prefix, concurrency, &mut emit).await
+                }
+            };
+            match listed {
+                Ok(Some(page)) => *store.first.lock().unwrap() = Some(page),
+                Ok(None) => {
                     objects.sort();
                     if let Some(seen) = places {
                         seen.found(prefix, objects.places(&store, prefix));
@@ -1775,7 +1794,8 @@ pub(super) async fn list_limited(
                         excluded: 0,
                     });
                 }
-                Err(error) if unanswered(&error) => return Err(error),
+                // Without a note, this was only one of two ways to list.
+                Err(error) if noted && unanswered(&error) => return Err(error),
                 // The ordinary listing can still find out what is there. A
                 // service may refuse only what it does not need.
                 Err(_) => {
