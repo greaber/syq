@@ -19,8 +19,10 @@ use super::{
     admission::parallel,
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
+    file_body::SentSum,
     listing::engine::Page,
     local::{self, Destination, Source},
+    part_sum::{Key, PartCheck, PartSum},
     report::{self, MatchBasis, Outcome},
     state::State,
     tuning::HELD_UPLOAD_LIMIT,
@@ -238,6 +240,13 @@ pub(super) struct Engine {
     discovery: OnceLock<Discovery>,
     /// What earlier copies learned about the objects this one lists.
     seen: OnceLock<Arc<Seen>>,
+    /// What a listing of the source shows, for a copy between buckets.
+    sources: OnceLock<Arc<Seen>>,
+    /// Told once a copy between buckets lists its source.
+    listing: tokio::sync::Notify,
+    listed_source: std::sync::atomic::AtomicBool,
+    /// The first few keys of the destination, under this prefix.
+    sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -329,6 +338,8 @@ struct UploadState {
     metadata: Metadata,
     #[serde(default, skip_serializing_if = "Algorithm::is_sha256")]
     algorithm: Algorithm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part_key: Option<Key>,
     // Comes last: `State::add` adds parts at the end of the record.
     #[serde(default)]
     completed: BTreeMap<i32, UploadedPart>,
@@ -337,12 +348,15 @@ struct UploadState {
 struct UploadedPart {
     etag: String,
     // An upload without request checksums identifies parts by ETag alone,
-    // or by their BLAKE3 hash if it does not know the whole file's.
+    // or by their sum if it does not know the hash of the whole file.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     checksum: String,
     length: u64,
 }
 impl UploadState {
+    fn part_check(&self) -> PartCheck {
+        PartCheck::new(self.part_key, HashAlgorithm::Blake3)
+    }
     fn acknowledged_part(&self, number: i32, etag: &str, checksum: &str, length: u64) -> bool {
         self.completed
             .get(&number)
@@ -460,8 +474,15 @@ struct DownloadState {
     ino: u64,
     #[serde(default)]
     hash_algorithm: HashAlgorithm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part_key: Option<Key>,
     // Comes last: `State::add` adds parts at the end of the record.
     parts: BTreeMap<u64, String>,
+}
+impl DownloadState {
+    fn part_check(&self) -> PartCheck {
+        PartCheck::new(self.part_key, self.hash_algorithm)
+    }
 }
 
 fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S::Error> {
@@ -638,6 +659,10 @@ impl Engine {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
+            sampled: Default::default(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
@@ -658,9 +683,9 @@ impl Engine {
         let work = async move {
             let result = engine.clone().copy().await;
             // What was learned holds however the copy ended.
-            if let Some(seen) = engine.seen.get().filter(|_| !engine.args.dry_run) {
-                seen.save();
-            }
+            let seen = engine.seen.get().into_iter().chain(engine.sources.get());
+            seen.filter(|_| !engine.args.dry_run)
+                .for_each(|seen| seen.save());
             result
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
@@ -767,7 +792,8 @@ impl Engine {
             // asked about at once.
             let unknown = plan
                 .iter()
-                .filter(|source| self.remembered_upload(source).is_none());
+                .filter(|source| self.remembered_upload(source).is_none())
+                .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
             if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
@@ -775,6 +801,7 @@ impl Engine {
                 })
                 .await?;
             }
+            self.compare_plan(&plan).await?;
             // The complete listing that pruning needs shows these too.
             if self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
@@ -961,7 +988,9 @@ impl Engine {
                 mut prune,
                 mut service_times,
                 single_object: _,
-            } = self.download_plan(&destination.prefix).await?;
+            } = self
+                .download_plan(&destination.prefix, Some(&destination))
+                .await?;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
@@ -1523,7 +1552,8 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
-        if plan.len() < 2 {
+        // A copy between buckets may have listed all of it beside the source.
+        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -1587,7 +1617,13 @@ impl Engine {
                 }
                 plan.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
                 let keys = discovery::Keys::new(plan.iter().map(&key));
-                let whole = discovery::Segment::whole(prefixes[0].clone(), &keys);
+                // A copy between buckets may have had a look at it already.
+                let (prefix, first) = match self.sampled.lock().unwrap().take() {
+                    Some((prefix, page)) => (prefix, Some(page)),
+                    None => (prefixes[0].clone(), None),
+                };
+                let whole = discovery::Segment::whole(prefix, &keys);
+                let keys = keys.after(first);
                 return self.start_discovery(vec![whole], keys).await;
             }
             // Under signatures, each signed prefix is listed for the planned
@@ -1978,7 +2014,7 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
-        if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
+        if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
             return Ok(UploadPreparation::Finished(Outcome::existence_skip(
@@ -1995,8 +2031,18 @@ impl Engine {
                 Listed::Unknown => true,
                 // A later listing knows better.
                 Listed::Absent => false,
-                Listed::Present(size) => size == object.size,
+                Listed::Present(size) | Listed::Copied(size) => size == object.size,
             });
+        if remembered.is_none() && listed != Listed::Absent {
+            let size = match listed {
+                Listed::Present(size) => size,
+                _ => source.object_size(),
+            };
+            let outcome = (size == source.object_size()).then(|| self.listed_upload(&source));
+            if let Some(outcome) = outcome.flatten() {
+                return Ok(UploadPreparation::Finished(outcome));
+            }
+        }
         let head = if listed == Listed::Absent || remembered.is_some() {
             None
         } else {
@@ -2008,7 +2054,7 @@ impl Engine {
                 && match listed {
                     Listed::Unknown => true,
                     Listed::Absent => false,
-                    Listed::Present(listed_size) => listed_size == source.meta.len,
+                    Listed::Present(size) | Listed::Copied(size) => size == source.meta.len,
                 };
             let unresolved = position.filter(|_| {
                 ask_checksums
@@ -2096,11 +2142,17 @@ impl Engine {
             }
         });
         let mut basis = MatchBasis::quick(source.kind(), self.args.copy_policy.compare);
-        if requested_algorithm.is_none()
-            && existing
-                .as_ref()
-                .is_some_and(|o| self.upload_contents_match(&source, size, o))
-        {
+        let quick = existing
+            .as_ref()
+            .is_some_and(|object| self.upload_contents_match(&source, size, object));
+        let known = !quick
+            && existing.as_ref().is_some_and(|object| {
+                object.kind() == source.kind() && self.known_same(object, &source.meta)
+            });
+        if requested_algorithm.is_none() && (quick || known) {
+            if known {
+                basis = MatchBasis::StoredHash;
+            }
             if source.kind() == ObjectKind::File {
                 // Opening validates the pinned scan identity without reading the
                 // body. Explicit content checks still take the hashing path.
@@ -2156,12 +2208,33 @@ impl Engine {
         // existing object, or checksums that all requests carry. Whether the
         // service has asked for Content-MD5 in this run must not matter: a
         // rerun could not go on with an upload that began the other way.
-        let unread = size > part_size
+        let mut unread = size > part_size
             && source.kind() == ObjectKind::File
             && requested_algorithm.is_none()
-            && comparison_algorithm.is_none()
             && algorithm == Algorithm::None
             && !super::checksum::plain_http(self.options.endpoint.as_deref());
+        // Comparing with a checksum of the service takes a read of its own, which
+        // most often finds that there is nothing to send. A file that differs
+        // is read again as it is sent. Where the object has a stored hash, one
+        // read finds that and the one to store.
+        let of_service = stored_hash.is_some()
+            && comparable
+                .and_then(|object| object.metadata.as_ref()?.hash.as_ref())
+                .is_none();
+        let compared = match comparison_algorithm {
+            Some(algorithm) if unread && of_service => {
+                let turn = self.turn_to_read_first().await?;
+                let source = source.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    let _turn = turn;
+                    let hash = local::hash_file_as(source.open()?, algorithm)?;
+                    source.open().map(|_| hash)
+                });
+                Some(read.await??)
+            }
+            _ => None,
+        };
+        unread &= comparison_algorithm.is_none() || compared.is_some();
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
         let reservation = if self.authorization.is_none()
@@ -2206,6 +2279,13 @@ impl Engine {
                 ));
             }
             let file = source_clone.open()?;
+            #[cfg(debug_assertions)]
+            if !unread {
+                crate::fsops::record_test_event(
+                    "SYQ_TEST_LOCAL_HASHES",
+                    format_args!("hash {size}"),
+                )?;
+            }
             if let Some(reservation) = reservation {
                 let trace = super::diagnostics::upload_buffer(reservation.num_permits() as u64);
                 let held = super::file_body::Held::read(&file, size, (reservation, trace))?;
@@ -2249,7 +2329,7 @@ impl Engine {
         .await??;
         let (whole_digest, comparison_digest, checksums) = match hashes {
             Some(hashes) => (Some(hashes.whole), hashes.comparison, hashes.checksums),
-            None => (None, None, Vec::new()),
+            None => (None, compared, Vec::new()),
         };
         if let Some(expected) = expected_hash {
             if !whole_digest
@@ -2271,6 +2351,7 @@ impl Engine {
         } else {
             upload_identity(algorithm, size, part_size, &checksums, &metadata)
         };
+        let mut asked = None;
         let mut same_contents = existing
             .as_ref()
             .is_some_and(|object| self.upload_contents_match(&source, size, object));
@@ -2301,13 +2382,13 @@ impl Engine {
                         .map(|head| client::from_head(&source.key, &head))
                         .transpose()?
                         .inspect(|object| self.learn(object, clock));
-                    same_contents = object.is_some_and(|object| {
-                        let hash = self.stored_comparison_hash(&object);
-                        (object.kind(), object.size) == (source.kind(), size)
-                            && hash.is_some_and(|(stored, hash)| {
-                                stored == algorithm && hash.eq_ignore_ascii_case(&source_hash)
-                            })
-                    });
+                    let still = |object: &Object| {
+                        let seen = self.seen.get();
+                        object.kind() == source.kind()
+                            && seen.is_some_and(|seen| seen.has_contents_of(&source.key, object))
+                    };
+                    same_contents = object.as_ref().is_some_and(still);
+                    asked = object;
                 }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
@@ -2327,6 +2408,11 @@ impl Engine {
             ))
         );
         if same_contents {
+            if source.kind() == ObjectKind::File {
+                let reported = existing.as_ref().filter(|_| head.is_some());
+                let reported = asked.as_ref().or(reported);
+                self.found_same(&source.key, reported, &source.meta);
+            }
             return self
                 .prepare_accepted_upload(
                     source,
@@ -2510,14 +2596,11 @@ impl Engine {
                 let sent_before = |index: u64| {
                     let number = index as i32 + 1;
                     let length = part_size.min(size - index * part_size);
-                    unread
-                        && uploaded.get(&number).is_some_and(|(etag, _, listed)| {
-                            *listed == Some(length)
-                                && upload
-                                    .completed
-                                    .get(&number)
-                                    .is_some_and(|part| part.etag == *etag && part.length == length)
-                        })
+                    let (etag, _, listed) = uploaded.get(&number).filter(|_| unread)?;
+                    let same = |part: &&UploadedPart| {
+                        part.etag == *etag && part.length == length && *listed == Some(length)
+                    };
+                    upload.completed.get(&number).filter(same)
                 };
                 // Both streams below can send parts of this file.
                 let sending = tokio::sync::Semaphore::new(self.part_workers());
@@ -2550,11 +2633,12 @@ impl Engine {
                                 // part from this exact source/recovery record.
                                 Algorithm::Md5 | Algorithm::None => {
                                     let now;
-                                    let checksum = if sent_before(index) {
+                                    let checksum = if let Some(part) = sent_before(index) {
                                         now = self
-                                            .part_hash(
+                                            .part_sum(
                                                 payload.as_ref(),
                                                 source,
+                                                upload.part_check().again(&part.checksum),
                                                 (offset, length),
                                                 failed,
                                             )
@@ -2618,7 +2702,7 @@ impl Engine {
                                                 .await?;
                                             }
                                             let sent =
-                                                unread.then(super::file_body::SentHash::default);
+                                                unread.then(|| SentSum::new(upload.part_check()));
                                             let body =
                                                 upload_body(payload, offset, length, sent.clone());
                                             let body = report.on(body);
@@ -2685,7 +2769,7 @@ impl Engine {
                 };
                 // Check the parts sent before while the others are sent.
                 let (check, send) =
-                    (0..size.div_ceil(part_size)).partition(|&index| sent_before(index));
+                    (0..size.div_ceil(part_size)).partition(|&index| sent_before(index).is_some());
                 let results =
                     stream::select(run(send, self.part_workers()), run(check, PART_CHECKS))
                         .inspect(|result| {
@@ -2755,11 +2839,12 @@ impl Engine {
             Ok(())
         }
     }
-    /// The hash of a part that an earlier run has sent, as the file has it now.
-    async fn part_hash(
+    /// The sum of a part that an earlier run has sent, as the file has it now.
+    async fn part_sum(
         &self,
         payload: Option<&Payload>,
         source: &Source,
+        sum: PartSum,
         (offset, length): (u64, u64),
         failed: &Failed,
     ) -> Result<String> {
@@ -2772,7 +2857,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || {
             // The read goes on if the copy no longer waits for it.
             let _turn = turn;
-            opened.blake3(offset, length, go_on)
+            opened.part_sum(sum, offset, length, go_on)
         })
         .await?
     }
@@ -2961,6 +3046,8 @@ impl Engine {
                 .context("create multipart upload")?;
             let record = UploadState {
                 schema: algorithm.schema(),
+                // Only the parts of a file that was not read before have sums.
+                part_key: is_unread(&digest).then(Key::random).flatten(),
                 digest,
                 part_size,
                 metadata: metadata.clone(),
@@ -3015,20 +3102,29 @@ impl Engine {
     }
 
     /// Everything under a source prefix, from its `first` page on where that has
-    /// been read.
+    /// been read. `here` tells whether a download goes to a directory that has
+    /// something in it.
     async fn list_source(
         &self,
         base: &str,
         matcher: Option<&ignore::gitignore::Gitignore>,
         prefix: &str,
         first: Option<Page>,
+        here: bool,
     ) -> Result<client::Listing> {
         let locations = &self.args.native.locations;
         let sources = &locations[..locations.len() - 1];
         self.recall_downloads(base, sources);
+        self.listed_source.store(true, Relaxed);
+        self.listing.notify_one();
+        if let Some(seen) = self.seen.get().filter(|_| here) {
+            self.compare(seen);
+        }
         let bucket = self.options.route.source_bucket();
-        // The names after this one are looked up meanwhile.
-        let requests = (sources.len() > 1).then(|| self.source_requests());
+        // The names after this one are looked up meanwhile, or the destination
+        // is listed.
+        let both = self.lists_both();
+        let requests = (sources.len() > 1 || both).then(|| self.source_requests());
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
@@ -3046,13 +3142,29 @@ impl Engine {
                 slots: None,
                 requests,
                 first,
-                seen: self.seen.get().map(Arc::as_ref),
+                seen: self.source_records().map(Arc::as_ref),
+                // With records, or a note that names none, there were not
+                // several. What decides about deletions takes no shortcut without one.
+                again: (both
+                    && sources.len() == 1
+                    && self.sources.get().is_some_and(|seen| !seen.knows_places()))
+                    || (here
+                        && !self.args.delete
+                        && self.seen.get().is_some_and(|seen| seen.is_empty())),
+                beside: both,
+                decided: false,
             },
         )
         .await
     }
 
-    async fn download_plan(self: &Arc<Self>, destination_prefix: &str) -> Result<DownloadPlan> {
+    /// Plan a copy from the objects it names. A download gives its
+    /// `destination`, which can show that it has been there before.
+    async fn download_plan(
+        self: &Arc<Self>,
+        destination_prefix: &str,
+        destination: Option<&Arc<Destination>>,
+    ) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
         let count = self.args.native.locations.len() - 1;
         let base: Arc<str> = local::key_path(
@@ -3174,8 +3286,9 @@ impl Engine {
         if locations.len() == 1 {
             self.recall_downloads(&base, locations);
         }
-        let list = async |prefix: &str, first| {
-            self.list_source(&base, matcher.as_deref(), prefix, first)
+        let list = async |prefix: &str, path: &str, first| {
+            let here = recall::holds_files(destination, path);
+            self.list_source(&base, matcher.as_deref(), prefix, first, here)
                 .await
         };
         // Look up several names side by side, and read the first page of each
@@ -3197,6 +3310,7 @@ impl Engine {
         };
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
+            let destination = destination.cloned();
             async move {
                 engine.check_cancelled()?;
                 let selector = selector?;
@@ -3231,12 +3345,13 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let head = engine.source_head(key, ask_checksums);
-                    let expected = maybe && engine.expects_directory(sources);
+                    let here = maybe && recall::holds_files(destination.as_ref(), &selector.1);
+                    let expected = maybe && engine.expects_directory(sources, here);
                     let listing = async {
                         match expected {
                             true => {
                                 let matcher = matcher.as_deref();
-                                let list = engine.list_source(&base, matcher, &path, None);
+                                let list = engine.list_source(&base, matcher, &path, None, here);
                                 // Listing takes much state, which the other
                                 // lookups have no use for.
                                 Some(Box::pin(list).await)
@@ -3263,6 +3378,13 @@ impl Engine {
                         copy_source = source;
                     } else {
                         exact = source.map(|(object, _)| object);
+                        // Its file need not be read again if that was compared.
+                        if exact
+                            .as_ref()
+                            .is_some_and(|object| object.size > super::seen::LARGE)
+                        {
+                            engine.recall_downloads(&base, sources);
+                        }
                     }
                 }
                 if maybe && exact.is_none() && ahead() {
@@ -3297,12 +3419,12 @@ impl Engine {
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
                 if let Some(first) = first.take() {
-                    Some(list(&prefix, Some(first)).await?)
+                    Some(list(&prefix, &path, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
                     let ((), listed) = tokio::try_join!(
                         self.check_prefix(source_bucket, &key),
-                        list(&prefix, None)
+                        list(&prefix, &path, None)
                     )?;
                     Some(listed)
                 }
@@ -3369,7 +3491,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, first.take()).await?,
+                        None => list(&prefix, &path, first.take()).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -3805,6 +3927,11 @@ impl Engine {
         let mut marker = (selected == Some(true) && permitted == Some(true))
             .then(|| self.unchanged_download(job, existing))
             .flatten();
+        let directory = job.kind == ObjectKind::Dir && existing.is_some_and(|m| m.is_dir());
+        let wanted = selected == Some(true) && permitted == Some(true);
+        if directory && marker.is_none() && wanted && self.keeps_directory(job) {
+            return Ok(Outcome::ExistingDirectory);
+        }
         if let Some(object) = marker.take_if(|object| object.kind() == ObjectKind::File) {
             let metadata = object.metadata_or_plain();
             let (args, preview) = (&self.args, self.args.dry_run);
@@ -3819,6 +3946,11 @@ impl Engine {
             )? {
                 let basis = MatchBasis::quick(ObjectKind::File, args.copy_policy.compare);
                 return Ok(self.kept(object.size, change, basis));
+            }
+        }
+        if marker.is_none() && wanted {
+            if let Some(outcome) = self.listed_download(job, root, &path, existing) {
+                return Ok(outcome);
             }
         }
         let mut initial_slot = None;
@@ -4074,6 +4206,10 @@ impl Engine {
             unchanged = !self.args.checksum
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
                     || (explicit.mtime.is_none() && same_time));
+            if !unchanged && self.known_same(&object, &m) {
+                basis = MatchBasis::StoredHash;
+                unchanged = true;
+            }
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
                 match self.verify_download(root, &path, &object, same_time).await {
@@ -4089,6 +4225,11 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
                 unchanged = checked.is_some();
+                // It could be another file than the one seen before.
+                let same = |hashed: &Hashed| hashed.state == FileState::from(&m);
+                if !same_time && checked.as_ref().is_some_and(same) {
+                    self.found_same(&object.key, Some(&object), &m);
+                }
             }
         }
         anyhow::ensure!(
@@ -4288,18 +4429,13 @@ impl Engine {
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
             let part_size = old.part_size;
-            let (parts, algorithm) = (old.parts.clone(), old.hash_algorithm);
+            // Sums with a key stay as they are, and so does the key.
+            record.part_key = old.part_key.or(record.part_key);
+            let (parts, checks) = (old.parts.clone(), (old.part_check(), record.part_check()));
             let downloaded = recorded_bytes(&parts, size, part_size);
-            let new_algorithm = record.hash_algorithm;
             let output = file.try_clone()?;
             let copied = tokio::task::spawn_blocking(move || {
-                seed_download_parts(
-                    &donor,
-                    &output,
-                    (size, part_size),
-                    &parts,
-                    (algorithm, new_algorithm),
-                )
+                seed_download_parts(&donor, &output, (size, part_size), &parts, checks)
             })
             .await
             .map_err(anyhow::Error::from)
@@ -4349,7 +4485,7 @@ impl Engine {
         if state.has_record() && earlier.is_none() {
             cleanup.disarm();
         }
-        let range_algorithm = record.hash_algorithm;
+        let part_check = record.part_check();
         let part_size = record.part_size;
         let reused_partial = !record.parts.is_empty();
         // Fetch only missing parts on resume, even when just one half of
@@ -4433,7 +4569,6 @@ impl Engine {
             .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
                 let output = output.clone();
-                let file = file.clone();
                 let record = record.clone();
                 let object = object.clone();
                 let engine = self.clone();
@@ -4460,18 +4595,6 @@ impl Engine {
                         self.progress.bytes_unchanged.fetch_add(length, Relaxed);
                         return Ok::<_, anyhow::Error>((index, None));
                     }
-                    let previous = record.lock().await.parts.get(&index).cloned();
-                    if let Some(hash) = previous {
-                        let f = file.clone();
-                        let actual = tokio::task::spawn_blocking(move || {
-                            hash_range(&f, offset, length, range_algorithm)
-                        })
-                        .await??;
-                        if actual == hash {
-                            self.progress.bytes_unchanged.fetch_add(length, Relaxed);
-                            return Ok::<_, anyhow::Error>((index, None));
-                        }
-                    }
                     // Hash ranges on more than one executor thread, as
                     // `admission::parallel` does objects.
                     let parallel = limit > 1;
@@ -4485,7 +4608,7 @@ impl Engine {
                                 length,
                                 initial,
                                 slot,
-                                Some((range_algorithm, part_size)),
+                                Some((part_check, part_size)),
                                 tree.as_mut(),
                                 sample.as_deref().map(|r| (r, index)),
                                 Some(&siblings),
@@ -4779,7 +4902,7 @@ impl Engine {
                         object.size,
                         initial,
                         initial_slot,
-                        algorithm.map(|algorithm| (algorithm, object.size)),
+                        algorithm.map(|algorithm| (algorithm.into(), object.size)),
                         None,
                         None,
                         None,
@@ -4958,6 +5081,7 @@ impl Engine {
             ino: m.ino(),
             parts: BTreeMap::new(),
             hash_algorithm: self.args.hashing.algorithm,
+            part_key: Key::random(),
         };
         if let Err(error) = file.set_len(object.size) {
             let _ = remove_partial(root, &record);
@@ -5319,6 +5443,12 @@ impl Engine {
                     .as_deref()
                     .map(|sha256| (ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256))
             })
+            .or_else(|| {
+                // Where the ETag is something else, no file matches it, and is
+                // copied as without it.
+                let md5 = checksums.md5.as_deref()?;
+                Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), md5))
+            })
     }
     async fn remote_hash_as(
         self: &Arc<Self>,
@@ -5599,12 +5729,7 @@ async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<P
     }
 }
 /// The body sending `length` bytes of the payload from `offset`.
-fn upload_body(
-    payload: &Payload,
-    offset: u64,
-    length: u64,
-    hash: Option<super::file_body::SentHash>,
-) -> ByteStream {
+fn upload_body(payload: &Payload, offset: u64, length: u64, hash: Option<SentSum>) -> ByteStream {
     ByteStream::new(match payload {
         Payload::Held(held) => {
             debug_assert_eq!((offset, length), (0, held.size()));
@@ -5617,6 +5742,9 @@ fn upload_body(
 /// recorded parts has a hash of its own.
 fn unread_identity(size: u64, part_size: u64) -> String {
     format!("unread:{size}:{part_size}")
+}
+fn is_unread(identity: &str) -> bool {
+    identity.starts_with("unread:")
 }
 fn upload_identity(
     algorithm: Algorithm,
@@ -5673,25 +5801,12 @@ async fn content_md5(
     tokio::task::spawn_blocking(move || opened.md5(offset, length, go_on)).await?
 }
 
-fn hash_range(file: &File, offset: u64, length: u64, algorithm: HashAlgorithm) -> Result<String> {
-    let mut buffer = super::file_body::scratch();
-    let mut done = 0;
-    let mut hash = algorithm.hasher();
-    while done < length {
-        let n = buffer.len().min((length - done) as usize);
-        file.read_exact_at(&mut buffer[..n], offset + done)?;
-        hash.update(&buffer[..n]);
-        done += n as u64;
-    }
-    Ok(Digest::from_hash(algorithm, &hash.finalize()).value)
-}
-
 /// The most threads seeding a new partial.
 const SEED_THREADS: usize = 4;
 
 /// Copy into the new partial `output` the parts of an earlier run's partial
-/// `donor` that its record vouches for, and return each kept part's hash in
-/// `new_algorithm`. The donor is only a hint: each part is hashed as the new
+/// `donor` that its record vouches for, and return the sum of each kept part
+/// for the new record. The donor is only a hint: each part is hashed as the new
 /// partial now holds it, in bounded pieces, and one that does not match its
 /// record is not kept, so that a download overwrites it. The donor is cloned
 /// where the filesystem can, and its parts are otherwise copied in the
@@ -5702,7 +5817,7 @@ fn seed_download_parts(
     output: &File,
     (size, part_size): (u64, u64),
     parts: &BTreeMap<u64, String>,
-    (algorithm, new_algorithm): (HashAlgorithm, HashAlgorithm),
+    (recorded, new): (PartCheck, PartCheck),
 ) -> Result<Vec<(u64, String)>> {
     #[cfg(debug_assertions)]
     if let Some(fault) = std::env::var_os("SYQ_TEST_FAIL_DOWNLOAD_SEED") {
@@ -5728,25 +5843,24 @@ fn seed_download_parts(
         if !cloned {
             crate::fsops::copy_donor_range(donor, output, offset, offset + length)?;
         }
-        let mut recorded = algorithm.hasher();
-        let mut converted = (new_algorithm != algorithm).then(|| new_algorithm.hasher());
+        let mut sum = recorded.again(hash);
+        let mut converted = (!new.keeps(hash, recorded)).then(|| new.sum());
         let mut done = 0;
         while done < length {
             let piece = (length - done).min(buffer.len() as u64) as usize;
             output.read_exact_at(&mut buffer[..piece], offset + done)?;
-            recorded.update(&buffer[..piece]);
+            sum.update(&buffer[..piece]);
             if let Some(converted) = &mut converted {
                 converted.update(&buffer[..piece]);
             }
             done += piece as u64;
         }
-        if Digest::from_hash(algorithm, &recorded.finalize()).value != *hash {
+        if sum.finish() != *hash {
             return Ok(None);
         }
-        Ok(Some(match converted {
-            Some(converted) => Digest::from_hash(new_algorithm, &converted.finalize()).value,
-            None => hash.clone(),
-        }))
+        Ok(Some(
+            converted.map_or_else(|| hash.clone(), PartSum::finish),
+        ))
     };
     let mut copied = std::thread::scope(|scope| -> Result<Vec<(u64, String)>> {
         let workers: Vec<_> = (0..threads)
@@ -5894,6 +6008,17 @@ impl FileState {
     }
 }
 
+impl From<&crate::rooted::RootMetadata> for FileState {
+    fn from(metadata: &crate::rooted::RootMetadata) -> Self {
+        Self {
+            identity: (metadata.dev, metadata.ino),
+            len: metadata.len,
+            mtime: (metadata.mtime, metadata.mtime_nsec.into()),
+            ctime: (metadata.ctime, metadata.ctime_nsec.into()),
+        }
+    }
+}
+
 /// The digests a file was found to match, and the file as it was before
 /// they were computed.
 #[derive(Clone, Debug)]
@@ -5999,6 +6124,10 @@ mod tests {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
+            sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
@@ -6169,8 +6298,9 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let failed = Failed::default();
         let check = || async {
-            let hash = engine.part_hash(None, &source, (0, 8), &failed).await;
-            hash.unwrap_err().to_string()
+            let sum = PartCheck::from(HashAlgorithm::Blake3).sum();
+            let sum = engine.part_sum(None, &source, sum, (0, 8), &failed).await;
+            sum.unwrap_err().to_string()
         };
         let missing = check().await;
         assert!(missing.contains("source"), "{missing}");
@@ -6229,11 +6359,50 @@ mod tests {
         );
     }
 
+    /// But a hash of an algorithm that this run does not use is replaced, and a
+    /// part that changed is left out.
+    #[test]
+    fn a_new_partial_takes_over_the_sums_of_its_parts() {
+        const PART: usize = 1000;
+        let data: Vec<u8> = (0..3 * PART).map(|i| (i % 251) as u8).collect();
+        let dir = crate::test_support::tempdir().unwrap();
+        std::fs::write(dir.path().join("donor"), &data).unwrap();
+        let donor = File::open(dir.path().join("donor")).unwrap();
+        let sum = |mut sum: PartSum, part: usize| {
+            sum.update(&data[part * PART..][..PART]);
+            sum.finish()
+        };
+        let key = Some(Key::of(7));
+        let old = PartCheck::new(key, HashAlgorithm::Xxh3);
+        let keyed = sum(old.again("gmac-1-"), 0);
+        let hash = sum(PartCheck::from(HashAlgorithm::Xxh3).sum(), 1);
+        let changed = sum(PartCheck::from(HashAlgorithm::Xxh3).sum(), 0);
+        let parts = BTreeMap::from([(0, keyed.clone()), (1, hash.clone()), (2, changed)]);
+        let seed = |new: PartCheck| {
+            let output = tempfile::tempfile().unwrap();
+            output.set_len(data.len() as u64).unwrap();
+            let sizes = (data.len() as u64, PART as u64);
+            seed_download_parts(&donor, &output, sizes, &parts, (old, new)).unwrap()
+        };
+        assert_eq!(seed(old), [(0, keyed.clone()), (1, hash.clone())]);
+        for key in [key, None] {
+            let new = PartCheck::new(key, HashAlgorithm::Blake3);
+            let copied = seed(new);
+            let [(0, first), (1, second)] = &copied[..] else {
+                panic!("{copied:?}");
+            };
+            assert_eq!(*first, keyed);
+            assert_ne!(*second, hash);
+            assert_eq!(*second, sum(new.again(second), 1));
+        }
+    }
+
     /// `State::add` relies on it.
     #[test]
     fn records_end_with_their_parts() {
-        let upload: UploadState =
+        let mut upload: UploadState =
             serde_json::from_str(include_str!("../../tests/fixtures/s3-upload-v1.json")).unwrap();
+        upload.part_key = Some(Key::of(7));
         let download = DownloadState {
             schema: 2,
             etag: "etag".into(),
@@ -6244,6 +6413,7 @@ mod tests {
             dev: 1,
             ino: 1,
             hash_algorithm: HashAlgorithm::Blake3,
+            part_key: upload.part_key,
             parts: BTreeMap::new(),
         };
         let upload = serde_json::to_string(&upload).unwrap();
@@ -6312,6 +6482,7 @@ mod tests {
                     checksums: crate::s3::checksum::ProviderChecksums {
                         sha256: sha256.map(str::to_owned),
                         crc64_nvme: crc64.map(str::to_owned),
+                        md5: None,
                     },
                     mtime: 10,
                 }
@@ -6359,9 +6530,25 @@ mod tests {
             default.stored_comparison_hash(&crc_only),
             Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
         );
+        // Nor does anything else go by an MD5, which comes last.
+        let with_md5 = |object: &Object| {
+            let mut object = object.clone();
+            object.checksums.md5 = Some("m".into());
+            object
+        };
+        let crc = with_md5(&crc_only);
+        assert_eq!(
+            default.stored_comparison_hash(&with_md5(&make_object(None, None, None))),
+            Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), "m"))
+        );
+        assert_eq!(
+            default.stored_comparison_hash(&crc),
+            Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
+        );
         for engine in strict {
             assert_eq!(engine.stored_comparison_hash(&sha_and_crc), None);
             assert_eq!(engine.stored_comparison_hash(&crc_only), None);
+            assert_eq!(engine.stored_comparison_hash(&crc), None);
         }
     }
 }

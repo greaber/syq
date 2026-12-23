@@ -103,8 +103,17 @@ class WorkflowTextTests(unittest.TestCase):
         for output in ("needed", "sdk", "release_tooling"):
             self.assertIn(f"{output}: ${{{{ steps.changes.outputs.macos_{output} }}}}", workflow)
 
+    def test_after_merge_runs_the_core_real_ssh_jobs(self):
+        spec = importlib.util.spec_from_file_location("ci_scope", SCRIPTS / "ci-scope.py")
+        ci_scope = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_scope)
+        workflow = (ROOT / ".github/workflows/after-merge.yml").read_text()
+        matrix = workflow.split("      real_ssh_matrix: >-\n", 1)[1].split("      image_", 1)[0]
+        self.assertEqual(json.loads(matrix), [entry for entry in ci_scope.REAL_SSH.values()
+                                              if entry["suite"] == "core"])
+
     def test_real_ssh_dependency_key_follows_only_the_dependency_stage(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        workflow = (ROOT / ".github/workflows/real-ssh-and-s3.yml").read_text()
         step = workflow.split("      - name: Key the lab's dependency build\n", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
         dockerfile = (ROOT / "tests/real-ssh/Dockerfile").read_text()

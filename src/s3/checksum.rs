@@ -13,23 +13,35 @@ fn decode_hex<const N: usize>(value: &str) -> Option<String> {
     (bytes.len() == N).then(|| to_hex(&bytes))
 }
 
-/// Whole-object checksums reported by S3 with `ChecksumType::FullObject`,
-/// decoded to lowercase hexadecimal. Malformed or composite values are ignored
+/// Whole-object checksums reported by S3 with `ChecksumType::FullObject`, and
+/// an ETag that is one, decoded to lowercase hexadecimal. Malformed or composite values are ignored
 /// so comparisons fall back cleanly.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct ProviderChecksums {
     pub sha256: Option<String>,
     pub crc64_nvme: Option<String>,
+    /// An ETag of that form, though it can be something else where the service
+    /// encrypted the object. Then no file matches it.
+    pub md5: Option<String>,
 }
 
 impl ProviderChecksums {
     pub fn from_head(head: &aws_sdk_s3::operation::head_object::HeadObjectOutput) -> Self {
-        if head.checksum_type() != Some(&aws_sdk_s3::types::ChecksumType::FullObject) {
-            return Self::default();
-        }
+        use aws_sdk_s3::types::ChecksumType;
+        let etag = head.e_tag().map(|etag| etag.trim_matches('"'));
+        let whole = head.checksum_type() == Some(&ChecksumType::FullObject);
         Self {
-            sha256: head.checksum_sha256().and_then(decode_hex::<32>),
-            crc64_nvme: head.checksum_crc64_nvme().and_then(decode_hex::<8>),
+            sha256: head
+                .checksum_sha256()
+                .filter(|_| whole)
+                .and_then(decode_hex::<32>),
+            crc64_nvme: head
+                .checksum_crc64_nvme()
+                .filter(|_| whole)
+                .and_then(decode_hex::<8>),
+            md5: etag
+                .filter(|etag| super::seen::can_be_md5(etag))
+                .map(str::to_ascii_lowercase),
         }
     }
 }
@@ -256,6 +268,20 @@ pub(super) fn requires_checksum<E: aws_sdk_s3::error::ProvideErrorMetadata>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_etag_of_that_form_is_taken_for_an_md5() {
+        use aws_sdk_s3::operation::head_object::HeadObjectOutput;
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let found = |etag: &str| {
+            let head = HeadObjectOutput::builder().e_tag(etag).build();
+            ProviderChecksums::from_head(&head).md5
+        };
+        for etag in [md5, &format!("\"{md5}\""), &md5.to_uppercase()] {
+            assert_eq!(found(etag).as_deref(), Some(md5));
+        }
+        assert_eq!(found(&format!("{md5}-2")), None);
+        assert_eq!(found("\"\""), None);
+    }
     #[test]
     fn payload_hash_reuses_only_single_put_sha256() {
         let checksum = Algorithm::Sha256.digest(b"abc").unwrap();

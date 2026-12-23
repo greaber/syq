@@ -163,3 +163,19 @@ fn pages_are_small_while_they_all_run_at_once() {
         assert_eq!((size, read), (most, pages), "{keys} {requests}");
     }
 }
+
+/// A file of several pages counts as in memory only if all of them are.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_in_memory_is_recognized() {
+    use std::io::Write as _;
+    use std::os::fd::FromRawFd as _;
+    let memory = unsafe { libc::memfd_create(c"pages".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(memory >= 0);
+    let mut file = unsafe { File::from_raw_fd(memory) };
+    file.write_all(&[1; 100_000]).unwrap();
+    assert!(in_memory(&file, 100_000));
+    // Pages that were never written are in nobody's memory.
+    file.set_len(200_000).unwrap();
+    assert!(!in_memory(&file, 200_000));
+}

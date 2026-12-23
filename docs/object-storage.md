@@ -149,6 +149,12 @@ narrower prefixes, copies and removals fall back to a sequential listing.
 `syq find` does the same if nothing has printed yet; otherwise it fails and
 tells you to rerun with `--performance-tuning s3-requests=1`.
 
+Each answer to a listing says whether more keys follow. If a service leaves
+that out, syq can't tell whether it has seen every key. Unless it can find out
+in another way, it then fails and deletes nothing. A copy to a bucket can
+usually do without the listing of its destination: it asks about each object
+instead, and with `--prune` it reports an error and doesn't prune.
+
 ## Upload and download
 
 Preview uploading `photos` under `s3://backups/laptop/photos/`.
@@ -292,29 +298,50 @@ with one HEAD request for the bucket itself.
   change to succeed. Changing an existing object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
-- **Unchanged files:** Syq remembers the objects a copy uploaded, downloaded
-  or checked. When you repeat the copy on the same machine, it finds
-  unchanged files from the bucket listing, without a request for each. It
-  still checks an object that the listing shows was replaced, and any it
-  doesn't remember. With `--copy-metadata`, the first repeat after an upload
-  checks every object once.
+- **Unchanged files:** A file whose size and time match those of its object
+  counts as unchanged. If only the times differ, syq compares the contents. If
+  they are the same, it leaves the file and the object as they are, with their
+  times; add `--copy-metadata=mtime` to make these match. Otherwise it copies
+  the file again.
+
+  To compare, syq uses the hash it stored with the object, or else a checksum
+  or MD5 that the service reports. With `--auth-from`, only the stored hash
+  counts. If there is none of these, it copies the file again. That is so for
+  objects uploaded in parts without a stored hash, unless the service reports a
+  checksum, and with some kinds of encryption. Large files that syq uploads
+  usually have no [stored hash](integrity-checking.md).
+
+  Comparing takes reading the file. On the same machine, syq reads a large file
+  again only after it changed. Elsewhere, such as in a new container, each copy
+  reads it. To avoid that, copy once with `--copy-metadata=mtime`: after that,
+  the times match.
+
+  Syq doesn't need a request for each file to find this out. It goes by the
+  bucket listing, and by what earlier copies on the same machine found. This
+  changes how long a copy takes, not what it does. There is one exception: if
+  syq hasn't seen an object before, it takes a symlink's object for a file's if
+  the target ends in a line break and the file has the same contents. Copies
+  with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
+  `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
+  look at each object. So does the first repeat after an upload with
+  `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. It
   sends up to one LIST request for each 250 objects, or two where the
   directories' names have little in common, instead of one for each 1,000.
+  The first repeat of a download on another machine can send up to 30 more, and
+  so can the first copies between two directories of one service.
 
-  Since it goes by the listing, it doesn't notice an object that someone else
-  replaces after syq has listed it, or that the listing doesn't show as
-  replaced yet; the next copy does. If someone else stores the same contents
-  with other metadata within seconds of syq's own upload, later copies can
-  miss that too. A repeated copy doesn't report an object that you may no
-  longer read, and replaces it if your file changed. `--compare hash`,
-  `--integrity-checking`, `--copy-if`, `--only-existing`, any `--if-exists`
-  other than `update`, `syq mv`, `--auth-from` and copies between buckets
-  don't use what syq remembers. To make one copy check every object, delete
-  `~/.cache/syq/s3-seen/`, which holds 96 bytes per object and the names of
-  some directories.
+  Since it goes by the listing, a repeated copy doesn't notice an object that
+  someone else replaces after syq has listed it, or that the listing doesn't
+  show as replaced yet; the next copy does. If someone else stores the same
+  contents with other metadata within seconds of syq's own upload, later copies
+  can miss that too. A repeated copy doesn't report an object that you may no
+  longer read while it stays the same. Once it changes, a download reports it.
+  An upload replaces it if your file changed. What syq remembers is in
+  `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
+  some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.
@@ -375,6 +402,17 @@ matching full-object SHA-256 checksums from the provider also count. Otherwise
 syq copies the object again, or reports an error with
 `--if-exists=error-if-different`. Server-side copies do not support
 `--hash-or-copy`, payload checks, or expected hashes.
+
+Within one service, syq lists both sides and leaves each object as it is that
+has the size and ETag of its source and was written after it. It asks about the
+others, such as large objects that the service gave another ETag when it copied
+them. A later change on either side, or one that the listings don't show yet,
+shows in the next copy. Syq also asks about each object with `--copy-metadata`,
+`--where`, `--compare` with a digest, `--auth-from`, a mapping, or any
+`--if-exists` other than `update`. Without these options, syq may not notice if
+the destination has the same contents as another kind of object, written after
+the source, such as a file in place of a symlink, or if you may no longer read
+an object that has not changed.
 
 ### Large prefixes
 
@@ -502,15 +540,15 @@ at most 1 GiB of it is in memory at once. `--resource-limits s3-requests=N`
 limits both services' requests together. An object that changes during the
 copy fails rather than mixing versions.
 
-An object larger than one part (16 MiB unless you set
-`--performance-tuning s3-part-size=SIZE`, at most `1G`) is copied as a
+An object larger than 16 MiB, or than the part size you set with
+`--performance-tuning s3-part-size=SIZE` (at most `1G`), is copied as a
 multipart upload. When you interrupt the copy, or such an object fails for a
 reason that may pass, such as throttling that outlasts the retries, its
 upload stays at the destination, and running the same command again uploads
-only the parts the destination lacks. If the source object, the part size or
-what the copy would write has changed, the rerun aborts the old upload and
-starts the object again. An upload left by a command that you give up or
-change is not found again: remove its parts with provider tools or a
+only the parts the destination lacks. If the source object or what the copy
+would write has changed, the rerun aborts the old upload and starts the object
+again. An upload left by a command that you give up or change, such as with
+another part size, is not found again: remove its parts with provider tools or a
 lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags

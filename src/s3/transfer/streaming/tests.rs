@@ -182,6 +182,7 @@ fn a_job_learns_that_the_plan_is_distrusted_from_the_answer_that_lets_it_begin()
 
 fn key(key: &str) -> Key {
     Key {
+        shown: None,
         key: key.into(),
         size: 0,
         last_modified: None,
@@ -347,7 +348,7 @@ mod follower {
             match listed {
                 Listed::Unknown => {}
                 Listed::Absent => assert!(!store.keys.contains(key), "{key}"),
-                Listed::Present(size) => {
+                Listed::Present(size) | Listed::Copied(size) => {
                     assert!(store.keys.contains(key), "{key}");
                     assert_eq!(*size, key.len() as u64);
                 }

@@ -30,7 +30,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tokio::sync::watch;
@@ -108,6 +108,9 @@ pub(super) enum Listed {
     Unknown,
     Absent,
     Present(u64),
+    /// Present, and the source's listing shows it to be a copy of its source
+    /// ([`Engine::recognizes_copies`]).
+    Copied(u64),
 }
 
 /// About how many HEAD requests a LIST request costs: S3 bills LIST at about
@@ -130,6 +133,10 @@ pub(super) const BACKGROUND_KEYS: usize = KEYS_PER_PAGE;
 /// Pruning's complete listings of those prefixes use the same bound.
 pub(super) const LISTINGS: usize = 16;
 
+/// Keys to ask for on the first page of a destination, where they are of use:
+/// as many as arrive without waiting on a new connection.
+pub(super) const SAMPLE: usize = 40;
+
 /// Pages' worth of shortfall allowed before the listing stops, so one sparse
 /// stretch does not end a listing that pays for itself overall.
 pub(super) const SLACK_PAGES: usize = 2;
@@ -151,6 +158,8 @@ pub(super) struct Keys {
     ends: Vec<usize>,
     /// Told of the objects that listings show.
     seen: Option<Arc<Seen>>,
+    /// The first few keys of the destination, if the copy has asked for them.
+    first: Option<Page>,
 }
 impl Keys {
     pub fn new<'a>(keys: impl Iterator<Item = Cow<'a, str>>) -> Self {
@@ -164,10 +173,14 @@ impl Keys {
             text,
             ends,
             seen: None,
+            first: None,
         }
     }
     pub fn telling(self, seen: Option<Arc<Seen>>) -> Self {
         Self { seen, ..self }
+    }
+    pub fn after(self, first: Option<Page>) -> Self {
+        Self { first, ..self }
     }
     fn tell(&self, page: &Page) {
         if let Some(seen) = &self.seen {
@@ -469,9 +482,8 @@ impl Walk {
         };
         let Segment { prefix, range } = &self.segments[self.segment];
         let end = range.end;
-        let page = store
-            .page(prefix, false, token, token.is_none().then_some(after))
-            .await?;
+        let page = store.page(prefix, false, token, token.is_none().then_some(after));
+        let page = Page::shown(page.await)?;
         for entry in &page.entries {
             ensure!(
                 entry.key.starts_with(prefix.as_str()),
@@ -539,18 +551,19 @@ impl Walk {
         Ok(true)
     }
 
-    /// Decide the only segment from a complete listing of it, which shows at
-    /// most `object` and its size.
-    fn settle(&mut self, object: Option<(&str, u64)>) {
+    /// Decide the only segment from a complete listing of it, which shows
+    /// just `objects`.
+    fn settle(&mut self, objects: &[listing::engine::Entry]) {
         let Segment { prefix, range } = &self.segments[0];
         for index in range.clone() {
-            let key = self.keys.get(index);
-            let size = match object {
-                Some((listed, size)) if listed == key => size,
-                _ if key.starts_with(prefix.as_str()) => ABSENT,
-                _ => UNKNOWN,
-            };
-            self.decisions.store(index, size);
+            let below = self.keys.get(index).starts_with(prefix.as_str());
+            self.decisions
+                .store(index, if below { ABSENT } else { UNKNOWN });
+        }
+        for entry in objects {
+            if let Some(index) = self.keys.find(&entry.key) {
+                self.decisions.store(index, entry.size);
+            }
         }
         self.decided = self.keys.len();
     }
@@ -569,7 +582,8 @@ impl Walk {
             let mut found = 0;
             // Never spend as many LIST requests as checking each key with HEAD.
             for _ in 0..range.len().saturating_sub(1).min(pages) {
-                let page = store.page(prefix, false, token.as_deref(), None).await?;
+                let page = store.page(prefix, false, token.as_deref(), None).await;
+                let page = Page::shown(page)?;
                 self.keys.tell(&page);
                 for entry in &page.entries {
                     ensure!(
@@ -667,8 +681,15 @@ pub(super) struct Discovery {
     /// Whether a key waits for the listing to reach it. Otherwise a key the
     /// listing has not decided yet is unknown.
     waits: bool,
-    tasks: Vec<tokio::task::AbortHandle>,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// A listing that waits for [`Self::follow`].
+    later: Mutex<Option<Later>>,
+    /// How many keys the first page before it shows, and which of the plan's
+    /// they are.
+    sample: (usize, Vec<usize>),
 }
+/// Whether the listing goes on.
+type Later = Box<dyn FnOnce(bool) -> Option<tokio::task::AbortHandle> + Send>;
 impl Discovery {
     /// List the destination for `keys`, which must be in key order, under
     /// each of `segments`, which must not be empty. A destination that cannot
@@ -754,7 +775,9 @@ impl Discovery {
             decisions,
             reach,
             waits: true,
-            tasks,
+            tasks: tasks.into(),
+            later: Mutex::default(),
+            sample: Default::default(),
         })
     }
 
@@ -768,9 +791,10 @@ impl Discovery {
         client: aws_sdk_s3::Client,
         bucket: &str,
         segments: Vec<Segment>,
-        keys: Keys,
+        mut keys: Keys,
         progress: Arc<Progress>,
     ) -> Result<Self> {
+        let sampled = keys.first.take();
         let decisions = Arc::new(Decisions::new(keys.len()));
         let listed = segments
             .iter()
@@ -786,7 +810,18 @@ impl Discovery {
         // one short request. When the prefix holds at most one object, that
         // request lists it completely.
         let prefix = walk.segments[0].prefix.clone();
-        let first = store.first_key(&prefix).await?;
+        // A few keys arrive as soon as one does, and show whether the files
+        // of the plan are there.
+        let compares = walk.keys.seen.as_ref().is_some_and(|seen| seen.compares());
+        let (first, asked) = match (sampled, compares) {
+            (Some(page), _) => (Ok(page), SAMPLE),
+            (None, true) => {
+                let page = store.request(&prefix, false, None, None, SAMPLE as i32);
+                (page.await, SAMPLE)
+            }
+            (None, false) => (store.first_key(&prefix).await, 1),
+        };
+        let first = Page::shown(first)?;
         walk.keys.tell(&first);
         for entry in &first.entries {
             ensure!(
@@ -795,27 +830,27 @@ impl Discovery {
             );
         }
         // A service that returns more than asked for settles nothing.
-        let complete = walk.segments.len() == 1 && first.complete && first.entries.len() <= 1;
+        let complete = walk.segments.len() == 1 && first.complete && first.entries.len() <= asked;
         if complete {
-            walk.settle(
-                first
-                    .entries
-                    .first()
-                    .map(|entry| (entry.key.as_str(), entry.size)),
-            );
+            walk.settle(&first.entries);
         }
-        // A small plan reaches its keys before a page could come back.
-        let more = !complete
-            && walk
-                .segments
-                .iter()
-                .any(|segment| segment.range.len() >= BACKGROUND_KEYS);
+        let planned = first.entries.iter().map(|entry| &entry.key);
+        let planned = planned.filter_map(|key| walk.keys.find(key));
+        let sample = (first.entries.len(), planned.collect());
+        // A small plan reaches its keys before a page could come back, unless
+        // the first ones show that one page is all it needs.
+        let least = if compares { asked + 1 } else { BACKGROUND_KEYS };
+        let mut segments = walk.segments.iter();
+        let more = !complete && segments.any(|segment| segment.range.len() >= least);
         let (sender, reach) = watch::channel(Reach {
             decided: walk.decided,
             finished: !more,
         });
-        let mut tasks = Vec::new();
-        if more {
+        let start = move |more: bool| {
+            if !more {
+                sender.send_modify(|reach| reach.finished = true);
+                return None;
+            }
             let task = tokio::spawn(async move {
                 if let Err(error) = walk.whole(&store, PAGES_BEFORE_COPY, BACKGROUND_KEYS).await {
                     progress.warning(&format!(
@@ -827,15 +862,35 @@ impl Discovery {
                     finished: true,
                 });
             });
-            tasks.push(task.abort_handle());
-        }
-        Ok(Self {
+            Some(task.abort_handle())
+        };
+        let discovery = Self {
             listed,
             decisions,
             reach: vec![reach],
             waits: false,
-            tasks,
-        })
+            tasks: Mutex::default(),
+            later: Mutex::new(more.then(|| Box::new(start) as Later)),
+            sample,
+        };
+        // Objects that can be compared with the plan's files are listed first.
+        if !compares {
+            discovery.follow(true);
+        }
+        Ok(discovery)
+    }
+
+    /// What a listing that waits has shown so far.
+    pub(super) fn sample(&self) -> Option<(usize, &[usize])> {
+        let waits = self.later.lock().unwrap().is_some();
+        waits.then_some((self.sample.0, &self.sample.1))
+    }
+    /// End the wait of a listing, if there is one: it goes on if that takes
+    /// `more` keys than their requests would.
+    pub(super) fn follow(&self, more: bool) {
+        let later = self.later.lock().unwrap().take();
+        let task = later.and_then(|start| start(more));
+        self.tasks.lock().unwrap().extend(task);
     }
 
     /// How far the listing that decides the key at plan position `index` has
@@ -1005,7 +1060,7 @@ fn rely(
 }
 impl Drop for Discovery {
     fn drop(&mut self) {
-        for task in &self.tasks {
+        for task in self.tasks.get_mut().unwrap() {
             task.abort();
         }
     }

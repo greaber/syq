@@ -215,6 +215,12 @@ impl Runs {
     }
 }
 
+/// Whether a copy that starts at the first key asks about one that is there
+/// already. Within one service, the listings show that it is a copy.
+fn asked_again(route: Route) -> bool {
+    matches!(route, Route::Relay)
+}
+
 /// The destination keys of [`SOURCE`] copied whole.
 fn whole() -> Vec<String> {
     SOURCE
@@ -262,7 +268,7 @@ fn an_interrupted_copy_goes_on_after_the_last_key_it_finished() {
         assert!(third.output.status.success(), "{}", third.text());
         assert_eq!(third.starts(), [None], "{route:?}");
         assert_eq!(third.resumed_after(), None);
-        assert!(third.objects().contains("tree/a"));
+        assert_eq!(third.objects().contains("tree/a"), asked_again(route));
         assert_eq!(runs.databases(), 0);
     }
 }
@@ -633,7 +639,8 @@ fn copies_that_cannot_go_on_from_one_key_start_at_the_first() {
         assert!(preview.output.status.success(), "{}", preview.text());
         assert_eq!(preview.resumed_after(), None, "{route:?}");
         assert_eq!(preview.starts(), [None], "{route:?}");
-        assert!(preview.objects().contains("tree/a"), "{route:?}");
+        let asked = preview.objects().contains("tree/a");
+        assert_eq!(asked, asked_again(route), "{route:?}");
         assert_eq!(runs.databases(), 1, "{route:?}");
         let second = runs.copy(&[]);
         assert!(second.output.status.success(), "{}", second.text());
@@ -651,6 +658,7 @@ fn a_listing_out_of_order_forgets_how_far_the_copy_came() {
         // The listing after the key the copy reached is out of byte order:
         // a key's place then says nothing about the keys before it.
         runs.source.faults.lock().unwrap().first_listed_last = true;
+        runs.holder().remove("backup", "tree/a");
         let second = runs.copy(&[]);
         assert!(second.output.status.success(), "{}", second.text());
         assert!(
@@ -660,8 +668,8 @@ fn a_listing_out_of_order_forgets_how_far_the_copy_came() {
             "{}",
             second.text()
         );
-        // The plan listed first looks at every key, the earliest too.
-        assert!(second.objects().contains("tree/a"), "{route:?}");
+        // The plan listed first looks at every key, the earliest too, which
+        // is gone.
         assert_eq!(runs.copied(), whole(), "{route:?}");
         assert_eq!(runs.databases(), 0, "{route:?}");
         runs.source.faults.lock().unwrap().first_listed_last = false;

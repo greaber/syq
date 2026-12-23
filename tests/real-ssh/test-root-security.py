@@ -331,12 +331,12 @@ def in_place_update_by_the_change(root):
 def read_together(lookups, count, preview, context):
     """The destination lookups recorded in `lookups` read the groups of
     `count` directories in one request. Each directory asked by itself
-    would be a lookup of one path, which only a preview makes, once, for
-    the destination."""
+    would be a lookup of one path. Only a preview makes one, for the
+    destination, unless it looks that up together with the first batch."""
     asked = lookups.read_text().splitlines()
-    assert (asked.count(f"stat {count}"), asked.count("stat 1")) == (1, int(preview)), (
+    assert asked.count(f"stat {count}") == 1 and asked.count("stat 1") <= int(preview), (
         f"expected one lookup of the {count} directories whose groups planning reads "
-        f"and {int(preview)} of a single path", context, asked)
+        f"and at most {int(preview)} of a single path", context, asked)
 
 
 def directory_groups_are_read_together(root):
