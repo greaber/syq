@@ -204,11 +204,7 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
         .unwrap();
     let mut kept = Vec::new();
     for short_of_memory in [false, true] {
-        let mut tcp = Tcp {
-            connector: TcpConnector::new_with_resolver(Names(CoalescingDns::default())),
-            short_of_memory,
-            lines: Lines::default(),
-        };
+        let mut tcp = Tcp::new(short_of_memory);
         let connection = tcp.call(uri.clone()).await.unwrap();
         let (mut unsent, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
         let status = unsafe {
@@ -227,76 +223,30 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
     assert_ne!(kept[0], kept[1]);
 }
 
-/// A connection whose other end does nothing more ends once another one works. The
-/// request may then be sent again.
-#[tokio::test]
-async fn an_upload_ends_with_its_dead_connection() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/", listener.local_addr().unwrap());
-    let service = tokio::task::spawn_blocking(move || {
-        let (mut connection, _) = listener.accept().unwrap();
-        request(&mut connection).unwrap();
-        (listener, connection)
-    });
-    // More than any buffer takes.
-    let body = SdkBody::from(vec![0; 256 << 20]);
-    let upload = http::Request::put(url).body(body).unwrap();
-    let mut upload = connector(&http_client()).call(HttpRequest::try_from(upload).unwrap());
-    let (listener, _connection) = tokio::select! {
-        service = service => service.unwrap(),
-        answer = &mut upload => panic!("{answer:?}"),
-    };
-    // The buffers fill meanwhile.
-    let filled = tokio::time::timeout(Duration::from_millis(500), &mut upload).await;
-    assert!(filled.is_err());
-
-    tokio::time::pause();
-    let begun = tokio::time::Instant::now();
-    let error = upload.await.unwrap_err();
-    assert!(begun.elapsed() >= Duration::from_secs(45));
-    assert!(error.is_io(), "{error:?}");
-    let text = format!("{:?}", anyhow::Error::from(error));
-    assert!(
-        text.contains("nothing was heard on this connection"),
-        "{text}"
-    );
-    // Another one was made to see if that works, and is closed again.
-    let (mut another, _) = listener.accept().unwrap();
-    assert!(request(&mut another).is_none());
-}
-
 /// While nothing is sent, the system asks the other end for signs of life.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn connections_ask_for_signs_of_life() {
-    use std::os::fd::BorrowedFd;
+    use std::os::fd::AsRawFd;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/", listener.local_addr().unwrap());
-    tokio::spawn(async move { get(&http_client(), &url).await });
-    let (mut connection, client) = listener.accept().unwrap();
-    request(&mut connection).unwrap();
-    // The client's end is in this process, too.
-    let its_end = (3..4096).find(|&fd| {
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        let address = socket2::SockRef::from(&fd).local_addr();
-        address.is_ok_and(|address| address.as_socket() == Some(client))
-    });
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let connection = Tcp::new(false).call(uri.parse().unwrap()).await.unwrap();
     let option = |level, name| {
+        let socket = connection.stream.inner().as_raw_fd();
         let (mut value, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
-        let value_at = std::ptr::from_mut(&mut value).cast();
-        let status =
-            unsafe { libc::getsockopt(its_end.unwrap(), level, name, value_at, &mut length) };
+        let to = std::ptr::from_mut(&mut value).cast();
+        let status = unsafe { libc::getsockopt(socket, level, name, to, &mut length) };
         assert_eq!(status, 0);
         value
     };
     assert_ne!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
     #[cfg(target_os = "linux")]
-    let idle = libc::TCP_KEEPIDLE;
+    let (idle, times) = (libc::TCP_KEEPIDLE, 90);
     #[cfg(target_os = "macos")]
-    let idle = libc::TCP_KEEPALIVE;
+    let (idle, times) = (libc::TCP_KEEPALIVE, 18);
     let options = [idle, libc::TCP_KEEPINTVL, libc::TCP_KEEPCNT];
     assert_eq!(
         options.map(|name| option(libc::IPPROTO_TCP, name)),
-        [10, 10, 90]
+        [10, 10, times]
     );
 }

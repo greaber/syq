@@ -2,24 +2,66 @@ use super::*;
 use std::{
     future::poll_fn,
     io::Write as _,
-    sync::atomic::{AtomicBool, AtomicUsize},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-/// A stream that never has room or brings anything. Whether packets come, and the
-/// system tells, is up to the test.
-#[derive(Clone, Default)]
-struct Fake {
-    packets: Arc<AtomicU64>,
-    untold: Arc<AtomicBool>,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum System {
+    /// Tells when the last packet came.
+    Packets,
+    /// Tells what is not confirmed, of which there is some.
+    Confirmations,
+    /// The same, when all is confirmed.
+    Unknown,
+}
+/// A stream that takes 1000 bytes and then has no more room. What it brings, and what
+/// the system tells of it, is up to the test.
+#[derive(Clone)]
+struct Fake(Arc<Mutex<State>>);
+struct State {
+    system: System,
+    from: u8,
+    room: usize,
+    heard: Instant,
+    unconfirmed: u64,
+    answered: bool,
 }
 impl Fake {
+    fn new(system: System) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            system,
+            from: 1,
+            room: 1000,
+            heard: Instant::now(),
+            unconfirmed: 0,
+            answered: false,
+        })))
+    }
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap()
+    }
     fn hear(&self) {
-        self.packets.fetch_add(1, Relaxed);
+        let mut state = self.state();
+        state.heard = Instant::now();
+        state.unconfirmed = state.unconfirmed.saturating_sub(1);
     }
 }
 impl Write for Fake {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Pending
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut state = self.state();
+        let taken = bytes.len().min(state.room);
+        if taken == 0 {
+            return Poll::Pending;
+        }
+        state.room -= taken;
+        if state.system != System::Unknown {
+            state.unconfirmed += taken as u64;
+        }
+        Poll::Ready(Ok(taken))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
@@ -34,185 +76,267 @@ impl Read for Fake {
         _: &mut Context<'_>,
         _: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
+        if std::mem::take(&mut self.state().answered) {
+            return Poll::Ready(Ok(()));
+        }
         Poll::Pending
     }
 }
-impl Receive for Fake {
-    fn received(&self, _: u64) -> Option<u64> {
-        let packets = self.packets.load(Relaxed);
-        (!self.untold.load(Relaxed)).then_some(packets)
+impl Tell for Fake {
+    fn tell(&self) -> Told {
+        let state = self.state();
+        match state.system {
+            System::Packets => Told::Packet(state.heard.elapsed()),
+            _ => Told::Unconfirmed(state.unconfirmed),
+        }
+    }
+    fn from(&self) -> Option<IpAddr> {
+        Some([10, 0, 0, self.state().from].into())
     }
 }
 
-/// The path to a service, and how often a new connection was tried to see if it works.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, PartialEq)]
+enum Network {
+    /// This end has this address.
+    Works(u8),
+    /// Nothing gets through.
+    Silent,
+    /// Every try fails at once.
+    Down,
+}
+/// A service, and how often a connection was tried only to see if that works.
+#[derive(Clone)]
 struct Service {
     lines: Lines,
-    away: Arc<AtomicBool>,
+    network: Arc<Mutex<Network>>,
     tried: Arc<AtomicUsize>,
 }
 impl Service {
+    fn new() -> Self {
+        Self {
+            lines: Lines::default(),
+            network: Arc::new(Mutex::new(Network::Works(1))),
+            tried: Arc::default(),
+        }
+    }
+    fn set(&self, network: Network) {
+        *self.network.lock().unwrap() = network;
+    }
     fn connect(&self, stream: &Fake) -> Listening<Fake> {
         let service = self.clone();
         let another = move || {
-            let service = service.clone();
             service.tried.fetch_add(1, Relaxed);
+            let network = *service.network.lock().unwrap();
             Box::pin(async move {
-                if service.away.load(Relaxed) {
-                    std::future::pending::<()>().await;
+                match network {
+                    Network::Works(from) => Some([10, 0, 0, from].into()),
+                    Network::Silent => std::future::pending().await,
+                    Network::Down => None,
                 }
-                drop(service.lines.open());
             }) as Pin<Box<_>>
         };
         Listening::new(stream.clone(), self.lines.clone(), Box::new(another))
     }
 }
-/// Wait on a connection for an answer, or for room, until it ends.
-async fn until_it_ends(mut connection: Listening<Fake>, room: bool) -> Duration {
+/// Send a part, and wait for room or an answer until the connection ends.
+async fn until_it_ends(mut connection: Listening<Fake>, for_room: bool) -> Duration {
     let begun = Instant::now();
+    let part = [0; 1000];
+    let sent = poll_fn(|cx| Pin::new(&mut connection).poll_write(cx, &part)).await;
+    assert_eq!(sent.unwrap(), part.len());
     let mut bytes = [std::mem::MaybeUninit::uninit()];
     let mut bytes = hyper::rt::ReadBuf::uninit(&mut bytes);
-    let ended = poll_fn(|cx| {
-        let connection = Pin::new(&mut connection);
-        if room {
-            connection.poll_write(cx, b"part").map_ok(drop)
-        } else {
-            connection.poll_read(cx, bytes.unfilled())
+    let error = loop {
+        let next = poll_fn(|cx| {
+            let connection = Pin::new(&mut connection);
+            if for_room {
+                connection.poll_write(cx, &part).map_ok(drop)
+            } else {
+                connection.poll_read(cx, bytes.unfilled())
+            }
+        });
+        if let Err(error) = next.await {
+            break error;
         }
-    });
-    let error = ended.await.unwrap_err();
+    };
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     begun.elapsed()
 }
-async fn hears_every(seconds: u64, streams: Vec<Fake>, for_long: Duration) {
+async fn hears(stream: &Fake, for_long: Duration) {
     let begun = Instant::now();
     while begun.elapsed() < for_long {
-        sleep(Duration::from_secs(seconds)).await;
-        streams.iter().for_each(Fake::hear);
+        sleep(Duration::from_secs(12)).await;
+        stream.hear();
     }
 }
 const LONG: Duration = Duration::from_secs(600);
-/// Something may have been heard until shortly before a look finds that.
-const SOON: std::ops::RangeInclusive<Duration> = SILENCE..=Duration::from_secs(60 + 2 * 15);
+const MINUTE: Duration = Duration::from_secs(60);
+/// The time until a dead connection ends. Where only confirmations show, it is not
+/// known precisely when something was heard last.
+fn soon(system: System) -> std::ops::RangeInclusive<Duration> {
+    let looks = if system == System::Packets { 1 } else { 2 };
+    MINUTE..=MINUTE + looks * LOOK
+}
 
 /// A connection ends if nothing is heard on it for a minute, and a new one works.
 #[tokio::test(start_paused = true)]
 async fn a_dead_connection_ends() {
-    for room in [false, true] {
-        let (service, stream) = (Service::default(), Fake::default());
-        let connection = service.connect(&stream);
-        let (ended, ()) = tokio::join!(
-            until_it_ends(connection, room),
-            hears_every(20, vec![stream], LONG)
-        );
-        assert!(SOON.contains(&(ended - LONG)), "{room}: {ended:?}");
-        assert_eq!(service.tried.load(Relaxed), 1);
+    for system in [System::Packets, System::Confirmations] {
+        for for_room in [false, true] {
+            let (service, stream) = (Service::new(), Fake::new(system));
+            let connection = service.connect(&stream);
+            let (ended, ()) =
+                tokio::join!(until_it_ends(connection, for_room), hears(&stream, LONG));
+            assert!(
+                soon(system).contains(&(ended - LONG)),
+                "{system:?} {for_room}: {ended:?}"
+            );
+            assert!(service.tried.load(Relaxed) <= 5);
+            assert!(service.lines.known().open.is_empty());
+        }
     }
 }
 
-/// If the network is away for a while, connections wait for it. Then they go on, or
-/// end if that is not heard soon.
+/// If the network is away for a while, connections wait for it. Then they have as much
+/// time to go on, up to two minutes, unless this end has another address now.
 #[tokio::test(start_paused = true)]
 async fn connections_wait_for_the_network() {
-    for goes_on in [false, true] {
-        let (service, stream) = (Service::default(), Fake::default());
-        let wait = |stream: &Fake| tokio::spawn(until_it_ends(service.connect(stream), false));
-        let mut waiting = wait(&stream);
-        let others = [(); 3].map(|()| wait(&Fake::default()));
-        // A new one still works at first.
-        sleep(Duration::from_secs(20)).await;
-        let _newer = service.lines.open();
-        service.away.store(true, Relaxed);
-        let longer = LONG - Duration::from_secs(20);
-        assert!(tokio::time::timeout(longer, &mut waiting).await.is_err());
-        // Each look but the first ones has tried one, for all of them together.
-        let looks = LONG.as_secs() / LOOK.as_secs();
-        let tried = service.tried.load(Relaxed) as u64;
-        assert!((looks - 4..=looks).contains(&tried), "{tried}");
-
-        service.away.store(false, Relaxed);
-        if goes_on {
-            hears_every(5, vec![stream], LONG).await;
-            assert!(!waiting.is_finished());
-            waiting.abort();
-        } else {
-            let ended = waiting.await.unwrap() - LONG;
-            assert!(ended <= 2 * LOOK, "{ended:?}");
-        }
-        others.iter().for_each(|other| other.abort());
-    }
-}
-
-/// On a slow path, others may move on while one hears nothing. Newer ones may take
-/// another path.
-#[tokio::test(start_paused = true)]
-async fn only_older_connections_show_that_the_path_works() {
-    for newer in [false, true] {
-        let (service, stream, other) = (Service::default(), Fake::default(), Fake::default());
-        let connection = service.connect(&stream);
-        let older = (!newer).then(|| service.connect(&other));
-        let others = tokio::spawn({
-            let (service, other) = (service.clone(), other.clone());
-            async move {
-                sleep(2 * LOOK).await;
-                let another = older.unwrap_or_else(|| service.connect(&other));
-                until_it_ends(another, false).await
+    let seconds = Duration::from_secs;
+    for (away, for_long, chance) in [
+        (Network::Silent, seconds(45), seconds(45)),
+        (Network::Down, seconds(100), seconds(100)),
+        (Network::Silent, LONG, 2 * MINUTE),
+        (Network::Down, LONG, 2 * MINUTE),
+    ] {
+        for (address, goes_on) in [(1, false), (2, false), (1, true)] {
+            let (service, stream) = (Service::new(), Fake::new(System::Packets));
+            let mut waiting = tokio::spawn(until_it_ends(service.connect(&stream), false));
+            // Others look at other times.
+            let mut others = tokio::task::JoinSet::new();
+            for _ in 0..5 {
+                sleep(seconds(1)).await;
+                let other = service.connect(&Fake::new(System::Packets));
+                others.spawn(until_it_ends(other, false));
             }
-        });
-        let (ended, ()) = tokio::join!(
-            until_it_ends(connection, false),
-            hears_every(20, vec![other], LONG)
-        );
-        others.abort();
-        let expected = if newer { Duration::ZERO } else { LONG };
-        assert!(SOON.contains(&(ended - expected)), "{newer}: {ended:?}");
+            service.set(away);
+            let longer = for_long - seconds(5);
+            assert!(tokio::time::timeout(longer, &mut waiting).await.is_err());
+            // One is tried at a time, for all of them together.
+            let tried = service.tried.load(Relaxed) as u64;
+            let looks = for_long.as_secs() / LOOK.as_secs();
+            assert!(
+                (looks - 3..=looks).contains(&tried),
+                "{tried} in {for_long:?}"
+            );
+
+            service.set(Network::Works(address));
+            if goes_on {
+                // As late as the system may be.
+                sleep(chance).await;
+                stream.hear();
+                hears(&stream, LONG).await;
+                assert!(!waiting.is_finished());
+                continue;
+            }
+            let ended = waiting.await.unwrap() - for_long;
+            let chance = if address == 1 { chance } else { Duration::ZERO };
+            // It takes a moment until a new one is tried.
+            let expected = chance..=(chance + 4 * LOOK).max(MINUTE + LOOK - for_long.min(MINUTE));
+            assert!(
+                expected.contains(&ended),
+                "{for_long:?} {address}: {ended:?}"
+            );
+        }
     }
 }
 
-/// Where the system does not tell whether the other end is there, a connection ends
-/// if one from the same time is dead.
+/// On a slow path, others move on while one hears nothing. But they only count if
+/// they take the same path.
+#[tokio::test(start_paused = true)]
+async fn only_connections_from_before_show_that_the_path_works() {
+    let seconds = Duration::from_secs;
+    for system in [System::Packets, System::Confirmations] {
+        // When the other one is made, from which address, and whether it counts.
+        for (made, from, counts) in [
+            (seconds(0), 1, true),
+            // Those that are made at once may take a moment.
+            (seconds(2), 1, true),
+            (seconds(0), 2, false),
+            // Such as after a change of networks, before the next look.
+            (seconds(5), 1, false),
+            (seconds(30), 1, false),
+        ] {
+            let (service, stream) = (Service::new(), Fake::new(system));
+            let connection = service.connect(&stream);
+            let other = tokio::spawn({
+                let service = service.clone();
+                async move {
+                    sleep(made).await;
+                    let other = Fake::new(System::Packets);
+                    other.state().from = from;
+                    let connection = service.connect(&other);
+                    let ends = until_it_ends(connection, false);
+                    tokio::join!(ends, hears(&other, LONG)).0
+                }
+            });
+            let ended = until_it_ends(connection, false).await;
+            let expected = if counts { LONG + made } else { Duration::ZERO };
+            let ended = ended.checked_sub(expected);
+            let later = MINUTE - 2 * LOOK..=MINUTE + 3 * LOOK;
+            let in_time = ended.is_some_and(|ended| later.contains(&ended));
+            assert!(in_time, "{system:?} {made:?} {from}: {ended:?}");
+            other.abort();
+        }
+    }
+}
+
+/// Where the system does not tell whether the other end is there, a connection shares
+/// the fate of one from before, and from the same address, unless something was heard
+/// on it since.
 #[tokio::test(start_paused = true)]
 async fn a_connection_shares_the_fate_of_others_if_nothing_is_known() {
-    let (service, streams) = (Service::default(), [Fake::default(), Fake::default()]);
-    streams[0].untold.store(true, Relaxed);
-    let [unknown, dead] = streams.each_ref().map(|stream| service.connect(stream));
-    let mut unknown = tokio::spawn(until_it_ends(unknown, false));
-    // Something may still be known of it at first.
-    let hears = hears_every(20, vec![streams[1].clone()], LONG);
-    let (ended, ()) = tokio::join!(until_it_ends(dead, false), hears);
-    assert!(SOON.contains(&(ended - LONG)), "{ended:?}");
-    let soon = tokio::time::timeout(LOOK, &mut unknown).await;
-    assert!(soon.unwrap().unwrap() >= ended);
-    // A newer one goes on.
-    let newer = until_it_ends(service.connect(&streams[0]), false);
-    assert!(tokio::time::timeout(LONG, newer).await.is_err());
-}
-
-/// What was heard on a connection counts for a minute after that, also if it closed.
-#[tokio::test(start_paused = true)]
-async fn closed_connections_are_forgotten() {
-    let lines = Lines::default();
-    let _open = lines.open();
-    drop(lines.open());
-    tokio::time::advance(SILENCE / 2).await;
-    drop(lines.open());
-    assert_eq!(lines.known().lines.len(), 3);
-    tokio::time::advance(SILENCE / 2).await;
-    drop(lines.open());
-    assert_eq!(lines.known().lines.len(), 3);
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn next(stream: &TokioIo<TcpStream>, written: u64, before: Option<u64>) -> Option<u64> {
-    let more = async {
-        while stream.received(written) == before {
-            sleep(Duration::from_millis(5)).await;
+    let seconds = Duration::from_secs;
+    for (from, made, answered, ends) in [
+        (1, seconds(0), None, true),
+        (2, seconds(0), None, false),
+        (1, seconds(15), None, false),
+        (1, seconds(0), Some(seconds(50)), false),
+    ] {
+        let (service, unknown) = (Service::new(), Fake::new(System::Unknown));
+        unknown.state().from = from;
+        let dead = service.connect(&Fake::new(System::Confirmations));
+        let mut dead = tokio::spawn(until_it_ends(dead, false));
+        sleep(made).await;
+        let mut waiting = tokio::spawn(until_it_ends(service.connect(&unknown), false));
+        if let Some(answered) = answered {
+            sleep(answered).await;
+            unknown.state().answered = true;
         }
-        stream.received(written)
-    };
-    let limit = Duration::from_secs(20);
-    tokio::time::timeout(limit, more).await.unwrap()
+        // That is from before, and shows that the path works.
+        let longer = answered.unwrap_or_default();
+        assert!((&mut dead).await.unwrap() <= longer + MINUTE + 3 * LOOK);
+        let soon = tokio::time::timeout(LOOK, &mut waiting).await;
+        assert_eq!(soon.is_ok(), ends, "{from} {made:?} {answered:?}");
+        if !ends {
+            assert!(tokio::time::timeout(LONG, waiting).await.is_err());
+        }
+    }
 }
+
+/// Nobody may want what a connection brings for a while. That comes first then.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_nobody_waited_for_is_not_dead_at_once() {
+    let (service, stream) = (Service::new(), Fake::new(System::Packets));
+    let connection = service.connect(&stream);
+    tokio::time::advance(LONG).await;
+    let _new = service.connect(&Fake::new(System::Packets));
+    let waiting = tokio::spawn(until_it_ends(connection, false));
+    sleep(LOOK / 2).await;
+    stream.hear();
+    hears(&stream, LONG).await;
+    assert!(!waiting.is_finished());
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn connected() -> (TokioIo<TcpStream>, std::net::TcpStream) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -223,55 +347,68 @@ async fn connected() -> (TokioIo<TcpStream>, std::net::TcpStream) {
     tcp.set_keepalive(Some(Duration::from_secs(1)));
     let uri: http::Uri = format!("http://{address}").parse().unwrap();
     let stream = tower_service::Service::call(&mut tcp, uri).await.unwrap();
+    assert_eq!(stream.from(), Some(address.ip()));
     (stream, listener.accept().unwrap().0)
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn until(what: impl Fn() -> bool) {
+    let wait = async {
+        while !what() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .unwrap();
 }
 
 /// The other end only has to be there for that: it need not read or say anything.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn the_system_tells_whether_the_other_end_is_there() {
+async fn linux_tells_when_the_last_packet_came() {
     let (stream, mut other_end) = connected().await;
-    let nothing = stream.received(0);
-    assert!(nothing.is_some());
-    assert_eq!(stream.inner().try_write(b"part").unwrap(), 4);
-    let confirmed = next(&stream, 4, nothing).await;
-    let asked = next(&stream, 4, confirmed).await;
+    let heard = || match stream.tell() {
+        Told::Packet(ago) => Instant::now() - ago,
+        told => panic!("{told:?}"),
+    };
+    let pause = || sleep(Duration::from_millis(200));
+    // The clock of the system is not that precise.
+    let after = |then: Instant| heard() > then + Duration::from_millis(50);
+    let mut last = heard();
+    pause().await;
+    stream.inner().try_write(b"part").unwrap();
+    until(|| after(last)).await;
+    // It is asked for a sign of life after a second.
+    last = heard();
+    until(|| after(last)).await;
+    last = heard();
+    pause().await;
     other_end.write_all(b"answer").unwrap();
-    next(&stream, 4, asked).await.unwrap();
+    until(|| after(last)).await;
 }
 
-/// It tells what the other end has confirmed or sent as long as there is something to
-/// confirm.
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn the_system_tells_what_the_other_end_confirmed() {
+async fn macos_tells_what_is_not_confirmed() {
     use std::io::Read as _;
     let (stream, mut other_end) = connected().await;
-    assert_eq!(stream.received(0), None);
-    let mut written = 0;
+    let unconfirmed = || match stream.tell() {
+        Told::Unconfirmed(bytes) => bytes,
+        told => panic!("{told:?}"),
+    };
+    assert_eq!(unconfirmed(), 0);
     stream.inner().writable().await.unwrap();
+    let mut written = 0;
     while let Ok(bytes) = stream.inner().try_write(&[0; 1 << 16]) {
-        written += bytes as u64;
+        written += bytes;
     }
-    // The other end has no more room after a moment.
+    // Until the other end has no more room.
     sleep(Duration::from_millis(500)).await;
-    let full = stream.received(written);
-    assert!(full.unwrap() > 0);
+    let full = unconfirmed();
+    assert!(full > 0 && full < written as u64, "{full} of {written}");
     sleep(Duration::from_millis(500)).await;
-    assert_eq!(stream.received(written), full);
+    assert_eq!(unconfirmed(), full);
     other_end.write_all(b"answer").unwrap();
-    let answered = next(&stream, written, full).await;
-    assert_eq!(answered.unwrap(), full.unwrap() + 1);
-    other_end
-        .read_exact(&mut vec![0; written as usize / 2])
-        .unwrap();
-    assert!(next(&stream, written, answered)
-        .await
-        .is_none_or(|more| more > full.unwrap() + 1));
-    other_end
-        .read_exact(&mut vec![0; written as usize - written as usize / 2])
-        .unwrap();
-    while stream.received(written).is_some() {
-        sleep(Duration::from_millis(5)).await;
-    }
+    other_end.read_exact(&mut vec![0; written]).unwrap();
+    until(|| unconfirmed() == 0).await;
 }

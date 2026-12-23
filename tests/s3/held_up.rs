@@ -184,6 +184,28 @@ fn a_request_stuck_on_its_connection_goes_again() {
     }
 }
 
+/// The other end of a connection is gone, as after a change of networks. Then its part
+/// is sent again on another one. With a fixed number of requests, being slower than the
+/// others would not be enough.
+#[test]
+fn a_part_on_a_dead_connection_goes_again() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), data(0, PARTS * PART)).unwrap();
+    let server = Server::start("held-up-upload");
+    let started = std::time::Instant::now();
+    let output = server
+        .command_with_part_size(temp.path(), 5, false)
+        .env("SYQ_TEST_S3_LOOK_MS", "300")
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-part-size=8M,s3-requests=3"])
+        .args(["file", "--to", "s3://bucket", "--as", "object"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
+    assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
+}
+
 /// A file is found by its path again for each request that sends it, also if
 /// that is because the last one got stuck.
 #[test]

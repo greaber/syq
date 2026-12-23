@@ -91,16 +91,7 @@ fn with_trust(config: rustls::ClientConfig) -> SharedHttpClient {
 
 fn client(mut config: rustls::ClientConfig, short_of_memory: bool) -> SharedHttpClient {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
-    tcp.set_nodelay(true);
-    silence::ask_for_life(&mut tcp);
-    // The TLS connector handles both kinds of addresses.
-    tcp.enforce_http(false);
-    let tcp = Tcp {
-        connector: tcp,
-        short_of_memory,
-        lines: Lines::default(),
-    };
+    let tcp = Tcp::new(short_of_memory);
     let client = legacy::Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .build(Connect(HttpsConnector::from((tcp, config))));
@@ -219,6 +210,20 @@ struct Tcp {
     short_of_memory: bool,
     lines: Lines,
 }
+impl Tcp {
+    fn new(short_of_memory: bool) -> Self {
+        let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
+        tcp.set_nodelay(true);
+        silence::ask_for_life(&mut tcp);
+        // The TLS connector handles both kinds of addresses.
+        tcp.enforce_http(false);
+        Self {
+            connector: tcp,
+            short_of_memory,
+            lines: Lines::default(),
+        }
+    }
+}
 impl Service<http::Uri> for Tcp {
     type Response = Listening<TokioIo<TcpStream>>;
     type Error = BoxError;
@@ -229,10 +234,11 @@ impl Service<http::Uri> for Tcp {
     fn call(&mut self, uri: http::Uri) -> Self::Future {
         let connected = self.connector.call(uri.clone());
         let (short_of_memory, lines) = (self.short_of_memory, self.lines.clone());
-        let tcp = self.clone();
+        let connector = self.connector.clone();
         let another = Box::new(move || {
-            let connected = tcp.clone().call(uri.clone());
-            Box::pin(async move { drop(connected.await) }) as Pin<Box<_>>
+            let connected = connector.clone().call(uri.clone());
+            let from = async { connected.await.ok()?.inner().local_addr().ok() };
+            Box::pin(async { from.await.map(|address| address.ip()) }) as Pin<Box<_>>
         });
         Box::pin(async move {
             let stream = connected.await?;
