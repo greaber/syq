@@ -3187,7 +3187,7 @@ impl Engine {
                 mut copy_source,
                 early,
             ) = selector?;
-            let (first, early) = match early {
+            let (mut first, early) = match early {
                 Some(Early::Page(page)) => (Some(page), None),
                 Some(Early::Whole(listing)) => (None, Some(listing)),
                 None => (None, None),
@@ -3200,7 +3200,7 @@ impl Engine {
             let contents = selection == SourceSelection::Contents;
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
-                if let Some(first) = first {
+                if let Some(first) = first.take() {
                     Some(list(&prefix, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
@@ -3273,7 +3273,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, None).await?,
+                        None => list(&prefix, first.take()).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");

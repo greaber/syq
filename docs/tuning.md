@@ -72,8 +72,8 @@ syq cp data --to s3://backups --into archive \
 
 The request count includes checks for whether an object needs copying. It also
 limits how many of the sources you name, on the command line or in a mapping,
-syq looks up at once. Listing a directory has a limit of its own, at most 32
-requests. Other metadata requests count only for individual objects in copies
+syq looks up at once. Listing a directory takes at most 32 requests at a time,
+or fewer with a lower count. Other metadata requests count only for individual objects in copies
 between buckets. Each request in flight has an HTTP/1.1 connection of its own,
 also with services that offer HTTP/2. Idle connections don't count.
 
