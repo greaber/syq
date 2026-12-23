@@ -317,6 +317,7 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
                 "src/sub/only",
                 "src/sub/deep/file",
                 "src/other/file",
+                "src/other/unmatched",
                 "above/named",
                 "above/src/file",
                 "dst/real/file",
