@@ -306,6 +306,22 @@ impl FsOps {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        if let Some((root, relative)) = rooted.as_ref().filter(|(_, path)| !path.is_empty()) {
+            let seen = crate::inode_metadata::Seen {
+                dev: entry.dev,
+                ino: entry.ino,
+                ctime: entry.ctime,
+                ctime_nsec: entry.ctime_nsec,
+                mode: entry.mode,
+            };
+            let (selection, atime) = (self.inode_preservation, entry.atime);
+            if let Some(metadata) =
+                root.inode_metadata_held(relative, held, &seen, selection, atime)
+            {
+                return Ok(Some(metadata));
+            }
+        }
         let file = if let Some((root, relative)) = rooted {
             root.open_metadata_held(&relative, held)?
         } else {

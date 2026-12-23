@@ -1167,6 +1167,27 @@ impl Root {
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
+    /// What `open_metadata_held` and `inode_metadata::capture` give for `path`,
+    /// without opening it (`inode_metadata::capture_entry`).
+    #[cfg(target_os = "linux")]
+    pub fn inode_metadata_held(
+        &self,
+        path: &RelativePath,
+        held: &mut Option<HeldParent>,
+        seen: &crate::inode_metadata::Seen,
+        selection: crate::inode_metadata::Selection,
+        atime: crate::inode_metadata::Timestamp,
+    ) -> Option<Box<crate::inode_metadata::InodeMetadata>> {
+        let (parents, leaf) = path.leaf().ok()?;
+        let directory = if parents.is_empty() {
+            &self.directory
+        } else {
+            &self.hold_parent(path, held).ok()?.0.directory
+        };
+        let name = component_cstring(leaf);
+        crate::inode_metadata::capture_entry(directory, &name, seen, selection, atime)
+    }
+
     /// Look at `path` itself without opening it, with `held` as for
     /// `open_metadata_held`.
     pub fn metadata_held(
