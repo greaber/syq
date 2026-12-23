@@ -78,6 +78,8 @@ def compare(options):
     chosen = choose(options.only)
     if options.no_sweep and options.html:
         raise ToolError("--html needs fixed worker counts; omit --no-sweep")
+    if options.html:
+        Path(options.html).parent.mkdir(parents=True, exist_ok=True)
     machine.require_guest_visible(machine.WORK, "wind-tunnel cache")
     base, new = builds(subjects(options))
     if options.no_sweep and not new:

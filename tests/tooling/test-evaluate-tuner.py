@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -218,7 +219,9 @@ class ComparisonTests(unittest.TestCase):
                 return 0, None
 
             log = io.StringIO()
-            with (mock.patch.object(evaluate.ForwardSignals, "run", side_effect=fake_run),
+            clean_env = {k: v for k, v in os.environ.items() if k != "CARGO_PROFILE_RELEASE_LTO"}
+            with (mock.patch.dict(os.environ, clean_env, clear=True),
+                  mock.patch.object(evaluate.ForwardSignals, "run", side_effect=fake_run),
                   redirect_stdout(io.StringIO())):
                 evaluate.simulate(root, config, log)
             self.assertEqual(len(built), 1)

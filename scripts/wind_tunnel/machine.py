@@ -50,7 +50,7 @@ BINARY_INPUTS = (
     ".cargo/config.toml", "rust-toolchain.toml",
 )
 BUILD_ENV_KEYS = (
-    "RUSTC", "RUSTUP_TOOLCHAIN",
+    "RUSTC", "CARGO_BUILD_RUSTC", "RUSTUP_TOOLCHAIN", "LIBSQLITE3_FLAGS",
     "SYQ_RELEASE_BUILD", "SYQ_HELPER_RELEASE", "SYQ_NIX_REVISION",
 )
 # Mount points replaced by prepare_machine() inside the UML guest.
@@ -152,8 +152,8 @@ def kernel():
 
 
 @functools.lru_cache(maxsize=8)
-def _rustc_version(_toolchain, _rustc, _path):
-    return output("rustc", "-V", cwd=ROOT).strip()
+def _rustc_version(compiler, _toolchain, _path):
+    return output(compiler, "-V", cwd=ROOT).strip()
 
 
 def build_flags(release):
@@ -169,8 +169,9 @@ def build_recipe(release, flags=None):
     for key in BUILD_ENV_KEYS:
         if key in os.environ:
             inputs[key] = os.environ[key]
+    compiler = os.environ.get("RUSTC") or os.environ.get("CARGO_BUILD_RUSTC") or "rustc"
     inputs["rustc"] = _rustc_version(
-        os.environ.get("RUSTUP_TOOLCHAIN"), os.environ.get("RUSTC"), os.environ.get("PATH"))
+        compiler, os.environ.get("RUSTUP_TOOLCHAIN"), os.environ.get("PATH"))
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -187,10 +188,11 @@ def require_guest_visible(path, label):
     """Reject paths shadowed by the UML guest's mounts before launching a VM."""
     resolved = Path(path).resolve()
     for masked in GUEST_MASKED:
-        if resolved == masked or masked in resolved.parents:
-            raise ToolError(
-                f"{label} ({resolved}) cannot live under {masked}: the virtual machine "
-                f"mounts over {masked}; set SYQ_WIND_TUNNEL_CACHE elsewhere")
+        for candidate in (masked, masked.resolve()):
+            if resolved == candidate or candidate in resolved.parents:
+                raise ToolError(
+                    f"{label} ({resolved}) cannot live under {masked}: the virtual machine "
+                    f"mounts over {masked}; set SYQ_WIND_TUNNEL_CACHE elsewhere")
 
 
 def guest():
@@ -203,12 +205,12 @@ def guest():
     installed = [slot / name for name in ("wind-tunnel", "libwind_tunnel_preload.so")]
     if all(place.exists() for place in installed):
         return installed
-    with Locked(WORK / f"guest-{key}.lock"):
+    target = ROOT / "target/wind-tunnel/guest"
+    with Locked(WORK / f"guest-{key}.lock"), Locked(target.with_suffix(".lock")):
         if all(place.exists() for place in installed):
             return installed
-        target = ROOT / "target/wind-tunnel/guest"
         output("cargo", "build", "--release", "--locked", "--quiet",
-               "--manifest-path", str(GUEST / "Cargo.toml"),
+               "--manifest-path", str(GUEST / "Cargo.toml"), cwd=ROOT,
                env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
         for name, place in zip(("wind-tunnel", "libwind_tunnel_preload.so"), installed):
             install(target / "release" / name, place)

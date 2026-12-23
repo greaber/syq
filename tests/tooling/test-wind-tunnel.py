@@ -1045,14 +1045,16 @@ class Builds(unittest.TestCase):
         cli = command_line()
         options = argparse.Namespace(only=["far"], build="new", base="old", draws=1, jobs=2,
                                      html=None, no_sweep=True)
-        with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str),
+        with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
+                                  WORK=Path("/var/tmp/wt")),
               contextlib.redirect_stdout(io.StringIO()) as said):
             cli.compare(options)
         self.assertEqual(len(ran), 2)
         self.assertTrue(all("workers=" not in args[-1] for _, args in ran))
         self.assertIn("Slower in 1", said.getvalue())
         self.assertNotIn("best fixed count", said.getvalue())
-        with mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str):
+        with mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
+                                 WORK=Path("/var/tmp/wt")):
             with self.assertRaisesRegex(ToolError, "omit --no-sweep"):
                 cli.compare(argparse.Namespace(**(vars(options) | {"html": "out.html"})))
             with self.assertRaisesRegex(ToolError, "two different builds"):
@@ -1064,24 +1066,49 @@ class Builds(unittest.TestCase):
             with mock.patch.object(machine, "WORK", Path("/tmp/wt")):
                 with self.assertRaisesRegex(ToolError, "SYQ_WIND_TUNNEL_CACHE"):
                     cli.compare(options)
+        with tempfile.TemporaryDirectory() as directory:
+            html = Path(directory) / "missing-parent/report.html"
+            with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
+                                      WORK=Path("/var/tmp/wt")),
+                  contextlib.redirect_stdout(io.StringIO())):
+                cli.compare(argparse.Namespace(only=["far"], build="new", base="old", draws=1,
+                                               jobs=2, html=str(html), no_sweep=False))
+            self.assertTrue(html.is_file())
 
     def test_guest_visible_rejects_masked_directories(self):
         for bad in ("/tmp/wt", "/root/.cache/syq", "/run/wt", "/proc/self", "/sys/fs"):
             with self.assertRaisesRegex(ToolError, "SYQ_WIND_TUNNEL_CACHE"):
                 machine.require_guest_visible(bad, "wind-tunnel cache")
         machine.require_guest_visible("/var/tmp/wt", "wind-tunnel cache")
+        with tempfile.TemporaryDirectory() as directory:
+            real_tmp = Path(directory) / "private-tmp"
+            real_tmp.mkdir()
+            link_tmp = Path(directory) / "tmp-link"
+            link_tmp.symlink_to(real_tmp)
+            with mock.patch.object(machine, "GUEST_MASKED", (link_tmp,)):
+                with self.assertRaisesRegex(ToolError, "SYQ_WIND_TUNNEL_CACHE"):
+                    machine.require_guest_visible(link_tmp / "wt", "wind-tunnel cache")
 
     def test_build_recipe_includes_toolchain_and_build_script_env(self):
-        with mock.patch.object(machine, "_rustc_version", side_effect=lambda tc, *_: f"rustc {tc}"):
+        seen = []
+
+        def fake_rustc(compiler, tc, _path):
+            seen.append((compiler, tc))
+            return f"{compiler} {tc}"
+
+        with mock.patch.object(machine, "_rustc_version", side_effect=fake_rustc):
             with mock.patch.dict(os.environ, {}, clear=True):
                 plain = machine.build_recipe(release=False)
             with mock.patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "nightly"}, clear=True):
                 nightly = machine.build_recipe(release=False)
+            with mock.patch.dict(os.environ, {"CARGO_BUILD_RUSTC": "/alt/rustc"}, clear=True):
+                alt_compiler = machine.build_recipe(release=False)
+            with mock.patch.dict(os.environ, {"LIBSQLITE3_FLAGS": "-DFOO"}, clear=True):
+                sqlite_flags = machine.build_recipe(release=False)
             with mock.patch.dict(os.environ, {"SYQ_RELEASE_BUILD": "1"}, clear=True):
                 release_flag = machine.build_recipe(release=False)
-        self.assertNotEqual(plain, nightly)
-        self.assertNotEqual(plain, release_flag)
-        self.assertNotEqual(nightly, release_flag)
+        self.assertEqual(len({plain, nightly, alt_compiler, sqlite_flags, release_flag}), 5)
+        self.assertIn(("/alt/rustc", None), seen)
 
     def test_binary_inputs_match_build_rs(self):
         text = (machine.ROOT / "build.rs").read_text(encoding="utf-8")
@@ -1100,9 +1127,9 @@ class Builds(unittest.TestCase):
             (root / "tests/wind-tunnel/src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
             built_targets = []
 
-            def fake_cargo(*args, env=None, **_kwargs):
+            def fake_cargo(*args, cwd=None, env=None, **_kwargs):
                 target = Path(env["CARGO_TARGET_DIR"])
-                built_targets.append(target)
+                built_targets.append((target, cwd))
                 (target / "release").mkdir(parents=True, exist_ok=True)
                 (target / "release/wind-tunnel").write_bytes(b"guest-bin")
                 (target / "release/libwind_tunnel_preload.so").write_bytes(b"preload-so")
@@ -1114,7 +1141,8 @@ class Builds(unittest.TestCase):
                 first = machine.guest()
                 second = machine.guest()
             self.assertEqual(first, second)
-            self.assertEqual(built_targets, [root / "target/wind-tunnel/guest"])
+            self.assertEqual(built_targets, [(root / "target/wind-tunnel/guest", root)])
+            self.assertTrue((root / "target/wind-tunnel/guest.lock").exists())
             self.assertTrue(all(path.is_relative_to(work / "guest") for path in first))
 
 
@@ -1155,7 +1183,7 @@ class CommandLine(unittest.TestCase):
         options = argparse.Namespace(only=["far", "fast-small"], build="new", base="old", draws=1,
                                      jobs=8)
         with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str,
-                                  say=lambda _text: None),
+                                  WORK=Path("/var/tmp/wt"), say=lambda _text: None),
               contextlib.redirect_stdout(io.StringIO()) as said):
             command_line().real(options)
         # Real copies: two builds and the best fixed count, then two builds.

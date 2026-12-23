@@ -223,8 +223,8 @@ def report(directory, baseline=None, display=True, writing=False):
     if len(seeds) > 1 and has_fixed:
         summary["cross_fit"] = aggregate(results, "cross_fit")
     if display:
-        print(f"{len(seeds)} rounds. Elapsed ratios > 1 favour the comparison. "
-              "Fixed count chosen by median, cheap within 5%.")
+        fixed_note = " Fixed count chosen by median, cheap within 5%." if has_fixed else ""
+        print(f"{len(seeds)} rounds. Elapsed ratios > 1 favour the comparison.{fixed_note}")
         print("case/copy   auto_s first_s best cheap auto/fixed cross-fit candidate/base [min..max]")
         for r in results:
             auto = r["arms"][0]
