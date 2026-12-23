@@ -1787,6 +1787,8 @@ fn ancestry_requires_an_available_source_directory() {
         false,
     )
     .unwrap();
+    let metadata = fs::metadata(temp.path()).unwrap();
+    let directory = (metadata.dev(), metadata.ino());
     let check = || {
         ops.check_operator_directory_ancestry(
             &[DirectoryAncestryCheck {
@@ -1803,6 +1805,7 @@ fn ancestry_requires_an_available_source_directory() {
         vec![SourceDirectoryRelations {
             relations: vec![DirectoryRelation::Same],
             shared: DirectoryRelation::Separate,
+            directory,
         }]
     );
 
@@ -10462,11 +10465,13 @@ fn ancestry_access_widens_only_directories_inside_the_copy() {
     let result = check(&parent, b"copied", false);
     let after = fs::metadata(&copied).unwrap();
     fs::set_permissions(&copied, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = fs::metadata(&source).unwrap();
     assert_eq!(
         result.unwrap(),
         vec![SourceDirectoryRelations {
             relations: vec![DirectoryRelation::Separate],
             shared: DirectoryRelation::Separate,
+            directory: (source.dev(), source.ino()),
         }]
     );
     assert_eq!(after.mode() & 0o777, 0o600);

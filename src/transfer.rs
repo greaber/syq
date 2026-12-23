@@ -5226,6 +5226,7 @@ fn run_transfer(
     let same_machine = (!srcs[0].is_remote() && !dst.is_remote())
         || (srcs[0].is_remote() && dst.is_remote() && srcs[0].same_host(dst));
     let mut prune_overlap_unsearchable = false;
+    let mut source_directories = (opts.delete && same_machine).then(SourceDirectories::default);
     if same_machine {
         let roots = source_roots.get().expect("source roots registered");
         let mut source_checks = Vec::new();
@@ -5322,6 +5323,7 @@ fn run_transfer(
                         .map(|&(_, suffixes)| SourceDirectoryRelations {
                             relations: vec![DirectoryRelation::Separate; suffixes],
                             shared: DirectoryRelation::Separate,
+                            directory: (0, 0),
                         })
                         .collect()
                 }
@@ -5344,6 +5346,9 @@ fn run_transfer(
                 );
             }
             let source = &srcs[source_index];
+            if let Some(read) = &mut source_directories {
+                read.insert(relations.directory);
+            }
             // The source's own effective paths check recursion; its relation
             // to the copied directory roots together decides whether pruning
             // could remove it.
@@ -6350,6 +6355,7 @@ fn run_transfer(
         use_operator_anchor,
         keep_dirs: args.files_from.is_some() || args.mapping.input.is_some(),
         delete_roots: Vec::new(),
+        source_directories,
         deletes: Deletes::default(),
         dry_run_changes: {
             let mut changes = DryRunChanges::default();
