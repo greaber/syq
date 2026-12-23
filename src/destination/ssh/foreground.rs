@@ -210,20 +210,25 @@ pub(super) fn run_cached(command: &mut Command, cancelled: impl Fn() -> bool) ->
     run_inner(command, cancelled, Some(&mut stderr))
 }
 
-/// Where a command that logs in connects.
+/// How a command logs in.
 pub(super) struct Login<'a> {
-    pub(super) host: &'a str,
-    /// The socket of the master that it joins, or becomes and leaves running.
-    pub(super) control: Option<&'a Path>,
+    /// The socket of the master that it joins if that is there, or becomes.
+    pub(super) joins: Option<&'a Path>,
+    /// Whether it may leave its master running.
+    pub(super) leaves_master: bool,
 }
 
 /// Run `command`, which logs in, over a connection that syq makes if it can
 /// (`ssh_connect`).
-pub(super) fn run_login(command: &mut Command, login: Login) -> Result<i32> {
+pub(super) fn run_login(
+    command: &mut Command,
+    login: Login,
+    cancelled: impl Fn() -> bool,
+) -> Result<i32> {
     let mut stderr = std::io::stderr();
-    let relay = login.control.is_some() && !stderr.is_terminal();
+    let relay = login.leaves_master && !stderr.is_terminal();
     let relay = relay.then_some(&mut stderr as &mut dyn Write);
-    run_session(command, Some(login), || false, relay)
+    run_session(command, Some(login), cancelled, relay)
 }
 
 struct StderrRelay(ChildStderr);
@@ -302,18 +307,12 @@ fn run_session(
     let offered = login
         .zip(directory.as_ref())
         .and_then(|(login, directory)| {
-            let master = match login.control {
+            let master = match login.joins {
                 Some(control) => Some(crate::ssh_connect::as_new_master(command, control)?),
                 None => None,
             };
             let command = master.as_ref().unwrap_or(command);
-            connections.offer(
-                command,
-                &[],
-                login.host,
-                Some(directory.path()),
-                &interrupted,
-            )
+            connections.offer(command, &[], Some(directory.path()), &interrupted)
         });
     let mut child = connections
         .start(offered, command, &ended, |command| {

@@ -2915,7 +2915,7 @@ fn run_coordinated(
     let connections = crate::ssh_connect::Connections::default();
     let status = loop {
         attempt += 1;
-        let offered = connections.offer(&login, &[], source, None, &|| false);
+        let offered = connections.offer(&login, &[], None, &|| false);
         let mut child = connections.start(offered, &mut login, &|| false, |command| {
             command
                 .stdin(Stdio::piped())

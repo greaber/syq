@@ -2887,9 +2887,9 @@ impl RemoteSpec {
             return false;
         }
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
-        let config =
-            self.connections
-                .configuration(login, &self.host, directory.path(), &cancelled);
+        let config = self
+            .connections
+            .configuration(login, directory.path(), &cancelled);
         let key = config.and_then(|config| kept_login::key(&self.rsh, &self.host, &config));
         kept.take(key, &mux.path)
     }
@@ -2933,7 +2933,6 @@ impl RemoteSpec {
         let offered = self.connections.offer(
             login,
             &options,
-            &self.host,
             directory.map(|directory| directory.path()),
             &cancelled,
         );

@@ -81,19 +81,18 @@ struct Direct {
 }
 
 impl Connections {
-    /// What ssh says it would do for `login`, a complete ssh command for
-    /// `host`, if it would connect straight to one of the host's addresses.
+    /// What ssh says it would do for `login`, a complete ssh command, if it
+    /// would connect straight to one of its host's addresses.
     /// `directory` is as for `offer`.
     pub(crate) fn configuration(
         &self,
         login: &Command,
-        host: &str,
         directory: &Path,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Option<String> {
         let config = program().and_then(|program| {
             let mut known = self.known();
-            let direct = known.direct(login, host, directory, &program, cancelled)?;
+            let direct = known.direct(login, directory, &program, cancelled)?;
             Some(direct.config.clone())
         });
         if config.is_none() {
@@ -102,8 +101,8 @@ impl Connections {
         config
     }
 
-    /// The command to start instead of `login`, a complete ssh command for
-    /// `host`, and the offer to `serve` it with. The command also gets
+    /// The command to start instead of `login`, a complete ssh command, and
+    /// the offer to `serve` it with. The command also gets
     /// `options`, which take precedence. The offer's socket goes in
     /// `directory`, if there is a private one. There is no offer if ssh has to
     /// ask about the host's key, and so to connect itself. None if ssh would
@@ -113,14 +112,13 @@ impl Connections {
         &self,
         login: &Command,
         options: &[String],
-        host: &str,
         directory: Option<&Path>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Option<(Command, Option<Offer>)> {
         let offered = program().and_then(|program| {
             let prepared = self
                 .known()
-                .prepare(login, host, directory, &program, cancelled)?;
+                .prepare(login, directory, &program, cancelled)?;
             let Some((route, socket)) = prepared else {
                 return Some((with_options(login, options), None));
             };
@@ -293,7 +291,6 @@ impl Known {
     fn prepare(
         &mut self,
         login: &Command,
-        host: &str,
         directory: Option<&Path>,
         program: &str,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -307,7 +304,7 @@ impl Known {
         let directory = directory
             .or(self.directory.as_ref().map(|own| own.path()))?
             .to_owned();
-        let direct = self.direct(login, host, &directory, program, cancelled)?;
+        let direct = self.direct(login, &directory, program, cancelled)?;
         if direct.route.addresses.is_empty() && direct.route.look_up(cancelled).is_none() {
             return direct.route.key_name.is_some().then_some(None);
         }
@@ -319,7 +316,6 @@ impl Known {
     fn direct(
         &mut self,
         login: &Command,
-        host: &str,
         directory: &Path,
         program: &str,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -340,7 +336,7 @@ impl Known {
                     return None;
                 }
                 let connected = with_connection_from(&directory.join("0"), program, &[], login)?;
-                let config = configuration(login, &connected, host, cancelled)?;
+                let config = configuration(login, &connected, cancelled)?;
                 self.recent.push(Direct {
                     arguments,
                     found: Instant::now(),
@@ -434,7 +430,6 @@ pub(crate) fn run(argv: &[OsString]) -> bool {
 fn configuration(
     login: &Command,
     connected: &Command,
-    host: &str,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
     let deadline = Instant::now() + CONFIGURATION;
@@ -447,7 +442,7 @@ fn configuration(
         question.env("SHELL", shell);
         crate::ssh_config::SshConfig::for_command(
             &question,
-            host,
+            "a login",
             // An interrupt must not look like an answer (`answer`).
             crate::ssh_config::Group::Own,
             deadline,

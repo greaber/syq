@@ -2775,9 +2775,7 @@ fn ssh_connects_when_its_configuration_depends_on_the_login() {
         ["one", "proxied", "one"].map(|remote| {
             let mut login = Command::new(&ssh);
             login.args(["--", "example", remote]);
-            connections
-                .offer(&login, &[], "example", None, &|| false)
-                .is_none()
+            connections.offer(&login, &[], None, &|| false).is_none()
         })
     };
     assert_eq!(left_to_ssh(""), [false; 3]);
@@ -2820,7 +2818,7 @@ fn ssh_connects_only_until_it_knows_the_hosts_key() {
         login.args(["--", "example", "syq --server"]);
         let options = ["-o".into(), "ControlPersist=5".into()];
         let (command, offer) = connections
-            .offer(&login, &options, "example", None, &|| false)
+            .offer(&login, &options, None, &|| false)
             .unwrap();
         let arguments: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
         let (options, login) = arguments.split_at(arguments.len() - 3);
@@ -2855,9 +2853,7 @@ fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: boo
     let mut login = Command::new(&ssh);
     login.args(["--", "example", "syq --server"]);
     let connections = crate::ssh_connect::Connections::default();
-    let (command, offer) = connections
-        .offer(&login, &[], "example", None, &|| false)
-        .unwrap();
+    let (command, offer) = connections.offer(&login, &[], None, &|| false).unwrap();
     let offer = offer.unwrap();
     let fetch = command.get_args().nth(3).unwrap().to_str().unwrap();
     let socket = fetch.rsplit(' ').next().unwrap().to_owned();
