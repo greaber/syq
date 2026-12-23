@@ -411,8 +411,8 @@ match.
 Apart from `ci.yml`, `after-merge.yml` runs the S3 suite and the core real-SSH
 suite in both SSH profiles when a push to `master` changes the code, these
 suites, or the workflows that run them. One run goes at a time. The last to
-arrive waits for it and replaces any other that waits. These runs are not
-release evidence.
+arrive waits for it and replaces any other that waits. `after-merge-rust.yml`
+does the same with every Rust test. These runs are not release evidence.
 
 At 02:17 UTC each day, `ci.yml`, `rsync-compat.yml`, and `macos.yml` run their
 full suites if test inputs differ from their last successful nightly run.

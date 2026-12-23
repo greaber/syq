@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 
 SCOPE_KEYS = ["native", "python_sdk", "tooling", "shellcheck", "mapping_docs",
@@ -111,6 +112,17 @@ class WorkflowTextTests(unittest.TestCase):
         matrix = workflow.split("      real_ssh_matrix: >-\n", 1)[1].split("      image_", 1)[0]
         self.assertEqual(json.loads(matrix), [entry for entry in ci_scope.REAL_SSH.values()
                                               if entry["suite"] == "core"])
+
+    def test_workflows_run_the_tests_that_plain_local_runs_leave_out(self):
+        profiles = tomllib.loads((ROOT / ".config/nextest.toml").read_text())["profile"]
+        self.assertEqual(profiles["default"]["default-filter"], "not binary(s3)")
+        self.assertEqual(profiles["full"]["default-filter"], "all()")
+        using = [path for path in sorted((ROOT / ".github/workflows").glob("*.yml"))
+                 if "nextest run" in path.read_text() or "cargo-nextest" in path.read_text()]
+        self.assertIn(ROOT / ".github/workflows/after-merge-rust.yml", using)
+        for path in using:
+            settings = path.read_text().split("\nenv:\n", 1)[1].split("\n\n", 1)[0]
+            self.assertIn("\n  NEXTEST_PROFILE: full", settings, path.name)
 
     def test_real_ssh_dependency_key_follows_only_the_dependency_stage(self):
         workflow = (ROOT / ".github/workflows/real-ssh-and-s3.yml").read_text()

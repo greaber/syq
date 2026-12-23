@@ -37,6 +37,8 @@ permissions:
 # costs build time and cache space.
 env:
   CARGO_INCREMENTAL: "0"
+  # Plain local runs leave out the S3 tests; see .config/nextest.toml.
+  NEXTEST_PROFILE: full
 
 jobs:
   check:

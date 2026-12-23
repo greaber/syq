@@ -1,0 +1,82 @@
+name: After merge, Rust
+
+# Runs every Rust test on master. After a merge, ci.yml runs the unit tests, and
+# integration tests only from files that changed. Plain local runs leave out the
+# S3 tests (see .config/nextest.toml), so without this a problem there would
+# wait for the nightly run. Nobody waits for these runs. Like after-merge.yml,
+# this is not part of ci.yml, so that it neither holds back nor cancels the
+# checks there, and release certification does not depend on it.
+on:
+  push:
+    branches: [master]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "schemas/**"
+      - "tests/**/*.rs"
+      - "tests/fixtures/**"
+      - "!tests/wind-tunnel/**"
+      - "sdk/python/native-api.json"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".config/nextest.toml"
+      - "scripts/setup.lock"
+      - "scripts/setup.sh"
+      - ".github/workflows/after-merge-rust.yml"
+
+permissions:
+  contents: read
+
+# One run at a time. While one runs, only the last to arrive waits, and it
+# replaces any other that has not started. That is normally the newest merge.
+concurrency:
+  group: after-merge-rust
+  cancel-in-progress: false
+
+# As in ci.yml: builds start from a clean checkout.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  NEXTEST_PROFILE: full
+
+jobs:
+  # The caches are ci.yml's, which jobs there save. This job only restores them.
+  all-rust-tests:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore pinned development tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-shellcheck-jq-python-nextest-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
+      - name: Install pinned development tools
+        env:
+          SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
+        run: scripts/setup.sh github shellcheck jq python cargo-nextest
+      - name: Restore Cargo dependencies and build output
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-ci-rust-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-ci-rust-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      # As in ci.yml, for tests that bind-mount directories.
+      - name: Allow mounts in user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run every Rust test
+        env:
+          # Many tests mostly wait, so run twice as many at once as the runner
+          # has cores.
+          NEXTEST_TEST_THREADS: "8"
+        run: cargo nextest run --locked --all-targets

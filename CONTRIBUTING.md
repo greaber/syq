@@ -189,6 +189,11 @@ at two minutes, with five seconds to stop before forced termination; the
 remaining tests still run. The settings live in `.config/nextest.toml` and
 apply on Linux and macOS. Plain `cargo test` does not enforce these timeouts.
 
+A plain run leaves out the S3 integration tests in `tests/s3.rs`, which take
+most of the suite's CPU time. After a change that can affect S3, run
+`cargo nextest run --locked --profile s3`, with test names to narrow it down.
+`--profile full` runs everything, as GitHub does after merges to `master`.
+
 Run integration tests for the affected behavior. Use
 [`scripts/test-real-ssh.py`](tests/real-ssh/README.md) for SSH integration and
 `scripts/test-s3.py` for isolated tests against a local S3 server (PGSTY Silo,

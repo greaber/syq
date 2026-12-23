@@ -5,8 +5,9 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 
-from support import ROOT
+from support import ROOT, nextest_config_without_selection
 
 
 def main():
@@ -14,10 +15,14 @@ def main():
         print("skipped: the wind tunnel runs on x86-64 Linux only")
         return 0
     environment = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target/wind-tunnel/guest"))
-    return subprocess.run(["cargo", "nextest", "run", "--locked",
-                           "--config-file", str(ROOT / ".config/nextest.toml"),
-                           "--manifest-path", str(ROOT / "tests/wind-tunnel/Cargo.toml")],
-                          env=environment, check=False).returncode
+    environment.pop("NEXTEST_PROFILE", None)
+    with tempfile.NamedTemporaryFile("w", suffix=".toml", encoding="utf-8") as config:
+        config.write(nextest_config_without_selection())
+        config.flush()
+        return subprocess.run(["cargo", "nextest", "run", "--locked",
+                               "--config-file", config.name,
+                               "--manifest-path", str(ROOT / "tests/wind-tunnel/Cargo.toml")],
+                              env=environment, check=False).returncode
 
 
 if __name__ == "__main__":

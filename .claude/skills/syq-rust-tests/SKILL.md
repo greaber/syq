@@ -34,6 +34,13 @@ and a five-second termination grace period, then continues the remaining
 tests; keep a long test within that. CI uses nextest on Linux and macOS,
 including selected ignored tests.
 
+A plain `cargo nextest run` leaves out the S3 integration tests
+(`tests/s3.rs`), even when `--test s3` or a test's name asks for them. Use
+`cargo nextest run --locked --profile s3 [NAME...]` for these and the unit
+tests of `src/s3`. `--profile full` runs everything. `after-merge-rust.yml`
+does that on GitHub after merges, so a complete run on a development machine
+is rarely worth its cost.
+
 Prefer exact or narrow filters in the `local` target (`tests/local.rs` holds
 the shared helpers and `tests/local/<topic>.rs` the tests, named
 `<topic>::<test>`); those tests invoke the built binary against temporary
