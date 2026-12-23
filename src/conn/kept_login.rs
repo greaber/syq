@@ -270,14 +270,16 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
         add(&device.to_be_bytes());
         add(&inode.to_be_bytes());
     }
-    // The same goes for the keys, and the certificates that ssh finds next to
-    // them.
+    // The same goes for the keys, and for what ssh looks for next to each: its
+    // public half and its certificate.
     let home = crate::agent_broker::ssh_home();
     let keys = crate::ssh_config::entries(config)
         .filter(|(name, _)| matches!(*name, "identityfile" | "certificatefile"))
-        .flat_map(|(_, path)| [path.to_owned(), format!("{path}-cert.pub")])
+        .flat_map(|(_, path)| {
+            ["", ".pub", "-cert", "-cert.pub"].map(|part| format!("{path}{part}"))
+        })
         .map(|path| match (path.strip_prefix("~/"), &home) {
-            (Some(path), Some(home)) => home.join(path),
+            (Some(path), Some(home)) => home.join(path.trim_start_matches('/')),
             _ => PathBuf::from(path),
         });
     for key in keys {
