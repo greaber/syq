@@ -213,6 +213,13 @@ impl Place {
     fn path(&self) -> Result<RelativePath> {
         RelativePath::new(self.name.as_bytes())
     }
+    /// Hashes a file's contents together with what it is about, so that a
+    /// file moved here from another name is not taken for this one.
+    fn hasher(&self) -> blake3::Hasher {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.name.as_bytes());
+        hasher
+    }
     /// The records, if there are no more than `most`.
     fn read(&self, most: usize) -> Result<Vec<u8>> {
         if !self.directory.try_exists()? {
@@ -243,7 +250,7 @@ impl Place {
         ensure!(
             body.starts_with(MAGIC)
                 && (body.len() - MAGIC.len()).is_multiple_of(RECORD)
-                && blake3::hash(body).as_bytes() == check,
+                && self.hasher().update(body).finalize().as_bytes() == check,
             "damaged record"
         );
         bytes.truncate(bytes.len() - 32);
@@ -258,7 +265,7 @@ impl Place {
         let temporary = RelativePath::new(format!("{random:016x}.tmp").as_bytes())?;
         let file = root.create_file(&temporary, 0o600)?;
         let written = (|| {
-            let mut hash = blake3::Hasher::new();
+            let mut hash = self.hasher();
             let mut out = std::io::BufWriter::with_capacity(1 << 16, &file);
             hash.update(MAGIC);
             out.write_all(MAGIC)?;
@@ -688,6 +695,18 @@ mod tests {
         mode(0o500);
         assert!(!open(temp.path()).is_empty());
         mode(0o700);
+    }
+
+    #[test]
+    fn records_moved_from_another_prefix_are_not_read() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let directory = temp.path().join("seen");
+        let other = || Seen::open_at(Some(directory.clone()), "another prefix", None);
+        save(&open(temp.path()));
+        save(&other());
+        let path = |seen: &Seen| directory.join(&seen.place.as_ref().unwrap().name);
+        std::fs::rename(path(&other()), path(&open(temp.path()))).unwrap();
+        assert!(open(temp.path()).is_empty());
     }
 
     /// Copies that learn nothing still keep what they use.
