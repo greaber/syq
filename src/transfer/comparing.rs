@@ -278,9 +278,10 @@ impl Worker {
 
     /// The configured block, or the request size where that is smaller. A
     /// bandwidth limit or a small `request-size` can ask for less than the
-    /// smallest block that is hashed.
-    fn largest_comparison_block(&self) -> u64 {
-        self.opts.block.min(self.transfer_block().max(MIN_BLOCK))
+    /// smallest block whose hash another machine may see.
+    pub(super) fn largest_comparison_block(&self) -> u64 {
+        let least = if self.opts.same_host { 0 } else { MIN_BLOCK };
+        self.opts.block.min(self.transfer_block().max(least))
     }
 
     fn comparison_sizes(&self) -> Sizes {

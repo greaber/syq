@@ -302,16 +302,7 @@ impl CachedFile {
         Ok(self.gate.get_or_init(|| gate).as_ref())
     }
 
-    /// With `whole_units`, as for a restricted receiver, each unit
-    /// (`proto::MIN_HASH_BLOCK_BYTES`) changes in one request, so that it never
-    /// holds old bytes beside new ones in between.
-    pub(crate) fn write_range_at(
-        &self,
-        data: &[u8],
-        offset: u64,
-        sparse: bool,
-        whole_units: bool,
-    ) -> io::Result<()> {
+    pub(crate) fn write_range_at(&self, data: &[u8], offset: u64, sparse: bool) -> io::Result<()> {
         // Scanned for zeros before the gate is taken, so that other workers'
         // writes to this file wait only for requests.
         let planned = if sparse {
@@ -330,7 +321,6 @@ impl CachedFile {
             offset,
             data.len() as u64,
             |writer| match planned {
-                Some(planned) if whole_units => writer.write_plan_by_units(&planned).map(drop),
                 Some(planned) => writer.write_plan(&planned).map(drop),
                 None => writer.write_data(data, offset),
             },
@@ -367,8 +357,10 @@ impl CachedFile {
     }
 
     /// Count data and explicit zero writes, excluding gaps cleared by allocation.
-    /// `whole_units` is as for `write_range_at`, for a range that starts with one
-    /// and is not `sparse`.
+    /// With `whole_units`, as for a restricted receiver, each unit
+    /// (`proto::MIN_HASH_BLOCK_BYTES`) changes in one request, so that it never
+    /// holds old bytes beside new ones in between. The range starts with one, and
+    /// is not `sparse`.
     pub(crate) fn write_sparse_range_at(
         &self,
         offset: u64,
@@ -493,8 +485,8 @@ mod tests {
         sparse
             .write_sparse_range_at(0, end, &[], true, true, false)
             .unwrap();
-        dense.write_range_at(b"data", 0, false, false).unwrap();
-        sparse.write_range_at(b"tail", end, true, false).unwrap();
+        dense.write_range_at(b"data", 0, false).unwrap();
+        sparse.write_range_at(b"tail", end, true).unwrap();
         let bytes = std::fs::read(path).unwrap();
         assert_eq!(&bytes[..4], b"data");
         assert_eq!(&bytes[end as usize..], b"tail");
@@ -534,9 +526,7 @@ mod tests {
                         .write_sparse_range_at(4, end as u64, &extents, true, true, false)
                         .unwrap();
                 } else {
-                    writer
-                        .write_range_at(&expected[4..], 4, true, false)
-                        .unwrap();
+                    writer.write_range_at(&expected[4..], 4, true).unwrap();
                 }
                 writer.file().sync_all().unwrap();
                 let meta = writer.file().metadata().unwrap();
@@ -589,18 +579,17 @@ mod tests {
             off: off as u32,
             data: vec![1; end - off],
         };
-        let modes = [(true, None), (false, Some(HoleWrite::WriteZeros))].into_iter();
+        let modes = [HoleWrite::WriteZeros].into_iter();
         #[cfg(target_os = "linux")]
-        let modes =
-            modes.chain([false, true].map(|xfs| (false, Some(HoleWrite::AllocateZeros { xfs }))));
+        let modes = modes.chain([false, true].map(|xfs| HoleWrite::AllocateZeros { xfs }));
         let mut mixed_otherwise = 0;
         // The range starts at the second unit, and ends with one or inside one.
-        for ((sparse, mode), in_place, len) in modes
+        for (mode, in_place, len) in modes
             .flat_map(|mode| [(mode, false), (mode, true)])
             .flat_map(|(mode, at)| [(mode, at, 4 * UNIT), (mode, at, 4 * UNIT - 5000)])
         {
             #[cfg(target_os = "linux")]
-            if !in_place && matches!(mode, Some(HoleWrite::AllocateZeros { xfs: true })) {
+            if !in_place && matches!(mode, HoleWrite::AllocateZeros { xfs: true }) {
                 // Such a stage is cleared as a whole first (`clear_staged_range`).
                 continue;
             }
@@ -619,12 +608,8 @@ mod tests {
                 vec![holes],
             ];
             for (shape, extents) in shapes.iter().enumerate() {
-                for (dense_request, whole_units) in [(false, false), (false, true), (true, true)] {
-                    if sparse && whole_units && !dense_request {
-                        continue;
-                    }
-                    let case =
-                        format!("{sparse} {in_place} {len} {shape} {dense_request} {whole_units}");
+                for whole_units in [false, true] {
+                    let case = format!("{in_place} {len} {shape} {whole_units}");
                     // The first unit stays as it is.
                     let mut expected = vec![9u8; UNIT + len];
                     std::fs::write(&path, &expected).unwrap();
@@ -635,25 +620,11 @@ mod tests {
                     }
                     let file = File::options().read(true).write(true).open(&path).unwrap();
                     let file = CachedFile::new(file);
-                    if let Some(mode) = mode {
-                        assert!(file.dense_holes.set(mode).is_ok());
-                    }
+                    assert!(file.dense_holes.set(mode).is_ok());
                     let write = || {
-                        let off = UNIT as u64;
-                        if dense_request {
-                            file.write_range_at(&expected[UNIT..], off, sparse, whole_units)
-                                .unwrap();
-                        } else {
-                            file.write_sparse_range_at(
-                                off,
-                                len as u64,
-                                extents,
-                                sparse,
-                                in_place,
-                                whole_units,
-                            )
+                        let (off, len) = (UNIT as u64, len as u64);
+                        file.write_sparse_range_at(off, len, extents, false, in_place, whole_units)
                             .unwrap();
-                        }
                         assert!(std::fs::read(&path).unwrap() == expected, "{case}");
                     };
                     let mixed = Rc::new(Cell::new(false));
@@ -817,7 +788,7 @@ mod tests {
         let path = dir.path().join("file");
         let alias = dir.path().join("alias");
         let original = CachedFile::new(File::create(&path).unwrap());
-        original.write_range_at(b"old", 0, false, false).unwrap();
+        original.write_range_at(b"old", 0, false).unwrap();
         let gate = Arc::downgrade(original.write_gate().unwrap().unwrap());
         std::fs::hard_link(&path, &alias).unwrap();
         let other = CachedFile::new(File::options().write(true).open(&alias).unwrap());
@@ -832,8 +803,8 @@ mod tests {
             original.write_gate().unwrap().unwrap(),
             replacement.write_gate().unwrap().unwrap()
         ));
-        original.write_range_at(b"OLD", 0, false, false).unwrap();
-        replacement.write_range_at(b"new", 0, false, false).unwrap();
+        original.write_range_at(b"OLD", 0, false).unwrap();
+        replacement.write_range_at(b"new", 0, false).unwrap();
         assert_eq!(std::fs::read(&alias).unwrap(), b"OLD");
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
 
@@ -869,7 +840,7 @@ mod tests {
                         let index = round * workers + worker;
                         let mut data = vec![0; range];
                         data[..range / 2].fill(index as u8 + 1);
-                        file.write_range_at(&data, (index * range) as u64, true, false)
+                        file.write_range_at(&data, (index * range) as u64, true)
                             .unwrap();
                     }
                 });
@@ -896,7 +867,7 @@ mod tests {
         let gate = holder.write_gate().unwrap().unwrap().clone();
         let held = gate.lock().unwrap();
         std::thread::scope(|scope| {
-            let writing = scope.spawn(|| writer.write_range_at(&[0; 8192], 0, true, false));
+            let writing = scope.spawn(|| writer.write_range_at(&[0; 8192], 0, true));
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert!(!writing.is_finished());
             assert_eq!(std::fs::read(&path).unwrap(), vec![1; 8192]);
@@ -917,13 +888,11 @@ mod tests {
         assert!(!Arc::ptr_eq(first_gate, second_gate));
         {
             let _held = first_gate.lock().unwrap();
-            second
-                .write_range_at(b"independent", 0, false, false)
-                .unwrap();
+            second.write_range_at(b"independent", 0, false).unwrap();
         }
         let read_only = CachedFile::new(File::open(path).unwrap());
-        assert!(read_only.write_range_at(b"fail", 0, false, false).is_err());
+        assert!(read_only.write_range_at(b"fail", 0, false).is_err());
         assert!(first_gate.try_lock().is_ok());
-        first.write_range_at(b"ok", 0, false, false).unwrap();
+        first.write_range_at(b"ok", 0, false).unwrap();
     }
 }

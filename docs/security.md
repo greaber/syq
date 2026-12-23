@@ -57,12 +57,14 @@ When the server runs the copy itself, as in a signed copy between servers or one
 it sends to your laptop, it chooses what to ask for. It can then also list
 everything in the directory that `--into` names, with sizes, times, and other
 metadata, and see how much space is free. That goes for dry runs and
-`--if-exists=keep` too. If someone has broken into it, they may
-manage to read existing files. Syq makes that hard: it hashes blocks of 64 KiB or
-more, or what is left at the end of a file, and tries to keep the server from
-mixing its own bytes into a block of yours to find out the rest. Copies with `--sparse` do
-without that last part, which would slow them down. Don't treat any of this as
-safe.
+`--if-exists=keep` too.
+
+If someone has broken into that server, they may manage to read existing files.
+Syq makes that hard: it hashes blocks of 64 KiB or more, or what is left at the
+end of a file, and tries to keep the server from mixing its own bytes into a
+block of yours to find out the rest. Copies with `--sparse`, and files that
+already have holes, do without that last part, which would slow them down. Don't
+treat any of this as safe.
 
 Other programs that send only what changed have the same problem. rsync also
 sends the server hashes of existing files, and its write-only mode, `rrsync -wo`,
@@ -73,8 +75,8 @@ still tell which files you skip because you have them.
 ### What arrives
 
 The server still chooses what it sends: false contents, any names, symlinks to
-anywhere, and, if you copy permissions, programs anyone may run. Check what
-arrived before you move it, and don't run or load any of it unseen.
+anywhere, and programs that are ready to run. Check what arrived before you move
+it, and don't run or load any of it unseen.
 
 Uploading to a server you don't trust shows it the files you upload, and which
 of its files matched them, but nothing about your other files. Comparing with

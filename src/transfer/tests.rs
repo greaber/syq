@@ -13047,6 +13047,28 @@ fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
     assert_eq!(total, size);
 }
 
+/// No other machine sees the hashes of a local copy, so a slow one may compare in
+/// blocks as small as its requests.
+#[test]
+fn only_copies_between_machines_have_a_smallest_comparison_block() {
+    for (same_host, block) in [(true, 512), (false, crate::proto::MIN_HASH_BLOCK_BYTES)] {
+        let (mut worker, ..) = adaptive_comparison(
+            1 << 20,
+            !same_host,
+            false,
+            std::time::Duration::ZERO,
+            |_| true,
+            Default::default(),
+        );
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = 4 << 20;
+        opts.same_host = same_host;
+        opts.tuning = Default::default();
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
+        assert_eq!(worker.largest_comparison_block(), block);
+    }
+}
+
 /// A window never ends inside a block, whatever the configured sizes: what is
 /// left of the block there would have no hash, and be sent for nothing.
 #[test]

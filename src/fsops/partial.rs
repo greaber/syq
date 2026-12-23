@@ -3481,10 +3481,9 @@ impl FsOps {
         sparse: bool,
     ) -> Result<()> {
         let len = data.len() as u64;
-        let units = self.writes_units_at_once();
         self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
             write_padded(data, off, padding, |data, off| {
-                file.write_range_at(data, off, sparse, units)
+                file.write_range_at(data, off, sparse)
             })?;
             Ok(len)
         })
