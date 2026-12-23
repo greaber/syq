@@ -15,11 +15,15 @@ arguments = sys.argv[1:]
 prefix = 'ProxyCommand='
 commands = [argument[len(prefix):] for argument in arguments if argument.startswith(prefix)]
 if arguments[0] == '-G':
+    if os.environ.get('FAKE_NO_FETCH') == 'interrupts the question':
+        os.kill(os.getppid(), signal.SIGINT)
+        signal.pause()
     if commands:
         print('proxycommand', commands[0])
         print('proxyusefdpass yes')
-    if 'ControlMaster=yes' in arguments:
-        print('controlmaster true')
+    if '-S' in arguments:
+        print('controlpath', arguments[arguments.index('-S') + 1])
+        print('controlmaster', 'true' if 'ControlMaster=yes' in arguments else 'auto')
     print('''{config}
 hostname 127.0.0.1
 port {port}
@@ -83,7 +87,7 @@ fn copy(t: &Tmp, ssh: &Path, set: &[(&str, &str)]) -> Vec<String> {
 }
 
 fn logged(t: &Tmp) -> Vec<String> {
-    let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+    let log = fs::read_to_string(t.path("rsh.log")).unwrap_or_default();
     log.lines().map(str::to_owned).collect()
 }
 
@@ -249,7 +253,7 @@ fn an_ssh_session_uses_such_a_connection() {
             .capture_output()
             .unwrap();
         let log = logged(&t);
-        fs::remove_file(t.path("rsh.log")).unwrap();
+        let _ = fs::remove_file(t.path("rsh.log"));
         (output, log)
     };
     let says_what_the_command_does = |output: &Output| {
@@ -270,6 +274,9 @@ fn an_ssh_session_uses_such_a_connection() {
         assert_eq!(output.status.code(), Some(130), "{signal}");
         assert_eq!(log, ["ssh gets no connection"], "{signal}");
     }
+    let (output, log) = session(&[("FAKE_NO_FETCH", "interrupts the question")]);
+    assert_eq!(output.status.code(), Some(130));
+    assert!(log.is_empty(), "{log:?}");
 
     fs::create_dir_all(t.runtime()).unwrap();
     assert_output_ok(&persistence_command(&t, &["on"]).run().unwrap());

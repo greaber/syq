@@ -2900,6 +2900,57 @@ fn a_connection_is_made_only_for_an_ssh_that_asks_for_it() {
     assert!(server.accept().is_ok());
 }
 
+/// How often such an ssh starts for one login: it asks for its connection if
+/// `asks`, and has ended with `status` before syq could connect.
+#[cfg(debug_assertions)]
+fn starts(server: &std::net::TcpListener, asks: bool, status: i32, cancelled: bool) -> usize {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let mut login = Command::new(ssh_with_configuration(temporary.path(), server, ""));
+    login.args(["--", "example", "touch file"]);
+    let connections = crate::ssh_connect::Connections::default();
+    let offered = connections.offer(&login, &[], None, &|| false);
+    let (mut starts, mut helper) = (0, None);
+    let ssh: Result<_> = connections.start(offered, &mut login, &|| cancelled, |command| {
+        starts += 1;
+        let mut arguments = command
+            .get_args()
+            .map(|argument| argument.to_str().unwrap());
+        let fetch = arguments.find(|argument| argument.contains(crate::ssh_connect::FLAG));
+        if let Some(fetch) = fetch.filter(|_| asks) {
+            let socket = fetch.rsplit(' ').next().unwrap();
+            helper = Some(std::os::unix::net::UnixStream::connect(socket).unwrap());
+        }
+        let mut ssh = Command::new("sh")
+            .args(["-c", &format!("exit {status}")])
+            .stdout(Stdio::piped())
+            .spawn_guarded()?;
+        // It has ended once this is closed.
+        std::io::copy(ssh.stdout.as_mut().unwrap(), &mut std::io::sink())?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        Ok(ssh)
+    });
+    assert_eq!(ssh.unwrap().wait().unwrap().code(), Some(status));
+    assert!(
+        server.accept().is_err(),
+        "a connection for an ssh that ended"
+    );
+    starts
+}
+
+/// It may have run its command, over a connection that was there already.
+#[cfg(debug_assertions)]
+#[test]
+fn only_an_ssh_that_failed_without_a_connection_starts_again() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    for asks in [false, true] {
+        assert_eq!(starts(&server, asks, 255, false), 2);
+        assert_eq!(starts(&server, asks, 255, true), 1);
+        assert_eq!(starts(&server, asks, 0, false), 1);
+        assert_eq!(starts(&server, asks, 17, false), 1);
+    }
+}
+
 #[test]
 fn first_ssh_worker_retries_independently_after_mux_rejection() {
     let temporary = crate::test_support::tempdir().unwrap();

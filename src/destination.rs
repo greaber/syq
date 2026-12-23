@@ -1905,6 +1905,9 @@ pub(crate) fn serve_background(
             let stopped = || stop.load(Ordering::Acquire);
             let directory = broker.socket_path().parent();
             let offered = connections.offer(&command, &[], directory, &stopped);
+            if stopped() {
+                break;
+            }
             // ssh runs in its own process group. Polling or dropping `child`
             // kills that group, including any ProxyCommand helpers, before
             // reaping ssh, so the group id cannot be reused in between.

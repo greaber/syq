@@ -39,6 +39,14 @@ if '-G' in words:
 def log(*line):
     print(*line, file=open(root + '/ssh.log', 'a'), flush=True)
 
+def fetch_connection():
+    if 'ProxyCommand' not in options:
+        return
+    ours, theirs = socket.socketpair()
+    subprocess.Popen(['/bin/sh', '-c', 'exec ' + options['ProxyCommand']], stdin=theirs, stdout=theirs)
+    theirs.close()
+    assert socket.recv_fds(ours, 1, 1)[1]
+
 def ask(request):
     try:
         connection = socket.socket(socket.AF_UNIX)
@@ -49,7 +57,11 @@ def ask(request):
         return b''
 
 master = options.get('ControlMaster')
-joined = master in ('no', 'auto') and control and ask(b'session') == b'y'
+answer = ask(b'session') if master in ('no', 'auto') and control else b''
+joined = answer == b'y'
+if answer == b'e':
+    log('finds the login ending')
+    sys.exit(255)
 if joined or options.get('ProxyCommand') == 'false':
     log('joins' if joined else 'cannot join', '-A' * ('-A' in words))
     if not joined:
@@ -58,11 +70,7 @@ if joined or options.get('ProxyCommand') == 'false':
     signal.signal(signal.SIGINT, lambda *_: os._exit(255))
     sys.exit(subprocess.call(['/bin/sh', '-c', arguments[-1]]))
 elif master == 'yes':
-    if 'ProxyCommand' in options:
-        ours, theirs = socket.socketpair()
-        subprocess.Popen(['/bin/sh', '-c', 'exec ' + options['ProxyCommand']], stdin=theirs, stdout=theirs)
-        theirs.close()
-        assert socket.recv_fds(ours, 1, 1)[1]
+    fetch_connection()
     persist = options['ControlPersist']
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(control)
@@ -110,8 +118,11 @@ elif master == 'yes':
             else:
                 if request == b'session':
                     connection.sendall(answer.encode())
+                    if answer == 'ending':
+                        os.remove(root + '/answers')
                 connection.close()
 else:
+    fetch_connection()
     log('another login')
 os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
 "#;
@@ -178,14 +189,19 @@ stricthostkeychecking accept-new",
     }
 
     fn copy_with_managed_helper(&self, set: impl FnOnce(&mut Command)) -> Vec<String> {
+        self.log(|syq| {
+            syq.arg(self.t.path("source"))
+                .args(["--to", "server", "--as"])
+                .arg(self.t.path("copy"));
+            set(syq);
+        })
+    }
+
+    fn log(&self, set: impl FnOnce(&mut Command)) -> Vec<String> {
         fs::create_dir_all(self.t.runtime()).unwrap();
         write(&self.t.path("source"), b"payload");
         let _ = fs::remove_file(self.t.path("copy"));
         let mut command = self.syq(&["cp", "--no-tcp"]);
-        command
-            .arg(self.t.path("source"))
-            .args(["--to", "server", "--as"])
-            .arg(self.t.path("copy"));
         set(&mut command);
         let output = command.capture_output().unwrap();
         assert_output_ok(&output);
@@ -360,6 +376,31 @@ fn installing_the_helper_takes_no_login_of_its_own() {
     let log = server.copy_with_managed_helper(|_| ());
     assert_eq!(log, [KEPT, "joins", "joins", "joins"]);
     assert_eq!(server.copy_with_managed_helper(|_| ()), ["joins"]);
+}
+
+/// The server's own login, to the other one, comes last.
+#[test]
+fn a_copy_between_servers_installs_the_helper_on_one_login() {
+    let server = Server::new();
+    let between = || {
+        server.log(|syq| {
+            syq.args(["--peer-auth", "own-credentials", "--from", "one"])
+                .arg(server.t.path("source"))
+                .args(["--to", "two", "--as"])
+                .arg(server.t.path("copy"));
+        })
+    };
+    assert_eq!(between(), [OWN, KEPT, "joins", "joins", "another login"]);
+    assert_eq!(between(), [OWN, "another login"]);
+}
+
+#[test]
+fn installing_the_helper_goes_on_without_a_login_that_is_ending() {
+    let server = Server::new();
+    write(&server.t.path("answers"), b"ending");
+    let log = server.copy_with_managed_helper(|_| ());
+    let looks = ["finds the login ending", "another login"];
+    assert_eq!(log, [&[KEPT][..], &looks, &["joins", "joins"]].concat());
 }
 
 /// ssh then connects itself, to ask about the key.

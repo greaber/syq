@@ -2910,25 +2910,25 @@ impl RemoteSpec {
         }
         // A session joins a persistent master, or this copy's own login, that
         // is there.
-        let control = mux.filter(|_| connection == SshConnection::Control);
-        let mut master = None;
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         match connection {
             SshConnection::Independent | SshConnection::OptionalUpload => {}
-            SshConnection::Control if control.is_some_and(|mux| mux.persistent) => {
-                master = Some(crate::ssh_connect::as_new_master(login, &control?.path)?);
-            }
-            SshConnection::Control if control.is_some_and(|mux| mux.login_is_open()) => {
-                return None;
-            }
-            SshConnection::Control => {}
+            SshConnection::Control => match mux {
+                Some(mux) if mux.persistent => {
+                    let connections = &self.connections;
+                    return connections.offer_to_master(login, &mux.path, None, &cancelled);
+                }
+                Some(mux) if mux.login_is_open() => return None,
+                _ => {}
+            },
             SshConnection::TakenControl
             | SshConnection::Worker
             | SshConnection::OptionalChannel => return None,
         }
-        let login = master.as_ref().unwrap_or(login);
-        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         let directory = mux.and_then(|mux| mux.directory.as_ref());
-        let kept = control.and_then(|mux| mux.kept.as_ref());
+        let kept = mux
+            .filter(|_| connection == SshConnection::Control)
+            .and_then(|mux| mux.kept.as_ref());
         let options = kept.map(|kept| kept.options()).unwrap_or_default();
         let offered = self.connections.offer(
             login,
@@ -3600,15 +3600,14 @@ impl RemoteSpec {
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
         if let Some(offer) = offer {
-            let mut interrupted = false;
+            let mut over = false;
             let served = offer.serve(&output, &cancelled, || {
                 let _ = child.kill();
                 // These may signal the child until the child is reaped.
                 drop((worker_setup.take(), approved_login.take()));
-                interrupted = child.wait().is_ok_and(crate::ssh_connect::interrupted);
+                over = child.wait().is_ok_and(crate::ssh_connect::is_over);
             });
-            // The signal that ended ssh may be ending syq as well.
-            if !served && !interrupted {
+            if !served && !over {
                 self.connections.leave_to_ssh();
                 return self.connect_once(
                     compress,

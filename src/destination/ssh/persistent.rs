@@ -1223,7 +1223,6 @@ fn keeper(startup: Startup) -> Result<()> {
     });
     let connections = crate::ssh_connect::Connections::default();
     let interrupted = || signals.received.load(Ordering::Acquire) != 0;
-    // The loop below says why.
     let ended = || {
         interrupted() || session.cancelled() || !startup_open(&domain, &startup).unwrap_or(false)
     };
@@ -1231,6 +1230,9 @@ fn keeper(startup: Startup) -> Result<()> {
     let offered = directory.as_ref().and_then(|directory| {
         connections.offer(&master, &[], Some(directory.path()), &interrupted)
     });
+    if ended() {
+        bail!("persistent SSH authorization ended during connection setup");
+    }
     let mut _lifetime = None;
     let mut master = connections.start(offered, &mut master, &ended, |master| {
         master
