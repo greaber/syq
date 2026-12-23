@@ -105,7 +105,7 @@ fn command(t: &Tmp, arguments: &[&str]) -> Command {
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
-        .arg(r#"[ -z "$SEVEN" ] || exec 7<&0 </dev/null; ulimit -n ${FILES:-$(ulimit -n)}; exec "$@""#)
+        .arg(r#"[ -z "$SEVEN" ] || exec 7<&0 </dev/null; [ -z "$FILES" ] || ulimit -n $FILES; exec "$@""#)
         .args(["sh", env!("CARGO_BIN_EXE_syq")])
         .args(["cp", "--no-tcp", "--no-progress", "--syq-path"])
         .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
@@ -156,7 +156,7 @@ fn upload(
     copy(t, &[options, &place].concat(), write).1
 }
 
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
@@ -726,7 +726,7 @@ fn a_stream_does_without_the_workers_that_the_tuner_only_tries() {
 }
 
 /// The end of a stream does not wait for a worker that the tuner tries, and none
-/// begins again meanwhile, even if the consumer takes its time.
+/// begins then, or begins again, even if the consumer takes its time.
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_ends_while_the_tuner_waits_for_a_login() {
@@ -739,7 +739,8 @@ fn a_stream_ends_while_the_tuner_waits_for_a_login() {
     let upload = ["--src-fd", "0", "--to", "server", "--as", &target];
     let download = ["--from", "server", &source, "--as-fd", "1"];
     let first = all_workers().len();
-    for (place, history) in [(&upload[..], "up"), (&download, "down")] {
+    let cases = [(&upload[..], "up"), (&download, "down"), (&upload, "late")];
+    for (place, history) in cases {
         write(&t.path("hangs"), format!("{first}\n").as_bytes());
         let mut child = command(
             &t,
@@ -766,6 +767,10 @@ fn a_stream_ends_while_the_tuner_waits_for_a_login() {
         if place == download {
             // By then, everything else waits for this.
             std::thread::sleep(Duration::from_millis(2500));
+        } else if history == "late" {
+            // It comes while the rest is sent, and the others need not follow.
+            std::thread::sleep(Duration::from_millis(300));
+            fs::remove_file(t.path("hangs")).unwrap();
         }
         let end = Instant::now();
         std::io::copy(&mut output, &mut std::io::sink()).unwrap();
@@ -774,7 +779,7 @@ fn a_stream_ends_while_the_tuner_waits_for_a_login() {
         // Half a minute, if it waited for the login.
         assert!(end.elapsed() < Duration::from_secs(20));
         assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
-        fs::remove_file(t.path("hangs")).unwrap();
+        let _ = fs::remove_file(t.path("hangs"));
         let begun = "
             SELECT max(times) FROM (
                 SELECT count(*) AS times FROM events
@@ -822,6 +827,31 @@ fn a_worker_that_had_nothing_to_do_can_lose_its_connection() {
         }
         fs::remove_file(t.path("hangs")).unwrap();
     }
+}
+
+/// A failed download ends, even if its workers wait for the consumer.
+#[test]
+fn a_failed_download_does_not_wait_for_its_consumer() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    write(&t.path("dies"), b"1\n");
+    write(&t.path("source"), &vec![7; 60 << 20]);
+    let source = t.s("source");
+    let small = ["--performance-tuning", "request-size=256K"];
+    let place = ["--from", "server", &source, "--as-fd", "1"];
+    let mut child = command(&t, &[&small[..], &place].concat()).start().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    // Slowly, so that much waits for it when the connection breaks.
+    std::thread::spawn(move || {
+        let mut piece = vec![0; 256 << 10];
+        while output.read_exact(&mut piece).is_ok() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    });
+    wait_until("the end", || child.try_wait().unwrap().is_some());
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(logged(&t).contains(&"died".into()), "{output:?}");
 }
 
 /// There is memory for fewer requests than there are workers, so none may keep

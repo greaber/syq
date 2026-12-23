@@ -324,3 +324,94 @@ async fn cancelling_full_upload_queue_retires_input_and_releases_budget() {
         .unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"next");
 }
+
+/// The network has dropped it, which nobody has noticed yet.
+struct Silent(std::sync::mpsc::Receiver<()>);
+impl Conn for Silent {
+    fn send(&mut self, _: Request) -> Result<()> {
+        Ok(())
+    }
+    fn recv(&mut self) -> Result<Response> {
+        let _ = self.0.recv();
+        bail!("the connection timed out")
+    }
+    fn scan(
+        &mut self,
+        _: &[u8],
+        _: Option<&crate::proto::RegisteredPath>,
+        _: bool,
+        _: &[String],
+        _: bool,
+        _: &mut dyn FnMut(Vec<crate::proto::Entry>) -> Result<()>,
+        _: &mut dyn FnMut(Vec<crate::proto::PathBytes>) -> Result<()>,
+        _: &mut dyn FnMut(crate::proto::ScanWarning),
+    ) -> Result<u64> {
+        unreachable!()
+    }
+    fn native_remove(
+        &mut self,
+        _: Option<&[u8]>,
+        _: Option<&[u8]>,
+        _: &[crate::proto::NativeRemoveSelection],
+        _: bool,
+        _: bool,
+        _: usize,
+        _: &mut dyn FnMut(Vec<String>) -> Result<()>,
+        _: &mut dyn FnMut(Vec<crate::proto::NativeRemoveOutcome>) -> Result<()>,
+    ) -> Result<()> {
+        unreachable!()
+    }
+}
+
+/// The tuner uses a connection again that an earlier trial left. If it is dead,
+/// the end of the stream does not wait until TCP gives up, and before the end,
+/// the worker gets another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trial_can_do_without_a_silent_connection() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let args = arguments(&dir.path().join("target"), true);
+    let plan = args.streams.plan.clone().unwrap();
+    let session = Session::connect(&args, plan.location.as_ref().unwrap()).unwrap();
+    let controls = controls(&args);
+    let prepared = prepare(session.clone(), &plan, &controls, None, true)
+        .unwrap()
+        .unwrap();
+    let (jobs, jobs_rx) = mpsc::channel(QUEUE);
+    let workers = Workers {
+        session: session.clone(),
+        ticket: prepared.ticket.clone(),
+        args: Arc::new(args),
+        controls,
+        jobs: Arc::new(Mutex::new(jobs_rx)),
+        results: mpsc::channel(QUEUE).0,
+        gate: tune::Gate::new(1),
+        cancelled: Arc::default(),
+        draining: Arc::default(),
+        all_taken: Arc::default(),
+        ready: Arc::default(),
+        upload: true,
+        runtime: tokio::runtime::Handle::current(),
+        logins: Arc::default(),
+        channels: Arc::default(),
+        trial: Arc::default(),
+        long: Arc::default(),
+        first: usize::MAX,
+        sharing: 0,
+        told: Arc::default(),
+    };
+    workers.gate.set_connect_target(2);
+    let silent = || {
+        let (give_up, silent) = std::sync::mpsc::channel();
+        let mut idle = session.connections.lock().unwrap();
+        idle.push(Box::new(Silent(silent)));
+        give_up
+    };
+    drop(silent());
+    // Here, that is one of the ordinary kind.
+    let joining = workers.try_out(1).await.unwrap();
+    assert!(matches!(joining, Joining::Connects));
+    let _silent = silent();
+    drop(jobs);
+    let joining = tokio::time::timeout(std::time::Duration::from_secs(20), workers.try_out(1));
+    assert!(matches!(joining.await.unwrap().unwrap(), Joining::Unneeded));
+}

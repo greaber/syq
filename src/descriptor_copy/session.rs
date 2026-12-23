@@ -44,12 +44,6 @@ impl Drop for LocalSession {
         self.0.close();
     }
 }
-/// What a worker already has when it starts.
-pub(super) enum Connection {
-    New(Box<dyn Conn>),
-    /// Of an earlier worker, whose entry it still serves.
-    Idle(Box<dyn Conn>),
-}
 pub(crate) struct Resources {
     workers: Arc<Semaphore>,
     pub budget: Arc<Semaphore>,
@@ -90,7 +84,7 @@ pub(crate) struct Session {
     next_entry: AtomicU64,
     // Idle data connections. Callers hold a `Resources.workers` permit for
     // each leased one, so that semaphore bounds them.
-    connections: Mutex<Vec<Box<dyn Conn>>>,
+    pub(super) connections: Mutex<Vec<Box<dyn Conn>>>,
     // Closed after those connections: some of them can be sessions on its SSH
     // login, which ends only after them.
     control: Mutex<Control>,
@@ -249,27 +243,25 @@ impl Session {
         ticket: DescriptorTicket,
         settings: Settings,
         first: bool,
-        given: Option<Connection>,
+        login: Option<Box<dyn Conn>>,
         cancelled: &AtomicBool,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Worker> {
         anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
-        let given = given.or_else(|| self.idle_connection().map(Connection::Idle));
+        let cached = match &login {
+            Some(_) => None,
+            None => self.idle_connection(),
+        };
         let mut worker = Worker {
             session: self.clone(),
             connection: None,
             reusable: false,
             _permit: permit,
         };
-        worker.connection = Some(if let Some(Connection::New(connection)) = given {
-            connection
-        } else if let Some(Connection::Idle(mut connection)) = given {
-            // Release was sent after the previous entry's checked fence. Send
-            // the new bind before draining both replies, costing just one RTT.
-            connection.send(Request::BindStream(Some((ticket, settings))))?;
-            conn::ok(connection.recv()?, "release stream entry")?;
-            conn::ok(connection.recv()?, "bind stream entry")?;
-            connection
+        worker.connection = Some(if let Some(login) = login {
+            login
+        } else if let Some(connection) = cached {
+            Self::bind(connection, ticket, settings)?
         } else {
             let connection =
                 self.endpoint
@@ -282,6 +274,19 @@ impl Session {
     }
     pub(super) fn idle_connection(&self) -> Option<Box<dyn Conn>> {
         self.connections.lock().unwrap().pop()
+    }
+    /// Give a connection that was idle to another worker.
+    pub(super) fn bind(
+        mut connection: Box<dyn Conn>,
+        ticket: DescriptorTicket,
+        settings: Settings,
+    ) -> Result<Box<dyn Conn>> {
+        // Release was sent after the previous entry's checked fence. Send
+        // the new bind before draining both replies, costing just one RTT.
+        connection.send(Request::BindStream(Some((ticket, settings))))?;
+        conn::ok(connection.recv()?, "release stream entry")?;
+        conn::ok(connection.recv()?, "bind stream entry")?;
+        Ok(connection)
     }
     pub fn resources(&self) -> Arc<Resources> {
         self.resources.clone()
