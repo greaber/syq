@@ -166,6 +166,24 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&download, &[100 * MIB; 1000]).2, 32);
 }
 
+/// Files that are read in full before they are sent take turns for that, unless
+/// the user set how many objects are in progress.
+#[tokio::test]
+async fn whole_files_are_read_in_turn() {
+    let (engine, _temp) = route_engine("upload", &[]);
+    let mut turns = Vec::new();
+    for _ in 0..MULTIPART_OBJECTS {
+        turns.push(engine.turn_to_read_first().await.unwrap().unwrap());
+    }
+    let next = engine.turn_to_read_first();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    let (fixed, _temp) = route_engine("upload", &["--performance-tuning", "s3-objects=40"]);
+    assert!(fixed.turn_to_read_first().await.unwrap().is_none());
+    turns.pop();
+    assert!(next.await.unwrap().is_some());
+}
+
 /// Where memory or open files are scarce, objects of few parts are in progress
 /// in the same number as those of many.
 #[test]

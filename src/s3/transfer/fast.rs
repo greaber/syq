@@ -448,6 +448,21 @@ impl Engine {
         Ok(concurrency)
     }
 
+    /// Wait for a turn to read a whole file, as an upload does that needs its
+    /// hash before sending any part. More files read at once would share the
+    /// speed of their storage, and sending would only start later. Where the
+    /// user set the number of objects in progress, all of them can be read.
+    pub(super) async fn turn_to_read_first(
+        &self,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'static>>> {
+        static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MULTIPART_OBJECTS);
+        let options = self.args.transfer.tuning_options;
+        if options.is_some_and(|options| options.s3_object_workers.is_some()) {
+            return Ok(None);
+        }
+        Ok(Some(TURNS.acquire().await?))
+    }
+
     /// Requests in flight when a batch starts, and whether they grow from
     /// there gradually. The limit then moves with what the batch's own
     /// requests measure, so the start only saves the windows it would take
