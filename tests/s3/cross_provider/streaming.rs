@@ -462,23 +462,32 @@ fn same_outcome(name: &str, streamed: &Copied, listed: &Copied) {
     assert_eq!(written(streamed), written(listed), "{name}");
 }
 
-/// Options whose copies must come out the same whichever way they are
+/// Option groups whose copies must come out the same whichever way they are
 /// planned, onto an empty destination and onto [`DESTINATION`].
-const OPTIONS: &[&[&str]] = &[
+const BASIC_OPTIONS: &[&[&str]] = &[
     &[],
     &["--dry-run"],
     &["--prune"],
     &["--prune", "--dry-run"],
     &["--prune", "--max-delete", "2"],
+];
+
+const EXPRESSION_OPTIONS: &[&[&str]] = &[
     &["--where", "src.size > 2B"],
     &["--where", "src.size > 2B", "--prune"],
     &["--where", "src.name = 'one'", "--prune"],
     &["--copy-if", "src.size > 2B"],
     &["--copy-if", "src.size > 2B", "--prune"],
+];
+
+const IGNORE_OPTIONS: &[&[&str]] = &[
     &["--ignore", "*.tmp"],
     &["--ignore", "*.tmp", "--prune"],
     &["--ignore", "b", "--ignore", "a*", "--prune"],
     &["--ignore", "/e", "--prune"],
+];
+
+const MARKER_OPTIONS: &[&[&str]] = &[
     &["--s3-directory-markers", "empty"],
     &["--s3-directory-markers", "empty", "--prune"],
     &[
@@ -497,17 +506,23 @@ const OPTIONS: &[&[&str]] = &[
     ],
     &["--s3-directory-markers", "none"],
     &["--s3-directory-markers", "none", "--prune"],
+];
+
+const UPDATE_OPTIONS: &[&[&str]] = &[
     &["--if-exists=keep"],
     &["--if-exists=keep", "--prune"],
     &["--if-exists=update-if-older"],
     &["--if-exists=update-if-older", "--prune"],
+];
+
+const EXISTENCE_OPTIONS: &[&[&str]] = &[
     &["--if-exists=error"],
     &["--if-exists=error-if-different"],
     &["--only-existing"],
     &["--only-existing", "--prune"],
 ];
 
-/// Those of [`OPTIONS`] that take each kind of decision once, for the copies
+/// Representative subset that takes each kind of decision once, for the copies
 /// where the whole list would mostly repeat requests: each request is a
 /// connection to the fixture.
 const FEW: &[&[&str]] = &[
@@ -590,8 +605,33 @@ fn options_decide_alike(
 }
 
 #[test]
-fn every_option_decides_as_the_plan_listed_first_does() {
-    options_decide_alike(Route::Relay, OPTIONS, DESTINATION, true);
+fn every_option_decides_as_the_plan_listed_first_does_basic_and_prune() {
+    options_decide_alike(Route::Relay, BASIC_OPTIONS, DESTINATION, true);
+}
+
+#[test]
+fn every_option_decides_as_the_plan_listed_first_does_expressions() {
+    options_decide_alike(Route::Relay, EXPRESSION_OPTIONS, DESTINATION, true);
+}
+
+#[test]
+fn every_option_decides_as_the_plan_listed_first_does_ignores() {
+    options_decide_alike(Route::Relay, IGNORE_OPTIONS, DESTINATION, true);
+}
+
+#[test]
+fn every_option_decides_as_the_plan_listed_first_does_directory_markers() {
+    options_decide_alike(Route::Relay, MARKER_OPTIONS, DESTINATION, true);
+}
+
+#[test]
+fn every_option_decides_as_the_plan_listed_first_does_if_exists_keep_and_update() {
+    options_decide_alike(Route::Relay, UPDATE_OPTIONS, DESTINATION, true);
+}
+
+#[test]
+fn every_option_decides_as_the_plan_listed_first_does_if_exists_error_and_only_existing() {
+    options_decide_alike(Route::Relay, EXISTENCE_OPTIONS, DESTINATION, true);
 }
 
 #[test]
