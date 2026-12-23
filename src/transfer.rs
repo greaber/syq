@@ -34,6 +34,7 @@ use std::sync::Mutex;
 
 mod comparing;
 mod diagnostics;
+mod digests;
 mod directory_stream;
 mod dry_run;
 #[cfg(test)]
@@ -2402,6 +2403,10 @@ fn attempt_small_copy(
                 crate::output::diagnostic!("syq: small copy declined: {error}");
             }
             return Ok(SmallCopy::Declined);
+        }
+        Response::SmallCopyRefused(error) => {
+            let error = endpoint_error(error).context("create destination directory");
+            return Err(with_failure_hint(opts, error));
         }
         Response::EndpointError(error) => {
             if debug() {

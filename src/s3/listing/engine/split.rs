@@ -505,8 +505,31 @@ impl Expected {
             }
         }
     }
+    /// Only that there are so many keys under `prefix`.
+    pub fn somewhere(prefix: &str, keys: usize) -> Self {
+        Self {
+            levels: vec![prefix.to_owned()],
+            children: Vec::new(),
+            keys,
+        }
+    }
     pub fn prefix(&self) -> &str {
         self.levels.first().map_or("", |prefix| prefix)
+    }
+    /// Whether these directories hold at least half of `keys`.
+    pub fn hold(&self, keys: &[String]) -> bool {
+        let known = |key: &&String| self.children.iter().any(|child| key.starts_with(child));
+        !keys.is_empty() && keys.iter().filter(known).count() * 2 >= keys.len()
+    }
+    /// The same places under another prefix.
+    pub fn moved(&self, prefix: &str) -> Self {
+        let from = self.prefix().len();
+        let moved = |place: &String| format!("{prefix}{}", &place[from..]);
+        Self {
+            levels: self.levels.iter().map(moved).collect(),
+            children: self.children.iter().map(moved).collect(),
+            keys: self.keys,
+        }
     }
     /// Whether there were more keys than a page shows.
     pub fn goes_on(&self) -> bool {
@@ -523,7 +546,7 @@ impl Expected {
         let last = self.levels.last()?.len();
         let most = concurrency.min(LISTINGS).saturating_sub(self.levels.len());
         let target = self.keys.div_ceil(EXPECTED_KEYS).min(most);
-        if target < 2 || store.slash_only() {
+        if target < 2 || store.slash_only() || self.children.is_empty() {
             return None;
         }
         let none = vec![false; self.children.len()];
@@ -626,16 +649,18 @@ pub(in crate::s3) fn goes_ahead(store: &impl Store, concurrency: usize) -> bool 
 /// in fewer rounds than an ordinary listing, but with more requests: ask what
 /// is in it beside its first page, and then for each directory's first page.
 /// Where that is of no use, emits nothing and returns the first page, for an
-/// ordinary listing to go on from.
+/// ordinary listing to go on from. Starts with no more than `width` requests at
+/// once, and goes on with `concurrency`.
 pub(in crate::s3) async fn list_ahead(
     store: &impl Store,
     prefix: &str,
-    concurrency: usize,
+    (width, concurrency): (usize, usize),
+    told: impl Fn(Expected),
     emit: &mut impl FnMut(Entry) -> Result<()>,
 ) -> Result<Option<Page>> {
     use futures_util::future::{select, Either};
     use std::pin::pin;
-    let most = concurrency.min(LISTINGS).saturating_sub(2);
+    let most = width.min(LISTINGS).saturating_sub(2);
     let store = &Decided(store);
     let apart = async {
         let level = probe(store, prefix).await?;
@@ -650,6 +675,11 @@ pub(in crate::s3) async fn list_ahead(
         let Some(groups) = group(&names, &none, prefix.len(), target, most) else {
             return Ok(None);
         };
+        told(Expected {
+            levels: vec![prefix.to_owned()],
+            children: names,
+            keys: target * EXPECTED_KEYS,
+        });
         let pages = first_pages(store, &groups).await?;
         Ok(Some((level, (groups, pages))))
     };

@@ -330,16 +330,18 @@ with one HEAD request for the bucket itself.
   objects or more asks for its directories' listings at the same time. It
   sends up to one LIST request for each 250 objects, or two where the
   directories' names have little in common, instead of one for each 1,000.
-  The first repeat of a download on another machine can send up to 30 more.
+  The first repeat of a download on another machine can send up to 30 more, and
+  so can the first copies between two directories of one service.
 
   Since it goes by the listing, a repeated copy doesn't notice an object that
   someone else replaces after syq has listed it, or that the listing doesn't
   show as replaced yet; the next copy does. If someone else stores the same
-  contents with other metadata within seconds of syq's own upload, later
-  copies can miss that too. A repeated copy doesn't report an object that you
-  may no longer read, and replaces it if your file changed. What syq remembers
-  is in `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names
-  of some directories, and which you can delete.
+  contents with other metadata within seconds of syq's own upload, later copies
+  can miss that too. A repeated copy doesn't report an object that you may no
+  longer read while it stays the same. Once it changes, a download reports it.
+  An upload replaces it if your file changed. What syq remembers is in
+  `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
+  some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.
@@ -400,6 +402,17 @@ matching full-object SHA-256 checksums from the provider also count. Otherwise
 syq copies the object again, or reports an error with
 `--if-exists=error-if-different`. Server-side copies do not support
 `--hash-or-copy`, payload checks, or expected hashes.
+
+Within one service, syq lists both sides and leaves each object as it is that
+has the size and ETag of its source and was written after it. It asks about the
+others, such as large objects that the service gave another ETag when it copied
+them. A later change on either side, or one that the listings don't show yet,
+shows in the next copy. Syq also asks about each object with `--copy-metadata`,
+`--where`, `--compare` with a digest, `--auth-from`, a mapping, or any
+`--if-exists` other than `update`. Without these options, syq may not notice if
+the destination has the same contents as another kind of object, written after
+the source, such as a file in place of a symlink, or if you may no longer read
+an object that has not changed.
 
 ### Large prefixes
 

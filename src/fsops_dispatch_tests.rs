@@ -20,6 +20,7 @@ fn put(path: &[u8]) -> SmallPut {
         condition: TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     }
 }
 

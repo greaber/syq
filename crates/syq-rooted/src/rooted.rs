@@ -4653,17 +4653,23 @@ pub fn check_created_directory(parent: &File, directory: &File) -> Result<()> {
         .metadata()
         .context("inspect the new directory")?
         .uid();
-    let dev = parent
-        .metadata()
-        .context("inspect the parent of the new directory")?
-        .dev();
-    // Where nothing says otherwise, this account's directory is ours. That
-    // saves creating a file to learn the owner on most network filesystems.
-    let expected = match known_created_owner(dev) {
-        None if shown == own_uid() => return Ok(()),
-        _ => created_owner(parent, dev),
+    if shown == own_uid() {
+        return Ok(());
+    }
+    // Some filesystems show another owner for what this account creates, and
+    // Samba's `inherit owner` a different one in each directory. A new file
+    // in this one shows which. Creating it opens it too, so that nothing can
+    // take its place.
+    let expected = if crate::fs_caps::reports_owners_for_set_id(parent) {
+        own_uid()
+    } else {
+        match with_new_file(parent, |file| file.metadata()) {
+            Ok(Ok(file)) => file.uid(),
+            // Nobody can say. An owner is never assumed.
+            _ => return Ok(()),
+        }
     };
-    if let Some(expected) = expected.filter(|expected| *expected != shown) {
+    if shown != expected {
         bail!(
             "another directory took the place of the new one (it belongs to user ID {shown}, not {expected})"
         );

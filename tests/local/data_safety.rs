@@ -294,31 +294,53 @@ fn a_new_destination_swapped_for_another_accounts_directory_gets_nothing() {
     let script = r#"
 "$@" 2> errors &
 copy=$!
-while [ ! -e ready ]; do kill -0 $copy; sleep 0.01; done
+while [ ! -e ready ]; do [ ! -s errors ]; sleep 0.01; done
 mount --bind /usr dst
 touch continue
 wait $copy"#;
-    for placement in ["--into", "--into-new"] {
+    // A tree here, and one file to a server, which goes in the first request.
+    for (upload, placement) in [
+        (false, "--into"),
+        (false, "--into-new"),
+        (true, "--into"),
+        (true, "--into-new"),
+    ] {
         let t = Tmp::new();
         write(&t.path("src/file"), b"private");
         let hook = "SYQ_TEST_CREATED_DIRECTORY";
-        let command = [
-            "env",
-            &format!("{hook}_SUFFIX=dst"),
-            &format!("{hook}_READY_FILE=ready"),
-            &format!("{hook}_CONTINUE_FILE=continue"),
-            env!("CARGO_BIN_EXE_syq"),
-        ];
-        let command = [&["sh", "-euc", script, "sh"], &command[..]].concat();
-        let command = [&command[..], &["cp", "--srcs-in", "src", placement, "dst"]].concat();
+        let mut command: Vec<String> = ["sh", "-euc", script, "sh", "env"]
+            .map(String::from)
+            .to_vec();
+        command.extend([
+            format!("{hook}_SUFFIX=dst"),
+            format!("{hook}_READY_FILE={}", t.s("ready")),
+            format!("{hook}_CONTINUE_FILE={}", t.s("continue")),
+            format!("FAKE_REMOTE_HOME={}", t.s("remote-home")),
+            format!("FAKE_REMOTE_BIN={}", t.s("remote-bin")),
+            format!("FAKE_RSH_LOG={}", t.s("rsh.log")),
+            format!("XDG_CONFIG_HOME={}", t.s("config")),
+        ]);
+        let syq = env!("CARGO_BIN_EXE_syq");
+        let destination = t.s("dst");
+        let rsh = fake_rsh(&t).display().to_string();
+        let arguments = if upload {
+            let remote = ["--to", "fake", "--no-tcp", "--rsh", &rsh];
+            [&[syq, "cp", "src/file"], &remote[..], &["--syq-path", syq]].concat()
+        } else {
+            vec![syq, "cp", "--srcs-in", "src"]
+        };
+        command.extend(arguments.into_iter().map(String::from));
+        command.extend([placement.to_owned(), destination]);
+        let command: Vec<_> = command.iter().map(String::as_str).collect();
         let Some(out) = with_mounts(&t, &["--map-root-user"], &[], &command) else {
             return;
         };
         let errors = fs::read_to_string(t.path("errors")).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{placement}: {out:?} {errors}");
+        let case = format!("{upload} {placement}: {out:?} {errors}");
+        assert_eq!(out.status.code(), Some(1), "{case}");
         assert!(
             errors.contains("another directory took the place of the new one"),
-            "{placement}: {errors}"
+            "{case}"
         );
         assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
     }
@@ -331,28 +353,32 @@ wait $copy"#;
 fn a_new_destination_may_show_another_owner_as_all_new_files_do() {
     let t = Tmp::new();
     write(&t.path("src/file"), b"file");
+    fs::create_dir(t.path("pipe")).unwrap();
+    mkfifo(&t.path("pipe/file"));
     let other = (unsafe { libc::geteuid() } + 1).to_string();
     let syq = env!("CARGO_BIN_EXE_syq");
     for command in [
-        "cp --srcs-in src --into-new a/b",
-        "cp --src-fd 0 --as c/d/file < src/file",
-        "mv src/file --into-new e/f",
+        "syq cp --srcs-in src --into-new a/b",
+        "syq cp --src-fd 0 --as c/d/file < src/file",
+        "cat src/file > pipe/file & syq cp pipe/file --into-new e/f",
+        "syq mv src/file --into-new g/h",
     ] {
+        let _ = fs::remove_file(t.path("probes"));
         let out = Command::new("sh")
-            .args(["-c", &format!("exec '{syq}' {command}")])
+            .args(["-c", &format!("syq() {{ '{syq}' \"$@\"; }}; {command}")])
             .current_dir(t.path(""))
             .env("SYQ_TEST_OWN_UID", &other)
             .env("SYQ_TEST_PROBE_LOG", t.path("probes"))
             .run()
             .unwrap();
         assert_output_ok(&out);
+        // What owner new files show was asked in each parent.
+        let probes = fs::read_to_string(t.path("probes")).unwrap_or_default();
+        assert!(probes.lines().count() >= 2, "{command}: {probes}");
     }
-    for copy in ["a/b/file", "c/d/file", "e/f/file"] {
+    for copy in ["a/b/file", "c/d/file", "e/f/file", "g/h/file"] {
         assert_eq!(read(&t.path(copy)), b"file", "{copy}");
     }
-    // Each asked once what owner new files show.
-    let probes = fs::read_to_string(t.path("probes")).unwrap();
-    assert!(probes.lines().count() >= 3, "{probes}");
     let hidden = fs::read_dir(t.path("")).unwrap().filter_map(Result::ok);
     let hidden = hidden.filter(|entry| entry.file_name().to_string_lossy().starts_with(".syq"));
     assert_eq!(hidden.count(), 0);

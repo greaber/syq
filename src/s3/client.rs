@@ -1621,6 +1621,13 @@ pub(super) struct ListOptions<'a> {
     /// Whether the prefix probably holds several directories, as when an
     /// earlier copy made one here.
     pub again: bool,
+    /// Whether another listing goes on at the same time. Then one that looks in
+    /// several places at once starts with half as many requests.
+    pub beside: bool,
+    /// Whether the copy takes what the listing leaves out to be absent. Then the
+    /// last page has to show that it is the last beyond doubt
+    /// ([`super::listing::engine::Page::ensure_decided`]).
+    pub decided: bool,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1649,6 +1656,8 @@ pub(super) async fn list_limited(
         first,
         seen,
         again,
+        beside,
+        decided,
     } = options;
     use super::listing::{
         self,
@@ -1676,6 +1685,7 @@ pub(super) async fn list_limited(
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+        decided: bool,
     }
     impl Store for Checked<'_> {
         fn ordered(&self) -> bool {
@@ -1715,6 +1725,12 @@ pub(super) async fn list_limited(
                     self.discovery_denied.store(true, Relaxed);
                 }
             })
+            .and_then(|page| {
+                if self.decided && !delimiter {
+                    page.ensure_decided()?;
+                }
+                Ok(page)
+            })
         }
     }
     // One that filters does not list everything, and one whose first page is
@@ -1732,6 +1748,7 @@ pub(super) async fn list_limited(
         first: std::sync::Mutex::new(first),
         slots,
         requests,
+        decided,
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -1744,13 +1761,16 @@ pub(super) async fn list_limited(
         _ => None,
     };
     let concurrency = concurrency.min(LISTING_REQUESTS);
+    let width = if beside {
+        concurrency.div_ceil(2)
+    } else {
+        concurrency
+    };
     let mut plan = places
         .and_then(|seen| seen.expected(prefix))
-        .and_then(|expected| expected.plan(&store, concurrency));
-    let mut ahead = again
-        && places.is_some()
-        && plan.is_none()
-        && engine::split::goes_ahead(&store, concurrency);
+        .and_then(|expected| expected.plan(&store, width));
+    let mut ahead =
+        again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, width);
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {
@@ -1778,7 +1798,13 @@ pub(super) async fn list_limited(
                     .map(|()| None),
                 None => {
                     ahead = false;
-                    engine::split::list_ahead(&store, prefix, concurrency, &mut emit).await
+                    let told = |place| {
+                        if let Some(seen) = seen {
+                            seen.expect(place);
+                        }
+                    };
+                    engine::split::list_ahead(&store, prefix, (width, concurrency), told, &mut emit)
+                        .await
                 }
             };
             match listed {
@@ -1801,10 +1827,10 @@ pub(super) async fn list_limited(
                 Err(_) => {
                     fallback = store.discovery_denied.load(Relaxed);
                     places = None;
+                    forget();
                     if let Some(seen) = seen {
                         seen.found(prefix, None);
                     }
-                    forget();
                 }
             }
             objects = ListingObjects::new(retain_times);

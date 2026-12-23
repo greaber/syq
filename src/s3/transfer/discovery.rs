@@ -108,6 +108,9 @@ pub(super) enum Listed {
     Unknown,
     Absent,
     Present(u64),
+    /// Present, and the source's listing shows it to be a copy of its source
+    /// ([`Engine::recognizes_copies`]).
+    Copied(u64),
 }
 
 /// About how many HEAD requests a LIST request costs: S3 bills LIST at about
@@ -132,7 +135,7 @@ pub(super) const LISTINGS: usize = 16;
 
 /// Keys to ask for on the first page of a destination, where they are of use:
 /// as many as arrive without waiting on a new connection.
-const SAMPLE: usize = 40;
+pub(super) const SAMPLE: usize = 40;
 
 /// Pages' worth of shortfall allowed before the listing stops, so one sparse
 /// stretch does not end a listing that pays for itself overall.
@@ -155,6 +158,8 @@ pub(super) struct Keys {
     ends: Vec<usize>,
     /// Told of the objects that listings show.
     seen: Option<Arc<Seen>>,
+    /// The first few keys of the destination, if the copy has asked for them.
+    first: Option<Page>,
 }
 impl Keys {
     pub fn new<'a>(keys: impl Iterator<Item = Cow<'a, str>>) -> Self {
@@ -168,10 +173,14 @@ impl Keys {
             text,
             ends,
             seen: None,
+            first: None,
         }
     }
     pub fn telling(self, seen: Option<Arc<Seen>>) -> Self {
         Self { seen, ..self }
+    }
+    pub fn after(self, first: Option<Page>) -> Self {
+        Self { first, ..self }
     }
     fn tell(&self, page: &Page) {
         if let Some(seen) = &self.seen {
@@ -782,9 +791,10 @@ impl Discovery {
         client: aws_sdk_s3::Client,
         bucket: &str,
         segments: Vec<Segment>,
-        keys: Keys,
+        mut keys: Keys,
         progress: Arc<Progress>,
     ) -> Result<Self> {
+        let sampled = keys.first.take();
         let decisions = Arc::new(Decisions::new(keys.len()));
         let listed = segments
             .iter()
@@ -803,12 +813,13 @@ impl Discovery {
         // A few keys arrive as soon as one does, and show whether the files
         // of the plan are there.
         let compares = walk.keys.seen.as_ref().is_some_and(|seen| seen.compares());
-        let (first, asked) = match compares {
-            true => {
+        let (first, asked) = match (sampled, compares) {
+            (Some(page), _) => (Ok(page), SAMPLE),
+            (None, true) => {
                 let page = store.request(&prefix, false, None, None, SAMPLE as i32);
                 (page.await, SAMPLE)
             }
-            false => (store.first_key(&prefix).await, 1),
+            (None, false) => (store.first_key(&prefix).await, 1),
         };
         let first = Page::shown(first)?;
         walk.keys.tell(&first);
@@ -826,12 +837,11 @@ impl Discovery {
         let planned = first.entries.iter().map(|entry| &entry.key);
         let planned = planned.filter_map(|key| walk.keys.find(key));
         let sample = (first.entries.len(), planned.collect());
-        // A small plan reaches its keys before a page could come back.
-        let more = !complete
-            && walk
-                .segments
-                .iter()
-                .any(|segment| segment.range.len() >= BACKGROUND_KEYS);
+        // A small plan reaches its keys before a page could come back, unless
+        // the first ones show that one page is all it needs.
+        let least = if compares { asked + 1 } else { BACKGROUND_KEYS };
+        let mut segments = walk.segments.iter();
+        let more = !complete && segments.any(|segment| segment.range.len() >= least);
         let (sender, reach) = watch::channel(Reach {
             decided: walk.decided,
             finished: !more,
