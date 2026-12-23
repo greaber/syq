@@ -20,6 +20,7 @@ use super::super::listing::{
     self,
     engine::{Page, Store},
 };
+use super::super::seen::Seen;
 use crate::cli::{Args, IfExists};
 use crate::progress::Progress;
 use anyhow::{ensure, Result};
@@ -129,6 +130,10 @@ pub(super) const BACKGROUND_KEYS: usize = KEYS_PER_PAGE;
 /// Pruning's complete listings of those prefixes use the same bound.
 pub(super) const LISTINGS: usize = 16;
 
+/// Keys to ask for on the first page of a destination, where they are of use:
+/// as many as arrive without waiting on a new connection.
+const SAMPLE: i32 = 40;
+
 /// Pages' worth of shortfall allowed before the listing stops, so one sparse
 /// stretch does not end a listing that pays for itself overall.
 pub(super) const SLACK_PAGES: usize = 2;
@@ -148,6 +153,8 @@ const ABSENT: u64 = u64::MAX - 1;
 pub(super) struct Keys {
     text: String,
     ends: Vec<usize>,
+    /// Told of the objects that listings show.
+    seen: Option<Arc<Seen>>,
 }
 impl Keys {
     pub fn new<'a>(keys: impl Iterator<Item = Cow<'a, str>>) -> Self {
@@ -157,7 +164,21 @@ impl Keys {
             text.push_str(&key);
             ends.push(text.len());
         }
-        Self { text, ends }
+        Self {
+            text,
+            ends,
+            seen: None,
+        }
+    }
+    pub fn telling(self, seen: Option<Arc<Seen>>) -> Self {
+        Self { seen, ..self }
+    }
+    fn tell(&self, page: &Page) {
+        if let Some(seen) = &self.seen {
+            page.entries.iter().for_each(|entry| {
+                seen.listed(entry);
+            });
+        }
     }
     fn len(&self) -> usize {
         self.ends.len()
@@ -461,6 +482,7 @@ impl Walk {
                 "S3 listing returned a key outside the requested prefix"
             );
         }
+        self.keys.tell(&page);
         if !in_key_order(&page, after) {
             self.decisions.withdrawn.store(true, Relaxed);
             return Ok(false);
@@ -552,6 +574,7 @@ impl Walk {
             // Never spend as many LIST requests as checking each key with HEAD.
             for _ in 0..range.len().saturating_sub(1).min(pages) {
                 let page = store.page(prefix, false, token.as_deref(), None).await?;
+                self.keys.tell(&page);
                 for entry in &page.entries {
                     ensure!(
                         entry.key.starts_with(prefix.as_str()),
@@ -767,7 +790,13 @@ impl Discovery {
         // one short request. When the prefix holds at most one object, that
         // request lists it completely.
         let prefix = walk.segments[0].prefix.clone();
-        let first = store.first_key(&prefix).await?;
+        // A few keys arrive as soon as one does, and show whether the files
+        // of the plan are there.
+        let first = match walk.keys.seen {
+            Some(_) => store.request(&prefix, false, None, None, SAMPLE).await?,
+            None => store.first_key(&prefix).await?,
+        };
+        walk.keys.tell(&first);
         for entry in &first.entries {
             ensure!(
                 entry.key.starts_with(prefix.as_str()),

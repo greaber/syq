@@ -468,6 +468,10 @@ impl Seen {
     pub fn compare(&self) {
         self.compares.store(true, Relaxed);
     }
+    /// How many objects listings have shown that are not remembered.
+    pub fn unknowns(&self) -> usize {
+        self.unknown.lock().unwrap().len()
+    }
     pub fn unknown(&self, key: &str) -> Option<Listed> {
         if !self.compares.load(Relaxed) {
             return None;

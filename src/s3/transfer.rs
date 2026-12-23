@@ -216,7 +216,7 @@ pub(super) struct Engine {
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
     /// What earlier copies learned about the objects this one lists.
-    seen: OnceLock<Seen>,
+    seen: OnceLock<Arc<Seen>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -733,6 +733,7 @@ impl Engine {
                 })
                 .await?;
             }
+            self.compare_plan(&plan).await?;
             // The complete listing that pruning needs shows these too.
             if self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
@@ -859,7 +860,6 @@ impl Engine {
                 if self.args.copy_policy.prune_before {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
-                let listing = self.list_beside(&plan);
                 let mut position = 0..;
                 let copied = parallel(plan, workers, |source| {
                     let index = position.next().unwrap();
@@ -888,9 +888,6 @@ impl Engine {
                     let (settled, copied) = tokio::join!(settled, copied);
                     settled?;
                     copied?;
-                }
-                if let Some(listing) = listing {
-                    listing.abort();
                 }
             }
             self.progress.finish_transfer();
@@ -1491,6 +1488,7 @@ impl Engine {
                 plan.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
                 let keys = discovery::Keys::new(plan.iter().map(&key));
                 let whole = discovery::Segment::whole(prefixes[0].clone(), &keys);
+                let keys = keys.telling(self.seen.get().cloned());
                 return self.start_discovery(vec![whole], keys).await;
             }
             // Under signatures, each signed prefix is listed for the planned
@@ -3073,7 +3071,7 @@ impl Engine {
                     retain_times: self.args.selection.expressions.uses_source_s3_time(),
                     slots: None,
                     first,
-                    seen: self.seen.get(),
+                    seen: self.seen.get().map(Arc::as_ref),
                     expected,
                 },
             )
@@ -3102,8 +3100,8 @@ impl Engine {
                     !self.options.route.between_buckets() && self.uses_provider_checksums();
                 let head = self.source_head(&selector.0, ask_checksums);
                 let path = prefix_for(&selector.0);
-                let expected =
-                    selector.2 != SourceSelection::File && self.expects_directory(locations);
+                let expected = selector.2 != SourceSelection::File
+                    && self.expects_directory(locations, &selector.1, destination);
                 let listing = async {
                     match expected {
                         true => list(&path, &selector.1, None).await.ok(),
@@ -3669,6 +3667,10 @@ impl Engine {
         let mut marker = (selected == Some(true) && permitted == Some(true))
             .then(|| self.unchanged_download(job, existing))
             .flatten();
+        let directory = job.kind == ObjectKind::Dir && existing.is_some_and(|m| m.is_dir());
+        if directory && marker.is_none() && self.keeps_directory(job) {
+            return Ok(Outcome::ExistingDirectory);
+        }
         if let Some(object) = marker.take_if(|object| object.kind() == ObjectKind::File) {
             let metadata = object.metadata_or_plain();
             let (args, preview) = (&self.args, self.args.dry_run);

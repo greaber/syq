@@ -22,7 +22,7 @@ use super::super::{
     seen::{Listed, Seen, FEW},
     Route,
 };
-use super::{discovery::predecessor, Download, Engine, Object, ObjectKind};
+use super::{discovery, discovery::predecessor, Download, Engine, Object, ObjectKind};
 use crate::cli::{CopyCompare, IfExists, Location};
 use crate::rooted::{RelativePath, Root};
 use anyhow::{ensure, Result};
@@ -37,7 +37,6 @@ use std::{
         Arc,
     },
 };
-use tokio::task::AbortHandle;
 
 /// The most and the fewest keys to ask for on a page. A connection starts out
 /// slowly, so over a long distance several small pages arrive sooner than a
@@ -81,14 +80,14 @@ impl Engine {
     fn matches_metadata(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
         self.args.matching_meta_flags() | explicit.map_or(0, |m| m.apply_flags()) != 0
     }
-    fn open_seen(&self, names: &str, plan: Option<usize>) -> Seen {
+    fn open_seen(&self, names: &str, plan: Option<usize>) -> Arc<Seen> {
         let endpoint = self.options.endpoint.as_deref();
         // Records of uploads and downloads differ in what they can show.
         let names = match self.options.route {
             Route::Download => format!("from {names}"),
             _ => format!("to {names}"),
         };
-        Seen::open(endpoint, &self.options.bucket, &names, plan)
+        Arc::new(Seen::open(endpoint, &self.options.bucket, &names, plan))
     }
     /// Remember what a request reported. `clock` is the service's time
     /// before the request was sent.
@@ -109,6 +108,9 @@ impl Engine {
         let seen = self
             .seen
             .get_or_init(|| self.open_seen(prefix, Some(plan.len())));
+        if !self.matches_metadata(None) {
+            seen.compare();
+        }
         // Pruning lists the whole destination, which shows them too.
         if seen.is_empty() || self.args.delete {
             return Ok(false);
@@ -126,23 +128,23 @@ impl Engine {
             return Ok(false);
         }
         keys.sort_unstable();
+        self.read_pages(&keys, seen).await
+    }
+    /// Read the pages of the destination that would show `keys`, which are
+    /// sorted. Returns whether they could be read.
+    async fn read_pages(&self, keys: &[&str], seen: &Seen) -> Result<bool> {
+        let prefix = &self.destination_prefixes()?[0];
         let requests = self
             .destination_listing_concurrency()
             .min(self.tuning.request_limit())
             .clamp(1, client::LISTING_REQUESTS);
-        let store = listing::S3 {
-            client: self.client.clone(),
-            bucket: self.options.bucket.as_str().into(),
-            divides: false,
-        };
-        let most = match store.slash_only() {
+        let mut store = self.destination_pages(page_size(keys.len(), requests));
+        if store.slash_only() {
             // Read one page after another.
-            true => PAGE,
-            false => page_size(keys.len(), requests),
-        };
-        let store = Pages { store, most };
-        let stop = &self.cancelled;
-        let Err(error) = read(&store, prefix, &keys, seen, (most, requests, stop)).await else {
+            store.most = PAGE;
+        }
+        let limits = (store.most, requests, &*self.cancelled);
+        let Err(error) = read(&store, prefix, keys, seen, limits).await else {
             return Ok(true);
         };
         let warning = format!(
@@ -264,60 +266,31 @@ impl Engine {
         let nothing = local::MetadataChange::None;
         Some(self.kept(listed.size, nothing, MatchBasis::Hash))
     }
-    /// Show the files of `plan`, in key order, what is at their keys while the
-    /// copy asks about them: those it has not come to yet need not ask. One
-    /// page tells first whether most of the files are there at all.
-    pub(super) fn list_beside(self: &Arc<Self>, plan: &[Source]) -> Option<AbortHandle> {
-        let seen = self.seen.get()?;
-        if plan.len() < MANY || self.args.delete || self.matches_metadata(None) {
-            return None;
+    /// List where the objects of `plan` would be, if the first few that the
+    /// destination showed are those of its files: then most of the others are
+    /// probably there and the same.
+    pub(super) async fn compare_plan(&self, plan: &[Source]) -> Result<()> {
+        let Some(seen) = self.seen.get().filter(|_| !self.args.delete) else {
+            return Ok(());
+        };
+        let shown = seen.unknowns();
+        if plan.len() < discovery::BACKGROUND_KEYS || shown == 0 || shown > PAGE {
+            return Ok(());
         }
-        seen.compare();
-        let requests = self
-            .destination_listing_concurrency()
-            .min(self.tuning.request_limit())
-            .clamp(1, client::LISTING_REQUESTS);
-        let store = self.destination_pages(page_size(plan.len(), requests));
-        if store.slash_only() {
-            return None;
+        let same = |source: &&Source| {
+            let listed = seen.unknown(&source.key);
+            listed.is_some_and(|listed| listed.size == source.object_size())
+        };
+        if plan.iter().filter(same).count() * 2 < shown {
+            return Ok(());
         }
-        let first: Vec<String> = plan
-            .iter()
-            .take(SMALL_PAGE)
-            .map(|s| s.key.clone())
-            .collect();
-        let room = store.most / ROOM;
-        let starts = plan.iter().step_by(store.most - room);
-        let starts: Vec<String> = starts.map(|source| predecessor(&source.key)).collect();
-        let prefix = self.destination_prefixes().ok()?.swap_remove(0);
-        let engine = self.clone();
-        let task = tokio::spawn(async move {
-            let seen = engine.seen.get().expect("opened above");
-            let mut starts = starts.into_iter();
-            let page = |start: String| {
-                let (store, prefix) = (&store, &prefix);
-                async move { store.page(prefix, false, None, Some(&start)).await }
-            };
-            let Ok(shown) = page(starts.next().unwrap_or_default()).await else {
-                return;
-            };
-            let there = |key: &&String| shown.entries.iter().any(|entry| entry.key == **key);
-            let found = first.iter().filter(there).count();
-            shown.entries.iter().for_each(|entry| {
-                seen.listed(entry);
-            });
-            if found * 2 < first.len() {
-                return;
-            }
-            let pages = stream::iter(starts).map(page).buffer_unordered(requests);
-            tokio::pin!(pages);
-            while let Some(Ok(page)) = pages.next().await {
-                page.entries.iter().for_each(|entry| {
-                    seen.listed(entry);
-                });
-            }
-        });
-        Some(task.abort_handle())
+        let mut keys: Vec<&str> = plan.iter().map(|source| source.key.as_str()).collect();
+        keys.sort_unstable();
+        self.read_pages(&keys, seen).await.map(|_| ())
+    }
+    /// Whether the marker of an existing directory has nothing for it.
+    pub(super) fn keeps_directory(&self, job: &Download) -> bool {
+        self.remembers() && job.mapping.is_none() && !self.matches_metadata(None)
     }
     fn destination_pages(&self, most: usize) -> Pages {
         let store = listing::S3 {
@@ -374,10 +347,21 @@ impl Engine {
     }
     /// Whether an earlier copy found objects under what this download names, so
     /// that it lists there before it knows that no object has that name.
-    pub(super) fn expects_directory(&self, locations: &[Location]) -> bool {
+    pub(super) fn expects_directory(
+        &self,
+        locations: &[Location],
+        path: &str,
+        destination: Option<&Root>,
+    ) -> bool {
+        let here = || {
+            let path = RelativePath::new(path.as_bytes()).ok()?;
+            destination?.metadata_optional(&path).ok()?
+        };
         locations.len() == 1
             && self.tuning.request_limit() > 1
-            && self.seen.get().is_some_and(|seen| !seen.is_empty())
+            && self.seen.get().is_some_and(|seen| {
+                !seen.is_empty() || !path.is_empty() && here().is_some_and(|m| m.is_dir())
+            })
     }
     /// Where the objects under `prefix` probably are, going by what is at
     /// `path`, where an earlier download put them.
@@ -395,8 +379,8 @@ impl Engine {
         if !self.matches_metadata(None) {
             seen.compare();
         }
-        let keys = seen.known();
-        if keys < MANY || self.tuning.request_limit() < LEVELS + 2 {
+        let known = seen.known();
+        if self.tuning.request_limit() < LEVELS + 2 {
             return None;
         }
         let mut levels = vec![prefix.to_owned()];
@@ -423,6 +407,18 @@ impl Engine {
                     levels.push(format!("{level}{name}/"));
                 }
                 _ => {
+                    // A few of them show about how much is here.
+                    let few = children.iter().step_by(children.len().div_ceil(8));
+                    let counts = few.filter_map(|(below, _)| {
+                        let below = RelativePath::new(below.as_bytes()).ok()?;
+                        Some(root.read_directory(&below).ok()?.len())
+                    });
+                    let counts: Vec<_> = counts.collect();
+                    let here = counts.iter().sum::<usize>() * children.len() / counts.len().max(1);
+                    let keys = known.max(here);
+                    if keys < MANY {
+                        return None;
+                    }
                     let child = |(_, name)| format!("{level}{name}/");
                     let children = children.into_iter().map(child).collect();
                     return Some(Expected {
