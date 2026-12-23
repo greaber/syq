@@ -723,6 +723,25 @@ async fn the_last_download_stays_while_it_gains_speed() {
     }
 }
 
+/// The downloads that finished before the path got slower for all were faster than
+/// any could be now.
+#[tokio::test(start_paused = true)]
+async fn the_last_downloads_stay_when_the_path_has_got_slower() {
+    let mut copy = Fixture::new(16, 32 * 8 * MIB);
+    for (speed, seconds, done) in [(20, 0.4, 16), (6, 0.7, 9)] {
+        for _ in 0..16 {
+            copy.send(false, 8 * MIB, speed * MIB).await;
+        }
+        copy.run(seconds).await;
+        for request in copy.requests.drain(..done) {
+            request.attempt.succeeded();
+            copy.left.fetch_sub(8 * MIB, Relaxed);
+        }
+    }
+    copy.run(0.5).await;
+    assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
+}
+
 /// That rule may no longer apply, as when no slot is free any more. Then what a
 /// connection moved before it was up to speed does not count.
 #[tokio::test(start_paused = true)]

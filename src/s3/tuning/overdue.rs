@@ -266,19 +266,18 @@ impl Moving {
     }
     /// The same for a download once all requests have been sent and most
     /// connections have nothing to do. It could go on on one of those, which is up
-    /// to speed. A usual request needs `wait` seconds to be answered, and then moves
-    /// `speed` bytes per second.
-    fn crawls(&self, now: Instant, pace: Pace, (wait, speed): (f64, f64)) -> Option<f64> {
+    /// to speed. A usual request is answered after `wait` seconds.
+    fn crawls(&self, now: Instant, pace: Pace, wait: f64) -> Option<f64> {
         let moved = &mut *self.progress();
         let mark = pace.mark(moved.took(now)?, moved.bytes);
         let rest = self.size.saturating_sub(self.done + moved.bytes) as f64;
-        let next = wait + rest / speed;
+        let next = wait + rest / pace.usual;
         let least = LAST.max(LAST_ROUNDS * pace.round);
         let span = least.max(next / 4.0).max(self.spent);
         let then = moved.trail.back(mark, span)?;
+        let half = moved.trail.half(mark, span)?;
         let between = |a: Mark, b: Mark| (b.bytes - a.bytes) as f64 / (b.took - a.took);
-        let half = moved.trail.half(mark, span);
-        let gains = half.is_some_and(|half| between(half, mark) > GAINS * between(then, half));
+        let gains = between(half, mark) > GAINS * between(then, half);
         let left = rest / between(then, mark).max(1.0);
         (!moved.again && !gains && left > FASTER * next + 0.05).then_some(left)
     }
@@ -364,7 +363,7 @@ impl Overdue {
         let usual = speed.map_or(self.share, |speed| speed.min(self.share));
         // While many are left, it may be the path that is slow.
         let ending = left <= flying && !busy && active + flight <= limit;
-        let last = median(&self.waits).zip(speed).filter(|_| ending);
+        let wait = median(&self.waits).filter(|_| ending);
         let left = left.saturating_sub(there) as f64;
         self.end = if self.rate > 0.0 {
             left / self.rate
@@ -386,8 +385,8 @@ impl Overdue {
             .moving
             .iter()
             .filter_map(|moving| {
-                let left = match last {
-                    Some(usual) if !moving.upload => moving.crawls(at, pace, usual),
+                let left = match wait {
+                    Some(wait) if !moving.upload => moving.crawls(at, pace, wait),
                     _ => moving.outlasts(at, pace),
                 };
                 Some((left?, moving.clone()))
