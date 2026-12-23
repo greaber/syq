@@ -131,7 +131,7 @@ impl Worker {
             let mut done = 0;
             for file in group {
                 let idx = file.idx;
-                if file.partials && matches!(file.probe, Probe::Copy | Probe::Ready) {
+                if file.partials && matches!(file.probe, Probe::Copy) {
                     // To resume from them or remove them it needs a look at
                     // the destination of its own.
                     self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
@@ -150,7 +150,8 @@ impl Worker {
                     }
                 }
                 // Any worker copies the others, or looks up those that have
-                // not been.
+                // not been, or whose match was not linked before the
+                // connection was lost.
                 if !matches!(file.probe, Probe::Settled) {
                     self.sched.requeue(idx);
                 }
@@ -275,7 +276,6 @@ impl Worker {
                     Ok(SnapshotReply::Ready { partials }) => {
                         ready = true;
                         file.partials = partials;
-                        self.looked_up(file.idx);
                         Probe::Ready
                     }
                     Ok(SnapshotReply::Unused { partials }) => {
@@ -412,6 +412,7 @@ impl Worker {
                 match found {
                     // Copying it finds the change again, and retries.
                     Ok(now) if source_changed(&job.entry, now.as_ref()) => {
+                        self.looked_up(file.idx);
                         file.probe = Probe::Copy;
                     }
                     Ok(_) => unchanged.push((file, job)),
@@ -436,7 +437,11 @@ impl Worker {
                         file.probe = Probe::Settled;
                         self.complete_link(job)?;
                     }
-                    Ok(false) => file.probe = Probe::Copy,
+                    // Never choose what took its place.
+                    Ok(false) => {
+                        self.looked_up(file.idx);
+                        file.probe = Probe::Copy;
+                    }
                     Err(error) => {
                         self.file_error(file.idx, error)?;
                         file.probe = Probe::Settled;

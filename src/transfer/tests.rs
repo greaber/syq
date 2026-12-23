@@ -12948,10 +12948,19 @@ fn snapshot_pull_full_destination_stops_the_copy() {
 }
 
 #[test]
-fn snapshot_pull_disconnect_never_looks_a_file_up_again() {
+fn snapshot_pull_disconnect_looks_up_only_unlinked_matches_again() {
     // Lose the reply to the check of the matches, then that to the read of
-    // the other files. A match that was not linked is copied.
-    for (lost, files_linked, read) in [(1, 0, "read abcd"), (2, 2, "read cd")] {
+    // the other files.
+    let cases = [
+        (
+            1,
+            0,
+            vec!["check ab", "read cd"],
+            vec!["look up ab", "link ab", "write cd"],
+        ),
+        (2, 2, vec!["read cd"], vec!["write cd"]),
+    ];
+    for (lost, files_linked, from_source, at_destination) in cases {
         let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
         src.lock().unwrap().fail_receive = Some(lost);
         let error = worker.process_item(sched.next()).unwrap_err();
@@ -12963,12 +12972,18 @@ fn snapshot_pull_disconnect_never_looks_a_file_up_again() {
         worker.src = Box::new(PipelineConn(replacement.clone()));
         worker.run_inner().unwrap();
         assert!(sched.finished());
-        assert_eq!(snapshot_requests(&replacement), [read]);
-        assert_eq!(
-            snapshot_requests(&dst)[before..],
-            [read.replace("read", "write")]
-        );
+        let sorted = |mut requests: Vec<String>| {
+            requests.sort_unstable();
+            requests
+        };
+        assert_eq!(sorted(snapshot_requests(&replacement)), from_source);
+        let mut requests = snapshot_requests(&dst)[before..].to_vec();
+        requests.sort_unstable();
+        let mut expected = at_destination;
+        expected.sort_unstable();
+        assert_eq!(requests, expected);
         assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+        assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
         assert_eq!(worker.progress.errors.load(Relaxed), 0);
     }
 }

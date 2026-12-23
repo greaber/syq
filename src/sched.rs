@@ -461,7 +461,7 @@ pub struct Jobs {
     /// One bit for each job whose first preparation found partials earlier
     /// copies left for it (`found_earlier_partials`).
     earlier_partials: Vec<u64>,
-    /// One bit for each job whose earlier snapshot file has been looked up
+    /// One bit for each job that has no snapshot file to link
     /// (`looked_up_snapshot`).
     snapshots_looked_up: Vec<u64>,
 }
@@ -588,9 +588,9 @@ impl Jobs {
         is_marked(&self.earlier_partials, idx)
     }
 
-    /// Record that a snapshot file was chosen for job `idx`, or that there
-    /// is none. If the choice does not become a link, the file is copied,
-    /// also after a lost connection. Only a source that changes meanwhile is
+    /// Record that job `idx` has no snapshot file to link: none matched, or
+    /// the one chosen could not be linked. The file is then copied, also
+    /// after a lost connection. Only a source that changes meanwhile is
     /// looked up again.
     pub fn looked_up_snapshot(&mut self, idx: usize) {
         mark(&mut self.snapshots_looked_up, idx);
