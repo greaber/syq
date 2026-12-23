@@ -684,6 +684,16 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
     Ok(())
 }
 
+/// The threads on which a command makes its requests and hashes what they
+/// return.
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(threads.min(32))
+        .build()?)
+}
+
 pub(crate) fn run(mut args: Args) -> Result<i32> {
     // Checking a file's hash, often against one stored with the object,
     // costs less than an upload or download, so --hash-or-copy compares.
@@ -718,15 +728,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         // A copy another machine started here takes its storage signatures
         // from that machine.
         authorization::started::attach(&mut args)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(
-                std::thread::available_parallelism()
-                    .map_or(4, |n| n.get())
-                    .min(32),
-            )
-            .build()?;
-        runtime.block_on(async {
+        runtime()?.block_on(async {
             let engine = transfer::Engine::new(Arc::new(args.clone()), progress.clone()).await?;
             engine.run().await
         })

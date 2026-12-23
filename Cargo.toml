@@ -176,6 +176,11 @@ opt-level = 1
 # Debug information makes the binary several times larger and slows tests
 # that copy, hash, or install it. Panic messages keep their file and line.
 debug = 0
+# By default, optimized builds also optimize across the parts of each crate,
+# which makes a rebuild after an edit do most of that work again. Without it, a
+# rebuild takes an eighth of the CPU time, and a run of the tests a few percent
+# more.
+lto = "off"
 
 [profile.release]
 opt-level = 3

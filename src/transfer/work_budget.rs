@@ -25,6 +25,8 @@ pub(super) struct WorkBudget {
     target: Duration,
     round_trip: Duration,
     late_floor_samples: Option<(usize, Duration)>,
+    /// How many small files a slow read got through (`note_read`).
+    pub portion: usize,
 }
 impl Default for WorkBudget {
     fn default() -> Self {
@@ -38,6 +40,7 @@ impl Default for WorkBudget {
             target: Duration::from_millis(250),
             round_trip: Duration::ZERO,
             late_floor_samples: None,
+            portion: usize::MAX,
         }
     }
 }
@@ -60,6 +63,7 @@ impl WorkBudget {
             target,
             round_trip: Duration::ZERO,
             late_floor_samples: None,
+            portion: usize::MAX,
         }
     }
 
@@ -125,6 +129,19 @@ impl WorkBudget {
 
     pub fn limit(&self) -> WorkSize {
         self.limit
+    }
+
+    /// A read limited to a portion of time got through so many small files.
+    /// Claiming no more than that leaves the others for idle workers. Fewer
+    /// than it takes to fill the time would hide that reads are slow.
+    pub fn note_read(&mut self, files: usize, took: Duration, portion: Duration) {
+        self.portion = if took >= portion {
+            files.max(1)
+        } else if took < portion / 2 {
+            self.portion.saturating_mul(2)
+        } else {
+            self.portion.saturating_add(1)
+        };
     }
 
     // A completion target is not a stall deadline. Leave room for ordinary
@@ -216,6 +233,23 @@ mod tests {
         assert_eq!(budget.limit().files, 1);
         budget.observe(file, Duration::from_millis(10));
         assert_eq!(budget.limit().files, 4);
+    }
+
+    #[test]
+    fn a_worker_claims_what_its_last_slow_read_got_through() {
+        let mut budget = WorkBudget::default();
+        let portion = Duration::from_millis(20);
+        let mut after = |files, took| {
+            budget.note_read(files, Duration::from_millis(took), portion);
+            budget.portion
+        };
+        assert_eq!(after(64, 5), usize::MAX);
+        assert_eq!(after(3, 20), 3);
+        // One more fills the time.
+        assert_eq!(after(3, 15), 4);
+        assert_eq!(after(4, 5), 8);
+        assert_eq!(after(1, 300), 1);
+        assert_eq!([after(1, 5), after(2, 5), after(4, 5)], [2, 4, 8]);
     }
 
     #[test]
