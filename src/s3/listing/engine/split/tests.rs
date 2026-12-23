@@ -68,6 +68,7 @@ struct Fake {
     /// composing `e` and U+0301 into `é`, as a store that normalizes Unicode
     /// can. Keys are returned as stored.
     normalizes: bool,
+    divides: bool,
     /// Change each first delimiter page, given its prefix.
     rewrite: Option<Rewrite>,
     /// Change each page listed in byte order without a delimiter.
@@ -87,6 +88,7 @@ impl Fake {
             refuse_delimiter: false,
             only: None,
             normalizes: false,
+            divides: false,
             rewrite: None,
             rewrite_flat: None,
             calls: RefCell::default(),
@@ -141,6 +143,10 @@ fn denied() -> anyhow::Error {
 impl Store for Fake {
     fn ordered(&self) -> bool {
         !self.directory_bucket
+    }
+
+    fn divides(&self) -> bool {
+        self.divides
     }
 
     async fn page(
@@ -1180,6 +1186,7 @@ fn place(keys: &[String], root: &str) -> Expected {
         levels: vec![root.to_owned()],
         children: Vec::new(),
         keys: 0,
+        largest: 0,
     });
     expected.keys = expected.keys.max(PAGE);
     expected
@@ -1197,11 +1204,11 @@ async fn list_at(
     };
     match list_expected(store, expected, concurrency, &mut emit).await {
         Ok(()) => Ok(Some(keys)),
-        Err(error) if error.is::<Misplaced>() => {
+        Err(error) if error.is::<crate::s3::client::RequestFailure>() => Err(error),
+        Err(_) => {
             assert!(keys.is_empty(), "refused too late");
             Ok(None)
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -1311,6 +1318,31 @@ async fn an_expected_listing_needs_whole_pages_that_agree() {
     }));
     let found = list_at(&store, &expected, 32).await.unwrap();
     exact(found.unwrap(), &keys, "a late directory");
+    // Nor a later one, also of a directory that was not expected.
+    let large: Vec<_> = tree(2, 1500).collect();
+    for expected in [place(&large, ""), place(&keys, "")] {
+        let mut store = Fake::new(large.clone(), Order::Bytes);
+        store.rewrite_flat = Some(Box::new(|_, page| {
+            if page.next.is_none() && !page.entries.is_empty() {
+                page.entries.pop();
+                page.complete = false;
+            }
+        }));
+        let listed = list_expected(&store, &expected, 32, &mut |_| Ok(())).await;
+        assert!(listed.is_err());
+    }
+    // A directory above that seems empty, though the one above it names it.
+    let deep: Vec<_> = keys.iter().map(|key| format!("deep/{key}")).collect();
+    let expected = place(&deep, "");
+    assert_eq!(expected.levels.len(), 3);
+    let mut store = Fake::new(deep, Order::Bytes);
+    store.rewrite = Some(Box::new(|asked, page| {
+        if asked == "deep/t/" {
+            page.prefixes.clear();
+        }
+    }));
+    store.rewrite_flat = Some(Box::new(|_, page| page.entries.clear()));
+    assert!(list_at(&store, &expected, 32).await.unwrap().is_none());
     // A delimiter page that leaves out a directory, or an object, that the
     // listing of a group shows.
     let keys: Vec<_> = tree(24, 50).chain(["t/d003x".to_owned()]).collect();
@@ -1339,6 +1371,30 @@ async fn a_policy_that_refuses_a_part_leaves_it_to_the_ordinary_listing() {
     assert!(!matches!(found, Ok(Some(_))));
 }
 
+/// What the ordinary listing does better is left to it.
+#[tokio::test]
+async fn an_expected_listing_is_not_for_every_service() {
+    // A service that takes two spellings of a name for one.
+    let both: Vec<_> = ["e\u{301}", "é", "z"]
+        .iter()
+        .flat_map(|name| (0..200).map(move |i| format!("{name}/{i:03}")))
+        .collect();
+    let mut store = Fake::new(both.clone(), Order::Bytes);
+    store.normalizes = true;
+    let found = list_at(&store, &place(&both, ""), 32).await.unwrap();
+    assert!(found.is_none());
+    // Keys in byte order, which also divides a directory without others in it.
+    for (large, used) in [(PAGE, true), (PAGE + 1, false)] {
+        let keys = (0..large).map(|i| format!("a/{i:05}"));
+        let keys: Vec<_> = keys.chain(["b/1".to_owned()]).collect();
+        let mut store = Fake::new(keys.clone(), Order::Bytes);
+        store.divides = true;
+        let found = list_at(&store, &place(&keys, ""), 32).await.unwrap();
+        assert_eq!(found.is_some(), used);
+        assert_eq!(store.calls.borrow().is_empty(), !used);
+    }
+}
+
 #[test]
 fn a_listing_shows_where_to_look_next_time() {
     let places = |keys: Vec<String>, root: &str| {
@@ -1361,6 +1417,10 @@ fn a_listing_shows_where_to_look_next_time() {
         places((0..900).map(|i| format!("{i:03}")).collect(), ""),
         None
     );
+    // Objects above the directories are on a page of their own.
+    let above = (0..900).map(|i| format!("t/{i:03}"));
+    let keys: Vec<_> = above.chain(two("t/deep/")).collect();
+    assert_eq!(places(keys, "t/").unwrap().1.len(), 2);
     // More than the delimiter page would hold.
     let many = |count: usize| (0..count).map(|i| format!("{i:05}/x")).collect::<Vec<_>>();
     assert_eq!(places(many(PAGE), "").unwrap().1.len(), PAGE);

@@ -340,7 +340,9 @@ fn places(bytes: &[u8]) -> Option<(usize, Vec<Expected>)> {
     let (length, rest) = rest.split_first_chunk()?;
     let length = u32::from_le_bytes(*length) as usize;
     let places = serde_json::from_slice(rest.get(..length)?).ok()?;
-    Some((bytes.len() - rest.len() + length, places))
+    let records = rest.len() - length;
+    let whole = records.is_multiple_of(RECORD);
+    whole.then_some((bytes.len() - records, places))
 }
 
 /// The records of one prefix.
@@ -353,7 +355,8 @@ pub(super) struct Seen {
     start: usize,
     /// Where earlier listings found the objects under each prefix listed.
     places: Vec<Expected>,
-    found: Mutex<Vec<Expected>>,
+    /// And where this copy's found them, if that is of use.
+    found: Mutex<Vec<(String, Option<Expected>)>>,
     /// What listings have shown of the object of each record: nothing,
     /// [`SAME`] or [`CHANGED`].
     current: Box<[AtomicU8]>,
@@ -433,8 +436,9 @@ impl Seen {
         places.find(|place| place.prefix() == prefix).cloned()
     }
     /// Note where a listing found the objects under `prefix`.
-    pub fn found(&self, places: Option<Expected>) {
-        self.found.lock().unwrap().extend(places);
+    pub fn found(&self, prefix: &str, places: Option<Expected>) {
+        let mut found = self.found.lock().unwrap();
+        found.push((prefix.to_owned(), places));
     }
     /// The object last seen at `key` ([`Record::object`]). With `metadata`,
     /// only if a listing can show that its metadata is still the same too.
@@ -524,15 +528,18 @@ impl Seen {
         let fading = (0..self.len())
             .any(|index| used(index) && Record::decode(self.at(index)).fading(today));
         // A copy that names many directories lists each a page at a time.
-        let mut found = std::mem::take(&mut *self.found.lock().unwrap());
-        let known = |place: &Expected| self.places.iter().any(|old| old.agrees(place));
-        let moved = !found.iter().all(known);
+        let found = std::mem::take(&mut *self.found.lock().unwrap());
+        let mut places = Vec::new();
         for place in &self.places {
-            if found.iter().all(|new| new.prefix() != place.prefix()) {
-                found.push(place.clone());
+            if found.iter().all(|(prefix, _)| prefix != place.prefix()) {
+                places.push(place.clone());
             }
         }
-        found.truncate(PLACES);
+        places.extend(found.into_iter().filter_map(|(_, place)| place));
+        places.sort_unstable_by(|a, b| a.prefix().cmp(b.prefix()));
+        places.truncate(PLACES);
+        let known = |place: &Expected| self.places.iter().any(|old| old.agrees(place));
+        let moved = places.len() != self.places.len() || !places.iter().all(known);
         // A copy this small asks about each object anyway.
         let few = self.is_empty() && learned.len() < FEW;
         let nothing = few || (learned.is_empty() && !fading && !moved);
@@ -569,7 +576,7 @@ impl Seen {
                 }
             }
         });
-        if place.write(&found, merged).is_ok() {
+        if place.write(&places, merged).is_ok() {
             place.expire();
         }
     }
@@ -625,6 +632,61 @@ mod tests {
     }
     fn open(directory: &std::path::Path) -> Seen {
         Seen::open_at(Some(directory.join("seen")), "a prefix", None)
+    }
+
+    #[test]
+    fn places_last_until_a_listing_finds_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let open = || Seen::open_in(temp.path(), "p/");
+        let place = |prefix: &str, names: [&str; 2], count: usize| {
+            let keys = names
+                .iter()
+                .flat_map(|name| (0..count).map(move |i| format!("{prefix}{name}/{i:04}")));
+            let keys: Vec<_> = keys.collect();
+            Expected::new(prefix, keys.len(), |at| &keys[at])
+        };
+        let (one, other) = (place("p/", ["a", "b"], 300), place("q/", ["c", "d"], 300));
+        let seen = open();
+        for i in 0..FEW {
+            seen.learn(&object(&format!("p/a/{i}"), "etag", NOW), NOW + SETTLED);
+        }
+        seen.found("p/", one.clone());
+        seen.found("q/", other.clone());
+        seen.save();
+        let written = || {
+            let entry = std::fs::read_dir(temp.path().join("seen")).unwrap().next();
+            entry.unwrap().unwrap().metadata().unwrap().ino()
+        };
+        let first = written();
+        let seen = open();
+        assert_eq!((seen.len(), seen.expected("p/")), (FEW, one.clone()));
+        assert_eq!(seen.expected("r/"), None);
+        // The same again, or a little more, is not worth writing.
+        seen.found("q/", place("q/", ["c", "d"], 310));
+        seen.save();
+        assert_eq!(written(), first);
+        // One that finds none says so. The others stay.
+        let seen = open();
+        seen.found("p/", None);
+        seen.save();
+        let seen = open();
+        assert_eq!((seen.expected("p/"), seen.expected("q/")), (None, other));
+        // Far more than are kept.
+        for i in 0..2 * PLACES {
+            let prefix = format!("s{i:02}/");
+            seen.found(&prefix, place(&prefix, ["a", "b"], 300));
+        }
+        seen.save();
+        let last = written();
+        let seen = open();
+        assert_eq!((seen.len(), seen.places.len()), (FEW, PLACES));
+        for i in (0..2 * PLACES).rev() {
+            let prefix = format!("s{i:02}/");
+            seen.found(&prefix, place(&prefix, ["a", "b"], 300));
+        }
+        seen.found("q/", place("q/", ["c", "d"], 300));
+        seen.save();
+        assert_eq!(written(), last);
     }
 
     #[test]

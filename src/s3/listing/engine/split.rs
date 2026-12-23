@@ -45,7 +45,7 @@ use super::{
     SPLIT_QUEUE_LIMIT,
 };
 use crate::s3::listing::pattern::Pattern;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{
     collections::{HashMap, VecDeque},
@@ -435,6 +435,8 @@ pub(in crate::s3) struct Expected {
     /// The directories in the last of them.
     children: Vec<String>,
     keys: usize,
+    /// The keys in the one of them that holds most.
+    largest: usize,
 }
 
 /// Fewer keys than this are not worth listing in several places.
@@ -451,21 +453,23 @@ impl Expected {
             return None;
         }
         let mut levels = vec![prefix.to_owned()];
+        let mut under = 0..len;
         loop {
             let level = levels.last()?;
-            let (mut children, mut at, mut named) = (Vec::new(), 0, 0);
-            while at < len {
-                named += 1;
-                if named > PAGE {
+            let mut children = Vec::new();
+            let (mut at, mut objects, mut largest) = (under.start, 0, 0..0);
+            while at < under.end {
+                // The delimiter page has to name them all.
+                if children.len() + objects == PAGE {
                     return None;
                 }
                 let Some(child) = directory(level, key(at)) else {
+                    objects += 1;
                     at += 1;
                     continue;
                 };
-                children.push(child.to_owned());
                 // The keys in one directory are next to each other.
-                let mut end = len;
+                let (start, mut end) = (at, under.end);
                 while at < end {
                     let middle = at + (end - at) / 2;
                     match key(middle).starts_with(child) {
@@ -473,16 +477,24 @@ impl Expected {
                         false => end = middle,
                     }
                 }
+                children.push(child.to_owned());
+                if at - start > largest.len() {
+                    largest = start..at;
+                }
             }
             match children.len() {
                 0 => return None,
                 1 if levels.len() == DESCENT => return None,
-                1 => levels.append(&mut children),
+                1 => {
+                    levels.append(&mut children);
+                    under = largest;
+                }
                 _ => {
                     return Some(Self {
                         levels,
                         children,
                         keys: len,
+                        largest: largest.len(),
                     })
                 }
             }
@@ -491,26 +503,46 @@ impl Expected {
     pub fn prefix(&self) -> &str {
         self.levels.first().map_or("", |prefix| prefix)
     }
-    /// Whether both name the same directories.
+    /// Whether both name the same directories, with about as much in them.
     pub fn agrees(&self, other: &Self) -> bool {
-        (&self.levels, &self.children) == (&other.levels, &other.children)
+        let (few, many) = (self.keys.min(other.keys), self.keys.max(other.keys));
+        (&self.levels, &self.children, self.largest > PAGE)
+            == (&other.levels, &other.children, other.largest > PAGE)
+            && many <= 2 * few
     }
 }
 
-/// Why [`list_expected`] is of no use where an ordinary listing can be.
-#[derive(Debug)]
-pub(in crate::s3) struct Misplaced(&'static str);
-impl std::fmt::Display for Misplaced {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+/// A store whose listings end only where it says that they do: a copy that
+/// prunes takes what they leave out to be gone.
+struct Decided<'a, S>(&'a S);
+impl<S: Store> Store for Decided<'_, S> {
+    fn ordered(&self) -> bool {
+        self.0.ordered()
+    }
+    fn slash_only(&self) -> bool {
+        self.0.slash_only()
+    }
+    fn divides(&self) -> bool {
+        self.0.divides()
+    }
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+    ) -> Result<Page> {
+        let page = self.0.page(prefix, delimiter, token, start_after).await?;
+        page.ensure_decided().map(|()| page)
     }
 }
-impl std::error::Error for Misplaced {}
 
 /// List everything under the prefix of `expected`, without finding its
 /// directories first: ask for the delimiter page of each level and the first
 /// page of each group of directories at the same time. When these do not show
-/// where every key is, fails with [`Misplaced`] before it emits anything.
+/// where every key is, or a later page does not say whether it is the last,
+/// it fails. An ordinary listing can still succeed then, and what this one
+/// emitted does not count.
 ///
 /// The delimiter pages name all that is in their directories, as for any
 /// split. So a directory that is gone costs at most a request, and one that
@@ -523,41 +555,55 @@ pub(in crate::s3) async fn list_expected(
     emit: &mut impl FnMut(Entry) -> Result<()>,
 ) -> Result<()> {
     use futures_util::future::{try_join, try_join_all};
-    let last = expected.levels.last().ok_or(Misplaced("no prefix"))?;
+    // Where keys come in byte order, the ordinary listing also divides what is
+    // directly in a large directory. Nothing here does.
+    ensure!(
+        !store.divides() || expected.largest <= PAGE,
+        "a directory is too large"
+    );
+    let store = &Decided(store);
+    let last = expected.levels.last().context("no prefix")?;
     let most = concurrency
         .min(LISTINGS)
         .saturating_sub(expected.levels.len());
     let target = expected.keys.div_ceil(EXPECTED_KEYS).min(most);
-    ensure!(
-        target > 1 && !store.slash_only(),
-        Misplaced("too few listings")
-    );
+    // Where the names do not group, each directory would be a request.
+    let most = most.min(2 * target);
+    ensure!(target > 1 && !store.slash_only(), "too few listings");
     let none = vec![false; expected.children.len()];
     let groups = group(&expected.children, &none, last.len(), target, most)
-        .ok_or(Misplaced("too many directories"))?;
+        .context("too many directories")?;
     let levels = try_join_all(expected.levels.iter().map(async |level| {
         let page = probe(store, level).await?;
-        page.ok_or_else(|| Misplaced("no whole delimiter page").into())
+        page.context("no whole delimiter page")
     }));
-    let pages = try_join_all(groups.iter().map(async |(prefix, _)| {
-        let page = read(store, prefix, false, None).await?;
-        ensure!(page.ensure_decided().is_ok(), Misplaced("incomplete page"));
-        anyhow::Ok(page)
-    }));
+    let pages = groups
+        .iter()
+        .map(|(prefix, _)| read(store, prefix, false, None));
+    let pages = try_join_all(pages);
     let (levels, pages) = try_join(levels, pages).await?;
     let bottom = &levels[levels.len() - 1];
     ensure!(
         agrees(last, pages.iter().flat_map(|page| &page.entries), bottom),
-        Misplaced("the delimiter page leaves something out")
+        "the delimiter page leaves something out"
     );
     let mut names = bottom.prefixes.clone();
     names.sort_unstable();
     names.dedup();
     let above = &levels[..levels.len() - 1];
+    // A level is in the one above exactly if there is something in it.
+    for (at, level) in above.iter().enumerate() {
+        let (name, below) = (&expected.levels[at + 1], &levels[at + 1]);
+        let empty = below.entries.is_empty() && below.prefixes.is_empty();
+        ensure!(
+            level.prefixes.contains(name) != empty,
+            "two levels disagree"
+        );
+    }
     let beside = above.iter().flat_map(|level| &level.prefixes);
     let beside = beside.filter(|child| !expected.levels.contains(child));
-    let beside: Vec<_> = beside.map(|child| (child.clone(), Vec::new())).collect();
-    ensure!(beside.len() <= most, Misplaced("too many others above"));
+    let beside: std::collections::BTreeSet<_> = beside.cloned().collect();
+    ensure!(beside.len() <= most, "too many others above");
     // Whether a listing already sent covers a directory. One whose first page
     // is all there is and does not show it was sent too early to.
     let mut covered = vec![false; names.len()];
@@ -575,7 +621,7 @@ pub(in crate::s3) async fn list_expected(
             // As in `Span::listable`.
             ensure!(
                 rest.bytes().next().is_none_or(|byte| byte.is_ascii()),
-                Misplaced("a name goes on in the middle of a character")
+                "a name goes on in the middle of a character"
             );
             *covered = page.next.is_some() || shown.contains_key(name.as_str());
             if *covered && children.len() > 1 {
@@ -584,8 +630,7 @@ pub(in crate::s3) async fn list_expected(
         }
         nodes.push((node, page));
     }
-    let others =
-        group(&names, &covered, last.len(), target, most).ok_or(Misplaced("too many others"))?;
+    let others = group(&names, &covered, last.len(), target, most).context("too many others")?;
 
     let mut lister = Lister::new(None, None, true, concurrency, emit);
     for level in levels {
@@ -597,7 +642,8 @@ pub(in crate::s3) async fn list_expected(
         lister.done(Done::Flat { node, first, page }, 0, false)?;
     }
     lister.start(others, last.len());
-    lister.start(beside, 0);
+    let beside = beside.into_iter().map(|child| (child, Vec::new()));
+    lister.start(beside.collect(), 0);
     drain(store, lister, concurrency).await.map(drop)
 }
 

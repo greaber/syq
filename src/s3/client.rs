@@ -1701,11 +1701,10 @@ pub(super) async fn list_limited(
                 })
         }
     }
-    // A copy that filters does not list everything.
-    let places = seen.filter(|_| matcher.is_none());
-    let mut expected = places
-        .filter(|_| first.is_none())
-        .and_then(|seen| seen.expected(prefix));
+    // One that filters does not list everything, and one that has a first page
+    // already has no use for this.
+    let mut places = seen.filter(|_| matcher.is_none() && first.is_none());
+    let mut expected = places.and_then(|seen| seen.expected(prefix));
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),
@@ -1747,7 +1746,7 @@ pub(super) async fn list_limited(
                 Ok(()) => {
                     objects.sort();
                     if let Some(seen) = places {
-                        seen.found(objects.places(prefix));
+                        seen.found(prefix, objects.places(prefix));
                     }
                     return Ok(Listing {
                         found: !objects.is_empty(),
@@ -1755,11 +1754,15 @@ pub(super) async fn list_limited(
                         excluded: 0,
                     });
                 }
-                Err(error) if denied(&error) => fallback = store.discovery_denied.load(Relaxed),
-                Err(error) if error.is::<engine::split::Misplaced>() => {
-                    store.discovery_denied.store(false, Relaxed);
+                Err(error) if !denied(&error) && error.is::<RequestFailure>() => return Err(error),
+                // The ordinary listing can still find out what is there.
+                Err(_) => {
+                    fallback = store.discovery_denied.load(Relaxed);
+                    places = None;
+                    if let Some(seen) = seen {
+                        seen.found(prefix, None);
+                    }
                 }
-                Err(error) => return Err(error),
             }
             objects = ListingObjects::new(retain_times);
         }
@@ -1807,7 +1810,7 @@ pub(super) async fn list_limited(
                 // which concurrent subtrees complete.
                 objects.sort();
                 if let Some(seen) = places {
-                    seen.found(objects.places(prefix));
+                    seen.found(prefix, objects.places(prefix));
                 }
                 return Ok(Listing {
                     found: !objects.is_empty() || excluded > 0,
