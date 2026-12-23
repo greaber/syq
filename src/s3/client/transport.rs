@@ -9,8 +9,9 @@
 //! a connection of its own.
 //!
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
-//! request asks for, since all share one pool. `cancel::client` wraps it, and
-//! bounds how long a response takes.
+//! request asks for, since all share one pool, and ends connections that are dead
+//! (`silence`). `cancel::client` wraps it, and bounds how long a response takes,
+//! except for that to an upload.
 use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -46,6 +47,9 @@ use std::{
 };
 use tokio::net::TcpStream;
 use tower_service::Service;
+
+mod silence;
+use silence::{Lines, Listening};
 
 #[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {
@@ -89,14 +93,17 @@ fn client(mut config: rustls::ClientConfig, short_of_memory: bool) -> SharedHttp
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
     tcp.set_nodelay(true);
+    silence::ask_for_life(&mut tcp);
     // The TLS connector handles both kinds of addresses.
     tcp.enforce_http(false);
+    let tcp = Tcp {
+        connector: tcp,
+        short_of_memory,
+        lines: Lines::default(),
+    };
     let client = legacy::Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
-        .build(Connect {
-            connector: HttpsConnector::from((tcp, config)),
-            short_of_memory,
-        });
+        .build(Connect(HttpsConnector::from((tcp, config))));
     SharedHttpClient::new(Transport(client))
 }
 
@@ -190,30 +197,49 @@ impl Error for ConnectTimedOut {}
 
 /// Connects within `CONNECT_TIMEOUT`, TLS included.
 #[derive(Clone, Debug)]
-struct Connect {
-    connector: HttpsConnector<TcpConnector<Names>>,
-    short_of_memory: bool,
-}
+struct Connect(HttpsConnector<Tcp>);
 type Connecting<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 impl Service<http::Uri> for Connect {
-    type Response = MaybeHttpsStream<TokioIo<TcpStream>>;
+    type Response = MaybeHttpsStream<<Tcp as Service<http::Uri>>::Response>;
     type Error = BoxError;
     type Future = Connecting<Self::Response, Self::Error>;
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.connector.poll_ready(cx)
+        self.0.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let connected = tokio::time::timeout(CONNECT_TIMEOUT, self.connector.call(uri));
-        let short_of_memory = self.short_of_memory;
+        let connected = tokio::time::timeout(CONNECT_TIMEOUT, self.0.call(uri));
+        Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
+    }
+}
+
+/// Connects without TLS.
+#[derive(Clone, Debug)]
+struct Tcp {
+    connector: TcpConnector<Names>,
+    short_of_memory: bool,
+    lines: Lines,
+}
+impl Service<http::Uri> for Tcp {
+    type Response = Listening<TokioIo<TcpStream>>;
+    type Error = BoxError;
+    type Future = Connecting<Self::Response, Self::Error>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.connector.poll_ready(cx).map_err(Into::into)
+    }
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let connected = self.connector.call(uri.clone());
+        let (short_of_memory, lines) = (self.short_of_memory, self.lines.clone());
+        let tcp = self.clone();
+        let another = Box::new(move || {
+            let connected = tcp.clone().call(uri.clone());
+            Box::pin(async move { drop(connected.await) }) as Pin<Box<_>>
+        });
         Box::pin(async move {
-            let stream = connected.await.map_err(|_| ConnectTimedOut)??;
+            let stream = connected.await?;
             if short_of_memory {
-                keep_little_unsent(match &stream {
-                    MaybeHttpsStream::Http(tcp) => tcp.inner(),
-                    MaybeHttpsStream::Https(tls) => tls.inner().get_ref().0.inner().inner(),
-                });
+                keep_little_unsent(stream.inner());
             }
-            Ok(stream)
+            Ok(Listening::new(stream, lines, another))
         })
     }
 }
