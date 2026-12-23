@@ -314,7 +314,10 @@ fn read_head(socket: &mut TcpStream) -> Vec<u8> {
             head.truncate(from + at + 4);
         }
         let taken = head.len() - before;
-        socket.read_exact(&mut chunk[..taken]).unwrap();
+        if socket.read_exact(&mut chunk[..taken]).is_err() {
+            head.truncate(before);
+            break;
+        }
         if end.is_some() {
             break;
         }
