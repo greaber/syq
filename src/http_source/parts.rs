@@ -103,7 +103,7 @@ const SILENT: Duration = Duration::from_secs(2);
 const HOLD: Duration = Duration::from_secs(30);
 /// How long a part has to be silent before another connection reads it too, at
 /// least.
-const STALLED: Duration = Duration::from_millis(500);
+const STALLED: Duration = Duration::from_millis(200);
 
 /// What every range has to belong to.
 pub(super) struct Source {
