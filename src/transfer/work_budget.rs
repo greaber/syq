@@ -132,13 +132,16 @@ impl WorkBudget {
     }
 
     /// A read limited to a portion of time got through so many small files.
-    /// Claiming no more than that leaves the others for idle workers.
+    /// Claiming no more than that leaves the others for idle workers. Fewer
+    /// than it takes to fill the time would hide that reads are slow.
     pub fn note_read(&mut self, files: usize, took: Duration, portion: Duration) {
-        if took >= portion {
-            self.portion = files.max(1);
+        self.portion = if took >= portion {
+            files.max(1)
         } else if took < portion / 2 {
-            self.portion = self.portion.saturating_mul(2);
-        }
+            self.portion.saturating_mul(2)
+        } else {
+            self.portion.saturating_add(1)
+        };
     }
 
     // A completion target is not a stall deadline. Leave room for ordinary
@@ -242,9 +245,9 @@ mod tests {
         };
         assert_eq!(after(64, 5), usize::MAX);
         assert_eq!(after(3, 20), 3);
-        // Neither slow nor clearly faster.
-        assert_eq!(after(3, 15), 3);
-        assert_eq!(after(3, 5), 6);
+        // One more fills the time.
+        assert_eq!(after(3, 15), 4);
+        assert_eq!(after(4, 5), 8);
         assert_eq!(after(1, 300), 1);
         assert_eq!([after(1, 5), after(2, 5), after(4, 5)], [2, 4, 8]);
     }

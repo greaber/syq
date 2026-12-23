@@ -514,6 +514,7 @@ impl Transfer {
     }
 
     fn read_file(&mut self, gate: &Arc<Gate>, id: usize) {
+        let mut handed_back = false;
         let worker = &mut self.workers[id];
         let group = worker.reading.as_mut().unwrap();
         group.next += 1;
@@ -525,6 +526,7 @@ impl Transfer {
                 group.bytes = self.spec.bytes(group.end) - self.spec.bytes(group.first);
                 self.queued += rest.len();
                 self.queue.push_front(rest);
+                handed_back = true;
             }
             if group.end - group.first <= 8 {
                 let first = (group.start, group.delivered);
@@ -533,8 +535,13 @@ impl Transfer {
                 self.slow_portion = Some((since, delivered, self.now));
             }
         }
-        if group.next == group.end && self.now - group.start < 12_500 {
-            worker.portion = (2 * worker.portion).min(64);
+        if group.next == group.end {
+            let took = self.now - group.start;
+            if took < 12_500 {
+                worker.portion = (2 * worker.portion).min(64);
+            } else if took < 25_000 {
+                worker.portion = (worker.portion + 1).min(64);
+            }
         }
         if group.next < group.end {
             self.read.waiting.push_back(id);
@@ -549,6 +556,12 @@ impl Transfer {
         if worker.writes.len() == 1 {
             self.write.waiting.push_back(id);
             self.fill(Side::Write);
+        }
+        if handed_back {
+            // They wake idle workers (Sched::return_unread).
+            for id in 0..gate.active() {
+                self.dispatch(gate, id);
+            }
         }
         self.dispatch(gate, id);
     }

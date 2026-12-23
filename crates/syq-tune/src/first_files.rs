@@ -121,22 +121,21 @@ impl FirstFiles {
     }
 
     /// The score of so many workers, once there is enough to tell, or once
-    /// their rate is `hopeless`.
+    /// what they delivered is `hopeless`.
     pub fn score(
         &mut self,
         now: Instant,
         delivered: (u64, u64),
         workers: usize,
-        hopeless: Option<f64>,
+        hopeless: impl Fn(&Delivered) -> bool,
     ) -> Option<Delivered> {
         let score = self.so_far(now, delivered);
         let per_file = self.last.map_or(0.0, |(_, per_file)| per_file);
         let enough = score.files >= AT_LEAST.max(FOR_EACH_WORKER * workers as u64)
             && score.seconds >= SHORTEST;
-        let slower = hopeless.is_some_and(|rate| score.rate < rate)
-            && score.files >= EARLY
-            && score.seconds >= PATIENCE.max(PATIENCE_FILES * per_file);
-        if !(enough || slower) {
+        let early =
+            score.files >= EARLY && score.seconds >= PATIENCE.max(PATIENCE_FILES * per_file);
+        if !(enough || early && hopeless(&score)) {
             return None;
         }
         self.restart(now, delivered);

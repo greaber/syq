@@ -761,16 +761,15 @@ impl Policy {
         self
     }
 
-    /// The rate below which first files need no more evidence against the
-    /// active count.
-    fn hopeless_rate(&self) -> Option<f64> {
-        if let State::Explore { base, .. } = self.state {
-            return Some(first_files::LOSS * base);
+    /// Whether first files need no more evidence against the active count.
+    fn is_hopeless(&self, score: &first_files::Delivered) -> bool {
+        match self.state {
+            State::Explore { base, .. } => score.rate < first_files::LOSS * base,
+            State::Initial => (self.remembered.as_ref())
+                .filter(|known| self.active > known.usual)
+                .is_some_and(|known| known.is_outdated(self.active, &score.speed())),
+            State::Hold => false,
         }
-        let known = (self.remembered.as_ref())
-            .filter(|known| matches!(self.state, State::Initial) && self.active > known.usual)?;
-        let rate = known.speed.bytes + known.speed.files * FILE_CREDIT as f64;
-        Some(known.outdated_share(self.active) * rate)
     }
 
     /// The score to go on with, unless the first ones at a remembered count are
@@ -2417,15 +2416,22 @@ pub fn run_with_interval<S: WorkSource>(
             break;
         }
         if let Some(first) = &mut first_files {
-            let mut too_little_left = false;
-            if !gate.measurement_ready(active) {
+            // The last trial failed, or was cancelled.
+            let settled =
+                |policy: &Policy| matches!(policy.state, State::Hold) && policy.n == active;
+            let mut over = settled(&policy);
+            if over {
+            } else if !gate.measurement_ready(active) {
                 // Parked workers finish their reads and still slow down others.
                 first.restart(gate.now(), delivered());
             } else if active == policy.n {
-                let hopeless = policy.hopeless_rate();
-                too_little_left = !sched.tuning_work(active, 0, FILE_CREDIT).parallel;
-                let score = (!too_little_left)
-                    .then(|| first.score(gate.now(), delivered(), active, hopeless))
+                over = !sched.tuning_work(active, 0, FILE_CREDIT).parallel;
+                let score = (!over)
+                    .then(|| {
+                        first.score(gate.now(), delivered(), active, |score| {
+                            policy.is_hopeless(score)
+                        })
+                    })
                     .flatten();
                 if let Some(score) = score {
                     trace.first_files(active, &score);
@@ -2443,8 +2449,9 @@ pub fn run_with_interval<S: WorkSource>(
                     }
                     apply_now = policy.n != active;
                 }
+                over |= settled(&policy);
             }
-            if too_little_left || matches!(policy.state, State::Hold) && policy.n == active {
+            if over {
                 first_files = None;
                 policy.first_files = false;
                 next_search = Some(first_files::next_search(gate.since(policy_start)));

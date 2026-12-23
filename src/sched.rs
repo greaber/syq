@@ -1670,17 +1670,7 @@ impl Sched {
 
     /// How long a read of small files goes on to the next file.
     pub fn read_portion(&self) -> Option<Duration> {
-        if !self.read_in_portions.load(Relaxed) {
-            return None;
-        }
-        #[cfg(debug_assertions)]
-        if let Some(milliseconds) = std::env::var("SYQ_TEST_READ_PORTION_MS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-        {
-            return Some(Duration::from_millis(milliseconds));
-        }
-        Some(READ_PORTION)
+        self.read_in_portions.load(Relaxed).then_some(READ_PORTION)
     }
 
     /// A read took at least a portion of time for so many small files. So

@@ -2669,8 +2669,7 @@ impl FsOps {
         reads: &[R],
         mut convert: impl FnMut(&Self, &R, Vec<u8>, ContentDigest) -> T,
     ) -> Result<Vec<std::result::Result<T, WireError>>> {
-        let limit = self.small_read_limit.take();
-        let started = std::time::Instant::now();
+        let limit = (self.small_read_limit.take()).map(|limit| (std::time::Instant::now(), limit));
         let total: u64 = reads.iter().map(|read| u64::from(read.len())).sum();
         if total > MAX_READ_BYTES {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
@@ -2697,7 +2696,7 @@ impl FsOps {
                     .map(|(data, hash)| convert(self, read, data, hash))
                     .map_err(|error| wire_error(&error)),
             );
-            if limit.is_some_and(|limit| started.elapsed() >= limit) {
+            if limit.is_some_and(|(started, limit)| started.elapsed() >= limit) {
                 break;
             }
         }

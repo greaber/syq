@@ -742,6 +742,24 @@ fn files_of_another_size_do_not_make_a_remembered_count_look_outdated() {
 }
 
 #[test]
+fn small_files_are_not_hopeless_because_large_ones_brought_more_bytes() {
+    let hint = history::Hint {
+        speed: Some(files_a_second(400., 2 << 20)),
+        ..taught(128)
+    };
+    let p = Policy::new(128, MIN, 256).remembering(&hint, 32);
+    for (files, hopeless) in [(101, false), (99, true)] {
+        let score = first_files::Delivered {
+            rate: files as f64 * (4096 + FILE_CREDIT) as f64,
+            seconds: 1.,
+            bytes: 4096 * files,
+            files,
+        };
+        assert_eq!(p.is_hopeless(&score), hopeless, "{files}");
+    }
+}
+
+#[test]
 fn a_score_comes_with_what_arrived_in_its_own_window() {
     struct Counters(Mutex<(u64, u64)>);
     impl Meter for Counters {
@@ -2201,6 +2219,7 @@ fn first_files_score_a_count_once_they_tell_enough() {
     let delivered = |files: u64| (1000 * (files + 10), files + 10);
     let rate = |files_per_second: f64| files_per_second * (1000.0 + credit);
     let mut first = FirstFiles::new(start, delivered(0));
+    let never = |_: &_| false;
     assert_eq!(first.work_left(), 0);
     // A larger start can be judged by a file for each worker. A single burst
     // is no score.
@@ -2208,10 +2227,12 @@ fn first_files_score_a_count_once_they_tell_enough() {
     assert!(first.before_start(after(0.05), delivered(3), 4).is_none());
     assert!(first.before_start(after(0.05), delivered(4), 4).is_some());
     // Two files for each worker, and at least 32.
-    assert!(first.score(after(0.04), delivered(999), 50, None).is_none());
-    assert!(first.score(after(0.5), delivered(31), 4, None).is_none());
-    assert!(first.score(after(0.5), delivered(99), 50, None).is_none());
-    let score = first.score(after(0.5), delivered(100), 50, None).unwrap();
+    assert!(first
+        .score(after(0.04), delivered(999), 50, never)
+        .is_none());
+    assert!(first.score(after(0.5), delivered(31), 4, never).is_none());
+    assert!(first.score(after(0.5), delivered(99), 50, never).is_none());
+    let score = first.score(after(0.5), delivered(100), 50, never).unwrap();
     assert!((score.rate - rate(200.0)).abs() < 1.0, "{score:?}");
     assert_eq!((score.bytes, score.files), (100_000, 100));
     // An average with a slower score before it counts for everything.
@@ -2226,7 +2247,7 @@ fn first_files_score_a_count_once_they_tell_enough() {
 
     // Each worker took a quarter of a second for a file. A trial that is
     // hopeless ends after three times as long, once it delivered something.
-    let hopeless = Some(rate(140.0));
+    let hopeless = |score: &first_files::Delivered| score.rate < rate(140.0);
     let trial = |first: &mut FirstFiles, at: f64, files: u64| {
         first.score(after(at), delivered(100 + files), 100, hopeless)
     };

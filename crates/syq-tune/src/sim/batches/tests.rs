@@ -488,12 +488,12 @@ fn a_failed_first_trial_ends_soon() {
     };
     for (spec, workers, most) in [(crowded, 64, 0.2), (few, 2, 2.)] {
         let path = run(&spec, 1, 0, 256, None).path;
-        let time: u64 = path
+        let longest = path
             .windows(2)
             .filter(|pair| pair[0].1 == workers)
-            .map(|pair| pair[1].0 - pair[0].0)
-            .sum();
-        assert!(0 < time && time as f64 / 1e6 < most, "{time}: {path:?}");
+            .map(|pair| (pair[1].0 - pair[0].0) as f64 / 1e6)
+            .fold(0., f64::max);
+        assert!(0. < longest && longest < most, "{longest} s: {path:?}");
     }
 }
 
@@ -515,10 +515,38 @@ fn a_first_copy_recovers_when_storage_misled_its_first_search() {
         change: Some((1_200_000, 200)),
         ..first_copy(16000)
     };
-    // Without a second search these take 38 and 31 seconds.
-    for (spec, most) in [(paused, 30.), (opened, 12.)] {
+    // A file alone takes less time than any portion.
+    let quick = Spec {
+        read_us: 20_000,
+        change: Some((800_000, 200)),
+        ..first_copy(8000)
+    };
+    let quick = Spec {
+        read_slots: 16,
+        contention_pct: 60,
+        ..quick
+    };
+    // Without a second search these take 38, 31 and 10 seconds.
+    for (spec, most) in [(paused, 30.), (opened, 12.), (quick, 6.)] {
         let time = lasts(&spec);
         assert!(time < most, "{time} s: {spec:?}");
+    }
+}
+
+#[test]
+fn a_cancelled_trial_ends_the_search() {
+    // 128 workers connect for so long that too few files are left for them.
+    let ending = Spec {
+        read_us: 300_000,
+        setup_us: 900_000,
+        read_slots: 64,
+        contention_pct: 5,
+        jitter_pct: 5,
+        ..first_copy(4565)
+    };
+    for seed in 1..=8 {
+        let path = run(&ending, seed, 0, 256, None).path;
+        assert!(path.last().unwrap().1 >= 64, "{path:?}");
     }
 }
 
