@@ -406,12 +406,13 @@ syq copies the object again, or reports an error with
 Within one service, syq lists both sides and leaves each object as it is that
 has the size and ETag of its source and was written after it. It asks about the
 others, such as large objects that the service gave another ETag when it copied
-them. A later change on either side shows in the next copy. Syq also asks about
-each object with `--copy-metadata`, `--where`, `--compare` with a digest,
-`--auth-from`, a mapping, or any `--if-exists` other than `update`. Without
-these options, syq may not notice if the destination has the same contents as
-another kind of object, written after the source, such as a file in place of a
-symlink, or if you may no longer read an object that has not changed.
+them. A later change on either side, or one that the listings don't show yet,
+shows in the next copy. Syq also asks about each object with `--copy-metadata`,
+`--where`, `--compare` with a digest, `--auth-from`, a mapping, or any
+`--if-exists` other than `update`. Without these options, syq may not notice if
+the destination has the same contents as another kind of object, written after
+the source, such as a file in place of a symlink, or if you may no longer read
+an object that has not changed.
 
 ### Large prefixes
 
