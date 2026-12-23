@@ -922,11 +922,12 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
         "--as",
         "out",
     ];
-    for limit in ["s3-requests=2", "s3-requests=4"] {
-        let limited = [&download[..], &["--resource-limits", limit]].concat();
+    for limit in [2, 4] {
+        let limits = format!("s3-requests={limit}");
+        let limited = [&download[..], &["--resource-limits", &limits]].concat();
         assert_eq!(asked(&store.cp(&limited), "GET"), 0);
         let most = store.state.most.swap(0, Ordering::Relaxed);
-        assert!(most.to_string() <= limit["s3-requests=".len()..].to_owned());
+        assert!(most <= limit, "{most} of {limit}");
     }
     store.cp(&download);
     let log = store.state.log.lock().unwrap().join("\n");
