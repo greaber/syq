@@ -693,6 +693,30 @@ fn a_small_first_copy_does_not_slow_down_the_next_update() {
 }
 
 #[test]
+fn a_first_copy_of_larger_files_does_not_slow_down_updates_of_small_ones() {
+    // Three workers fill the bandwidth, but only with these files.
+    let larger = Spec {
+        sizes: vec![32 << 10],
+        read_us: 5_000,
+        read_bps: 10 << 20,
+        ..first_copy(300)
+    };
+    let small = Spec {
+        sizes: vec![1 << 10],
+        new: false,
+        files: 4096,
+        ..larger.clone()
+    };
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("history.sqlite");
+    let first = run(&larger, 1, 0, 256, Some(&path));
+    assert!(first.path.last().unwrap().1 < 8, "{first:?}");
+    let alone = run(&small, 1, 0, 256, None);
+    let next = run(&small, 1, 0, 256, Some(&path));
+    assert_eq!(next.elapsed_us, alone.elapsed_us, "{next:?}");
+}
+
+#[test]
 fn first_files_teach_the_next_copy() {
     let tmp = crate::test_support::tempdir().unwrap();
     let path = tmp.path().join("history.sqlite");

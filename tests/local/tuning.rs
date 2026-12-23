@@ -3079,15 +3079,15 @@ fn copy_with_slow_reads(
 }
 
 /// Copy with a delay for every small file, as from distant storage. Returns
-/// the limit for a start, the start, what it was raised to, and whether the
-/// tuner judged a count by its first files.
+/// the limit for a start, the start, what it was raised to, and what the tuner
+/// first decided about a count by its first files.
 #[cfg(debug_assertions)]
 fn copy_with_delayed_reads(
     t: &Tmp,
     sources: &[&str],
     destination: &str,
     controls: &[&str],
-) -> (i64, i64, Option<i64>, bool) {
+) -> (i64, i64, Option<i64>, Option<String>) {
     // Two copies can have the same destination.
     let history = t.path(&format!("{}-to-{destination}.sqlite", sources.join("-")));
     assert!(!history.exists());
@@ -3106,25 +3106,30 @@ fn copy_with_delayed_reads(
     assert_output_ok(&output);
     assert_small_trees_copied(t, sources, destination);
     let db = rusqlite::Connection::open(history).unwrap();
-    let first = |what: &str, condition: &str| {
+    fn first<T: rusqlite::types::FromSql>(
+        db: &rusqlite::Connection,
+        what: &str,
+        condition: &str,
+    ) -> Option<T> {
         let query = format!(
             "SELECT json_extract(data,'$.data.{what}') FROM events
              WHERE json_extract(data,'$.kind')={condition} ORDER BY sequence LIMIT 1"
         );
         rusqlite::OptionalExtension::optional(db.query_row(&query, [], |row| row.get(0))).unwrap()
-    };
-    let judged: Option<i64> = first(
-        "requested",
-        "'decision' AND json_extract(data,'$.data.trigger')='first_files'",
-    );
+    }
     (
-        first("workers", "'starting_count'").unwrap(),
-        first("workers", "'workers_start'").unwrap(),
+        first(&db, "workers", "'starting_count'").unwrap(),
+        first(&db, "workers", "'workers_start'").unwrap(),
         first(
+            &db,
             "active",
             "'transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'",
         ),
-        judged.is_some(),
+        first(
+            &db,
+            "reason",
+            "'decision' AND json_extract(data,'$.data.trigger')='first_files'",
+        ),
     )
 }
 
@@ -3180,6 +3185,11 @@ fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
         // Fewer than 16 if much is copied already when planning ends.
         let most = limit.min(16);
         let more = raised.map_or(most == started, |count| started < count && count <= most);
+        // A start with at least twice as many is a trial.
+        let trial = raised.is_some_and(|count| count >= 2 * started);
+        let judged = judged
+            .as_deref()
+            .is_some_and(|reason| !trial || matches!(reason, "probe_accepted" | "probe_rejected"));
         assert!(
             more && judged,
             "{sources:?} into {destination} from {started} of {limit} to {raised:?}: {judged}"
@@ -3211,7 +3221,7 @@ fn slow_reads_leave_other_copies_as_they_were() {
         }
     }
     let (.., judged) = copy_with_delayed_reads(&t, &["many"], "delayed", &[]);
-    assert!(!judged, "an update took scores from its first files");
+    assert_eq!(judged, None, "an update took scores from its first files");
     let copy = copy_with_slow_reads(&t, &["many"], "copy", &[], None);
     assert_eq!(
         copy.raised,

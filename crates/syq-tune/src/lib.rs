@@ -1414,7 +1414,10 @@ impl Policy {
     /// Whether the active count stays with such a score.
     fn keeps(&self, score: f64) -> bool {
         let State::Explore {
-            base, direction, ..
+            from,
+            base,
+            direction,
+            ..
         } = self.state
         else {
             return true;
@@ -1423,6 +1426,10 @@ impl Policy {
             // Judge a gain against this probe's recent baseline. Older
             // high-water scores can describe conditions that no longer
             // apply, even when revisiting them refreshes their age.
+            // The last step up to the maximum can be too small to show a gain.
+            Direction::Up if self.first_files && self.n < STARTUP_STEP * from => {
+                score >= base * first_files::LOSS
+            }
             Direction::Up if self.first_files => score >= base * first_files::GAIN,
             Direction::Up => base < score * (1.0 - NEAR_BEST_TOLERANCE),
             Direction::Down => score * (1.0 - NEAR_BEST_TOLERANCE) > base,
@@ -2312,7 +2319,7 @@ pub fn run_with_interval<S: WorkSource>(
                 ..Policy::new(requested, policy.min, policy.max)
             };
             if let Some(first) = &mut first_files {
-                // Fewer than twice as many could not show a gain.
+                // Its first files say too little about less than a doubling.
                 let trial = restore_batch && requested >= 2 * active;
                 if let Some(score) = before_start.filter(|_| trial) {
                     first.rated(active, &score);

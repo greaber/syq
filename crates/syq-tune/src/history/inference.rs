@@ -381,7 +381,7 @@ pub(super) fn starting_count(
         let mut found: Option<Search> = None;
         let mut local = Vec::new();
         let today = day();
-        while let Some(row) = runs.next()? {
+        'runs: while let Some(row) = runs.next()? {
             if !row.get::<_, bool>(2)? {
                 continue;
             }
@@ -389,6 +389,7 @@ pub(super) fn starting_count(
             let when: i64 = row.get(1)?;
             let mut evidence = RunEvidence {
                 run,
+                usual: default_start,
                 ..RunEvidence::default()
             };
             let mut rows = measurements.query([run])?;
@@ -415,16 +416,19 @@ pub(super) fn starting_count(
                 if profile == crate::TransportProfile::Local {
                     local.push((run, evidence.clone()));
                 }
-                let search = evidence.search();
+                let searches = std::mem::take(&mut evidence.searches);
                 pooled.push_run(run, decay, evidence);
-                if let Some(search) = search {
+                for search in searches.into_iter().rev().filter(|search| search.counts) {
                     if !pooled.runs.is_empty() {
                         // Newer comparisons began where this search ended.
-                        break;
+                        break 'runs;
                     }
-                    found = Some(found.map_or(search, |newer| newer.merge(search)));
-                    if search.too_many.is_some() {
-                        break;
+                    if found.is_none_or(|found| found.workers < search.workers) {
+                        found = Some(search);
+                    }
+                    // Without a limit, it only says that so many workers pay.
+                    if search.limit {
+                        break 'runs;
                     }
                 }
                 if pooled.runs.len() == 32 {
@@ -433,22 +437,18 @@ pub(super) fn starting_count(
             }
         }
         let hint = pooled.solve(specific, default_start, profile);
-        if let Some(search) = found {
-            let workers = search.start(default_start);
-            let others = hint.as_ref().map_or(0, |hint| hint.workers);
-            // One that was cut short only says that so many pay.
-            if search.too_many.is_some() || workers > default_start.max(others) {
-                let place = (search.sequence, search.sequence);
-                return Ok(Some(Hint {
-                    run: search.run,
-                    workers,
-                    matched: if specific { "filesystems" } else { "route" }.into(),
-                    refine: false,
-                    speed: (workers > default_start)
-                        .then(|| speed_of(db, search.run, search.rate, place))
-                        .flatten(),
-                }));
-            }
+        let others = hint.as_ref().map_or(0, |hint| hint.workers);
+        if let Some(search) = found.filter(|search| search.workers > others) {
+            let place = (search.sequence, search.sequence);
+            return Ok(Some(Hint {
+                run: search.run,
+                workers: search.workers,
+                matched: if specific { "filesystems" } else { "route" }.into(),
+                refine: false,
+                speed: (search.workers > default_start)
+                    .then(|| speed_of(db, search.run, search.rate, place))
+                    .flatten(),
+            }));
         }
         if let Some(mut hint) = hint {
             // Only a count above the usual start can turn out too high. A run
@@ -535,12 +535,15 @@ impl Eligibility {
         if !self.consistent || self.incompatible || !self.has_comparison() {
             return false;
         }
-        let mut evidence = RunEvidence::default();
+        let mut evidence = RunEvidence {
+            usual: crate::start_local(),
+            ..RunEvidence::default()
+        };
         for observation in &self.tail {
             evidence.push(*observation);
         }
         evidence.finish_segment();
-        evidence.last.is_some() || !evidence.edges().is_empty()
+        evidence.searches.iter().any(|search| search.counts) || !evidence.edges().is_empty()
     }
 
     pub(super) fn has_comparison(&self) -> bool {
@@ -606,49 +609,30 @@ impl Observation {
     }
 }
 
-/// Where a search by first files ended (`first_files`). The best count is this
-/// one or more, but fewer than `too_many`.
+/// Where a search by first files ended (`first_files`).
 #[derive(Clone, Copy)]
 struct Search {
     workers: usize,
-    too_many: Option<usize>,
+    /// Whether it says anything about the next start: it got to the usual one,
+    /// or came down to this count because fewer were faster. Small copies
+    /// begin with few workers. That more did not pay then can be due to their
+    /// files, or to a pause, and does not make the usual start worse.
+    counts: bool,
+    /// Whether more workers did not pay. If not, it was cut short.
+    limit: bool,
     /// The score of this count, and its place in the history.
     rate: f64,
     run: i64,
     sequence: i64,
 }
 
-impl Search {
-    /// What it says together with an older one, which can be outdated. If it
-    /// was cut short, it only says that so many workers pay.
-    fn merge(self, older: Self) -> Self {
-        if self.too_many.is_some() {
-            self
-        } else if self.workers < older.workers {
-            older
-        } else {
-            let too_many = older.too_many.filter(|&n| n > self.workers);
-            Self { too_many, ..self }
-        }
-    }
-
-    /// The usual start if that can be the best count, too.
-    fn start(&self, usual: usize) -> usize {
-        if self.workers <= usual && self.too_many.is_none_or(|n| usual < n) {
-            usual
-        } else {
-            self.workers
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 struct RunEvidence {
-    /// Ordinary measurements since the last search.
+    /// The start without a history.
+    usual: usize,
+    searches: Vec<Search>,
+    /// Ordinary measurements since the last search that counts.
     segments: Vec<(usize, f64, f64)>,
-    /// The last search, and what the ones before it say.
-    last: Option<Search>,
-    before: Option<Search>,
     /// The place in the history of the next observation, and of the first and
     /// the last one of every segment.
     run: i64,
@@ -714,15 +698,9 @@ impl RunEvidence {
 
     fn push(&mut self, observation: Observation) {
         if let Some(stayed) = observation.stayed.filter(|_| observation.valid()) {
-            let begins = self.current.is_some();
-            // Storage can have changed since the ordinary measurements before.
-            *self = Self {
-                last: self.last,
-                before: self.before,
-                run: self.run,
-                sequence: self.sequence,
-                ..Self::default()
-            };
+            self.finish_segment();
+            let begins = self.current.take().is_some();
+            self.current_rate = None;
             self.first_files(observation, stayed, begins);
             return;
         }
@@ -762,32 +740,30 @@ impl RunEvidence {
     fn first_files(&mut self, score: Observation, stayed: bool, begins: bool) {
         let mut found = Search {
             workers: score.workers,
-            too_many: None,
+            counts: score.workers >= self.usual,
+            limit: false,
             rate: score.rate,
             run: self.run,
             sequence: self.sequence,
         };
-        match (self.last).filter(|last| !begins && last.workers != score.workers) {
+        let last = self.searches.last_mut();
+        match last.filter(|last| !begins && last.workers != score.workers) {
             Some(last) if stayed => {
-                found.too_many = (score.workers < last.workers).then_some(last.workers);
+                let down = score.workers < last.workers;
+                found.counts |= down;
+                found.limit = last.limit || down;
+                *last = found;
             }
-            Some(last) => {
-                found = last;
-                if score.workers > last.workers {
-                    found.too_many = Some(score.workers);
-                }
-            }
-            None if stayed => self.before = self.search(),
+            Some(last) => last.limit |= score.workers > last.workers,
+            None if stayed => self.searches.push(found),
             // Its start is not among the observations.
             None => return,
         }
-        self.last = Some(found);
-    }
-
-    /// What the searches of this run say.
-    fn search(&self) -> Option<Search> {
-        let last = self.last?;
-        Some(self.before.map_or(last, |before| last.merge(before)))
+        if self.searches.last().is_some_and(|search| search.counts) {
+            // Storage can have changed since.
+            self.segments.clear();
+            self.spans.clear();
+        }
     }
 
     /// The best segment at a count, unless this run alone would recommend fewer
@@ -1742,13 +1718,16 @@ mod tests {
         for (tried, expected) in [
             (&[32, 64, 128, -256][..], Some(128)),
             (&[32, 64, 128, 256], Some(256)),
-            (&[32, -64, 16, -8], Some(16)),
-            (&[4, -16, -8], Some(4)),
-            // The usual start may be the best count, too.
+            (&[5, 16, 32], Some(32)),
             (&[32, -64, -16], Some(32)),
-            (&[23, -46], Some(32)),
-            // It got less far than that, but was still going up.
+            // Fewer were faster.
+            (&[32, -64, 16, -8], Some(16)),
+            (&[23, -46, 11, -5], Some(11)),
+            // It began with fewer than usual, and did not get beyond that.
             (&[5, 16], None),
+            (&[4, -16, -8], None),
+            (&[4, -16, 8], None),
+            (&[23, -46], None),
         ] {
             assert_eq!(taught(&[search(tried)]), expected, "{tried:?}");
         }
@@ -1760,16 +1739,19 @@ mod tests {
         for (searches, expected) in [
             // Storage paused during the first one, or serves more now.
             (&[&[32, 64, -128][..], &[64, 128, 256]][..], Some(256)),
-            (&[&[4, -16, -8], &[4, 8, 16]], None),
+            (&[&[32, -64, 16, -8], &[16, 32]], Some(32)),
             // It serves less now.
             (&[all, &[32, -64, 16, -8]], Some(16)),
             (&[all, &[256, 128, -64]], Some(128)),
-            (&[all, &[32, -64], &[5, 16]], Some(32)),
-            // The second one was cut short, before it got as far or after.
+            // The last one was cut short, before it got as far or after.
             (&[all, &[32, 64]], Some(256)),
-            (&[all, &[5, 16]], Some(256)),
             (&[&[32, 64, -128], &[64]], Some(64)),
             (&[&[32, -64], &[32, 64, 128]], Some(128)),
+            (&[all, &[32, 64, -128], &[64, 128]], Some(128)),
+            // It says nothing about the usual start.
+            (&[all, &[4, -16, -8]], Some(256)),
+            (&[all, &[32, -64], &[5, 16]], Some(32)),
+            (&[&[32, -64, 16, 8, -4], &[8, -16, -4]], Some(8)),
         ] {
             // The same whether one copy did them all, or several.
             let copies: Vec<_> = searches.iter().map(|tried| search(tried)).collect();
@@ -1777,8 +1759,8 @@ mod tests {
             assert_eq!(taught(&[copies.concat()]), expected, "{searches:?}");
         }
         // The next one can begin at once.
-        let two = [&search(&[23, -46])[..2], &search(&[23])].concat();
-        assert_eq!(taught(&[two]), Some(32));
+        let two = [&search(&[32, -64, 16, -8])[..4], &search(&[16, -32])].concat();
+        assert_eq!(taught(&[two]), Some(16));
     }
 
     #[test]
@@ -1796,10 +1778,13 @@ mod tests {
         let less = [long(256, 100.), long(197, 101.)].concat();
         assert_eq!(taught(&[few.clone(), all, less]), Some(197));
         // Unless it was cut short, and they say more.
-        assert_eq!(taught(&[few.clone(), search(&[5, 16])]), Some(8));
-        assert_eq!(taught(&[few, search(&[32, 64])]), Some(64));
         let many = [long(64, 100.), long(128, 180.)].concat();
         assert_eq!(taught(&[many, search(&[32, 64])]), Some(128));
+        assert_eq!(taught(&[few.clone(), search(&[8, 16, 32])]), Some(32));
+        // Or unless it says nothing about the usual start.
+        let same = search(&[8, -16, -4]);
+        assert_eq!(taught(&[few.clone(), same.clone()]), Some(8));
+        assert_eq!(taught(&[[few, same].concat()]), Some(8));
     }
 
     #[test]

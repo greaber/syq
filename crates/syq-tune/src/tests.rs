@@ -2344,13 +2344,22 @@ fn a_restored_start_is_a_trial_against_the_count_before() {
 }
 
 #[test]
-fn first_files_judge_large_steps_only() {
+fn first_files_judge_large_steps() {
     // The history was not sure, so ordinary steps would be small.
     let mut policy = Policy::refine(24, 1, 256);
     policy.score_first_files();
     for (score, workers) in [(100.0, 48), (110.0, 24)] {
         measure(&mut policy, score);
         assert_eq!(policy.active(), workers);
+    }
+    // The step to the maximum can be too small to show a gain.
+    for (score, workers) in [(105.0, 256), (60.0, 219)] {
+        let mut policy = Policy::new(219, 1, 256);
+        policy.score_first_files();
+        measure(&mut policy, 100.0);
+        assert_eq!(policy.active(), 256);
+        measure(&mut policy, score);
+        assert_eq!(policy.settled(), workers);
     }
 }
 
