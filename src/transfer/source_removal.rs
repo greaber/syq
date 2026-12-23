@@ -21,7 +21,7 @@
 use super::Opts;
 use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
-use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
+use crate::proto::{Entry, Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
@@ -92,6 +92,16 @@ impl SourceRemovals {
 }
 
 impl Opts {
+    /// Whether what a copy found at the destination of `source` is `source`
+    /// itself. A copy must not write that on one machine. A move would go on to
+    /// remove it, so it also has to notice another view of the same storage.
+    pub(super) fn is_itself(&self, source: &Entry, destination: &Entry) -> bool {
+        if self.moving {
+            return same_file(self.same_host, source, destination);
+        }
+        self.same_host && (destination.dev, destination.ino) == (source.dev, source.ino)
+    }
+
     /// `settled_source_file` for a queued file job, whose source paths are
     /// built only when the copy's source files are to be removed.
     pub(crate) fn settled_source_job(
@@ -273,13 +283,14 @@ fn remove_from(
 }
 
 /// Whether `destination`, as the destination's scan found it, is the
-/// source file itself. On one machine the device and inode say so. Through
-/// another view of the same storage, such as `localhost:`, an NFS or Lustre
-/// mount, or a second mount of one share on this machine, the device
-/// differs, but the inode, size and change time (or, where a scan reports
-/// no change time, modification time) match only for the same file.
+/// source file itself, or the source directory or symlink. On one machine the
+/// device and inode say so. Through another view of the same storage, such as
+/// `localhost:`, an NFS or Lustre mount, or a second mount of one share on this
+/// machine, the device differs, but the inode, size and change time (or, where
+/// a scan reports no change time, modification time) match only for the same
+/// file.
 fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl ScannedFile) -> bool {
-    if destination.kind() != Kind::File {
+    if destination.kind() != source.kind() {
         return false;
     }
     let (dev, ino, ctime, ctime_nsec) = source.identity();

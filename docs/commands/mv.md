@@ -65,6 +65,13 @@ It can still [install syq on a server](../install.md#automatic-installation-on-s
 Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
 or removal it is running too; an interrupted copy removes nothing.
 
+A source can't be its own destination: then syq leaves every source where it
+was, and the command fails. It notices that behind a server too, if that is this
+machine or shares its storage, such as home directories on NFS. Both ends have
+to show the same inode numbers for that. Many SMB, SSHFS, and other FUSE mounts
+show others. Don't move files onto their own storage through one of those: syq
+finds each of them at the destination already and removes the only copy.
+
 The copy keeps what `syq cp` keeps: contents, modification times, and the
 permission bits of new files. Unlike a rename, it leaves out owners, extended
 attributes, ACLs, and hard links between the moved files unless you ask for

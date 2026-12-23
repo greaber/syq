@@ -2115,6 +2115,80 @@ fn mv_moves_between_names_that_differ_in_case_where_case_counts() {
     assert!(!t.path("d/Sub").exists());
 }
 
+/// A server can be this very machine, or share its storage. A source can then be
+/// what the move finds at its destination: not a finished copy, but the only one.
+#[test]
+fn mv_keeps_what_a_server_shows_as_its_own_destination() {
+    use std::os::unix::fs::symlink;
+    type Make = fn(&Path);
+    let file: Make = |path| write(path, b"file");
+    let update = "--if-exists=update";
+    let cases = [
+        ("tree/file", file, update),
+        ("tree/file", file, "--in-place=update"),
+        ("tree/file", file, "--hash-or-copy"),
+        ("tree/sub/file", file, "--if-exists=error-if-different"),
+        (
+            "tree/link",
+            |path| symlink("nowhere", path).unwrap(),
+            update,
+        ),
+        ("tree/pipe", mkfifo, update),
+        ("tree/empty", |path| fs::create_dir(path).unwrap(), update),
+    ];
+    for from_server in [false, true] {
+        for (name, make, option) in cases {
+            let t = Tmp::new();
+            fs::create_dir(t.path("tree")).unwrap();
+            make(&t.path(name));
+            let (tree, here) = (t.s("tree"), t.s(""));
+            let ends = if from_server {
+                ["--from", "fake", "--src-dir", &tree, "--into", &here]
+            } else {
+                ["--src-dir", "tree", "--to", "fake", "--into", &here]
+            };
+            let args = [&["mv", "--copy-metadata=specials", option], &ends[..]].concat();
+            let output = remote_verb(&t, &args).run().unwrap();
+            let said = format!("{args:?}: {}", stderr_of(&output));
+            assert_eq!(output.status.code(), Some(1), "{said}");
+            assert!(
+                said.contains("source and destination are the same"),
+                "{said}"
+            );
+            assert!(said.contains("so no source was removed"), "{said}");
+            assert!(fs::symlink_metadata(t.path(name)).is_ok(), "{said}");
+        }
+    }
+    // The same for one that is named, and for the contents of a directory.
+    let t = Tmp::new();
+    write(&t.path("tree/file"), b"file");
+    symlink("nowhere", t.path("tree/link")).unwrap();
+    mkfifo(&t.path("tree/pipe"));
+    let tree = t.s("tree");
+    for source in [
+        "--src-non-dir=tree/file",
+        "--src-non-dir=tree/link",
+        "--src-non-dir=tree/pipe",
+        "--srcs-in=tree",
+    ] {
+        let args = [
+            "mv",
+            "--copy-metadata=specials",
+            source,
+            "--to",
+            "fake",
+            "--into",
+            &tree,
+        ];
+        let output = remote_verb(&t, &args).run().unwrap();
+        let said = format!("{source}: {}", stderr_of(&output));
+        assert_eq!(output.status.code(), Some(1), "{said}");
+        assert!(said.contains("so no source was removed"), "{said}");
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 3, "{said}");
+    }
+    assert_eq!(read(&t.path("tree/file")), b"file");
+}
+
 /// A source whose path goes through a symlink that is itself renamed is not
 /// left behind.
 #[test]

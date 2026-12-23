@@ -3335,6 +3335,17 @@ impl Planner<'_> {
         Ok(())
     }
 
+    /// Leave out a source that was found at its own destination. A move that
+    /// leaves anything out removes nothing.
+    fn skip_itself(&self, rel: &str, what: &str) {
+        if !self.opts.quiet {
+            self.progress.eprintln(&format!(
+                "skipping {rel}: source and destination are the same {what}"
+            ));
+        }
+        self.progress.files_excluded.fetch_add(1, Relaxed);
+    }
+
     /// Decide what a mapped regular file needs: a skip, a metadata fix, a
     /// dry-run trace or a transfer.
     fn plan_file(
@@ -3356,25 +3367,18 @@ impl Planner<'_> {
         } = leaf;
         // Never copy a file onto itself (same path, hardlink, or a
         // symlinked alias) — with --inplace that would truncate the
-        // source. Only possible when both ends are the same machine.
+        // source. Only possible when both ends are the same machine, or
+        // share their storage, which only matters to a move.
         // This is also what settles a contested claim: two sources
         // may map onto one destination file only if one of them
         // *is* that file (so nothing is actually written twice).
-        let same_file = opts.same_host
-            && dst_entry
-                .as_ref()
-                .is_some_and(|d| d.dev == e.dev && d.ino == e.ino);
+        let same_file = dst_entry.as_ref().is_some_and(|d| opts.is_itself(&e, d));
         if same_file && opts.if_exists == Some(crate::cli::IfExists::Error) {
             self.existing_conflict(&dst_path, &dst_rel, "destination already exists");
             return;
         }
         if same_file {
-            if !opts.quiet {
-                self.progress.eprintln(&format!(
-                    "skipping {rel}: source and destination are the same file"
-                ));
-            }
-            self.progress.files_excluded.fetch_add(1, Relaxed);
+            self.skip_itself(&rel, "file");
             // --remove-source-files keeps the file and reports it, as it
             // does a file reached through another machine.
             opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
@@ -3835,6 +3839,11 @@ impl Planner<'_> {
         } else {
             ("create_special", "special")
         };
+        let itself = |there: &Entry| opts.moving && opts.is_itself(&e, there);
+        if dst_entry.as_ref().is_some_and(itself) {
+            self.skip_itself(&rel, if symlink { "symlink" } else { "special file" });
+            return;
+        }
         if self.skip_existing(&dst_entry) {
             if dst_entry.is_some() {
                 self.note_kept(&dst_path, "destination exists");
@@ -4040,6 +4049,10 @@ impl Planner<'_> {
                 self.fail_directory_type_change(&p, &dst_rel, Kind::Dir);
                 self.blocked_directory_paths.insert(p);
                 continue;
+            }
+            let itself = |there: &Entry| opts.moving && opts.is_itself(&e, there);
+            if st.as_ref().is_some_and(itself) {
+                self.skip_itself(&opts.display_target(&p), "directory");
             }
             // Removing a child changes its parent's mtime. Use the pre-prune
             // time for both --copy-if and metadata repair on that same directory.
