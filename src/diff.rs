@@ -57,15 +57,18 @@ mod bytes {
     }
 }
 
+mod batches;
 mod endpoint;
 mod filesystem;
 mod manifest;
 mod reading;
 use crate::hashing::HashAlgorithm;
 use anyhow::{ensure, Context};
-pub(crate) use endpoint::{read, row_size, Row, Tree};
+pub(crate) use endpoint::{read, row_size, OnRequest, Reply, Row, Tree, Wanted, Wants};
+#[cfg(test)]
+pub(crate) use endpoint::{LOCAL_WINDOW, UNASKED};
 pub(crate) use merge::Mode;
-use reading::{Entries, Reading, Source};
+use reading::{Asker, Digests, Entries, Reading, Source};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
@@ -102,41 +105,87 @@ pub(crate) struct Comparison {
 /// they were all, which no scan that just ends does.
 pub(crate) type Rows = tokio::sync::mpsc::Sender<Result<Option<Vec<Entry>>>>;
 
+/// Which files a scan of a filesystem hashes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hashes {
+    None,
+    All,
+    /// Those that the merge finds to matter.
+    OnRequest(OnRequest),
+}
+
 impl Operand {
+    /// Whether comparing this tree takes no other machine.
+    fn is_local(&self) -> bool {
+        self.args.storage.options.is_none() && !self.args.native.locations[0].is_remote()
+    }
+
+    /// Start to read the tree. All files of a filesystem are hashed, or, if
+    /// `unasked` is given, those that the reader needs and so much ahead.
     fn read<'scope>(
         &'scope self,
         scope: &'scope std::thread::Scope<'scope, '_>,
         mode: Mode,
         algorithm: HashAlgorithm,
         rehash: bool,
+        unasked: Option<u64>,
         manifest_parent: Option<(u64, u64)>,
     ) -> Result<Reading<'scope>> {
-        let (send, receive) = tokio::sync::mpsc::channel(4);
-        let (questions, asked) = crate::s3::compare::questions();
         let (wanted, unwanted) = tokio::sync::oneshot::channel();
         let s3 = self.args.storage.options.is_some();
+        let window = if self.is_local() {
+            endpoint::LOCAL_WINDOW
+        } else {
+            endpoint::REMOTE_WINDOW
+        };
+        let hashes = match unasked {
+            _ if s3 || mode != Mode::Content => Hashes::None,
+            None => Hashes::All,
+            Some(unasked) => Hashes::OnRequest(OnRequest { window, unasked }),
+        };
+        // Digests come behind rows on one connection, so nothing may keep it
+        // from being read. The scan itself then bounds the rows.
+        let on_request = matches!(hashes, Hashes::OnRequest(_));
+        // Each batch has a row, and then there is the end.
+        let room = if on_request {
+            endpoint::window_rows(window) + 1
+        } else {
+            4
+        };
+        let (send, receive) = tokio::sync::mpsc::channel(room);
+        let (questions, asked) = crate::s3::compare::questions();
+        let (want, requests) = std::sync::mpsc::channel();
+        let (hashed, digests) = std::sync::mpsc::channel();
         let task = std::thread::Builder::new()
             .name("syq-compare-scan".into())
             .spawn_scoped(scope, move || {
-                let batch = |rows| {
-                    let sent = send.blocking_send(Ok(rows));
-                    sent.map_err(|_| anyhow::anyhow!("comparison ended"))
-                };
                 let scanned = if s3 {
                     crate::s3::compare::scan(self, mode, algorithm, rehash, &send, asked, unwanted)
                 } else {
-                    filesystem::scan(self, mode, algorithm, manifest_parent, |rows| {
-                        batch(Some(rows))
-                    })
-                    .and_then(|()| batch(None))
+                    let wants = filesystem::Requests {
+                        hashes,
+                        wanted: requests,
+                        hashed: &hashed,
+                    };
+                    filesystem::scan(self, algorithm, wants, manifest_parent, &send)
                 };
                 if let Err(error) = scanned {
+                    // Whoever waits for either has to hear of it.
+                    let _ = hashed.send(Err(anyhow::anyhow!("{error:#}")));
                     let _ = send.blocking_send(Err(error));
                 }
             })?;
+        let asker = if s3 {
+            Asker::Objects(questions)
+        } else if on_request {
+            Asker::Files(reading::Requests::new(want, window))
+        } else {
+            Asker::Known
+        };
         Ok(Reading {
             entries: Entries::new(Source::Scan(receive, Some(task))),
-            questions: s3.then_some(questions),
+            asker,
+            digests: on_request.then(|| Digests::new(digests, algorithm)),
             wanted: Some(wanted),
         })
     }
@@ -175,12 +224,17 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
     std::thread::scope(|scope| {
         if let Operation::Write(path) = &operation {
             manifest::write(path, &left, algorithm, |parent| {
-                let tree = left.read(scope, mode, algorithm, rehash, parent)?;
+                let tree = left.read(scope, mode, algorithm, rehash, None, parent)?;
                 merge::with_digests(scope, tree)
             })?;
             return Ok(0);
         }
-        let a = left.read(scope, mode, algorithm, rehash, None)?;
+        // What is hashed unasked saves a round trip or the time to connect. There
+        // is neither to save within this process.
+        let other = operation.other_tree();
+        let local = left.is_local() && other.is_none_or(|other| other.is_local());
+        let unasked = Some(if local { 0 } else { endpoint::UNASKED });
+        let a = left.read(scope, mode, algorithm, rehash, unasked, None)?;
         let mut out = BufWriter::new(crate::output::command_stdout());
         let check = manifest.is_some();
         let emit = |change: merge::Change, path: &[u8]| -> Result<()> {
@@ -206,12 +260,14 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
             Ok(())
         };
         let count = if let Operation::Pair(other) = &operation {
-            let b = other.read(scope, mode, algorithm, rehash, None)?;
+            let b = other.read(scope, mode, algorithm, rehash, unasked, None)?;
             merge::compare(a, b, mode, emit)?
         } else {
+            let recorded = manifest.context("missing manifest")?;
             let recorded = Reading {
-                entries: Entries::new(Source::Manifest(manifest.context("missing manifest")?)),
-                questions: None,
+                entries: Entries::new(Source::Manifest(recorded)),
+                asker: Asker::Known,
+                digests: None,
                 wanted: None,
             };
             merge::compare(recorded, a, mode, emit)?

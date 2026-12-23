@@ -35,10 +35,20 @@ Choose the comparison with `--compare`.
 | `blake3` or `hash`, `sha256` | Sizes and content digests match. Each filesystem hashes on its own host. S3 can supply a stored syq digest or an AWS full-object SHA-256. |
 | `blake3,rehash` or `hash,rehash`, `sha256,rehash` | Sizes and content digests match after reading current object bytes, even if an object has a stored digest. |
 
-With a digest, syq reads an S3 object's contents only if the other side has a
-file or symlink of the same size. Without `rehash`, it does not download an
-object of more than 1 MiB that has a stored digest to use. It makes as many
-requests at once as a copy would.
+To compare digests, syq reads the files that both sides have in the same size.
+The contents of other files can't change the result. If a server or bucket is
+involved, syq starts to read local and server files before it knows which ones
+those are, and may read up to 256 MiB of others on each side. It never does that
+in a bucket.
+
+A file whose contents can't be read is an error only if the other side has one of
+the same size. An S3 object counts as a file here, even if it holds a symlink.
+The size of a symlink is the byte length of its target.
+
+In a bucket, syq also looks up the metadata of every object that is a file or
+symlink on the other side, whatever its size. If that fails, it is an error.
+Syq downloads objects of more than 1 MiB only if they have no stored digest to
+use, or if you add `rehash`.
 
 Between two buckets, the default comparison needs only their listings. It
 can report identical contents as modified, since their ETags can differ, and
