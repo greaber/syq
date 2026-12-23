@@ -5,7 +5,7 @@ use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -291,8 +291,7 @@ pub struct FileJobData {
     /// whole instead of comparing it again.
     pub compared: bool,
     /// Compare this file individually to resume an earlier partial or to
-    /// write an in-place edit too large for the grouped reply. Also used to
-    /// continue a snapshot miss without selecting another donor on retry.
+    /// write an in-place edit too large for the grouped reply.
     pub compare_per_file: bool,
     /// The existing destination must be replaced even if its contents
     /// match: the receiver will not change its metadata in place
@@ -461,6 +460,25 @@ pub struct Jobs {
     /// One bit for each job whose first preparation found partials earlier
     /// copies left for it (`found_earlier_partials`).
     earlier_partials: Vec<u64>,
+    /// One bit for each job that has no snapshot file to link
+    /// (`looked_up_snapshot`).
+    snapshots_looked_up: Vec<u64>,
+}
+
+/// Set the bit for job `idx`, and return whether it was clear.
+fn mark(bits: &mut Vec<u64>, idx: usize) -> bool {
+    let (word, bit) = (idx / 64, 1u64 << (idx % 64));
+    if word >= bits.len() {
+        bits.resize(word + 1, 0);
+    }
+    let clear = bits[word] & bit == 0;
+    bits[word] |= bit;
+    clear
+}
+
+fn is_marked(bits: &[u64], idx: usize) -> bool {
+    bits.get(idx / 64)
+        .is_some_and(|word| word & (1u64 << (idx % 64)) != 0)
 }
 
 /// The device and inode of a destination file other names may share.
@@ -554,31 +572,31 @@ impl Jobs {
     /// a dropped connection or a source change can find the partial file an
     /// earlier one made.
     pub fn first_preparation(&mut self, idx: usize) -> bool {
-        let (word, bit) = (idx / 64, 1u64 << (idx % 64));
-        if word >= self.prepared.len() {
-            self.prepared.resize(word + 1, 0);
-        }
-        let first = self.prepared[word] & bit == 0;
-        self.prepared[word] |= bit;
-        first
+        mark(&mut self.prepared, idx)
     }
 
     /// Record that job `idx`'s first preparation found partials earlier
     /// copies left for it.
     pub fn found_earlier_partials(&mut self, idx: usize) {
-        let (word, bit) = (idx / 64, 1u64 << (idx % 64));
-        if word >= self.earlier_partials.len() {
-            self.earlier_partials.resize(word + 1, 0);
-        }
-        self.earlier_partials[word] |= bit;
+        mark(&mut self.earlier_partials, idx);
     }
 
     /// Whether job `idx`'s first preparation found partials earlier copies
     /// left for it.
     pub fn has_earlier_partials(&self, idx: usize) -> bool {
-        self.earlier_partials
-            .get(idx / 64)
-            .is_some_and(|word| word & (1u64 << (idx % 64)) != 0)
+        is_marked(&self.earlier_partials, idx)
+    }
+
+    /// Record that job `idx` has no snapshot file to link: none matched, or
+    /// the one chosen could not be linked. The file is then copied, also
+    /// after a lost connection. Only a source that changes meanwhile is
+    /// looked up again.
+    pub fn looked_up_snapshot(&mut self, idx: usize) {
+        mark(&mut self.snapshots_looked_up, idx);
+    }
+
+    pub fn has_looked_up_snapshot(&self, idx: usize) -> bool {
+        is_marked(&self.snapshots_looked_up, idx)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1052,6 +1070,8 @@ struct Inner {
     file_work_anticipated: bool,
     early_connection: EarlyConnection,
     scan_done: bool,
+    /// The tuner has not looked since `Sched::slow_since` was set.
+    unseen_slow_reads: bool,
     /// Source-wide preflights passed; more validated jobs may still arrive.
     work_released: bool,
     /// Files were queued a few at a time as their directories were created:
@@ -1143,6 +1163,13 @@ pub struct Sched {
     batch_start: AtomicUsize,
     batch_readers: AtomicUsize,
     slow_batch_reads: OnceLock<Instant>,
+    /// Slow reads of small files stop early and hand back the rest.
+    read_in_portions: AtomicBool,
+    /// When the first slow read of small files began, with the bytes and
+    /// files delivered by then, and how many milliseconds later the latest
+    /// one ended.
+    slow_since: OnceLock<(Instant, (u64, u64))>,
+    slow_for: AtomicU64,
     uploading: AtomicUsize,
     /// The one file sharing an upload across the planner's channel and
     /// workers. Keep its identity even after the initial ranges are claimed.
@@ -1157,6 +1184,14 @@ pub struct Sched {
     receiver_holds: Mutex<HashSet<usize>>,
     worker_setups: Arc<crate::conn::WorkerSetups>,
 }
+
+/// A read of small files that takes this long stops at the end of a file.
+/// Files that are read from slow storage are then delivered a few at a time,
+/// and none waits long for a worker that has others to read first.
+const READ_PORTION: Duration = Duration::from_millis(25);
+/// Reads are slow if they get through no more files than this in that time.
+/// Faster ones leave too little to gain from more workers.
+const SLOW_PORTION_FILES: usize = 8;
 
 /// A worker currently sending file data to this copy's receiver.
 pub(crate) struct Upload(Arc<Sched>);
@@ -1356,6 +1391,7 @@ impl Sched {
                 file_work_anticipated: false,
                 early_connection: EarlyConnection::Open,
                 scan_done: false,
+                unseen_slow_reads: false,
                 work_released: false,
                 trickle_batch: None,
                 bursts: 0,
@@ -1374,6 +1410,9 @@ impl Sched {
             batch_start: AtomicUsize::new(0),
             batch_readers: AtomicUsize::new(0),
             slow_batch_reads: OnceLock::new(),
+            read_in_portions: AtomicBool::new(false),
+            slow_since: OnceLock::new(),
+            slow_for: AtomicU64::new(0),
             uploading: AtomicUsize::new(0),
             shared_upload: OnceLock::new(),
             initial_range_workers: AtomicUsize::new(0),
@@ -1621,7 +1660,9 @@ impl Sched {
 
     pub fn take_batch_start(&self, active: usize) -> usize {
         let target = self.batch_start.load(Relaxed);
-        if target == 0 {
+        let portions = self.read_in_portions.load(Relaxed);
+        // The first slow read of new files shows what to compare with.
+        if target == 0 || portions && self.slow_since.get().is_none() {
             return 0;
         }
         let work = self.tuning_work(target, 0, 0);
@@ -1629,7 +1670,7 @@ impl Sched {
             return 0;
         }
         let target = self.batch_start.swap(0, Relaxed);
-        if target == 0 || self.batch_readers.load(Relaxed) <= active / 2 {
+        if target == 0 || !portions && self.batch_readers.load(Relaxed) <= active / 2 {
             return 0;
         }
         self.slow_batch_reads.get_or_init(Instant::now);
@@ -1637,6 +1678,64 @@ impl Sched {
             return 0;
         }
         target.min((work.queued_files + work.unread_batch_files) / 8)
+    }
+
+    /// Whether a slow read of small files stops after a while and hands back
+    /// what it has not read, for any worker to take.
+    pub fn read_in_portions(&self, on: bool) {
+        self.read_in_portions.store(on, Relaxed);
+    }
+
+    /// How long a read of small files goes on to the next file.
+    pub fn read_portion(&self) -> Option<Duration> {
+        self.read_in_portions.load(Relaxed).then_some(READ_PORTION)
+    }
+
+    /// A read took at least a portion of time for so many small files. So
+    /// many bytes and files had been delivered when it began. The first slow
+    /// read wakes the tuner.
+    pub fn note_slow_read(&self, began: Instant, delivered: (u64, u64), files: usize) {
+        if files > SLOW_PORTION_FILES {
+            return;
+        }
+        let first = self.slow_since.set((began, delivered)).is_ok();
+        let since = self.slow_since.get().expect("set above").0;
+        self.slow_for
+            .fetch_max(since.elapsed().as_millis() as u64, Relaxed);
+        if first {
+            self.inner.lock().unwrap().unseen_slow_reads = true;
+            self.tune_cv.notify_one();
+        }
+    }
+
+    /// Take back the files of a claimed group that a limited read did not get
+    /// to. Their owner reads on from there, unless another worker takes them.
+    pub fn return_unread(&self, handle: &FastBatchHandle, unread: std::ops::Range<usize>) {
+        let mut g = self.inner.lock().unwrap();
+        let mut batch = handle.lock().unwrap();
+        let bytes = batch.files[unread.clone()].iter().map(|file| file.0).sum();
+        batch.groups.push_front(FastGroup {
+            files: unread,
+            bytes,
+        });
+        drop(batch);
+        if !g.fast_groups.iter().any(|h| Arc::ptr_eq(h, handle)) {
+            g.fast_groups.push(handle.clone());
+        }
+        self.wake_takers(g, 1);
+    }
+
+    /// Slow reads of small files, once the plan is complete.
+    pub fn slow_reads(&self) -> Option<syq_tune::SlowReads> {
+        let &(since, delivered) = self.slow_since.get()?;
+        let until = since + Duration::from_millis(self.slow_for.load(Relaxed));
+        (self.read_in_portions.load(Relaxed) && self.inner.lock().unwrap().scan_done).then_some(
+            syq_tune::SlowReads {
+                since,
+                delivered,
+                until,
+            },
+        )
     }
 
     pub fn slow_batch_reads(&self) -> bool {
@@ -1687,15 +1786,22 @@ impl Sched {
     }
 
     pub fn wait_for_tuning(&self, timeout: Duration) {
-        let guard = self.inner.lock().unwrap();
-        if self.tune_request.load(Relaxed) == 0 && !guard.abort && !guard.finished() {
-            drop(
-                self.tune_cv
-                    .wait_timeout_while(guard, timeout, |inner| {
-                        self.tune_request.load(Relaxed) == 0 && !inner.abort && !inner.finished()
-                    })
-                    .unwrap(),
-            );
+        let mut guard = self.inner.lock().unwrap();
+        let due = |inner: &Inner| {
+            self.tune_request.load(Relaxed) != 0
+                || inner.abort
+                || inner.finished()
+                || inner.scan_done && inner.unseen_slow_reads
+        };
+        if !due(&guard) {
+            guard = self
+                .tune_cv
+                .wait_timeout_while(guard, timeout, |inner| !due(inner))
+                .unwrap()
+                .0;
+        }
+        if guard.scan_done {
+            guard.unseen_slow_reads = false;
         }
     }
 
@@ -2128,6 +2234,18 @@ impl Sched {
             return Some(first);
         }
         None
+    }
+
+    /// End the claim on `done` files of a fast batch, which are finished,
+    /// failed or queued again, before the batch itself. It `ends` too when
+    /// it has no other files.
+    pub fn leave_fast_batch(&self, done: usize, ends: bool) {
+        let mut g = self.inner.lock().unwrap();
+        debug_assert!(g.probing >= done && g.fast_probing >= done && g.fast_batches > 0);
+        g.probing -= done;
+        g.fast_probing -= done;
+        g.fast_batches -= usize::from(ends);
+        self.wake_takers(g, 0);
     }
 
     /// Finish all scheduler bookkeeping for one fast batch at once.

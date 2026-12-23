@@ -13,8 +13,6 @@
 //! are shared.
 
 use super::*;
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -224,7 +222,17 @@ fn now() -> Duration {
 /// should not outlast its command.
 pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    if !can_outlast_command(rsh, config, |name| std::env::var_os(name)) {
+    let mut variables = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        match name.into_string() {
+            Ok(name) if name == "PATH" || is_for_ssh(&name) => {
+                variables.push((name, value.into_string().ok()?));
+            }
+            _ => {}
+        }
+    }
+    variables.sort();
+    if !can_outlast_command(rsh, config, &variables) {
         return None;
     }
     let mut hasher = Sha256::new();
@@ -240,18 +248,7 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
     for line in config.lines().filter(|line| !line.starts_with("control")) {
         add(line.as_bytes());
     }
-    // Whatever ssh takes from its environment: the agent, who the user is for
-    // Kerberos, the display that a login forwards, libraries and helpers.
-    let mut variables: Vec<_> = std::env::vars_os()
-        .filter(|(name, _)| {
-            let name = name.as_bytes();
-            name.starts_with(b"SSH_")
-                || name.starts_with(b"KRB5")
-                || matches!(name, b"DISPLAY" | b"XAUTHORITY")
-        })
-        .collect();
-    variables.sort();
-    for (name, value) in variables {
+    for (name, value) in &variables {
         add(name.as_bytes());
         add(value.as_bytes());
     }
@@ -309,19 +306,49 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
     )
 }
 
+/// Whether ssh takes something about a login from this variable: the agent, who
+/// the user is for Kerberos, the display that it forwards, libraries, helpers,
+/// or the language, which can be part of an agent's path.
+fn is_for_ssh(name: &str) -> bool {
+    ["SSH_", "KRB5", "GSS"]
+        .iter()
+        .any(|kind| name.starts_with(kind))
+        || matches!(name, "DISPLAY" | "XAUTHORITY" | "LC_ALL")
+}
+
+/// Whether what such a variable names is the same in any directory.
+fn is_the_same_anywhere(name: &str, value: &str) -> bool {
+    match name {
+        "PATH" => std::env::split_paths(value).all(|path| path.is_absolute()),
+        "SSH_AUTH_SOCK" | "SSH_SK_HELPER" | "SSH_PKCS11_HELPER" | "XAUTHORITY" => {
+            value.is_empty() || value.starts_with('/')
+        }
+        // Without a `/` it is looked for in `PATH` or where libraries are.
+        "SSH_ASKPASS" | SECURITY_KEYS => value.starts_with('/') || !value.contains('/'),
+        // Files of several kinds, some of them in lists.
+        name if name.starts_with("KRB5") || name.starts_with("GSS") => {
+            let no_file = ["KEYRING:", "KCM:", "API:", "MEMORY:"];
+            let files = ["FILE:", "WRFILE:", "DIR:"]
+                .iter()
+                .find_map(|kind| value.strip_prefix(kind))
+                .unwrap_or(value);
+            no_file.iter().any(|kind| value.starts_with(kind))
+                || files
+                    .split(':')
+                    .all(|file| file.is_empty() || file.starts_with('/'))
+        }
+        _ => true,
+    }
+}
+
 /// The variable that names a library for security keys.
 const SECURITY_KEYS: &str = "SSH_SK_PROVIDER";
 
 /// Whether a login can outlast its command. It would keep port forwards and a
 /// log open as well. It has to run in `/`, or it would keep the user's current
 /// directory in use, so that its disk could not be unmounted. So ssh has to do
-/// the same in any directory, and whatever variables other than those in `key`
-/// are set.
-fn can_outlast_command(
-    rsh: &[String],
-    config: &str,
-    variable: impl Fn(&str) -> Option<OsString>,
-) -> bool {
+/// the same in any directory. `variables` are those of `is_for_ssh`, and `PATH`.
+fn can_outlast_command(rsh: &[String], config: &str, variables: &[(String, String)]) -> bool {
     let Some((program, options)) = rsh.split_first() else {
         return false;
     };
@@ -353,44 +380,13 @@ fn can_outlast_command(
         }
         _ => false,
     };
-    let program_is_absolute = if program.contains('/') {
-        program.starts_with('/')
-    } else {
-        variable("PATH")
-            .is_some_and(|path| std::env::split_paths(&path).all(|path| path.is_absolute()))
-    };
-    let variable_is_absolute = |name: &str| {
-        variable(name).is_none_or(|value| {
-            let value = value.to_string_lossy();
-            let file = match name {
-                // Other kinds of credential caches are not files.
-                "KRB5CCNAME" => ["FILE:", "DIR:"]
-                    .iter()
-                    .find_map(|kind| value.strip_prefix(kind))
-                    .or((!value.contains(':')).then_some(&*value)),
-                "KRB5_CONFIG" => value.split(':').find(|file| !file.starts_with('/')),
-                // Without a `/` it is not looked for in this directory.
-                "SSH_ASKPASS" | SECURITY_KEYS => value.contains('/').then_some(&*value),
-                _ => Some(&*value),
-            };
-            file.is_none_or(|file| file.is_empty() || file.starts_with('/'))
-        })
-    };
-    program_is_absolute
+    (program.starts_with('/') || !program.contains('/'))
         // This refuses relative paths when it is given no directory.
         && persistent_ssh_options(options, None).is_some()
-        && [
-            "SSH_AUTH_SOCK",
-            "SSH_ASKPASS",
-            "SSH_SK_HELPER",
-            "SSH_PKCS11_HELPER",
-            "KRB5CCNAME",
-            "KRB5_CONFIG",
-            "XAUTHORITY",
-            SECURITY_KEYS,
-        ]
-        .iter()
-        .all(|name| variable_is_absolute(name))
+        && variables.iter().any(|(name, _)| name == "PATH")
+        && variables
+            .iter()
+            .all(|(name, value)| is_the_same_anywhere(name, value))
         && !config.contains("${")
         && crate::ssh_config::entries(config).all(|(name, value)| match name {
             "localforward" | "remoteforward" | "dynamicforward" => false,
@@ -642,9 +638,9 @@ sendenv LANG
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let config = String::from_utf8(output.stdout).unwrap();
-        let path = |name: &str| (name == "PATH").then(|| "/usr/bin:/bin".into());
+        let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
         assert!(
-            can_outlast_command(&words("ssh"), &config, path),
+            can_outlast_command(&words("ssh"), &config, &path),
             "{config}"
         );
     }
@@ -652,16 +648,17 @@ sendenv LANG
     #[test]
     fn a_login_that_depends_on_the_directory_or_forwards_ports_is_not_kept() {
         let kept = |rsh: &str, line: &str, set: (&str, &str)| {
-            can_outlast_command(
-                &words(rsh),
-                &format!("{CONFIG}{line}\n"),
-                |name| match name {
-                    name if name == set.0 => Some(set.1.into()),
-                    "PATH" => Some("/usr/bin:/bin".into()),
-                    "SSH_AUTH_SOCK" => Some("/run/agent".into()),
-                    _ => None,
-                },
-            )
+            let mut variables = std::collections::BTreeMap::from([
+                ("PATH", "/usr/bin:/bin"),
+                ("SSH_AUTH_SOCK", "/run/agent"),
+                ("SSH_CONNECTION", "10.0.0.1 5000 10.0.0.2 22"),
+            ]);
+            variables.insert(set.0, set.1);
+            let variables: Vec<_> = variables
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+            can_outlast_command(&words(rsh), &format!("{CONFIG}{line}\n"), &variables)
         };
         let none = ("", "");
         assert!(kept("ssh", "", none));
@@ -682,6 +679,8 @@ sendenv LANG
             ("KRB5CCNAME", "/tmp/krb5cc"),
             ("KRB5CCNAME", "KEYRING:persistent:1000"),
             ("KRB5_CONFIG", "/etc/krb5.conf:/etc/other.conf"),
+            ("KRB5_CLIENT_KTNAME", "FILE:/etc/client.keytab"),
+            ("KRB5_TRACE", "/dev/stderr"),
         ] {
             assert!(kept("ssh", "", set), "{set:?}");
         }
@@ -737,10 +736,15 @@ sendenv LANG
             ("KRB5CCNAME", "FILE:krb5cc"),
             ("KRB5CCNAME", "DIR:cache"),
             ("KRB5_CONFIG", "/etc/krb5.conf:krb5.conf"),
+            ("KRB5_CLIENT_KTNAME", "FILE:client.keytab"),
+            ("KRB5_CLIENT_KTNAME", "client.keytab"),
+            ("KRB5_TRACE", "trace"),
+            ("GSS_MECH_CONFIG", "mech"),
             ("XAUTHORITY", "xauth"),
         ] {
             assert!(!kept("ssh", "", set), "{set:?}");
         }
-        assert!(!can_outlast_command(&[], CONFIG, |_| None));
+        assert!(!can_outlast_command(&[], CONFIG, &[]));
+        assert!(!can_outlast_command(&words("ssh"), CONFIG, &[]));
     }
 }

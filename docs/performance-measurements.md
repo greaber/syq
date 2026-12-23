@@ -45,7 +45,7 @@ it isn't finding files fast enough.
 A local source has no process of its own, so its file work counts as
 `source_request` and `source_response`, as in the example. Waits for a
 [bandwidth limit](resource-limits.md#bandwidth) count as `pacing`, except on
-SSH and TCP copies: there they count as `destination_send` when sending to
+SSH, TCP and UDP copies: there they count as `destination_send` when sending to
 another machine and `source_response` when pulling from one.
 
 ### Endpoint operations
@@ -80,10 +80,17 @@ remote process. CPU time divided by elapsed time is the number of cores in use.
 On a remote copy, if that is near the machine's core count, compare with
 `--no-compress`.
 
-### TCP statistics
+<a id="tcp-statistics"></a>
 
-`--stats` also prints `tcp …` lines with the copy's totals, combining all TCP
-data connections; for data sent over SSH they say `unavailable`.
+### TCP and UDP statistics
+
+For data sent over UDP, `--stats` prints `udp …` lines. The share of packets
+sent again shows how much the network loses, and includes packets that syq
+repeated in case they were lost.
+
+The `tcp …` lines hold the copy's totals, combining all TCP data connections;
+for data sent over SSH they say `unavailable`. A download over UDP has both,
+because syq writes the files through a TCP connection within your machine.
 Retransmissions point to packet loss; see [Test congestion
 control](server-tuning.md#test-congestion-control). Window-limited time shows
 whether the receiver or the sender's socket buffer held data back.
@@ -158,7 +165,8 @@ One entry for each syq process, even when it serves several connections:
 For a TCP data connection, `tcp` and `peer_tcp` hold the kernel's counters,
 such as round-trip time and retransmissions, for the coordinator's end and the
 other end; `tcp_delta` and `peer_tcp_delta` hold their changes since the
-previous progress record. The
+previous progress record. For a UDP one they hold syq's own counters, and
+`congestion_control` is `syq udp`. The
 [schema](https://github.com/greaber/syq/blob/master/schemas/automation.schema.json)
 lists them. Other connections report null, as does a counter the system doesn't
 provide; zero is a measurement.

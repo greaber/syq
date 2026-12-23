@@ -54,6 +54,10 @@ impl WorkSource for Sched {
         Sched::take_batch_start(self, active)
     }
 
+    fn slow_reads(&self) -> Option<syq_tune::SlowReads> {
+        Sched::slow_reads(self)
+    }
+
     fn needs_worker_capacity(&self) -> bool {
         Sched::needs_worker_capacity(self)
     }
@@ -131,6 +135,7 @@ mod integration_tests {
             helper_install: Default::default(),
             ssh_multiplexer: None,
             connections: Default::default(),
+            no_udp_option: None,
             quiet: true,
             pacing: Default::default(),
             tcp: Arc::new(Mutex::new(tcp.then(|| crate::conn::TcpInfo {
@@ -144,6 +149,7 @@ mod integration_tests {
                 failed: false,
                 failure: None,
                 next: Default::default(),
+                udp: None,
             }))),
             diagnostics: Default::default(),
             primed_control: Default::default(),

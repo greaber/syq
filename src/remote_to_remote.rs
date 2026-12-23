@@ -1870,6 +1870,9 @@ pub(crate) fn coordinator_arguments(
         if args.no_tcp {
             remote.push("--no-tcp".into());
         }
+        if args.no_udp {
+            remote.push("--no-udp".into());
+        }
         if args.no_tcp_encryption {
             remote.push("--no-tcp-encryption".into());
         }
@@ -2250,6 +2253,7 @@ fn run_remote(
             helper_install: Default::default(),
             ssh_multiplexer: None,
             connections: Default::default(),
+            no_udp_option: None,
             quiet: args.quiet,
             pacing: Default::default(),
             tcp: Default::default(),
