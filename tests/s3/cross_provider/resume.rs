@@ -29,7 +29,7 @@ pub(super) fn big_copy(temp: &Path, source: &Store, destination: &Store) -> Comm
 
 /// Whether a copy has recorded its first part as written, and has begun to read the
 /// second.
-fn recorded_first_part(temp: &Path, source: &Store) -> bool {
+pub(super) fn recorded_first_part(temp: &Path, source: &Store) -> bool {
     let recorded = |database: &std::path::PathBuf| -> rusqlite::Result<u32> {
         let read_only = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
         let database = rusqlite::Connection::open_with_flags(database, read_only)?;
