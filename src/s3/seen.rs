@@ -475,6 +475,7 @@ impl Seen {
     /// Note where a listing found the objects under `prefix`.
     pub fn found(&self, prefix: &str, places: Option<Expected>) {
         let mut found = self.found.lock().unwrap();
+        found.retain(|(listed, _)| listed != prefix);
         found.push((prefix.to_owned(), places));
     }
     /// The object last seen at `key` ([`Record::object`]). With `metadata`,
@@ -521,6 +522,14 @@ impl Seen {
         let what = (listed.size, etag.as_str());
         let record = Record::new(key, what, (listed.modified, 1), Some(file));
         self.add(&etag, record);
+    }
+    /// Take back that listings have shown objects to be as they were: one of
+    /// them did not hold, and another one follows.
+    pub fn forget(&self) {
+        for current in &self.current {
+            let _ = current.compare_exchange(SAME, 0, Relaxed, Relaxed);
+        }
+        self.unknown.lock().unwrap().clear();
     }
     /// [`Self::object`], if a listing has shown that it is still there.
     pub fn current(&self, key: &str, metadata: bool) -> Option<Object> {
@@ -699,16 +708,29 @@ mod tests {
         Seen::open_at(Some(directory.join("seen")), "a prefix", None)
     }
 
+    struct Bucket;
+    impl crate::s3::listing::engine::Store for Bucket {
+        async fn page(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<crate::s3::listing::engine::Page> {
+            unreachable!()
+        }
+    }
+
     #[test]
     fn places_last_until_a_listing_finds_others() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::tempdir().unwrap();
         let open = || Seen::open_in(temp.path(), "p/");
         let place = |prefix: &str, names: [&str; 2], count: usize| {
             let keys = names
                 .iter()
                 .flat_map(|name| (0..count).map(move |i| format!("{prefix}{name}/{i:04}")));
             let keys: Vec<_> = keys.collect();
-            Expected::new(prefix, keys.len(), |at| &keys[at])
+            Expected::new(&Bucket, prefix, keys.len(), |at| &keys[at])
         };
         let (one, other) = (place("p/", ["a", "b"], 300), place("q/", ["c", "d"], 300));
         let seen = open();
