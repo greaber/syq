@@ -134,7 +134,7 @@ pub(super) struct Pressure {
     step: usize,
     /// Whether the limit goes back soon after a short outage. Some requests may
     /// all be refused for long although the service is not out, or have too few
-    /// retries for that.
+    /// retries for that. `good` and `outage` make no difference to them.
     soon: bool,
     /// How many requests the service may take at once: the goal, until it shows
     /// that it takes fewer.
@@ -435,7 +435,7 @@ impl Pressure {
             self.wait = self.longer(quiet);
             // A single one that was tried and refused, while those that were
             // sent before are still in flight, says nothing new in an outage.
-            let known = quiet && round.refused == 1;
+            let known = self.soon && quiet && round.refused == 1;
             if !known {
                 self.stay(left);
                 self.fast = 0;
@@ -452,7 +452,7 @@ impl Pressure {
         // In an outage, everything is refused, and nothing in flight counts as
         // accepted. Or few are in flight, which it may have accepted before.
         let everything = self.limit == 1 && !quiet;
-        let few = round.accepts && 4 * left < round.size;
+        let few = self.soon && round.accepts && 4 * left < round.size;
         if most && (everything || few) {
             self.outage = Outage::Now;
             let size = if everything { round.size } else { 0 };
@@ -1514,6 +1514,16 @@ mod tests {
         }
     }
 
+    /// In trouble, a service may refuse nearly everything. The few that it
+    /// accepts in between do not say how many it takes later.
+    #[test]
+    fn a_few_acceptances_do_not_end_an_outage() {
+        let mut client = out_beside(49);
+        client.round(5);
+        assert_eq!(client.pressure.limit(), 5);
+        assert_eq!(returned(&mut client), 256);
+    }
+
     /// It may take more later on.
     #[test]
     fn what_goes_well_is_expected_again() {
@@ -1588,6 +1598,41 @@ mod tests {
                 client.round(0);
             }
             assert_eq!(returned(&mut client), back, "{soon} {seconds}");
+        }
+    }
+
+    /// Requests that must not go back soon keep to the rules for any other limit.
+    #[test]
+    fn without_retries_to_spare_the_limit_does_not_go_back_soon() {
+        for (soon, sizes, fast) in [(true, [4, 8, 16], 256), (false, [4, 6, 10], 0)] {
+            let start = || {
+                let mut client = Client::new(512, 512);
+                client.pressure = Pressure::new(512, 512, soon, client.now);
+                client.pressure.round.accepts = true;
+                client
+            };
+            // A few that were sent before are still in flight.
+            let mut client = start();
+            for left in (3..512).rev() {
+                client.answer(true, left);
+            }
+            silence(&mut client, 3);
+            let limits = sizes.map(|_| {
+                quiet_round(&mut client);
+                client.pressure.limit()
+            });
+            assert_eq!(limits, sizes, "{soon}");
+            // Everything is refused at once. Then one goes on for long, and
+            // another one that is tried is refused.
+            let mut client = start();
+            client.round(0);
+            client.now += LONGEST_PAUSE;
+            quiet_round(&mut client);
+            client.pressure.sent(1, client.now);
+            client.now += ROUND_TRIP;
+            client.answer(true, 1);
+            silence(&mut client, 1);
+            assert_eq!(client.pressure.fast, fast, "{soon}");
         }
     }
 
