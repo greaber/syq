@@ -28,6 +28,7 @@ mod read_recovery;
 mod report;
 pub(crate) use report::CopyDisplay;
 mod retry;
+mod seen;
 mod state;
 pub(crate) mod stream;
 mod transfer;

@@ -62,7 +62,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::Duration,
@@ -382,6 +382,10 @@ impl Tuning {
     pub fn request_limit(&self) -> usize {
         self.requests.limit()
     }
+    /// The service's time, or the past before any response gave it.
+    pub fn service_clock(&self) -> i64 {
+        self.control.clock.load(Relaxed)
+    }
     pub fn control_latency(&self) -> Option<Duration> {
         let ns = self.control.fastest();
         (ns != u64::MAX).then(|| Duration::from_nanos(ns))
@@ -403,16 +407,26 @@ impl Tuning {
 pub(super) struct ControlSamples {
     first: AtomicU64,
     warm: AtomicU64,
+    /// The latest `Date` of a response: the service's clock, in seconds since
+    /// the epoch, and no later than it was when the response arrived.
+    clock: AtomicI64,
 }
 impl Default for ControlSamples {
     fn default() -> Self {
         Self {
             first: AtomicU64::new(u64::MAX),
             warm: AtomicU64::new(u64::MAX),
+            clock: AtomicI64::new(i64::MIN),
         }
     }
 }
 impl ControlSamples {
+    pub fn observe_date(&self, date: &str) {
+        use aws_smithy_types::{date_time::Format, DateTime};
+        if let Ok(date) = DateTime::from_str(date, Format::HttpDate) {
+            self.clock.fetch_max(date.secs(), Relaxed);
+        }
+    }
     /// Records a client's first control response.
     pub fn observe_first(&self, elapsed: Duration) {
         self.first.fetch_min(nanos(elapsed), Relaxed);
