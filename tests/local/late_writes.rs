@@ -174,7 +174,9 @@ fn retry_before_source_removal(args: &[&str]) {
 
 #[test]
 fn mv_repairs_a_partial_copy_before_removing_the_source() {
-    retry_before_source_removal(&["mv", "src/file", "--as", "dst/file"]);
+    // Merging the directories copies the file; moved by itself, it would be
+    // renamed over the partial copy.
+    retry_before_source_removal(&["mv", "src", "--as", "dst"]);
 }
 
 #[test]

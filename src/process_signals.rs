@@ -187,6 +187,13 @@ pub(crate) fn interrupt_and_terminate() -> io::Result<Owned<(OperationSignal, Op
     })
 }
 
+/// The terminal or the SSH session that started this process closed.
+pub(crate) fn hang_up() -> io::Result<Owned<OperationSignal>> {
+    owned(&[libc::SIGHUP], || {
+        OperationSignal::new(SignalKind::hangup())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

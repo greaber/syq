@@ -113,8 +113,8 @@ pub(super) enum DownloadSink<'a> {
 }
 
 impl DownloadSink<'_> {
-    fn direct(&self, left: u64) -> bool {
-        matches!(self, Self::Writer(writer) if writer.direct(left))
+    fn direct(&self) -> bool {
+        matches!(self, Self::Writer(writer) if writer.direct())
     }
     async fn write(&mut self, bytes: bytes::Bytes, offset: u64) -> Result<()> {
         match self {
@@ -725,9 +725,6 @@ impl Engine {
             _ => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
-        // Settled for all attempts. Direct writes need an alignment that an
-        // interrupted buffered attempt can leave.
-        let direct = output.direct(self.progress.bytes_left());
         loop {
             self.check_cancelled()?;
             let unsent = attempt == 0 && initial.is_none();
@@ -755,6 +752,8 @@ impl Engine {
             let mut retry_delay = None;
             // Whether the GET failed in a way no resend can fix.
             let mut unanswerable = false;
+            // Whether a write to the file failed, which no resend can fix either.
+            let mut unwritten = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
                     if following.is_overdue() {
@@ -844,7 +843,7 @@ impl Engine {
                         }
                     }
                 };
-                if !direct {
+                if !output.direct() {
                     let mut body = body;
                     loop {
                         let next = following.read(body.next());
@@ -920,7 +919,7 @@ impl Engine {
                     DownloadSink::Writer(writer) => *writer,
                     _ => unreachable!("only a file is written directly"),
                 };
-                let _range = writer.range();
+                let mut blocks = writer.blocks();
                 let mut body = body.into_async_read();
                 let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
@@ -952,8 +951,9 @@ impl Engine {
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
                     let left = self.progress.bytes_left();
-                    let write = writer.write_block(buffer, offset + done, padded, left);
-                    buffer = following.aside(write).await?;
+                    let write = blocks.write(buffer, offset + done, padded, left);
+                    let written = following.aside(write).await;
+                    buffer = written.inspect_err(|_| unwritten = true)?;
                     done += want as u64;
                     observe(done, waited);
                     anyhow::ensure!(!recover(done, waited), SlowRead);
@@ -990,7 +990,10 @@ impl Engine {
                     sample = None;
                     slot.go_again().await;
                 }
-                Err(e) if attempt < self.options.retries && !unanswerable && !permanent(&e) => {
+                Err(e)
+                    if attempt < self.options.retries
+                        && !(unanswerable || unwritten || permanent(&e)) =>
+                {
                     drop(following);
                     output.flush().await?;
                     self.check_cancelled()?;

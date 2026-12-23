@@ -219,7 +219,7 @@ fn read_stream_shrinks_before_the_next_read_and_fences_late_updates() {
     let reader = super::RequestReader {
         rx: Some(rx),
         thread: None,
-        tcp_socket: None,
+        data_socket: None,
         named_socket: None,
         closed: Default::default(),
     };
@@ -279,7 +279,7 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
             socket.try_clone().unwrap(),
             socket.try_clone().unwrap(),
             ServeSession {
-                tcp_socket: Some(socket),
+                data_socket: Some(socket.into()),
                 allow_tcp: true,
                 checker: Some(Checker::Destination(server_authority)),
                 ..ServeSession::new(DescriptorSessionSlot::default())
@@ -397,7 +397,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
                 socket.try_clone().unwrap(),
                 socket.try_clone().unwrap(),
                 ServeSession {
-                    tcp_socket: Some(socket),
+                    data_socket: Some(socket.into()),
                     allow_tcp: true,
                     checker: Some(Checker::Destination(server_authority.clone())),
                     ..ServeSession::new(DescriptorSessionSlot::default())
@@ -454,6 +454,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
         unchanged_flags: flags::RECEIVER_MODE | flags::TIMES,
         condition: TargetCondition::Any,
         update_in_place: false,
+        replace: false,
     };
     let new_data = new[..3 * block as usize].to_vec();
     let piece = |data: &[u8]| Request::PatchData {
@@ -697,7 +698,7 @@ fn waiting_reader(
     let full = crate::wire_budget::Expansion::reserve(&budget, 1 << 20, &|| false).unwrap();
     let reader = RequestReader::spawn_charged(
         FrameReader::new(input),
-        tcp_socket,
+        tcp_socket.map(Into::into),
         named_socket,
         Default::default(),
         None,
@@ -793,7 +794,7 @@ fn a_read_stream_does_not_hold_room_its_stop_needs() {
             socket.try_clone().unwrap(),
             socket.try_clone().unwrap(),
             ServeSession {
-                tcp_socket: Some(socket),
+                data_socket: Some(socket.into()),
                 allow_tcp: true,
                 ..ServeSession::new(descriptor_session)
             },
@@ -930,7 +931,7 @@ fn tcp_server_joins_request_reader_on_shutdown() {
             },
             socket.try_clone().unwrap(),
             ServeSession {
-                tcp_socket: Some(socket),
+                data_socket: Some(socket.into()),
                 allow_tcp: true,
                 ..ServeSession::new(server_session)
             },
@@ -1670,7 +1671,7 @@ fn stream_worker_rebinds_only_live_files_from_its_original_session() {
             socket.try_clone().unwrap(),
             socket.try_clone().unwrap(),
             ServeSession {
-                tcp_socket: Some(socket),
+                data_socket: Some(socket.into()),
                 ..ServeSession::new(shared)
             },
         )

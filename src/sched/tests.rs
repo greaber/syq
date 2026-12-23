@@ -1300,6 +1300,161 @@ fn batch_start_needs_busy_readers_and_unclaimed_files() {
     }
 }
 
+/// Claim every one of `count` files of 16 bytes as one group.
+fn claimed_group(sched: &Sched, count: usize) -> (Vec<usize>, FastBatchHandle) {
+    for index in 0..count {
+        sched.push_file(test_job(format!("file{index}").as_bytes(), 16));
+    }
+    let Some(Item::File(first)) = sched.take(false, None) else {
+        panic!("no file to take")
+    };
+    assert_eq!(sched.begin_fast_batch(1, count), count);
+    let mut files = vec![first];
+    files.extend(sched.take_small(16, count - 1, u64::MAX));
+    sched.mark_fast(count - 1);
+    let sizes = files.iter().map(|&file| (16, file)).collect();
+    let groups = std::iter::once(0..count).collect();
+    let (group, batch) = sched.share_fast_groups(sizes, groups);
+    assert_eq!(group, 0..count);
+    (files, batch)
+}
+
+#[test]
+fn anyone_can_take_what_a_slow_read_did_not_get_to() {
+    let sched = Sched::new(64, 128);
+    sched.scan_done();
+    let (files, batch) = claimed_group(&sched, 12);
+    let unread = || {
+        let work = sched.tuning_work(1, 0, 0);
+        (work.unread_batch_files, work.unread_batch_bytes)
+    };
+    assert_eq!(unread(), (0, 0));
+    assert!(!sched.needs_worker_capacity());
+    sched.return_unread(&batch, 3..12);
+    assert_eq!(unread(), (9, 144));
+    assert!(sched.needs_worker_capacity());
+
+    // The owner reads on from there, and stops early again.
+    let claim = |most| batch.lock().unwrap().claim(most, u64::MAX);
+    assert_eq!(claim(2), Some(3..5));
+    sched.return_unread(&batch, 4..5);
+    assert_eq!(claim(2), Some(4..5));
+    assert_eq!(unread(), (7, 112));
+
+    // Another worker takes the rest.
+    for &file in &files[5..] {
+        assert!(matches!(sched.take(false, None), Some(Item::File(taken)) if taken == file));
+    }
+    assert_eq!(claim(2), None);
+    assert!(sched.take(false, None).is_none());
+    let owned = sched.finish_fast_groups(&batch);
+    assert_eq!(owned, (0..12).map(|file| file < 5).collect::<Vec<_>>());
+    sched.complete_fast_batch(5);
+    for &file in &files[5..] {
+        sched.ranges_ready(file, Vec::new());
+    }
+    assert!(sched.finished());
+}
+
+#[test]
+fn waiting_workers_get_what_a_slow_read_did_not_get_to() {
+    let sched = Arc::new(Sched::new(64, 128));
+    sched.scan_done();
+    let (files, batch) = claimed_group(&sched, 4);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiting = [(); 2].map(|()| {
+        let (sched, tx) = (sched.clone(), tx.clone());
+        std::thread::spawn(move || tx.send(sched.next()).unwrap())
+    });
+    while sched.inner.lock().unwrap().waiting_workers < waiting.len() {
+        std::thread::yield_now();
+    }
+    sched.return_unread(&batch, 2..4);
+    let mut taken = waiting.map(|worker| {
+        let item = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+        item
+    });
+    taken.sort_by_key(|item| match item {
+        Item::File(file) => *file,
+        _ => panic!("not a file"),
+    });
+    for (item, &file) in taken.iter().zip(&files[2..]) {
+        assert!(matches!(item, Item::File(taken) if *taken == file));
+    }
+}
+
+#[test]
+fn slow_reads_are_only_known_for_complete_plans_read_in_portions() {
+    let started = Instant::now();
+    for (read, slow) in [(SLOW_PORTION_FILES, true), (SLOW_PORTION_FILES + 1, false)] {
+        let sched = Sched::new(64, 128);
+        assert_eq!(sched.read_portion(), None);
+        sched.read_in_portions(true);
+        assert_eq!(sched.read_portion(), Some(READ_PORTION));
+        sched.note_slow_read(started, (4096, 1), read);
+        sched.note_slow_read(Instant::now(), (8192, 2), read);
+        assert_eq!(sched.slow_reads(), None);
+        sched.scan_done();
+        assert_eq!(
+            sched.slow_reads().map(|slow| (slow.since, slow.delivered)),
+            slow.then_some((started, (4096, 1)))
+        );
+        // Something turned up that this copy replaces.
+        sched.read_in_portions(false);
+        assert_eq!(sched.slow_reads(), None);
+        assert_eq!(sched.read_portion(), None);
+    }
+}
+
+#[test]
+fn the_first_slow_read_wakes_the_tuner_once() {
+    let still = Duration::from_millis(20);
+    let slow_read = |sched: &Sched| sched.note_slow_read(Instant::now(), (0, 0), 1);
+    let plan = |sched: &Sched| sched.scan_done();
+    // Either can come first.
+    for [first, second] in [[slow_read as fn(&Sched), plan], [plan, slow_read]] {
+        let sched = Arc::new(Sched::new(64, 128));
+        sched.push_file(test_job(b"file", 16));
+        sched.read_in_portions(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tuner = {
+            let sched = sched.clone();
+            std::thread::spawn(move || {
+                sched.wait_for_tuning(Duration::from_secs(100));
+                tx.send(()).unwrap();
+            })
+        };
+        first(&sched);
+        assert!(rx.recv_timeout(still).is_err(), "one of them is missing");
+        second(&sched);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        tuner.join().unwrap();
+        slow_read(&sched);
+        let started = Instant::now();
+        sched.wait_for_tuning(still);
+        assert!(started.elapsed() >= still);
+    }
+}
+
+#[test]
+fn a_slow_read_restores_a_start_without_busy_readers() {
+    let sched = Sched::new(64, 128);
+    for index in 0..512 {
+        sched.push_file(test_job(format!("other{index}").as_bytes(), 4096));
+    }
+    sched.scan_done();
+    sched.read_in_portions(true);
+    sched.set_batch_start(16);
+    // Busy readers alone show nothing to compare with.
+    sched.batch_read(|| {
+        sched.batch_read(|| assert_eq!(sched.take_batch_start(2), 0));
+    });
+    sched.note_slow_read(Instant::now(), (0, 0), 1);
+    assert_eq!(sched.take_batch_start(2), 16);
+    assert_eq!(sched.take_batch_start(2), 0);
+}
+
 #[test]
 fn claimed_small_files_do_not_request_replacement_capacity() {
     let sched = Sched::new(64, 128);
@@ -2774,6 +2929,7 @@ fn shared_patch(sched: &Sched, idx: usize, compared_in: u64) -> SharedPatch {
             unchanged_flags: 0,
             condition: crate::proto::TargetCondition::Any,
             update_in_place: false,
+            replace: false,
         },
         sent: 20 << 20,
         reused: 0,
