@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """S3 runner and container teardown checks; no syq executable or container needed."""
+import http.server
 import importlib.util
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
 
 spec = importlib.util.spec_from_file_location('runner', Path(__file__).with_name('run.py'))
 runner = importlib.util.module_from_spec(spec)
@@ -75,17 +77,142 @@ class FailureTests(unittest.TestCase):
             directory = Path(temporary)
             for script in Path(runner.__file__).parent.glob('*.py'):
                 (directory / script.name).write_text(
-                    'import pathlib, sys\n'
+                    'import os, pathlib, sys\n'
                     'script = pathlib.Path(__file__)\n'
-                    'script.with_suffix(".ran").touch()\n'
+                    'script.with_suffix(".ran").write_text(os.environ["XDG_CACHE_HOME"])\n'
                     'sys.exit(script.stem in ("check", "fast"))\n')
             with (mock.patch.object(runner, '__file__', str(directory / 'run.py')),
                   mock.patch.object(sys, 'argv', ['run.py', 'syq']),
                   self.assertRaisesRegex(SystemExit, 'failed: (check, fast|fast, check)$')):
                 runner.main()
-            # The last script of each group.
-            for name in ('fast', 'mv', 'outage'):
-                self.assertTrue((directory / f'{name}.ran').exists(), name)
+            scheduled = [name for group in runner.GROUPS for name in group]
+            self.assertEqual(len(scheduled), len(set(scheduled)))
+            caches = []
+            for name in scheduled:
+                ran = directory / f'{name}.ran'
+                self.assertTrue(ran.exists(), name)
+                caches.append(ran.read_text())
+            self.assertEqual(len(caches), len(set(caches)), 'parallel scripts must not share XDG_CACHE_HOME')
+
+    def test_heavy_scripts_overlap_from_the_start(self):
+        starts = {group[0] for group in runner.GROUPS}
+        self.assertTrue({'fast', 'enumeration', 'listing', 'check'}.issubset(starts), runner.GROUPS)
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        with tempfile.TemporaryDirectory(prefix='syq-s3-parallel-') as temporary:
+            directory = Path(temporary)
+            # Every group's first script touches a marker and waits until all
+            # group leaders have started, proving they run concurrently.
+            leaders = sorted(starts)
+            for script in Path(runner.__file__).parent.glob('*.py'):
+                (directory / script.name).write_text(
+                    'import pathlib, sys, time\n'
+                    f'leaders = {leaders!r}\n'
+                    'script = pathlib.Path(__file__)\n'
+                    'script.with_suffix(".started").touch()\n'
+                    'if script.stem in leaders:\n'
+                    '    deadline = time.monotonic() + 10\n'
+                    '    while time.monotonic() < deadline:\n'
+                    '        if all((script.parent / f"{n}.started").exists() for n in leaders):\n'
+                    '            break\n'
+                    '        time.sleep(0.02)\n'
+                    '    else:\n'
+                    '        sys.exit(1)\n')
+            with (mock.patch.object(runner, '__file__', str(directory / 'run.py')),
+                  mock.patch.object(sys, 'argv', ['run.py', 'syq'])):
+                runner.main()
+
+
+class KeepAliveTests(unittest.TestCase):
+    def test_reuses_connections_recovers_stale_and_raises_http_error(self):
+        connections = 0
+        requests = []
+        closed = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def setup(self):
+                nonlocal connections
+                connections += 1
+                super().setup()
+
+            def log_message(self, *args):
+                pass
+
+            def respond(self, status, body=b''):
+                requests.append((self.command, self.path))
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('X-Probe', 'ok')
+                self.end_headers()
+                if self.command != 'HEAD' and body:
+                    self.wfile.write(body)
+
+            def do_GET(self):
+                self.respond(200, b'hello')
+                if self.path.endswith('/close-silently'):
+                    # Close the server socket without sending Connection: close
+                    # so the client attempts to reuse a stale keep-alive socket.
+                    self.close_connection = True
+
+            def do_PUT(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = self.rfile.read(length) if length else b''
+                self.respond(200, body)
+
+            def do_HEAD(self):
+                self.respond(404 if self.path.endswith('/missing') else 200)
+
+        class Server(http.server.ThreadingHTTPServer):
+            def shutdown_request(self, request):
+                super().shutdown_request(request)
+                closed.set()
+
+        server = Server(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        endpoint = f'http://127.0.0.1:{server.server_address[1]}'
+        env = {
+            'AWS_ENDPOINT_URL_S3': endpoint,
+            'SYQ_TEST_BUCKET': 'bucket',
+            'AWS_ACCESS_KEY_ID': 'ak',
+            'AWS_SECRET_ACCESS_KEY': 'sk',
+            'AWS_REGION': 'us-east-1',
+        }
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, 'argv', ['check.py', 'syq']):
+            spec = importlib.util.spec_from_file_location('check_under_test', Path(__file__).with_name('check.py'))
+            checks = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(checks)
+            try:
+                headers, body = checks.request('PUT', 'k', b'abc')
+                self.assertEqual(body, b'abc')
+                self.assertEqual(headers['X-Probe'], 'ok')
+                _, body = checks.request('GET', 'k')
+                self.assertEqual(body, b'hello')
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    checks.request('HEAD', 'missing')
+                self.assertEqual(caught.exception.code, 404)
+                caught.exception.close()
+                # All three requests reused a single TCP connection.
+                self.assertEqual(connections, 1)
+                # Server closes the idle keep-alive socket without telling the client.
+                _, body = checks.request('GET', 'close-silently')
+                self.assertEqual(body, b'hello')
+                self.assertEqual(connections, 1)
+                self.assertTrue(closed.wait(5), 'server did not close idle socket')
+                # Next idempotent request detects the stale socket and reconnects.
+                _, body = checks.request('GET', 'k')
+                self.assertEqual(body, b'hello')
+                self.assertEqual(connections, 2)
+            finally:
+                slot = getattr(checks._LOCAL, 'slot', None)
+                if slot is not None:
+                    slot.close()
+                    checks._LOCAL.slot = None
 
 
 class CleanupTests(unittest.TestCase):

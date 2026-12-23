@@ -28,24 +28,43 @@ def absent(key):
         raise AssertionError('unexpected published object: '+key)
 
 
+connected = False
+
+
 def connect():
+    global connected
+    if connected:
+        return
     run('syq', 'persist', 'receive', 'on', '--name', 'laptop', '--notify', 'off',
         '--auto-approve-root', str(Path.home()))
     run('syq', 'persist', 'connect', 'source')
     run('syq', 'persist', 'receive', 'wait', 'source', '--timeout', '30')
+    connected = True
 
 
-def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, redirection='', pipe_input=False, mapping=None, removal=False):
+def disconnect_receiver():
+    global connected
+    run('syq', 'persist', 'receive', 'off')
+    connected = False
+
+
+def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, redirection='', pipe_input=False, mapping=None, removal=False, bandwidth=None):
     if ok is None:
         ok = allow and not interrupt
     connect()
-    command = ['syq', 'cp', '--auth-from', '@laptop', '--s3-profile', 'storage-test',
-               '--s3-endpoint', endpoint, '--s3-region', 'us-east-1', '--no-progress',
-               '--performance-tuning=s3-part-size=5M,s3-parts-per-object=1', '--s3-retries=0',
-               '--resource-limits=bandwidth=2MiB', '--results', '/tmp/syq-storage-authorization/progress', *arguments]
-    if removal:
-        command[1] = 'rm'
-        command = [item for item in command if not item.startswith(('--performance-tuning=', '--resource-limits='))]
+    command = ['syq', 'rm' if removal else 'cp', '--auth-from', '@laptop', '--s3-profile', 'storage-test',
+               '--s3-endpoint', endpoint, '--s3-region', 'us-east-1', '--no-progress', '--s3-retries=0',
+               '--results', '/tmp/syq-storage-authorization/progress']
+    if not removal:
+        command.append('--performance-tuning=s3-part-size=5M,s3-parts-per-object=1')
+        if allow and (disconnect or interrupt):
+            # Throttle only transfers that synchronize mid-copy (disconnection or
+            # interruption). Mixed callback runs move three copies of `source`
+            # (48 MiB), so 6 MiB/s still leaves >7s after the first 5 MiB part;
+            # single-file 16 MiB transfers leave 11 MiB (>3.5s) at 3 MiB/s.
+            limit = bandwidth or ('6MiB' if mapping else '3MiB')
+            command.append(f'--resource-limits=bandwidth={limit}')
+    command.extend(arguments)
     if mapping:
         command = ['python3', '/usr/local/libexec/syq-storage-streams.py', mapping, *command]
     remote = 'rm -f /tmp/syq-storage-authorization/progress && test ! -e ~/.aws/credentials && test -z "${AWS_ACCESS_KEY_ID:-}" && echo $$ > /tmp/syq-storage-authorization/copy.pid && ' + ('cat /tmp/syq-storage-authorization/source | ' if pipe_input else '') + 'exec ' + shlex.join(command) + redirection
@@ -85,10 +104,10 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
                 if time.monotonic() >= next_notice:
                     print('Waiting for data progress:', last, flush=True)
                     next_notice = time.monotonic() + 2
-                time.sleep(.2)
+                time.sleep(.1)
             else:
                 raise AssertionError('authorization preparation deadline: ' + last + ''.join(errors))
-            run('syq', 'persist', 'receive', 'off')
+            disconnect_receiver()
             assert process.poll() is None, ('copy ended before disconnection check', process.returncode, ''.join(errors))
         if interrupt:
             deadline = time.monotonic() + 20
@@ -102,7 +121,7 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
                     break
                 assert process.poll() is None, (last, ''.join(errors))
                 print('Waiting for interruption point:', last, flush=True)
-                time.sleep(.5)
+                time.sleep(.1)
             else:
                 raise AssertionError('interruption deadline: ' + last)
             pid = run('ssh', 'source', 'cat /tmp/syq-storage-authorization/copy.pid').strip()
@@ -263,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix='syq-storage-authorization-') as directo
                 assert checks.request('GET', neighbor)[1] == b'keep'
             print('case: interrupted multipart work resumes after a fresh approval', flush=True)
             resumed = [remote_root+'/source', '--to', 's3://syq-storage-test', '--as', prefix+'/resumed']
-            copy(resumed, interrupt=True)
+            copy(resumed, interrupt=True, bandwidth='2MiB')
             # Inspect the known recovery upload directly. Bucket-wide unfinished
             # upload listings are not consistent across S3-compatible providers.
             script = "from pathlib import Path; import json; records=[json.loads(p.read_text()) for p in (Path.home()/'.cache/syq/s3').glob('*.json')]; print(json.dumps([r['upload_id'] for r in records if 'upload_id' in r]))"
@@ -272,7 +291,9 @@ with tempfile.TemporaryDirectory(prefix='syq-storage-authorization-') as directo
             checks.OWNED_UPLOADS.add((prefix+'/resumed', uploads[0]))
             _, parts = checks.request('GET', prefix+'/resumed', query={'uploadId': uploads[0]})
             assert any(node.tag.rsplit('}', 1)[-1] == 'Part' for node in checks.ET.fromstring(parts).iter()), 'no completed parts to resume'
-            copy(resumed)
+            # Resume skips the completed 5 MiB part and reports bytes_done after
+            # part 2, leaving 6 MiB (3s at 2 MiB/s) for the disconnect check.
+            copy(resumed, bandwidth='2MiB')
             events = [json.loads(line) for line in run('ssh', 'source', 'cat /tmp/syq-storage-authorization/progress').splitlines()]
             assert events[-1]['bytes_unchanged'] > 0, events[-1]
             assert hashlib.sha256(checks.request('GET', prefix+'/resumed')[1]).hexdigest() == expected
@@ -368,7 +389,7 @@ with tempfile.TemporaryDirectory(prefix='syq-storage-authorization-') as directo
                     checks.BUCKET = original_bucket
         finally:
             try:
-                run('syq', 'persist', 'receive', 'off')
+                disconnect_receiver()
                 if checks is not None:
                     checks.clean()
             finally:

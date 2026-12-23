@@ -39,7 +39,7 @@ jobs:
       group: ${{ github.workflow }}-object-storage-${{ inputs.replace_earlier && github.ref || github.run_id }}
       cancel-in-progress: ${{ inputs.replace_earlier }}
     if: inputs.s3
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,9 +63,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-ci-object-storage-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-linux-bin-v3-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-ci-object-storage-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            cargo-linux-bin-v3-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Test against a disposable S3 server
         run: scripts/test-s3.py
       - name: Test the S3 suite runner and benchmark command policy
@@ -73,9 +73,14 @@ jobs:
         run: |
           python3 tests/object-storage/test-runner.py
           python3 tests/object-storage/test_benchmark.py
+      - name: Prune workspace packages before saving Cargo cache
+        if: >-
+          github.ref == 'refs/heads/master' &&
+          steps.cargo-cache.outputs.cache-hit != 'true'
+        run: cargo clean --locked --workspace
       - name: Save Cargo dependencies and build output
         if: >-
-          github.ref == 'refs/heads/master' && github.event_name != 'push' &&
+          github.ref == 'refs/heads/master' &&
           steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -87,8 +92,8 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # The lab image is built once and shared by the parallel real-SSH jobs.
-  # Only its dependency stage is cached; it changes with the lock file.
-  # Nightly and full manual runs on master save it.
+  # Its static runtime base (Debian packages, OpenSSH 8.8, sk-provider, Silo)
+  # and Cargo dependency stage are cached independently on master.
   real-ssh-lab:
     if: inputs.real_ssh_matrix != '[]'
     runs-on: ubuntu-24.04
@@ -109,6 +114,22 @@ jobs:
             cat Cargo.toml crates/*/Cargo.toml Cargo.lock build.rs
           } | sha256sum)
           echo "key=real-ssh-dependencies-$RUNNER_OS-$RUNNER_ARCH-${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Key the lab's static base
+        id: base-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$({
+            awk '/^FROM /{keep = ($0 ~ / AS (openssh-88|storage-fixture|runtime-base)$/)} keep' tests/real-ssh/Dockerfile
+            cat tests/real-ssh/sk-api.h tests/real-ssh/sk-provider.c
+          } | sha256sum)
+          echo "key=real-ssh-base-$RUNNER_OS-$RUNNER_ARCH-${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore the lab's static base
+        id: base
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/real-ssh-base
+          key: ${{ steps.base-key.outputs.key }}
       - name: Restore the lab's dependency build
         id: dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -117,21 +138,37 @@ jobs:
           key: ${{ steps.dependency-key.outputs.key }}
       - name: Build the lab image
         env:
+          BASE_CACHE: ${{ runner.temp }}/real-ssh-base
+          BASE_CACHED: ${{ steps.base.outputs.cache-hit }}
           CACHE: ${{ runner.temp }}/real-ssh-dependencies
           CACHED: ${{ steps.dependencies.outputs.cache-hit }}
           IMAGE: ${{ runner.temp }}/real-ssh-lab.tar
         run: |
           docker buildx create --use --driver docker-container
+          if [ "$BASE_CACHED" != true ]; then
+            docker buildx build --progress plain --file tests/real-ssh/Dockerfile \
+              --target runtime-base --cache-to "type=local,dest=$BASE_CACHE,mode=max" .
+          fi
           if [ "$CACHED" != true ]; then
             docker buildx build --progress plain --file tests/real-ssh/Dockerfile \
               --target dependencies --cache-to "type=local,dest=$CACHE,mode=max" .
           fi
           docker buildx build --progress plain --file tests/real-ssh/Dockerfile \
-            --cache-from "type=local,src=$CACHE" --tag syq-real-ssh-lab \
+            --cache-from "type=local,src=$BASE_CACHE" \
+            --cache-from "type=local,src=$CACHE" \
+            --tag syq-real-ssh-lab \
             --output "type=docker,dest=$IMAGE" .
+      - name: Save the lab's static base
+        if: >-
+          github.ref == 'refs/heads/master' &&
+          steps.base.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/real-ssh-base
+          key: ${{ steps.base.outputs.cache-primary-key }}
       - name: Save the lab's dependency build
         if: >-
-          github.ref == 'refs/heads/master' && github.event_name != 'push' &&
+          github.ref == 'refs/heads/master' &&
           steps.dependencies.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
