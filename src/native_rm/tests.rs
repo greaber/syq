@@ -1226,3 +1226,61 @@ fn names_in_one_directory_share_it_and_keep_their_own_identity() {
     assert_eq!((left("moved"), left("p/q/dir")), (1, 3));
     assert_eq!(fs::read(base.join("moved/b")).unwrap(), b"new");
 }
+
+/// When names looked up together run out of descriptors, those held ahead are
+/// let go and looked up again in their turn. A name that failed for another
+/// reason stays failed, whatever has taken its place since.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_shortage_does_not_forget_what_failed_ahead() {
+    const CHILD_ENV: &str = "SYQ_TEST_REMOVAL_LOW_FD_CHILD";
+    const TEST_NAME: &str = "native_rm::tests::a_shortage_does_not_forget_what_failed_ahead";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        use crate::process::CommandExt as _;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .status_guarded()
+            .unwrap();
+        assert!(status.success(), "low descriptor subprocess failed");
+        return;
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let base = temp.path();
+    // The first name needs more than 60 at a time. Those after it, two in each
+    // directory, are found first. They then hold 15, and need fewer than 50
+    // even if all are looked up at once.
+    let mut names = vec![format!("{}file", "d/".repeat(60))];
+    for index in 0..5 {
+        names.extend(["a", "b"].map(|name| format!("s{index}/{name}")));
+    }
+    names.extend(["bad/a", "bad/b"].map(str::to_owned));
+    for name in &names {
+        let path = base.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"data").unwrap();
+    }
+    // A directory is not removed by its name alone.
+    fs::remove_file(base.join("bad/a")).unwrap();
+    fs::create_dir(base.join("bad/a")).unwrap();
+    let selections = names
+        .iter()
+        .map(|name| selector(name.as_bytes(), NativeRemoveKind::File));
+    let selections: Vec<_> = selections.collect();
+    let directory = File::open(base).unwrap();
+    let resolver = Resolver::new(&directory, false, false).unwrap();
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    let open = crate::fsops::listed_open_descriptor_count(limits.rlim_cur).unwrap();
+    limits.rlim_cur = open as u64 + 70;
+    crate::fsops::set_nofile_limits(&limits).unwrap();
+
+    let found = resolver.resolve_all(&selections);
+    fs::remove_dir(base.join("bad/a")).unwrap();
+    fs::write(base.join("bad/a"), b"in its place").unwrap();
+    let found: Vec<_> = found.map(|(resolved, _)| resolved).collect();
+    let (bad, good) = (&found[11], &found[..11]);
+    assert!(good.iter().all(Result::is_ok));
+    let error = format!("{:#}", bad.as_ref().err().expect("it was a directory"));
+    assert!(error.contains("is a directory"), "{error}");
+    assert!(found[12].is_ok());
+}

@@ -4071,7 +4071,8 @@ fn lookup_share(spent: Duration, done: usize, left: usize) -> usize {
 const LOOKUP_SHARE: Duration = Duration::from_micros(200);
 
 /// The same on threads that end before this returns, for what runs before a
-/// process changes its environment (`Parallelism::Scoped`).
+/// process changes its environment (`Parallelism::Scoped`) or needs its threads
+/// for something else.
 pub(crate) fn look_up_scoped<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let started = Instant::now();
     let (mut results, rest) = map_until(

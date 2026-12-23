@@ -231,8 +231,10 @@ impl Resolver {
             let resolved = self.resolve(index as u64, selection, parents, &mut hops, &mut traces);
             ((resolved, traces), hops)
         };
+        // The threads end before anything is removed, so that they take none of
+        // those that removal needs.
         let first = self.first_in_shared(selections);
-        let first = crate::fsops::look_up_each(first, |(path, index)| {
+        let first_found = crate::fsops::look_up_scoped(&first, |&(_, index)| {
             // If this fails, it is what stops the removal. The others need no
             // directory then.
             let (resolution, hops) = resolve(index, &HashMap::new());
@@ -245,30 +247,34 @@ impl Resolver {
                     hops,
                 })
             });
-            (path, index, resolution, parent)
+            (resolution, parent)
         });
         let mut found: Vec<Option<Resolution>> = selections.iter().map(|_| None).collect();
         let mut parents = HashMap::new();
-        for (path, index, resolution, parent) in first {
+        for ((path, index), (resolution, parent)) in first.into_iter().zip(first_found) {
             parents.extend(parent.map(|parent| (path, parent)));
             found[index] = Some(resolution);
         }
-        let others = found.iter_mut().enumerate();
-        let others: Vec<_> = others.filter(|(_, found)| found.is_none()).collect();
-        crate::fsops::look_up_each(others, |(index, found)| {
-            *found = Some(resolve(index, &parents).0);
-        });
+        let others = (0..selections.len()).filter(|&index| found[index].is_none());
+        let others: Vec<_> = others.collect();
+        let others_found =
+            crate::fsops::look_up_scoped(&others, |&index| resolve(index, &parents).0);
         drop(parents);
+        for (index, resolution) in others.into_iter().zip(others_found) {
+            found[index] = Some(resolution);
+        }
         let mut found = found.into_iter();
         let mut together = true;
         (0..selections.len()).map(move |index| match found.next().flatten() {
             Some((resolved, traces)) if !is_shortage(&resolved) => (resolved, traces),
             _ => {
                 // Those looked up together hold more descriptors than there
-                // are. Let go of what is held ahead, and go on one by one.
+                // are. Let go of those held ahead, and go on one by one. What
+                // has failed otherwise holds none, and stays failed.
                 if std::mem::take(&mut together) {
-                    found = Vec::new().into_iter();
-                    crate::fsops::wait_for_metadata_pool();
+                    let failed = |found: &Resolution| found.0.is_err() && !is_shortage(&found.0);
+                    let failed: Vec<_> = found.by_ref().map(|found| found.filter(failed)).collect();
+                    found = failed.into_iter();
                 }
                 resolve(index, &HashMap::new()).0
             }
