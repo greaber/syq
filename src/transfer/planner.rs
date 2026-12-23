@@ -7027,6 +7027,7 @@ impl Planner<'_> {
         if !changes && !representative {
             return false;
         }
+        self.ask_about_receiver(dst);
         // Without the receiving account the receiver decides alone.
         let Ok(uid) = self.receiver_uid() else {
             return false;
@@ -7266,24 +7267,48 @@ impl Planner<'_> {
     /// asked once, of the directory `dst` is in. A preview asks without
     /// letting the receiver create anything anyone could see.
     fn new_file_owner(&mut self, dst: &[u8]) -> Option<crate::proto::NewFileOwner> {
+        if self.new_file_owner.is_none() {
+            let request = self.new_file_owner_request(dst)?;
+            self.announce_before_asking(true);
+            let response = self.dst.call(request).ok()?;
+            self.new_file_owner = new_file_owner_reply(response);
+        }
+        self.new_file_owner
+    }
+
+    fn new_file_owner_request(&self, dst: &[u8]) -> Option<Request> {
         if self.opts.restricted_receiver && dst == self.dst_root {
             // The grant for an exact file excludes observations of its parent.
             return None;
         }
-        if self.new_file_owner.is_none() {
-            self.announce_before_asking(true);
-            let request = Request::NewFileOwner {
-                // Exact placement retains the parent, including "." for a bare name.
-                path: parent_path(dst),
-                probe: !self.opts.dry_run,
-                check_link_counts: self.opts.dry_run && dst == self.dst_root,
-            };
-            self.new_file_owner = match ok(self.dst.call(request).ok()?, "new file owner").ok()? {
-                Response::NewFileOwner(owner) => Some(owner),
-                _ => None,
-            };
+        Some(Request::NewFileOwner {
+            // Exact placement retains the parent, including "." for a bare name.
+            path: parent_path(dst),
+            probe: !self.opts.dry_run,
+            check_link_counts: self.opts.dry_run && dst == self.dst_root,
+        })
+    }
+
+    /// Ask for the receiving account and for `new_file_owner` in one round
+    /// trip, if neither is known yet. What this does not learn is asked again.
+    fn ask_about_receiver(&mut self, dst: &[u8]) {
+        if self.receiver_uid.is_some() || self.new_file_owner.is_some() {
+            return;
         }
-        self.new_file_owner
+        let Some(request) = self.new_file_owner_request(dst) else {
+            return;
+        };
+        self.announce_before_asking(true);
+        let Ok(account) = self.dst.send_pending(Request::ReceiverUser) else {
+            return;
+        };
+        let owner = self.dst.send_pending(request);
+        if let Ok(Response::ReceiverUser(uid)) = self.dst.take_reply(account) {
+            self.receiver_uid = Some(uid);
+        }
+        if let Ok(response) = owner.and_then(|owner| self.dst.take_reply(owner)) {
+            self.new_file_owner = new_file_owner_reply(response);
+        }
     }
 
     /// Whether a file a root receiver creates at `dst` might get a group
@@ -7939,6 +7964,13 @@ fn request_sized(mut ops: Vec<Op>) -> Vec<Vec<Op>> {
         return parts;
     }
     vec![ops]
+}
+
+fn new_file_owner_reply(response: Response) -> Option<crate::proto::NewFileOwner> {
+    match ok(response, "new file owner").ok()? {
+        Response::NewFileOwner(owner) => Some(owner),
+        _ => None,
+    }
 }
 
 /// Metadata or link operations of a kind that each used to go in a request
