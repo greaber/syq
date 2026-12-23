@@ -28,24 +28,43 @@ def absent(key):
         raise AssertionError('unexpected published object: '+key)
 
 
+connected = False
+
+
 def connect():
+    global connected
+    if connected:
+        return
     run('syq', 'persist', 'receive', 'on', '--name', 'laptop', '--notify', 'off',
         '--auto-approve-root', str(Path.home()))
     run('syq', 'persist', 'connect', 'source')
     run('syq', 'persist', 'receive', 'wait', 'source', '--timeout', '30')
+    connected = True
+
+
+def disconnect_receiver():
+    global connected
+    run('syq', 'persist', 'receive', 'off')
+    connected = False
 
 
 def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, redirection='', pipe_input=False, mapping=None, removal=False):
     if ok is None:
         ok = allow and not interrupt
     connect()
-    command = ['syq', 'cp', '--auth-from', '@laptop', '--s3-profile', 'storage-test',
-               '--s3-endpoint', endpoint, '--s3-region', 'us-east-1', '--no-progress',
-               '--performance-tuning=s3-part-size=5M,s3-parts-per-object=1', '--s3-retries=0',
-               '--resource-limits=bandwidth=2MiB', '--results', '/tmp/syq-storage-authorization/progress', *arguments]
-    if removal:
-        command[1] = 'rm'
-        command = [item for item in command if not item.startswith(('--performance-tuning=', '--resource-limits='))]
+    command = ['syq', 'rm' if removal else 'cp', '--auth-from', '@laptop', '--s3-profile', 'storage-test',
+               '--s3-endpoint', endpoint, '--s3-region', 'us-east-1', '--no-progress', '--s3-retries=0',
+               '--results', '/tmp/syq-storage-authorization/progress']
+    if not removal:
+        command.append('--performance-tuning=s3-part-size=5M,s3-parts-per-object=1')
+        if allow and (disconnect or interrupt):
+            # Throttle only transfers that synchronize mid-copy (disconnection or
+            # interruption). Mixed callback runs move three copies of `source`
+            # (48 MiB), so 6 MiB/s still leaves >7s after the first 5 MiB part;
+            # single-file 16 MiB transfers keep 2 MiB/s for safe CI headroom.
+            limit = '6MiB' if mapping else '2MiB'
+            command.append(f'--resource-limits=bandwidth={limit}')
+    command.extend(arguments)
     if mapping:
         command = ['python3', '/usr/local/libexec/syq-storage-streams.py', mapping, *command]
     remote = 'rm -f /tmp/syq-storage-authorization/progress && test ! -e ~/.aws/credentials && test -z "${AWS_ACCESS_KEY_ID:-}" && echo $$ > /tmp/syq-storage-authorization/copy.pid && ' + ('cat /tmp/syq-storage-authorization/source | ' if pipe_input else '') + 'exec ' + shlex.join(command) + redirection
@@ -88,7 +107,7 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
                 time.sleep(.2)
             else:
                 raise AssertionError('authorization preparation deadline: ' + last + ''.join(errors))
-            run('syq', 'persist', 'receive', 'off')
+            disconnect_receiver()
             assert process.poll() is None, ('copy ended before disconnection check', process.returncode, ''.join(errors))
         if interrupt:
             deadline = time.monotonic() + 20
@@ -102,7 +121,7 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
                     break
                 assert process.poll() is None, (last, ''.join(errors))
                 print('Waiting for interruption point:', last, flush=True)
-                time.sleep(.5)
+                time.sleep(.2)
             else:
                 raise AssertionError('interruption deadline: ' + last)
             pid = run('ssh', 'source', 'cat /tmp/syq-storage-authorization/copy.pid').strip()
@@ -368,7 +387,7 @@ with tempfile.TemporaryDirectory(prefix='syq-storage-authorization-') as directo
                     checks.BUCKET = original_bucket
         finally:
             try:
-                run('syq', 'persist', 'receive', 'off')
+                disconnect_receiver()
                 if checks is not None:
                     checks.clean()
             finally:
