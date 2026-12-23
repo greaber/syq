@@ -43,6 +43,7 @@ in a bucket.
 
 A file whose contents can't be read is an error only if the other side has one of
 the same size. An S3 object counts as a file here, even if it holds a symlink.
+The size of a symlink is the byte length of its target.
 
 In a bucket, syq also looks up the metadata of every object that is a file or
 symlink on the other side, whatever its size. If that fails, it is an error.

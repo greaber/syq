@@ -87,7 +87,7 @@ pub(crate) const LOCAL_WINDOW: usize = 3 << 20;
 /// What may be hashed unasked if either tree is not in this process. An equal tree
 /// with more contents than this takes up to one round trip longer than it would
 /// without a limit, and one that has nothing in common reads this much in vain.
-/// Each file that grows while it is hashed can add up to about two MiB.
+/// Each file that grows while it is hashed can add up to one MiB.
 pub(crate) const UNASKED: u64 = 64 << 20;
 /// What a file takes of that at least, since to open it takes time as well.
 const UNASKED_FILE: u64 = 1 << 10;
