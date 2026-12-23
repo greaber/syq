@@ -418,9 +418,11 @@ fn the_number_follows_from_what_is_left_and_the_first_answers() {
     assert_eq!(limit(10_000, 0.01, 0.0, &[], 64), (LEAST, 64));
     // The path may have room for more, but not for what the connections cost. No more than
     // allowed start.
-    let start = |path, cost, most| {
+    let start = |path, cost: Option<f64>, most| {
         let mut opening = Opening::new(10_000, 1000, Duration::from_millis(40));
         let began = opening.began;
+        // How long uploads have taken by then does not matter.
+        opening.uploads.usual = cost.map(|_| 0.1);
         opening.next(began, (LEAST, began, most), Some((path, cost)))
     };
     let known = [None, Some(0.01), Some(0.0005)];

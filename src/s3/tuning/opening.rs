@@ -174,9 +174,10 @@ impl Opening {
             };
             self.cost = cost.map(|cost| cost.max(LITTLE));
             // It is no harm if a few too many use the connections that there are. Either
-            // measure may have been held up by something else.
+            // measure may have been held up by something else. If connections get lost,
+            // this is known late, and answers may take longer already.
             let each = self.cost.map_or(path, |cost| cost.min(path));
-            let start = (2.0 * wait / (share * each)) as usize;
+            let start = (2.0 * self.round / (share * each)) as usize;
             return start.clamp(before, FAR_SMALL_REQUESTS).min(most);
         };
         // A new connection takes two round trips to open.
