@@ -537,7 +537,8 @@ mod tests {
             segment: engine::SMALL_SEGMENT,
         };
         let client = Client::new(route, &SECRET, || false, || ()).unwrap();
-        for first in ["client", "server"] {
+        // Which end the other could leave without an answer is up to chance.
+        for attempt in 0..20 {
             let asking = client.connect().unwrap();
             let (mut reader, mut writer) = asking.clone().split();
             writer.write_all(b"question").unwrap();
@@ -548,7 +549,7 @@ mod tests {
             answer.write_all(b"answer").unwrap();
             answer.flush().unwrap();
             reader.read_exact(&mut [0; 6]).unwrap();
-            if first == "client" {
+            if attempt % 2 == 0 {
                 drop((reader, writer));
                 assert_eq!(asked.read(&mut [0; 1]).unwrap(), 0);
                 drop((asked, answer));
@@ -557,12 +558,15 @@ mod tests {
                 assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
                 drop((reader, writer));
             }
-            // An end that hears nothing more asks over a dozen times by then. A
-            // few times may only mean that this machine is busy.
-            std::thread::sleep(Duration::from_millis(400));
-            for end in [&asking, &served] {
-                let resent = end.report().counters.packets_resent;
-                assert!(resent < 12, "{first} first: {resent} packets sent again");
+            // An end that hears nothing more gives up after some seconds.
+            let confirmed = |end: &Stream| {
+                let state = end.0.state();
+                let failed = state.failed.filter(|_| !state.confirmed);
+                assert_eq!(failed, None, "attempt {attempt}");
+                state.confirmed
+            };
+            while !(confirmed(&asking) && confirmed(&served)) {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         stop.store(true, Ordering::SeqCst);

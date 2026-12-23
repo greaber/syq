@@ -34,6 +34,28 @@ pub(super) fn serve(
     }
     let length: usize = headers["content-length"].parse().unwrap();
     let source = Path::new(directory).join(path.rsplit('/').next().unwrap());
+    if matches!(case, "file-body-shrink" | "file-body-change") {
+        // At once, since the connection may take in the whole body.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap();
+        if case == "file-body-shrink" {
+            file.set_len(1024 * 1024).unwrap();
+        } else {
+            use std::os::unix::fs::FileExt;
+            file.write_all_at(&[CHANGED], length as u64 - 1).unwrap();
+        }
+        // Record whether a whole body still arrived, unless syq was faster and
+        // had read all of it before.
+        let mut body = Vec::new();
+        let _ = (&mut *socket).take(length as u64).read_to_end(&mut body);
+        if body.len() == length {
+            gate.1.store(body != patterned(length), Ordering::Release);
+            reply(socket, 200, &[("ETag".into(), "\"x\"".into())], b"", false);
+        }
+        return;
+    }
     let expected = std::fs::read(&source).unwrap();
     match case {
         "file-body-cut-once" if !gate.0.swap(true, Ordering::AcqRel) => {
@@ -42,27 +64,6 @@ pub(super) fn serve(
             socket.read_exact(&mut start).unwrap();
             assert_eq!(start, expected[..start.len()]);
             let _ = socket.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-        "file-body-shrink" | "file-body-change" => {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&source)
-                .unwrap();
-            if case == "file-body-shrink" {
-                file.set_len(1024 * 1024).unwrap();
-            } else {
-                use std::os::unix::fs::FileExt;
-                file.write_all_at(&[!expected[length - 1]], length as u64 - 1)
-                    .unwrap();
-            }
-            // Record whether the whole body still arrived.
-            let mut body = Vec::new();
-            let _ = (&mut *socket).take(length as u64).read_to_end(&mut body);
-            if body.len() == length {
-                gate.1.store(true, Ordering::Release);
-                reply(socket, 200, &[("ETag".into(), "\"x\"".into())], b"", false);
-            }
             return;
         }
         _ => {}
@@ -101,6 +102,9 @@ const STREAMED: usize = 9 << 20;
 fn patterned(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
+
+/// A byte that `patterned` never has.
+const CHANGED: u8 = 255;
 
 fn start(case: &str, temp: &Path) -> Server {
     let fault = format!("file-body-{case}:{}", temp.join("source").display());

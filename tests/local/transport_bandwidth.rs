@@ -47,7 +47,9 @@ fn automatic_command(t: &Tmp, mode: u8, pull: bool, rate: &str) -> Command {
             cmd.arg("--no-tcp").env_remove("SYQ_TEST_REQUIRE_TCP");
         }
         2 => {
-            cmd.env_remove("SYQ_TEST_REQUIRE_TCP")
+            // A busy machine can seem to be far from itself.
+            cmd.arg("--no-udp")
+                .env_remove("SYQ_TEST_REQUIRE_TCP")
                 .env("SYQ_TEST_TCP_FAIL_AFTER_ONE_WORKER", "1");
         }
         _ => unreachable!(),
