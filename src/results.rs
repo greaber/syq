@@ -60,7 +60,8 @@ pub(crate) const SOURCES: &str = "move_sources";
 /// limits the length of a line.
 const SOURCES_TOGETHER: usize = 4096;
 
-/// Whether this is the copy of a move, which removes only what that copied.
+/// Whether this is the copy of a move, which removes only what that copied. Only
+/// `syq mv` reads its results, and what they say of the copy as a whole.
 pub(crate) fn tells_sources(args: &Args) -> bool {
     args.copy_policy.moving && !args.dry_run
 }
@@ -774,6 +775,9 @@ impl ResultsWriter {
     }
 
     pub fn emit_progress(&self, progress: &ProgressRecord<'_>) {
+        if self.tells_sources {
+            return;
+        }
         self.write(typed("progress", progress));
     }
 
@@ -996,6 +1000,10 @@ impl ResultsWriter {
         listing: ReceiverListing,
         metadata: Option<&crate::mapping::Metadata>,
     ) {
+        // To write and read this takes longer than to copy a small file.
+        if self.tells_sources && op.disposition == "succeeded" {
+            return;
+        }
         if self.destination_reports {
             if op.disposition == "succeeded" {
                 return;
@@ -1316,6 +1324,60 @@ mod tests {
             }
             let expected = count.filter(|_| tells).unwrap_or(0);
             assert!(told == (0..expected).flat_map(key).collect::<Vec<u8>>());
+        }
+    }
+
+    /// `syq mv` would only pass over a record of each file that its copy has copied.
+    #[test]
+    fn a_moves_copy_writes_no_record_of_each_file() {
+        for moves in [false, true] {
+            let sink = Sink::default();
+            let mut writer = ResultsWriter::new(Box::new(sink.clone()));
+            writer.tells_sources = moves;
+            for disposition in ["succeeded", "failed"] {
+                writer.emit_operation(&OperationRecord {
+                    action: "transfer_file",
+                    dst: disposition.as_bytes(),
+                    src: None,
+                    kind: "file",
+                    disposition,
+                    bytes: Some(1),
+                    attempts: Some(1),
+                    retryable: None,
+                    class: None,
+                    os_kind: None,
+                    message: None,
+                });
+            }
+            writer.emit_progress(&ProgressRecord {
+                activity: None,
+                bytes_done: 1,
+                bytes_total: 1,
+                bytes_unchanged: 0,
+                files_done: 1,
+                files_total: 1,
+                files_unchanged: 0,
+                files_excluded: 0,
+                scanned: 1,
+                scan_done: true,
+                timings: Default::default(),
+                rate_bytes_per_second: 0,
+                eta_ms: None,
+            });
+            writer.emit_result(&ResultRecord::new(Status::Failed, 23, false));
+            let written = sink.0.lock().unwrap();
+            let written = std::str::from_utf8(&written).unwrap();
+            let records = written.lines().map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                let disposition = record["disposition"].as_str().unwrap_or_default();
+                format!("{} {disposition}", record["type"].as_str().unwrap())
+            });
+            let mut expected = vec!["operation_result failed", "result "];
+            if !moves {
+                expected.insert(0, "operation_result succeeded");
+                expected.insert(2, "progress ");
+            }
+            assert_eq!(records.collect::<Vec<_>>(), expected);
         }
     }
 
