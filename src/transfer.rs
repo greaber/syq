@@ -2034,6 +2034,12 @@ fn attempt_small_copy(
             .clone()
             .map(|text| (text, opts.expressions.now)),
         directory,
+        // A restricted receiver's copy creates it through the engine.
+        create_directory: args
+            .receiver
+            .restricted_grant
+            .is_none()
+            .then_some(NEW_DIRECTORY_MODE),
         symlink_policy: opts.operator_symlink_policy,
         request_prefix,
         identity: SmallCopyIdentity {
@@ -2157,9 +2163,16 @@ fn attempt_small_copy(
     // Preparation selects the destination directory on the receiver. After
     // that, a rejected copy leaves the session changed, so it cannot decline.
     let mut prepared = false;
+    // The engine may go on with a directory that the offer created.
+    let note_directory = |created: bool| {
+        if created && args.native.placement == Placement::Into {
+            progress.container_created.store(true, Relaxed);
+        }
+    };
     let response = match dst_ctl.call(Request::PrepareSmallFiles(request))? {
-        Response::SmallFilesPrepared(needed) => {
+        Response::SmallFilesPrepared { needed, created } => {
             prepared = true;
+            note_directory(created);
             if needed.len() != entries.len() {
                 bail!("small copy returned a mismatched selection count");
             }
@@ -2245,6 +2258,9 @@ fn attempt_small_copy(
         }
         other => other,
     };
+    if let Response::SmallFilesCopied(response) = &response {
+        note_directory(response.created);
+    }
     let results = match response {
         Response::SmallFilesCopied(SmallCopyResponse {
             outcome: SmallCopyOutcome::Published(results),
@@ -2518,11 +2534,9 @@ fn attempt_small_copy(
     drop(_native_work);
     drop(finalization);
     progress.finish(exit_code == 0);
-    // The shortcut can only publish into an existing directory. A missing
-    // container sends the copy through the ordinary planner.
     let mut terminal = progress.result_record(status, exit_code, false, false, false);
     if args.native.placement == Placement::Into {
-        terminal.container_created = Some(false);
+        terminal.container_created = Some(progress.container_created.load(Relaxed));
     }
     let elapsed = progress.display_elapsed().as_secs_f64();
     if !args.quiet && !args.output.suppress_summary {
@@ -2531,7 +2545,10 @@ fn attempt_small_copy(
             Some(summary::Details {
                 progress,
                 opts,
-                container: None,
+                container: progress
+                    .container_created
+                    .load(Relaxed)
+                    .then(|| display_plan_target(dst, &operator_dst_root, args)),
                 target: display_plan_target(
                     dst,
                     if targets.len() == 1 {
@@ -4816,20 +4833,77 @@ fn run_transfer(
             other => bail!("unexpected response {other:?}"),
         }
     }
-    // The directory a copy to a remote destination is likely to write into.
-    // Its receiver looks the destination up and prepares that directory in
-    // one round trip. Placements that require a new or existing target settle
-    // it between the two, and so does `--existing`.
-    let prepared_directory = (args.receiver.restricted_grant.is_none()
+    // Whether the copy fills or goes into a destination that is missing,
+    // rather than creating one file there.
+    let missing_is_dir = match args.native.placement {
+        Placement::Into => true,
+        Placement::As => false,
+        Placement::Rsync => {
+            multiple_source_operands || dst.copies_contents() || args.files_from.is_some()
+        }
+    };
+    // The directory `--into-new` names is created without replacing
+    // anything: one another program creates there after it was found missing
+    // is refused as an earlier one is.
+    let root_create_condition = if args.native.target_existence == Existence::New
+        && missing_is_dir
+        && crate::checks::enabled(crate::checks::Check::ExistingFileConditions)
+    {
+        TargetCondition::Absent
+    } else {
+        TargetCondition::Any
+    };
+    // A directory target takes a contents source's metadata, which the
+    // planner sends only once it has scanned the source root. When its
+    // permissions or group are copied, create the root private until they
+    // have landed; the value is the mode it would otherwise have been
+    // created with. Otherwise `syq rsync` creates it as rsync creates any
+    // new directory: with its source's mode and owner access, which it
+    // loses at the end if its source has none, so an interrupted copy
+    // leaves it as it ends. Native cp creates it as `mkdir` does.
+    let contents_source = srcs.iter().position(Location::copies_contents).filter(|_| {
+        missing_is_dir
+            && !args.dry_run
+            && !args.existing
+            && args.files_from.is_none()
+            && args.mapping.input.is_none()
+    });
+    let new_root_is_private =
+        contents_source.is_some() && opts.flags & (flags::MODE | flags::GROUP) != 0;
+    // Registering the source root read its mode, so this takes no lookup.
+    let root_source_mode = contents_source
+        .filter(|_| !new_root_is_private && opts.rsync_creation)
+        .and_then(|index| {
+            source_roots.get().expect("source roots registered")[index].directory_mode
+        });
+    let new_directory_mode = if new_root_is_private {
+        0o700
+    } else {
+        root_source_mode.unwrap_or(NEW_DIRECTORY_MODE)
+    };
+    // The receiver of a copy to a remote destination looks the destination up
+    // and prepares the directory the copy writes into in one round trip. It
+    // also creates that directory if it is missing, unless something can still
+    // stop the copy before then.
+    let prepares_destination = args.receiver.restricted_grant.is_none()
         && dst.is_remote()
         && !srcs[0].is_remote()
         && !expand_exact_home
-        && !args.existing
-        && args.native.target_existence == Existence::Any)
-        .then(|| match args.native.placement {
-            Placement::Into | Placement::Rsync => operator_dst_root.clone(),
-            Placement::As => parent_path(&operator_dst_root),
-        });
+        && !args.existing;
+    // Once a directory that must be new exists, the same command fails.
+    // So confirm the source before creating it, unless that waits for
+    // the scan anyway. A source directory is held open, so nothing can
+    // take its place.
+    let confirms_sources = args.native.placement == Placement::Into
+        && args.native.target_existence == Existence::New
+        && !defer_destination_mutations
+        && source_roots
+            .get()
+            .expect("source roots registered")
+            .iter()
+            .any(|root| root.expected_leaf.is_some());
+    let mut confirmed = None;
+    let mut created_destination = None;
     let mut prepared_destination = None;
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
@@ -4837,19 +4911,51 @@ fn run_transfer(
     } else {
         // Only a missing entry establishes a fresh destination. In particular,
         // permission denial must not bypass existing-file selection policies.
-        let entry = match &prepared_directory {
-            Some(directory) => prepare_destination(
+        let entry = if prepares_destination {
+            if confirms_sources {
+                confirmed = Some(confirm_sources(
+                    &mut *src_ctl,
+                    srcs,
+                    source_roots.get().expect("source roots registered"),
+                    &args,
+                ));
+            }
+            let creates = !args.dry_run
+                && !defer_destination_mutations
+                && args.native.target_existence != Existence::Existing
+                && confirmed.as_ref().is_none_or(Result::is_ok)
+                && check_native_sources(
+                    &args,
+                    srcs,
+                    source_roots.get().expect("source roots registered"),
+                )
+                .is_ok();
+            let within = match args.native.placement {
+                Placement::Into => DestinationDirectory::Root,
+                Placement::As => DestinationDirectory::Parent(parent_path(&operator_dst_root)),
+                Placement::Rsync => DestinationDirectory::ByType {
+                    parent: parent_path(&operator_dst_root),
+                    create_root: missing_is_dir,
+                },
+            };
+            hold_after_target_precondition_for_test(&args)?;
+            prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
-                directory,
+                within,
                 opts.operator_symlink_policy,
                 opts.widen_dirs != WidenDirs::All,
+                creates.then_some(NewDestinationDirectory {
+                    mode: new_directory_mode,
+                    require_absent: root_create_condition == TargetCondition::Absent,
+                }),
             )
             .map(|prepared| {
                 prepared_destination = prepared.selected;
                 prepared.entry
-            }),
-            None => inspect_placement_target(&mut *dst_ctl, &operator_dst_root),
+            })
+        } else {
+            inspect_placement_target(&mut *dst_ctl, &operator_dst_root)
         }
         .map_err(|error| with_failure_hint(&opts, error))?;
         // Rsync retains its destination-directory compatibility rule. Native
@@ -4993,7 +5099,7 @@ fn run_transfer(
                 bail!("destination must be a directory when copying multiple sources")
             }
             Some(_) => false,
-            None => multiple_source_operands || dst.copies_contents() || args.files_from.is_some(),
+            None => missing_is_dir,
         },
     };
     // Whether a source fills the destination directory itself, as a contents
@@ -5031,44 +5137,18 @@ fn run_transfer(
             );
         }
     }
-    if args.native.interface != Interface::Rsync {
-        // Native selectors are structural: validate every selected root before
-        // a missing --into target can be created. The registered selection is
-        // authoritative here, so its operator path is not resolved again.
-        // Named symlinks are reported together, as a glob can name several.
-        let mut links = Vec::new();
-        for (source, root) in srcs
-            .iter()
-            .zip(source_roots.get().expect("source roots registered"))
-        {
-            let kind = registered_kind(root);
-            if refuses_named_symlink(source.selection, kind) {
-                links.push(source.path.as_slice());
-            } else {
-                validate_native_source_type(&source.path, source.selection, kind)?;
-            }
-        }
-        if !links.is_empty() {
-            return Err(named_symlink_sources_error(&links, srcs.len()));
-        }
-        // Once a directory that must be new exists, the same command fails.
-        // So confirm the source before creating it, unless that waits for
-        // the scan anyway. A source directory is held open, so nothing can
-        // take its place.
-        let roots = source_roots.get().expect("source roots registered");
-        if args.native.placement == Placement::Into
-            && args.native.target_existence == Existence::New
-            && !defer_destination_mutations
-            && roots.iter().any(|root| root.expected_leaf.is_some())
-        {
-            stat_registered_sources(&mut *src_ctl, srcs, roots, &args, |source, entry| {
-                entry?
-                    .with_context(|| format!("source {} does not exist", display(&source.path)))?;
-                Ok(())
-            })?;
+    // A missing --into target is created only after this, wherever that is.
+    let roots = source_roots.get().expect("source roots registered");
+    check_native_sources(&args, srcs, roots)?;
+    if confirms_sources {
+        match confirmed {
+            Some(confirmed) => confirmed?,
+            None => confirm_sources(&mut *src_ctl, srcs, roots, &args)?,
         }
     }
-    hold_after_target_precondition_for_test(&args)?;
+    if !prepares_destination {
+        hold_after_target_precondition_for_test(&args)?;
+    }
 
     // Select and retain the receiver-side directory that gives the operator's
     // destination its meaning. Every connection later enters this exact inode
@@ -5116,11 +5196,10 @@ fn run_transfer(
     // has just created open: every request reaches that very directory.
     let mut new_root = None;
     let mut prepared_filesystem = None;
-    let mut directory_selection = if let Some(prepared) = prepared_destination.filter(|_| {
-        // rsync's single file goes beside, not into, a missing directory.
-        prepared_directory.as_ref() == Some(&operator_directory)
-            && request_prefix == operator_directory
-    }) {
+    let mut directory_selection = if let Some(prepared) = prepared_destination
+        .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)
+    {
+        created_destination = prepared.created;
         prepared_filesystem = prepared.filesystem;
         if let Some(ticket) = prepared.ticket {
             let selection = prepared
@@ -5607,37 +5686,7 @@ fn run_transfer(
     let root_creatable = dst_root_entry.is_none() && dst_is_dir && !args.existing;
     let mut create_root = root_creatable && !args.dry_run;
     let dry_run_creates_root = root_creatable && args.dry_run;
-    // The directory `--into-new` names is created without replacing
-    // anything: one another program creates there after the check above is
-    // refused as the check refuses it.
-    let root_create_condition = if args.native.target_existence == Existence::New
-        && dst_is_dir
-        && crate::checks::enabled(crate::checks::Check::ExistingFileConditions)
-    {
-        TargetCondition::Absent
-    } else {
-        TargetCondition::Any
-    };
-    // A directory target takes a contents source's metadata, which the
-    // planner sends only once it has scanned the source root. When its
-    // permissions or group are copied, create the root private until they
-    // have landed; the value is the mode it would otherwise have been
-    // created with. Otherwise `syq rsync` creates it as rsync creates any
-    // new directory: with its source's mode and owner access, which it
-    // loses at the end if its source has none, so an interrupted copy
-    // leaves it as it ends. Native cp creates it as `mkdir` does.
-    let contents_source = srcs.iter().position(Location::copies_contents).filter(|_| {
-        create_root && dst_is_dir && args.files_from.is_none() && args.mapping.input.is_none()
-    });
-    let mut private_root = (contents_source.is_some()
-        && opts.flags & (flags::MODE | flags::GROUP) != 0)
-        .then_some(NEW_DIRECTORY_MODE);
-    // Registering the source root read its mode, so this takes no lookup.
-    let root_source_mode = contents_source
-        .filter(|_| private_root.is_none() && opts.rsync_creation)
-        .and_then(|index| {
-            source_roots.get().expect("source roots registered")[index].directory_mode
-        });
+    let mut private_root = (create_root && new_root_is_private).then_some(NEW_DIRECTORY_MODE);
     let defer_operator_directory_creation = use_operator_anchor
         && directory_selection.is_none()
         && may_create_directories
@@ -5679,14 +5728,15 @@ fn run_transfer(
             } else {
                 TargetCondition::Any
             };
-            let (selection, created, anchor, entry) = create_anchored_directory(
-                &mut *dst_ctl,
-                condition,
-                private_root
-                    .filter(|_| dst_is_dir)
-                    .map_or_else(|| root_source_mode.unwrap_or(NEW_DIRECTORY_MODE), |_| 0o700),
-                request_prefix.clone(),
-            )
+            let (selection, created, anchor, entry) = match created_destination.take() {
+                Some(result) => created_directory(result, request_prefix.clone()),
+                None => create_anchored_directory(
+                    &mut *dst_ctl,
+                    condition,
+                    new_directory_mode,
+                    request_prefix.clone(),
+                ),
+            }
             .map_err(|error| {
                 new_root_refused(
                     error,
@@ -5740,11 +5790,7 @@ fn run_transfer(
             &mut *dst_ctl,
             (&dst_root, &shown),
             root_create_condition,
-            if private_root.is_some() {
-                0o700
-            } else {
-                root_source_mode.unwrap_or(NEW_DIRECTORY_MODE)
-            },
+            new_directory_mode,
         )
         .map_err(|error| new_root_refused(error, root_create_condition, &shown))?;
         mutation_root_condition = target_identity(&created);
@@ -7788,6 +7834,47 @@ fn registered_kind(root: &RegisteredSourceRoot) -> Kind {
         .map_or(Kind::Dir, |leaf| crate::fsops::entry_kind(leaf.file_type))
 }
 
+/// Native selectors are structural: validate every selected root before a
+/// missing --into target can be created. The registered selection is
+/// authoritative here, so its operator path is not resolved again. Named
+/// symlinks are reported together, as a glob can name several.
+fn check_native_sources(
+    args: &Args,
+    sources: &[Location],
+    roots: &[RegisteredSourceRoot],
+) -> Result<()> {
+    if args.native.interface == Interface::Rsync {
+        return Ok(());
+    }
+    let mut links = Vec::new();
+    for (source, root) in sources.iter().zip(roots) {
+        let kind = registered_kind(root);
+        if refuses_named_symlink(source.selection, kind) {
+            links.push(source.path.as_slice());
+        } else {
+            validate_native_source_type(&source.path, source.selection, kind)?;
+        }
+    }
+    if links.is_empty() {
+        Ok(())
+    } else {
+        Err(named_symlink_sources_error(&links, sources.len()))
+    }
+}
+
+/// Check that every source still exists.
+fn confirm_sources(
+    conn: &mut dyn Conn,
+    sources: &[Location],
+    roots: &[RegisteredSourceRoot],
+    args: &Args,
+) -> Result<()> {
+    stat_registered_sources(conn, sources, roots, args, |source, entry| {
+        entry?.with_context(|| format!("source {} does not exist", display(&source.path)))?;
+        Ok(())
+    })
+}
+
 /// Pipeline a bounded number of lookups, one request per argument. Each
 /// argument keeps its own follow policy and endpoint error. Apply results in
 /// argument order and drain the issued lookups if validation stops early.
@@ -8041,16 +8128,18 @@ fn destination_filesystem_info(
 fn prepare_destination(
     conn: &mut dyn Conn,
     root: &[u8],
-    directory: &[u8],
+    within: DestinationDirectory,
     symlink_policy: OperatorSymlinkPolicy,
     require_search: bool,
+    create: Option<NewDestinationDirectory>,
 ) -> Result<PreparedDestination> {
     match ok(
         conn.call(Request::PrepareDestination {
             root: root.to_vec(),
-            directory: directory.to_vec(),
+            within,
             symlink_policy,
             require_search,
+            create,
         })?,
         "inspect placement target",
     )? {
@@ -8107,6 +8196,26 @@ fn create_anchored_directory(
         ino: anchor.ino,
     };
     Ok((anchor, created, destination, entry))
+}
+
+/// What `create_anchored_directory` returns, where `prepare_destination` had
+/// the receiver create the directory.
+fn created_directory(
+    result: std::result::Result<CreatedDestination, WireError>,
+    request_prefix: PathBytes,
+) -> Result<(DirectoryAnchor, bool, DestinationAnchor, Entry)> {
+    let created = result
+        .map_err(endpoint_error)
+        .context("create destination directory")?;
+    let destination = DestinationAnchor {
+        destination: RegisteredDestinationRoot {
+            ticket: created.ticket,
+            request_prefix,
+        },
+        dev: created.anchor.dev,
+        ino: created.anchor.ino,
+    };
+    Ok((created.anchor, created.created, destination, created.entry))
 }
 
 fn activate_control_destination(

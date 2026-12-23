@@ -7097,33 +7097,43 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
 }
 
 /// A directory the copy created stays its destination when another takes its
-/// name.
+/// name, whether a small copy's offer created it or the ordinary engine did.
 #[cfg(debug_assertions)]
 #[test]
 fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
-    let t = Tmp::new();
-    let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
-    for name in &names {
-        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    for (engine, barrier) in [
+        (true, "SYQ_TEST_DESTINATION_ANCHOR"),
+        (false, "SYQ_TEST_SMALL_OFFER"),
+    ] {
+        let t = Tmp::new();
+        let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}")), name.as_bytes());
+        }
+        fs::create_dir(t.path("outside")).unwrap();
+        let (ready, continuation) = (t.path("ready"), t.path("continue"));
+        let mut command = named_file_push(&t, &names);
+        if engine {
+            command.env("SYQ_TEST_DISABLE_SMALL_COPY", "1");
+        }
+        let ready_name = if engine { "ED_FILE" } else { "_READY_FILE" };
+        let mut child = command
+            .env(format!("{barrier}{ready_name}"), &ready)
+            .env(format!("{barrier}_CONTINUE_FILE"), &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the new destination");
+        fs::rename(t.path("dst"), t.path("moved")).unwrap();
+        std::os::unix::fs::symlink(t.path("outside"), t.path("dst")).unwrap();
+        release_confinement_barrier(&continuation);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        for name in &names {
+            assert_eq!(read(&t.path(&format!("moved/{name}"))), name.as_bytes());
+        }
+        assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
     }
-    fs::create_dir(t.path("outside")).unwrap();
-    let (ready, continuation) = (t.path("ready"), t.path("continue"));
-    let mut child = named_file_push(&t, &names)
-        .env("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready)
-        .env("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &continuation)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "the new destination");
-    fs::rename(t.path("dst"), t.path("moved")).unwrap();
-    std::os::unix::fs::symlink(t.path("outside"), t.path("dst")).unwrap();
-    release_confinement_barrier(&continuation);
-    assert_output_ok(&child.wait_with_output().unwrap());
-    for name in &names {
-        assert_eq!(read(&t.path(&format!("moved/{name}"))), name.as_bytes());
-    }
-    assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
 }
 
 #[cfg(debug_assertions)]
@@ -8172,12 +8182,12 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
             !populated,
             "{destination} {policy:?}: widest lookup {widest}\n{lookups}"
         );
-        // Preflight stats the root once. A missing root is then created and
-        // read once, and held open from then on; an empty one is re-read once
-        // for its metadata; a populated one takes the batch lookup plus leaf
+        // Preflight looks the root up once. It also creates a missing one,
+        // which is held open from then on; an empty one is re-read once for
+        // its metadata; a populated one takes the batch lookup plus leaf
         // stats.
         let expected = match destination {
-            "missing" => 2,
+            "missing" => 1,
             "empty" => 2,
             _ => 3,
         };

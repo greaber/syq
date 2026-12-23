@@ -1539,21 +1539,48 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
         );
     }
 
-    // A missing directory is the engine's to create after the receiver
-    // declines the one-turn request.
-    let (missing, _) = push(
-        "missing",
-        false,
-        &sources[..1],
-        &["--into", &t.s("dest-fast/new")],
-    );
-    assert_output_ok(&missing);
-    assert!(
-        stderr_of(&missing).contains("small copy declined"),
-        "{}",
-        stderr_of(&missing)
-    );
-    assert_eq!(read(&t.path("dest-fast/new/one.txt")), b"one");
+    // A missing directory is created in the same turn, with its parents.
+    for (label, placement, name, created) in [
+        ("missing", "--into", "new/inner", Some(true)),
+        ("missing-exact", "--as", "other/inner/one.txt", None),
+    ] {
+        let destination = |engine| t.s(&format!("dest-{engine}/{name}"));
+        let (fast, fast_records) = push(
+            label,
+            false,
+            &sources[..1],
+            &[placement, &destination("fast")],
+        );
+        let (engine, engine_records) = push(
+            &format!("{label}-engine"),
+            true,
+            &sources[..1],
+            &[placement, &destination("engine")],
+        );
+        assert_output_ok(&fast);
+        assert_output_ok(&engine);
+        assert!(
+            stderr_of(&fast).contains("small copy: published"),
+            "{}",
+            stderr_of(&fast)
+        );
+        let engine_summary = summary(&engine).replace("dest-engine", "dest-fast");
+        assert_eq!(summary(&fast), engine_summary, "{label}");
+        assert_eq!(comparable(&fast_records), comparable(&engine_records));
+        let terminal = fast_records.last().unwrap();
+        assert_eq!(terminal["container_created"].as_bool(), created);
+        for directory in ["dest-fast", "dest-engine"] {
+            let top = name.split('/').next().unwrap();
+            let file = format!("{directory}/{top}/inner/one.txt");
+            assert_eq!(read(&t.path(&file)), b"one");
+        }
+        let mode = |directory: &str| {
+            let top = name.split('/').next().unwrap();
+            let made = t.path(&format!("{directory}/{top}/inner"));
+            fs::metadata(made).unwrap().mode()
+        };
+        assert_eq!(mode("dest-fast"), mode("dest-engine"), "{label}");
+    }
 }
 
 /// The one-turn push refuses, fails, warns, and explains itself exactly as
