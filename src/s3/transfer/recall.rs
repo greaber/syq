@@ -41,6 +41,8 @@ const ROOM: usize = 20;
 /// The part of a page's keys that must be expected ones for the page after it
 /// to be worth waiting for: one in so many. The copy starts only when these pages have been read.
 const DENSE: usize = 8;
+/// The files of a plan to look at for how many are sent at once.
+const FIRST: usize = 4096;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
@@ -89,14 +91,30 @@ impl Engine {
     /// Look for the objects that an upload expects to need nothing. Returns
     /// whether that listed the destination.
     pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
-        let recalled = self.recalled(plan)?;
-        let known = recalled.as_ref().map_or(0, |(.., keys)| keys.len());
-        self.expect_uploads(plan, plan.len() - known);
+        let recalled = self.remembers() && plan.len() >= FEW;
+        let prefixes = match recalled {
+            true => self.destination_prefixes()?,
+            false => Vec::new(),
+        };
+        let prefix = prefixes.first().map_or("", String::as_str);
+        if recalled {
+            let open = || self.open_seen(prefix, Some(plan.len()));
+            self.seen.get_or_init(open);
+        }
+        self.expect_uploads(plan);
         // Pruning lists the whole destination, which shows them too.
-        let useful = |_: &(_, _, _)| known >= FEW && !self.args.delete;
-        let Some((prefix, seen, mut keys)) = recalled.filter(useful) else {
+        let seen = self.seen.get().filter(|seen| !seen.is_empty());
+        let Some(seen) = seen.filter(|_| recalled && !self.args.delete) else {
             return Ok(false);
         };
+        let mut keys: Vec<&str> = plan
+            .iter()
+            .filter(|source| self.upload_matches(source, |key, m| seen.object(key, m)))
+            .map(|source| source.key.as_str())
+            .collect();
+        if keys.len() < FEW {
+            return Ok(false);
+        }
         keys.sort_unstable();
         let requests = self
             .destination_listing_concurrency()
@@ -114,7 +132,7 @@ impl Engine {
         };
         let store = Pages { store, most };
         let stop = &self.cancelled;
-        let Err(error) = read(&store, &prefix, &keys, seen, (most, requests, stop)).await else {
+        let Err(error) = read(&store, prefix, &keys, seen, (most, requests, stop)).await else {
             return Ok(true);
         };
         let warning = format!(
@@ -124,33 +142,27 @@ impl Engine {
         self.progress.warning(&warning);
         Ok(false)
     }
-    /// The destination, its records, and the keys of the files that need nothing
-    /// according to them, if this copy uses them.
-    fn recalled<'a>(&self, plan: &'a [Source]) -> Result<Option<(String, &Seen, Vec<&'a str>)>> {
-        if !self.remembers() || plan.len() < FEW {
-            return Ok(None);
+    /// Have connections opened for the files of `plan` that will be sent at once. Those
+    /// that need nothing according to the records will not.
+    fn expect_uploads(&self, plan: &[Source]) {
+        if self.args.dry_run {
+            return;
         }
-        let prefix = self.destination_prefixes()?[0].clone();
-        let open = || self.open_seen(&prefix, Some(plan.len()));
-        let seen = self.seen.get_or_init(open);
-        if seen.is_empty() {
-            return Ok(None);
-        }
-        let keys = plan
-            .iter()
-            .filter(|source| self.upload_matches(source, |key, m| seen.object(key, m)))
-            .map(|source| source.key.as_str())
-            .collect();
-        Ok(Some((prefix, seen, keys)))
-    }
-    /// Open a connection for each of the `changed` files of `plan`, as far as they are
-    /// sent at once.
-    fn expect_uploads(&self, plan: &[Source], changed: usize) {
-        let small = |source: &Source| source.meta.len <= fast::SMALL_UPLOAD;
-        let most = if plan.iter().all(small) { 256 } else { 32 };
-        if !self.args.dry_run {
-            self.tuning.expect(changed.min(most));
-        }
+        // The start of a long plan has enough of them.
+        let first = || plan.iter().take(FIRST);
+        let largest = first().map(|source| source.meta.len).max().unwrap_or(0);
+        let most = fast::uploads_at_once(largest, self.tuning.tigris())
+            .min(self.object_limit().unwrap_or(usize::MAX))
+            .min(
+                self.tuning
+                    .object_capacity(largest.min(1 << 20), 0)
+                    .unwrap_or(0),
+            );
+        let seen = self.seen.get().filter(|seen| !seen.is_empty());
+        let sent = |source: &&Source| {
+            !seen.is_some_and(|seen| self.upload_matches(source, |key, m| seen.object(key, m)))
+        };
+        self.tuning.expect(first().filter(sent).take(most).count());
     }
     /// Whether the object that `find` gives for `source` needs nothing from it.
     fn upload_matches(

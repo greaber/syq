@@ -1,21 +1,21 @@
 use super::super::{http_client, tests::get};
 use super::*;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering::Relaxed},
-    Arc,
-};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
 };
 
-/// A service that answers as many requests as it is told to, and the connections it
-/// has.
+/// A service that answers as many requests as it is told to. It counts the connections
+/// that it has had, and those that are open.
 struct Service {
     url: String,
     connections: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
     answers: Arc<Semaphore>,
+    /// Closes all connections that wait for a request.
+    close: tokio::sync::watch::Sender<()>,
 }
 impl Service {
     async fn start() -> Self {
@@ -23,13 +23,26 @@ impl Service {
         let service = Self {
             url: format!("http://{}/", listener.local_addr().unwrap()),
             connections: Default::default(),
+            open: Default::default(),
             answers: Arc::new(Semaphore::new(0)),
+            close: Default::default(),
         };
-        let (connections, answers) = (service.connections.clone(), service.answers.clone());
+        let (connections, open) = (service.connections.clone(), service.open.clone());
+        let (answers, close) = (service.answers.clone(), service.close.subscribe());
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 connections.fetch_add(1, Relaxed);
-                tokio::spawn(Self::serve(socket, answers.clone()));
+                open.fetch_add(1, Relaxed);
+                let (open, answers) = (open.clone(), answers.clone());
+                let mut close = close.clone();
+                close.mark_unchanged();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = Self::serve(socket, answers) => {}
+                        _ = close.changed() => {}
+                    }
+                    open.fetch_sub(1, Relaxed);
+                });
             }
         });
         service
@@ -42,92 +55,136 @@ impl Service {
             socket.write_all(answer).await.unwrap();
         }
     }
-    /// Wait until it has as many `connections`, which none may follow.
-    async fn has(&self, connections: usize) {
-        while self.connections.load(Relaxed) < connections {
+    /// Wait until `count` is `expected`, and make sure that it stays there.
+    async fn settle(count: &AtomicUsize, expected: usize) {
+        while count.load(Relaxed) != expected {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(self.connections.load(Relaxed), connections);
+        assert_eq!(count.load(Relaxed), expected);
+    }
+    /// Answer as many `requests` once it has had so many `connections`.
+    async fn answer(&self, requests: usize, connections: usize) {
+        Self::settle(&self.connections, connections).await;
+        self.answers.add_permits(requests);
     }
 }
-fn unused(ahead: &Ahead) -> usize {
-    ahead.0.lock().unwrap().unused.len()
+fn ahead(far: Duration) -> Arc<Ahead> {
+    let state = Mutex::default();
+    Arc::new(Ahead { far, state })
 }
+const ANY: Duration = Duration::ZERO;
 
 /// While the first request waits for its answer, connections are opened for those that
 /// will follow, but only if the service is far away.
 #[tokio::test]
 async fn requests_take_connections_that_were_opened_ahead() {
-    for far in [true, false] {
-        let service = Service::start().await;
-        let ahead = Arc::new(Ahead::default());
+    for (far, connections) in [(ANY, 4), (Duration::MAX, 1)] {
+        let (service, ahead) = (Service::start().await, ahead(far));
         let client = http_client(ahead.clone());
         ahead.expect(4);
         let first = get(&client, &service.url);
-        let asked = async {
-            service.has(1).await;
-            if far {
-                ahead.connected(FAR);
-                service.has(4).await;
-                ahead.expect(6);
-                service.has(6).await;
-            }
-            service.answers.add_permits(1);
-        };
-        tokio::join!(first, asked).0.unwrap();
+        let (first, ()) = tokio::join!(first, service.answer(1, connections));
+        first.unwrap();
+        assert_eq!(ahead.unused(), connections - 1);
 
+        // There turn out to be more.
+        ahead.expect(6);
         let others = futures_util::future::join_all((0..6).map(|_| get(&client, &service.url)));
-        let asked = async {
-            service.has(6).await;
-            service.answers.add_permits(6);
-        };
-        for other in tokio::join!(others, asked).0 {
-            other.unwrap();
-        }
-        assert_eq!(unused(&ahead), 0, "{far}");
+        let (others, ()) = tokio::join!(others, service.answer(6, 6));
+        assert!(others.into_iter().all(|other| other.is_ok()));
+        assert_eq!(ahead.unused(), 0);
     }
 }
 
-/// The service may have closed a connection that waited long, and one may have failed to
-/// open. The request opens its own then.
+/// A bucket may be in another region than expected, which has an address of its own.
 #[tokio::test]
-async fn connections_that_are_of_no_use_are_not_taken() {
-    let service = Service::start().await;
-    let ahead = Arc::new(Ahead::default());
+async fn connections_lead_to_where_the_last_request_went() {
+    let (service, other) = (Service::start().await, Service::start().await);
+    let ahead = ahead(ANY);
     let client = http_client(ahead.clone());
-    let answered = || async {
-        service.answers.add_permits(1);
-        get(&client, &service.url).await.unwrap();
-    };
-    answered().await;
-    ahead.connected(FAR);
     ahead.expect(3);
-    service.has(3).await;
-    for (since, _) in &mut ahead.0.lock().unwrap().unused {
-        *since -= KEPT;
+    for service in [&service, &other] {
+        let first = get(&client, &service.url);
+        tokio::join!(first, service.answer(1, 3)).0.unwrap();
+        assert_eq!(ahead.unused(), 2);
     }
-    let uri: http::Uri = service.url.parse().unwrap();
-    let open = || unreachable!("there was a first request");
-    assert!(ahead.take(&uri, open).is_none());
-    assert_eq!(unused(&ahead), 0);
+    // The client keeps the one that is of use.
+    Service::settle(&service.open, 1).await;
+    Service::settle(&other.open, 3).await;
+    drop((client, ahead));
+    Service::settle(&service.open, 0).await;
+    Service::settle(&other.open, 0).await;
+}
 
-    let failed = tokio::spawn(async { Err::<Stream, BoxError>("no connection".into()) });
-    ahead
-        .0
-        .lock()
-        .unwrap()
-        .unused
-        .push_back((Instant::now(), failed));
-    // One of the two takes the first request's connection.
-    service.answers.add_permits(2);
-    let (one, other) = tokio::join!(get(&client, &service.url), get(&client, &service.url));
-    assert!(one.is_ok() && other.is_ok());
-    assert_eq!(service.connections.load(Relaxed), 4);
+/// A request opens its own if the service has closed the one that was opened ahead.
+#[tokio::test]
+async fn connections_that_were_closed_are_not_used() {
+    let (service, ahead) = (Service::start().await, ahead(ANY));
+    let client = http_client(ahead.clone());
+    ahead.expect(3);
+    let first = get(&client, &service.url);
+    tokio::join!(first, service.answer(1, 3)).0.unwrap();
+    service.close.send(()).unwrap();
+    Service::settle(&service.open, 0).await;
+    let others = futures_util::future::join_all((0..3).map(|_| get(&client, &service.url)));
+    let (others, ()) = tokio::join!(others, service.answer(3, 6));
+    assert!(others.into_iter().all(|other| other.is_ok()));
+}
 
-    // Another place needs other connections.
-    ahead.expect(6);
-    let elsewhere: http::Uri = "http://192.0.2.1/".parse().unwrap();
-    let there = ahead.take(&elsewhere, || unreachable!("there was a first request"));
-    assert!(there.is_none());
+/// The connections that `ahead` opens to `uri` while requests go there. They never get
+/// ready.
+fn asked(ahead: &Arc<Ahead>, uri: &http::Uri) -> Arc<AtomicUsize> {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    ahead.asked(uri, || {
+        Box::new(move || {
+            count.fetch_add(1, Relaxed);
+            Box::pin(std::future::pending())
+        })
+    });
+    opened
+}
+
+/// Later connections may have waited for others that were opened at the same time.
+#[tokio::test(start_paused = true)]
+async fn the_first_connection_tells_how_far_away_the_service_is() {
+    let uri: http::Uri = "https://storage.example/".parse().unwrap();
+    let elsewhere: http::Uri = "https://storage.example:8443/".parse().unwrap();
+    let near = FAR - Duration::from_nanos(1);
+    for (first, then, connections) in [(near, FAR, 0), (FAR, near, 5)] {
+        let ahead = Arc::new(Ahead::default());
+        ahead.expect(4);
+        let opened = asked(&ahead, &uri);
+        assert!(ahead.take(&uri).is_none());
+        ahead.connected(&elsewhere, FAR);
+        assert_eq!(opened.load(Relaxed), 0);
+        ahead.connected(&uri, first);
+        ahead.connected(&uri, then);
+        ahead.expect(6);
+        asked(&ahead, &uri);
+        assert_eq!(
+            (opened.load(Relaxed), ahead.unused()),
+            (connections, connections)
+        );
+    }
+}
+
+/// Nothing may need them after all, and the service closes them sooner or later.
+#[tokio::test(start_paused = true)]
+async fn unused_connections_close_after_a_while() {
+    let uri: http::Uri = "https://storage.example/".parse().unwrap();
+    let ahead = Arc::new(Ahead::default());
+    ahead.expect(4);
+    asked(&ahead, &uri);
+    ahead.connected(&uri, FAR);
+    assert_eq!(ahead.unused(), 4);
+    tokio::time::sleep(KEPT - Duration::from_millis(1)).await;
+    assert_eq!(ahead.unused(), 4);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!(ahead.unused(), 0);
+    // No others take their place.
+    asked(&ahead, &uri);
+    assert_eq!(ahead.unused(), 0);
+    assert!(ahead.take(&uri).is_none());
 }

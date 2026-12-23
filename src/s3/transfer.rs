@@ -5913,10 +5913,12 @@ mod tests {
         assert!(engine.tuning.retain_upload_file().is_some());
     }
 
-    /// There is one for each file that may be sent, while the copy looks at what is
-    /// there already.
+    /// There is one for each file that is sent at once, as far as the copy can tell
+    /// before it looks at what is there already.
     #[tokio::test]
     async fn uploads_open_their_connections_ahead() {
+        // So that uploads' descriptor budget allows 256 objects.
+        crate::raise_nofile();
         let temp = crate::test_support::tempdir().unwrap();
         let (source, records) = (temp.path().join("source"), temp.path().join("records"));
         std::fs::create_dir(&source).unwrap();
@@ -5936,7 +5938,7 @@ mod tests {
                 assert!(engine.seen.set(seen).is_ok());
             }
             assert!(!engine.recall_uploads(&plan).await.unwrap());
-            (engine.tuning.expected(), plan)
+            (engine.tuning.ahead().expected(), plan)
         };
         add(0..10, 1);
         assert_eq!(expected("--no-progress").await.0, 10);
@@ -5944,8 +5946,15 @@ mod tests {
         add(10..300, 1);
         let (all, plan) = expected("--no-progress").await;
         assert_eq!(all, 256);
-        let fixed = "--performance-tuning=s3-requests=40";
-        assert_eq!(expected(fixed).await.0, 40);
+        for (extra, connections) in [
+            ("--performance-tuning=s3-requests=40", 40),
+            ("--performance-tuning=s3-objects=40", 40),
+            ("--resource-limits=s3-objects=40", 40),
+            // These start with fewer requests.
+            ("--s3-endpoint=https://t3.storage.dev", 64),
+        ] {
+            assert_eq!(expected(extra).await.0, connections, "{extra}");
+        }
 
         // An earlier copy has sent most of them. Pruning lists everything later.
         let seen = super::super::seen::Seen::open_in(records, "bucket");

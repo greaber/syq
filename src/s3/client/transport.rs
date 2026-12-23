@@ -42,7 +42,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
 };
 use tokio::{net::TcpStream, time::Instant};
@@ -67,17 +67,21 @@ fn with_trust(mut config: rustls::ClientConfig, ahead: Arc<Ahead>) -> SharedHttp
     let tcp = Tcp {
         connector,
         looked_up,
-        ahead: ahead.clone(),
+        ahead: Arc::downgrade(&ahead),
     };
     let connector = HttpsConnector::from((tcp, config));
+    let connect = Connect { connector, ahead };
     let client = legacy::Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
-        .build(Connect { connector, ahead });
-    SharedHttpClient::new(Transport(client))
+        .build(connect.clone());
+    SharedHttpClient::new(Transport { client, connect })
 }
 
 #[derive(Clone, Debug)]
-struct Transport(legacy::Client<Connect, SdkBody>);
+struct Transport {
+    client: legacy::Client<Connect, SdkBody>,
+    connect: Connect,
+}
 impl HttpClient for Transport {
     fn http_connector(
         &self,
@@ -99,7 +103,12 @@ impl HttpConnector for Transport {
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             capture.set_connection_retriever(move || metadata(&connection));
         }
-        let response = self.0.request(request);
+        let connector = &self.connect.connector;
+        self.connect.ahead.asked(request.uri(), || {
+            let (connector, uri) = (connector.clone(), request.uri().clone());
+            Box::new(move || open(connector.clone(), uri.clone()))
+        });
+        let response = self.client.request(request);
         HttpConnectorFuture::new(async move {
             let response = response.await.map_err(classify)?;
             HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
@@ -186,21 +195,27 @@ impl Service<http::Uri> for Connect {
         self.connector.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let ahead = self.ahead.take(&uri, || {
-            let (connector, uri) = (self.connector.clone(), uri.clone());
-            Box::new(move || open(connector.clone(), uri.clone()))
-        });
-        let new = open(self.connector.clone(), uri);
-        let Some(ahead) = ahead else {
-            return new;
-        };
+        let (ahead, connector) = (self.ahead.take(&uri), self.connector.clone());
         Box::pin(async move {
-            match ahead.await {
-                Ok(Ok(stream)) => Ok(stream),
-                _ => new.await,
+            if let Some(ahead) = ahead {
+                if let Ok(Ok(mut stream)) = ahead.await {
+                    if is_open(&mut stream) {
+                        return Ok(stream);
+                    }
+                }
             }
+            open(connector, uri).await
         })
     }
+}
+/// Whether the service has kept its end of a `stream` open that was not used yet. It
+/// has nothing to say before it gets a request.
+fn is_open(stream: &mut Stream) -> bool {
+    let mut byte = [std::mem::MaybeUninit::uninit()];
+    let mut byte = hyper::rt::ReadBuf::uninit(&mut byte);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let said = hyper::rt::Read::poll_read(Pin::new(stream), &mut cx, byte.unfilled());
+    said.is_pending()
 }
 
 /// Connects without TLS, and tells how far away the service is.
@@ -208,7 +223,7 @@ impl Service<http::Uri> for Connect {
 struct Tcp {
     connector: TcpConnector<Names>,
     looked_up: LookedUp,
-    ahead: Arc<Ahead>,
+    ahead: Weak<Ahead>,
 }
 /// When the last name was looked up.
 type LookedUp = Arc<Mutex<Option<Instant>>>;
@@ -221,12 +236,14 @@ impl Service<http::Uri> for Tcp {
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
         let began = Instant::now();
-        let connected = self.connector.call(uri);
+        let connected = self.connector.call(uri.clone());
         let (looked_up, ahead) = (self.looked_up.clone(), self.ahead.clone());
         Box::pin(async move {
             let stream = connected.await?;
             let looked_up = looked_up.lock().unwrap().unwrap_or(began);
-            ahead.connected(looked_up.max(began).elapsed());
+            if let Some(ahead) = ahead.upgrade() {
+                ahead.connected(&uri, looked_up.max(began).elapsed());
+            }
             Ok(stream)
         })
     }

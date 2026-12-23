@@ -3,7 +3,7 @@ use super::*;
 use crate::s3::{admission::Concurrency, tuning, writer};
 
 /// Maximum file size for the small-upload worker calculation.
-pub(super) const SMALL_UPLOAD: u64 = 1 << 20;
+const SMALL_UPLOAD: u64 = 1 << 20;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
 const MULTIPART_OBJECTS: usize = 32;
@@ -17,6 +17,16 @@ const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 const FAR_SMALL_REQUESTS: usize = 256;
+
+/// About how many files are sent at once at first if the service is some way off and
+/// they have up to `largest` bytes.
+pub(super) fn uploads_at_once(largest: u64, tigris: bool) -> usize {
+    match largest <= SMALL_UPLOAD {
+        true if tigris => MULTIPART_REQUESTS,
+        true => FAR_SMALL_REQUESTS,
+        false => tuning::INITIAL_REQUESTS,
+    }
+}
 
 const LOCAL_PART: u64 = 64 << 20;
 const LOCAL_WORKERS: usize = 4;
@@ -230,7 +240,7 @@ impl Engine {
         } else {
             return Ok(None);
         };
-        if largest <= SMALL_UPLOAD && workers > tuning::small_object_capacity(largest)? {
+        if largest <= SMALL_UPLOAD && workers > self.tuning.object_capacity(largest, 0)? {
             return self
                 .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
                 .map(Some);
@@ -328,7 +338,9 @@ impl Engine {
                 Route::Download => true,
                 Route::ServerCopy { .. } | Route::Relay { .. } => false,
             }
-            && tuning::small_object_capacity_reserving(0, reserve)
+            && self
+                .tuning
+                .object_capacity(0, reserve)
                 .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);
         let fixed_workers = self
             .args
@@ -349,7 +361,7 @@ impl Engine {
         // small upload needs room for its files; anything else keeps the
         // usual ceiling where the open-file limit leaves little room.
         let small_capacity = |largest| {
-            let capacity = tuning::small_object_capacity_reserving(largest, reserve);
+            let capacity = self.tuning.object_capacity(largest, reserve);
             if small_upload {
                 capacity
             } else {

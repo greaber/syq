@@ -339,9 +339,16 @@ impl Tuning {
         let requests = requests.min(self.request_capacity());
         self.control.ahead.expect(requests);
     }
+    /// How many objects of up to `largest` bytes, each sent in one request, memory
+    /// and descriptors allow at once besides `reserve` other descriptors. The
+    /// connections that wait for requests are for these objects.
+    pub fn object_capacity(&self, largest: u64, reserve: usize) -> anyhow::Result<usize> {
+        let waiting = self.control.ahead.unused();
+        small_object_capacity_reserving(largest, reserve, waiting)
+    }
     #[cfg(test)]
-    pub fn expected(&self) -> usize {
-        self.control.ahead.expected()
+    pub fn ahead(&self) -> &Arc<super::client::Ahead> {
+        &self.control.ahead
     }
     /// Plan a batch from the usual parts, whatever the last one used.
     pub fn usual_parts(&self) {
@@ -1512,18 +1519,20 @@ fn small_capacity(soft: u64, open: usize, largest: u64) -> usize {
     descriptors.min(payloads).min(4096) as usize
 }
 pub(super) fn small_object_capacity(largest: u64) -> anyhow::Result<usize> {
-    small_object_capacity_reserving(largest, 0)
+    small_object_capacity_reserving(largest, 0, 0)
 }
-pub(super) fn small_object_capacity_reserving(
+/// `spare` of the descriptors that are open now belong to the objects to come.
+fn small_object_capacity_reserving(
     largest: u64,
     reserve: usize,
+    spare: usize,
 ) -> anyhow::Result<usize> {
     use anyhow::Context;
     let limits = crate::fsops::nofile_limits().context("read S3 descriptor limit")?;
     let open = crate::fsops::current_open_descriptor_count(limits.rlim_cur)?;
     let capacity = small_capacity(
         limits.rlim_cur as u64,
-        open.saturating_add(reserve),
+        open.saturating_sub(spare).saturating_add(reserve),
         largest,
     );
     if reserve > 0 && capacity == 0 {
