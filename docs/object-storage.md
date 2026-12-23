@@ -566,7 +566,8 @@ You approve the request on `NAME`, as for
 selects a profile there. The machine where you typed the command needs no
 storage credentials; it logs in to the server with its own SSH access and
 relays signing requests and signed URLs between the server and `NAME`. Once syq
-reports **storage authorization ready**, `NAME` may disconnect.
+reports **storage authorization ready**, `NAME` may disconnect. A download
+starts copying before then.
 
 The server needs network access to the storage service (with the usual
 [CA certificates](security.md#https-certificates) for HTTPS), a roughly right
@@ -605,12 +606,12 @@ syq cp results --to s3://my-bucket --into runs \
 ```
 
 Approve on your laptop, then wait for **storage authorization ready** before
-disconnecting. The prompt lists the paths the command covers; data travels
-directly between the server and storage. Authorization lasts up to seven days,
-subject to credentials and provider policies; restarting requires fresh
-approval. Both machines need the same syq build. See
-[Storage authorization](security.md#storage-authorization) for the scope rules
-and security implications.
+disconnecting, even if a download is already copying. The prompt lists the
+paths the command covers; data travels directly between the server and storage.
+Authorization lasts up to seven days, subject to credentials and provider
+policies; restarting requires fresh approval. Both machines need the same syq
+build. See [Storage authorization](security.md#storage-authorization) for the
+scope rules and security implications.
 
 <a id="shell-pipelines"></a>
 

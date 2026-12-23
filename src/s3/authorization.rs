@@ -988,6 +988,31 @@ impl Authorization {
             }
         }
     }
+    /// Signs `requests` before they are sent, described as the client that
+    /// `options` configures will send them.
+    pub(super) async fn prepare(
+        self: &Arc<Self>,
+        options: &super::Options,
+        mut requests: Vec<Unsigned>,
+    ) -> Result<()> {
+        for request in &mut requests {
+            // Use the same canonical fields as the executing HTTP transport.
+            // Content headers still travel with metadata updates, but are not
+            // part of this authorization lookup key.
+            request
+                .headers
+                .retain(|name, _| signed_header(name, &request.method));
+            let headers =
+                options.headers_for(&request.method, request.query.keys().map(String::as_str));
+            for super::Header(name, value) in headers {
+                if signed_header(name, &request.method) {
+                    request.headers.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        let authorization = self.clone();
+        tokio::task::spawn_blocking(move || authorization.authorize(requests)).await?
+    }
     /// Every request signed so far.
     #[cfg(test)]
     pub(crate) fn signed_so_far(&self) -> Vec<Unsigned> {

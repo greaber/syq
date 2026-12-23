@@ -926,17 +926,32 @@ impl Engine {
             let DownloadPlan {
                 jobs: mut plan,
                 mut prune,
-                service_times,
+                mut service_times,
                 single_object: _,
             } = self.download_plan(&destination.prefix).await?;
-            self.authorize_downloads(&mut plan).await?;
-            self.finish_authorization().await?;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(true, Relaxed);
+            // Where another machine signs, each object is looked up first, and
+            // is copied while others are still looked up. Pruning before the
+            // copy waits for them all: what fails until then deletes nothing.
+            let signs = self.authorization.is_some();
+            if signs {
+                // An object that was looked up shows its time itself.
+                service_times.clear();
+            }
+            let overlaps = signs && !self.args.copy_policy.prune_before;
+            if signs && !overlaps {
+                let (ready, mut signed) = tokio::sync::mpsc::channel(plan.len().max(1));
+                self.authorize_downloads(plan, ready).await?;
+                plan = Vec::with_capacity(signed.len());
+                while let Some(job) = signed.recv().await {
+                    plan.push(job);
+                }
+            }
             let report = !self.args.quiet || self.progress.results_writer().is_some();
             let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
             // --if-exists=keep widens like any other policy; it only leaves
@@ -968,17 +983,25 @@ impl Engine {
                 } else {
                     None
                 };
-                parallel(plan, workers, |mut job| {
+                let refused = std::sync::atomic::AtomicBool::new(false);
+                let copy = |mut job: Download| {
                     let service_time = service_times.next().flatten();
                     let engine = self.clone();
                     let dst = destination.clone();
                     let dirs = directories.clone();
+                    let refused = refused.load(Relaxed);
                     // Admission invokes this closure in plan order. Preparing
                     // here keeps queued downloads' directories untouched and
                     // needs no lock shared by the running file transfers.
-                    let prepared = directory_access.prepare(&dst, std::slice::from_ref(&job));
+                    let prepared = match refused {
+                        true => Ok(()),
+                        false => directory_access.prepare(&dst, std::slice::from_ref(&job)),
+                    };
                     async move {
                         engine.check_cancelled()?;
+                        if refused {
+                            return Ok(());
+                        }
                         let result = match prepared {
                             Ok(()) => {
                                 match engine
@@ -1032,8 +1055,22 @@ impl Engine {
                         );
                         Ok(())
                     }
-                })
-                .await?;
+                };
+                if overlaps {
+                    let (ready, signed) = tokio::sync::mpsc::channel(plan.len().max(1));
+                    let signing = async {
+                        let result = self.authorize_downloads(plan, ready).await;
+                        // This ends the copy: what is still queued does not begin.
+                        refused.store(result.is_err(), Relaxed);
+                        result
+                    };
+                    let copying =
+                        super::admission::parallel_stream(signed, Vec::new(), workers, copy);
+                    let (signing, copying) = tokio::join!(signing, copying);
+                    copying.and(signing)?;
+                } else {
+                    parallel(plan, workers, copy).await?;
+                }
                 copies_finished = true;
                 self.progress.finish_transfer();
                 #[cfg(debug_assertions)]
