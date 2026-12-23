@@ -1589,7 +1589,7 @@ pub(super) fn small_object_capacity_reserving(
         largest,
     );
     if reserve > 0 && capacity == 0 {
-        anyhow::bail!("insufficient file descriptors for S3 objects with {reserve} pending deletions. Prune after the copy or increase the open-file limit");
+        anyhow::bail!("insufficient file descriptors for S3 objects beside {reserve} connections for deletions. Prune after the copy or increase the open-file limit");
     }
     anyhow::ensure!(capacity > 0, "insufficient file descriptors for S3 objects; raise the open-file limit or reduce source selectors");
     Ok(capacity)

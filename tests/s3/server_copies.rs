@@ -381,7 +381,7 @@ fn a_separately_authorized_upload_leaves_room_for_a_fixed_number_of_deletions() 
         // The workers alone would fit many times.
         (
             "s3-objects=4,s3-requests=224",
-            Some("with 188 pending deletions"),
+            Some("beside 188 connections for deletions"),
         ),
         ("s3-objects=32,s3-requests=4", None),
     ] {
