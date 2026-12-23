@@ -916,6 +916,7 @@ pub(super) fn download(
     let _end = End(shared.clone());
     spawn(&shared, Some(body))?;
     let mut plan = lock(&shared.plan);
+    let mut shown = plan.limit;
     loop {
         check_cancelled()?;
         if plan.done == size {
@@ -930,7 +931,6 @@ pub(super) fn download(
             let error = plan.error.take();
             return Ok(Some(error.expect("a failure has a reason")));
         }
-        let before = plan.limit;
         let mut pause = POLL;
         plan.recover(now);
         // Do not ask for even more while the server has yet to send a range.
@@ -942,9 +942,10 @@ pub(super) fn download(
             plan.limit = tuner.observe(plan.done, plan.most, now);
             pause = pause.min(tuner.pause(now));
         }
-        if plan.limit != before && crate::output::debug() {
-            crate::output::diagnostic!("HTTP connections: {before} → {}", plan.limit);
+        if plan.limit != shown && crate::output::debug() {
+            crate::output::diagnostic!("HTTP connections: {shown} → {}", plan.limit);
         }
+        shown = plan.limit;
         if !plan.ready(now) {
             pause = pause.min(Duration::from_millis(1));
         }
