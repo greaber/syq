@@ -50,24 +50,43 @@ pub(super) fn worth_keeping() -> Duration {
 }
 
 /// Which file `url` names, as a hash, because the URL can hold a secret. Servers
-/// that redirect to a signed link sign a new one each time. What signs such a
-/// link and limits its time says nothing about the file, and does not count.
+/// that redirect to a signed link sign a new one each time. In the formats that
+/// are known here, what signs a link and limits its time says nothing about the
+/// file, and does not count. All else does, as it is written.
 fn named(url: &Url) -> String {
-    const SIGNATURES: [&str; 4] = ["x-amz-signature", "x-goog-signature", "signature", "sig"];
-    // Of CloudFront and older S3 links, of Azure, and of GitHub.
-    const PASSING: [&str; 7] = ["expires", "policy", "se", "st", "ske", "skt", "jwt"];
-    let signs = |name: &str| SIGNATURES.contains(&name.to_ascii_lowercase().as_str());
-    let passes = |name: &str| {
-        let name = name.to_ascii_lowercase();
-        let provider = ["x-amz-", "x-goog-"].iter().any(|of| name.starts_with(of));
-        provider || SIGNATURES.contains(&&*name) || PASSING.contains(&&*name)
+    let fields: Vec<_> = (url.query().unwrap_or_default().split('&'))
+        .map(|field| {
+            let name = field.split_once('=').map_or(field, |(name, _)| name);
+            (name.to_ascii_lowercase(), field)
+        })
+        .collect();
+    let has = |names: &[&str]| {
+        let mut names = names.iter();
+        names.all(|name| fields.iter().any(|(field, _)| field == name))
+    };
+    let s3 = has(&["x-amz-signature"]);
+    let google = has(&["x-goog-signature"]);
+    let cloudfront = has(&["signature", "key-pair-id"]);
+    let azure = has(&["sig", "sv", "se"]);
+    // GitHub adds a token of its own to a link of Azure.
+    let github = azure
+        && url
+            .domain()
+            .is_some_and(|domain| domain.ends_with(".githubusercontent.com"));
+    let passes = |name: &str| match name {
+        "signature" | "expires" | "policy" => cloudfront,
+        "sig" | "se" | "st" | "ske" | "skt" => azure,
+        "jwt" => github,
+        _ => s3 && name.starts_with("x-amz-") || google && name.starts_with("x-goog-"),
     };
     let mut file = url.clone();
-    if url.query_pairs().any(|(name, _)| signs(&name)) {
-        let kept = url.query_pairs().filter(|(name, _)| !passes(name));
-        file.query_pairs_mut().clear().extend_pairs(kept);
+    file.set_query(None);
+    let mut hash = blake3::Hasher::new();
+    hash.update(file.as_str().as_bytes());
+    for (_, field) in fields.iter().filter(|(name, _)| !passes(name)) {
+        hash.update(b"&").update(field.as_bytes());
     }
-    blake3::hash(file.as_str().as_bytes()).to_hex().to_string()
+    hash.finalize().to_hex().to_string()
 }
 
 /// The bytes of a file that are written, as ranges that do not touch.
@@ -268,7 +287,10 @@ impl Recovery {
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<Written> {
         let mut written = Written::default();
-        let Donor { file, record: old } = donor;
+        let Donor {
+            file,
+            record: mut old,
+        } = donor;
         let checks = (old.check(), old.check());
         let sizes = (old.size, old.block);
         match seed_download_parts(&file, stage, sizes, &old.blocks, checks, check) {
@@ -310,6 +332,10 @@ impl Recovery {
         if self.state.save(&self.record).unwrap_or(false) {
             self.remove(&old);
         } else {
+            // It still has these, and what else its record says is broken.
+            let blocks = std::mem::take(&mut old.blocks);
+            let good = |(block, _): &(u64, _)| self.record.blocks.contains_key(block);
+            old.blocks = blocks.into_iter().filter(good).collect();
             self.earlier = Some(old);
         }
         Ok(written)

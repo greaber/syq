@@ -8,12 +8,11 @@ fn written(ranges: &[Range<u64>]) -> Written {
 
 #[test]
 fn a_new_signature_names_the_same_file() {
+    let at = |url: &str| named(&Url::parse(url).unwrap());
     let same = |one: &str, other: &str| {
-        let [one, other] = [one, other]
-            .map(|rest| named(&Url::parse(&format!("https://files.example/{rest}")).unwrap()));
-        one == other
+        at(&format!("https://files.example/{one}")) == at(&format!("https://files.example/{other}"))
     };
-    // Of S3 and its like, Google, CloudFront, and Azure as GitHub has it.
+    // Of S3 and its like, Google, CloudFront, and Azure.
     assert!(same(
         "a?X-Amz-Date=1&X-Amz-Signature=2&versionId=3",
         "a?X-Amz-Date=4&X-Amz-Signature=5&versionId=3"
@@ -27,20 +26,43 @@ fn a_new_signature_names_the_same_file() {
         "a?Expires=5&Policy=6&Signature=7&Key-Pair-Id=4"
     ));
     assert!(same(
-        "a?sp=r&se=1&skt=2&ske=3&sig=4&jwt=5",
-        "a?sp=r&se=6&skt=7&ske=8&sig=9&jwt=0"
+        "a?sv=0&sp=r&se=1&skt=2&ske=3&sig=4",
+        "a?sv=0&sp=r&se=6&skt=7&ske=8&sig=9"
     ));
 
-    assert!(!same("a?sig=1", "b?sig=1"));
-    assert!(!same("a?file=1&sig=1", "a?file=2&sig=1"));
+    assert!(!same("a?sv=0&se=1&sig=1", "b?sv=0&se=1&sig=1"));
+    assert!(!same(
+        "a?file=1&sv=0&se=1&sig=1",
+        "a?file=2&sv=0&se=1&sig=1"
+    ));
     assert!(!same(
         "a?X-Amz-Signature=1&versionId=1",
         "a?X-Amz-Signature=1&versionId=2"
     ));
-    // Without a signature these can be anything.
-    assert!(!same("a?se=1", "a?se=2"));
-    assert!(!same("a?expires=1", "a?expires=2"));
     assert!(!same("a", "a?file=1"));
+    // These can mean anything elsewhere.
+    for other in [
+        "se",
+        "sig",
+        "expires",
+        "signature",
+        "policy",
+        "jwt",
+        "x-amz-date",
+    ] {
+        assert!(
+            !same(&format!("a?{other}=1"), &format!("a?{other}=2")),
+            "{other}"
+        );
+    }
+    assert!(!same("a?sv=0&se=1&sig=1&jwt=1", "a?sv=0&se=1&sig=1&jwt=2"));
+    let github = "https://release-assets.githubusercontent.com/a?sv=0&se=1&sig=1&jwt=";
+    assert_eq!(at(&format!("{github}1")), at(&format!("{github}2")));
+    // What a server makes of these is not known here.
+    for (one, other) in [("A+B", "A%20B"), ("%FD", "%FE"), ("a", "%61"), ("a", "a&")] {
+        let signed = |file| format!("a?X-Amz-Signature=1&file={file}");
+        assert!(!same(&signed(one), &signed(other)), "{one} {other}");
+    }
 }
 
 #[test]

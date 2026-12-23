@@ -203,18 +203,18 @@ def changed(download):
 
 def moved(download):
     """The URL leads to another file now, whose server calls its version the same."""
-    download.case.leads_to = 'file=1.0&sig=a'
+    download.case.leads_to = 'file=a+b&sv=1&se=1&sig=a'
     download.stop()
-    download.case.content, download.case.leads_to = OTHER, 'file=1.1&sig=a'
+    download.case.content, download.case.leads_to = OTHER, 'file=a%20b&sv=1&se=2&sig=b'
     sent, output = download.finish(OTHER)
     assert 'Resuming' not in output and sent >= SIZE, (sent, output)
 
 
 def signed(download):
     """It leads to the same file, with a link that is signed anew."""
-    download.case.leads_to = 'file=1.0&se=10%3A00&sig=a'
+    download.case.leads_to = 'file=1.0&sv=1&se=10%3A00&sig=a'
     before = kept(download.stop())
-    download.case.leads_to = 'file=1.0&se=11%3A00&sig=b'
+    download.case.leads_to = 'file=1.0&sv=1&se=11%3A00&sig=b'
     _, output = download.finish()
     assert 'Resuming' in output, output
     only_the_rest(download, before)
