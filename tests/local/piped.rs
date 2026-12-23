@@ -301,10 +301,16 @@ fn a_copy_does_not_wait_for_a_login_it_does_not_need() {
     assert_eq!(log, ["login", "session", "login"]);
     assert!(!t.path("finished").exists());
     assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
-    // It can neither ask anything nor wait for long.
+    // It can neither ask anything nor wait for long, and forwards nothing.
     let login = fs::read_to_string(t.path("arguments")).unwrap();
-    assert!(login.contains("BatchMode=yes"), "{login}");
-    assert!(login.contains("ConnectTimeout=10"), "{login}");
+    for option in [
+        "BatchMode=yes",
+        "ConnectTimeout=10",
+        "ForwardAgent=no",
+        "ClearAllForwardings=yes",
+    ] {
+        assert!(login.contains(option), "{login}");
+    }
     assert!(!t.path("terminal").exists());
     fs::remove_file(t.path("hangs")).unwrap();
     wait_until("the end of the login", || t.path("finished").exists());

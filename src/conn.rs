@@ -3043,6 +3043,7 @@ impl RemoteSpec {
             // A jump host's ssh knows nothing of BatchMode, but finds no
             // terminal either.
             cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+                .args(PERSISTENT_NO_FORWARDING)
                 .env("SSH_ASKPASS_REQUIRE", "never")
                 .env_remove("SSH_ASKPASS")
                 .env_remove("DISPLAY");
