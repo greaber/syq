@@ -167,9 +167,8 @@ impl Cancellation {
 type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 /// Wraps `transport` so that `cancellation` stops each of its requests and
-/// response bodies, header waits honor each request's `read_timeout` without
-/// splitting Hyper's connection pool across policies, and stalled response
-/// bodies time out when idle while being read.
+/// response bodies, header waits honor each request's `read_timeout`, and
+/// stalled response bodies time out when idle while being read.
 pub(super) fn client(
     transport: SharedHttpClient,
     cancellation: Arc<Cancellation>,
@@ -177,9 +176,7 @@ pub(super) fn client(
     http_client_fn(move |settings, components| {
         let header_timeout = settings.read_timeout();
         let body_idle_timeout = Some(header_timeout.unwrap_or(super::client::BODY_IDLE_TIMEOUT));
-        // Strip `read_timeout` before forwarding to the inner HTTP client so
-        // `aws-smithy-http-client` keeps a single connection pool across
-        // uploads, control calls, and long server-side copy/complete requests.
+        // The wait for headers is bounded here, whatever the transport does.
         let mut inner_settings = HttpConnectorSettings::builder();
         inner_settings.set_connect_timeout(settings.connect_timeout());
         SharedHttpConnector::new(Connector {

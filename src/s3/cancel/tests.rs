@@ -65,11 +65,7 @@ async fn cancellation_retires_buffered_and_file_uploads_and_rejects_new_requests
                 }
             });
             let cancellation = Arc::new(Cancellation::default());
-            let transport = aws_smithy_http_client::Builder::new()
-                .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-                    aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-                ))
-                .build_https();
+            let transport = crate::s3::client::http_client();
             let sdk = aws_sdk_s3::Client::from_conf(
                 aws_sdk_s3::config::Builder::new()
                     .behavior_version_latest()
@@ -153,11 +149,7 @@ async fn cancellation_retires_download_and_control_response_bodies() {
             assert!(matches!(socket.read(&mut buffer).await, Ok(0) | Err(_)));
         });
         let cancellation = Arc::new(Cancellation::default());
-        let transport = aws_smithy_http_client::Builder::new()
-            .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-                aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-            ))
-            .build_https();
+        let transport = crate::s3::client::http_client();
         let sdk = aws_sdk_s3::Client::from_conf(
             aws_sdk_s3::config::Builder::new()
                 .behavior_version_latest()
@@ -264,11 +256,7 @@ async fn multipart_aborts_still_go_out_for_a_while_after_cancellation() {
         }
     });
     let cancellation = Arc::new(Cancellation::default());
-    let transport = aws_smithy_http_client::Builder::new()
-        .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-            aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-        ))
-        .build_https();
+    let transport = crate::s3::client::http_client();
     // Retries as copies make them.
     let sdk =
         aws_sdk_s3::Client::from_conf(

@@ -52,6 +52,9 @@ Pass customer-provided encryption key headers
 need them too. See [S3 copies](tuning.md#s3-copies) for concurrency and part
 sizes.
 
+Syq sends all requests over HTTP/1.1, so a service that accepts only HTTP/2
+doesn't work.
+
 ## Other storage services
 
 Name any S3-compatible service with a prefix of your choosing, such as
