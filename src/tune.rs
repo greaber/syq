@@ -130,6 +130,7 @@ mod integration_tests {
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            connections: Default::default(),
             quiet: true,
             pacing: Default::default(),
             tcp: Arc::new(Mutex::new(tcp.then(|| crate::conn::TcpInfo {

@@ -24,7 +24,6 @@ pub(crate) struct SshMultiplexer {
     pub(super) session_pool: bool,
     pub(super) reuse_for_workers: AtomicBool,
     pub(super) workers_rejected: AtomicBool,
-    pub(super) connections: crate::ssh_connect::Connections,
     /// A control session ran when no persistent master was live, so it became
     /// the master, which keeps running after this command.
     pub(super) starting_master: AtomicBool,
@@ -500,7 +499,6 @@ impl SshMultiplexer {
             session_pool: false,
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
-            connections: Default::default(),
             starting_master: AtomicBool::new(false),
             kept,
         })
@@ -532,7 +530,6 @@ impl SshMultiplexer {
             session_pool: ssh.is_none(),
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
-            connections: Default::default(),
             starting_master: AtomicBool::new(false),
             kept: None,
         })
@@ -556,7 +553,6 @@ impl SshMultiplexer {
             session_pool: true,
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
-            connections: Default::default(),
             starting_master: AtomicBool::new(false),
             kept: None,
         }

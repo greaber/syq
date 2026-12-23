@@ -37,13 +37,32 @@ impl RemoteSpec {
         Ok(())
     }
 
+    /// Start a command that looks for the helper or installs it, on the login
+    /// that found it missing if that is still open.
+    fn start_setup(&self, command: String, input: fn() -> Stdio) -> Result<std::process::Child> {
+        let open = self
+            .ssh_multiplexer
+            .as_ref()
+            .is_some_and(|mux| crate::persistence::socket_is_ready(&mux.path).unwrap_or(false));
+        let connection = if open {
+            SshConnection::Worker
+        } else {
+            SshConnection::Independent
+        };
+        let mut login = self.ssh_command(connection, false);
+        login.arg(command);
+        self.start_login(connection, login, |login| {
+            login
+                .stdin(input())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        })
+    }
+
     pub(super) fn remote_bootstrap(&self) -> Result<RemoteBootstrap> {
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
-        cmd.arg(remote_helper::probe_command())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = run_captured(&mut cmd, None)
+        let out = self
+            .start_setup(remote_helper::probe_command().into(), Stdio::null)
+            .and_then(|child| capture(child, None))
             .with_context(|| format!("probe platform on {}", self.label()))?;
         if !out.status.success() {
             let message = format!(
@@ -172,13 +191,9 @@ impl RemoteSpec {
 
     pub(super) fn try_remote_download(&self, target: Target) -> Result<RemoteDownloadOutcome> {
         let script = remote_helper::download_script(target);
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
-        cmd.arg(format!("sh -c {}", shell_words::quote(&script)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn_guarded()
+        let command = format!("sh -c {}", shell_words::quote(&script));
+        let mut child = self
+            .start_setup(command, Stdio::piped)
             .with_context(|| format!("start helper download on {}", self.label()))?;
         let mut stdin = child
             .stdin
@@ -336,12 +351,10 @@ impl RemoteSpec {
 
     pub(super) fn upload_helper(&self, target: Target, binary: &[u8]) -> Result<()> {
         let script = remote_helper::upload_script(target);
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
-        cmd.arg(format!("sh -c {}", shell_words::quote(&script)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = run_captured(&mut cmd, Some(binary))
+        let command = format!("sh -c {}", shell_words::quote(&script));
+        let out = self
+            .start_setup(command, Stdio::piped)
+            .and_then(|child| capture(child, Some(binary)))
             .with_context(|| format!("run helper upload to {}", self.label()))?;
         self.relay_install_notices(&out.stderr.bytes);
         if !out.status.success() {
@@ -432,14 +445,13 @@ pub(super) struct CapturedOutput {
     pub(super) input_error: Option<std::io::Error>,
 }
 
-/// Run a bootstrap command, feeding it `input` when given, with both output
-/// streams captured under `MAX_BOOTSTRAP_OUTPUT_BYTES`. The command must have
-/// piped stdout and stderr; stdin is piped when there is input.
-pub(super) fn run_captured(cmd: &mut Command, input: Option<&[u8]>) -> Result<CapturedOutput> {
-    if input.is_some() {
-        cmd.stdin(Stdio::piped());
-    }
-    let mut child = cmd.spawn_guarded().context("start command")?;
+/// Wait for a bootstrap command, feeding it `input` when given, with both
+/// output streams captured under `MAX_BOOTSTRAP_OUTPUT_BYTES`. The command must
+/// have piped stdout and stderr, and stdin when there is input.
+pub(super) fn capture(
+    mut child: std::process::Child,
+    input: Option<&[u8]>,
+) -> Result<CapturedOutput> {
     let stdout = child
         .stdout
         .take()

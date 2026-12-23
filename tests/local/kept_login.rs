@@ -29,7 +29,7 @@ if '-G' in words:
     print('proxycommand', options.get('ProxyCommand', 'none'))
     print('proxyusefdpass', options.get('ProxyUseFdpass', 'no'))
     print('controlpath', control)
-    print('controlmaster', 'true' if options.get('ControlMaster') == 'yes' else 'false')
+    print('controlmaster', {'yes': 'true', 'no': 'false'}.get(options.get('ControlMaster'), 'auto'))
     print(open(root + '/config').read())
     for at, word in enumerate(words):
         if word == '-i':
@@ -49,8 +49,8 @@ def ask(request):
         return b''
 
 master = options.get('ControlMaster')
-if master == 'no' and options.get('ProxyCommand') == 'false':
-    joined = ask(b'session') == b'y'
+joined = master in ('no', 'auto') and control and ask(b'session') == b'y'
+if joined or options.get('ProxyCommand') == 'false':
     log('joins' if joined else 'cannot join', '-A' * ('-A' in words))
     if not joined:
         sys.exit(255)
@@ -171,12 +171,18 @@ connecttimeout none
 
     /// One command, copying one file, and what each ssh did for it.
     fn copy(&self, set: impl FnOnce(&mut Command)) -> Vec<String> {
+        self.copy_with_managed_helper(|syq| {
+            syq.args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
+            set(syq);
+        })
+    }
+
+    fn copy_with_managed_helper(&self, set: impl FnOnce(&mut Command)) -> Vec<String> {
         fs::create_dir_all(self.t.runtime()).unwrap();
         write(&self.t.path("source"), b"payload");
         let _ = fs::remove_file(self.t.path("copy"));
         let mut command = self.syq(&["cp", "--no-tcp"]);
         command
-            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
             .arg(self.t.path("source"))
             .args(["--to", "server", "--as"])
             .arg(self.t.path("copy"));
@@ -325,6 +331,16 @@ fn a_command_that_cannot_use_the_login_makes_its_own() {
     let took = started.elapsed();
     // The other login ends after 60 seconds.
     assert!((20..60).contains(&took.as_secs()), "{took:?}");
+}
+
+/// Finding the helper missing, looking at the platform, installing the helper
+/// and starting it.
+#[test]
+fn installing_the_helper_takes_no_login_of_its_own() {
+    let server = Server::new();
+    let log = server.copy_with_managed_helper(|_| ());
+    assert_eq!(log, [KEPT, "joins", "joins", "joins"]);
+    assert_eq!(server.copy_with_managed_helper(|_| ()), ["joins"]);
 }
 
 /// By itself it would wait for the server to end the session.

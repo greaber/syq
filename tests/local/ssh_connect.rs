@@ -18,6 +18,8 @@ if arguments[0] == '-G':
     if commands:
         print('proxycommand', commands[0])
         print('proxyusefdpass yes')
+    if 'ControlMaster=yes' in arguments:
+        print('controlmaster true')
     print('''{config}
 hostname 127.0.0.1
 port {port}
@@ -78,13 +80,22 @@ fn logged(t: &Tmp) -> Vec<String> {
 
 fn run(t: &Tmp, ssh: &Path, set: &[(&str, &str)]) -> Output {
     write(&t.path("source"), b"payload");
-    let shell = t.path("bin/shell");
-    executable(&shell, b"#!/bin/sh\necho welcome\nexec /bin/sh \"$@\"\n");
-    Command::new(env!("CARGO_BIN_EXE_syq"))
+    syq(t)
         .args(["cp", "source", "--to", "server", "--as"])
         .arg(t.path("copy"))
         .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
         .arg(ssh)
+        .envs(set.iter().copied())
+        .capture_output()
+        .unwrap()
+}
+
+fn syq(t: &Tmp) -> Command {
+    let shell = t.path("bin/shell");
+    executable(&shell, b"#!/bin/sh\necho welcome\nexec /bin/sh \"$@\"\n");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .env("PATH", format!("{}:/usr/bin:/bin", t.s("bin")))
         .env("HOME", t.path(""))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_RUNTIME_DIR", t.runtime())
@@ -92,10 +103,8 @@ fn run(t: &Tmp, ssh: &Path, set: &[(&str, &str)]) -> Output {
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("SYQ_NO_UPDATE_CHECK", "1")
         .env("SYQ_TEST_SSH_SCRIPT", "1")
-        .envs(set.iter().copied())
-        .current_dir(t.path(""))
-        .capture_output()
-        .unwrap()
+        .current_dir(t.path(""));
+    command
 }
 
 fn listen() -> (TcpListener, u16) {
@@ -187,6 +196,79 @@ fn an_interrupted_login_does_not_start_again() {
     assert!(stderr.contains("signal: 2"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(logged(&t), ["ssh gets no connection"]);
+}
+
+/// One login is this machine's to the server that runs the copy, and the
+/// others are that one's.
+#[test]
+fn every_login_of_a_copy_between_servers_uses_such_a_connection() {
+    let t = Tmp::new();
+    let (_server, port) = listen();
+    fake_ssh(&t, port, "");
+    write(&t.path("source"), b"payload");
+    // With the second, no other login can share the first one.
+    for authentication in ["own-credentials", "full-agent"] {
+        let output = syq(&t)
+            .args(["cp", "--peer-auth", authentication, "--no-tcp"])
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--from", "one"])
+            .arg(t.path("source"))
+            .args(["--to", "two", "--as"])
+            .arg(t.path("copy"))
+            .capture_output()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_eq!(fs::read(t.path("copy")).unwrap(), b"payload");
+        let log = logged(&t);
+        assert!(log.len() > 1, "{log:?}");
+        let fast = format!("syq connected to {port} nodelay True");
+        assert!(log.iter().all(|line| *line == fast), "{log:?}");
+        fs::remove_file(t.path("rsh.log")).unwrap();
+        fs::remove_file(t.path("copy")).unwrap();
+    }
+}
+
+#[test]
+fn an_ssh_session_uses_such_a_connection() {
+    let t = Tmp::new();
+    let (server, port) = listen();
+    fake_ssh(&t, port, "");
+    let session = |set: &[(&str, &str)]| {
+        let output = syq(&t)
+            .args(["ssh", "--auth-from", "ssh", "server", "--"])
+            .arg("echo output; echo error >&2; exit 17")
+            .envs(set.iter().copied())
+            .capture_output()
+            .unwrap();
+        let log = logged(&t);
+        fs::remove_file(t.path("rsh.log")).unwrap();
+        (output, log)
+    };
+    let says_what_the_command_does = |output: &Output| {
+        assert_eq!(output.status.code(), Some(17));
+        assert_eq!(output.stdout, b"output\n");
+        assert_eq!(output.stderr, b"error\n");
+    };
+    let fast = format!("syq connected to {port} nodelay True");
+    let (output, log) = session(&[]);
+    says_what_the_command_does(&output);
+    assert_eq!(log, [fast.clone()]);
+
+    let (output, log) = session(&[("FAKE_NO_FETCH", "1")]);
+    says_what_the_command_does(&output);
+    assert_eq!(log, ["ssh gets no connection", "ssh connects"]);
+    let (output, log) = session(&[("FAKE_NO_FETCH", "interrupted")]);
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(log, ["ssh gets no connection"]);
+
+    fs::create_dir_all(t.runtime()).unwrap();
+    assert_output_ok(&persistence_command(&t, &["on"]).run().unwrap());
+    let (output, log) = session(&[]);
+    says_what_the_command_does(&output);
+    assert_eq!(log, [fast]);
+    drop(server);
+    let (output, log) = session(&[]);
+    says_what_the_command_does(&output);
+    assert_eq!(log, ["ssh connects"]);
 }
 
 #[cfg(target_os = "linux")]

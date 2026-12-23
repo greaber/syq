@@ -2643,6 +2643,7 @@ pub struct RemoteSpec {
     /// of multiplexing, but workers use it only after the completed plan shows
     /// that every payload is a fresh small file.
     pub(crate) ssh_multiplexer: Option<std::sync::Arc<SshMultiplexer>>,
+    pub(crate) connections: std::sync::Arc<crate::ssh_connect::Connections>,
     /// `-q`: suppress the "falling back to ssh" notice.
     pub quiet: bool,
     /// Shared across clones so workers see the TCP setup done on the control connection.
@@ -2705,6 +2706,7 @@ impl RemoteSpec {
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            connections: Default::default(),
             quiet: false,
             pacing: Default::default(),
             tcp: Default::default(),
@@ -2885,48 +2887,55 @@ impl RemoteSpec {
             return false;
         }
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
-        let config = mux
-            .connections
-            .configuration(login, &self.host, directory.path(), &cancelled);
+        let config =
+            self.connections
+                .configuration(login, &self.host, directory.path(), &cancelled);
         let key = config.and_then(|config| kept_login::key(&self.rsh, &self.host, &config));
         kept.take(key, &mux.path)
     }
 
-    /// Offer to connect for `login`, a complete command for a login
-    /// (`ssh_connect`), and return the command to start instead. None if ssh
-    /// is to connect, or needs no connection.
+    /// Offer to connect for `login`, a complete command for a login to this
+    /// host (`ssh_connect`), and return the command to start instead. None if
+    /// ssh is to connect, or needs no connection.
     fn offer_connection(
         &self,
         connection: SshConnection,
         login: &Command,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Option<(Command, crate::ssh_connect::Offer)> {
-        let mux = self.ssh_multiplexer.as_ref()?;
-        let applies = self.rsh[0].ends_with("ssh")
-            && self.receiver_host.is_none()
-            && !mux.existing_only
-            && match connection {
-                SshConnection::Independent | SshConnection::OptionalUpload => true,
-                // It joins a persistent master, or this copy's own login,
-                // that is there.
-                SshConnection::Control => !mux.persistent && !mux.login_is_open(),
-                SshConnection::TakenControl
-                | SshConnection::Worker
-                | SshConnection::OptionalChannel => false,
-            };
-        if !applies {
+        let mux = self.ssh_multiplexer.as_deref();
+        if !self.rsh[0].ends_with("ssh") || mux.is_some_and(|mux| mux.existing_only) {
             return None;
         }
+        // A session joins a persistent master, or this copy's own login, that
+        // is there.
+        let control = mux.filter(|_| connection == SshConnection::Control);
+        let mut master = None;
+        match connection {
+            SshConnection::Independent | SshConnection::OptionalUpload => {}
+            SshConnection::Control if control.is_some_and(|mux| mux.persistent) => {
+                master = Some(crate::ssh_connect::as_new_master(login, &control?.path)?);
+            }
+            SshConnection::Control if control.is_some_and(|mux| mux.login_is_open()) => {
+                return None;
+            }
+            SshConnection::Control => {}
+            SshConnection::TakenControl
+            | SshConnection::Worker
+            | SshConnection::OptionalChannel => return None,
+        }
+        let login = master.as_ref().unwrap_or(login);
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
-        let directory = mux.directory.as_ref().map(|directory| directory.path());
-        let kept = mux
-            .kept
-            .as_ref()
-            .filter(|_| connection == SshConnection::Control);
+        let directory = mux.and_then(|mux| mux.directory.as_ref());
+        let kept = control.and_then(|mux| mux.kept.as_ref());
         let options = kept.map(|kept| kept.options()).unwrap_or_default();
-        let offered = mux
-            .connections
-            .offer(login, &options, &self.host, directory, &cancelled);
+        let offered = self.connections.offer(
+            login,
+            &options,
+            &self.host,
+            directory.map(|directory| directory.path()),
+            &cancelled,
+        );
         let Some((mut command, offer)) = offered else {
             // `login` is without these options.
             if let Some(kept) = kept {
@@ -3082,12 +3091,41 @@ impl RemoteSpec {
         command
     }
 
-    /// Launch a coordinator on this local connection's selected master. Its
+    /// Start `login`, a complete command for a login to this host over
+    /// `connection`, once `redirect` has set where its input and output go.
+    fn start_login(
+        &self,
+        connection: SshConnection,
+        mut login: Command,
+        redirect: impl Fn(&mut Command),
+    ) -> Result<std::process::Child> {
+        let offered = self.offer_connection(connection, &login, None);
+        self.connections
+            .start(offered, &mut login, &|| false, |command| {
+                redirect(command);
+                command
+                    .spawn_guarded()
+                    .with_context(|| format!("spawn {:?}", self.rsh[0]))
+            })
+    }
+
+    /// Start a coordinator on this local connection's selected master. Its
     /// rebuilt remote command does not inherit the local persistence domain.
-    pub(crate) fn coordinator_command(&self, remote_command: &str) -> Command {
-        let mut command = self.ssh_command(SshConnection::Control, false);
-        command.arg(remote_command);
-        command
+    /// Without a master, it has a login of its own, `separate`.
+    pub(crate) fn start_coordinator(
+        &self,
+        remote_command: &str,
+        separate: impl FnOnce() -> Command,
+        redirect: impl Fn(&mut Command),
+    ) -> Result<std::process::Child> {
+        let (connection, login) = if self.ssh_multiplexer.is_some() {
+            let mut login = self.ssh_command(SshConnection::Control, false);
+            login.arg(remote_command);
+            (SshConnection::Control, login)
+        } else {
+            (SshConnection::Independent, separate())
+        };
+        self.start_login(connection, login, redirect)
     }
 
     /// A shell command that runs syq with `args` on this host.  Automatic mode
@@ -3559,18 +3597,11 @@ impl RemoteSpec {
                 let _ = child.kill();
                 // The copy may signal the child until the child is reaped.
                 drop(worker_setup.take());
-                interrupted = child.wait().is_ok_and(|status| {
-                    use std::os::unix::process::ExitStatusExt as _;
-                    status
-                        .signal()
-                        .is_some_and(|signal| signal != libc::SIGKILL)
-                });
+                interrupted = child.wait().is_ok_and(crate::ssh_connect::interrupted);
             });
             // The signal that ended ssh may be ending syq as well.
             if !served && !interrupted {
-                if let Some(mux) = &self.ssh_multiplexer {
-                    mux.connections.leave_to_ssh();
-                }
+                self.connections.leave_to_ssh();
                 return self.connect_once(
                     compress,
                     ssh_connection,

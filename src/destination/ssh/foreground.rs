@@ -1,10 +1,12 @@
 //! Keep a foreground OpenSSH child and its authorization alive together.
+use crate::private_broker::SignalCleanedDir;
 use crate::process::CommandExt as _;
 use anyhow::{bail, Context, Result};
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -179,6 +181,21 @@ impl<'a> ForegroundChild<'a> {
         }
     }
 }
+impl crate::ssh_connect::Ssh for ForegroundChild<'_> {
+    fn output(&self) -> Option<RawFd> {
+        None
+    }
+
+    fn has_ended(&mut self) -> bool {
+        !matches!(self.poll(), Ok(None))
+    }
+
+    fn end(&mut self) -> bool {
+        let _ = self.child.kill();
+        self.status = self.status.or_else(|| self.child.wait().ok());
+        self.status.is_some_and(crate::ssh_connect::interrupted)
+    }
+}
 impl Drop for ForegroundChild<'_> {
     fn drop(&mut self) {
         let _ = self.stop(libc::SIGTERM);
@@ -195,6 +212,22 @@ pub(super) fn run_cached(command: &mut Command, cancelled: impl Fn() -> bool) ->
         return run(command, cancelled);
     }
     run_inner(command, cancelled, Some(&mut stderr))
+}
+
+/// Where a command that logs in connects.
+pub(super) struct Login<'a> {
+    pub(super) host: &'a str,
+    /// The socket of the master that it joins, or becomes and leaves running.
+    pub(super) control: Option<&'a Path>,
+}
+
+/// Run `command`, which logs in, over a connection that syq makes if it can
+/// (`ssh_connect`).
+pub(super) fn run_login(command: &mut Command, login: Login) -> Result<i32> {
+    let mut stderr = std::io::stderr();
+    let relay = login.control.is_some() && !stderr.is_terminal();
+    let relay = relay.then_some(&mut stderr as &mut dyn Write);
+    run_session(command, Some(login), || false, relay)
 }
 
 struct StderrRelay(ChildStderr);
@@ -244,6 +277,15 @@ impl StderrRelay {
 fn run_inner(
     command: &mut Command,
     cancelled: impl Fn() -> bool,
+    stderr: Option<&mut dyn Write>,
+) -> Result<i32> {
+    run_session(command, None, cancelled, stderr)
+}
+
+fn run_session(
+    command: &mut Command,
+    login: Option<Login>,
+    cancelled: impl Fn() -> bool,
     mut stderr: Option<&mut dyn Write>,
 ) -> Result<i32> {
     let signals = Signals::new().context("watch SSH session interruption")?;
@@ -254,14 +296,43 @@ fn run_inner(
     if signal != 0 {
         return Ok(128 + signal);
     }
-    // OpenSSH passes these descriptors to its persistent master. Keep a
-    // redirected caller's stderr private so an interrupted mux session cannot
-    // hold an outer SSH command or pipeline open. Terminal descriptors remain
-    // inherited, preserving OpenSSH's terminal behavior.
-    if stderr.is_some() {
-        command.stderr(Stdio::piped());
-    }
-    let mut child = ForegroundChild::spawn(command, &signals).context("start SSH session")?;
+    let interrupted = || signals.received.load(Ordering::Acquire) != 0;
+    let ended = || cancelled() || interrupted();
+    let connections = crate::ssh_connect::Connections::default();
+    // Signals do not end this process, which drops the directory instead.
+    let directory = login.as_ref().and_then(|_| {
+        SignalCleanedDir::when_signals_are_handled(&std::env::temp_dir(), "syq-ssh-").ok()
+    });
+    let offered = login
+        .zip(directory.as_ref())
+        .and_then(|(login, directory)| {
+            let master = match login.control {
+                Some(control) => Some(crate::ssh_connect::as_new_master(command, control)?),
+                None => None,
+            };
+            let command = master.as_ref().unwrap_or(command);
+            connections.offer(
+                command,
+                &[],
+                login.host,
+                Some(directory.path()),
+                &interrupted,
+            )
+        });
+    let mut child = connections
+        .start(offered, command, &ended, |command| {
+            // OpenSSH passes these descriptors to its persistent master. Keep a
+            // redirected caller's stderr private so an interrupted mux session
+            // cannot hold an outer SSH command or pipeline open. Terminal
+            // descriptors remain inherited, preserving OpenSSH's terminal
+            // behavior.
+            if stderr.is_some() {
+                command.stderr(Stdio::piped());
+            }
+            ForegroundChild::spawn(command, &signals)
+        })
+        .context("start SSH session")?;
+    drop(directory);
     let mut relay = if stderr.is_some() {
         child
             .child

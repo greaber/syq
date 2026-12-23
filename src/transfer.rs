@@ -1339,6 +1339,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                     && !args.no_bootstrap,
                 restricted_grant,
                 ssh_multiplexer,
+                connections: Default::default(),
                 quiet: args.quiet,
                 receiver_host: args
                     .receiver

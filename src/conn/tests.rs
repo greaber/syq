@@ -1255,6 +1255,7 @@ fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let info = TcpInfo {
@@ -2217,12 +2218,15 @@ fn capped_reads_keep_the_prefix_and_drain_the_rest() {
 
 #[test]
 fn captured_commands_bound_both_streams_and_feed_input() {
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
+    let child = Command::new("sh")
+        .arg("-c")
         .arg("cat >/dev/null; head -c 3000000 /dev/zero; echo boom >&2; exit 3")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = run_captured(&mut cmd, Some(b"input")).unwrap();
+        .stderr(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let out = capture(child, Some(b"input")).unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(out.stdout.bytes.len(), MAX_BOOTSTRAP_OUTPUT_BYTES);
     assert!(out.stdout.truncated);
@@ -2335,6 +2339,7 @@ fn ssh_inherits_host_key_policy() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let command = spec.ssh_command(SshConnection::Independent, false);
@@ -2401,6 +2406,7 @@ fn worker_tcp_fallback_survives_broken_stderr() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let endpoint = Endpoint::Remote(spec.clone());
@@ -2441,6 +2447,7 @@ fn ssh_workers_reuse_the_private_control_socket_only_when_enabled() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let args = |connection| {
@@ -2535,6 +2542,7 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let resolved = |connection| {
@@ -2700,13 +2708,20 @@ fn syq_connects_only_for_new_ssh_logins() {
         let offered = spec.offer_connection(connection, &login, None);
         offered.map(|(command, _)| command)
     };
-    assert!(offered(&spec, SshConnection::Independent).is_none());
-    spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::new().unwrap()));
-    for login in [
+    let logins = [
         SshConnection::Control,
         SshConnection::Independent,
         SshConnection::OptionalUpload,
-    ] {
+    ];
+    // As for a copy that a server runs, or one to an enrolled receiver.
+    spec.receiver_host = Some(std::sync::Arc::new(ReceiverHost {
+        hostname: "example".into(),
+        approving: None,
+        proxied: false,
+    }));
+    assert!(logins.iter().all(|login| offered(&spec, *login).is_some()));
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::new().unwrap()));
+    for login in logins {
         let command = offered(&spec, login).unwrap();
         // ssh takes the first value, so these come before the user's own.
         let arguments: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
@@ -2717,7 +2732,8 @@ fn syq_connects_only_for_new_ssh_logins() {
     for session in [SshConnection::Worker, SshConnection::OptionalChannel] {
         assert!(offered(&spec, session).is_none(), "{session:?}");
     }
-    // A control may join a persistent master and need no connection.
+    // The first control becomes the persistent master, which a later one
+    // joins, and then needs no connection.
     let directory = crate::test_support::short_tempdir().unwrap();
     let base = directory.path().join("scope");
     crate::persistence::initialize_scope(&base).unwrap();
@@ -2725,8 +2741,22 @@ fn syq_connects_only_for_new_ssh_logins() {
     spec.ssh_multiplexer = Some(std::sync::Arc::new(
         SshMultiplexer::persistent(&scope, None, "example", None, None).unwrap(),
     ));
-    assert!(offered(&spec, SshConnection::Control).is_none());
+    let control = spec.ssh_multiplexer.as_ref().unwrap().control_path();
+    let becomes_master = || {
+        let command = offered(&spec, SshConnection::Control)?;
+        let arguments: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        let master = arguments.iter().find(|a| a.starts_with("ControlMaster="));
+        Some(master.unwrap().to_string())
+    };
+    assert_eq!(becomes_master().unwrap(), "ControlMaster=yes");
+    let master = std::os::unix::net::UnixListener::bind(control).unwrap();
+    assert_eq!(becomes_master(), None);
     assert!(offered(&spec, SshConnection::Independent).is_some());
+    // One that is gone must not keep the next one from its socket.
+    drop(master);
+    assert!(control.exists());
+    assert_eq!(becomes_master().unwrap(), "ControlMaster=yes");
+    assert!(!control.exists());
     // A server counts connections that do not log in.
     assert!(
         server.accept().is_err(),
@@ -2770,6 +2800,34 @@ fn ssh_connects_when_its_configuration_depends_on_the_login() {
     std::env::set_var("LD_PRELOAD", "");
     assert_eq!(left_to_ssh(""), [true; 3]);
     std::env::remove_var("LD_PRELOAD");
+}
+
+/// ssh asks the user about the key once, and saves it for the next login.
+#[cfg(debug_assertions)]
+#[test]
+fn ssh_connects_only_until_it_knows_the_hosts_key() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let keys = temporary.path().join("known_hosts");
+    let config = format!(
+        "echo 'stricthostkeychecking ask'\necho 'userknownhostsfile {}'",
+        keys.display()
+    );
+    let ssh = ssh_with_configuration(temporary.path(), &server, &config);
+    let connections = crate::ssh_connect::Connections::default();
+    let left_to_ssh = || {
+        let mut login = Command::new(&ssh);
+        login.args(["--", "example", "syq --server"]);
+        connections
+            .offer(&login, &[], "example", None, &|| false)
+            .is_none()
+    };
+    assert!(left_to_ssh());
+    assert!(left_to_ssh());
+    let port = server.local_addr().unwrap().port();
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    std::fs::write(&keys, format!("[127.0.0.1]:{port} {key}\n")).unwrap();
+    assert!(!left_to_ssh());
 }
 
 /// What an ssh's helper does with the offered socket.
@@ -3021,6 +3079,7 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let args = |connection| {
@@ -3104,7 +3163,6 @@ fn verbose_ssh_is_limited_to_nonpersistent_unrestricted_helpers() {
         session_pool: true,
         reuse_for_workers: AtomicBool::new(false),
         workers_rejected: AtomicBool::new(false),
-        connections: Default::default(),
         starting_master: AtomicBool::new(false),
         kept: None,
     }));
@@ -3204,7 +3262,6 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         session_pool: true,
         reuse_for_workers: AtomicBool::new(false),
         workers_rejected: AtomicBool::new(false),
-        connections: Default::default(),
         starting_master: AtomicBool::new(false),
         kept: None,
     };
@@ -3226,6 +3283,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
 
@@ -3853,6 +3911,7 @@ fn only_sessions_within_a_run_use_the_handshake_platform() {
         diagnostics: Default::default(),
         primed_control: Default::default(),
         receiver_host: None,
+        connections: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let server = ["--server".to_string()];
