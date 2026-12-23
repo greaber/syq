@@ -2787,7 +2787,7 @@ impl Engine {
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
-                let answer = self
+                let complete = self
                     .client
                     .complete_multipart_upload()
                     .bucket(&self.options.bucket)
@@ -2801,7 +2801,11 @@ impl Engine {
                     .set_if_none_match(must_be_new.then(|| "*".into()))
                     .customize()
                     .config_override(super::client::long_response_timeouts())
-                    .send()
+                    .send();
+                let answer = self
+                    .tuning
+                    .completions
+                    .run(complete)
                     .await
                     .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                     .context("complete multipart upload; rerun the command to recover")?;
@@ -2979,16 +2983,15 @@ impl Engine {
         if let Some(old) = &previous {
             let mut marker = None;
             loop {
-                let result = self
+                let list = self
                     .client
                     .list_parts()
                     .bucket(&self.options.bucket)
                     .key(&source.key)
                     .upload_id(&old.upload_id)
                     .set_part_number_marker(marker.clone())
-                    .send()
-                    .await;
-                match result {
+                    .send();
+                match self.tuning.part_listings.run(list).await {
                     Ok(output) => {
                         for p in output.parts() {
                             if let (Some(number), Some(etag)) = (p.part_number(), p.e_tag()) {
@@ -3029,7 +3032,7 @@ impl Engine {
         let upload = if let Some(old) = previous {
             old
         } else {
-            let output = self
+            let create = self
                 .client
                 .create_multipart_upload()
                 .bucket(&self.options.bucket)
@@ -3040,7 +3043,11 @@ impl Engine {
                         .is_sha256()
                         .then_some(aws_sdk_s3::types::ChecksumAlgorithm::Sha256),
                 )
-                .send()
+                .send();
+            let output = self
+                .tuning
+                .creations
+                .run(create)
                 .await
                 .map_err(|e| client::request_error("S3 CreateMultipartUpload", e))
                 .context("create multipart upload")?;

@@ -1,0 +1,252 @@
+//! When refused requests go again that take no slots.
+//!
+//! The requests that create the multipart uploads of files, list their parts and
+//! complete them take none. There is one at a time for each file, and a service may
+//! refuse to complete uploads for some seconds although it accepts parts all the
+//! while. After that, each file would still wait for the end of its own backoff, of
+//! up to 20 seconds.
+//!
+//! So a request goes again as soon as the service has accepted another one for the
+//! same step that was sent after this one was refused. It does so only once. A
+//! service that takes just a few at once or per second refuses most of those that
+//! go together then, and each refusal costs one of the few retries. The last
+//! attempt makes up for the time that this one saved, so that no request gives up
+//! sooner than it would have alone.
+use std::{cell::Cell, future::Future, time::Duration};
+use tokio::{sync::watch, time::Instant};
+
+/// The requests for one step of all multipart uploads.
+pub(in crate::s3) struct Peers {
+    /// When the last one was sent that the service accepted.
+    accepted: watch::Sender<Option<Instant>>,
+    /// How often each is sent again at most.
+    retries: u32,
+}
+
+tokio::task_local! {
+    /// The one for which the current task makes an SDK call.
+    static CURRENT: Peer;
+}
+struct Peer {
+    accepted: watch::Sender<Option<Instant>>,
+    /// When it was last sent, and when it was refused since.
+    sent: Cell<Instant>,
+    refused: Cell<Option<Instant>>,
+    /// How many retries are left after the next one.
+    retries: Cell<u32>,
+    /// How much time it saved when it went early.
+    saved: Cell<Option<Duration>>,
+}
+
+impl Peers {
+    pub fn new(retries: u32) -> Self {
+        Self {
+            accepted: watch::Sender::new(None),
+            retries,
+        }
+    }
+    /// Make `call`, an SDK call for one of these requests.
+    pub fn run<F: Future>(&self, call: F) -> impl Future<Output = F::Output> + use<F> {
+        let peer = Peer {
+            accepted: self.accepted.clone(),
+            sent: Cell::new(Instant::now()),
+            refused: Cell::new(None),
+            retries: Cell::new(self.retries),
+            saved: Cell::new(None),
+        };
+        CURRENT.scope(peer, call)
+    }
+}
+
+/// Note how an attempt at the current request ended. It `failed` because the
+/// service `refused` it, and asked it to `wait` so long, if at all, or for another
+/// reason. Otherwise the service accepted it.
+pub(super) fn attempted(refused: bool, failed: bool, wait: Duration) {
+    let _ = CURRENT.try_with(|peer| {
+        // A service that names the time to wait is obeyed.
+        let early = refused && wait.is_zero();
+        peer.refused.set(early.then(Instant::now));
+        if failed {
+            peer.retries.set(peer.retries.get().saturating_sub(1));
+            return;
+        }
+        let sent = Some(peer.sent.get());
+        peer.accepted.send_if_modified(|last| {
+            let later = sent > *last;
+            if later {
+                *last = sent;
+            }
+            later
+        });
+    });
+}
+
+/// Wait `delay` before the SDK sends the current request again, or less, or longer
+/// if it is the last time.
+pub(super) fn back_off(delay: Duration) -> impl Future<Output = ()> + Send + Sync {
+    let (mut until, mut accepted) = (Instant::now() + delay, None);
+    let _ = CURRENT.try_with(|peer| {
+        // The SDK also sleeps for its timeouts, during an attempt. It was not refused
+        // then, and nothing is owed any more.
+        let refused = peer.refused.take();
+        if peer.retries.get() == 0 {
+            until += peer.saved.take().unwrap_or_default();
+        } else if let (Some(refused), None) = (refused, peer.saved.get()) {
+            accepted = Some((refused, peer.accepted.subscribe()));
+        }
+    });
+    async move {
+        let sleep = tokio::time::sleep_until(until);
+        if let Some((refused, mut accepted)) = accepted {
+            tokio::select! {
+                () = sleep => {}
+                Ok(_) = accepted.wait_for(|sent| *sent > Some(refused)) => {
+                    let saved = until.saturating_duration_since(Instant::now());
+                    let _ = CURRENT.try_with(|peer| peer.saved.set(Some(saved)));
+                }
+            }
+        } else {
+            sleep.await;
+        }
+        let _ = CURRENT.try_with(|peer| peer.sent.set(Instant::now()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{attempted, back_off};
+    use super::*;
+    use futures_util::future::join_all;
+
+    /// A request that is sent first at `at`, in seconds, waits as long as `backoff`
+    /// before each retry, and takes some time once it is accepted.
+    #[derive(Clone, Copy)]
+    struct Request {
+        at: f64,
+        backoff: f64,
+        takes: f64,
+    }
+    fn request(at: f64, backoff: f64, takes: f64) -> Request {
+        Request { at, backoff, takes }
+    }
+    fn seconds(seconds: f64) -> Duration {
+        Duration::from_secs_f64(seconds)
+    }
+    /// Seconds since `start`, to a tenth.
+    fn since(start: Instant) -> f64 {
+        (start.elapsed().as_secs_f64() * 10.0).round() / 10.0
+    }
+    /// Make `requests` with up to so many `retries`. The service accepts one if
+    /// `accepts` says so for its place among them and the time. It refuses the others
+    /// at once, and may ask them to `wait`. Returns when each was done, and how often
+    /// it was sent.
+    async fn send(
+        retries: u32,
+        requests: &[Request],
+        wait: f64,
+        accepts: impl Fn(usize, f64) -> bool,
+    ) -> Vec<(f64, u32)> {
+        let peers = Peers::new(retries);
+        let start = Instant::now();
+        let (peers, accepts) = (&peers, &accepts);
+        let send = |(place, request): (usize, &Request)| {
+            let Request { at, backoff, takes } = *request;
+            async move {
+                tokio::time::sleep(seconds(at)).await;
+                let call = async {
+                    for sent in 1.. {
+                        if accepts(place, since(start)) {
+                            tokio::time::sleep(seconds(takes)).await;
+                            attempted(Some(200), Duration::ZERO);
+                            return (since(start), sent);
+                        }
+                        attempted(Some(503), seconds(wait));
+                        assert!(sent <= retries, "gave up at {}", since(start));
+                        back_off(seconds(backoff)).await;
+                    }
+                    unreachable!()
+                };
+                peers.run(call).await
+            }
+        };
+        join_all(requests.iter().enumerate().map(send)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_others_follow_the_first_that_is_accepted_again() {
+        let requests = [
+            request(0.0, 3.0, 1.0),
+            request(0.0, 20.0, 1.0),
+            request(1.0, 20.0, 1.0),
+        ];
+        let done = send(10, &requests, 0.0, |_, at| at >= 2.0).await;
+        assert_eq!(done, [(4.0, 2), (5.0, 2), (5.0, 2)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_sent_before_the_refusal_says_nothing() {
+        // The first takes four seconds, and is done while the service refuses all.
+        let requests = [request(0.0, 0.0, 4.0), request(2.0, 9.0, 1.0)];
+        let done = send(10, &requests, 0.0, |_, at| !(1.0..10.0).contains(&at)).await;
+        assert_eq!(done, [(4.0, 1), (12.0, 2)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_goes_early_only_once() {
+        // The service refuses the first for a reason of its own.
+        let others = [1.0, 2.0, 3.0, 8.0].map(|at| request(at, 0.0, 0.5));
+        let requests = [&[request(0.0, 5.0, 1.0)], &others[..]].concat();
+        let done = send(10, &requests, 0.0, |place, at| place > 0 || at >= 11.0).await;
+        // At 0, 1.5, 6.5 and 11.5 seconds.
+        assert_eq!(done[0], (12.5, 4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_attempt_is_never_earlier_than_without_others() {
+        let requests = [request(0.0, 5.0, 1.0), request(1.0, 0.0, 1.0)];
+        // It waits for the end of its backoff, or goes again after two seconds, and
+        // makes up for that with the last backoff, or need not.
+        for (retries, done) in [(1, (6.0, 2)), (2, (11.0, 3)), (3, (8.0, 3))] {
+            let accepts = |place, at| place > 0 || at >= 4.0;
+            assert_eq!(send(retries, &requests, 0.0, accepts).await[0], done);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_that_names_the_time_to_wait_is_obeyed() {
+        let requests = [request(0.0, 5.0, 1.0), request(1.0, 0.0, 1.0)];
+        let done = send(10, &requests, 3.0, |place, at| place > 0 || at >= 4.0).await;
+        assert_eq!(done[0], (6.0, 2));
+    }
+
+    /// Neither the SDK's timeouts, for which it sleeps as well, nor waits after
+    /// other errors.
+    #[tokio::test(start_paused = true)]
+    async fn only_waits_after_refusals_are_cut_short() {
+        let peers = Peers::new(10);
+        let start = Instant::now();
+        let others = async {
+            for _ in 0..20 {
+                tokio::time::sleep(seconds(1.0)).await;
+                peers
+                    .run(async { attempted(Some(200), Duration::ZERO) })
+                    .await;
+            }
+        };
+        let this = peers.run(async {
+            attempted(Some(503), Duration::ZERO);
+            back_off(seconds(0.5)).await;
+            assert_eq!(since(start), 0.5);
+            // A timeout for the next attempt, which fails for another reason.
+            back_off(seconds(3.0)).await;
+            assert_eq!(since(start), 3.5);
+            attempted(Some(500), Duration::ZERO);
+            back_off(seconds(3.0)).await;
+            assert_eq!(since(start), 6.5);
+            attempted(Some(503), Duration::ZERO);
+            back_off(seconds(3.0)).await;
+            assert_eq!(since(start), 7.0);
+        });
+        tokio::join!(others, this);
+    }
+}
