@@ -5332,9 +5332,9 @@ fn run_transfer(
         opts.destination_link_counts_trusted.store(false, Relaxed);
     }
     // Not known when it was not looked up, as under --existing.
-    let inode_numbers_trusted = initial_destination_filesystem
+    let mut inode_numbers_trusted = initial_destination_filesystem
         .as_ref()
-        .is_some_and(|info| info.link_counts_trusted);
+        .is_some_and(|info| info.inode_numbers_trusted);
     let network_destination = initial_destination_filesystem
         .as_ref()
         .is_some_and(|info| info.network);
@@ -5701,6 +5701,7 @@ fn run_transfer(
                 private_root = None;
                 dst_initially_missing = false;
                 fresh_destination = false;
+                inode_numbers_trusted = false;
                 container_access = selected_container_access(
                     widen_container,
                     &request_prefix,

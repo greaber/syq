@@ -7696,6 +7696,39 @@ fn directories_with_unusual_names_share_requests_once_they_exist() {
     assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
 }
 
+/// The answer for all of these directories at once is too large. Fewer are looked
+/// up then, and not all of those that are left each time.
+#[cfg(debug_assertions)]
+#[test]
+fn named_directories_with_long_symlinks_share_smaller_lookups() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..300).map(|i| format!("d{i:03}")).collect();
+    let mut target = "segment/".repeat(500);
+    for side in ["src", "dst"] {
+        let link = t.path(&format!("{side}-link"));
+        if let Err(error) = std::os::unix::fs::symlink(&target, &link) {
+            // Some file systems only allow short targets.
+            assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+            target.truncate(80);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+        set_mtime(&link, 1_600_000_000);
+        for name in &names {
+            let directory = t.path(&format!("{side}/{name}"));
+            fs::create_dir_all(&directory).unwrap();
+            for i in 0..10 {
+                fs::hard_link(&link, directory.join(format!("link{i}"))).unwrap();
+            }
+        }
+    }
+    let out = named_file_push(&t, &names).run().unwrap();
+    assert_output_ok(&out);
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    let deferred = lookups.lines().filter(|line| *line == "deferred").count();
+    assert_eq!(deferred, usize::from(target.len() > 80), "{lookups}");
+    assert!(destination_lookup_count(&lookups) < 20, "{lookups}");
+}
+
 /// Only the names can tell such directories apart where the file system's
 /// numbers cannot be relied on, or where it was not asked, so each is handled by
 /// itself. What was found for all of them still holds until something changes.
@@ -7710,6 +7743,7 @@ fn directories_handled_one_by_one_share_a_lookup_until_a_change() {
                 let file = t.path(&format!("{side}/{name}/file"));
                 write(&file, b"same");
                 set_mtime(&file, 1_600_000_000);
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
             }
         }
         let copy = || {

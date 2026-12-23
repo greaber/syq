@@ -501,10 +501,11 @@ fn spelling(name: &[u8]) -> Option<PathBytes> {
 /// Every entry is in one directory. Two sources can only lead to the same one
 /// if a directory is in both, or in one and the destination `into` itself, as
 /// one can be that is mounted in several places, or if their own names are one
-/// for the file system there. Device and inode tell that of all that exists
-/// (but not that two file systems show one directory), if these `numbers` can
-/// be relied on, except that they are the same for the hard links of a file.
-/// The names have to tell it otherwise.
+/// for the file system there. Device and inode tell that of all that exists on
+/// the file system of `into`, if these `numbers` can be relied on, except that
+/// they are the same for the hard links of a file. The names have to tell it
+/// otherwise. A source with a directory on another file system goes by itself:
+/// a third one may show the same directory with other numbers.
 ///
 /// Different entries can still be one file, by hard links or as it is mounted
 /// in several places. Each is judged by what that file was before the batch, as
@@ -537,6 +538,7 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
             apart &= *directories.entry(identity(found)).or_insert(index) == index;
             // What is in one that its owner cannot search does not show.
             apart &= found.mode & 0o100 != 0;
+            apart &= into.is_some_and(|(dev, _)| found.dev == dev);
         }
         if let Some(found) = itself.filter(|entry| !is_directory(entry)) {
             let other = others.insert(identity(found), clear);
@@ -2642,9 +2644,9 @@ impl Planner<'_> {
         // only differ in case, a later one may be there by then.
         if self.destination_children_known_missing {
             let mut names = std::collections::HashSet::new();
-            let mut named = buffered
-                .iter()
-                .filter(|batch| batch.starts_named_source() && batch.destinations().count() > 0);
+            let mut named = buffered.iter().filter(|batch| {
+                batch.starts_named_source() && batch.destinations().next().is_some()
+            });
             self.destination_children_known_missing =
                 named.all(|batch| spelling(&batch.name).is_none_or(|name| names.insert(name)));
         }
@@ -2661,6 +2663,9 @@ impl Planner<'_> {
                 let tried = self.joinable(&left[..left.len().min(most)]);
                 if self.look_up_together(&mut left[..tried], &mut into)? {
                     known = tried;
+                } else {
+                    // The reply may have been too large.
+                    most = 1;
                 }
             }
             let count = independent(&left[..known], into, numbers).max(1);
@@ -4095,6 +4100,8 @@ impl Planner<'_> {
         self.private_root = None;
         self.destination_root_known_missing = false;
         self.destination_children_known_missing = false;
+        // The file system was looked up without it.
+        self.inode_numbers_trusted = false;
         // The root was missing, so the copy creates what goes into it.
         self.container_access =
             selected_container_access(self.widen_container, root, selection, 0o300);
@@ -8572,6 +8579,12 @@ mod joined_source_tests {
         Some((Kind::Dir, ino, 2, 0o755))
     }
 
+    /// One on another file system than the destination.
+    fn mounted(ino: u64) -> Found {
+        directory(ELSEWHERE + ino)
+    }
+    const ELSEWHERE: u64 = 1 << 32;
+
     fn link(ino: u64, links: u64) -> Found {
         Some((Kind::Symlink, ino, links, 0o777))
     }
@@ -8587,9 +8600,10 @@ mod joined_source_tests {
         for (source, found) in mapped.iter_mut().zip(found) {
             let mut found = found.iter().map(|found| {
                 found.map(|(kind, ino, nlink, mode)| Entry {
+                    dev: 1 + ino / ELSEWHERE,
                     nlink,
                     mode,
-                    ..entry(kind, ino)
+                    ..entry(kind, ino % ELSEWHERE)
                 })
             });
             let dirs = source.dirs.len();
@@ -8663,6 +8677,11 @@ mod joined_source_tests {
         let file = [directory(5), directory(6), directory(3)];
         assert_eq!(joined(&two, &[&x, &a, &file], true), 2);
         assert_eq!(joined(&two, &[&file, &x, &a], true), 2);
+        // What is on another file system may be on a third one too.
+        for other in [[mounted(5), None], [directory(5), mounted(6)]] {
+            assert_eq!(joined(&two, &[&x, &a, &other], true), 2);
+            assert_eq!(joined(&two, &[&other, &x, &a], true), 1);
+        }
         // What is in a directory without permission to search it is unknown.
         let closed = [Some((Dir, 6, 2, 0o655)), None];
         assert_eq!(joined(&two, &[&x, &closed, &a], true), 1);
