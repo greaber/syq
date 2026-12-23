@@ -102,7 +102,7 @@ impl Clock for Instant {
     }
 }
 
-/// What the kinds carried in a second.
+/// What is faster, and what the kinds carried in a second.
 #[derive(Debug)]
 pub(super) struct Outcome {
     pub(super) faster: Kind,
@@ -299,12 +299,14 @@ impl Comparison {
 
     /// Find out whether TCP is faster, unless that is `decided`, and settle for
     /// that kind. `None` if there is nothing to compare, or one of them fails
-    /// meanwhile.
+    /// meanwhile. `tell` is called when TCP is faster for the first time, and all
+    /// change to it for now.
     pub(super) fn run(
         &self,
         clock: &mut impl Clock,
         times: &Times,
         decided: Option<Kind>,
+        tell: impl FnOnce(&Outcome),
     ) -> Option<Outcome> {
         // What was carried before does not count.
         self.look(Duration::ZERO, &mut Default::default());
@@ -340,7 +342,8 @@ impl Comparison {
         // Since when all are to use TCP.
         let mut all = None;
         let mut slower = 0;
-        let (faster, over_tcp) = loop {
+        let mut tell = Some(tell);
+        let outcome = loop {
             let early = self.wait_for_tcp(clock, first, times.speeding_up, end)?;
             let early = early.and(self.watch(clock, times.speeding_up)[Kind::Tcp as usize]);
             let [udp, mut tcp] = self.watch(clock, times.measuring);
@@ -351,46 +354,48 @@ impl Comparison {
             }
             over_udp = over_udp.max(udp.speed());
             workers = workers.max(udp.working() + tcp.working());
+            let outcome = |faster| Outcome {
+                faster,
+                over_udp,
+                over_tcp: tcp.speed(),
+            };
             if tcp.unknown || clock.now() >= end {
-                break (Kind::Udp, tcp.speed());
+                break outcome(Kind::Udp);
             }
             if tcp.bytes < WORK {
                 continue;
-            }
-            if let Some(faster) = decided {
-                break (faster, tcp.speed());
             }
             let since = if let Some(since) = all {
                 since
             } else {
                 // This compares the same second. The others still carry what all
                 // did over UDP.
-                if tcp.speed() / tcp.working() * workers < udp.speed() {
-                    if lasted {
-                        break (Kind::Udp, tcp.speed());
+                let is_slower = tcp.speed() / tcp.working() * workers < udp.speed();
+                if decided.map_or(is_slower, |faster| faster == Kind::Udp) {
+                    if lasted || decided.is_some() {
+                        break outcome(Kind::Udp);
                     }
                     continue;
                 }
                 self.trial(|trial| trial.changing = usize::MAX)?;
                 *all.insert(clock.now())
             };
-            if tcp.speed() > FASTER * over_udp {
+            if tcp.speed() > FASTER * over_udp || decided.is_some() {
                 slower = 0;
+                if let Some(tell) = tell.take() {
+                    tell(&outcome(Kind::Tcp));
+                }
                 if clock.now() >= since + times.slowing_down {
-                    break (Kind::Tcp, tcp.speed());
+                    break outcome(Kind::Tcp);
                 }
             } else if lasted && udp.any.is_zero() {
                 slower += 1;
                 if slower == ENOUGH {
-                    break (Kind::Udp, tcp.speed());
+                    break outcome(Kind::Udp);
                 }
             }
         };
-        self.settle(faster).then_some(Outcome {
-            faster,
-            over_udp,
-            over_tcp,
-        })
+        self.settle(outcome.faster).then_some(outcome)
     }
 
     /// Wait until a worker tries TCP. Returns what others have done over it
@@ -578,6 +583,8 @@ mod tests {
         tuning: Vec<(Duration, Tuning)>,
         /// When nothing was left to do.
         done: Option<Duration>,
+        /// How often it said that it changes to TCP.
+        told: usize,
     }
 
     impl<'a> Copy<'a> {
@@ -597,6 +604,7 @@ mod tests {
                 tcp_tried: 0,
                 tuning: Vec::new(),
                 done: None,
+                told: 0,
             };
             for _ in 0..workers {
                 let worker = copy.open(false);
@@ -788,9 +796,12 @@ mod tests {
     /// What happens after an alarm.
     fn compare(comparison: &Comparison, clock: &mut Copy) -> Option<Outcome> {
         let times = Times::new(clock.round_trip, false);
-        comparison
+        let mut told = 0;
+        let outcome = comparison
             .begins()
-            .then(|| comparison.run(clock, &times, None))?
+            .then(|| comparison.run(clock, &times, None, |_| told += 1))?;
+        clock.told += told;
+        outcome
     }
 
     #[test]
@@ -831,6 +842,7 @@ mod tests {
                     _ => faster,
                 };
                 assert_eq!(outcome.faster, expected, "{name}: {outcome:?}");
+                assert_eq!(copy.told, usize::from(expected == Kind::Tcp), "{name}");
                 // Once is enough.
                 let end = copy.now();
                 assert!(compare(&comparison, &mut copy).is_none());
@@ -1010,6 +1022,7 @@ mod tests {
                 copy.wait(Duration::from_secs(1));
                 let outcome = compare(&comparison, &mut copy).unwrap();
                 assert_eq!(outcome.faster, faster, "{round_trip} ms: {outcome:?}");
+                assert_eq!(copy.told, 1);
                 // It changed back while TCP was still about as fast.
                 assert!(outcome.over_tcp > 0.6 * 6e6, "{round_trip} ms: {outcome:?}");
             }
@@ -1176,7 +1189,7 @@ mod tests {
         tcp.works(true);
         let times = Times::new(Duration::from_millis(50), false);
         assert!(comparison.begins());
-        let outcome = comparison.run(&mut Still(Duration::ZERO), &times, None);
+        let outcome = comparison.run(&mut Still(Duration::ZERO), &times, None, |_| ());
         assert_eq!(outcome.unwrap().faster, Kind::Udp);
         assert!(comparison.should_replace(&tcp) && !comparison.should_replace(&udp));
     }

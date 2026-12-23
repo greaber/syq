@@ -6,7 +6,7 @@
 //! until the first of those connections is up to arrive, and a copy whose
 //! probes are not answered loses no time.
 
-use super::udp_or_tcp::{Comparison, Connection, Kind, Times};
+use super::udp_or_tcp::{Comparison, Connection, Kind, Outcome, Times};
 use super::*;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -184,22 +184,32 @@ impl UdpRoute {
     fn compare(&self, mut opened: Instant, round_trip: Duration) {
         let decided = decided_by_test();
         let times = Times::new(round_trip, decided.is_some());
-        let Some(found) = self.comparison.run(&mut opened, &times, decided) else {
+        let (label, debug) = (&self.listener.label, crate::output::debug());
+        let tells = debug || !self.listener.quiet;
+        let speeds = |found: &Outcome| {
+            [found.over_udp, found.over_tcp].map(|speed| crate::progress::human(speed as u64))
+        };
+        let mut changed = false;
+        let tell = |found: &Outcome| {
+            changed = true;
+            let [udp, tcp] = speeds(found);
+            let option = self.listener.no_udp_option;
+            if tells {
+                crate::output::diagnostic!(
+                    "syq: {label}: UDP reached only {udp}/s, and TCP {tcp}/s; sending file data over TCP now. {option} skips trying UDP"
+                );
+            }
+        };
+        let found = self.comparison.run(&mut opened, &times, decided, tell);
+        let Some(found) = found.filter(|found| found.faster == Kind::Udp) else {
             return;
         };
-        let faster = found.faster == Kind::Tcp;
-        if !(crate::output::debug() || faster && !self.listener.quiet) {
-            return;
-        }
-        let label = &self.listener.label;
-        let [udp, tcp] =
-            [found.over_udp, found.over_tcp].map(|speed| crate::progress::human(speed as u64));
-        if faster {
-            let option = self.listener.no_udp_option;
+        let [udp, tcp] = speeds(&found);
+        if changed && tells {
             crate::output::diagnostic!(
-                "syq: {label}: UDP reached only {udp}/s, and TCP {tcp}/s; sending file data over TCP from now on. {option} skips trying UDP"
+                "syq: {label}: TCP is down to {tcp}/s; sending file data over UDP again"
             );
-        } else {
+        } else if debug {
             crate::output::diagnostic!(
                 "syq: {label}: UDP reached {udp}/s, and TCP {tcp}/s; staying with UDP"
             );

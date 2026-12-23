@@ -251,7 +251,7 @@ fn changed_to_tcp(log: &str) -> bool {
     let said = log.lines().find(|line| line.contains("UDP reached"));
     let said = said.unwrap_or_else(|| panic!("no comparison: {log}"));
     assert!(!said.contains(" 0 B/s"), "{said}");
-    said.contains("sending file data over TCP from now on")
+    said.contains("sending file data over TCP now")
 }
 
 /// With two workers, each copies half of the file.
