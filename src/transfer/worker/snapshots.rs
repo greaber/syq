@@ -208,7 +208,7 @@ impl Worker {
             return result;
         }
         result?;
-        self.copy_claimed(fast, Vec::new(), None)
+        self.copy_claimed(fast, Vec::new(), None, None)
     }
 
     /// Queue the files known to have no match for any worker: `fast`, which

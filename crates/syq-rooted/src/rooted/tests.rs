@@ -4067,3 +4067,15 @@ fn a_listing_stops_after_about_as_many_entries_as_asked_and_goes_on() {
     }
     crate::sys::refuse_partial_listings(false);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn any_number_of_threads_replace_files_on_a_network_filesystem() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = Root::open(temporary.path()).unwrap();
+    root.assume_network_file_system_for_test();
+    assert!(!root.bounds_replacement());
+    // So none waits for one of the others.
+    let turns: Vec<_> = (0..64).map(|_| root.replacement_turn()).collect();
+    assert_eq!(turns.len(), 64);
+}

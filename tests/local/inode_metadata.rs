@@ -25,7 +25,7 @@ fn attr(path: &Path, name: &str) -> Option<Vec<u8>> {
     Some(value)
 }
 
-fn set_attr(path: &Path, name: &str, value: &[u8]) {
+pub(super) fn set_attr(path: &Path, name: &str, value: &[u8]) {
     let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     let name = CString::new(name).unwrap();
     assert_eq!(

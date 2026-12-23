@@ -2240,7 +2240,7 @@ impl Planner<'_> {
         dst_root: &[u8],
         shown: bool,
     ) -> Result<()> {
-        let early = shown.then(|| self.next_early_lookup()).flatten();
+        let early = self.next_early_lookup(shown);
         self.handle_batch_with_lookup(batch, src_root, sub, dst_root, early)
     }
 
@@ -7732,6 +7732,12 @@ impl Planner<'_> {
     }
 }
 
+/// Whether lookups of batches report what keeps an entry from being
+/// inspected.
+pub(super) fn looks_up_strictly(opts: &Opts) -> bool {
+    opts.expressions.update.is_some() || opts.strict_preview()
+}
+
 /// A lookup of a whole batch. The receiver answers for the `others` only if all
 /// directories are there, since creating one can change what is found. A
 /// preview creates none, so it asks for everything in the same way.
@@ -7740,7 +7746,7 @@ pub(super) fn batch_lookup(
     directories: &[PathBytes],
     others: &[PathBytes],
 ) -> Option<Request> {
-    let strict = opts.expressions.update.is_some() || opts.strict_preview();
+    let strict = looks_up_strictly(opts);
     if opts.dry_run {
         return Request::plan_batch(&[directories, others].concat(), &[], strict);
     }

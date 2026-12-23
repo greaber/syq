@@ -1848,6 +1848,9 @@ mod directory_privacy;
 #[path = "local/doctor.rs"]
 mod doctor;
 #[cfg(debug_assertions)]
+#[path = "local/early_contents.rs"]
+mod early_contents;
+#[cfg(debug_assertions)]
 #[path = "local/early_lookups.rs"]
 mod early_lookups;
 #[path = "local/existing_policy.rs"]
