@@ -130,7 +130,9 @@ request for downloads of 4 GiB or more. A retry can then transfer up to
 
 <a id="s3-streams"></a>
 
-For S3 streams, see [Descriptor copies](object-storage.md#descriptor-copies).
+Unless you set `s3-part-size`, S3 streams upload in parts of 16 MiB and
+usually download 4 MiB per request, or up to 16 MiB with few requests. See [Descriptor copies](object-storage.md#descriptor-copies)
+for the memory they use.
 
 ## Deletion
 
@@ -207,7 +209,8 @@ connection, syq can give two workers separate parts of the file to compare
 from the start. This helps when the first worker would otherwise read too
 far ahead for the second to take a share.
 
-To reuse connections across commands, see [Keep connections open](persistence.md).
+Commands that follow each other within five seconds can share a login. To reuse
+connections for longer, see [Keep connections open](persistence.md).
 
 ## Inspect tuning history
 

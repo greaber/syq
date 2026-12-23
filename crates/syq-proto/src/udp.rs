@@ -1,0 +1,576 @@
+//! Encrypted byte streams over UDP, for paths where TCP is slow.
+//!
+//! TCP's usual congestion control, Cubic, takes every lost packet as a sign
+//! that the path is full. On a long path that loses even one packet in ten
+//! thousand it never gets up to speed, and a program cannot choose another
+//! algorithm unless the machine's administrator allowed it. Here the sender
+//! decides for itself how fast to send (see `rate`), and boxes in the network
+//! that split TCP connections cannot replace that decision with their own.
+//!
+//! Both ends get a secret over SSH first, so there is no handshake: the first
+//! packet already carries data. Every packet is sealed with AES-256-GCM, and
+//! a server answers nothing it cannot open.
+
+mod buffer;
+mod connection;
+mod engine;
+mod packet;
+mod probe;
+mod ranges;
+mod rate;
+mod reactor;
+#[cfg(test)]
+mod sim;
+mod socket;
+mod stream;
+
+pub use connection::Counters;
+pub use probe::{Probes, Route};
+pub use stream::{Reader, Report, Stream, Writer};
+
+use packet::Side;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+/// Nanoseconds since some fixed moment.
+type Time = u64;
+const MILLISECOND: Time = 1_000_000;
+const SECOND: Time = 1000 * MILLISECOND;
+
+/// The length of the secret both ends share.
+pub const SECRET_LEN: usize = 32;
+
+/// Opens connections to one server address. Dropping it cuts them short.
+pub struct Client {
+    address: SocketAddr,
+    mailbox: Arc<stream::Mailbox>,
+}
+
+impl Client {
+    /// A client for `route`, found with the same `secret`. Use a secret for
+    /// one client only: a second one would repeat its packet numbers.
+    ///
+    /// When the server goes silent, connections wait for it, for a quarter of
+    /// an hour. They fail sooner if `give_up`, which is asked every now and
+    /// then and may take its time, says that there is a better way.
+    pub fn new(
+        route: Route,
+        secret: &[u8],
+        give_up: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let mailbox = reactor::start(
+            Side::Client,
+            secret,
+            Some(route.round_trip.as_nanos() as Time),
+            route.segment,
+            None,
+            Some(Arc::new(give_up)),
+        )?;
+        Ok(Self {
+            address: route.address,
+            mailbox,
+        })
+    }
+
+    /// Open a connection. The server learns of it with the first data, so
+    /// this waits for nothing.
+    pub fn connect(&self) -> io::Result<Stream> {
+        static NEXT: AtomicU32 = AtomicU32::new(packet::NO_CONNECTION + 1);
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| io::Error::other("UDP connection numbers exhausted"))?;
+        let socket = socket::connected(self.address)?;
+        let shared = stream::Shared::new(id, self.mailbox.clone());
+        self.mailbox
+            .post(stream::Message::Open(shared.clone(), socket));
+        Ok(Stream(shared))
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.mailbox.stop();
+    }
+}
+
+/// Bind a UDP port in `low..=high`, or any if both are zero, on both address
+/// families where the system has them.
+pub fn bind(low: u16, high: u16, loopback_only: bool) -> io::Result<(u16, Vec<UdpSocket>)> {
+    let addresses: &[std::net::IpAddr] = if loopback_only {
+        &[std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]
+    } else {
+        &[
+            std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        ]
+    };
+    // For port 0 the first family gets a free port that the second may find
+    // taken.
+    let ports: Vec<u16> = if (low, high) == (0, 0) {
+        vec![0; 8]
+    } else {
+        (low..=high.max(low)).collect()
+    };
+    let mut last = io::Error::from(io::ErrorKind::AddrInUse);
+    'ports: for port in ports {
+        let mut bound = port;
+        let mut sockets = Vec::new();
+        for address in addresses {
+            match socket::listener(SocketAddr::from((*address, bound))) {
+                Ok(socket) => {
+                    bound = socket.local_addr()?.port();
+                    sockets.push(socket);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue 'ports,
+                // A family this system lacks.
+                Err(error) => last = error,
+            }
+        }
+        if !sockets.is_empty() {
+            return Ok((bound, sockets));
+        }
+    }
+    Err(last)
+}
+
+/// Serve connections that arrive at `listeners` until `stopped` says so, or
+/// until nobody has asked for anything in the first half minute.
+/// `accept` takes each new one, or returns false to turn it away. Both are
+/// called on the thread that moves packets, so they must not wait.
+pub fn serve(
+    listeners: Vec<UdpSocket>,
+    secret: &[u8],
+    accept: impl FnMut(Stream) -> bool + Send + 'static,
+    stopped: impl Fn() -> bool + Send + 'static,
+) -> io::Result<()> {
+    let accepting = reactor::Accepting {
+        listeners,
+        accept: Box::new(accept),
+        stopped: Box::new(stopped),
+        unasked_since: Some(socket::now()),
+    };
+    // The client says what datagrams the path takes with its first packet.
+    reactor::start(
+        Side::Server,
+        secret,
+        None,
+        engine::SMALL_SEGMENT,
+        Some(accepting),
+        None,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    const SECRET: [u8; SECRET_LEN] = [5; SECRET_LEN];
+
+    struct Echo {
+        address: SocketAddr,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Echo {
+        /// A server that sends everything back.
+        fn start() -> Self {
+            let (port, listeners) = bind(0, 0, true).unwrap();
+            Self::serve(listeners, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        }
+
+        fn serve(listeners: Vec<UdpSocket>, address: SocketAddr) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            serve(
+                listeners,
+                &SECRET,
+                |stream| {
+                    std::thread::spawn(move || {
+                        let (mut reader, mut writer) = stream.split();
+                        let mut buffer = vec![0; 100_000];
+                        while let Ok(count) = reader.read(&mut buffer) {
+                            if count == 0 {
+                                break;
+                            }
+                            writer.write_all(&buffer[..count]).unwrap();
+                            writer.flush().unwrap();
+                        }
+                    });
+                    true
+                },
+                move || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap();
+            Self { address, stop }
+        }
+
+        fn client(&self) -> Client {
+            let wait = Duration::from_secs(5);
+            let probes = Probes::start(vec![self.address], &SECRET, wait).unwrap();
+            // An address that does not answer holds up none that does.
+            let silent = SocketAddr::from(([192, 0, 2, 1], 9));
+            let route = probes
+                .first(&[silent, self.address], Instant::now() + wait)
+                .expect("the server answers");
+            assert_eq!(route.address, self.address);
+            assert!(route.segment >= engine::LARGEST_SEGMENT - 20);
+            Client::new(route, &SECRET, || false).unwrap()
+        }
+    }
+
+    impl Drop for Echo {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn data_comes_back_over_several_connections_at_once() {
+        let server = Echo::start();
+        let client = server.client();
+        std::thread::scope(|scope| {
+            for connection in 0..6u64 {
+                let stream = client.connect().unwrap();
+                scope.spawn(move || {
+                    let (mut reader, mut writer) = stream.split();
+                    let mut rng = sim::Rng::new(connection);
+                    let data: Vec<u8> = (0..3_000_000).map(|_| rng.next() as u8).collect();
+                    let sent = data.clone();
+                    let writing = std::thread::spawn(move || {
+                        for piece in sent.chunks(70_001) {
+                            writer.write_all(piece).unwrap();
+                        }
+                        writer.flush().unwrap();
+                    });
+                    let mut back = Vec::new();
+                    reader.read_to_end(&mut back).unwrap();
+                    writing.join().unwrap();
+                    assert!(back == data);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn data_comes_back_over_ipv6() {
+        if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+            eprintln!("skipped: this system has no IPv6");
+            return;
+        }
+        // Listening on every address covers both families on one port.
+        let (port, listeners) = bind(0, 0, false).unwrap();
+        assert_eq!(listeners.len(), 2);
+        let server = Echo::serve(listeners, SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+        let client = server.client();
+        let (mut reader, mut writer) = client.connect().unwrap().split();
+        let data: Vec<u8> = (0..300_000u32).map(|n| n as u8).collect();
+        writer.write_all(&data).unwrap();
+        writer.flush().unwrap();
+        let mut back = vec![0; data.len()];
+        reader.read_exact(&mut back).unwrap();
+        assert!(back == data);
+    }
+
+    #[test]
+    fn connections_go_on_when_other_threads_take_them_over() {
+        // Both ends start more threads as soon as they are allowed to. Only
+        // Linux gives a server's connections sockets of their own, without
+        // which they stay where they are.
+        reactor::EAGER.store(true, Ordering::SeqCst);
+        let server = Echo::start();
+        let client = server.client();
+        let ends = if cfg!(target_os = "linux") { 2 } else { 1 };
+        let moved = || {
+            let mut ends = reactor::MOVED[..ends].iter();
+            ends.all(|moved| moved.load(Ordering::SeqCst) >= 8)
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        std::thread::scope(|scope| {
+            for connection in 0..16u64 {
+                let stream = client.connect().unwrap();
+                scope.spawn(move || {
+                    let (mut reader, mut writer) = stream.split();
+                    let mut rng = sim::Rng::new(connection);
+                    // A while longer than until both ends have done so.
+                    let mut left = 20;
+                    while left > 0 && Instant::now() < deadline {
+                        left -= u32::from(moved());
+                        let length = 1 + rng.below(200_000) as usize;
+                        let data: Vec<u8> = (0..length).map(|_| rng.next() as u8).collect();
+                        writer.write_all(&data).unwrap();
+                        writer.flush().unwrap();
+                        let mut back = vec![0; length];
+                        reader.read_exact(&mut back).unwrap();
+                        assert!(back == data);
+                    }
+                });
+            }
+        });
+        reactor::EAGER.store(false, Ordering::SeqCst);
+        assert!(moved(), "{:?}", reactor::MOVED);
+    }
+
+    /// Passes datagrams between a server and one client while it is open.
+    fn relay(server: SocketAddr, open: &Arc<AtomicBool>) -> SocketAddr {
+        let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = front.local_addr().unwrap();
+        let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        back.connect(server).unwrap();
+        let client = Arc::new(std::sync::Mutex::new(None));
+        let (sockets, known, passes) = (
+            (front.try_clone().unwrap(), back.try_clone().unwrap()),
+            client.clone(),
+            open.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut packet = [0; 2000];
+            while let Ok((length, from)) = sockets.0.recv_from(&mut packet) {
+                *known.lock().unwrap() = Some(from);
+                if passes.load(Ordering::SeqCst) {
+                    let _ = sockets.1.send(&packet[..length]);
+                }
+            }
+        });
+        let passes = open.clone();
+        std::thread::spawn(move || {
+            let mut packet = [0; 2000];
+            while let Ok(length) = back.recv(&mut packet) {
+                let to = *client.lock().unwrap();
+                if let (Some(to), true) = (to, passes.load(Ordering::SeqCst)) {
+                    let _ = front.send_to(&packet[..length], to);
+                }
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_silent_path_is_given_up_only_when_there_is_a_better_one() {
+        let server = Echo::start();
+        let open = Arc::new(AtomicBool::new(true));
+        let route = Route {
+            address: relay(server.address, &open),
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+        };
+        let (asked, asks) = std::sync::mpsc::channel();
+        let better = Arc::new(AtomicBool::new(false));
+        let is_better = better.clone();
+        let give_up = move || {
+            // Nobody counts any more once the network is back.
+            let _ = asked.send(());
+            is_better.load(Ordering::SeqCst)
+        };
+        let client = Client::new(route, &SECRET, give_up).unwrap();
+        let (mut reader, mut writer) = client.connect().unwrap().split();
+        let mut exchange = |text: &[u8]| {
+            writer.write_all(text)?;
+            writer.flush()?;
+            let mut back = vec![0; text.len()];
+            reader.read_exact(&mut back)?;
+            assert_eq!(back, text);
+            io::Result::Ok(())
+        };
+        exchange(b"at first").unwrap();
+        // The network is down for a while.
+        open.store(false, Ordering::SeqCst);
+        let opens = open.clone();
+        let restoring = std::thread::spawn(move || {
+            asks.recv().unwrap();
+            asks.recv().unwrap();
+            opens.store(true, Ordering::SeqCst);
+        });
+        exchange(b"across the interruption").unwrap();
+        restoring.join().unwrap();
+        // Now only this way to the server is closed.
+        open.store(false, Ordering::SeqCst);
+        better.store(true, Ordering::SeqCst);
+        let error = exchange(b"never").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(error.to_string().contains("one over TCP"), "{error}");
+    }
+
+    #[test]
+    fn small_exchanges_do_not_wait_for_anything() {
+        let server = Echo::start();
+        let client = server.client();
+        let (mut reader, mut writer) = client.connect().unwrap().split();
+        let mut times = Vec::new();
+        for number in 0..500u32 {
+            let started = Instant::now();
+            writer.write_all(&number.to_be_bytes()).unwrap();
+            writer.flush().unwrap();
+            let mut back = [0; 4];
+            reader.read_exact(&mut back).unwrap();
+            assert_eq!(back, number.to_be_bytes());
+            times.push(started.elapsed());
+        }
+        // Any timer in the way would show in most of them. A busy machine
+        // only delays some.
+        times.sort();
+        assert!(times[100] < Duration::from_millis(2), "{:?}", times[100]);
+    }
+
+    #[test]
+    fn dropping_a_writer_does_not_wait_for_the_other_end_to_read() {
+        let (port, listeners) = bind(0, 0, true).unwrap();
+        let (taken, streams) = std::sync::mpsc::channel();
+        let accept = move |stream| taken.send(stream).is_ok();
+        serve(listeners, &SECRET, accept, || false).unwrap();
+        let route = Route {
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+        };
+        let client = Client::new(route, &SECRET, || false).unwrap();
+        let (_reader, mut writer) = client.connect().unwrap().split();
+        let (full, filled) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            // Until the other end and this one have no more room, and then a
+            // little that stays with the writer.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                let state = writer.shared_state_for_test();
+                if state.0 < state.1 {
+                    writer.write_all(&[1; 64 << 10]).unwrap();
+                    writer.flush().unwrap();
+                }
+            }
+            writer.write_all(b"a little").unwrap();
+            drop(writer);
+            full.send(()).unwrap();
+        });
+        let _stream = streams.recv().unwrap();
+        assert!(filled.recv_timeout(Duration::from_secs(10)).is_ok());
+        writing.join().unwrap();
+    }
+
+    #[test]
+    fn a_stopped_server_ends_its_connections() {
+        let server = Echo::start();
+        let client = server.client();
+        let (mut reader, mut writer) = client.connect().unwrap().split();
+        writer.write_all(b"hello").unwrap();
+        writer.flush().unwrap();
+        let mut back = [0; 5];
+        reader.read_exact(&mut back).unwrap();
+        drop(server);
+        let started = Instant::now();
+        assert!(reader.read(&mut back).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // The writer finds out too, at the latest once its data piles up.
+        assert!((0..1000).any(|_| writer.write_all(&[0; 65536]).is_err()));
+    }
+
+    #[test]
+    fn closing_a_connection_leaves_nothing_unanswered() {
+        let (port, listeners) = bind(0, 0, true).unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (taken, streams) = std::sync::mpsc::channel();
+        let accept = move |stream| taken.send(stream).is_ok();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        serve(listeners, &SECRET, accept, move || {
+            stopped.load(Ordering::SeqCst)
+        })
+        .unwrap();
+        let route = Route {
+            address,
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+        };
+        let client = Client::new(route, &SECRET, || false).unwrap();
+        for first in ["client", "server"] {
+            let asking = client.connect().unwrap();
+            let (mut reader, mut writer) = asking.clone().split();
+            writer.write_all(b"question").unwrap();
+            writer.flush().unwrap();
+            let served = streams.recv().unwrap();
+            let (mut asked, mut answer) = served.clone().split();
+            asked.read_exact(&mut [0; 8]).unwrap();
+            answer.write_all(b"answer").unwrap();
+            answer.flush().unwrap();
+            reader.read_exact(&mut [0; 6]).unwrap();
+            if first == "client" {
+                drop((reader, writer));
+                assert_eq!(asked.read(&mut [0; 1]).unwrap(), 0);
+                drop((asked, answer));
+            } else {
+                drop((asked, answer));
+                assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+                drop((reader, writer));
+            }
+            // An end that hears nothing more asks over a dozen times by then. A
+            // few times may only mean that this machine is busy.
+            std::thread::sleep(Duration::from_millis(400));
+            for end in [&asking, &served] {
+                let resent = end.report().counters.packets_resent;
+                assert!(resent < 12, "{first} first: {resent} packets sent again");
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn streams_end_when_the_thread_behind_them_panics() {
+        let (port, listeners) = bind(0, 0, true).unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (taken, streams) = std::sync::mpsc::channel();
+        let accept = move |stream| {
+            taken.send(stream).unwrap();
+            panic!("as this test wants");
+        };
+        serve(listeners, &SECRET, accept, || false).unwrap();
+        let route = Route {
+            address,
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+        };
+        let client = Client::new(route, &SECRET, || false).unwrap();
+        let (mut reader, mut writer) = client.connect().unwrap().split();
+        writer.write_all(b"hello").unwrap();
+        writer.flush().unwrap();
+        let (mut served, _writer) = streams.recv().unwrap().split();
+        let started = Instant::now();
+        assert!(served.read_to_end(&mut Vec::new()).is_err());
+        assert!(reader.read(&mut [0; 1]).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_reader_can_stop_waiting() {
+        let server = Echo::start();
+        let client = server.client();
+        let stream = client.connect().unwrap();
+        let (mut reader, mut writer) = stream.clone().split();
+        stream.set_read_deadline(Some(Instant::now() + Duration::from_millis(50)));
+        assert_eq!(
+            reader.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        // The connection goes on as before.
+        stream.set_read_deadline(None);
+        writer.write_all(b"x").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(reader.read(&mut [0; 9]).unwrap(), 1);
+    }
+
+    #[test]
+    fn nobody_answers_a_probe_with_another_secret() {
+        let server = Echo::start();
+        let probes = Probes::start(
+            vec![server.address],
+            &[6; SECRET_LEN],
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(150);
+        assert_eq!(probes.first(&[server.address], deadline), None);
+    }
+}

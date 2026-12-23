@@ -500,6 +500,41 @@ fn native_rm_overlapping_pinned_selections_are_idempotent() {
     assert!(!t.path("tree").exists());
 }
 
+/// Names looked up together need no more descriptors than one after another:
+/// two for each that is there, and one for each level above the deepest.
+#[test]
+fn native_rm_finds_names_together_with_as_few_descriptors_as_one_by_one() {
+    let t = Tmp::new();
+    let deep = [format!("{}file", "d/".repeat(40))];
+    let missing = (0..16).flat_map(|index| [format!("m{index}/a"), format!("m{index}/b")]);
+    let missing: Vec<_> = missing.collect();
+    let apart: Vec<_> = (0..20).map(|index| format!("s{index}/file")).collect();
+    let many = (0..180).map(|index| match index % 3 {
+        0 => format!("many/a/b/c{index}/file"),
+        _ => format!("one/a/b/{index}-file"),
+    });
+    let many: Vec<_> = many.collect();
+    for (names, limit) in [
+        ([&missing[..], &deep].concat(), 64),
+        ([&deep[..], &apart].concat(), 64),
+        (many, 2 * 180 + 20),
+    ] {
+        for index in 0..16 {
+            fs::create_dir_all(t.path(&format!("m{index}"))).unwrap();
+        }
+        for name in names.iter().filter(|name| name.ends_with("file")) {
+            write(&t.path(name), b"data");
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.arg("rm").args(&names).current_dir(t.path(""));
+        set_child_nofile_limit(&mut command, limit);
+        assert_output_ok(&command.run().unwrap());
+        for name in &names {
+            assert!(!t.path(name).exists(), "{name}");
+        }
+    }
+}
+
 #[test]
 fn native_rm_overlapping_dry_run_does_not_deduplicate() {
     let t = Tmp::new();
