@@ -1,8 +1,8 @@
 use super::*;
 
-/// How many links go into one request, and how many are asked about at once.
-/// With `REQUESTS_IN_FLIGHT` of them, a long round trip carries as many links
-/// as a fast connection can.
+/// The most links in one request, and the most whose sources are asked about in
+/// one. Several requests are on their way at once (`requests_in_flight`), so
+/// that many links take few round trips.
 const LINKS_IN_REQUEST: usize = 4096;
 
 /// Only multiply linked source inodes consume group state. All selections in
@@ -1047,7 +1047,7 @@ impl Planner<'_> {
                     Err(error) => failure = Some(error),
                 }
             }
-            if prepared.is_empty() || failure.is_some() {
+            if failure.is_some() || prepared.is_empty() && in_flight.len() < unanswered {
                 if let Some((reply, batch)) = asked.pop_front() {
                     let found = source.take_reply(reply).and_then(stat_reply);
                     if failure.is_none() {
