@@ -41,11 +41,13 @@ involved, syq starts to read local and server files before it knows which ones
 those are, and may read up to 64 MiB of others on each side. It never does that
 in a bucket.
 
-A file that can't be read is an error only if the other side has one of the same
-size. An S3 object counts as a file here, even if it holds a symlink.
+A file whose contents can't be read is an error only if the other side has one of
+the same size. An S3 object counts as a file here, even if it holds a symlink.
 
-From S3, syq downloads objects of more than 1 MiB only if they have no stored
-digest to use, or if you add `rehash`.
+In a bucket, syq also looks up the metadata of every object that is a file or
+symlink on the other side, whatever its size. If that fails, it is an error.
+Syq downloads objects of more than 1 MiB only if they have no stored digest to
+use, or if you add `rehash`.
 
 Between two buckets, the default comparison needs only their listings. It
 can report identical contents as modified, since their ETags can differ, and

@@ -87,6 +87,7 @@ pub(crate) const LOCAL_WINDOW: usize = 3 << 20;
 /// What may be hashed unasked if either tree is not in this process. An equal tree
 /// with more contents than this takes up to one round trip longer than it would
 /// without a limit, and one that has nothing in common reads this much in vain.
+/// Each file that grows while it is hashed can add up to about two MiB.
 pub(crate) const UNASKED: u64 = 64 << 20;
 /// What a file takes of that at least, since to open it takes time as well.
 const UNASKED_FILE: u64 = 1 << 10;
@@ -960,7 +961,7 @@ mod tests {
         }
     }
 
-    /// A file that grows while it is read is left at the size it was listed with.
+    /// A file that grows while it is read is left soon after the size it was listed with.
     #[test]
     fn a_growing_file_is_not_read_to_its_end() {
         let root = crate::test_support::tempdir().unwrap();
