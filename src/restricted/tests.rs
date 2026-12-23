@@ -16560,28 +16560,29 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
             call(&authority, &mut ops, begin).unwrap(),
             proto::Response::Ok
         ));
+        let partial = format!(".{}.syq-tmp.", path.file_name().unwrap().to_str().unwrap());
+        let check = || {
+            let stage = fs::read_dir(&target)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    let name = path.file_name().unwrap().to_str().unwrap();
+                    name.starts_with(&partial)
+                })
+                .expect("the patch has a stage");
+            // Pieces can wait in the receiver, so the unit may be missing.
+            let held = fs::read(&stage).unwrap();
+            assert!(held[..17 * UNIT] == long[..17 * UNIT]);
+            assert!(held[17 * UNIT..].iter().all(|byte| *byte == 0));
+        };
+        check();
         let data = vec![0; UNIT - 1];
         let piece = Request::PatchData {
             hash: crate::fsops::content_digest(&data),
             data: data.clone().into(),
         };
         assert!(matches!(ops.handle(&piece), proto::Response::Ok));
-        let partial = format!(".{}.syq-tmp.", path.file_name().unwrap().to_str().unwrap());
-        let stage = fs::read_dir(&target)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .starts_with(&partial)
-            })
-            .expect("the patch has a stage");
-        // Pieces can wait in the receiver, so the unit may still be missing.
-        let held = fs::read(&stage).unwrap();
-        assert!(held[..17 * UNIT] == long[..17 * UNIT]);
-        assert!(held[17 * UNIT..].iter().all(|byte| *byte == 0));
+        check();
     }
 
     // Connections of one copy can disagree about a staged file's length. One
@@ -17097,5 +17098,66 @@ fn a_file_is_published_only_after_a_write_of_its_end() {
         drop(writing);
         publishing.join().unwrap();
     });
+    assert!(fs::read(&path).unwrap() == new);
+}
+
+/// Nor is it published when such a write failed after it had emptied the end.
+#[test]
+fn a_file_whose_end_was_emptied_is_not_published() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let path = target.join("file");
+    fs::write(&path, b"old").unwrap();
+    let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
+    set_hash_block(&mut authority, UNIT as u64);
+    let mut ops = authority.test_ops();
+    let mut run = |mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        response
+    };
+    let new = vec![1; UNIT + 100];
+    run(Request::StageBasis {
+        path: path_bytes(&path),
+        copy_id: [1; 16],
+        len: new.len() as u64,
+        block: UNIT as u64,
+        allow_final: false,
+        attempt: 0,
+    });
+    let write = Request::WriteRange {
+        path: path_bytes(&path),
+        inplace: false,
+        copy_id: [1; 16],
+        attempt: 0,
+        off: 0,
+        hash: crate::fsops::content_digest(&new),
+        data: new.clone().into(),
+    };
+    run(write.clone());
+    let stage = fs::read_dir(&target)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|found| *found != path)
+        .unwrap();
+    let stage = fs::File::open(stage).unwrap();
+    let length = crate::write_gate::length_of(&stage, None).unwrap();
+    length.alone().end_missing = true;
+    let refused = run(finalize_request(&path, proto::TargetCondition::Any));
+    assert!(
+        matches!(
+            refused,
+            proto::Response::Err(_) | proto::Response::EndpointError(_)
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    // Written again, it is complete.
+    run(write);
+    run(finalize_request(&path, proto::TargetCondition::Any));
     assert!(fs::read(&path).unwrap() == new);
 }

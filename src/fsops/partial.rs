@@ -3565,8 +3565,9 @@ impl FsOps {
                 // Published since. Its end is not to be written any more.
                 Some(None) => return Ok(Err(stages::not_held(label))),
             };
-            if let Some(end) = &end {
+            if let Some(end) = &mut end {
                 // What the file holds in that unit goes first.
+                end.end_missing = true;
                 let cut = if in_place {
                     clear_end_in_place(&rooted, file.file(), end.size)
                 } else {
@@ -3595,8 +3596,11 @@ impl FsOps {
             let result = result.map(|_| ());
             if result.is_ok() {
                 writing.bytes(len);
-                if let Some(end) = end.as_mut().filter(|_| in_place) {
-                    end.written_end = Some(end.size);
+                if let Some(end) = &mut end {
+                    end.end_missing = false;
+                    if in_place {
+                        end.written_end = Some(end.size);
+                    }
                 }
             }
             // Keep a write error inside the successful access result: only
@@ -3748,12 +3752,12 @@ impl FsOps {
         let in_place = inplace && held.relative == target.relative;
         // What is known of its length outlives an attempt that fails.
         let length = self.guarded_length(&held.file, held.opened.as_ref())?;
-        if let Some(length) = &length {
-            // A write of the file's end that was sent again can still be at
-            // work, between emptying that end and filling it. Wait for it. No
-            // other begins: the file is not held any more (`write_held_range`).
-            drop(length.alone());
-        }
+        // A write of the file's end that was sent again can still be at work,
+        // between emptying that end and filling it. Wait for it. No other
+        // begins: the file is not held any more (`write_held_range`).
+        let end_missing = length
+            .as_ref()
+            .is_some_and(|length| length.alone().end_missing);
         let kept = (
             held.file.try_clone()?,
             held.opened.clone(),
@@ -3761,9 +3765,16 @@ impl FsOps {
             held.created,
             held.declared,
         );
-        let result = self.finalize_held(
-            target, held, in_place, meta, flags, scanned, condition, expected,
-        );
+        let result = if end_missing {
+            Err(anyhow!(
+                "the end of {} was not written",
+                target.label.display()
+            ))
+        } else {
+            self.finalize_held(
+                target, held, in_place, meta, flags, scanned, condition, expected,
+            )
+        };
         if let Ok(identity) = &result {
             finalizing.published(self.stage_connection, *identity);
         }

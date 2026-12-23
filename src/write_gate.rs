@@ -109,6 +109,9 @@ pub(crate) struct Declared {
     pub(crate) size: u64,
     /// The end, inside a unit, that the sender last wrote in place, once it has.
     pub(crate) written_end: Option<u64>,
+    /// A write of the file's end has emptied it and not filled it yet, or has
+    /// failed to.
+    pub(crate) end_missing: bool,
 }
 
 impl Declared {
@@ -116,7 +119,7 @@ impl Declared {
     pub(crate) fn declare(&mut self, size: u64) {
         *self = Self {
             size,
-            written_end: None,
+            ..Self::default()
         };
     }
 }
