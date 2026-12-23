@@ -9,6 +9,8 @@ struct Line {
     pace: f64,
     /// Brings nothing after this many bytes.
     stalls: u64,
+    /// Brings hardly anything after this many.
+    slows: u64,
     /// How long each request waits for an answer.
     wait: Duration,
 }
@@ -17,6 +19,7 @@ impl Line {
         Self {
             pace,
             stalls: u64::MAX,
+            slows: u64::MAX,
             wait: SETUP,
         }
     }
@@ -70,7 +73,9 @@ fn simulate(size: u64, lines: &[Line]) -> (f64, usize, u64) {
             if from > now || state.brought >= line.stalls {
                 continue;
             }
-            let length = ((line.pace * STEP.as_secs_f64()) as u64).min(end - at);
+            let slow = state.brought >= line.slows;
+            let pace = if slow { 3e4 } else { line.pace };
+            let length = ((pace * STEP.as_secs_f64()) as u64).min(end - at);
             state.brought += length;
             let (wanted, more) = plan.arrived(id, at..at + length, state.whole, now);
             let used: u64 = wanted.iter().map(|range| range.end - range.start).sum();
@@ -164,6 +169,23 @@ fn stalled_connections_are_relieved() {
             seconds < 5.0,
             "{seconds} s with connection {stalled} stalled"
         );
+    }
+}
+
+/// How fast a connection has been on average says little then.
+#[test]
+fn connections_that_lose_their_speed_are_relieved() {
+    for slow in 0..8 {
+        for after in [1, 5, 9, 14] {
+            let mut lines = [Line::new(5e6); 8];
+            lines[slow].slows = after * MIB;
+            let (seconds, ..) = simulate(128 * MIB, &lines);
+            let others = 128.0 * MIB as f64 / 35e6;
+            assert!(
+                seconds < others + 3.0,
+                "{seconds} s, {others} s without connection {slow} that slows after {after} MiB"
+            );
+        }
     }
 }
 

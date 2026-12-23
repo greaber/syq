@@ -62,6 +62,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const LONGEST: Duration = Duration::from_secs(60);
 /// How often to look for a signal.
 const POLL: Duration = Duration::from_millis(100);
+/// The time that shows how fast a connection is now.
+const RECENT: Duration = Duration::from_millis(500);
 /// How long to stay with a number of connections after more did not work.
 const HOLD: Duration = Duration::from_secs(30);
 /// How long a part has to be silent before another connection reads it too, at
@@ -262,6 +264,9 @@ struct Part {
     /// much faster than a long one can be.
     began: Instant,
     read: u64,
+    /// When the last full `RECENT` ended and what had been claimed by then, and
+    /// the bytes a second in it.
+    recent: (Instant, u64, f64),
     /// When bytes last arrived, or a reader joined.
     heard: Instant,
 }
@@ -273,16 +278,28 @@ impl Part {
             readers: 1,
             began: now,
             read: 0,
+            recent: (now, 0, f64::INFINITY),
             heard: now,
         }
     }
     fn left(&self) -> u64 {
         self.end - self.next
     }
-    /// Bytes a second, once any have arrived.
+    /// Bytes a second, once any have arrived. A connection that has lost its
+    /// speed is judged by what it does now.
     fn pace(&self, now: Instant) -> Option<f64> {
         let seconds = (now - self.began).as_secs_f64().max(1e-3);
-        (self.read > 0).then(|| self.read as f64 / seconds)
+        let (_, _, recent) = self.recent(now);
+        (self.read > 0).then(|| (self.read as f64 / seconds).min(recent))
+    }
+    fn recent(&self, now: Instant) -> (Instant, u64, f64) {
+        let (since, read, _) = self.recent;
+        let passed = now - since;
+        if passed < RECENT {
+            return self.recent;
+        }
+        let bytes = (self.read - read) as f64;
+        (now, self.read, bytes / passed.as_secs_f64())
     }
 }
 
@@ -550,6 +567,7 @@ impl Plan {
         part.heard = now;
         part.next = claimed.end;
         part.read += claimed.end - claimed.start;
+        part.recent = part.recent(now);
         self.ranged |= !whole;
         claimed
     }
