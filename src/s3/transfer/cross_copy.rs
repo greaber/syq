@@ -847,9 +847,9 @@ impl Engine {
         }
     }
 
-    /// Ask for the object's first part, which brings the attributes the upload
-    /// starts with and the ETag that pins the other parts, unless a HEAD found
-    /// them. What comes with its headers is enough to begin.
+    /// Find what the upload starts with: the object's attributes, and the ETag
+    /// that pins its parts. Unless a HEAD found them, the object's first part is
+    /// asked for, whose headers bring them.
     async fn start_relay(
         &self,
         source: &Source,
@@ -857,21 +857,24 @@ impl Engine {
         part_size: u64,
         kind: &mut ObjectKind,
     ) -> Result<Started> {
-        let room = source.buffer(part_size).await?;
-        let mut reading = Reading::start(source).await;
-        let etag = relay.etag.as_deref();
-        let mut output = self
-            .ask_source(source, relay, etag, (0, part_size), false, &mut reading)
-            .await
-            .map_err(|stopped| stopped.error)?;
-        let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
-        let etag = match relay.etag.take() {
-            Some(etag) => etag,
-            None => output.e_tag().context("S3 GET omitted ETag")?.to_owned(),
-        };
-        let head = match relay.head.take() {
-            Some(head) => head,
-            None => head_from_get(&output),
+        let (etag, head, first) = match (relay.etag.take(), relay.head.take()) {
+            (Some(etag), Some(head)) => (etag, head, None),
+            (etag, head) => {
+                let room = source.buffer(part_size).await?;
+                let mut reading = Reading::start(source).await;
+                let range = (0, part_size);
+                let mut output = self
+                    .ask_source(source, relay, etag.as_deref(), range, false, &mut reading)
+                    .await
+                    .map_err(|stopped| stopped.error)?;
+                let body = std::mem::replace(&mut output.body, ByteStream::from_static(b""));
+                let etag = match etag {
+                    Some(etag) => etag,
+                    None => output.e_tag().context("S3 GET omitted ETag")?.to_owned(),
+                };
+                let head = head.unwrap_or_else(|| head_from_get(&output));
+                (etag, head, Some((body, reading, room)))
+            }
         };
         let (head, check, stored) =
             relay_metadata(&relay.key, relay.size, head, None, self.relay_hash())?;
@@ -880,7 +883,7 @@ impl Engine {
             etag,
             upload: Upload::New(self.relay_headers(&head, relay.tags.as_deref())),
             check,
-            first: Some((body, reading, room)),
+            first,
             held: HashMap::new(),
         })
     }
@@ -1183,22 +1186,12 @@ impl Engine {
                 beginning = Some(Box::pin(begin));
             }
         }
-        // The parts pass through a hash of the whole contents in order. `None`
-        // if one of them failed, which says why.
-        let (to_hash, mut hash_next) = tokio::sync::mpsc::unbounded_channel::<Arriving>();
-        let mut to_hash = Some(to_hash).filter(|_| started.check.is_some());
-        let mut hashing: Option<BoxFuture<'_, Option<Digest>>> =
-            started.check.as_ref().map(|check| {
-                let (algorithm, mut hasher) = (check.algorithm, check.algorithm.hasher());
-                Box::pin(async move {
-                    while let Some(contents) = hash_next.recv().await {
-                        if !contents.each(|piece| hasher.update(piece)).await {
-                            return None;
-                        }
-                    }
-                    Some(Digest::from_hash(algorithm, &hasher.finalize()))
-                }) as BoxFuture<'_, _>
-            });
+        // With a hash to check, the parts pass through it in order. The hasher
+        // comes back after each, unless it broke off.
+        let check = started.check;
+        let mut hasher = check.as_ref().map(|check| check.algorithm.hasher());
+        let mut unhashed = std::collections::VecDeque::<Arriving>::new();
+        let mut hashing: Option<BoxFuture<'_, Option<crate::hashing::Hasher>>> = None;
         let workers = self.part_workers().max(1);
         // Parts take their room in memory one at a time and in order, so
         // the earliest part an object waits for never waits behind its later
@@ -1208,16 +1201,14 @@ impl Engine {
             None;
         let mut copying: FuturesUnordered<BoxFuture<'_, Failed<CompletedPart>>> =
             FuturesUnordered::new();
-        let mut copy = |index: u64,
-                        held: Option<CompletedPart>,
-                        room: tokio::sync::OwnedSemaphorePermit,
-                        answer: Option<(ByteStream, Reading)>| {
+        let copy = |index: u64,
+                    held: Option<CompletedPart>,
+                    room: tokio::sync::OwnedSemaphorePermit,
+                    answer: Option<(ByteStream, Reading)>,
+                    unhashed: &mut std::collections::VecDeque<Arriving>| {
             let (intake, contents) = arriving(length(index), room);
-            if let Some(to_hash) = &to_hash {
-                let _ = to_hash.send(contents.clone());
-            }
-            if index + 1 == count {
-                to_hash = None;
+            if check.is_some() {
+                unhashed.push_back(contents.clone());
             }
             let part = Part {
                 source,
@@ -1233,7 +1224,8 @@ impl Engine {
         };
         let mut next = 0;
         if let Some((body, reading, room)) = started.first {
-            copying.push(copy(0, None, room, Some((body, reading))));
+            let answer = Some((body, reading));
+            copying.push(copy(0, None, room, answer, &mut unhashed));
             next = 1;
         }
         let mut parts = Vec::new();
@@ -1243,7 +1235,7 @@ impl Engine {
             // source stores a hash: then the whole contents pass through it
             // here, as in a copy that was never interrupted, and a part held
             // is read for the hash alone.
-            while started.check.is_none() && next < count {
+            while check.is_none() && next < count {
                 let Some(done) = held.remove(&next) else {
                     break;
                 };
@@ -1253,7 +1245,10 @@ impl Engine {
                 parts.push(done);
                 next += 1;
             }
-            if room.is_none() && failure.is_none() && next < count && copying.len() < workers {
+            // Parts after a slow one stay in memory until they can be hashed,
+            // which has to leave room for other objects.
+            let admits = copying.len() < workers && unhashed.len() < workers.div_ceil(2);
+            if room.is_none() && failure.is_none() && next < count && admits {
                 let index = next;
                 next += 1;
                 room = Some(Box::pin(async move {
@@ -1262,6 +1257,16 @@ impl Engine {
             }
             if failure.is_some() {
                 hashing = None;
+                hasher = None;
+            }
+            if hashing.is_none() && !unhashed.is_empty() {
+                if let Some(mut hasher) = hasher.take() {
+                    let contents = unhashed.pop_front().unwrap();
+                    hashing = Some(Box::pin(async move {
+                        let whole = contents.each(|piece| hasher.update(piece)).await;
+                        whole.then_some(hasher)
+                    }));
+                }
             }
             if beginning.is_none() && room.is_none() && copying.is_empty() && hashing.is_none() {
                 break;
@@ -1277,7 +1282,8 @@ impl Engine {
                 (index, granted) = async { room.as_mut().unwrap().await }, if room.is_some() => {
                     room = None;
                     if failure.is_none() {
-                        copying.push(copy(index, held.remove(&index), granted?, None));
+                        let held = held.remove(&index);
+                        copying.push(copy(index, held, granted?, None, &mut unhashed));
                     }
                 }
                 Some(copied) = copying.next(), if !copying.is_empty() => match copied {
@@ -1301,14 +1307,7 @@ impl Engine {
                 },
                 hashed = async { hashing.as_mut().unwrap().await }, if hashing.is_some() => {
                     hashing = None;
-                    let check = started.check.as_ref().unwrap();
-                    if hashed.is_some_and(|hashed| hashed.value != check.value) {
-                        let stopped = anyhow::anyhow!(
-                            "the contents read from the source do not match the {} hash stored with it",
-                            check.algorithm.as_str()
-                        );
-                        Stopped::join(&mut failure, stopped.into());
-                    }
+                    hasher = hashed;
                 }
             }
         }
@@ -1322,6 +1321,16 @@ impl Engine {
                 relay.source_key
             )
             .into());
+        }
+        if let (Some(hasher), Some(check)) = (hasher, check) {
+            let computed = Digest::from_hash(check.algorithm, &hasher.finalize()).value;
+            if computed != check.value {
+                return Err(anyhow::anyhow!(
+                    "the contents read from the source do not match the {} hash stored with it",
+                    check.algorithm.as_str()
+                )
+                .into());
+            }
         }
         self.check_cancelled()?;
         completed.sort_by_key(|part| part.part_number());
@@ -1397,7 +1406,9 @@ impl Engine {
         let upload_id = upload_id.map_err(anyhow::Error::from)?.clone().unwrap();
         // Under a limit for the requests to both services, writes that wait for
         // their part could take every place, and the reads would never get one.
-        let mut wait_for_all = self.tuning.requests.shares_ceiling();
+        // An MD5 of the part has to go first.
+        let mut wait_for_all =
+            self.tuning.requests.shares_ceiling() || self.content_md5.load(Relaxed);
         if wait_for_all {
             contents.complete().await;
         }
