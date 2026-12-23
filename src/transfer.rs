@@ -815,10 +815,7 @@ impl Opts {
     /// Only ordinary pulls use the source control connection exclusively for
     /// scans between their roots.
     fn can_queue_scans(&self) -> bool {
-        self.src_remote
-            && !self.dst_remote
-            && !self.restricted_source
-            && self.source_removals.is_none()
+        self.src_remote && !self.dst_remote && !self.restricted_source
     }
 
     /// One file left after scanning an existing tree. Below two minimum
