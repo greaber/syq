@@ -1,7 +1,7 @@
 //! Shared bounded S3 deletion with one outcome per requested key/version.
 use super::{
     client,
-    tuning::{self, Budget},
+    tuning::{self, Budget, Permit},
 };
 use anyhow::Result;
 use aws_sdk_s3::{
@@ -16,6 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc,
     },
+    time::Duration,
 };
 
 type Outcome = std::result::Result<u64, Failure>;
@@ -114,6 +115,9 @@ impl Deleter<'_> {
         check: impl Fn() -> Result<()>,
         mut finished: impl FnMut(&T, std::result::Result<u64, Failure>),
     ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let shared = &self.share();
         // Items not sent yet. Those from batches that the endpoint refused
         // wait in `refused`, one by one, and go first.
@@ -158,8 +162,7 @@ impl Deleter<'_> {
                     });
                     let targets: Vec<_> = batch.iter().map(&identify).collect();
                     pending.push(async move {
-                        let outcomes = slot.run(self.batch(&targets, check, shared)).await;
-                        (batch, outcomes)
+                        (batch, self.batch(&targets, check, shared, &slot).await)
                     });
                 }
                 else => break,
@@ -175,6 +178,7 @@ impl Deleter<'_> {
         targets: &[Target],
         check: &impl Fn() -> Result<()>,
         shared: &Shared,
+        slot: &Permit,
     ) -> (Vec<Option<Outcome>>, Option<anyhow::Error>) {
         // A single deletion may have waited since it was admitted.
         if !self.individual && shared.unsupported.load(Relaxed) {
@@ -182,7 +186,7 @@ impl Deleter<'_> {
                 return (vec![None; targets.len()], Some(error));
             }
         }
-        let mut outcomes = self.batch_once(targets, shared).await;
+        let mut outcomes = self.batch_once(targets, shared, slot).await;
         // The SDK retries request-level failures. Errors carried inside an HTTP
         // success need their own bounded retries; never resend successful keys.
         for attempt in 2..=u64::from(self.retries) + 1 {
@@ -201,22 +205,26 @@ impl Deleter<'_> {
                 return (outcomes, Some(error));
             }
             let throttled = retry.iter().any(|&(_, throttled)| throttled);
-            tokio::time::sleep(super::retry::delay((attempt - 2) as u32, throttled)).await;
+            slot.back_off(super::retry::delay((attempt - 2) as u32, throttled))
+                .await;
             if let Err(error) = check() {
                 return (outcomes, Some(error));
             }
             let selected: Vec<_> = retry.iter().map(|&(i, _)| targets[i].clone()).collect();
-            let retried = self.batch_once(&selected, shared).await;
+            let retried = self.batch_once(&selected, shared, slot).await;
             for ((index, _), result) in retry.into_iter().zip(retried) {
                 let result = match result {
                     Some(result) => result,
                     // Refused after all. The few keys of a retry keep their
                     // failure until they are deleted here.
                     None => {
+                        // If the service refused the one before to the end, that
+                        // gave the slot up.
+                        slot.back_off(Duration::ZERO).await;
                         if let Err(error) = check() {
                             return (outcomes, Some(error));
                         }
-                        self.delete_one(&targets[index]).await
+                        slot.run(self.delete_one(&targets[index])).await
                     }
                 };
                 outcomes[index] = Some(result.map(|_| attempt).map_err(|mut error| {
@@ -228,12 +236,17 @@ impl Deleter<'_> {
         (outcomes, None)
     }
 
-    async fn batch_once(&self, targets: &[Target], shared: &Shared) -> Vec<Option<Outcome>> {
+    async fn batch_once(
+        &self,
+        targets: &[Target],
+        shared: &Shared,
+        slot: &Permit,
+    ) -> Vec<Option<Outcome>> {
         if self.individual || shared.unsupported.load(Relaxed) {
             if let [target] = targets {
-                return vec![Some(self.delete_one(target).await)];
+                return vec![Some(slot.run(self.delete_one(target)).await)];
             }
-        } else if let Some(results) = self.delete_many(targets).await {
+        } else if let Some(results) = slot.run(self.delete_many(targets)).await {
             return results.into_iter().map(Some).collect();
         } else if !shared.unsupported.swap(true, Relaxed) {
             shared.start(tuning::INITIAL_REQUESTS);

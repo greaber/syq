@@ -214,10 +214,16 @@ impl Engine {
         self.plan_batch(sizes, listed, 0)
     }
 
-    /// If either small batch needs the whole-batch allowance, plan its
-    /// workers before deleting and reserve room for the DELETE connections.
-    /// Check against the descriptors open now, including the ones held by
-    /// preparation. A count that already fails must not trigger deletions.
+    /// Plan the workers of a small batch with a fixed count before deleting. A
+    /// count that fails must not trigger deletions, nor may one fail afterwards
+    /// because their connections are still open. Check against the descriptors
+    /// open now, including the ones held by preparation.
+    ///
+    /// If either small batch needs the whole-batch allowance, also reserve room
+    /// for the DELETE connections. Otherwise they fit: deletions open no more
+    /// than a quarter of the free descriptors, which is the share of the
+    /// workers' own connections, and uploads take them over.
+    ///
     /// Other batches keep the usual check after pruning.
     pub(super) fn workers_before_pruning(
         &self,
@@ -241,12 +247,13 @@ impl Engine {
         } else {
             return Ok(None);
         };
-        if largest <= SMALL_UPLOAD && workers > tuning::small_object_capacity(largest)? {
-            return self
-                .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
-                .map(Some);
+        if largest > SMALL_UPLOAD {
+            return Ok(None);
         }
-        Ok(None)
+        let fits = workers <= tuning::small_object_capacity(largest)?;
+        let reserve = if fits { 0 } else { deletes };
+        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve)
+            .map(Some)
     }
 
     fn plan_batch(

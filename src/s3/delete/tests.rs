@@ -713,6 +713,8 @@ impl HttpConnector for Busy {
 #[tokio::test(start_paused = true)]
 async fn single_deletions_soon_run_side_by_side_but_not_more_than_the_service_accepts() {
     const DELETIONS: usize = 3000;
+    // The request limit leaves room for open files, as in the command.
+    crate::raise_nofile();
     for accepts in [usize::MAX, 16] {
         let service = Busy {
             accepts,
