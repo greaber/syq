@@ -4,13 +4,56 @@ and --group the tests of the named groups that scripts/ci-scope.py selects."""
 import argparse
 import os
 from pathlib import Path
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 import time
 
 from tooling import ForwardSignals, ToolError, report_errors
 
 ROOT = Path(__file__).resolve().parent.parent
 INTERPRETERS = {".py": [sys.executable], ".sh": ["sh"], ".cjs": ["node", "--test"]}
+PROGRESS_INTERVAL = 20
+
+# Tests that must wait for another selected test to finish first.
+# ci.yml sets SYQ_RELEASE_TOOLS_SYQ to target/package-identity/debug/syq,
+# which test-cargo-package.py builds.
+DEPENDENCIES = {
+    "test-release-tools.py": ("test-cargo-package.py",),
+}
+
+# Start the longest and dependency-blocking tests first in parallel runs so
+# they overlap instead of creating a long tail after short scripts finish.
+PRIORITY_TESTS = (
+    "test-cargo-package.py",
+    "test-release-orchestration.py",
+    "test-try-benchmark.py",
+    "test-s3-order-probe.py",
+    "test-dispatched-checks-status.py",
+    "test-installer.py",
+    "test-real-ssh-scenarios.py",
+    "test-release-test-inputs.py",
+    "test-release-readiness.py",
+    "test-release-tools.py",
+    "test-wind-tunnel-guest.py",
+)
+PRIORITY_RANK = {name: index for index, name in enumerate(PRIORITY_TESTS)}
+
+
+def default_jobs():
+    return min(8, max(2, os.cpu_count() or 2))
+
+
+def positive_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, not {value!r}") from error
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, not {value!r}")
+    return parsed
 
 # Explicit membership keeps new build/network/slow tests out of the cheap default.
 # Aim for 30 seconds total with pinned tools already installed. Re-measure before
@@ -96,36 +139,282 @@ def select_tests(root, quick=False, groups=()):
     return tests
 
 
-def run_tests(tests, root):
+def build_prerequisites(tests):
+    selected = {test.name for test in tests}
+    return {
+        test.name: tuple(dep for dep in DEPENDENCIES.get(test.name, ()) if dep in selected)
+        for test in tests
+    }
+
+
+def pop_ready(waiting, completed, prerequisites):
+    for index, test in enumerate(waiting):
+        if all(dep in completed for dep in prerequisites[test.name]):
+            return waiting.pop(index)
+    return None
+
+
+def missing_package_identity_syq(test, failed_names, env, root):
+    """Return a skip reason if test-release-tools.py cannot run because
+    test-cargo-package.py failed and SYQ_RELEASE_TOOLS_SYQ points into
+    package-identity where no executable exists."""
+    if test.name != "test-release-tools.py" or "test-cargo-package.py" not in failed_names:
+        return None
+    syq_path = env.get("SYQ_RELEASE_TOOLS_SYQ")
+    if not syq_path:
+        return None
+    candidate = Path(syq_path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    package_identity_dir = (root / "target/package-identity").resolve()
+    try:
+        in_package_identity = candidate.resolve().is_relative_to(package_identity_dir)
+    except OSError:
+        in_package_identity = False
+    if not in_package_identity:
+        in_package_identity = "package-identity" in candidate.parts
+    if in_package_identity and not (candidate.is_file() and os.access(candidate, os.X_OK)):
+        return (f"prerequisite test-cargo-package.py failed and "
+                f"SYQ_RELEASE_TOOLS_SYQ does not exist: {syq_path}")
+    return None
+
+
+def signal_group(pid, signum):
+    try:
+        os.killpg(pid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        try:
+            os.kill(pid, signum)
+        except ProcessLookupError:
+            pass
+
+
+def print_summary(total, failures, skipped, started):
+    passed = total - len(failures) - len(skipped)
+    summary = f"Tooling tests: {passed} passed, {len(failures)} failed"
+    if skipped:
+        summary += f", {len(skipped)} skipped"
+    print(f"{summary} in {time.monotonic() - started:.2f}s", flush=True)
+    if failures:
+        print("Failed: " + ", ".join(failures), file=sys.stderr, flush=True)
+    if skipped:
+        print("Skipped: " + ", ".join(skipped), file=sys.stderr, flush=True)
+
+
+def _run_serial(tests, root, env):
+    previous = {sig: signal.getsignal(sig) for sig in ForwardSignals.SIGNALS}
+    children = ForwardSignals()
+    prerequisites = build_prerequisites(tests)
+    waiting = list(tests)
+    completed = set()
+    failed_names = set()
+    failures = []
+    skipped = []
+    started = time.monotonic()
+    try:
+        while waiting:
+            test = pop_ready(waiting, completed, prerequisites)
+            if test is None:
+                raise ToolError("cyclic test dependencies: " +
+                                ", ".join(item.name for item in waiting))
+            reason = missing_package_identity_syq(test, failed_names, env, root)
+            if reason is not None:
+                print(f"{test.name}: skipped ({reason})", flush=True)
+                skipped.append(test.name)
+                completed.add(test.name)
+                continue
+            print(f"Running {test.name}", flush=True)
+            test_started = time.monotonic()
+            try:
+                status, _ = children.run(*INTERPRETERS[test.suffix], str(test), cwd=root, env=env)
+            except OSError as error:
+                print(f"{test.name}: {error}", file=sys.stderr, flush=True)
+                status = 1
+            completed.add(test.name)
+            if status:
+                failures.append(test.name)
+                failed_names.add(test.name)
+            print(f"{test.name}: {'FAILED' if status else 'passed'} "
+                  f"({time.monotonic() - test_started:.2f}s)", flush=True)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    print_summary(len(tests), failures, skipped, started)
+    return int(bool(failures))
+
+
+def _run_parallel(tests, root, env, jobs):
+    prerequisites = build_prerequisites(tests)
+    waiting = [
+        test for _, test in sorted(
+            enumerate(tests),
+            key=lambda item: (PRIORITY_RANK.get(item[1].name, len(PRIORITY_RANK)), item[0]),
+        )
+    ]
+    running = []
+    completed = set()
+    failed_names = set()
+    failures = []
+    skipped = []
+    received = []
+    signaled = {}
+
+    def tell_children():
+        count = len(received)
+        if not count:
+            return
+        signum = received[count - 1]
+        for child, *_ in list(running):
+            if signaled.get(child.pid, 0) < count and child.poll() is None:
+                signaled[child.pid] = max(signaled.get(child.pid, 0), count)
+                signal_group(child.pid, signum)
+
+    def receive(signum, frame):
+        received.append(signum)
+        tell_children()
+
+    previous = {sig: signal.getsignal(sig) for sig in ForwardSignals.SIGNALS}
+    for sig in ForwardSignals.SIGNALS:
+        signal.signal(sig, receive)
+
+    started = time.monotonic()
+    next_report = started + PROGRESS_INTERVAL
+    max_jobs = min(jobs, len(tests))
+    print(f"Running {len(tests)} tooling tests with up to {max_jobs} parallel jobs", flush=True)
+    launch_index = 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="syq-tooling-logs-") as log_root:
+            log_dir = Path(log_root)
+            while running or (waiting and not received):
+                progressed = False
+                while waiting and len(running) < max_jobs and not received:
+                    test = pop_ready(waiting, completed, prerequisites)
+                    if test is None:
+                        if not running:
+                            raise ToolError("cyclic test dependencies: " +
+                                            ", ".join(item.name for item in waiting))
+                        break
+                    reason = missing_package_identity_syq(test, failed_names, env, root)
+                    if reason is not None:
+                        print(f"{test.name}: skipped ({reason})", flush=True)
+                        skipped.append(test.name)
+                        completed.add(test.name)
+                        progressed = True
+                        continue
+                    launch_index += 1
+                    log_path = log_dir / f"{launch_index:03d}-{test.name}.log"
+                    began = time.monotonic()
+                    try:
+                        with open(log_path, "wb") as log_file:
+                            # Each test runs in its own session so Ctrl-C reaches
+                            # it once via this runner and signal forwarding stops
+                            # the entire child process group.
+                            child = subprocess.Popen(
+                                [*INTERPRETERS[test.suffix], str(test)],
+                                cwd=root,
+                                env=env,
+                                stdout=log_file,
+                                stderr=subprocess.STDOUT,
+                                start_new_session=True,
+                            )
+                    except OSError as error:
+                        log_path.unlink(missing_ok=True)
+                        print(f"Running {test.name}", flush=True)
+                        print(f"{test.name}: {error}", file=sys.stderr, flush=True)
+                        print(f"{test.name}: FAILED ({time.monotonic() - began:.2f}s)", flush=True)
+                        failures.append(test.name)
+                        failed_names.add(test.name)
+                        completed.add(test.name)
+                        progressed = True
+                        continue
+                    running.append((child, test, log_path, began))
+                    progressed = True
+                    if received:  # signal arrived while the child was starting
+                        tell_children()
+
+                for entry in running[:]:
+                    child, test, log_path, began = entry
+                    status = child.poll()
+                    if status is None:
+                        continue
+                    running.remove(entry)
+                    signaled.pop(child.pid, None)
+                    completed.add(test.name)
+                    progressed = True
+                    if status:
+                        failures.append(test.name)
+                        failed_names.add(test.name)
+                    print(f"Running {test.name}", flush=True)
+                    try:
+                        with open(log_path, encoding="utf-8", errors="replace") as log:
+                            shutil.copyfileobj(log, sys.stdout)
+                        if log_path.stat().st_size:
+                            with open(log_path, "rb") as raw:
+                                raw.seek(-1, os.SEEK_END)
+                                if raw.read(1) != b"\n":
+                                    print()
+                    finally:
+                        log_path.unlink(missing_ok=True)
+                    print(f"{test.name}: {'FAILED' if status else 'passed'} "
+                          f"({time.monotonic() - began:.2f}s)", flush=True)
+                    next_report = time.monotonic() + PROGRESS_INTERVAL
+
+                now = time.monotonic()
+                if running and not received and now >= next_report:
+                    next_report = now + PROGRESS_INTERVAL
+                    active = ", ".join(
+                        f"{test.name} ({now - began:.0f}s)" for _, test, _, began in running
+                    )
+                    print(f"[{now - started:.0f}s] {len(completed)}/{len(tests)} done, "
+                          f"{len(running)} running: {active}; {len(waiting)} waiting",
+                          flush=True)
+
+                if not progressed and (running or (waiting and not received)):
+                    time.sleep(0.05)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if running:
+            for child, *_ in running:
+                signal_group(child.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5
+            for child, *_ in running:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    child.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    signal_group(child.pid, signal.SIGKILL)
+                    child.wait()
+
+    if received:
+        raise SystemExit(128 + received[0])
+    print_summary(len(tests), failures, skipped, started)
+    return int(bool(failures))
+
+
+def run_tests(tests, root, jobs=None):
     # Tests launch many short-lived Python processes. Keep their import cache
     # enabled and inside ignored target/, independent of the caller's shell.
     env = dict(os.environ, PYTHONPYCACHEPREFIX=str((root / "target/python-cache").resolve()))
     env.pop("PYTHONDONTWRITEBYTECODE", None)
-    children = ForwardSignals()
-    failures = []
-    started = time.monotonic()
-    for test in tests:
-        print(f"Running {test.name}", flush=True)
-        test_started = time.monotonic()
-        try:
-            status, _ = children.run(*INTERPRETERS[test.suffix], str(test), cwd=root, env=env)
-        except OSError as error:
-            print(f"{test.name}: {error}", file=sys.stderr, flush=True)
-            status = 1
-        if status:
-            failures.append(test.name)
-        print(f"{test.name}: {'FAILED' if status else 'passed'} "
-              f"({time.monotonic() - test_started:.2f}s)", flush=True)
-    print(f"Tooling tests: {len(tests) - len(failures)} passed, {len(failures)} failed "
-          f"in {time.monotonic() - started:.2f}s", flush=True)
-    if failures:
-        print("Failed: " + ", ".join(failures), file=sys.stderr, flush=True)
-    return int(bool(failures))
+    if jobs is None:
+        jobs = default_jobs()
+    if jobs < 1:
+        raise ToolError(f"--jobs must be at least 1, not {jobs}")
+    if jobs == 1 or len(tests) <= 1:
+        return _run_serial(tests, root, env)
+    return _run_parallel(tests, root, env, jobs)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="list discovered tests without running them")
+    parser.add_argument(
+        "--jobs", "-j", type=positive_int, default=None, metavar="N",
+        help=f"maximum number of test scripts to run in parallel (default: {default_jobs()}; 1 for serial)",
+    )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--quick", action="store_true",
                            help="run the measured cheap group (no builds or external services)")
@@ -137,7 +426,7 @@ def main():
         for test in tests:
             print(test.relative_to(ROOT))
         return 0
-    return run_tests(tests, ROOT)
+    return run_tests(tests, ROOT, jobs=args.jobs)
 
 
 if __name__ == "__main__":

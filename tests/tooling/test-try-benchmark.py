@@ -6,6 +6,7 @@ protocol. tests/real-ssh additionally exercises real syq over real OpenSSH.
 """
 from support import SCRIPTS
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -100,6 +102,14 @@ exec /bin/sh -c "$*"
 '''
 
 
+REQUIRED_TOOLS = (
+    'bash', 'rsync', 'openssl', 'dd', 'split', 'cksum', 'cmp',
+    'awk', 'mktemp', 'mkdir', 'rm', 'cat', 'ps', 'sleep', 'sed',
+    'cp', 'mv', 'python3', 'sh', 'perl', 'df',
+)
+HOST_TOOLS = {name: shutil.which(name) for name in REQUIRED_TOOLS}
+
+
 class BenchmarkTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='syq-benchmark-test-')
@@ -117,20 +127,19 @@ class BenchmarkTests(unittest.TestCase):
         self.sentinel.write_text('existing user data')
         # Do not accidentally discover a developer's installed syq during the
         # missing-install test. All other commands use the host's real tools.
-        for name in ['bash', 'rsync', 'openssl', 'dd', 'split', 'cksum', 'cmp',
-                     'awk', 'mktemp', 'mkdir', 'rm', 'cat', 'ps', 'sleep', 'sed',
-                     'cp', 'mv', 'python3', 'sh', 'perl', 'df']:
-            executable = shutil.which(name)
+        for name in REQUIRED_TOOLS:
+            executable = HOST_TOOLS[name]
             if executable is None:
                 self.fail(f'Missing test prerequisite: {name}')
             (self.bin / name).symlink_to(executable)
         self.env = dict(os.environ, PATH=str(self.bin),
                         SYQ_BENCHMARK_TEST_SMALL_FIXTURES='1')
 
-    def invoke(self, *args, env=None):
+    def invoke(self, *args, env=None, scratch=None):
+        target = scratch or self.scratch
         return subprocess.run(
-            ['/bin/bash', str(SCRIPT), '--yes', '--mode', 'local', '--source-dir', str(self.scratch),
-             '--dest-dir', str(self.scratch), '--rounds', '1', '--workload', 'large', '--size', 'quick', *args],
+            ['/bin/bash', str(SCRIPT), '--yes', '--mode', 'local', '--source-dir', str(target),
+             '--dest-dir', str(target), '--rounds', '1', '--workload', 'large', '--size', 'quick', *args],
             env=env or self.env, capture_output=True, text=True, timeout=60,
         )
 
@@ -439,18 +448,29 @@ class BenchmarkTests(unittest.TestCase):
         self.assert_clean()
 
     def test_auto_sizes_with_syq_for_each_direction(self):
-        for mode in ['local', 'push', 'pull']:
+        def run_mode(mode):
+            scratch = self.root / f"scratch-{mode} with 'quotes' and $dollar"
+            scratch.mkdir()
+            sentinel = scratch / 'keep-me'
+            sentinel.write_text('existing user data')
+            result = self.invoke('--mode', mode, '--host', 'test-host',
+                                 '--workload', 'small', '--size', 'auto',
+                                 env=dict(self.env, BENCH_TEST_GROW='1',
+                                          SYQ_BENCHMARK_TEST_SMALL_FIXTURES='0'),
+                                 scratch=scratch)
+            return mode, scratch, sentinel, result
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(run_mode, ['local', 'push', 'pull']))
+        for mode, scratch, sentinel, result in results:
             with self.subTest(mode=mode):
-                result = self.invoke('--mode', mode, '--host', 'test-host',
-                                     '--workload', 'small', '--size', 'auto',
-                                     env=dict(self.env, BENCH_TEST_GROW='1',
-                                              SYQ_BENCHMARK_TEST_SMALL_FIXTURES='0'))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('Generating 2048 files', result.stdout)
                 self.assertEqual(result.stdout.count('Verified sizing copy'), 2)
                 self.assertIn('small: 16777216 bytes per trial', result.stdout)
                 self.assertEqual(result.stdout.count('trial 1/1'), 3 if mode == 'local' else 2)
-                self.assert_clean()
+                self.assertEqual(sentinel.read_text(), 'existing user data')
+                self.assertEqual(list(scratch.iterdir()), [sentinel])
 
     def test_auto_rejects_missing_timing_with_fixed_size_recovery(self):
         result = self.invoke('--size', 'auto', '--workload', 'small',
@@ -797,5 +817,73 @@ class BenchmarkTests(unittest.TestCase):
                 pass
 
 
+SLOW_TESTS = (
+    'test_auto_sizes_with_syq_for_each_direction',
+    'test_short_warmup_stops_at_limit_and_keeps_scored_size',
+    'test_remote_interruption_stops_child_and_cleans',
+    'test_warmup_can_be_skipped_and_manual_tuning_skips_it',
+    'test_auto_stops_at_available_space',
+    'test_warmup_precedes_scored_copies_in_both_directions',
+    'test_persistence_off_ignores_and_preserves_user_policy_and_runtime',
+    'test_push_and_pull_quoted_paths',
+    'test_piped_script_reads_answers_from_terminal',
+    'test_local_both_and_rotation',
+)
+
+
+def run_parallel(verbosity=1):
+    names = list(unittest.defaultTestLoader.getTestCaseNames(BenchmarkTests))
+    name_set = set(names)
+    batches = [[name] for name in SLOW_TESTS if name in name_set]
+    slow_set = set(SLOW_TESTS)
+    rest = [name for name in names if name not in slow_set]
+    for index in range(0, len(rest), 3):
+        batches.append(rest[index:index + 3])
+
+    workers = max(1, min(8, max(2, os.cpu_count() or 2), len(batches)))
+    env = dict(os.environ, _SYQ_TRY_BENCHMARK_WORKER='1')
+    started = time.monotonic()
+
+    def run_batch(batch):
+        cmd = [sys.executable, os.path.abspath(__file__)]
+        if verbosity > 1:
+            cmd.append('-v')
+        cmd.extend(f'BenchmarkTests.{name}' for name in batch)
+        return batch, subprocess.run(cmd, env=env, capture_output=True, text=True)
+
+    failed = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_batch, batch) for batch in batches]
+        for future in as_completed(futures):
+            batch, result = future.result()
+            if result.returncode != 0:
+                failed.append((batch, result))
+                print('F' * len(batch), end='', file=sys.stderr, flush=True)
+            elif verbosity > 1:
+                for name in batch:
+                    print(f'{name} ... ok', file=sys.stderr, flush=True)
+            else:
+                print('.' * len(batch), end='', file=sys.stderr, flush=True)
+    if verbosity <= 1:
+        print(file=sys.stderr)
+    for batch, result in failed:
+        print(f"\n--- {', '.join(batch)} (exit {result.returncode}) ---", file=sys.stderr)
+        if result.stdout:
+            print(result.stdout, end='', file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, end='', file=sys.stderr)
+    elapsed = time.monotonic() - started
+    print(f'----------------------------------------------------------------------\n'
+          f'Ran {len(names)} tests in {elapsed:.3f}s\n', file=sys.stderr)
+    if failed:
+        print(f'FAILED (failed batches={len(failed)})', file=sys.stderr)
+        return 1
+    print('OK', file=sys.stderr)
+    return 0
+
+
 if __name__ == '__main__':
+    args = sys.argv[1:]
+    if os.environ.get('_SYQ_TRY_BENCHMARK_WORKER') != '1' and all(a in ('-v', '--verbose') for a in args):
+        sys.exit(run_parallel(verbosity=2 if args else 1))
     unittest.main()
