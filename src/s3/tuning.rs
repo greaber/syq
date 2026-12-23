@@ -945,8 +945,7 @@ impl State {
             pressure.sent(self.active, now);
         }
         self.active += 1;
-        let often = place.refusals >= apart::OFTEN;
-        place.apart = often.then(|| self.apart.sent(now));
+        place.apart = self.apart.sent(place.refusals, now);
         place.status = Status::Sent;
         place.accepted = false;
         place.generation = self.generation;
@@ -1444,14 +1443,13 @@ impl Budget {
             Status::Waiting => true,
         };
         place.status = Status::Waiting;
-        let (apart, skipped, refused) =
-            (place.refusals >= apart::OFTEN, place.skipped, place.since);
+        let (refusals, refused, skipped) = (place.refusals, place.since, place.skipped);
         drop(place);
         let (is, turn) = (|other: &Arc<Turn>| Arc::ptr_eq(other, turn), turn.clone());
         let now = Instant::now();
-        match (apart, waited) {
+        match (refusals >= apart::OFTEN, waited) {
             (true, true) => state.apart.due(is),
-            (true, false) => state.apart.push(turn, skipped, refused, due, now),
+            (true, false) => (state.apart).push(turn, refusals, refused, skipped, due, now),
             (false, waited) => {
                 if waited {
                     state.early.remove(is);
