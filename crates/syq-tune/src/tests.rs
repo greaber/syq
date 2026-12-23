@@ -2284,6 +2284,8 @@ fn a_count_that_became_far_slower_in_a_copy_is_searched_again_and_dropped() {
     let speed = |bytes, files| history::Speed { bytes, files };
     let mut policy = Policy::new(128, 1, 256).with_transport(TransportProfile::Local);
     policy.settle(speed(4e6, 1000.));
+    // It fell before, but not far enough.
+    policy.settle(speed(2e6, 500.));
     // Not while a trial runs.
     assert!(!policy.became_slow(&speed(0., 0.)));
     policy.state = State::Hold;

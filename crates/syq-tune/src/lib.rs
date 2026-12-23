@@ -824,14 +824,22 @@ impl Policy {
         };
     }
 
-    /// The active count is the settled one, and this is what it delivers.
+    /// The active count is the settled one, and this is what it delivers. If
+    /// it falls step by step, the best speed is what counts.
     fn settle(&mut self, speed: history::Speed) {
-        self.found = Some(Remembered {
-            workers: self.active,
-            speed,
-            usual: START_LOCAL,
-            doubt: None,
+        let slower = self.found.as_ref().is_some_and(|found| {
+            found.workers == self.active
+                && speed.bytes <= found.speed.bytes
+                && speed.files <= found.speed.files
         });
+        if !slower {
+            self.found = Some(Remembered {
+                workers: self.active,
+                speed,
+                usual: START_LOCAL,
+                doubt: None,
+            });
+        }
     }
 
     /// Whether the settled count is far slower than it was in this copy.
@@ -2271,7 +2279,7 @@ pub fn run_with_interval<S: WorkSource>(
             if let Some(first) = &mut first_files {
                 if let Some(score) = before_start.filter(|_| restore_batch) {
                     first.rated(active, &score);
-                    trace.first_files(active, &score);
+                    trace.first_files(active, &score, true);
                     policy.compare_with(active, score.rate);
                 }
                 first.restart(gate.now(), delivered());
@@ -2437,7 +2445,7 @@ pub fn run_with_interval<S: WorkSource>(
                     })
                     .flatten();
                 if let Some(score) = score {
-                    trace.first_files(active, &score);
+                    trace.first_files(active, &score, matches!(policy.state, State::Initial));
                     if let Some(rate) =
                         trace.check_remembered(&mut policy, score.rate, score.speed())
                     {

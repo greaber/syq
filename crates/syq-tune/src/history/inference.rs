@@ -397,7 +397,8 @@ pub(super) fn starting_count(
                     seconds: row.get(3)?,
                     rate: row.get(4)?,
                     usable: stored_use != 0,
-                    complete: stored_use == COMPLETE,
+                    complete: stored_use >= COMPLETE,
+                    first: stored_use > COMPLETE,
                 });
             }
             evidence.finish_segment();
@@ -520,10 +521,13 @@ pub(super) struct Observation {
     pub usable: bool,
     /// A score of its own, however short.
     pub complete: bool,
+    /// The first of a quick search.
+    pub first: bool,
 }
 
-/// How the `usable` column marks a complete observation. Older builds read
-/// one as usable, and too short to count.
+/// How the `usable` column marks a complete observation. It is one more for
+/// the first of a search. Older builds read one as usable, and too short to
+/// count.
 const COMPLETE: i64 = 2;
 /// The seconds that a complete observation counts for, at least. An ordinary
 /// score takes 2.5.
@@ -548,6 +552,7 @@ impl Observation {
                 .unwrap_or(-1.0),
             usable: data["usable"] == true,
             complete: data["complete"] == true,
+            first: data["first"] == true,
         })
     }
 
@@ -555,7 +560,7 @@ impl Observation {
         match (self.usable, self.complete) {
             (false, _) => 0,
             (true, false) => 1,
-            (true, true) => COMPLETE,
+            (true, true) => COMPLETE + i64::from(self.first),
         }
     }
 
@@ -569,9 +574,19 @@ impl Observation {
     }
 }
 
+#[derive(Clone)]
+struct Segment {
+    workers: usize,
+    seconds: f64,
+    rate: f64,
+    /// A complete observation of a quick search, and the first one of it.
+    quick: bool,
+    first: bool,
+}
+
 #[derive(Clone, Default)]
 struct RunEvidence {
-    segments: Vec<(usize, f64, f64)>,
+    segments: Vec<Segment>,
     /// The place in the history of the next observation, and of the first and
     /// the last one of every segment.
     sequence: i64,
@@ -597,14 +612,26 @@ impl RunEvidence {
         {
             // Only probe-length segments prioritize a recent severe collapse;
             // long settled segments keep their mean despite a brief tail dip.
-            self.segments.push((workers, 2.5, collapse_rate));
+            self.segments.push(Segment {
+                workers,
+                seconds: 2.5,
+                rate: collapse_rate,
+                quick: false,
+                first: false,
+            });
             self.current_rate = Some(collapse_rate);
         } else if self.total_intervals >= 2
             && self.total_secs >= 2.5 - 1e-6
             && self.total_activity > 0.0
         {
             let mean = self.total_activity / self.total_secs;
-            self.segments.push((workers, self.total_secs, mean));
+            self.segments.push(Segment {
+                workers,
+                seconds: self.total_secs,
+                rate: mean,
+                quick: false,
+                first: false,
+            });
             self.current_rate = Some(mean);
         }
         if let Some(span) = (self.span.take()).filter(|_| self.spans.len() < self.segments.len()) {
@@ -639,9 +666,13 @@ impl RunEvidence {
             self.finish_segment();
             self.current = None;
             self.current_rate = Some(observation.rate);
-            let seconds = observation.seconds.max(COMPLETE_SECONDS);
-            self.segments
-                .push((observation.workers, seconds, observation.rate));
+            self.segments.push(Segment {
+                workers: observation.workers,
+                seconds: observation.seconds.max(COMPLETE_SECONDS),
+                rate: observation.rate,
+                quick: true,
+                first: observation.first,
+            });
             self.spans.push((self.sequence, self.sequence));
             return;
         }
@@ -685,10 +716,10 @@ impl RunEvidence {
         profile: crate::TransportProfile,
     ) -> Option<(f64, (i64, i64))> {
         let best = (self.segments.iter().zip(&self.spans))
-            .filter(|(segment, _)| segment.0 == workers)
-            .map(|(segment, &span)| (segment.2, span))
+            .filter(|(segment, _)| segment.workers == workers)
+            .map(|(segment, &span)| (segment.rate, span))
             .max_by(|a, b| a.0.total_cmp(&b.0))?;
-        if self.segments.iter().any(|segment| segment.0 < workers) {
+        if (self.segments.iter()).any(|segment| segment.workers < workers) {
             let mut alone = PooledInference::default();
             alone.push_run(0, 1.0, self.clone());
             let hint = alone.solve_up_to(workers, false, default_start, profile)?;
@@ -699,22 +730,54 @@ impl RunEvidence {
         Some(best)
     }
 
+    /// What the segments say about each other. Storage can change, so only
+    /// neighbours compare. In a quick search, a trial compares with the best
+    /// score before it.
     fn edges(&self) -> Vec<Edge> {
         let mut out = Vec::new();
-        for pair in self.segments.windows(2) {
-            let (n_a, t_a, r_a) = pair[0];
-            let (n_b, t_b, r_b) = pair[1];
-            if n_a == n_b || r_a <= 0.0 || r_b <= 0.0 {
-                continue;
+        let mut compare = |a: &Segment, b: &Segment| {
+            if a.workers == b.workers || a.rate <= 0.0 || b.rate <= 0.0 {
+                return;
             }
-            let ta = t_a.min(10.0);
-            let tb = t_b.min(10.0);
+            let mut diff = (b.rate / a.rate).ln();
+            if a.quick || b.quick {
+                // Storage that pauses can make a short score look worse than
+                // any number of workers can.
+                let most = (b.workers as f64 / a.workers as f64).ln().abs();
+                diff = diff.clamp(-most, most);
+            }
+            let ta = a.seconds.min(10.0);
+            let tb = b.seconds.min(10.0);
             out.push(Edge {
-                a: n_a,
-                b: n_b,
-                diff: (r_b / r_a).ln(),
+                a: a.workers,
+                b: b.workers,
+                diff,
                 weight: (ta * tb) / (ta + tb),
             });
+        };
+        let Some(mut best) = self.segments.first() else {
+            return out;
+        };
+        for (i, pair) in self.segments.windows(2).enumerate() {
+            let [before, segment] = [&pair[0], &pair[1]];
+            if segment.quick && !segment.first {
+                compare(best, segment);
+                if segment.rate > best.rate {
+                    best = segment;
+                }
+                continue;
+            }
+            best = segment;
+            if segment.quick && before.quick {
+                // Another search, right after the last. It has another count
+                // only if the one before was dropped. A pause can cause that
+                // too, so it counts until that one shows what it can do.
+                let again = |later: &Segment| later.quick && later.workers == before.workers;
+                if !before.first || self.segments[i + 2..].iter().any(again) {
+                    continue;
+                }
+            }
+            compare(before, segment);
         }
         out
     }
@@ -1448,6 +1511,7 @@ mod tests {
                         rate,
                         usable: true,
                         complete: false,
+                        first: false,
                     });
                 }
             }
@@ -1588,6 +1652,44 @@ mod tests {
             let first = if complete { COMPLETE } else { 1 };
             assert_eq!(stored, [vec![first; 4], vec![1; 6]].concat());
         }
+    }
+
+    #[test]
+    fn a_pause_or_a_change_during_a_copy_does_not_mislead_the_next_one() {
+        let quick = |workers, rate, first| {
+            let mut event = observation(workers, rate, true);
+            event["data"]["seconds"] = json!(0.3);
+            event["data"]["complete"] = json!(true);
+            event["data"]["first"] = json!(first);
+            event
+        };
+        let search = |scores: &[(usize, f64)]| {
+            let scores = scores.iter().enumerate();
+            scores
+                .map(|(i, &(workers, rate))| quick(workers, rate, i == 0))
+                .collect::<Vec<_>>()
+        };
+        let hint = |parts: &[Vec<Value>]| {
+            let events = [&[vec![context()]], parts].concat().concat();
+            infer_run(&events).map(|(workers, _)| workers)
+        };
+        // Storage paused while 64 workers were tried. After that, 16 were
+        // slower than 32. Later the search repeated.
+        let paused = search(&[(32, 100.), (64, 5.), (16, 55.)]);
+        let usual = [(); 2].map(|()| observation(32, 100., true)).to_vec();
+        let growing = search(&[(32, 100.), (64, 190.), (128, 360.), (256, 650.)]);
+        assert_eq!(hint(std::slice::from_ref(&paused)), Some(32));
+        assert_eq!(hint(&[paused, usual, growing.clone()]), Some(256));
+        // Two low scores dropped 256 workers. If storage only paused, they
+        // show what they can do again.
+        let low = [quick(256, 9., true), quick(256, 7., true)].to_vec();
+        assert_eq!(
+            hint(&[growing.clone(), low.clone(), growing.clone()]),
+            Some(256)
+        );
+        // Otherwise fewer are better now, whatever came before.
+        let tight = search(&[(32, 20.), (64, 11.), (16, 35.), (8, 60.), (4, 40.)]);
+        assert_eq!(hint(&[growing, low, tight]), Some(8));
     }
 
     #[test]
@@ -1896,6 +1998,7 @@ mod tests {
                             rate: n as f64,
                             usable: true,
                             complete: false,
+                            first: false,
                         });
                     }
                 }

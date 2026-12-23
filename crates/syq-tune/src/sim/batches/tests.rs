@@ -574,11 +574,58 @@ fn a_first_copy_soon_gives_up_workers_when_storage_serves_far_less() {
 }
 
 #[test]
+fn storage_that_paused_does_not_teach_fewer_workers() {
+    let update = Spec {
+        new: false,
+        ..first_copy(20000)
+    };
+    // The search repeats after 2.7 seconds.
+    for (files, stalls) in [
+        (4000, vec![(200_000, 700_000)]),
+        (80000, vec![(2_700_000, 3_300_000)]),
+        (60000, vec![(3_000_000, 6_000_000)]),
+    ] {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let paused = Spec {
+            stalls,
+            ..first_copy(files)
+        };
+        let first = run(&paused, 1, 0, 256, Some(&path));
+        let next = run(&update, 1, 0, 256, Some(&path));
+        assert!(
+            next.learned.is_none_or(|workers| workers >= 32),
+            "{:?}: {:?}, {:?}",
+            paused.stalls,
+            first.path,
+            next.learned
+        );
+        if files > 4000 {
+            assert_eq!(
+                next.learned,
+                Some(256),
+                "{:?}: {:?}",
+                paused.stalls,
+                first.path
+            );
+        }
+    }
+}
+
+#[test]
 fn first_files_teach_the_next_copy() {
     let tmp = crate::test_support::tempdir().unwrap();
     let path = tmp.path().join("history.sqlite");
     let first = run(&first_copy(4000), 1, 0, 256, Some(&path));
     assert!(first.elapsed_us < 2_500_000, "{first:?}");
+    // One search, and which score opened it.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut scores = db
+        .prepare("SELECT usable, workers FROM measurements WHERE usable>1 ORDER BY sequence")
+        .unwrap();
+    let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
+    assert_eq!(scores, [(3, 32), (2, 64), (2, 128), (2, 256)]);
     let update = Spec {
         new: false,
         ..first_copy(4000)

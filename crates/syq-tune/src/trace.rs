@@ -63,14 +63,20 @@ impl Trace {
         }
     }
 
-    /// A score from the first files of a count, as one observation.
-    pub(super) fn first_files(&mut self, active: usize, score: &first_files::Delivered) {
+    /// A score from the first files of a count, as one observation. The first
+    /// one of a search is what its trials are compared with.
+    pub(super) fn first_files(
+        &mut self,
+        active: usize,
+        score: &first_files::Delivered,
+        first: bool,
+    ) {
         self.observation += 1;
         self.event(
             "observation",
             json!({"observation":self.observation,"active":active,"seconds":score.seconds,
             "bytes":score.bytes,"files":score.files,"rate":score.rate,
-            "usable":true,"complete":true,"disposition":"first_files"}),
+            "usable":true,"complete":true,"first":first,"disposition":"first_files"}),
         );
     }
 
