@@ -458,7 +458,7 @@ impl Worker {
         // An edit can fit in a compact reply even when the file does
         // not. Without a comparison we already know its full size.
         if self.compact_windows && !self.opts.reuses_blocks() && !self.opts.checksum {
-            COMPACT_PATCH_BYTES
+            COMPACT_PATCH_BYTES.min(self.compare_group_limits().0)
         } else {
             self.compare_group_limits().0.min(IN_PLACE_MAX_FILE)
         }
@@ -550,7 +550,9 @@ impl Worker {
         for (&i, outcome) in batch.iter().zip(outcomes) {
             match outcome {
                 // The receiver did not keep a file the copy may not replace.
-                Some(Compared::Differs) if self.opts.protects_existing_contents() => {
+                Some(Compared::Differs | Compared::StaleCondition)
+                    if self.opts.protects_existing_contents() =>
+                {
                     self.sched.jobs.lock().unwrap()[i].compare_per_file = true;
                     self.sched.requeue(i);
                 }

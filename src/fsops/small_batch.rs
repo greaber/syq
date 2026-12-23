@@ -674,7 +674,7 @@ fn check_patch_layout(patch: &SmallPatch) -> Result<()> {
 /// Whether a patch describes the file it was compared with, unchanged: it
 /// has that file's length and reuses every block of it, which an empty file
 /// does vacuously.
-fn reproduces_basis(patch: &SmallPatch) -> bool {
+pub(crate) fn reproduces_basis(patch: &SmallPatch) -> bool {
     patch.basis.is_some_and(|basis| basis.len == patch.len)
         && patch.data.is_empty()
         && patch.reuse.iter().all(Option::is_some)

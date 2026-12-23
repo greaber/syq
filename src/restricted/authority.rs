@@ -2959,7 +2959,11 @@ impl RestrictedAuthority {
             )?;
             self.constrain_update(&patch.path, Some(&mut patch.condition), pending, false)?;
             self.check_metadata(&patch.path, &patch.meta, patch.flags)?;
-            // A patch that can only keep its file never occupies more.
+            // A patch that can only keep its file never occupies more, and
+            // its failure is not listed, so it must not carry a change.
+            if patch.keep_only && !crate::fsops::reproduces_basis(patch) {
+                bail!("a patch that may only keep its file changes it");
+            }
             let hold = if patch.keep_only {
                 None
             } else {
@@ -4026,6 +4030,9 @@ impl RestrictedAuthority {
                 }
                 if patch.update_in_place {
                     bail!("a streamed patch is staged, not written in place");
+                }
+                if patch.keep_only {
+                    bail!("a streamed patch changes its file");
                 }
                 self.check_comparison_request(patch.block, patch.len)?;
                 let blocks = patch.len.div_ceil(patch.block);

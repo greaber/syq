@@ -7771,6 +7771,36 @@ fn a_patch_that_may_only_keep_its_file_reserves_and_reports_no_publication() {
     );
 }
 
+/// A patch marked to only keep its file but carrying a change is refused and
+/// listed, whole or in pieces, like any other request against the grant.
+#[test]
+fn a_patch_that_may_only_keep_its_file_is_refused_with_a_change() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("file"), b"old").unwrap();
+    let (secret, policy) = results_recipient();
+    let authority = existence_authority_with_results(&root, &policy, 60_000);
+    let mut reader = start_results(&authority, secret);
+    let block = authority.rules.copy.limits.hash_block_bytes;
+    let mut changes = small_patch(&target.join("file"), 3, block, vec![None], b"new");
+    changes.keep_only = true;
+    let batch = Request::PatchSmallBatch(vec![changes.clone()]);
+    changes.data.clear();
+    let begin = Request::PatchBegin {
+        patch: Box::new(changes),
+        data_len: 3,
+        compared_in: 1,
+    };
+    for mut request in [batch, begin] {
+        assert!(authority.authorize(&mut request, false).is_err());
+    }
+    assert_eq!(fs::read(target.join("file")).unwrap(), b"old");
+    let results = finish_results(&authority, &mut reader);
+    assert_eq!(results.totals.refused, 2, "{:?}", results.records);
+}
+
 #[test]
 fn unfinished_in_place_files_are_reported_failed() {
     let temporary = crate::test_support::tempdir().unwrap();
