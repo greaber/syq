@@ -829,6 +829,40 @@ fn mv_keeps_entries_that_the_copy_has_not_copied() {
     }
 }
 
+/// Other names of a file can come and go elsewhere, as when old snapshots are
+/// removed. The file is not read again for that, however often it happens.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_does_not_mind_other_links_of_its_files() {
+    for removes in [true, false] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        fs::hard_link(t.path("tree/file"), t.path("other")).unwrap();
+        // It exists already, so the move has to copy.
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let recheck = (t.path("recheck-ready"), t.path("recheck-continue"));
+        let mut child = verb(&t, &["mv", "tree", "--into", "dest"])
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &recheck.0)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &recheck.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &recheck.0, "source recheck");
+        if removes {
+            fs::remove_file(t.path("other")).unwrap();
+        } else {
+            fs::hard_link(t.path("other"), t.path("another")).unwrap();
+        }
+        release_confinement_barrier(&recheck.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        assert!(!stderr_of(&output).contains("retrying"), "{output:?}");
+        assert_eq!(read(&t.path("dest/tree/file")), b"file");
+        assert!(!t.path("tree").exists());
+    }
+}
+
 /// A directory whose contents a source selects stays where it is. If another
 /// source selects the directory as well, that has to have found it.
 #[cfg(debug_assertions)]

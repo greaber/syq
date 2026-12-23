@@ -1122,16 +1122,21 @@ impl Opts {
     ///
     /// A move goes on to remove the file, so what was read has to be the file's
     /// own contents. Another one can stand in for it for a while, and be just as
-    /// large and old. But renaming a file, as anything that is done to it, gives
-    /// it a new change time, and only what happens within one tick of the clock
-    /// can give two files the same. Renaming its directory does not, so this
-    /// misses another directory that stands in for that just while the file is
-    /// read.
+    /// large and old. That one has another inode number. If the file is back by
+    /// now, its change time tells, because renaming it gives it a new one. So
+    /// does making or removing another link of it, but then it has another
+    /// number of them, and nothing stood in for it.
+    ///
+    /// Renaming a directory changes nothing about the files in it, so this
+    /// misses another one that stands in for theirs just while a file is read.
+    /// It misses more on filesystems that have no such numbers and times of
+    /// their own, such as SSHFS.
     fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
         let (dev, ino, changed, changed_nsec) = before.identity();
         let another = |now: &Entry| {
-            (now.ctime, now.ctime_nsec) != (changed, changed_nsec)
-                || ((now.dev, now.ino) != (dev, ino) && self.numbers_files(dev))
+            let renamed = (now.ctime, now.ctime_nsec) != (changed, changed_nsec)
+                && now.nlink == before.nlink();
+            renamed || ((now.dev, now.ino) != (dev, ino) && self.numbers_files(dev))
         };
         source_changed(before, now) || (self.moving && now.is_some_and(another))
     }
