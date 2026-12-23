@@ -9979,6 +9979,7 @@ fn small_patch(
         unchanged_flags: 0,
         condition: proto::TargetCondition::Any,
         update_in_place: false,
+        replace: false,
     }
 }
 

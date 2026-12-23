@@ -7922,6 +7922,34 @@ impl Conn for QueuingSource {
 }
 
 #[test]
+fn only_a_representative_planned_to_be_replaced_cannot_be_kept_by_a_patch() {
+    for (hardlinks, nlink, replace, expected) in [
+        (true, 2, true, true),
+        (true, 2, false, false),
+        (true, 1, true, false),
+        (false, 2, true, false),
+    ] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        let mut job = pipeline_job(b"file", 512);
+        job.data.entry.nlink = nlink;
+        job.data.replace = replace;
+        job.dst_entry = Some(job.data.entry.to_entry());
+        let state = || Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &state(), &state(), true);
+        Arc::get_mut(&mut worker.opts).unwrap().hardlinks = hardlinks;
+        let hash = content_digest(b"");
+        let patch = worker.small_patch(
+            &pipeline_snapshot(job),
+            vec![Some(hash)],
+            Vec::new(),
+            hash,
+            None,
+        );
+        assert_eq!(patch.replace, expected);
+    }
+}
+
+#[test]
 fn grouped_comparison_holds_one_in_process_read_and_queues_remote_ones() {
     use std::os::unix::fs::MetadataExt;
     // Rewritten files: twenty of 1 MiB, four to a group, and four of 12 MiB,
