@@ -4744,6 +4744,7 @@ impl FsOps {
             | Request::UdpListen { .. }
             | Request::ReadStream(_)
             | Request::WriteStreamFence
+            | Request::GaveUp(_)
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }

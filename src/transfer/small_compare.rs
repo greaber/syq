@@ -675,8 +675,9 @@ impl Worker {
             match checked {
                 Ok(entries) => result = self.settle_kept(group, entries),
                 Err(error) => {
+                    let dead = self.transport_dead();
                     self.requeue_kept(group);
-                    if self.transport_dead() || crate::conn::is_deferred_request_error(&error) {
+                    if dead || crate::conn::is_deferred_request_error(&error) {
                         result = Err(error);
                     }
                 }

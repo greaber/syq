@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
+mod given_up;
 mod interfaces;
 mod udp;
 use interfaces::{local_addrs, BoundFamilies};
@@ -1284,6 +1285,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     if let Some(authority) = &authority {
         authority.configure_session(&mut ops);
     }
+    let worker = matches!(&role, ConnectionRole::DestinationWorker { .. })
+        .then(|| given_up::Worker::new(ops.stage_scope(), ops.stage_connection()));
     // The files a copy is writing are let go when its control ends; a
     // receiver that serves many copies would otherwise keep those that never
     // reached Finalize.
@@ -1409,6 +1412,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: if is_control { ssh_worker_ticket } else { None },
+        number: worker.as_ref().map(given_up::Worker::number),
     })?;
 
     if let Some(pending) = handshake_pending {
@@ -1485,6 +1489,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 (req, Some(hold))
             }
         };
+        // It only holds back this copy's own workers, so it needs no authority.
+        if let Request::GaveUp(numbers) = &req {
+            given_up::give_up(ops.stage_scope(), numbers);
+            continue;
+        }
         // A connection with a streamed patch open carries nothing else
         // until the patch ends; closing the connection abandons it.
         if (ops.patch_stream_open()
@@ -1592,6 +1601,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             w.write_msg(&Response::WriteStreamDone)?;
             continue;
         }
+        let turn = match worker.as_ref().map(given_up::Worker::turn) {
+            // Another worker does this again.
+            Some(None) => break,
+            turn => turn.flatten().filter(|_| !req.only_hashes()),
+        };
         let mut settlement = match &mut stream_gate {
             Some(gate) => match gate.authorize(&mut req, over_ssh) {
                 Ok(settlement) => Some(settlement),
@@ -2235,6 +2249,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 if drop_after_handling_for_test(&other) {
                     return Ok(());
                 }
+                // A reply can wait for a client that is gone.
+                drop(turn);
                 w.write_reply(resp)?;
             }
         }

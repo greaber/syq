@@ -346,8 +346,14 @@ impl Worker {
         }
     }
 
+    /// Whether a connection failed. Ask before handing work back for that: the receiver
+    /// must not go on with what this worker asked for while others do it again.
     pub(super) fn transport_dead(&self) -> bool {
-        self.src.is_dead() || self.dst.is_dead()
+        let dead = self.src.is_dead() || self.dst.is_dead();
+        if dead {
+            self.dst.give_up();
+        }
+        dead
     }
 
     fn replaceable(&self) -> impl Iterator<Item = &crate::conn::Replaceable> {

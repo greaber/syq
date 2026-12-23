@@ -1029,6 +1029,11 @@ impl FsOps {
         self.stage_scope
     }
 
+    /// This connection's number, which no other in this process has.
+    pub(crate) fn stage_connection(&self) -> u64 {
+        self.stage_connection
+    }
+
     /// Whether a Finalize was answered as one that already published its
     /// file since this was last asked: it changed nothing.
     pub(crate) fn take_finalize_repeated(&mut self) -> bool {
@@ -3001,6 +3006,7 @@ impl FsOps {
             | Request::CopySmallFiles(_)
             | Request::ReadStream(_)
             | Request::WriteStreamFence
+            | Request::GaveUp(_)
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::ConfigurePreservation { .. }
