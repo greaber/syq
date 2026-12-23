@@ -75,6 +75,8 @@ class Source(BaseHTTPRequestHandler):
         if name == 'mixed' and number % 2:
             # Another machine behind the same name.
             return self.send(200, {**headers, 'ETag': '"other"'}, CONTENT)
+        if name == 'unlabelled':
+            del headers['ETag']
         headers['Content-Range'] = f'bytes {first}-{last}/{SIZE}'
         length = MIB // 2 if name == 'broken' else None
         if name == 'stalled' and number == 2:
@@ -128,7 +130,7 @@ def download(binary, directory, server, name, error=None):
 
 
 def check(binary, directory, server):
-    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'mixed', 'broken', 'expiring', 'stalled',
+    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'mixed', 'broken', 'expiring', 'stalled',
              'unversioned', 'fresh', 'unannounced']
     with ThreadPoolExecutor(len(names) + 1) as pool:
         replaced = pool.submit(download, binary, directory, server, 'replaced', 'changed during the download')
@@ -144,7 +146,7 @@ def check(binary, directory, server):
     assert any(reused), results
     # A server that refuses more is not asked again and again.
     assert len(results['limited'][1]) < 40, len(results['limited'][1])
-    for name in ('ignores', 'shifted'):
+    for name in ('ignores', 'shifted', 'unlabelled'):
         whole, ranged, _ = results[name]
         assert len(whole) == 1 and 1 <= len(ranged) <= 3, (name, len(whole), len(ranged))
     assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 2)

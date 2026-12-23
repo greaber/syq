@@ -32,6 +32,8 @@ class Source(Handler):
             return self.reply(302, headers={'Location': '/loop'})
         if name == '/get-only' and self.command == 'HEAD':
             return self.reply(403)
+        if name == '/get-only-unsized':
+            return self.reply(403, b'forbidden') if self.command == 'HEAD' else self.unsized(PAYLOAD)
         if name == '/unsized' and self.command == 'HEAD':
             return self.unsized(b'')
         if name == '/start':
@@ -177,6 +179,9 @@ def check(binary, directory, server, case):
         assert [method for method, _, _ in server.requests[count:]] == ['GET', 'GET']
         cp(url + '/get-only', '--into', 'downloads')
         assert (directory / 'downloads' / 'get-only').read_bytes() == PAYLOAD
+        # The length of an error page is not that of the file.
+        cp(url + '/get-only-unsized', '--into', 'downloads')
+        assert (directory / 'downloads' / 'get-only-unsized').read_bytes() == PAYLOAD
         target.write_bytes(b'keep this file')
         cp(url + '/truncated', '--as', target, error='HTTP download')
         assert target.read_bytes() == b'keep this file'

@@ -142,11 +142,14 @@ impl Source {
     /// version that the download began with.
     fn accept(&self, status: StatusCode, headers: &HeaderMap, range: &Range<u64>) -> Result<u64> {
         let (name, version) = &self.version;
-        ensure!(
-            headers.get(name).is_none_or(|value| value == version),
-            Changed
-        );
+        let sent = headers.get(name);
+        ensure!(sent.is_none_or(|value| value == version), Changed);
         ensure!(status == StatusCode::PARTIAL_CONTENT, Refused(status));
+        // It may have ignored the condition.
+        ensure!(
+            sent.is_some(),
+            "HTTP source returned part of the file without its {name}"
+        );
         let content = headers
             .get(header::CONTENT_RANGE)
             .and_then(|value| content_range(value.to_str().ok()?))

@@ -189,7 +189,8 @@ fn bytes_can_reach_into_what_is_free_behind_a_part() {
     assert!(plan.go_on(0, now));
     assert_eq!(plan.take(2, known, now), Some(7 * MIB..8 * MIB));
     let (wanted, more) = plan.arrived(FIRST, 0..7 * MIB - 5, true, now);
-    assert!(wanted == [0..7 * MIB - 5] && more, "{wanted:?}");
+    assert_eq!(wanted.as_slice(), std::slice::from_ref(&(0..7 * MIB - 5)));
+    assert!(more);
     // The other connection was refused, or still waits.
     for refused in [true, false] {
         let mut plan = Plan {
@@ -207,7 +208,9 @@ fn bytes_can_reach_into_what_is_free_behind_a_part() {
         assert_eq!(wanted, [7 * MIB - 5..7 * MIB, 7 * MIB..7 * MIB + 9]);
         assert!(more);
         let (wanted, more) = plan.arrived(FIRST, 7 * MIB + 9..8 * MIB, true, now);
-        assert!(wanted == [7 * MIB + 9..8 * MIB] && !more, "{wanted:?}");
+        let rest = 7 * MIB + 9..8 * MIB;
+        assert_eq!(wanted.as_slice(), std::slice::from_ref(&rest));
+        assert!(!more);
     }
 }
 

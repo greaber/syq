@@ -158,8 +158,9 @@ fn framed(headers: &http::HeaderMap) -> bool {
 /// ends with its connection does not show whether it is complete.
 fn length_from_head(agent: &ureq::Agent, url: &Url, get: &http::HeaderMap) -> Result<Option<u64>> {
     let mut inspected = url.clone();
-    let Ok((head, _)) = request(agent, &mut inspected, true, &[]) else {
-        return Ok(None);
+    let head = match request(agent, &mut inspected, true, &[]) {
+        Ok((head, _)) if head.status() == StatusCode::OK => head,
+        _ => return Ok(None),
     };
     let head = head.headers();
     let same = [header::ETAG, header::LAST_MODIFIED]
