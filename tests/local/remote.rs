@@ -245,6 +245,93 @@ fn a_named_file_pull_refuses_its_only_source_once_replaced() {
     }
 }
 
+/// The one source of a pull is listed in the round trip that registers it,
+/// unless something else has to come first or can make that needless.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_scans_its_only_source_as_it_registers_it() {
+    for (sources, options, at_once) in [
+        (&["--srcs-in", "src"][..], &["--into", "dst"][..], true),
+        (&["src/nested"], &["--into", "dst"], true),
+        (&["src/file"], &["--into", "dst"], true),
+        (&["src/file"], &["--as", "dst/renamed"], true),
+        (&["--srcs-in", "src"], &["--into", "dst", "--dry-run"], true),
+        (&["--srcs-in", "src"], &["--into", "dst", "--prune"], true),
+        (&["src/file", "src/nested"], &["--into", "dst"], false),
+        (&["src/file"], &["--into-new", "dst"], false),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--resource-limits", "bandwidth=1G"],
+            false,
+        ),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--where", "src.size < 1MiB"],
+            false,
+        ),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        write(&t.path("src/nested/file"), b"nested");
+        let mut command = named_file_pull(&t);
+        for (kind, words) in [("source", sources), ("destination", options)] {
+            command.args(words.iter().map(|word| match (kind, *word) {
+                ("source", word) if !word.starts_with("--") => t.s(word),
+                (_, word) if word.starts_with("dst") => t.s(word),
+                (_, word) => word.to_owned(),
+            }));
+        }
+        let case = format!("{sources:?} {options:?}");
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert!(out.status.success(), "{case}: {out:?}");
+        let windows = fs::read_to_string(t.path("windows")).unwrap_or_default();
+        assert_eq!(windows == "registered\n", at_once, "{case}: {windows}");
+        for (path, contents) in [
+            ("dst/file", &b"file"[..]),
+            ("dst/renamed", b"file"),
+            ("dst/nested/file", b"nested"),
+        ] {
+            if t.path(path).exists() {
+                assert_eq!(read(&t.path(path)), contents, "{case}");
+            }
+        }
+        let copied = !options.contains(&"--dry-run");
+        assert_eq!(t.path("dst").exists(), copied, "{case}");
+    }
+}
+
+/// A copy that stops before it reads that listing does not wait for it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_that_stops_early_leaves_a_slow_source_scan_behind() {
+    let t = Tmp::new();
+    write(&t.path("src/nested/file"), b"nested");
+    write(&t.path("dst"), b"in the way");
+    let started = std::time::Instant::now();
+    let out = named_file_pull(&t)
+        .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")])
+        .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("ready"))
+        .env(
+            "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+            t.path("continue"),
+        )
+        // The fake ssh leaves the remote syq running, with its output.
+        .stderr(fs::File::create(t.path("errors")).unwrap())
+        .status()
+        .unwrap();
+    let elapsed = started.elapsed();
+    release_confinement_barrier(&t.path("continue"));
+    let errors = fs::read_to_string(t.path("errors")).unwrap();
+    assert!(!out.success());
+    assert!(errors.contains("exists but is not a directory"), "{errors}");
+    // The scan would have been held for a minute.
+    assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn pull_scans_queue_only_independent_selected_roots() {

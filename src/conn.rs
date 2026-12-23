@@ -260,6 +260,14 @@ pub trait Conn: Send {
     fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         Ok(())
     }
+    /// Start the unfiltered scan of the one source that the last request
+    /// registers. Once that has succeeded the caller says which source it is
+    /// (`registered_scan_is_of`) and scans it next, or abandons the
+    /// connection. False if this connection cannot.
+    fn scan_registered(&mut self, _root: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+    fn registered_scan_is_of(&mut self, _root: &[u8], _source: &RegisteredPath) {}
     /// Start the scans of these registered sources of this machine. The
     /// caller scans all of them, in order, with the same patterns, and may scan
     /// others in between.
@@ -1810,6 +1818,19 @@ impl Conn for RemoteConn {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
     }
+    fn scan_registered(&mut self, root: &[u8]) -> Result<bool> {
+        self.send(Request::ScanRegistered {
+            root: root.to_vec(),
+        })?;
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("registered"))?;
+        Ok(true)
+    }
+    fn registered_scan_is_of(&mut self, root: &[u8], source: &RegisteredPath) {
+        self.deferred
+            .scans
+            .push_back((root.to_vec(), source.clone()));
+    }
     fn queue_file_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         anyhow::ensure!(
             self.deferred.scans.is_empty() && roots.len() <= MAX_FILE_SCANS,
@@ -2098,7 +2119,13 @@ impl Drop for RemoteConn {
         // Shutdown, such as an incompatible helper still reading a frame,
         // exits on EOF; while ssh's stdin stays open, waiting for it hangs.
         self.w = FrameWriter::new(Box::new(std::io::sink()), false);
-        if self.detached {
+        // A scan that nobody reads can be waiting for a slow filesystem. Until
+        // it ends, ssh would keep this command's standard error open too.
+        let abandoned = !self.deferred.scans.is_empty();
+        if let Some(child) = self.child.as_ref().filter(|_| abandoned) {
+            end_login(child.id() as libc::pid_t, false);
+        }
+        if self.detached || abandoned {
             // Its watcher may signal the child until the child is reaped.
             self.approved_login.take();
             // Closing the pipes is the whole teardown: the remote exits on

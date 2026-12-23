@@ -1816,6 +1816,12 @@ pub enum WireRequest<Data> {
     /// Scan exact registered regular files in order. Each has the usual
     /// ScanBatch and ScanDone replies. The first error ends the request.
     ScanFiles(Vec<RegisteredPath>),
+    /// `Scan`, unfiltered, of the one source that the request before this one
+    /// registers, whose reference the sender does not have yet. `root` is as
+    /// in `Scan`.
+    ScanRegistered {
+        root: PathBytes,
+    },
     /// Like TrySnapshot, on the local receiver only. Keep the other
     /// candidates of this group open, starting a new group at `first`.
     /// PublishSnapshot consumes a candidate by its rooted destination.
@@ -2092,6 +2098,7 @@ impl Request {
             self,
             Request::ConfigureTransferHashing(_)
                 | Request::ScanFiles(_)
+                | Request::ScanRegistered { .. }
                 | Request::ReadTree(_)
                 | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }

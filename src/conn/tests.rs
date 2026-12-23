@@ -3507,6 +3507,44 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 5)]);
 }
 
+/// The scan sent along with a registration is the next one of that source.
+#[test]
+fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session
+        .register(std::fs::File::open(temporary.path()).unwrap())
+        .unwrap();
+    let source = RegisteredPath::new(ticket.root_id(), b"source".to_vec()).unwrap();
+    let other = RegisteredPath::new(ticket.root_id(), b"other".to_vec()).unwrap();
+    for (scanned, expected) in [(&source, true), (&other, false)] {
+        let mut conn = connection_replaying(&[
+            Response::Ok,
+            Response::ScanBatch(vec![entry(b"")]),
+            Response::ScanDone,
+        ]);
+        let sent = conn.requests_sent().unwrap();
+        let registration = conn.send_pending(Request::TransportStats).unwrap();
+        assert!(conn.scan_registered(b"root").unwrap());
+        // Its reply comes first, and the scan waits behind it.
+        assert!(matches!(conn.take_reply(registration), Ok(Response::Ok)));
+        conn.registered_scan_is_of(b"root", &source);
+        assert!(conn.send(Request::TransportStats).is_err());
+        let result = conn.scan(
+            b"root",
+            Some(scanned),
+            false,
+            &[],
+            false,
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |warning| panic!("{warning}"),
+        );
+        assert_eq!(result.is_ok(), expected);
+        assert_eq!(conn.requests_sent(), Some(sent + 2));
+    }
+}
+
 #[test]
 fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
     let temporary = crate::test_support::tempdir().unwrap();

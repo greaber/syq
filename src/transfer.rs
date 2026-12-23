@@ -1647,6 +1647,7 @@ fn connect_source(
             claim_workers
                 .checked_add(remote_source_handoff_workers)
                 .context("source worker count overflow")?,
+            false,
         )?;
         let mut entries = Vec::with_capacity(sources.len());
         let entries =
@@ -4632,6 +4633,37 @@ fn run_transfer(
                 .ok();
         }
     };
+    let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
+    let mut requested_tcp_listeners = Vec::new();
+    // A bandwidth limit needs a reply from the source before its listener.
+    // Otherwise that is requested along with registering the sources, and so
+    // is the scan of a single one that nothing else can come before.
+    let source_goes_ahead = opts.src_remote
+        && !opts.restricted_source
+        && early_sources.is_none()
+        && args.transfer.bwlimit_bytes == 0;
+    if let (true, Some(ports), Endpoint::Remote(spec)) = (source_goes_ahead, tcp_ports, &src_ep) {
+        match spec.request_tcp_listener(
+            &mut *src_ctl,
+            args.no_tcp_encryption,
+            ports,
+            args.tcp_congestion.as_deref(),
+            None,
+        ) {
+            Ok(requested) => requested_tcp_listeners.push((true, spec.clone(), requested)),
+            Err(error) => handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?,
+        }
+    }
+    let scan_at_once = source_goes_ahead
+        && srcs.len() == 1
+        && opts.can_queue_scans()
+        && !helpers_hold_the_only_tcp_port(tcp_ports)
+        && !opts.snapshots.enabled()
+        && args.files_from.is_none()
+        && args.mapping.input.is_none()
+        && !srcs[0].follows_root(args.follows_native_source_paths())
+        // The source is looked at again before its new directory is created.
+        && args.native.target_existence != Existence::New;
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
         None => (
@@ -4641,6 +4673,7 @@ fn run_transfer(
                 &args,
                 source_shared_workers,
                 source_independent_handoff_workers,
+                scan_at_once,
             )?,
             None,
         ),
@@ -4754,15 +4787,16 @@ fn run_transfer(
         gate.set_history(history.clone());
     }
     let setup = progress.clock.setup.begin();
-    let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
     // The listener requests share a round trip with the destination root
     // stat; their replies are read once the stat returns.
-    let mut requested_tcp_listeners = Vec::new();
     if let Some(ports) = tcp_ports {
         for (source, ep, ctl) in [
             (true, &src_ep, &mut src_ctl),
             (false, &dst_ep, &mut dst_ctl),
         ] {
+            if source && source_goes_ahead {
+                continue;
+            }
             if let Endpoint::Remote(spec) = ep {
                 match spec.request_tcp_listener(
                     &mut **ctl,
@@ -7950,22 +7984,33 @@ pub(crate) fn source_context(source: &Location, args: &Args) -> String {
     }
 }
 
+/// Register the sources of a copy. With `scan`, the only one is also scanned,
+/// without filters: that scan is the next thing the caller asks this
+/// connection for, or the connection is of no further use.
 pub(crate) fn register_source_roots(
     conn: &mut dyn Conn,
     sources: &[Location],
     args: &Args,
     shared_workers: usize,
     independent_handoff_workers: usize,
+    scan: bool,
 ) -> Result<Vec<RegisteredSourceRoot>> {
     let (base, selections, symlink_policy) = source_registration(sources, args);
-    match conn.call(Request::RegisterSourceRoots {
+    let registered = conn.send_pending(Request::RegisterSourceRoots {
         base,
         selections,
         symlink_policy,
         shared_workers,
         independent_handoff_workers,
-    })? {
-        Response::SourceRootsRegistered(roots) if roots.len() == sources.len() => Ok(roots),
+    })?;
+    let scan = scan && conn.scan_registered(&sources[0].path)?;
+    match conn.take_reply(registered)? {
+        Response::SourceRootsRegistered(roots) if roots.len() == sources.len() => {
+            if scan {
+                conn.registered_scan_is_of(&sources[0].path, &roots[0].selection);
+            }
+            Ok(roots)
+        }
         Response::SourceRootsRegistered(roots) => bail!(
             "source endpoint registered {} roots for {} selections",
             roots.len(),

@@ -11916,3 +11916,25 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
     );
     assert!(selected.unwrap().is_none() && ops.destination_root.is_none());
 }
+
+#[test]
+fn a_session_names_its_source_only_if_it_registered_one() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let paths = ["one", "two"].map(|name| tree.path().join(name));
+    for path in &paths {
+        fs::write(path, b"file").unwrap();
+    }
+    for count in [1, 2] {
+        let mut ops = FsOps::new();
+        assert!(ops.only_source().is_none());
+        let registered = ops.handle(&crate::test_support::register_source_roots(
+            &paths[..count],
+            0,
+        ));
+        let Response::SourceRootsRegistered(roots) = registered else {
+            panic!("{registered:?}");
+        };
+        let only = (count == 1).then(|| roots[0].selection.clone());
+        assert_eq!(ops.only_source(), only);
+    }
+}

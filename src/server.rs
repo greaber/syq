@@ -1429,6 +1429,20 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             ))?;
             continue;
         }
+        // From here on it is an ordinary scan, with every check of one.
+        if let Request::ScanRegistered { root } = req {
+            let Some(source) = ops.only_source() else {
+                w.write_msg(&Response::Err("no single source is registered".into()))?;
+                continue;
+            };
+            req = Request::Scan {
+                root,
+                source: Some(source),
+                follow_root: false,
+                ignore: Vec::new(),
+                report_ignored: false,
+            };
+        }
         if is_source_worker && !req.allowed_on_source_worker() {
             w.write_msg(&Response::Err(
                 "request is not valid on a source worker".into(),

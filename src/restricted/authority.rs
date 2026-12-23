@@ -3502,7 +3502,7 @@ impl RestrictedAuthority {
                 }
                 state.tcp_listener_started = true;
             }
-            Request::ScanFiles(_) => {
+            Request::ScanFiles(_) | Request::ScanRegistered { .. } => {
                 bail!("source references are not valid on a restricted destination");
             }
             Request::Scan {
