@@ -1010,10 +1010,11 @@ impl Engine {
             let destination = Arc::new(Destination::open(&self.args)?);
             let _ = self.display().local_prefix.set(destination.prefix.clone());
             let (start, mut arriving) = self.start_early().unzip();
-            let mut planning =
-                pin!(self.download_plan(&destination.prefix, Some(&destination), start));
+            // A plan in the making takes much state.
+            let planning = self.download_plan(&destination.prefix, Some(&destination), start);
+            let mut planning = Box::pin(planning);
             // This is all of the plan, unless the copy begins while it is made.
-            let (whole, plan) = self.begin(planning.as_mut(), &mut arriving).await?;
+            let (whole, plan) = self.begin(&mut planning, &mut arriving).await?;
             let DownloadPlan {
                 jobs: mut plan,
                 mut prune,
@@ -3468,7 +3469,7 @@ impl Engine {
         });
         let selectors = if alone {
             // What is listed is copied from this task, which then has whole pages.
-            stream::iter(lookups).then(|lookup| lookup).left_stream()
+            stream::iter(lookups).then(Box::pin).left_stream()
         } else {
             let requests = self.source_requests().clone();
             let lookups = stream::iter(lookups.map(Either::Right));

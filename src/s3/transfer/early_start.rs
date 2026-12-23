@@ -16,7 +16,7 @@
 //! begin.
 use super::{fast::Mix, *};
 use crate::s3::{client::is_directory_marker, listing::engine::Entry};
-use std::{future::Future, pin::Pin};
+use std::future::Future;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 /// An object to copy, and the service's time for it if the copy asks for that.
@@ -219,7 +219,7 @@ impl Engine {
     /// objects to arrive. Returns which, and what is planned by then.
     pub(super) async fn begin(
         &self,
-        mut planning: Pin<&mut impl Future<Output = Result<DownloadPlan>>>,
+        planning: &mut (impl Future<Output = Result<DownloadPlan>> + Unpin),
         arriving: &mut Option<Arriving>,
     ) -> Result<(bool, DownloadPlan)> {
         let Some(arriving) = arriving else {
@@ -227,7 +227,7 @@ impl Engine {
         };
         let (whole, mut plan, first) = tokio::select! {
             biased;
-            plan = &mut planning => (true, plan?, None),
+            plan = &mut *planning => (true, plan?, None),
             first = arriving.first() => (false, DownloadPlan::default(), Some(first)),
         };
         // A plan that turned out to be for an object has nothing to do with what
@@ -249,7 +249,7 @@ impl Engine {
     /// Finish the plan of a copy that has begun, and have the rest of it copied.
     pub(super) async fn plan_rest(
         &self,
-        planning: Pin<&mut impl Future<Output = Result<DownloadPlan>>>,
+        planning: impl Future<Output = Result<DownloadPlan>>,
     ) -> Result<()> {
         let plan = planning.await?;
         let mut start = plan.start.context("no copy has begun")?;

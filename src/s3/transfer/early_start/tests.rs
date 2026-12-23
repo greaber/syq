@@ -116,7 +116,9 @@ fn a_copy_begins_with_what_is_planned_once_its_source_is_confirmed() {
                     ..DownloadPlan::default()
                 })
             };
-            let begun = engine.begin(pin!(planning), &mut arriving).now_or_never();
+            let begun = engine
+                .begin(&mut pin!(planning), &mut arriving)
+                .now_or_never();
             let begun = begun.map(|begun| {
                 let (whole, plan) = begun.unwrap();
                 (whole, sizes(&plan))
