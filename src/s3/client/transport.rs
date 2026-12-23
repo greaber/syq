@@ -49,7 +49,7 @@ use tokio::net::TcpStream;
 use tower_service::Service;
 
 mod silence;
-use silence::{Lines, Listening};
+use silence::{Listening, Reach};
 
 #[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {
@@ -208,7 +208,7 @@ impl Service<http::Uri> for Connect {
 struct Tcp {
     connector: TcpConnector<Names>,
     short_of_memory: bool,
-    lines: Lines,
+    reach: Reach,
 }
 impl Tcp {
     fn new(short_of_memory: bool) -> Self {
@@ -220,7 +220,7 @@ impl Tcp {
         Self {
             connector: tcp,
             short_of_memory,
-            lines: Lines::default(),
+            reach: Reach::default(),
         }
     }
 }
@@ -233,19 +233,18 @@ impl Service<http::Uri> for Tcp {
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
         let connected = self.connector.call(uri.clone());
-        let (short_of_memory, lines) = (self.short_of_memory, self.lines.clone());
+        let (short_of_memory, reach) = (self.short_of_memory, self.reach.clone());
         let connector = self.connector.clone();
         let another = Box::new(move || {
             let connected = connector.clone().call(uri.clone());
-            let from = async { connected.await.ok()?.inner().local_addr().ok() };
-            Box::pin(async { from.await.map(|address| address.ip()) }) as Pin<Box<_>>
+            Box::pin(async { connected.await.is_ok() }) as Pin<Box<_>>
         });
         Box::pin(async move {
             let stream = connected.await?;
             if short_of_memory {
                 keep_little_unsent(stream.inner());
             }
-            Ok(Listening::new(stream, lines, another))
+            Ok(Listening::new(stream, reach, another))
         })
     }
 }

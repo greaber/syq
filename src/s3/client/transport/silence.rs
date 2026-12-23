@@ -1,28 +1,29 @@
 //! Connections that end once they are dead, even if nothing says so.
 //!
 //! When a laptop changes networks, or a firewall forgets a connection, neither end
-//! hears of it. The system then goes on for a quarter of an hour with what it has
-//! to send, and would wait for good for the answer to an upload.
+//! hears of it. The system would go on for a quarter of an hour with what it has to
+//! send, and wait for good for the answer to an upload.
 //!
-//! Silence can also mean that the network is away for a while, after which the
-//! connection goes on. So a silent one only ends if a new one can be made. Unless
-//! that comes from another address, the old one has some time then to go on.
+//! But it asks the other end again and again: it sends once more what was not confirmed,
+//! and asks for a sign of life while there is nothing to send. The system there answers,
+//! however long the service takes. So a connection ends if nothing was heard on it for a
+//! minute although it was asked, while new ones can be made.
 //!
-//! And where many share a slow path, some hear nothing for minutes while the others
-//! move on. So none of those may move anything either. Only those from the same
-//! address count that were there before: any other may take another path.
+//! On a very crowded path, answers can be missing for that long, too. But then new
+//! connections often take several tries. So a few in a row must be made at once.
+//!
+//! After an outage, it can take two more minutes until the system asks again. So it must
+//! also have done that in vain since new ones can be made.
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::{
     client::legacy::connect::{Connected, Connection, HttpConnector},
     rt::TokioIo,
 };
 use std::{
-    collections::BTreeMap,
     future::Future,
     io,
-    net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll},
     time::Duration,
 };
@@ -31,36 +32,40 @@ use tokio::{
     time::{sleep, Instant, Sleep},
 };
 
-/// The time between two looks at a connection, and between two questions of the
-/// system for a sign of life while there is nothing to send.
+/// The time between two looks at a connection, and between two questions for a sign of
+/// life.
 const LOOK: Duration = Duration::from_secs(10);
 /// A connection can end once nothing was heard on it for this many looks, a minute.
 const SILENCE: u32 = 6;
-/// How often the system asks in vain before it ends the connection by itself. On
-/// Linux, that takes a quarter of an hour, as with what it has to send. Others do
-/// not tell of the answers, so this may be the only way to find out.
-const ASKED: u32 = if cfg!(target_os = "linux") { 90 } else { 18 };
-/// The system pauses longer and longer before it sends something again that was not
-/// confirmed, for as long as it has done so already, but no longer than this many
-/// looks, two minutes.
-const LONGEST_PAUSE: u32 = 12;
-/// Connections that are made at once can be this part of a look apart, three seconds.
-const AT_ONCE: u32 = 3;
+/// So many new ones must have been made in a row by then, one between two looks.
+const MADE: u32 = 4;
+/// Each within this time. A system sends the first packet again after a second.
+const AT_ONCE: Duration = Duration::from_secs(1);
+/// The system itself ends a connection after this many questions for a sign of life in
+/// vain, a quarter of an hour. Linux goes on for as long with what it has to send.
+const PATIENCE: u32 = 90;
 
 pub(super) fn ask_for_life<R>(tcp: &mut HttpConnector<R>) {
     tcp.set_keepalive(Some(LOOK));
     tcp.set_keepalive_interval(Some(LOOK));
-    tcp.set_keepalive_retries(Some(ASKED));
+    tcp.set_keepalive_retries(Some(PATIENCE));
 }
 
-/// What the connections to a service know of each other.
+/// Whether new connections to a service can be made.
 #[derive(Clone, Debug)]
-pub(super) struct Lines {
+pub(super) struct Reach {
     known: Arc<Mutex<Known>>,
     /// The time between two looks.
     look: Duration,
 }
-impl Default for Lines {
+#[derive(Debug, Default)]
+struct Known {
+    /// How many could be made at once since one could not.
+    made: u32,
+    /// When one was last begun, only to see that.
+    tried: Option<Instant>,
+}
+impl Default for Reach {
     fn default() -> Self {
         let look = LOOK;
         // A test of the whole program has less time.
@@ -73,299 +78,175 @@ impl Default for Lines {
         }
     }
 }
-#[derive(Debug, Default)]
-struct Known {
-    /// The open ones, by number.
-    open: BTreeMap<u64, Line>,
-    number: u64,
-    /// From which address the last one was made, and when.
-    made: Option<(Option<IpAddr>, Instant)>,
-    /// When one was last begun only to see if that works.
-    tried: Option<Instant>,
-    /// By this end's address: those made before the first time are dead if nothing
-    /// was heard on them since the second, as that is so for another one.
-    dead: BTreeMap<Option<IpAddr>, (Instant, Instant)>,
-}
-#[derive(Debug)]
-struct Line {
-    from: Option<IpAddr>,
-    made: Instant,
-    /// When something was last heard, and when that was because it moves something.
-    heard: Instant,
-    moved: Instant,
-}
-impl Lines {
-    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+impl Reach {
+    fn known(&self) -> MutexGuard<'_, Known> {
         // It holds no invariant a panic could break.
         self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
-/// Makes a new connection to the service, and drops it. Returns this end's address if
-/// it could be made.
-pub(super) type Another =
-    Box<dyn Fn() -> Pin<Box<dyn Future<Output = Option<IpAddr>> + Send>> + Send + Sync>;
+/// Makes a new connection to the service, and drops it. Returns whether it could be made.
+pub(super) type Another = Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
-/// What the system tells of a connection, each its own.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Told {
-    /// How long ago the last packet came, be it only to confirm something. Whether the
-    /// other end owes one, since it was sent something again, or asked for a sign of life.
-    /// And whether something is on its way to it.
-    Packet {
-        ago: Duration,
-        owes: bool,
-        sends: bool,
-    },
-    /// How many bytes the other end has not confirmed, and whether it has room for more.
-    /// If not, it has confirmed what it got. Its other answers do not show.
-    Unconfirmed {
-        bytes: u64,
-        room: bool,
-    },
-    Nothing,
+/// What the system knows of a connection, and does about it.
+pub(super) trait System {
+    /// How often it has asked the other end in vain since something was heard, which is
+    /// not at all if that was `lately`. Not every system tells.
+    fn asked(&self, lately: Duration) -> Option<u32>;
+    /// Whether the connection has to be ended, if it seems to be `dead`.
+    fn ends(&self, dead: bool) -> bool;
 }
-pub(super) trait Tell {
-    fn tell(&self) -> Told;
-    /// This end's address.
-    fn from(&self) -> Option<IpAddr>;
+#[cfg(target_os = "linux")]
+impl System for TokioIo<TcpStream> {
+    fn asked(&self, lately: Duration) -> Option<u32> {
+        use std::{mem::MaybeUninit, os::fd::AsRawFd};
+        let mut info = MaybeUninit::<libc::tcp_info>::zeroed();
+        let mut length = size_of_val(&info) as libc::socklen_t;
+        let (socket, to) = (self.inner().as_raw_fd(), info.as_mut_ptr().cast());
+        // SAFETY: the system writes no more than `length` bytes.
+        let status =
+            unsafe { libc::getsockopt(socket, libc::IPPROTO_TCP, libc::TCP_INFO, to, &mut length) };
+        // SAFETY: it only holds numbers, which may have any value.
+        let info = unsafe { info.assume_init() };
+        let ago = info.tcpi_last_ack_recv.min(info.tcpi_last_data_recv);
+        if status != 0 || Duration::from_millis(ago.into()) < lately {
+            return Some(0);
+        }
+        Some(u32::from(info.tcpi_retransmits) + u32::from(info.tcpi_probes))
+    }
+    fn ends(&self, dead: bool) -> bool {
+        dead
+    }
 }
-/// Ask the system for a number, or a structure that only holds numbers.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn ask<T: Copy>(stream: &TcpStream, level: i32, name: i32, needed: usize) -> Option<T> {
-    use std::os::fd::AsRawFd;
-    let mut value = std::mem::MaybeUninit::<T>::zeroed();
-    let mut length = size_of::<T>() as libc::socklen_t;
-    let (socket, to) = (stream.as_raw_fd(), value.as_mut_ptr().cast());
-    let status = unsafe { libc::getsockopt(socket, level, name, to, &mut length) };
-    // An old system may tell less. What it leaves out stays zero.
-    let told = status == 0 && length as usize >= needed;
-    // SAFETY: numbers may have any value.
-    told.then(|| unsafe { value.assume_init() })
-}
-impl Tell for TokioIo<TcpStream> {
-    #[cfg(target_os = "linux")]
-    fn tell(&self) -> Told {
-        let needed = std::mem::offset_of!(libc::tcp_info, tcpi_last_ack_recv) + size_of::<u32>();
-        let info = ask::<libc::tcp_info>(self.inner(), libc::IPPROTO_TCP, libc::TCP_INFO, needed);
-        info.map_or(Told::Nothing, |info| {
-            let ago = info.tcpi_last_ack_recv.min(info.tcpi_last_data_recv);
-            Told::Packet {
-                ago: Duration::from_millis(ago.into()),
-                owes: info.tcpi_retransmits > 0 || info.tcpi_probes > 0,
-                sends: info.tcpi_unacked > 0,
-            }
-        })
+#[cfg(not(target_os = "linux"))]
+impl System for TokioIo<TcpStream> {
+    fn asked(&self, _: Duration) -> Option<u32> {
+        None
     }
-    #[cfg(target_os = "macos")]
-    fn tell(&self) -> Told {
-        use libc::{tcp_connection_info as Info, TCP_CONNECTION_INFO as INFO};
-        // The library has the fields after these in the wrong places.
-        let needed = std::mem::offset_of!(Info, tcpi_snd_sbbytes) + size_of::<u32>();
-        let info = ask::<Info>(self.inner(), libc::IPPROTO_TCP, INFO, needed);
-        info.map_or(Told::Nothing, |info| Told::Unconfirmed {
-            bytes: info.tcpi_snd_sbbytes.into(),
-            room: info.tcpi_snd_wnd >= info.tcpi_maxseg,
-        })
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn tell(&self) -> Told {
-        Told::Nothing
-    }
-    fn from(&self) -> Option<IpAddr> {
-        self.inner().local_addr().ok().map(|address| address.ip())
+    /// The system ends it by itself, after a shorter time if it seems to be dead. That it
+    /// is not then only shows there.
+    fn ends(&self, dead: bool) -> bool {
+        let questions = if dead { SILENCE - 1 } else { PATIENCE };
+        let limit = socket2::TcpKeepalive::new().with_retries(questions);
+        // This fails if it has ended already.
+        let _ = socket2::SockRef::from(self.inner()).set_tcp_keepalive(&limit);
+        false
     }
 }
 
 /// A connection that ends if it is dead.
 pub(super) struct Listening<S> {
     pub stream: S,
-    lines: Lines,
-    number: u64,
+    reach: Reach,
     another: Another,
     look: Pin<Box<Sleep>>,
     looked: Instant,
-    /// The earliest and the latest time at which something can have been heard last.
-    heard: (Instant, Instant),
-    /// Grows with every read, and with every byte written.
-    moved: u64,
-    /// What that was at the last look, less what was not confirmed, if the system
-    /// tells that.
-    moved_then: u64,
-    /// When the path was last known to work, when it did so again after it had not,
-    /// and for how long it had not.
-    worked: Instant,
-    works_again: (Instant, Duration),
+    /// Whether something was read or written since the last look.
+    moved: bool,
+    /// The last look before which something was heard, or nothing was asked in vain.
+    heard: Instant,
+    /// How often the other end was asked in vain since, and how often that was so when
+    /// new connections could first be made again.
+    asked: u32,
+    asked_before: Option<u32>,
 }
-impl<S: Tell> Listening<S> {
+impl<S: System> Listening<S> {
     /// `stream` has just been connected.
-    pub fn new(stream: S, lines: Lines, another: Another) -> Self {
-        let (now, from) = (Instant::now(), stream.from());
-        let line = Line {
-            from,
-            made: now,
-            heard: now,
-            moved: now,
-        };
-        let number = {
-            let mut known = lines.known();
-            known.made = Some((from, now));
-            known.number += 1;
-            let number = known.number;
-            known.open.insert(number, line);
-            number
-        };
+    pub fn new(stream: S, reach: Reach, another: Another) -> Self {
+        let now = Instant::now();
         Self {
             stream,
-            look: Box::pin(sleep(lines.look)),
-            lines,
-            number,
+            look: Box::pin(sleep(reach.look)),
+            reach,
             another,
             looked: now,
-            heard: (now, now),
-            moved: 0,
-            moved_then: 0,
-            worked: now,
-            works_again: (now, Duration::ZERO),
+            moved: false,
+            heard: now,
+            asked: 0,
+            asked_before: None,
         }
     }
     /// Look at the connection now and then while it waits for the other end.
     fn wait<T>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
         while self.look.as_mut().poll(cx).is_ready() {
             let now = Instant::now();
-            self.look.as_mut().reset(now + self.lines.look);
-            if self.is_dead(now) {
+            self.look.as_mut().reset(now + self.reach.look);
+            let dead = self.seems_dead(now);
+            if self.stream.ends(dead) {
                 let dead = "nothing was heard on this connection for a while, although the service can be reached";
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, dead)));
             }
         }
         Poll::Pending
     }
-    fn is_dead(&mut self, now: Instant) -> bool {
-        let look = self.lines.look;
-        let looked = std::mem::replace(&mut self.looked, now);
-        let told = self.stream.tell();
-        let unconfirmed = match told {
-            Told::Unconfirmed { bytes, .. } => bytes,
-            _ => 0,
-        };
-        let moved = self.moved.saturating_sub(unconfirmed);
-        let more = moved > self.moved_then;
-        self.moved_then = moved.max(self.moved_then);
-        let (known_now, moves) = match told {
-            Told::Packet { ago, owes, sends } => {
-                let then = now.checked_sub(ago).unwrap_or(self.heard.0);
-                // To owe nothing is as good as an answer now.
-                let latest = if owes { then.max(self.heard.1) } else { now };
-                self.heard = (then, latest);
-                (true, more || sends)
-            }
-            Told::Unconfirmed { bytes, room } => {
-                if more {
-                    self.heard = (looked, now);
-                }
-                (more || bytes > 0 && room, more)
-            }
-            Told::Nothing => (false, false),
-        };
-        let (earliest, latest) = self.heard;
-        let ago = |then: Instant| now.saturating_duration_since(then);
-        let mut known = self.lines.known();
-        let Some(line) = known.open.get_mut(&self.number) else {
-            return false;
-        };
-        line.heard = latest;
-        if moves {
-            line.moved = latest;
+    fn seems_dead(&mut self, now: Instant) -> bool {
+        let look = self.reach.look;
+        let lately = now - std::mem::replace(&mut self.looked, now);
+        let moved = std::mem::take(&mut self.moved);
+        // If the system does not tell, it may have asked in vain since the last look.
+        let perhaps = if moved { 0 } else { self.asked + 1 };
+        let asked = self.stream.asked(lately).unwrap_or(perhaps);
+        let asked_then = std::mem::replace(&mut self.asked, asked);
+        if asked == 0 {
+            self.heard = now;
         }
-        let (from, made) = (line.from, line.made);
-        if !known_now {
-            let dead = known.dead.get(&from);
-            return dead.is_some_and(|(before, since)| made <= *before && latest < *since);
-        }
-        // Those made at about the same time as this one was last heard were there.
-        let before = earliest + look / AT_ONCE;
-        let (mut worked, mut moved) = (latest, latest);
-        for line in known.open.values() {
-            if line.from == from && line.made <= before {
-                (worked, moved) = (worked.max(line.heard), moved.max(line.moved));
-            }
-        }
-        // A new one shows that the path works, too.
-        let works = |(new, at): (_, Instant)| if new == from { at } else { worked };
-        let worked = worked.max(known.made.map_or(worked, works));
-        if worked - self.worked > 3 * look {
-            self.works_again = (worked, worked - self.worked);
-        }
-        self.worked = worked.max(self.worked);
-        // An answer to the question for a sign of life may take a moment.
-        if ago(latest.max(moved)) < 2 * look {
+        if asked < 2 {
+            // The answer may just take a moment.
+            self.asked_before = None;
             return false;
         }
-        let (again, away) = self.works_again;
-        let had_time = ago(again) >= away.min(LONGEST_PAUSE * look) + look;
-        let new_works = known.made.is_some_and(|(_, at)| ago(at) < 3 * look);
-        // Another one may have been heard a look later than this one.
-        let silent = ago(latest) >= SILENCE * look && ago(moved) >= (SILENCE - 1) * look;
-        if silent && new_works && had_time {
-            // The others may have been looked at later.
-            let since = latest + look;
-            let dead = known.dead.entry(from).or_insert((before, since));
-            *dead = (dead.0.max(before), dead.1.max(since));
-            return true;
-        }
-        if known.tried.is_none_or(|tried| ago(tried) >= look) {
+        let mut known = self.reach.known();
+        let works = known.made > 0;
+        self.asked_before = works.then(|| self.asked_before.unwrap_or(asked));
+        let made = known.made;
+        // One is tried at a time, for all connections together.
+        if known.tried.is_none_or(|tried| now - tried >= look) {
             known.tried = Some(now);
-            drop(known);
-            let (lines, another) = (self.lines.clone(), (self.another)());
+            let (reach, another) = (self.reach.clone(), (self.another)());
             tokio::spawn(async move {
-                if let Ok(from @ Some(_)) = tokio::time::timeout(look, another).await {
-                    lines.known().made = Some((from, Instant::now()));
-                }
+                let made = tokio::time::timeout(AT_ONCE, another).await;
+                let mut known = reach.known();
+                known.made = if made.unwrap_or(false) {
+                    known.made + 1
+                } else {
+                    0
+                };
             });
         }
-        false
+        // The last question may just have been asked.
+        let in_vain = self.asked_before.is_some_and(|before| asked_then > before);
+        in_vain && made >= MADE && now - self.heard >= SILENCE * look
     }
-    fn wrote(
+    /// Wait if `done` is not.
+    fn or_wait<T>(
         &mut self,
-        written: Poll<io::Result<usize>>,
+        done: Poll<io::Result<T>>,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<usize>> {
-        match written {
-            Poll::Pending => return self.wait(cx),
-            Poll::Ready(Ok(bytes)) => self.moved += bytes as u64,
-            Poll::Ready(Err(_)) => {}
+    ) -> Poll<io::Result<T>> {
+        if done.is_pending() {
+            return self.wait(cx);
         }
-        written
+        self.moved = true;
+        done
     }
 }
-impl<S> Drop for Listening<S> {
-    fn drop(&mut self) {
-        self.lines.known().open.remove(&self.number);
-    }
-}
-impl<S: Read + Tell + Unpin> Read for Listening<S> {
+impl<S: Read + System + Unpin> Read for Listening<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         into: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
         let read = Pin::new(&mut self.stream).poll_read(cx, into);
-        if read.is_pending() {
-            return self.wait(cx);
-        }
-        self.moved += 1;
-        read
+        self.or_wait(read, cx)
     }
 }
-impl<S: Write + Tell + Unpin> Write for Listening<S> {
+impl<S: Write + System + Unpin> Write for Listening<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let written = Pin::new(&mut self.stream).poll_write(cx, bytes);
-        self.wrote(written, cx)
+        self.or_wait(written, cx)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
@@ -373,7 +254,7 @@ impl<S: Write + Tell + Unpin> Write for Listening<S> {
         bytes: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let written = Pin::new(&mut self.stream).poll_write_vectored(cx, bytes);
-        self.wrote(written, cx)
+        self.or_wait(written, cx)
     }
     fn is_write_vectored(&self) -> bool {
         self.stream.is_write_vectored()

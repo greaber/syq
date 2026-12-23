@@ -122,7 +122,7 @@ tower-service = "0.3"
 url = "2"
 percent-encoding = "2"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-socket2.workspace = true
+socket2 = { workspace = true, features = ["all"] }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
