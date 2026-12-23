@@ -4751,7 +4751,9 @@ fn probe_address(address: SocketAddr, wait: std::time::Duration) -> ProbeAnswer 
     use socket2::{Domain, Protocol, Socket, Type};
     let ask = || -> std::io::Result<Socket> {
         let domain = Domain::for_address(address);
-        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        let socket = crate::process::with_inheritance_guard(|| {
+            Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+        })?;
         socket.set_nonblocking(true)?;
         match socket.connect(&address.into()) {
             Err(error) if error.raw_os_error() != Some(libc::EINPROGRESS) => Err(error),
@@ -4761,6 +4763,10 @@ fn probe_address(address: SocketAddr, wait: std::time::Duration) -> ProbeAnswer 
     let begun = std::time::Instant::now();
     let mut asked = Vec::new();
     for until in [wait.mul_f64(0.4), wait.mul_f64(0.7), wait] {
+        if !asked.is_empty() && begun.elapsed() >= until {
+            // A busy machine can hold this up. It is too late for more.
+            continue;
+        }
         match ask() {
             Ok(socket) => asked.push(socket),
             Err(_) if asked.is_empty() => return ProbeAnswer::Failed,
@@ -4777,13 +4783,25 @@ fn probe_address(address: SocketAddr, wait: std::time::Duration) -> ProbeAnswer 
                 })
                 .collect();
             let milliseconds = left.as_micros().div_ceil(1000) as i32;
-            unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, milliseconds) };
-            let answered = waiting.iter().position(|socket| socket.revents != 0);
-            if let Some(answered) = answered {
-                return match asked[answered].take_error() {
-                    Ok(None) => ProbeAnswer::Accepted,
-                    _ => ProbeAnswer::Failed,
-                };
+            let polled =
+                unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, milliseconds) };
+            let error = std::io::Error::last_os_error();
+            if polled < 0 && error.kind() != std::io::ErrorKind::Interrupted {
+                return ProbeAnswer::Failed;
+            }
+            // One that is refused says nothing about those that still wait.
+            let mut accepted = false;
+            let mut states = waiting.iter();
+            asked.retain(|socket| {
+                let answered = states.next().is_some_and(|state| state.revents != 0);
+                accepted |= answered && matches!(socket.take_error(), Ok(None));
+                !answered
+            });
+            if accepted {
+                return ProbeAnswer::Accepted;
+            }
+            if asked.is_empty() {
+                return ProbeAnswer::Failed;
             }
             if left.is_zero() {
                 break;

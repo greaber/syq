@@ -4835,7 +4835,15 @@ fn route_probes_ask_again_when_a_packet_was_lost() {
     let mut candidates = vec![local_candidate()];
     let wait = std::time::Duration::from_millis(900);
     let makes_room = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        // Once the first request was sent, and dropped.
+        let sent = format!(" 0100007F:{:04X} 02 ", address.port());
+        while !std::fs::read_to_string("/proc/net/tcp")
+            .unwrap()
+            .contains(&sent)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
         listener.accept().unwrap();
         listener
     });
