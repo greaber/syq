@@ -2,14 +2,14 @@
 use super::{HOLD, LEAST, MOST};
 use std::time::{Duration, Instant};
 
-/// The connections to begin with, as far as the file is large enough.
-const START: usize = 4;
+/// The connections to begin with, as far as the file is large enough. If the
+/// server limits each of them, a few would take long to find that out. If one
+/// fills the link, the others do little harm: they ask for little until their
+/// speed is known, and the first goes on past them.
+const START: usize = 8;
 /// Those for a server that is far away. Each connection takes seconds to get
 /// up to speed there, and so does finding out that more of them pay.
 const START_FAR: usize = 16;
-/// What each of them needs to have to do. With less, the first connection is
-/// done before the others are up to speed, and they only get in its way.
-const START_BYTES: u64 = 8 << 20;
 /// How long a new connection to such a server takes to be answered. That is
 /// about three round trips over HTTPS, and two over HTTP.
 const FAR: Duration = Duration::from_millis(100);
@@ -40,11 +40,11 @@ pub(super) struct Tuner {
 
 impl Tuner {
     pub fn new(size: u64, setup: Duration, now: Instant) -> Self {
-        let worth = (size / (2 * LEAST)).clamp(1, MOST as u64) as usize;
+        let worth = (size / LEAST).clamp(1, MOST as u64) as usize;
         let start = if setup >= FAR { START_FAR } else { START };
         Self {
             size,
-            limit: start.min((size / START_BYTES).max(1) as usize),
+            limit: start.min(worth),
             worth,
             setup,
             settled: now + setup,
@@ -114,8 +114,9 @@ impl Tuner {
             self.before = None;
         }
         let more = (self.limit * 2).min(self.worth).min(most);
-        // They have to earn back the time that they take to get up to speed.
-        let soon = left as f64 <= speed * 4.0 * self.setup.as_secs_f64();
+        // They have to earn back the time that they take to get up to speed,
+        // and to be judged before the last ones finish and the speed falls.
+        let soon = left as f64 <= speed * 12.0 * self.setup.as_secs_f64();
         if more > self.limit && !soon && self.held.is_none_or(|held| now >= held) {
             self.before = Some((self.limit, speed));
             self.limit = more;

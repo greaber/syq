@@ -3,12 +3,16 @@
 //! The first connection asks for the whole file, as any client would, and
 //! reads from the front. The others ask for ranges from the back, so that the
 //! first can go on through everything before them. A server that refuses
-//! ranges therefore costs nothing but the refused requests.
+//! ranges costs nothing but the refused requests.
 //!
-//! - The first connection is well under way when the others begin, and data
-//!   on its way is lost when it closes. So it has everything ahead of it until
-//!   another takes a piece of that. How large a piece depends on how fast
-//!   that one has been, and it takes none that the first would finish sooner.
+//! - The first connection is well under way when the others begin. So it has
+//!   everything ahead of it until another takes a piece of that. How large a
+//!   piece depends on how fast that one has been, and it takes none that the
+//!   first would finish sooner.
+//! - The first connection goes on to the end of the file, past what is there,
+//!   and joins others in what they have not finished. If it closed instead, it
+//!   could leave the last part to one that is not up to speed yet. It also
+//!   needs nothing more from a server that stops sending ranges.
 //! - Once nothing else is left, an idle connection takes the end off the part
 //!   that would take longest. If a part has been silent for long, it asks for
 //!   the same, and whichever response comes first is used. Neither is given
@@ -16,9 +20,8 @@
 //! - `Tuner` chooses the number of connections from the speed they reach.
 //! - A connection that breaks gives back what it had not read. One that is
 //!   refused also lowers the number of connections for a while.
-//! - Until a range has arrived, the first connection stays ready to read all
-//!   of the file. If the server stops sending ranges later, the caller has
-//!   to begin anew.
+//! - If the first connection breaks and the server sends no more ranges, the
+//!   caller has to begin anew.
 //!
 //! Every range names the version of the file that the first response had. Its
 //! response has to confirm that and come from the same address, so two
@@ -50,8 +53,12 @@ mod tuner;
 const FIRST: usize = usize::MAX;
 /// Connections to one server at most.
 pub(super) const MOST: usize = 32;
-/// What a new connection asks for, before its speed is known.
+/// What a connection needs to have to do.
 const LEAST: u64 = 1 << 20;
+/// What a new connection asks for, before its speed is known. On a link that
+/// the first one fills, it brings that slowly, and the first has to read past
+/// it.
+const TRIAL: u64 = 128 << 10;
 /// Reads are written once they fill this much.
 const CHUNK: usize = 256 * 1024;
 /// Attempts in a row without a byte arriving before the download fails.
@@ -327,8 +334,6 @@ struct Plan {
     done: u64,
     /// Whether the server has sent any range that it was asked for.
     ranged: bool,
-    /// Whether a request has failed without bringing anything.
-    refused: bool,
     /// Whether the server has sent something of another version.
     mixed: bool,
     /// Connections, whether they have a part or look for one.
@@ -365,7 +370,6 @@ impl Plan {
             taken: 0,
             done: 0,
             ranged: false,
-            refused: false,
             mixed: false,
             running: 0,
             limit,
@@ -382,40 +386,38 @@ impl Plan {
         }
     }
 
-    /// Give the response with the whole file, which has been read as far as
-    /// `at`, what is free from there on. Beyond a gap it would have to read
-    /// what others have, which only pays when the server may refuse to send
-    /// what is behind that again.
-    fn go_on(&mut self, at: u64, now: Instant) -> bool {
-        if self.refused || !self.ranged {
-            // The server may still refuse what others wait for, and then only
-            // this response holds that.
-            let taken = (self.parts.iter_mut())
-                .filter(|(id, part)| **id != self.first && part.read == 0)
-                .map(|(_, part)| (part.next, std::mem::replace(&mut part.end, part.next)))
-                .filter(|(start, end)| start < end);
-            for (start, end) in taken.collect::<Vec<_>>() {
-                self.release(start, end);
-            }
-        }
-        let next = (self.free.iter()).find(|(_, end)| **end > at);
-        let Some((start, end)) = next.map(|(start, end)| (*start, *end)) else {
+    /// Give the response with the whole file, whose bytes `at` have arrived,
+    /// the next thing in them that is not there yet: what is free, or else the
+    /// rest of what another connection is at. Whichever of the two brings a
+    /// byte first is used.
+    fn go_on(&mut self, at: &Range<u64>, now: Instant) -> bool {
+        let free = (self.free.iter())
+            .find(|(_, end)| **end > at.start)
+            .map(|(start, end)| (*start.max(&at.start), Some((*start, *end)), 0));
+        let part = (self.parts.iter())
+            .filter(|(id, part)| **id != self.first && part.left() > 0 && part.next >= at.start)
+            .min_by_key(|(_, part)| part.next)
+            .map(|(id, part)| (part.next, None, *id));
+        let next = free.into_iter().chain(part).min_by_key(|(from, ..)| *from);
+        let Some((from, free, id)) = next.filter(|(from, ..)| *from < at.end) else {
             return false;
         };
-        if start != at && !self.refused {
-            return false;
-        }
+        let Some((start, end)) = free else {
+            self.leave(FIRST);
+            self.first = id;
+            self.parts.get_mut(&id).expect("just seen").readers += 1;
+            return true;
+        };
         self.free.remove(&start);
-        if start < at {
-            self.free.insert(start, at);
+        if start < from {
+            self.free.insert(start, from);
         }
-        let range = start.max(at)..end;
         match self.parts.get_mut(&self.first) {
-            Some(part) if part.readers == 1 => (part.next, part.end) = (range.start, range.end),
+            Some(part) if part.readers == 1 => (part.next, part.end) = (from, end),
             // Another reader stays with the part that it asked for.
             _ => {
                 self.leave(FIRST);
-                self.first = self.add(&range, now);
+                self.first = self.add(&(from..end), now);
             }
         }
         true
@@ -448,11 +450,11 @@ impl Plan {
         let rest = (free + ahead) as f64 / together.max(1.0);
         // The wait for an answer should be a small part of the time. Pieces
         // get shorter towards the end, so that all are done together.
-        let time = (known.wait.as_secs_f64() * 16.0).max(2.0).min(rest / 2.0);
+        let time = (known.wait.as_secs_f64() * 16.0).max(2.0).min(rest / 1.6);
         // A new connection also takes a few round trips to get up to speed.
         let needed = known.wait * if known.pace.is_some() { 1 } else { 3 };
         let worth = time > needed.as_secs_f64();
-        let piece = known.pace.map_or(LEAST, |pace| (pace * time) as u64);
+        let piece = known.pace.map_or(TRIAL, |pace| (pace * time) as u64);
         let range = if let Some((start, end)) = self.free.pop_last() {
             let from = end.saturating_sub(piece.max(LEAST)).max(start);
             // Leave nothing behind that is not worth a request.
@@ -461,7 +463,7 @@ impl Plan {
                 self.free.insert(start, from);
             }
             from..end
-        } else if worth && piece >= LEAST / 4 && ahead > 2 * piece {
+        } else if worth && piece >= TRIAL && ahead > 2 * piece {
             let first = self.parts.get_mut(&self.first)?;
             first.end -= piece;
             first.end..first.end + piece
@@ -537,13 +539,22 @@ impl Plan {
                 wanted.push(claimed);
             }
             let part = self.parts.get(&self.id(id)).filter(|part| part.left() > 0);
-            // Of two that read a part, the one behind gives up, unless it is
-            // the first and the server may refuse to send ranges.
-            let behind = part.is_some_and(|part| part.readers > 1 && wanted.is_empty());
-            let keep = whole && (self.refused || !self.ranged);
-            let more = part.is_some() && (keep || !behind);
-            if self.ended || !(more || (whole && self.go_on(at, now))) {
+            if self.ended {
                 return (wanted, false);
+            }
+            if whole {
+                // The first response goes on to the end, whoever has what is
+                // on the way. It is up to speed, and nothing has to be asked
+                // for again if the server stops sending ranges.
+                if part.is_none() && !self.go_on(&(at..bytes.end), now) {
+                    return (wanted, true);
+                }
+            } else {
+                // Of two that read a part, the one behind gives up.
+                let behind = part.is_some_and(|part| part.readers > 1 && wanted.is_empty());
+                if part.is_none() || behind {
+                    return (wanted, false);
+                }
             }
             // The bytes can reach beyond the end of a part into the next one.
             if self.parts[&self.id(id)].next >= bytes.end {
@@ -617,7 +628,6 @@ impl Plan {
             }
         }
         if !delivered {
-            self.refused = true;
             // The server may allow only so many connections. If it is several
             // machines that have different versions, only one connection is
             // sure to get all of the same.
@@ -720,7 +730,7 @@ pub(super) fn download(
     let mut tuner = Tuner::new(size, source.setup, now);
     let mut plan = Plan::new(size, tuner.limit(), source.setup, now);
     plan.running = 1;
-    plan.go_on(0, now);
+    plan.go_on(&(0..1), now);
     let shared = Arc::new(Download {
         source,
         stage: Stage(RwLock::new(Some(file.as_raw_fd()))),

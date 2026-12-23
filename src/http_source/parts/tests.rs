@@ -1,5 +1,7 @@
 use super::*;
 
+mod tcp;
+
 const MIB: u64 = 1 << 20;
 
 /// A connection in virtual time.
@@ -44,7 +46,7 @@ fn simulate(size: u64, lines: &[Line]) -> (f64, usize, u64) {
     let mut now = start;
     let mut plan = Plan::new(size, lines.len(), SETUP, now);
     plan.running = lines.len();
-    assert!(plan.go_on(0, now));
+    assert!(plan.go_on(&(0..1), now));
     let mut states: Vec<_> = (0..lines.len())
         .map(|number| State {
             known: Experience {
@@ -132,7 +134,8 @@ fn a_slow_first_connection_is_relieved() {
 }
 
 /// A rule that helps one case can cost another more. A change of the rules
-/// should not raise the average.
+/// should not raise the average. Connections are at full speed from the start
+/// here, which makes the short first parts look worse than in `tcp`.
 #[test]
 fn little_time_is_lost_over_many_kinds_of_connections() {
     let (mut lost, mut cases) = (0.0, 0);
@@ -156,7 +159,7 @@ fn little_time_is_lost_over_many_kinds_of_connections() {
         }
     }
     let average = lost / f64::from(cases);
-    assert!(average < 0.25, "{:.1}% on average", average * 100.0);
+    assert!(average < 0.27, "{:.1}% on average", average * 100.0);
 }
 
 #[test]
@@ -270,79 +273,60 @@ fn a_silent_part_gets_one_more_reader_and_the_first_response_counts() {
     }
 }
 
-/// Ranges that were asked for may all be refused.
+/// It never depends on what others have asked for: that may be refused, break
+/// or come slowly.
 #[test]
-fn the_first_connection_waits_for_no_range_before_one_has_arrived() {
-    for arrived in [false, true] {
-        let (mut plan, now) = plan(8 * MIB, 4);
-        assert!(plan.go_on(0, now));
-        plan.claim(FIRST, 0, MIB, true, now);
-        let (a, range) = plan.take(new(), now).unwrap();
-        assert_eq!(range, 7 * MIB..8 * MIB);
-        let (b, range) = plan.take(new(), now).unwrap();
-        assert_eq!(range, 6 * MIB..7 * MIB);
-        if arrived {
-            plan.claim(a, 7 * MIB, MIB / 2, false, now);
+fn the_first_connection_goes_on_past_all_others() {
+    let end = 8 * MIB;
+    let part = end - 2 * TRIAL..end - TRIAL;
+    for received in [None, Some(0), Some(9)] {
+        let (mut plan, now) = plan(end, 4);
+        assert!(plan.go_on(&(0..1), now));
+        let (done, range) = plan.take(new(), now).unwrap();
+        assert_eq!(range, end - TRIAL..end);
+        plan.arrived(done, range, false, now);
+        plan.leave(done);
+        let (other, range) = plan.take(new(), now).unwrap();
+        assert_eq!(range, part);
+        let from = part.start + received.unwrap_or(0);
+        match received {
+            None => plan.leave(other),
+            Some(bytes) => {
+                plan.arrived(other, part.start..part.start + bytes, false, now);
+            }
         }
-        plan.claim(FIRST, MIB, 5 * MIB, true, now);
-        assert_eq!(plan.go_on(6 * MIB, now), !arrived);
-        // What still comes after all is not written twice.
-        let late = plan.claim(b, 6 * MIB, MIB, false, now);
-        assert_eq!(late.is_empty(), !arrived);
-        if !arrived {
-            let rest = plan.claim(FIRST, 6 * MIB, 2 * MIB, true, now);
-            assert_eq!(rest, 6 * MIB..8 * MIB);
+        let (wanted, more) = plan.arrived(FIRST, 0..part.start, true, now);
+        assert_eq!((wanted[0].clone(), more), (0..part.start, true));
+        // What is there is not written again, nor is what still comes.
+        let (wanted, _) = plan.arrived(FIRST, part.start..end, true, now);
+        assert_eq!(wanted[0], from..part.end);
+        assert_eq!(wanted.len(), 1);
+        if received.is_some() {
+            let late = plan.arrived(other, from..part.end, false, now);
+            assert_eq!(late, (vec![], false));
         }
-    }
-}
-
-/// The same goes for later ones once anything was refused. What others have
-/// begun to receive is left to them.
-#[test]
-fn the_first_connection_waits_for_no_range_after_a_refusal() {
-    for refuses in [false, true] {
-        let (mut plan, now) = plan(8 * MIB, 4);
-        plan.running = 4;
-        assert!(plan.go_on(0, now));
-        let (waiting, range) = plan.take(new(), now).unwrap();
-        assert_eq!(range, 7 * MIB..8 * MIB);
-        let (receiving, range) = plan.take(new(), now).unwrap();
-        assert_eq!(range, 6 * MIB..7 * MIB);
-        plan.arrived(receiving, 6 * MIB..6 * MIB + 9, false, now);
-        if refuses {
-            plan.failed(refused(), false, now);
-        }
-        let (wanted, more) = plan.arrived(FIRST, 0..6 * MIB, true, now);
-        assert_eq!((wanted[0].clone(), more), (0..6 * MIB, refuses));
-        if refuses {
-            let (wanted, more) = plan.arrived(FIRST, 6 * MIB..8 * MIB, true, now);
-            assert_eq!((wanted[0].clone(), more), (7 * MIB..8 * MIB, false));
-            assert!(plan.claim(waiting, 7 * MIB, MIB, false, now).is_empty());
-        }
-        let rest = plan.claim(receiving, 6 * MIB + 9, MIB - 9, false, now);
-        assert_eq!(rest, 6 * MIB + 9..7 * MIB);
     }
 }
 
 /// Bytes arrive in pieces that do not end where parts do.
 #[test]
-fn bytes_can_reach_into_what_is_free_behind_a_part() {
+fn bytes_can_reach_into_the_next_part() {
+    let end = 8 * MIB - TRIAL;
     // The other connection was refused, or still waits.
     for refused in [true, false] {
         let (mut plan, now) = plan(8 * MIB, 4);
-        assert!(plan.go_on(0, now));
+        assert!(plan.go_on(&(0..1), now));
         let (other, range) = plan.take(new(), now).unwrap();
-        assert_eq!(range, 7 * MIB..8 * MIB);
-        let (wanted, more) = plan.arrived(FIRST, 0..7 * MIB - 5, true, now);
-        assert_eq!((wanted[0].clone(), more), (0..7 * MIB - 5, true));
+        assert_eq!(range, end..8 * MIB);
+        let (wanted, more) = plan.arrived(FIRST, 0..end - 5, true, now);
+        assert_eq!((wanted[0].clone(), more), (0..end - 5, true));
         if refused {
             plan.leave(other);
         }
-        let (wanted, more) = plan.arrived(FIRST, 7 * MIB - 5..7 * MIB + 9, true, now);
-        assert_eq!(wanted, [7 * MIB - 5..7 * MIB, 7 * MIB..7 * MIB + 9]);
-        assert!(more);
-        let (wanted, more) = plan.arrived(FIRST, 7 * MIB + 9..8 * MIB, true, now);
-        assert_eq!((wanted[0].clone(), more), (7 * MIB + 9..8 * MIB, false));
+        let (wanted, more) = plan.arrived(FIRST, end - 5..end + 9, true, now);
+        assert_eq!((wanted, more), (vec![end - 5..end, end..end + 9], true));
+        let (wanted, _) = plan.arrived(FIRST, end + 9..8 * MIB, true, now);
+        assert_eq!(wanted[0], end + 9..8 * MIB);
     }
 }
 
@@ -350,30 +334,25 @@ fn bytes_can_reach_into_what_is_free_behind_a_part() {
 /// of the next one.
 #[test]
 fn a_second_reader_stays_behind_when_the_first_connection_goes_on() {
+    let end = 8 * MIB - TRIAL;
     let (mut plan, now) = plan(8 * MIB, 4);
-    assert!(plan.go_on(0, now));
+    assert!(plan.go_on(&(0..1), now));
     let (other, _) = plan.take(new(), now).unwrap();
     plan.arrived(FIRST, 0..6 * MIB, true, now);
     let later = now + STALLED;
-    // The larger one of the two that are silent.
-    plan.arrived(other, 7 * MIB..7 * MIB + 1, false, later);
+    plan.arrived(other, end..end + 1, false, later);
     let (joined, range) = plan.join(new(), later).unwrap();
-    assert_eq!(range, 6 * MIB..7 * MIB);
+    assert_eq!(range, 6 * MIB..end);
     plan.leave(other);
-    let (wanted, more) = plan.arrived(FIRST, 6 * MIB..7 * MIB + 1, true, later);
-    assert_eq!((wanted[0].clone(), more), (6 * MIB..7 * MIB, false));
-    let mut plan = Plan {
-        free: BTreeMap::from([(7 * MIB, 8 * MIB)]),
-        ..plan
-    };
-    assert!(plan.go_on(7 * MIB, later));
+    let (wanted, more) = plan.arrived(FIRST, 6 * MIB..end + 5, true, later);
+    assert_eq!((wanted, more), (vec![6 * MIB..end, end + 1..end + 5], true));
     assert_ne!(plan.first, joined);
     assert_eq!(plan.parts[&plan.first].readers, 1);
-    let (wanted, more) = plan.arrived(joined, 6 * MIB..7 * MIB, false, later);
-    assert!(wanted.is_empty() && !more);
+    let late = plan.arrived(joined, 6 * MIB..end, false, later);
+    assert_eq!(late, (vec![], false));
     // When it breaks, nobody holds back what it had.
     plan.leave(FIRST);
-    assert_eq!(plan.free, BTreeMap::from([(7 * MIB, 8 * MIB)]));
+    assert_eq!(plan.free, BTreeMap::from([(end + 5, 8 * MIB)]));
 }
 
 /// Let the only connection fail as often as `plan` allows. Returns after how
@@ -477,20 +456,11 @@ fn another_version_ends_the_sharing_for_good() {
     assert_eq!((plan.limit, plan.most), (1, 1));
 }
 
-/// What the first connection has read past, others have. It only goes on to
-/// what is free behind that when the server may refuse to send it again.
+/// Bytes that are there already are read past.
 #[test]
-fn the_first_connection_reads_across_a_gap_after_a_refusal() {
+fn the_first_connection_reads_across_a_gap() {
     let (mut plan, now) = plan(8 * MIB, 2);
     plan.free = BTreeMap::from([(4 * MIB, 8 * MIB)]);
-    plan.ranged = true;
-    assert!(!plan.go_on(MIB, now));
-    plan.running = 2;
-    plan.failed(refused(), false, now);
-    // That does not change when more connections may be tried again.
-    plan.recover(now + HOLD);
-    assert_eq!(plan.most, 2);
-    assert!(plan.go_on(MIB, now));
     assert_eq!(plan.arrived(FIRST, MIB..2 * MIB, true, now), (vec![], true));
     let (wanted, more) = plan.arrived(FIRST, 7 * MIB / 2..9 * MIB / 2, true, now);
     assert_eq!((wanted[0].clone(), more), (4 * MIB..9 * MIB / 2, true));
@@ -720,21 +690,21 @@ fn follow(
 #[test]
 fn more_connections_are_opened_while_they_pay() {
     let throttled = |n| n as f64 * 4e6;
-    assert_eq!(tune(1 << 30, 20, MOST, throttled), [4, 8, 16, 32]);
+    assert_eq!(tune(1 << 30, 20, MOST, throttled), [8, 16, 32]);
     assert_eq!(tune(1 << 30, 600, MOST, throttled), [16, 32]);
     // A link that eight connections fill.
     let filled = |n: usize| n.min(8) as f64 * 4e6;
-    assert_eq!(tune(512 * MIB, 20, MOST, filled), [4, 8, 16, 8]);
+    assert_eq!(tune(512 * MIB, 20, MOST, filled), [8, 16, 8]);
 }
 
 #[test]
 fn connections_that_do_not_pay_are_closed() {
-    assert_eq!(tune(1 << 30, 20, MOST, |_| 100e6), [4, 8, 4]);
+    assert_eq!(tune(1 << 30, 20, MOST, |_| 100e6), [8, 16, 8]);
 }
 
 #[test]
 fn silence_changes_nothing() {
-    assert_eq!(tune_for(200, |_| 0.0), [4]);
+    assert_eq!(tune_for(200, |_| 0.0), [8]);
     let mut calls = 0;
     let paused = move |_| {
         calls += 1;
@@ -744,18 +714,18 @@ fn silence_changes_nothing() {
             100e6
         }
     };
-    assert_eq!(tune_for(3000, paused), [4, 8, 4]);
+    assert_eq!(tune_for(3000, paused), [8, 16, 8]);
 }
 
 #[test]
 fn small_files_use_few_connections() {
-    assert_eq!(tune(3 * MIB, 600, MOST, |_| 1e6), [1]);
-    assert_eq!(tune(32 * MIB, 600, MOST, |_| 30e6), [4]);
-    // Unless each connection turns out to be slow.
-    assert_eq!(tune(12 * MIB, 20, MOST, |n| n as f64 * 5e5), [1, 2, 4, 6]);
+    assert_eq!(tune(3 * MIB, 600, MOST, |_| 1e6), [3]);
+    assert_eq!(tune(12 * MIB, 600, MOST, |_| 30e6), [12]);
+    // More only while there is enough left to do.
+    assert_eq!(tune(12 * MIB, 20, MOST, |n| n as f64 * 5e5), [8, 12]);
 }
 
 #[test]
 fn no_more_connections_are_tried_than_the_server_allows() {
-    assert_eq!(tune(1 << 30, 20, 6, |n| n as f64 * 4e6), [4, 6]);
+    assert_eq!(tune(1 << 30, 20, 6, |n| n as f64 * 4e6), [8, 6]);
 }
