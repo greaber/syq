@@ -5,6 +5,7 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use futures_util::FutureExt;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 /// The bytes of each file, and what a connection to the usual service costs.
 const SIZE: u64 = 4096;
@@ -71,6 +72,13 @@ impl Path {
     }
 }
 
+/// Runs one copy in virtual time, and without I/O. Otherwise tokio would look for some at each
+/// step of the clock, which takes most of the time on macOS.
+fn simulate<T>(copy: impl Future<Output = T>) -> T {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_time().start_paused(true).build();
+    runtime.unwrap().block_on(copy)
+}
 /// The seconds it takes to upload `files`, with as many connections open already as
 /// were opened ahead. A request takes the first one that is free, and opens another if there
 /// is none at first.
@@ -177,16 +185,28 @@ async fn opened(files: usize, service: Service, seems: impl Into<Option<f64>>) -
     let took = upload(&budget, files, service).await;
     (took, budget.limit())
 }
+/// The seconds it takes with a fixed number of requests.
+async fn fixed(requests: usize, files: usize, service: Service) -> f64 {
+    upload(&new_budget(Some(requests), None), files, service).await
+}
 /// Says so if it takes over `most` times as long as with the best fixed number of requests.
-async fn lags(files: usize, service: Service, seems: f64, most: f64) -> Option<String> {
-    let mut best = f64::INFINITY;
-    for fixed in [64, 128, 256, 512, 1024, 2048, 4096] {
-        let budget = new_budget(Some(fixed), None);
-        best = best.min(upload(&budget, files, service).await);
+fn lags(files: usize, service: Service, seems: f64, most: f64) -> Option<String> {
+    let took = simulate(open(files, service, seems));
+    // Only a number with which the copy ends sooner than this is that much faster. So no copy
+    // has to go on for longer.
+    let mut best = took / most;
+    let mut better = None;
+    for requests in [64, 128, 256, 512, 1024, 2048, 4096] {
+        let copy = fixed(requests, files, service);
+        let copy = async { timeout(Duration::from_secs_f64(best), copy).await.ok() };
+        if let Some(seconds) = simulate(copy).filter(|seconds| *seconds < best) {
+            (best, better) = (seconds, Some(requests));
+        }
     }
-    let took = open(files, service, seems).await;
-    let times = took / best;
-    (times > most).then(|| format!("{times:.2} times {best:.3} s: {files} files, {service:?}"))
+    better.map(|requests| {
+        let times = took / best;
+        format!("{times:.2} times {best:.3} s with {requests}: {files} files, {service:?}")
+    })
 }
 
 /// How long the service takes for a file does not vary.
@@ -200,8 +220,8 @@ const IN_TURN: (bool, Needs) = (false, InTurn(2000));
 
 /// No fixed number of requests is much faster, however far away the service is, how
 /// long it takes for a file, and how slow the path is.
-#[tokio::test(start_paused = true)]
-async fn as_many_tiny_uploads_as_fit_are_in_flight() {
+#[test]
+fn as_many_tiny_uploads_as_fit_are_in_flight() {
     // An upload has a little more than the certificates of a connection. It takes twice as
     // long for the same if the path is slower that way.
     let path = |cost, queue| (cost, 1.25 * cost, 1.0, queue);
@@ -267,7 +287,7 @@ async fn as_many_tiny_uploads_as_fit_are_in_flight() {
             queue,
             ..FREE
         };
-        slow.extend(lags(files, service, cost, most).await);
+        slow.extend(lags(files, service, cost, most));
     }
     assert!(slow.is_empty(), "{slow:#?}");
 }
@@ -289,8 +309,8 @@ const FREE: Service = Service {
 
 /// Some services take much longer for a new connection than for a file. The first uploads
 /// wait for theirs then.
-#[tokio::test(start_paused = true)]
-async fn expensive_connections_do_not_hold_the_uploads_back() {
+#[test]
+fn expensive_connections_do_not_hold_the_uploads_back() {
     let mut slow = Vec::new();
     for (cost, round) in [(0.0007, 0.03), (0.0015, 0.03), (0.0035, 0.1)] {
         let service = Service {
@@ -300,19 +320,18 @@ async fn expensive_connections_do_not_hold_the_uploads_back() {
             late: true,
             ..FREE
         };
-        slow.extend(lags(10_000, service, cost, 1.6).await);
+        slow.extend(lags(10_000, service, cost, 1.6));
     }
     assert!(slow.is_empty(), "{slow:#?}");
 }
 
 /// The connections that were opened ahead may have been held up by something else. A
 /// few files take longer then, but many do not take as much longer.
-#[tokio::test(start_paused = true)]
-async fn long_copies_recover_from_a_wrong_start() {
+#[test]
+fn long_copies_recover_from_a_wrong_start() {
     for (files, most) in [(8000, 2.2), (30_000, 1.5), (100_000, 1.2)] {
-        let budget = new_budget(Some(1024), None);
-        let best = upload(&budget, files, FREE).await;
-        let took = open(files, FREE, 4.0 * COST).await;
+        let best = simulate(fixed(1024, files, FREE));
+        let took = simulate(open(files, FREE, 4.0 * COST));
         assert!(took <= most * best, "{files}: {took} {best}");
     }
     // Or if the service becomes a little slower early on, which looks like a full path.
@@ -321,9 +340,8 @@ async fn long_copies_recover_from_a_wrong_start() {
             later: Some((100, later)),
             ..FREE
         };
-        let budget = new_budget(Some(2048), None);
-        let best = upload(&budget, 30_000, service).await;
-        let took = open(30_000, service, 3.0 * COST).await;
+        let best = simulate(fixed(2048, 30_000, service));
+        let took = simulate(open(30_000, service, 3.0 * COST));
         assert!(took <= most * best, "{later}: {took} {best}");
     }
     // Also on a slow path, where fewer seem to fit than start.
@@ -333,9 +351,8 @@ async fn long_copies_recover_from_a_wrong_start() {
         queue: 0.1,
         ..FREE
     };
-    let budget = new_budget(Some(128), None);
-    let best = upload(&budget, 8000, service).await;
-    let took = open(8000, service, 4.0 * service.cost).await;
+    let best = simulate(fixed(128, 8000, service));
+    let took = simulate(open(8000, service, 4.0 * service.cost));
     assert!(took <= 1.2 * best, "{took} {best}");
     // Also if some answers take much longer than others.
     let service = Service {
@@ -343,20 +360,19 @@ async fn long_copies_recover_from_a_wrong_start() {
         varies: true,
         ..FREE
     };
-    let budget = new_budget(Some(4096), None);
-    let best = upload(&budget, 30_000, service).await;
-    let took = open(30_000, service, 4.0 * COST).await;
+    let best = simulate(fixed(4096, 30_000, service));
+    let took = simulate(open(30_000, service, 4.0 * COST));
     assert!(took <= 1.5 * best, "{took} {best}");
 }
 
 /// A service may get much slower, or a copy come to many files that are only checked, also if
 /// the connections had seemed to cost more than they do.
-#[tokio::test(start_paused = true)]
-async fn long_copies_adapt_to_what_changes() {
+#[test]
+fn long_copies_adapt_to_what_changes() {
     let mut slow = Vec::new();
     for (from, seems, most) in [(5000, COST, 1.6), (10_000, 4.0 * COST, 1.8)] {
         let later = Some((from, 0.3));
-        slow.extend(lags(40_000, Service { later, ..FREE }, seems, most).await);
+        slow.extend(lags(40_000, Service { later, ..FREE }, seems, most));
     }
     for seems in [COST, 3.0 * COST] {
         let (answer, needs) = (0.02, First(1000));
@@ -365,7 +381,7 @@ async fn long_copies_adapt_to_what_changes() {
             needs,
             ..FREE
         };
-        slow.extend(lags(20_000, service, seems, 1.6).await);
+        slow.extend(lags(20_000, service, seems, 1.6));
     }
     // The first checks wait behind uploads that the service takes long for. So checks seem to
     // take longer than they do, and too many are sent for a while.
@@ -377,14 +393,14 @@ async fn long_copies_adapt_to_what_changes() {
         queue: 0.1,
         ..FREE
     };
-    slow.extend(lags(30_000, service, 2.0 * service.cost, 1.5).await);
+    slow.extend(lags(30_000, service, 2.0 * service.cost, 1.5));
     assert!(slow.is_empty(), "{slow:#?}");
 }
 
 /// A path that drops what would have to wait for more than a short time answers hardly later,
 /// however many requests there are. That is not a slower service.
-#[tokio::test(start_paused = true)]
-async fn the_number_does_not_run_away_on_a_full_path() {
+#[test]
+fn the_number_does_not_run_away_on_a_full_path() {
     // Lines of 150 and 500 Mbit/s, the latter with larger files.
     for (cost, request, queue, answer, most) in [
         (0.00024, 0.0003, 0.05, 0.2, 1000),
@@ -398,15 +414,15 @@ async fn the_number_does_not_run_away_on_a_full_path() {
             queue,
             ..FREE
         };
-        let (_, limit) = opened(15_000, service, cost).await;
+        let (_, limit) = simulate(opened(15_000, service, cost));
         assert!(limit <= most, "{limit}: {service:?}");
     }
 }
 
 /// How many are answered per second and how long they take vary, and the first ones may take
 /// much longer than others. A step back finds what is right nevertheless.
-#[tokio::test(start_paused = true)]
-async fn a_step_back_is_not_misled() {
+#[test]
+fn a_step_back_is_not_misled() {
     let line = |cost, request, queue| Service {
         cost,
         request,
@@ -422,7 +438,7 @@ async fn a_step_back_is_not_misled() {
         hangs,
         ..line(0.00018, 0.000225, 0.05)
     };
-    slow.extend(lags(30_000, service, service.cost, 1.3).await);
+    slow.extend(lags(30_000, service, service.cost, 1.3));
     // The service was not awake at first.
     let (answer, later) = (0.15, Some((LEAST, 0.03)));
     let service = Service {
@@ -430,23 +446,23 @@ async fn a_step_back_is_not_misled() {
         later,
         ..line(0.00036, 0.00045, 0.15)
     };
-    slow.extend(lags(10_000, service, service.cost, 1.15).await);
+    slow.extend(lags(10_000, service, service.cost, 1.15));
     // Files of different sizes, most of which take more of the path than a connection.
     let mixed = true;
     let service = Service {
         mixed,
         ..line(0.00018, 0.00047, 0.15)
     };
-    slow.extend(lags(15_000, service, service.cost, 1.2).await);
+    slow.extend(lags(15_000, service, service.cost, 1.2));
     assert!(slow.is_empty(), "{slow:#?}");
 }
 
 /// The usual measurements go on if the connections never tell, for which it waits five
 /// seconds with 32 requests.
-#[tokio::test(start_paused = true)]
-async fn the_usual_measurements_take_over() {
+#[test]
+fn the_usual_measurements_take_over() {
     let answer = 0.1;
-    let took = open(5000, Service { answer, ..FREE }, None).await;
+    let took = simulate(open(5000, Service { answer, ..FREE }, None));
     assert!((5.0..7.5).contains(&took), "{took}");
 }
 

@@ -1074,7 +1074,7 @@ async fn pending_read_exact_keeps_consumed_bytes_across_observations() {
 /// service start with all requests that their memory and descriptors allow.
 #[tokio::test(start_paused = true)]
 async fn tiny_uploads_start_by_what_their_connections_cost() {
-    // So that uploads' descriptor budget allows this many objects.
+    // As the binary does at startup, so that descriptors allow thousands of uploads.
     crate::raise_nofile();
     let limits = |size, connections, ms, extra: &[&str]| {
         let (engine, _temp) = route_engine("upload", extra);
@@ -1084,24 +1084,27 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
         ahead.opened(connections, round, Duration::from_micros(750));
         let files = std::iter::repeat_n(size, 10_000);
         engine.object_workers(files).unwrap();
+        // What memory and descriptors allow. A process can have fewer of them on macOS.
+        let most = engine.tuning.request_capacity();
+        assert!(most > 80, "{most}");
         async move {
             let first = engine.tuning.request_limit();
             tokio::time::sleep(Duration::from_secs(1)).await;
-            (first, engine.tuning.request_limit())
+            (first, engine.tuning.request_limit(), most)
         }
     };
     // 133 connections take a round trip, and fewer requests.
-    let (first, then) = limits(6000, 256, 100, &[]).await;
+    let (first, then, _) = limits(6000, 256, 100, &[]).await;
     assert_eq!((first, then), (80, 80));
     for (size, connections, ms) in [(6000, 31, 100), (15_000, 256, 100), (6000, 256, 10)] {
-        let (first, then) = limits(size, connections, ms, &[]).await;
-        let start = if ms < 20 { 64 } else { 4096 };
+        let (first, then, most) = limits(size, connections, ms, &[]).await;
+        let start = if ms < 20 { 64 } else { most };
         assert_eq!((first, then), (start, start), "{size} {connections} {ms}");
     }
     // The user knows how many objects are to be in progress.
     let fixed = ["--performance-tuning", "s3-objects=500"];
-    let (first, _) = limits(6000, 256, 100, &fixed).await;
-    assert_eq!(first, 4096);
+    let (first, _, most) = limits(6000, 256, 100, &fixed).await;
+    assert_eq!(first, most);
 }
 
 #[test]
