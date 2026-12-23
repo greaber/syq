@@ -274,6 +274,34 @@ fn the_first_connection_waits_for_no_range_before_one_has_arrived() {
     }
 }
 
+/// The same goes for later ones once anything was refused. What others have
+/// begun to receive is left to them.
+#[test]
+fn the_first_connection_waits_for_no_range_after_a_refusal() {
+    for refuses in [false, true] {
+        let (mut plan, now) = plan(8 * MIB, 4);
+        plan.running = 4;
+        assert!(plan.go_on(0, now));
+        let (waiting, range) = plan.take(new(), now).unwrap();
+        assert_eq!(range, 7 * MIB..8 * MIB);
+        let (receiving, range) = plan.take(new(), now).unwrap();
+        assert_eq!(range, 6 * MIB..7 * MIB);
+        plan.arrived(receiving, 6 * MIB..6 * MIB + 9, false, now);
+        if refuses {
+            plan.failed(refused(), false, now);
+        }
+        let (wanted, more) = plan.arrived(FIRST, 0..6 * MIB, true, now);
+        assert_eq!((wanted[0].clone(), more), (0..6 * MIB, refuses));
+        if refuses {
+            let (wanted, more) = plan.arrived(FIRST, 6 * MIB..8 * MIB, true, now);
+            assert_eq!((wanted[0].clone(), more), (7 * MIB..8 * MIB, false));
+            assert!(plan.claim(waiting, 7 * MIB, MIB, false, now).is_empty());
+        }
+        let rest = plan.claim(receiving, 6 * MIB + 9, MIB - 9, false, now);
+        assert_eq!(rest, 6 * MIB + 9..7 * MIB);
+    }
+}
+
 /// Bytes arrive in pieces that do not end where parts do.
 #[test]
 fn bytes_can_reach_into_what_is_free_behind_a_part() {

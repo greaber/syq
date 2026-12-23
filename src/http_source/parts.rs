@@ -370,11 +370,11 @@ impl Plan {
     /// what others have, which only pays when the server may refuse to send
     /// what is behind that again.
     fn go_on(&mut self, at: u64, now: Instant) -> bool {
-        if !self.ranged {
-            // The server may still refuse everything that was asked of it, and
-            // then only this response holds the rest.
+        if self.refused || !self.ranged {
+            // The server may still refuse what others wait for, and then only
+            // this response holds that.
             let taken = (self.parts.iter_mut())
-                .filter(|(id, _)| **id != self.first)
+                .filter(|(id, part)| **id != self.first && part.read == 0)
                 .map(|(_, part)| (part.next, std::mem::replace(&mut part.end, part.next)))
                 .filter(|(start, end)| start < end);
             for (start, end) in taken.collect::<Vec<_>>() {
