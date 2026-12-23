@@ -1718,6 +1718,7 @@ fn mv_removes_nothing_when_a_rename_after_a_merge_is_denied() {
         stderr.contains("cannot rename file to dest/file"),
         "{stderr}"
     );
+    assert!(stderr.contains("still where they were: file; "), "{stderr}");
     assert!(stderr.contains("have not been removed"), "{stderr}");
     assert_eq!(read(&t.path("tree/a")), b"a");
     assert_eq!(read(&t.path("file")), b"same");

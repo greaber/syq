@@ -663,21 +663,21 @@ impl<'a> Local<'a> {
                             ));
                         }
                     }
-                    refuse_one_entry(directory, &target, &entries)?;
+                    refuse_one_entry(directory, &entries)?;
                 }
                 (above, entries, directory)
             }
         };
         // Where inode numbers belong to names, as on SSHFS, one entry shows
-        // another number under another case of its name.
-        let respelled: HashMap<_, _> = match &directory {
-            Some(directory) if !numbers_files(directory) => roots
-                .iter()
-                .enumerate()
-                .map(|(index, root)| ((root.parent, folded(&root.name)), index))
-                .collect(),
-            _ => HashMap::new(),
-        };
+        // another number under another case of its name, or later on.
+        let mut respelled: HashMap<_, Vec<usize>> = HashMap::new();
+        if directory.as_ref().is_some_and(|it| !numbers_files(it)) {
+            for (index, root) in roots.iter().enumerate() {
+                let key = (root.parent, folded(&root.name));
+                respelled.entry(key).or_default().push(index);
+            }
+        }
+        let mut listed = None;
         if let Some(root) = above.iter().find_map(|ancestor| by_id.get(ancestor)) {
             bail!(
                 "cannot move {} into {}, which is inside it",
@@ -686,15 +686,25 @@ impl<'a> Local<'a> {
             );
         }
         for (entry, parent, name, destination) in entries {
-            let same = by_id.get(&entry).or_else(|| {
-                let index = respelled.get(&(parent, folded(&name)))?;
-                let root = &roots[*index];
-                let listed = directory.as_ref().and_then(|it| list_directory(it).ok());
-                let both =
-                    listed.is_some_and(|names| names.contains(&name) && names.contains(&root.name));
-                (parent.is_some() && !both).then_some(index)
-            });
-            if let Some(root) = same.map(|index| &roots[*index]) {
+            let mut same = by_id.get(&entry).copied();
+            let candidates = respelled.get(&(parent, folded(&name)));
+            for index in candidates.into_iter().flatten() {
+                let other = &roots[*index].name;
+                if same.is_none()
+                    && parent.is_some()
+                    && (*other == name
+                        || !lists_both(
+                            directory.as_ref().expect("checked above"),
+                            &mut listed,
+                            &destination,
+                            &name,
+                            other,
+                        )?)
+                {
+                    same = Some(*index);
+                }
+            }
+            if let Some(root) = same.map(|index| &roots[index]) {
                 if root.contents {
                     bail!(
                         "cannot move into {}: syq mv removes what {} holds, so it would remove the copy too",
@@ -1005,13 +1015,36 @@ fn folded(name: &[u8]) -> String {
     String::from_utf8_lossy(name).to_lowercase()
 }
 
+/// Whether `directory`, which holds the entry at `path`, lists two names
+/// separately. `listed` keeps its list for the next question.
+fn lists_both(
+    directory: &File,
+    listed: &mut Option<HashSet<Vec<u8>>>,
+    path: &Path,
+    one: &[u8],
+    other: &[u8],
+) -> Result<bool> {
+    if listed.is_none() {
+        let names = list_directory(directory).with_context(|| {
+            format!(
+                "cannot tell whether {} and {} are one entry without reading the directory",
+                path.display(),
+                path.with_file_name(OsStr::from_bytes(other)).display()
+            )
+        })?;
+        *listed = Some(names.into_iter().collect());
+    }
+    let names = listed.as_ref().expect("listed above");
+    Ok(names.contains(one) && names.contains(other))
+}
+
 /// Refuse sources that go to one existing entry under different spellings
 /// of its name, as on a filesystem that ignores case, because one would
 /// replace the other. `entries` are names looked up in `directory`. Such
 /// names share an inode, or differ only in case where inode numbers belong
 /// to names (SSHFS). Hard links, and names that differ in case where case
 /// counts, do that too, but the directory lists each of those.
-fn refuse_one_entry(directory: &File, target: &Path, entries: &[Existing]) -> Result<()> {
+fn refuse_one_entry(directory: &File, entries: &[Existing]) -> Result<()> {
     let mut by_id = HashMap::new();
     let mut by_name = HashMap::new();
     let mut listed: Option<HashSet<Vec<u8>>> = None;
@@ -1031,19 +1064,7 @@ fn refuse_one_entry(directory: &File, target: &Path, entries: &[Existing]) -> Re
             if other_id != entry_id && *numbered.get_or_insert_with(|| numbers_files(directory)) {
                 continue;
             }
-            if listed.is_none() {
-                let names = list_directory(directory).with_context(|| {
-                    format!(
-                        "cannot tell whether {} and {} are one entry without reading {}",
-                        other_path.display(),
-                        path.display(),
-                        target.display()
-                    )
-                })?;
-                listed = Some(names.into_iter().collect());
-            }
-            let listed = listed.as_ref().expect("listed above");
-            if !(listed.contains(name) && listed.contains(other)) {
+            if !lists_both(directory, &mut listed, path, name, other)? {
                 bail!(
                     "cannot move two sources to {} and {}: they are one entry on this filesystem, which ignores the case of names, so one source would replace the other",
                     other_path.display(),
@@ -1466,8 +1487,10 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
                 "syq mv: renamed {index} of {count} sources: {}",
                 list(&plan.renames[..index])
             );
+        }
+        if index > 0 || deferred {
             crate::output::diagnostic!(
-                "syq mv: still where they were: {}; to move these, run syq mv again without the sources it renamed",
+                "syq mv: still where they were: {}; to move these, run syq mv again with them alone",
                 list(&plan.renames[index..])
             );
         }
