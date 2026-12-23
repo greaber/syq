@@ -809,6 +809,8 @@ enum Limit {
     Rate(f64, f64),
     /// All while there were more in the last second, refused ones included.
     Counted(f64),
+    /// More than so many within so many seconds.
+    Quota(usize, u64),
     /// At once, and then others from a time in seconds.
     AtOnceUntil(usize, f64, usize),
     /// One in so many, whatever the client does.
@@ -883,6 +885,15 @@ impl Limiter {
                     self.recent.pop_front();
                 }
                 self.recent.len() as f64 <= most
+            }
+            Limit::Quota(most, seconds) => {
+                let period = Duration::from_secs(seconds);
+                self.recent.retain(|at| *at + period > now);
+                let accepts = self.recent.len() < most;
+                if accepts {
+                    self.recent.push_back(now);
+                }
+                accepts
             }
             Limit::AtOnceUntil(most, seconds, then) => {
                 let before = (now - self.start).as_secs_f64() < seconds;
@@ -983,8 +994,14 @@ async fn copy_from(
                 }
                 answer(&permit, 503);
                 if attempt < 10 {
-                    let most = f64::from(1 << attempt).min(20.0);
-                    permit.back_off(Duration::from_secs_f64(part * most)).await;
+                    // As the SDK waits, or as `retry::delay` says.
+                    let (first, least) = match service {
+                        Limit::Quota(..) => (2, 0.5),
+                        _ => (1, 0.0),
+                    };
+                    let most = f64::from(first << attempt).min(20.0);
+                    let delay = most * (least + (1.0 - least) * part);
+                    permit.back_off(Duration::from_secs_f64(delay)).await;
                 }
             }
             (10, false, start.elapsed().as_secs_f64())
@@ -1344,13 +1361,13 @@ async fn a_short_outage_costs_little_more_than_its_own_time() {
     const ALL: usize = usize::MAX;
     for (files, limit, took, (from, to, most), end) in [
         (4096, 4096, 0.34, (0.0, 0.7, ALL), 5.0),
+        (4096, 4096, 2.0, (0.0, 0.7, ALL), 10.0),
         (4096, 512, 0.34, (0.0, 3.0, ALL), 14.0),
         (12_000, 512, 0.34, (1.5, 4.5, ALL), 21.0),
         (12_000, 512, 0.34, (1.5, 11.5, ALL), 29.0),
         // It takes no more than that at once anyway.
         (12_000, 512, 0.34, (3.0, 6.0, 300), 35.0),
         (3000, 64, 0.34, (1.5, 4.5, ALL), 28.0),
-        (6000, 512, 2.0, (1.5, 4.5, ALL), 40.5),
     ] {
         let took = Duration::from_secs_f64(took);
         let service = Limit::DownBetween(from, to, most);
@@ -1374,6 +1391,18 @@ async fn a_low_rate_costs_no_file_its_retries() {
             copied.refused < 4 * files + 100,
             "{rate} {took:?} {copied:?}"
         );
+    }
+}
+
+/// A quota for each minute looks like an outage once it is used up. Requests
+/// that wait for its end have few retries left then. If others came first, they
+/// would run out of them in the next minute.
+#[tokio::test(start_paused = true)]
+async fn a_quota_for_each_minute_costs_no_file_its_retries() {
+    for (files, limit, quota) in [(3000, 256, 1000), (1500, 64, 300)] {
+        let took = Duration::from_millis(340);
+        let copied = copy_varied(files, limit, took, 1.0, Limit::Quota(quota, 60)).await;
+        assert_eq!(copied.failed, 0, "{quota} {copied:?}");
     }
 }
 
