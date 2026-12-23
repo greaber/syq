@@ -3073,9 +3073,9 @@ impl Engine {
                 let head = self.source_head(&selector.0, ask_checksums);
                 // An earlier copy found a directory of this name.
                 let path = prefix_for(&selector.0);
-                let named = selector.2 == SourceSelection::Named;
+                let maybe = selector.2 != SourceSelection::File;
                 let page = async {
-                    match named {
+                    match maybe {
                         true => self.expected_page(&path, locations).await,
                         false => None,
                     }

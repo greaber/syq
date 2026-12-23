@@ -29,7 +29,8 @@ struct State {
     most: AtomicUsize,
     /// List keys in the opposite of byte order.
     reversed: bool,
-    slow_listings: AtomicBool,
+    /// Milliseconds before an answer to a question.
+    slow: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
 }
@@ -105,8 +106,10 @@ fn answer(mut socket: TcpStream, state: &State) {
     let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
     state.most.fetch_max(active, Ordering::Relaxed);
     // Long enough for others to arrive.
-    if query.contains_key("list-type") && state.slow_listings.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(5));
+    if method != "PUT" {
+        thread::sleep(Duration::from_millis(
+            state.slow.load(Ordering::Relaxed) as u64
+        ));
     }
     respond(
         &mut socket,
@@ -269,7 +272,7 @@ impl Store {
             active: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
             reversed,
-            slow_listings: AtomicBool::new(false),
+            slow: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -626,7 +629,7 @@ fn an_impossible_worker_count_is_refused_before_pruning() {
 #[test]
 fn a_request_limit_holds_for_the_first_listing_too() {
     let store = uploaded(1000);
-    store.state.slow_listings.store(true, Ordering::Relaxed);
+    store.state.slow.store(5, Ordering::Relaxed);
     for option in ["--resource-limits", "--performance-tuning"] {
         store.state.most.store(0, Ordering::Relaxed);
         only_lists(&store.upload(&[option, "s3-requests=1"]));
@@ -780,8 +783,11 @@ fn a_directory_that_became_an_object_is_downloaded_as_one() {
     store.wait(10);
     let args = ["--from", "s3://bucket", "backup/tree", "--into", "copies"];
     assert_eq!(asked(&store.cp(&args), "GET"), 20);
+    store.state.slow.store(100, Ordering::Relaxed);
+    store.state.most.store(0, Ordering::Relaxed);
     let again = store.cp(&args);
     assert_eq!((asked(&again, "HEAD"), asked(&again, "LIST")), (1, 1));
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 2, "at once");
     let mut objects = store.state.objects.lock().unwrap();
     let mut object = objects["backup/tree/00001"].clone();
     objects.clear();
