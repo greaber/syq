@@ -91,7 +91,6 @@ async fn deletion_adapts_to_latency_without_losing_or_duplicating_outcomes() {
                 initial: 10,
                 maximum: 64,
                 automatic,
-                startup_doubling: true,
             },
         };
         let items: Vec<_> = (0..4000).collect();
@@ -141,7 +140,6 @@ async fn cancellation_drains_started_deletions_without_admitting_more() {
             initial: 8,
             maximum: 8,
             automatic: false,
-            startup_doubling: true,
         },
     };
     let checked = AtomicUsize::new(0);
@@ -183,7 +181,6 @@ async fn deletion_backoff_recovers_from_request_contention() {
                 initial: 32,
                 maximum: 128,
                 automatic,
-                startup_doubling: true,
             },
         };
         let started = tokio::time::Instant::now();
@@ -566,7 +563,6 @@ async fn refused_batches_are_deleted_one_by_one_as_many_at_a_time_as_the_limit_a
                 initial: 2,
                 maximum: if automatic { 64 } else { 2 },
                 automatic,
-                startup_doubling: true,
             },
         };
         let mut finished = vec![0; items.len()];
@@ -679,5 +675,82 @@ async fn a_refused_retry_keeps_what_is_known_of_each_key() {
         ];
         assert_eq!(outcomes, expected);
         assert_eq!(calls.load(Relaxed), if cancelled { 2 } else { 4 });
+    }
+}
+
+/// Accepts so many deletions at once, and answers each after 30 ms.
+#[derive(Clone, Debug)]
+struct Busy {
+    accepts: usize,
+    accepted: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+impl HttpConnector for Busy {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        assert_eq!(request.method(), "DELETE");
+        let service = self.clone();
+        HttpConnectorFuture::new(async move {
+            let now = service.accepted.fetch_add(1, Relaxed) + 1;
+            let accepted = now <= service.accepts;
+            if accepted {
+                service.most.fetch_max(now, Relaxed);
+            } else {
+                service.accepted.fetch_sub(1, Relaxed);
+                service.refused.fetch_add(1, Relaxed);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            if accepted {
+                service.accepted.fetch_sub(1, Relaxed);
+            }
+            let status = if accepted { 204 } else { 503 };
+            let body = SdkBody::empty();
+            Ok(HttpResponse::new(status.try_into().unwrap(), body))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_deletions_soon_run_side_by_side_but_not_more_than_the_service_accepts() {
+    const DELETIONS: usize = 3000;
+    for accepts in [usize::MAX, 16] {
+        let service = Busy {
+            accepts,
+            accepted: Arc::default(),
+            refused: Arc::default(),
+            most: Arc::default(),
+        };
+        let client = crate::s3::client::throttling_tests::client(service.clone());
+        let args = ["rm", "--on=s3://bucket", "key"].map(std::ffi::OsString::from);
+        let args = crate::cli::Args::parse_args(&args).unwrap();
+        let deleter = Deleter {
+            client: &client,
+            bucket: "bucket",
+            individual: true,
+            retries: 10,
+            concurrency: crate::deletion::Concurrency::s3(&args),
+        };
+        let mut deleted = vec![0; DELETIONS];
+        let started = tokio::time::Instant::now();
+        let items: Vec<_> = (0..DELETIONS).collect();
+        let finished = |n: &usize, result: std::result::Result<u64, Failure>| {
+            assert!(result.is_ok(), "{result:?}");
+            deleted[*n] += 1;
+        };
+        deleter
+            .run(&items, identify, || Ok(()), finished)
+            .await
+            .unwrap();
+        assert!(deleted.iter().all(|times| *times == 1));
+        let rounds = started.elapsed().as_millis() as usize / 30;
+        let (most, refused) = (service.most.load(Relaxed), service.refused.load(Relaxed));
+        if accepts == usize::MAX {
+            // Twelve would do if they all began with 256 at once.
+            assert_eq!((most, refused), (256, 0));
+            assert!(rounds < 24, "{rounds}");
+        } else {
+            assert!(rounds < 2 * DELETIONS / accepts, "{rounds}");
+            assert!(refused < DELETIONS / 4, "{refused}");
+        }
     }
 }
