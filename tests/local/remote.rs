@@ -7436,12 +7436,23 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
     let directories: Vec<_> = (0..70).map(|i| format!("dir{i:02}")).collect();
     let both: Vec<_> = files.iter().chain(&directories).cloned().collect();
     let mut one_unusual = directories.clone();
-    one_unusual[30] = "dir\u{e9}".into();
+    one_unusual[30] = "dir\u{e9}.".into();
+    // Letters of any script are as good as others.
+    let letters = [
+        "\u{e9}t\u{e9}",
+        "\u{3b1}",
+        "\u{43c}\u{438}\u{440}",
+        "\u{65e5}\u{672c}",
+    ];
+    let foreign: Vec<_> = (0..70)
+        .map(|i| format!("dir {} {i}", letters[i % 4]))
+        .collect();
     for (names, creations) in [
         (&files, ""),
         (&directories, "70\n"),
         (&both, "70\n"),
         (&one_unusual, "30\n1\n39\n"),
+        (&foreign, "70\n"),
     ] {
         let t = Tmp::new();
         for name in names {
@@ -7948,6 +7959,7 @@ fn named_uploads_fill_a_directory_under_both_of_its_names() {
     for (first, second) in [
         ("Photo", "photo"),
         ("\u{e9}", "e\u{301}"),
+        ("stra\u{df}e", "STRASSE"),
         ("name", "name."),
         ("Directory", "DIRECT~1"),
     ] {
@@ -8262,8 +8274,8 @@ fn directories_with_unusual_names_share_requests_once_they_exist() {
     write(&t.path("dst/extra"), b"keep");
     let names = [
         "a",
-        "\u{e9}",
-        "\u{65e5}\u{672c}",
+        "\u{e9}.",
+        "\u{65e5}\u{ff1a}\u{672c}",
         "a:b",
         "x~1",
         "a\\b",
@@ -8414,7 +8426,7 @@ fn named_directories_with_long_symlinks_share_smaller_lookups() {
 fn directories_handled_one_by_one_share_a_lookup_until_a_change() {
     for existing in [false, true] {
         let t = Tmp::new();
-        let names: Vec<_> = (0..12).map(|i| format!("M\u{fc}ller {i:02}")).collect();
+        let names: Vec<_> = (0..12).map(|i| format!("M\u{fc}ller: {i:02}")).collect();
         for name in &names {
             for side in ["src", "dst"] {
                 let file = t.path(&format!("{side}/{name}/file"));

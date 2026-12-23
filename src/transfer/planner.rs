@@ -642,13 +642,21 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         if source.dirs.is_empty() && leaf.is_none() {
             continue;
         }
-        let name = spelling(&source.name);
-        let clear = name.is_some();
-        let mut apart = name.map_or(numbers, |name| names.insert(name));
         let dirs = source.dir_stats.as_deref().unwrap_or_default();
         let leaves = source.other_stats.as_deref().unwrap_or_default();
         let itself = leaf.map_or(dirs, |_| leaves).first();
         let itself = itself.and_then(Option::as_ref);
+        // Files are only created once all of this is done.
+        let new_file = itself.is_none() && leaf.is_some_and(|leaf| leaf.e.kind == Kind::File);
+        let name = spelling(&source.name);
+        let clear = name.is_some();
+        let mut apart = name.map_or(numbers, |name| {
+            let name = (itself.filter(|_| numbers).map(identity), name);
+            match new_file {
+                true => !names.contains(&name),
+                false => names.insert(name),
+            }
+        });
         let is_directory = |entry: &&Entry| entry.kind == Kind::Dir;
         // One can also be where the source has something else.
         let all = dirs.iter().chain(leaves).flatten();
@@ -666,8 +674,7 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         if !apart {
             return index.max(1);
         }
-        // Files are only created once all of this is done.
-        if itself.is_none() && leaf.is_none_or(|leaf| leaf.e.kind != Kind::File) {
+        if itself.is_none() && !new_file {
             creates = true;
             creates_unclear |= !clear;
         }
@@ -8802,22 +8809,39 @@ mod joined_source_tests {
         }
         // One new directory with any name next to others that are there, and
         // new files with any names, which are created later.
-        let one = [("a", Dir), ("é", Dir), ("b", Dir)];
+        let one = [("a", Dir), ("b.", Dir), ("b", Dir)];
         let (a, b) = ([directory(1), None], [directory(2), None]);
         assert_eq!(joined(&one, &[&a, &GONE, &b], true), 3);
-        let files = ["é", "è", "a", "日"].map(|name| (name, File));
-        assert_eq!(
-            joined(&files, &[&[None], &[None], &[None], &[None]], true),
-            4
-        );
+        for files in [["é", "è", "a", "日"], ["a.", "a", "A", "~"]] {
+            let files = files.map(|name| (name, File));
+            assert_eq!(
+                joined(&files, &[&[None], &[None], &[None], &[None]], true),
+                4
+            );
+        }
+        // Names that only differ in case or accents, of different entries.
+        let alike = [("Photo", Dir), ("photo", Dir), ("PHOTO", Dir)];
+        let found: [&[Found]; 3] = [&[directory(1), None], &GONE, &[directory(2), None]];
+        assert_eq!(joined(&alike, &found, true), 3);
+        assert_eq!(joined(&alike, &found, false), 1);
+        // New ones with letters of any script.
+        for kind in [Dir, Symlink] {
+            let new = ["é", "a", "Müller", "日", "本", "İ"].map(|name| (name, kind));
+            for numbers in [false, true] {
+                assert_eq!(joined(&new, &[], numbers), 6);
+            }
+        }
     }
 
     #[test]
     fn sources_that_may_share_something_do_not_go_together() {
-        // Names that only differ in case, whatever is found.
-        for (kind, other) in [(Dir, Dir), (File, File), (File, Symlink), (Dir, File)] {
-            let names = [("x", Dir), ("Photo", kind), ("photo", other), ("y", Dir)];
-            assert_eq!(joined(&names, &[], true), 2);
+        // Something new and a name for it that only differs in case, or in what
+        // else a file system can overlook.
+        for (kind, other) in [(Dir, Dir), (Symlink, Symlink), (Symlink, File), (Dir, File)] {
+            for alike in [["Photo", "photo"], ["é", "e\u{301}"], ["Straße", "STRASSE"]] {
+                let names = [("x", Dir), (alike[0], kind), (alike[1], other), ("y", Dir)];
+                assert_eq!(joined(&names, &[], true), 2, "{alike:?}");
+            }
         }
         // One directory in two places, the sources themselves or in them, or
         // the destination itself.
@@ -8852,21 +8876,21 @@ mod joined_source_tests {
         // One entry by two names, or one file with several.
         for links in [1, 3] {
             let found: [&[Found]; 2] = [&[link(1, links)], &[link(1, links)]];
-            for names in [["é", "e\u{301}"], ["a", "é"], ["é", "a"]] {
+            for names in [["é", "e\u{301}"], ["a", "b."], ["b.", "a"]] {
                 let names = [(names[0], Symlink), (names[1], File)];
                 assert_eq!(joined(&names, &found, true), 1, "{names:?}");
             }
         }
         // Unclear names where numbers do not tell what they lead to.
         let found: [&[Found]; 2] = [&[link(1, 1)], &[link(2, 1)]];
-        assert_eq!(joined(&[("a", File), ("é", File)], &found, false), 1);
-        assert_eq!(joined(&[("é", File), ("a", File)], &found, false), 1);
+        assert_eq!(joined(&[("a", File), ("b.", File)], &found, false), 1);
+        assert_eq!(joined(&[("b.", File), ("a", File)], &found, false), 1);
         // Something new that may have the name of something else that is new,
         // which can be a file too.
         for names in [
-            ["é", "a"],
-            ["a", "é"],
-            ["日", "本"],
+            ["é", "É"],
+            ["a", "é:"],
+            ["日．", "本"],
             ["a.", "a"],
             ["LONGNA~1", "b"],
             ["a ", "b"],
