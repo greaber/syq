@@ -20,7 +20,7 @@ const MANY: usize = 8;
 /// A speed below this share of an earlier one shows that things have changed.
 const FALLEN: f64 = 0.85;
 /// How long to wait at most for surplus connections to end.
-pub(super) const LEAVING: Duration = Duration::from_secs(5);
+pub(super) const LEAVING: Duration = Duration::from_secs(3);
 /// The share of their fair speed that further connections have to add. When
 /// something else holds the download back, they add nothing.
 const PAYING: f64 = 0.25;
