@@ -1275,7 +1275,6 @@ impl Engine {
                 if let Some(mut hasher) = hasher.take() {
                     let held = unhashed.remove(&hashed).unwrap();
                     let pieces = complete(&held.contents).await?;
-                    hashed += 1;
                     hashing = Some(tokio::task::spawn_blocking(move || {
                         pieces.iter().for_each(|piece| hasher.update(piece));
                         drop((pieces, held));
@@ -1324,6 +1323,7 @@ impl Engine {
                 done = async { hashing.as_mut().unwrap().await }, if hashing.is_some() => {
                     hashing = None;
                     hasher = Some(done.map_err(anyhow::Error::from)?);
+                    hashed += 1;
                 }
             }
         }
