@@ -1549,10 +1549,14 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
     };
     for (index, component) in plan.missing.iter().enumerate() {
         let name = CString::new(component.clone())?;
+        let mut new = false;
         match crate::sys::retry_zero(|| unsafe {
             libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o777)
         }) {
-            Ok(()) => created.push((directory.try_clone()?, name.clone())),
+            Ok(()) => {
+                new = true;
+                created.push((directory.try_clone()?, name.clone()));
+            }
             // Another process made the directory --into-new requires to be
             // new: the copy refuses it.
             Err(error)
@@ -1569,13 +1573,18 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
                 return Err(error).context("create the destination directory");
             }
         }
-        directory = crate::sys::open_at(
+        let child = crate::sys::open_at(
             directory.as_raw_fd(),
             &name,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0,
         )
         .context("open the destination directory")?;
+        if new {
+            crate::rooted::check_created_directory(&directory, &child)
+                .context("create the destination directory")?;
+        }
+        directory = child;
     }
     let deferred = !plan.copied.is_empty();
     if deferred {

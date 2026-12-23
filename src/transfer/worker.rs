@@ -350,6 +350,59 @@ impl Worker {
         self.src.is_dead() || self.dst.is_dead()
     }
 
+    fn replaceable(&self) -> impl Iterator<Item = &crate::conn::Replaceable> {
+        // It cannot replace a connection that it borrowed.
+        let own = self.lent.is_none().then_some([&self.src, &self.dst]);
+        own.into_iter()
+            .flatten()
+            .filter_map(|conn| conn.replaceable())
+    }
+
+    /// Whether the worker, which could replace its connections now, should,
+    /// because another kind is faster.
+    pub(super) fn should_reconnect(&self) -> bool {
+        // One that the tuner parks tries nothing.
+        self.is_outdated()
+            || self.gate.allowed(self.id)
+                && self.replaceable().any(|conn| conn.should_be_replaced())
+    }
+
+    /// Whether the worker leaves work that it has not begun to others: the
+    /// tuner parked it, or it should reconnect.
+    pub(super) fn retires(&self) -> bool {
+        !self.gate.allowed(self.id) || self.should_reconnect()
+    }
+
+    /// Mark `h` finished. Returns what publishing its file takes, if that is
+    /// what the worker is to do next.
+    fn completes_file(&self, h: &RangeHandle) -> Option<crate::sched::PublicationGuard> {
+        if self.src.is_dead() {
+            // It has closed its source, which publishing takes. Nothing of the
+            // range is left to copy, so if the others have finished meanwhile,
+            // this only leaves the publication to one of them.
+            let end = h.lock().unwrap().end;
+            self.sched.retry_range(h, end);
+            return None;
+        }
+        self.sched.range_done_for_publish(h)
+    }
+
+    /// How large a block to send at most, and how much to have on its way. A
+    /// connection that is on trial may turn out to be slow, and should be able
+    /// to finish what it has begun in about the time it has had so far.
+    fn trial_limits(&self) -> (u64, u64) {
+        let trying = self.dst.replaceable();
+        let carried = trying.and_then(|conn| conn.carried_on_trial());
+        carried.map_or((u64::MAX, u64::MAX), |carried| {
+            (256 << 10, carried.max(512 << 10))
+        })
+    }
+
+    /// Whether the worker is leaving its connections for that reason.
+    pub(super) fn is_outdated(&self) -> bool {
+        self.replaceable().any(|conn| conn.is_outdated())
+    }
+
     pub(super) fn collect_transport_stats(&mut self) -> Vec<TcpPairStats> {
         let mut stats = Vec::new();
         if let Some(value) = self.src.transport_stats() {
@@ -365,6 +418,10 @@ impl Worker {
         let mut first_item = true;
         let upload_only = self.lent.and_then(|_| self.sched.upload_with_companions());
         loop {
+            if self.is_outdated() {
+                // Every reply must be read before the connections close.
+                return self.settle_between_items(true);
+            }
             if !self.gate.allowed(self.id) {
                 // A parked worker keeps no publication waiting, nor a range
                 // read buffer.
@@ -394,8 +451,7 @@ impl Worker {
                         let Some(item) = self.take_own_login_before(item)? else {
                             return Ok(());
                         };
-                        self.process_item(item)?;
-                        self.settle_between_items(false)?;
+                        self.work_on(item)?;
                     }
                 }
                 continue;
@@ -426,9 +482,18 @@ impl Worker {
             let Some(item) = self.take_own_login_before(item)? else {
                 return Ok(());
             };
-            self.process_item(item)?;
-            self.settle_between_items(false)?;
+            self.work_on(item)?;
         }
+    }
+
+    fn work_on(&mut self, item: Item) -> Result<()> {
+        // Publishing alone carries next to nothing.
+        let works = !matches!(item, Item::Finish { .. });
+        self.replaceable().for_each(|conn| conn.works(works));
+        self.process_item(item)?;
+        self.settle_between_items(false)?;
+        self.replaceable().for_each(|conn| conn.works(false));
+        Ok(())
     }
 
     /// Whether the worker's own login has finished: the worker moves to it,
@@ -442,15 +507,21 @@ impl Worker {
     }
 
     /// Whether the worker hands back the rest of the range it is copying:
-    /// the tuner parked it, or its own login has finished.
+    /// the tuner parked it, its own login has finished, or it should
+    /// reconnect.
     pub(super) fn hands_back_ranges(&self) -> bool {
-        !self.gate.allowed(self.id) || self.own_login_ready()
+        self.retires() || self.own_login_ready()
     }
 
     /// Move to the worker's own login, if it is ready, before it works on
-    /// `item`. If that fails, or the worker leaves the shared login instead
+    /// `item`. If that fails, or the worker leaves its connections instead
     /// (`None`), `item` goes back to the queue unstarted.
     pub(super) fn take_own_login_before(&mut self, item: Item) -> Result<Option<Item>> {
+        if self.should_reconnect() {
+            self.sched.return_unstarted(item);
+            // Every reply must be read before the connections close.
+            return self.settle_between_items(true).map(|()| None);
+        }
         // A signed grant counts every worker connection, so a login made
         // alongside the shared session needs room under it, or the receiver
         // refuses it. Without room the worker ends its shared session first,
@@ -778,7 +849,7 @@ impl Worker {
                     self.sched.range_done(&h);
                     return Ok(());
                 }
-                if let Some(guard) = self.sched.range_done_for_publish(&h) {
+                if let Some(guard) = self.completes_file(&h) {
                     self.publish_with(idx, None, guard)?;
                 }
             }
@@ -849,12 +920,13 @@ impl Worker {
             }
         }
         for (position, &i) in slow.iter().enumerate() {
-            if self.opts.same_host {
+            let reconnects = self.should_reconnect();
+            if self.opts.same_host || reconnects {
                 // A previous neighbour can still have a Finalize
                 // in flight. Settle it before preparing another
                 // neighbour, which can truncate a file in place.
                 let settled = self.settle_publications(true);
-                if settled.is_err() || self.sched.is_aborted() || !self.gate.allowed(self.id) {
+                if settled.is_err() || self.sched.is_aborted() || self.retires() {
                     for &pending in &slow[position..] {
                         self.sched.return_unstarted(Item::File(pending));
                     }
@@ -1290,7 +1362,7 @@ impl Worker {
                     }
                     // Consuming a queued reply can coincide with cancellation
                     // or retirement. Check admission after processing that reply.
-                    if !self.gate.allowed(self.id) || self.sched.is_aborted() {
+                    if self.retires() || self.sched.is_aborted() {
                         break;
                     }
                     let Some(group) = next_group(self.claim_limit()) else {
@@ -2457,7 +2529,7 @@ impl Worker {
                     self.sched.range_done(&h);
                     return Ok(());
                 }
-                if let Some(guard) = self.sched.range_done_for_publish(&h) {
+                if let Some(guard) = self.completes_file(&h) {
                     self.publish_with(idx, None, guard)?;
                 }
             }
@@ -3787,6 +3859,7 @@ impl Worker {
                     } else {
                         block
                     };
+                    let request = request.min(self.trial_limits().0);
                     if adaptive
                         && ((slow && request < block) || flight.split_block.is_some())
                         && flight.split_block != Some(request)
@@ -3846,11 +3919,11 @@ impl Worker {
                 }
                 self.send_range_write(write)?;
                 pending_writes.push_back((slot, expected_len, started));
-                while pending_writes.len() >= write_window
-                    || upload.as_ref().is_some_and(|upload| {
-                        pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>() >= upload.window()
-                    })
-                {
+                while pending_writes.len() >= write_window || {
+                    let most = upload.as_ref().map_or(u64::MAX, |upload| upload.window());
+                    let pending = pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>();
+                    pending >= most.min(self.trial_limits().1)
+                } {
                     let write = pending_writes.pop_front().expect("pending write");
                     slow |= self.receive_range_write(
                         job,
@@ -3958,6 +4031,10 @@ impl Worker {
             .opts
             .tuning
             .streaming_request_size(self.opts.block, self.bwlimit.as_deref());
+        // The worker can only change to another connection between two blocks.
+        // Over a slow one, a large block would take long.
+        let smaller = self.src.replaceable().is_some() && !self.opts.tuning.sets_request_size();
+        let block = block.min(if smaller { 512 << 10 } else { u64::MAX });
         // Do not advance the scheduler's claimed position when opening the
         // stream. Other workers may still steal the unread suffix. At a split
         // we notify the source at the next consumer block boundary, then
@@ -3986,8 +4063,8 @@ impl Worker {
         }
         let mut sent = 0;
         let mut read_failed = false;
+        let mut expected = start;
         let result = (|| -> Result<()> {
-            let mut expected = start;
             let mut announced_end = end;
             loop {
                 if self.hands_back_ranges() || self.sched.is_failed(idx) || self.sched.is_aborted()
@@ -4119,6 +4196,25 @@ impl Worker {
             // source that violated the protocol. Dropping the connections
             // cancels the collector; the caller aborts rather than reconnects.
             return result;
+        }
+        // Even if the source knows by now that it should send less.
+        let more_may_come = result.is_ok() && expected < end;
+        let leaves_source = more_may_come && self.should_reconnect() && {
+            let source = self.src.replaceable();
+            source.is_some_and(|source| source.is_outdated())
+        };
+        if leaves_source {
+            let fence = self.dst.fence_streaming_writes();
+            let written = self.dst.finish_streaming_writes(sent, fence);
+            if written.is_ok() {
+                // The source has sent more, which another worker reads over a
+                // faster connection. Do not wait for it over this one.
+                self.src.end_early();
+                return Ok(());
+            }
+            let discarded = self.src.stop_read_stream()?;
+            self.benchmark.stream_discarded_bytes += discarded;
+            return written;
         }
         // Always restore both protocol boundaries, even after a local write
         // error. No following file can consume this one's data or late errors.
