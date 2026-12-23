@@ -3232,12 +3232,12 @@ fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
         let more = raised.map_or(most == started, |count| started < count && count <= most);
         // A start with at least twice as many is a trial.
         let trial = raised.is_some_and(|count| count >= 2 * started);
-        let judged = judged
-            .as_deref()
-            .is_some_and(|reason| !trial || matches!(reason, "probe_accepted" | "probe_rejected"));
+        let reasons = ["probe_accepted", "probe_rejected"];
+        let expected =
+            (judged.as_deref()).is_some_and(|reason| !trial || reasons.contains(&reason));
         assert!(
-            more && judged,
-            "{sources:?} into {destination} from {started} of {limit} to {raised:?}: {judged}"
+            more && expected,
+            "{sources:?} into {destination} from {started} of {limit} to {raised:?}: {judged:?}"
         );
         assert!(controls.is_empty() || limit <= 8, "{limit}");
     }

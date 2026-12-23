@@ -1427,7 +1427,7 @@ impl Policy {
             // high-water scores can describe conditions that no longer
             // apply, even when revisiting them refreshes their age.
             // The last step up to the maximum can be too small to show a gain.
-            Direction::Up if self.first_files && self.n < STARTUP_STEP * from => {
+            Direction::Up if self.first_files && self.n < from + from / 2 => {
                 score >= base * first_files::LOSS
             }
             Direction::Up if self.first_files => score >= base * first_files::GAIN,
