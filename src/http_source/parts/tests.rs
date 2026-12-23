@@ -296,6 +296,65 @@ fn bytes_can_reach_into_what_is_free_behind_a_part() {
     }
 }
 
+/// It asked for the part that the first connection was at, and gets no bytes
+/// of the next one.
+#[test]
+fn a_second_reader_stays_behind_when_the_first_connection_goes_on() {
+    let (mut plan, now) = plan(8 * MIB, 4);
+    assert!(plan.go_on(0, now));
+    let (other, _) = plan.take(new(), now).unwrap();
+    plan.arrived(FIRST, 0..6 * MIB, true, now);
+    let later = now + STALLED;
+    // The larger one of the two that are silent.
+    plan.arrived(other, 7 * MIB..7 * MIB + 1, false, later);
+    let (joined, range) = plan.join(new(), later).unwrap();
+    assert_eq!(range, 6 * MIB..7 * MIB);
+    plan.leave(other);
+    let (wanted, more) = plan.arrived(FIRST, 6 * MIB..7 * MIB + 1, true, later);
+    assert_eq!((wanted[0].clone(), more), (6 * MIB..7 * MIB, false));
+    let mut plan = Plan {
+        free: BTreeMap::from([(7 * MIB, 8 * MIB)]),
+        ..plan
+    };
+    assert!(plan.go_on(7 * MIB, later));
+    assert_ne!(plan.first, joined);
+    assert_eq!(plan.parts[&plan.first].readers, 1);
+    let (wanted, more) = plan.arrived(joined, 6 * MIB..7 * MIB, false, later);
+    assert!(wanted.is_empty() && !more);
+    // When it breaks, nobody holds back what it had.
+    plan.leave(FIRST);
+    assert_eq!(plan.free, BTreeMap::from([(7 * MIB, 8 * MIB)]));
+}
+
+#[test]
+fn a_busy_server_is_given_time() {
+    let (mut plan, now) = plan(MIB, 1);
+    let second = Duration::from_secs(1);
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    let mut time = now;
+    for number in 0..7 {
+        plan.running = 1;
+        plan.failed(Refusal::Busy(status, second * 3).into(), false, time);
+        assert!(!plan.given_up(time), "attempt {number}");
+        assert!(!plan.wanted(time + second * 2));
+        time += second * 4;
+        assert!(plan.wanted(time));
+    }
+    assert!(plan.given_up(time));
+    // One that asks for more time gets it, within limits.
+    for (asked, given) in [(30, 80), (3600, 140)] {
+        plan.patient = None;
+        plan.running = 1;
+        plan.failed(Refusal::Busy(status, second * asked).into(), false, now);
+        assert!(!plan.given_up(now + second * (given - 1)));
+        assert!(plan.given_up(now + second * given));
+        assert!(plan.wanted(now + LONGEST));
+    }
+    // One that is not busy is given up after a few attempts.
+    plan.patient = None;
+    assert!(plan.given_up(now));
+}
+
 #[test]
 fn another_version_ends_the_sharing_for_good() {
     let (mut plan, now) = plan(MIB, 8);
@@ -310,14 +369,18 @@ fn another_version_ends_the_sharing_for_good() {
 }
 
 /// What the first connection has read past, others have. It only goes on to
-/// what is free behind that when nobody else can.
+/// what is free behind that when the server may refuse to send it again.
 #[test]
-fn the_first_connection_reads_across_a_gap_only_alone() {
+fn the_first_connection_reads_across_a_gap_after_a_refusal() {
     let (mut plan, now) = plan(8 * MIB, 2);
     plan.free = BTreeMap::from([(4 * MIB, 8 * MIB)]);
     plan.ranged = true;
     assert!(!plan.go_on(MIB, now));
-    plan.most = 1;
+    plan.running = 2;
+    plan.failed(refused(), false, now);
+    // That does not change when more connections may be tried again.
+    plan.recover(now + HOLD);
+    assert_eq!(plan.most, 2);
     assert!(plan.go_on(MIB, now));
     assert_eq!(plan.arrived(FIRST, MIB..2 * MIB, true, now), (vec![], true));
     let (wanted, more) = plan.arrived(FIRST, 7 * MIB / 2..9 * MIB / 2, true, now);
@@ -325,7 +388,7 @@ fn the_first_connection_reads_across_a_gap_only_alone() {
 }
 
 fn refused() -> Error {
-    Refusal::Status(StatusCode::SERVICE_UNAVAILABLE).into()
+    Refusal::Status(StatusCode::FORBIDDEN).into()
 }
 
 #[test]
@@ -469,6 +532,12 @@ fn a_part_has_to_be_what_was_asked_for() {
     assert_eq!(
         accept(HERE, 200, &[tag]),
         Err(Refusal::Status(StatusCode::OK))
+    );
+    let busy = accept(HERE, 429, &[("retry-after", "7")]);
+    let wait = Duration::from_secs(7);
+    assert_eq!(
+        busy,
+        Err(Refusal::Busy(StatusCode::TOO_MANY_REQUESTS, wait))
     );
     // The version of an error page says nothing.
     let status = Refusal::Status(StatusCode::FORBIDDEN);

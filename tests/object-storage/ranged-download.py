@@ -87,7 +87,7 @@ class Source(BaseHTTPRequestHandler):
             return self.send(200, headers, CONTENT[::-1])
         if asked is None or name == 'ignores':
             # The first response breaks. A later one does so only where ranges work.
-            breaks = name == 'broken' or (name in ('replaced', 'turned', 'dropped') and number == 1)
+            breaks = name == 'broken' or (name in ('replaced', 'turned', 'dropped', 'busy') and number == 1)
             length = 5 * MIB if breaks and asked is None else None
             return self.send(200, headers, CONTENT, length)
         condition = self.headers['If-Range']
@@ -102,7 +102,13 @@ class Source(BaseHTTPRequestHandler):
                 # It was quick at first.
                 time.sleep(3)
         if name == 'turned' and asked and number > 2:
-            return self.send(429)
+            return self.send(403)
+        if name == 'busy' and number > 6:
+            # So many requests are allowed, and then none for a while.
+            with self.server.lock:
+                until = self.server.began.setdefault(name, time.monotonic() + 6)
+            if time.monotonic() < until:
+                return self.send(429, {'Retry-After': '1'})
         if name == 'dropped' and asked and number > 2:
             self.close_connection = True
             return None
@@ -134,8 +140,10 @@ class Source(BaseHTTPRequestHandler):
         self.end_headers()
         name = self.name()
         pace = PACE / 8 if name == 'delayed' else PACE
-        if length is not None:
+        if length is not None or name == 'hangup':
+            # Without saying so.
             self.close_connection = True
+        if length is not None:
             data = data[:length if length >= 0 else MIB // 8]
         if self.headers['Range'] is None and len(data) > MIB:
             self.wfile.write(data[:MIB])
@@ -181,7 +189,7 @@ def download(binary, directory, server, name, error=None):
 
 def check(binary, directory, server):
     names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong',
-             'mixed', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled', 'weak', 'unversioned',
+             'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled', 'weak', 'unversioned',
              'fresh', 'unannounced']
     with ThreadPoolExecutor(len(names) + 2) as pool:
         conflicting = pool.submit(download, binary, directory, server, 'conflicting', 'length differs')
@@ -212,6 +220,8 @@ def check(binary, directory, server):
     # The server sent part of a range and then nothing but whole files.
     for name in ('turned', 'dropped'):
         assert len(results[name][0]) == 2, (name, results[name])
+    # A busy server is asked again later, and not for the whole file.
+    assert len(results['busy'][0]) == 1, results['busy']
     # Others took over long before the connection would have timed out.
     assert results['stalled'][2] < 30, results['stalled'][2]
     # Nothing would show that the ranges belong to the same version.

@@ -244,7 +244,7 @@ fn begin_anew(
     complete(response.status())?;
     let headers = response.headers();
     ensure!(
-        last_modified(headers) == time && content_length(headers)? == Some(size),
+        last_modified(headers) == time && content_length(headers)?.is_none_or(|new| new == size),
         "HTTP source changed during the download; retry the copy"
     );
     stage.set_len(0)?;

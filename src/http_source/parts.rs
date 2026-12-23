@@ -45,8 +45,9 @@ use url::Url;
 
 mod tuner;
 
-/// The part that the response with the whole file is at.
-const FIRST: usize = 0;
+/// Stands for the part that the first response, which holds the whole file,
+/// is at. That is `Plan::first`.
+const FIRST: usize = usize::MAX;
 /// Connections to one server at most.
 pub(super) const MOST: usize = 32;
 /// What a new connection asks for, before its speed is known.
@@ -55,6 +56,10 @@ const LEAST: u64 = 1 << 20;
 const CHUNK: usize = 256 * 1024;
 /// Attempts in a row without a byte arriving before the download fails.
 const ATTEMPTS: u32 = 5;
+/// How long to go on trying at least when the server is busy, and the longest
+/// time to wait that it can ask for. After that the download begins anew.
+const PATIENCE: Duration = Duration::from_secs(20);
+const LONGEST: Duration = Duration::from_secs(60);
 /// How often to look for a signal.
 const POLL: Duration = Duration::from_millis(100);
 /// How long to stay with a number of connections after more did not work.
@@ -132,10 +137,14 @@ impl Source {
             // An error page has a version of its own.
             let (name, version) = &self.version;
             let other = headers.get(name).is_some_and(|sent| sent != version);
-            let changed = status == StatusCode::OK && other;
-            return Err(match changed {
-                true => Refusal::Changed,
-                false => Refusal::Status(status),
+            return Err(match status {
+                StatusCode::OK if other => Refusal::Changed,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                    let seconds = headers.get(header::RETRY_AFTER);
+                    let seconds = seconds.and_then(|value| value.to_str().ok()?.parse().ok());
+                    Refusal::Busy(status, Duration::from_secs(seconds.unwrap_or(0)))
+                }
+                _ => Refusal::Status(status),
             });
         }
         let content = headers
@@ -187,6 +196,8 @@ enum Refusal {
     /// It is of another version than the one that the download began with.
     Changed,
     Status(StatusCode),
+    /// The server wants to be left alone for as long as this.
+    Busy(StatusCode, Duration),
     /// It holds a part of the file as described here.
     Unfit(&'static str),
 }
@@ -195,7 +206,9 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Changed => f.write_str("HTTP source changed during the download; retry the copy"),
-            Self::Status(status) => write!(f, "HTTP source returned {status} for more of the file"),
+            Self::Status(status) | Self::Busy(status, _) => {
+                write!(f, "HTTP source returned {status} for more of the file")
+            }
             Self::Unfit(how) => write!(f, "HTTP source returned a part of the file {how}"),
         }
     }
@@ -278,16 +291,19 @@ struct Experience {
 struct Plan {
     /// What nobody has taken, by start.
     free: BTreeMap<u64, u64>,
-    /// What is being read. `FIRST` is what the response with the whole file
-    /// is at.
+    /// What is being read.
     parts: BTreeMap<usize, Part>,
+    /// The part that the first response is or was at.
+    first: usize,
     /// The parts there have been.
     taken: usize,
     /// Bytes written.
     done: u64,
     /// Whether the server has sent any range that it was asked for.
     ranged: bool,
-    /// Whether it has sent something of another version.
+    /// Whether a request has failed without bringing anything.
+    refused: bool,
+    /// Whether the server has sent something of another version.
     mixed: bool,
     /// Connections, whether they have a part or look for one.
     running: usize,
@@ -300,6 +316,8 @@ struct Plan {
     /// written, and why the last one failed.
     failures: u32,
     error: Option<Error>,
+    /// Do not give up before this, since the server was busy.
+    patient: Option<Instant>,
     /// The file could not be written, which no other connection could do either.
     fatal: Option<Error>,
     /// No connection is opened before this.
@@ -315,9 +333,11 @@ impl Plan {
         Self {
             free: BTreeMap::from([(0, size)]),
             parts: BTreeMap::new(),
-            taken: FIRST + 1,
+            first: 0,
+            taken: 0,
             done: 0,
             ranged: false,
+            refused: false,
             mixed: false,
             running: 0,
             limit,
@@ -325,6 +345,7 @@ impl Plan {
             lowered: now,
             failures: 0,
             error: None,
+            patient: None,
             fatal: None,
             resume: None,
             setup,
@@ -334,37 +355,62 @@ impl Plan {
 
     /// Give the response with the whole file, which has been read as far as
     /// `at`, what is free from there on. Beyond a gap it would have to read
-    /// what others have, which only pays when the server lets nobody else
-    /// read.
+    /// what others have, which only pays when the server may refuse to send
+    /// what is behind that again.
     fn go_on(&mut self, at: u64, now: Instant) -> bool {
         if !self.ranged {
             // The server may still refuse everything that was asked of it, and
             // then only this response holds the rest.
             let taken = (self.parts.iter_mut())
-                .filter(|(id, _)| **id != FIRST)
+                .filter(|(id, _)| **id != self.first)
                 .map(|(_, part)| (part.next, std::mem::replace(&mut part.end, part.next)))
                 .filter(|(start, end)| start < end);
             for (start, end) in taken.collect::<Vec<_>>() {
                 self.release(start, end);
             }
         }
-        let Some((&start, &end)) = self.free.range(at..).next() else {
+        let next = (self.free.iter()).find(|(_, end)| **end > at);
+        let Some((start, end)) = next.map(|(start, end)| (*start, *end)) else {
             return false;
         };
-        if start != at && self.most > 1 {
+        if start != at && !self.refused {
             return false;
         }
         self.free.remove(&start);
-        let part = (self.parts.entry(FIRST)).or_insert_with(|| Part::new(&(start..end), now));
-        (part.next, part.end) = (start, end);
+        if start < at {
+            self.free.insert(start, at);
+        }
+        let range = start.max(at)..end;
+        match self.parts.get_mut(&self.first) {
+            Some(part) if part.readers == 1 => (part.next, part.end) = (range.start, range.end),
+            // Another reader stays with the part that it asked for.
+            _ => {
+                self.leave(FIRST);
+                self.first = self.add(&range, now);
+            }
+        }
         true
+    }
+
+    fn add(&mut self, range: &Range<u64>, now: Instant) -> usize {
+        self.taken += 1;
+        self.parts.insert(self.taken, Part::new(range, now));
+        self.taken
+    }
+
+    fn id(&self, id: usize) -> usize {
+        if id == FIRST {
+            self.first
+        } else {
+            id
+        }
     }
 
     /// Give a connection a piece of what is free or of what the first one has
     /// ahead of it, or else something that another one is at. `None` when
     /// others will be done with all of it sooner.
     fn take(&mut self, known: Experience, now: Instant) -> Option<(usize, Range<u64>)> {
-        let ahead = self.parts.get(&FIRST).map_or(0, Part::left);
+        let ahead = self.parts.get(&self.first).map_or(0, Part::left);
         let free: u64 = self.free.iter().map(|(start, end)| end - start).sum();
         // One that waits for its first byte will be about as fast as this one.
         let ours = known.pace.unwrap_or(0.0);
@@ -387,7 +433,7 @@ impl Plan {
             }
             from..end
         } else if worth && piece >= LEAST / 4 && ahead > 2 * piece {
-            let first = self.parts.get_mut(&FIRST)?;
+            let first = self.parts.get_mut(&self.first)?;
             first.end -= piece;
             first.end..first.end + piece
         } else if let Some(joined) = self.join(known, now) {
@@ -395,10 +441,7 @@ impl Plan {
         } else {
             self.split(known, now)?
         };
-        let id = self.taken;
-        self.taken += 1;
-        self.parts.insert(id, Part::new(&range, now));
-        Some((id, range))
+        Some((self.add(&range, now), range))
     }
 
     /// How long a part that is well under way can be silent.
@@ -464,15 +507,17 @@ impl Plan {
             if !claimed.is_empty() {
                 wanted.push(claimed);
             }
-            let part = self.parts.get(&id).filter(|part| part.left() > 0);
-            // Of two that read a part, the one behind gives up.
+            let part = self.parts.get(&self.id(id)).filter(|part| part.left() > 0);
+            // Of two that read a part, the one behind gives up, unless it is
+            // the first and the server may refuse to send ranges.
             let behind = part.is_some_and(|part| part.readers > 1 && wanted.is_empty());
-            let more = part.is_some() && (whole || !behind);
+            let keep = whole && (self.refused || !self.ranged);
+            let more = part.is_some() && (keep || !behind);
             if self.ended || !(more || (whole && self.go_on(at, now))) {
                 return (wanted, false);
             }
             // The bytes can reach beyond the end of a part into the next one.
-            if self.parts[&id].next >= bytes.end {
+            if self.parts[&self.id(id)].next >= bytes.end {
                 return (wanted, true);
             }
         }
@@ -482,14 +527,15 @@ impl Plan {
     /// `at` for part `id`. Nothing is claimed twice.
     fn claim(&mut self, id: usize, at: u64, length: u64, whole: bool, now: Instant) -> Range<u64> {
         let none = at..at;
+        let id = self.id(id);
         let Some(part) = self.parts.get_mut(&id).filter(|_| !self.ended) else {
             return none;
         };
-        part.heard = now;
         let claimed = part.next.max(at)..part.end.min(at + length);
         if claimed.is_empty() || claimed.start != part.next {
             return none;
         }
+        part.heard = now;
         part.next = claimed.end;
         part.read += claimed.end - claimed.start;
         self.ranged |= !whole;
@@ -498,6 +544,7 @@ impl Plan {
 
     /// A connection no longer reads part `id`. What nobody reads is free.
     fn leave(&mut self, id: usize) {
+        let id = self.id(id);
         let Some(part) = self.parts.get_mut(&id) else {
             return;
         };
@@ -527,7 +574,13 @@ impl Plan {
     /// request brought anything.
     fn failed(&mut self, error: Error, delivered: bool, now: Instant) {
         self.running -= 1;
+        let mut wait = Duration::ZERO;
+        if let Some(Refusal::Busy(_, asked)) = error.downcast_ref() {
+            wait = (*asked).min(LONGEST);
+            self.patient.get_or_insert(now + PATIENCE + wait * 2);
+        }
         if !delivered {
+            self.refused = true;
             // The server may allow only so many connections. If it is several
             // machines that have different versions, only one connection is
             // sure to get all of the same.
@@ -540,9 +593,9 @@ impl Plan {
         if self.running == 0 {
             self.failures += 1;
             if self.failures > 1 {
-                let backoff = Duration::from_millis(250) * (1 << (self.failures - 2).min(4));
-                self.resume = Some(now + backoff);
+                wait = wait.max(Duration::from_millis(250) * (1 << (self.failures - 2).min(4)));
             }
+            self.resume = Some(now + wait);
         }
         self.error = Some(error);
     }
@@ -554,6 +607,12 @@ impl Plan {
             self.most = (self.most * 2).min(MOST);
             self.lowered = now;
         }
+    }
+
+    /// Whether no attempt is left.
+    fn given_up(&self, now: Instant) -> bool {
+        let patient = self.patient.is_some_and(|until| now < until);
+        self.running == 0 && self.failures >= ATTEMPTS && !patient
     }
 
     /// Whether a further connection would find something to do.
@@ -630,10 +689,10 @@ pub(super) fn download(
         if let Some(error) = plan.fatal.take() {
             return Err(error);
         }
-        if plan.failures >= ATTEMPTS && plan.running == 0 {
+        let now = Instant::now();
+        if plan.given_up(now) {
             return Ok(plan.error.take());
         }
-        let now = Instant::now();
         let before = plan.limit;
         let mut pause = POLL;
         plan.recover(now);
@@ -732,14 +791,20 @@ impl Download {
             known.pace = read.pace(began);
             self.leave(reading);
         }
+        let mut reused = false;
         while let Some((id, range)) = self.next(known) {
             *reading = Some(id);
-            *delivered = false;
             let asked = Instant::now();
-            let (body, end) = self.source.open(&range)?;
+            let opened = self.source.open(&range);
+            // The server may have closed an idle connection just before. That
+            // says nothing about how many it allows.
+            *delivered = reused && !opened.as_ref().is_err_and(|error| error.is::<Refusal>());
+            let (body, end) = opened?;
+            *delivered = false;
             let waited = asked.elapsed();
             let answer = range.start..end;
             let read = self.read(id, body, answer, false, &mut buffer, delivered)?;
+            reused = read.reusable;
             known = Experience {
                 pace: read.pace(asked).or(known.pace),
                 // One that was cut off has to be set up anew.
@@ -848,6 +913,7 @@ impl Download {
         plan.done += bytes.len() as u64;
         plan.failures = 0;
         plan.resume = None;
+        plan.patient = None;
         if plan.done == self.source.size {
             self.changed.notify_one();
         }
