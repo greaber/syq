@@ -431,8 +431,8 @@ mod platform {
         crate::access_changed(file);
         Ok(())
     }
-    pub(super) fn capture(file: &File, selection: Selection) -> Result<InodeMetadata> {
-        let before = file.metadata()?;
+    pub(super) fn capture(file: &File, mode: u32, selection: Selection) -> Result<InodeMetadata> {
+        let kind = mode & crate::sys::MODE_TYPE_MASK;
         let attribute_names = names(file)?;
         if selection.acls
             && attribute_names
@@ -441,14 +441,16 @@ mod platform {
         {
             bail!("POSIX ACL preservation cannot represent this filesystem's NFSv4 ACLs");
         }
-        let acls = if selection.acls && !before.file_type().is_symlink() {
+        let acls = if selection.acls && kind != crate::sys::MODE_SYMLINK {
             Some(PosixAcls {
                 access: if attribute_names.iter().any(|name| name == ACCESS) {
                     get(file, ACCESS)?
                 } else {
                     None
                 },
-                default: if before.is_dir() && attribute_names.iter().any(|name| name == DEFAULT) {
+                default: if kind == crate::sys::MODE_DIRECTORY
+                    && attribute_names.iter().any(|name| name == DEFAULT)
+                {
                     get(file, DEFAULT)?
                 } else {
                     None
@@ -480,11 +482,6 @@ mod platform {
             }
             metadata.xattrs = Some(ExtendedAttributes { privileged, values });
         }
-        let after = file.metadata()?;
-        anyhow::ensure!(
-            (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec()),
-            "inode metadata changed while reading it"
-        );
         Ok(metadata)
     }
     /// Whether `raw` has a version 2 POSIX ACL header followed by whole
@@ -853,8 +850,12 @@ mod platform {
     }
 }
 
+/// What `selection` selects of `file`, whose type and permissions are `mode`.
+/// The caller has to look at the file afterwards: only if its change time is
+/// still the one from before does all of this belong together.
 pub fn capture(
     file: &File,
+    mode: u32,
     selection: Selection,
     atime: Timestamp,
 ) -> Result<Option<Box<InodeMetadata>>> {
@@ -866,23 +867,17 @@ pub fn capture(
     if selection.acls || selection.xattrs {
         #[cfg(target_os = "linux")]
         {
-            metadata = platform::capture(file, selection)?;
+            metadata = platform::capture(file, mode, selection)?;
         }
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::fs::MetadataExt;
-            let before = file.metadata()?;
+            let _ = mode;
             if selection.acls {
                 metadata.macos_acl = Some(macos_acl::read(file)?);
             }
             if selection.xattrs {
                 metadata.xattrs = Some(macos_xattrs::capture(file)?);
             }
-            let after = file.metadata()?;
-            anyhow::ensure!(
-                (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec()),
-                "inode metadata changed while reading it"
-            );
         }
     }
     metadata.atime = selection.atimes.then_some(atime);
@@ -1418,6 +1413,7 @@ pub fn prepare_read(file: &File, requested: bool) {
 #[cfg(test)]
 mod timestamp_tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn birth_time_capture_uses_the_filesystems_creation_time() {
@@ -1426,6 +1422,7 @@ mod timestamp_tests {
         let observed = file.metadata().unwrap().created();
         let result = capture(
             &file,
+            file.metadata().unwrap().mode(),
             Selection {
                 crtimes: true,
                 ..Default::default()

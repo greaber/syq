@@ -357,7 +357,8 @@ def cases(dials, seed, workers):
                      "--into", "{destination}"]
         if server:
             arguments += ["--syq-path", "{program}"]
-            arguments += ["--no-tcp"] if s["place"] == "ssh" else []
+            # Without these, syq picks UDP by itself on a link like these.
+            arguments += ["--no-tcp"] if s["place"] == "ssh" else ["--no-udp"]
         if workers is not None:
             arguments += ["--performance-tuning", f"workers={workers}"]
         groups = [[step["files"], round(step["file_kb"] * 1024)],

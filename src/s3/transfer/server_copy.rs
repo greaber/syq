@@ -337,7 +337,7 @@ impl Engine {
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         self.compare_buckets()?;
         let (planned, larger) = self
-            .plan_beside_copies(self.download_plan(&target, None))
+            .plan_beside_copies(self.download_plan(&target, None, None))
             .await?;
         let DownloadPlan {
             jobs: mut plan,
