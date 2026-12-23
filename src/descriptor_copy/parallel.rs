@@ -206,6 +206,39 @@ fn prepare(
     }))
 }
 
+/// How many workers both ends have room for, by the estimates that other copies
+/// use. A stream asks only once it wants more than it starts with.
+#[derive(Clone, Copy)]
+struct Room {
+    memory: usize,
+    files: usize,
+}
+impl Room {
+    fn of(session: &Session, upload: bool) -> Self {
+        let mut memory = crate::resources::Capacity::current();
+        let local = crate::resources::Descriptors::current();
+        let mut files = local.map_or(usize::MAX, |files| files.source_workers(0));
+        if let Endpoint::Remote(spec) = &session.endpoint {
+            let ask = Request::ConfigureTransferHashing(session.args.hashing);
+            if let Ok(Response::Configured(there)) = session.call(ask) {
+                memory = memory.combine(there);
+            }
+            let there = spec.diagnostics().peer.and_then(|peer| peer.descriptors);
+            files = files.min(there.map_or(usize::MAX, |files| match upload {
+                true => files.receiver_workers(1),
+                false => files.source_workers(1),
+            }));
+        }
+        Self {
+            memory: memory.workers(),
+            files,
+        }
+    }
+    fn workers(self) -> usize {
+        self.memory.min(self.files)
+    }
+}
+
 fn without_worker(id: usize, error: &anyhow::Error) {
     if crate::output::debug() {
         crate::output::diagnostic!("syq: the stream goes on without data worker {id}: {error:#}");
@@ -828,8 +861,14 @@ pub(crate) async fn execute(
                     .name(format!("stream-{id}"))
                     .spawn(move || {
                         let _ = result_tx.send(running.run(id, joined, permit));
-                    })
-                    .context("start stream data worker")?;
+                    });
+                let thread = match thread {
+                    Err(error) if worker.is_trial(id) => {
+                        without_worker(id, &error.into());
+                        return Ok(false);
+                    }
+                    thread => thread.context("start stream data worker")?,
+                };
                 let result = result_rx.await;
                 thread
                     .join()
@@ -851,7 +890,14 @@ pub(crate) async fn execute(
     let one_login = ONE_LOGIN.min((QUEUE / 2 * controls.settings.request_size) as u64);
     let behind = Arc::new(tokio::sync::Notify::new());
     let first_is_behind = behind.clone();
-    let mut policy = tune::Policy::new(prepared.first, 1, prepared.worker_limit);
+    // The entries of a mapping share their workers. One that took more than it
+    // starts with could leave none to another.
+    let mut most = if single {
+        prepared.worker_limit
+    } else {
+        prepared.workers
+    };
+    let mut policy = tune::Policy::new(prepared.first, 1, most);
     let sample = tune::sample_interval();
     let mut trace = tune::trace::Trace::new(
         controls.progress.tuning_history.get().cloned(),
@@ -1008,6 +1054,7 @@ pub(crate) async fn execute(
     let mut transfer = Box::pin(transfer);
     let result = async {
         let mut others_start = !alone;
+        let mut asked = false;
         let mut one_is_enough = std::pin::pin!(tokio::time::timeout(PATIENCE, behind.notified()));
         let size = loop {
             tokio::select! {
@@ -1017,7 +1064,7 @@ pub(crate) async fn execute(
                 _ = &mut one_is_enough, if !others_start && !tasks.is_empty() => {
                     others_start = true;
                     say_workers(args, prepared.workers);
-                    policy = tune::Policy::new(prepared.workers, 1, prepared.worker_limit);
+                    policy = tune::Policy::new(prepared.workers, 1, most);
                     gate.set_active(policy.n);
                     trace.transition(&policy, "one_worker_is_not_enough");
                     last = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
@@ -1029,8 +1076,13 @@ pub(crate) async fn execute(
                     let elapsed = now.0.duration_since(last.0).as_secs_f64();
                     if policy.n > gate.active() && gate.permanent_failure_through(policy.n) {
                         trace.cancel(&mut policy, "candidate_setup_failed", None, sample);
-                        gate.clear_failed_from(policy.n);
-                        gate.set_connect_target(policy.n.max(2));
+                        let active = gate.active();
+                        if policy.n != active {
+                            // It wanted to go back up after a trial with fewer.
+                            policy = tune::Policy::new(active, 1, most);
+                        }
+                        gate.clear_failed_from(active);
+                        gate.set_connect_target(active.max(2));
                         sampler.reset(); last = now; continue;
                     }
                     if !gate.ready_through(policy.n) {
@@ -1057,6 +1109,23 @@ pub(crate) async fn execute(
                                 gate.set_active(target); gate.set_connect_target(target.max(2)); policy.activated();
                                 trace.transition(&policy,"decrease_activated");
                             } else {
+                                if !asked {
+                                    asked = true;
+                                    let (session, upload) = (session.clone(), workers.upload);
+                                    let room = tokio::task::spawn_blocking(move || Room::of(&session, upload)).await?;
+                                    // It may go back to where it started.
+                                    let there_is = room.workers().max(prepared.workers);
+                                    if target > there_is && room.files < room.memory && !args.quiet {
+                                        crate::output::diagnostic!(
+                                            "syq: open-file limits restrict this copy to {there_is} workers; increasing the endpoint limits may improve performance"
+                                        );
+                                    }
+                                    most = most.min(there_is);
+                                }
+                                if target > most {
+                                    policy = tune::Policy::new(gate.active(), 1, most);
+                                    sampler.reset(); continue;
+                                }
                                 // Otherwise the new workers would leave again.
                                 gate.set_connect_target(target);
                             }

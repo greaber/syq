@@ -72,8 +72,8 @@ fi
     ssh
 }
 
-/// A copy over SSH. With `SEVEN` set, descriptor 7 is its standard input. A
-/// leading `-A` is an option for ssh.
+/// A copy over SSH. With `SEVEN` set, descriptor 7 is its standard input, and
+/// `FILES` is how many files it can open. A leading `-A` is an option for ssh.
 fn command(t: &Tmp, arguments: &[&str]) -> Command {
     let ssh = ssh(t).display().to_string();
     let (rsh, arguments) = match arguments {
@@ -85,7 +85,7 @@ fn command(t: &Tmp, arguments: &[&str]) -> Command {
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
-        .arg(r#"[ -z "$SEVEN" ] || exec 7<&0 </dev/null; exec "$@""#)
+        .arg(r#"[ -z "$SEVEN" ] || exec 7<&0 </dev/null; ulimit -n ${FILES:-$(ulimit -n)}; exec "$@""#)
         .args(["sh", env!("CARGO_BIN_EXE_syq")])
         .args(["cp", "--no-tcp", "--no-progress", "--syq-path"])
         .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
@@ -599,6 +599,42 @@ fn a_stream_can_get_more_workers_than_it_starts_with() {
     let history = rusqlite::Connection::open(history).unwrap();
     let most: i64 = history.query_row(most, [], |row| row.get(0)).unwrap();
     assert!(most > 8, "{most}");
+}
+
+/// As other copies, it leaves some open files for everything else.
+#[cfg(debug_assertions)]
+#[test]
+fn a_stream_gets_no_more_workers_than_there_is_room_for() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    let history = t.path("history.sqlite");
+    let target = t.s("target");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let steady = ["--resource-limits", "bandwidth=30M"];
+    let mut child = command(&t, &[&steady[..], &place].concat())
+        .env("FILES", "400")
+        .env("SYQ_TUNING_HISTORY", &history)
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+        .start()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        pipe.write_all(&[7; 1 << 20]).unwrap();
+    }
+    drop(pipe);
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok(&output);
+    let told = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        told.matches("open-file limits restrict").count(),
+        1,
+        "{told}"
+    );
+    let most = "SELECT max(json_extract(data, '$.data.active')) FROM events";
+    let history = rusqlite::Connection::open(history).unwrap();
+    let most: i64 = history.query_row(most, [], |row| row.get(0)).unwrap();
+    assert!((8..16).contains(&most), "{most}");
 }
 
 /// The server may allow no more. Then the tuner goes on with those there are.
