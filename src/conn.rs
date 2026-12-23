@@ -4752,18 +4752,29 @@ enum ProbeAnswer {
 /// packet again only after a second, which is longer than probes wait. So they
 /// ask `again` themselves once an answer is overdue, and then once more.
 fn probe_address(address: SocketAddr, wait: std::time::Duration, again: bool) -> ProbeAnswer {
+    probe_with(wait, again, || begin_to_connect(address))
+}
+
+/// A connection to `address` that may still be opening.
+fn begin_to_connect(address: SocketAddr) -> std::io::Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
-    let ask = || -> std::io::Result<Socket> {
-        let domain = Domain::for_address(address);
-        let socket = crate::process::with_inheritance_guard(|| {
-            Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
-        })?;
-        socket.set_nonblocking(true)?;
-        match socket.connect(&address.into()) {
-            Err(error) if error.raw_os_error() != Some(libc::EINPROGRESS) => Err(error),
-            _ => Ok(socket),
-        }
-    };
+    let domain = Domain::for_address(address);
+    let socket = crate::process::with_inheritance_guard(|| {
+        Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+    })?;
+    socket.set_nonblocking(true)?;
+    match socket.connect(&address.into()) {
+        Err(error) if error.raw_os_error() != Some(libc::EINPROGRESS) => Err(error),
+        _ => Ok(socket),
+    }
+}
+
+/// [`probe_address`], with the connections that `ask` begins to open.
+fn probe_with(
+    wait: std::time::Duration,
+    again: bool,
+    mut ask: impl FnMut() -> std::io::Result<socket2::Socket>,
+) -> ProbeAnswer {
     let begun = std::time::Instant::now();
     let mut asked = Vec::new();
     let parts: &[f64] = if again { &[0.4, 0.7, 1.0] } else { &[1.0] };

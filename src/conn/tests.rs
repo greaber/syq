@@ -4845,30 +4845,24 @@ fn route_probes_tell_who_accepts_from_who_refuses() {
     }
 }
 
-/// The system sends what was dropped again only after a second.
+/// As if the first request had been lost.
 #[cfg(target_os = "linux")]
 #[test]
 fn route_probes_ask_again_when_a_packet_was_lost() {
-    let (listener, address, _queued) = silent_listener();
-    let mut candidates = vec![local_candidate()];
-    let wait = std::time::Duration::from_millis(900);
-    let makes_room = std::thread::spawn(move || {
-        // Once the first request was sent, and dropped.
-        let sent = format!(" 0100007F:{:04X} 02 ", address.port());
-        while !std::fs::read_to_string("/proc/net/tcp")
-            .unwrap()
-            .contains(&sent)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        listener.accept().unwrap();
-        listener
-    });
-    let unanswered = probe_reachable(&mut candidates, address.port(), wait).unwrap();
-    assert!(!unanswered);
-    assert_eq!(candidates[0].reachable, Some(true));
-    makes_room.join().unwrap();
+    let (_silent, silent, _queued) = silent_listener();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = listener.local_addr().unwrap();
+    for (again, wait, expected) in [
+        (true, 3000, (ProbeAnswer::Accepted, 2)),
+        (false, 300, (ProbeAnswer::NoAnswer, 1)),
+    ] {
+        let mut asked = 0;
+        let answer = probe_with(std::time::Duration::from_millis(wait), again, || {
+            asked += 1;
+            begin_to_connect(if asked == 1 { silent } else { open })
+        });
+        assert_eq!((answer, asked), expected);
+    }
 }
 
 /// Probes give up on an address that never answers after their bound, not the
