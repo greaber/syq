@@ -289,15 +289,14 @@ pub trait Conn: Send {
     /// registers, unless it is a directory and the caller `refuses_directory`.
     /// Once it is registered the caller says which source it is
     /// (`registered_scan_is_of`) and scans it next, or abandons the
-    /// connection. The scan puts the contents of the files, if they take no
-    /// more bytes than this, where it is told. A connection that cannot does
-    /// nothing.
+    /// connection. The scan puts the contents that it asks for along with that
+    /// where it is told. A connection that cannot does nothing.
     fn scan_registered(
         &mut self,
         _root: &[u8],
         _follow_root: bool,
         _refuses_directory: bool,
-        _contents: Option<(u32, ListedContents)>,
+        _contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
         Ok(())
     }
@@ -2059,13 +2058,20 @@ impl Conn for RemoteConn {
         root: &[u8],
         follow_root: bool,
         refuses_directory: bool,
-        contents: Option<(u32, ListedContents)>,
+        contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
+        let (asked, contents) = match contents {
+            Some((asked, contents)) => {
+                let bytes = asked.bytes;
+                (Some(asked), Some((bytes, contents)))
+            }
+            None => (None, None),
+        };
         self.send(Request::ScanRegistered {
             root: root.to_vec(),
             follow_root,
             refuses_directory,
-            contents: contents.as_ref().map_or(0, |(bytes, _)| *bytes),
+            contents: asked,
         })?;
         self.deferred.scans.push_back(QueuedScan {
             root: root.to_vec(),

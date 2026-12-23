@@ -111,7 +111,11 @@ pub(super) fn scan_ahead(
     let stamps = telling
         .hash_block
         .map_or(0, |_| names.files.len() * STAMP_BYTES);
-    let room = SENT_BYTES.checked_sub(sent_bytes(&names, telling.compress, stamps))?;
+    let room = SENT_BYTES.checked_sub(sent_bytes(
+        names.directories.iter().chain(&names.others),
+        telling.compress,
+        stamps,
+    ))?;
     names.hashing = telling
         .hash_block
         .filter(|_| stamps <= room)
@@ -141,14 +145,17 @@ fn is_worth_waiting(waited: std::time::Duration, round_trip: Option<std::time::D
 
 /// About what the paths take on the way, or more than that if they fit anyway
 /// with this many `others`.
-fn sent_bytes(names: &PlannedNames, compress: bool, others: usize) -> usize {
-    let paths = || names.directories.iter().chain(&names.others);
-    let bytes = paths().map(|path| path.len() + 1).sum();
+fn sent_bytes<'a>(
+    paths: impl Iterator<Item = &'a PathBytes> + Clone,
+    compress: bool,
+    others: usize,
+) -> usize {
+    let bytes = paths.clone().map(|path| path.len() + 1).sum();
     if !compress || bytes + others <= SENT_BYTES {
         return bytes;
     }
     let mut together = Vec::with_capacity(bytes);
-    for path in paths() {
+    for path in paths {
         together.push(path.len() as u8);
         together.extend_from_slice(path);
     }
@@ -157,6 +164,16 @@ fn sent_bytes(names: &PlannedNames, compress: bool, others: usize) -> usize {
         Ok(Some((_, sent))) => sent,
         _ => bytes,
     }
+}
+
+/// Whether files at these paths can be named in a request, with the size and time
+/// of each, without a further round trip.
+pub(super) fn fits_first_packets<'a>(
+    paths: impl Iterator<Item = &'a PathBytes> + Clone,
+    compress: bool,
+) -> bool {
+    let stamps = paths.clone().count() * STAMP_BYTES;
+    sent_bytes(paths, compress, stamps) + stamps <= SENT_BYTES
 }
 
 /// The hashes that came with the answers, by path.

@@ -1459,6 +1459,22 @@ fn destination_operator_symlink_policy(
     }
 }
 
+/// Whether a copy replaces just those files that differ in size or time from
+/// their source, once it has compared their contents.
+fn replaces_by_size_and_time(args: &Args, opts: &Opts) -> bool {
+    !opts.dry_run
+        && !opts.inplace
+        && opts.trusts_size_and_time()
+        && !opts.ignore_existing
+        && !opts.tuning.force_ranges()
+        && opts.flags & flags::TIMES != 0
+        && args.copy_policy.compare == crate::cli::CopyCompare::Metadata
+        && matches!(
+            args.copy_policy.if_exists,
+            None | Some(crate::cli::IfExists::Update | crate::cli::IfExists::UpdateIfOlder)
+        )
+}
+
 /// Open a control connection. It bypasses the data-connection connect
 /// limiter: the scan, and therefore every worker, waits on it.
 fn open_control_connection(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
@@ -5188,18 +5204,7 @@ fn run_transfer(
             crate::scan::Batching::Normal
         });
         // What a worker compares by blocks before it replaces it.
-        let hashes_differing = !opts.dry_run
-            && opts.reuses_blocks()
-            && !opts.inplace
-            && opts.trusts_size_and_time()
-            && !opts.ignore_existing
-            && !opts.tuning.force_ranges()
-            && opts.flags & flags::TIMES != 0
-            && args.copy_policy.compare == crate::cli::CopyCompare::Metadata
-            && matches!(
-                args.copy_policy.if_exists,
-                None | Some(crate::cli::IfExists::Update | crate::cli::IfExists::UpdateIfOlder)
-            );
+        let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
         let mut names = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,

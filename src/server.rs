@@ -1518,12 +1518,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             continue;
         }
         // From here on it is an ordinary scan, with every check of one.
-        let mut contents = 0;
+        let mut contents = None;
         if let Request::ScanRegistered {
             root,
             follow_root,
             refuses_directory,
-            contents: bytes,
+            contents: asked,
         } = req
         {
             let Some(source) = ops.only_source() else {
@@ -1536,7 +1536,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 continue;
             }
             // An approved source is charged for what it reads.
-            contents = if source_permit.is_none() { bytes } else { 0 };
+            contents = asked.filter(|_| source_permit.is_none());
             req = Request::Scan {
                 root,
                 source: Some(source),
@@ -2055,7 +2055,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // A small source is one batch, which comes when all of it is
                 // known. The contents of its files go before it.
                 let first = std::cell::RefCell::new(None);
-                let mut holds_first = contents > 0;
+                let mut holds_first = contents.is_some();
                 let mut sink = |mut batch: Vec<crate::proto::Entry>| {
                     if let Some(permit) = &source_permit {
                         permit.record_scan(
@@ -2140,7 +2140,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 };
                 let (_, mut tail) = wref.into_inner();
                 if let Some(first) = first.into_inner() {
-                    if let (Ok(_), Some(source)) = (&res, &source) {
+                    if let (Ok(_), Some(source), Some(contents)) = (&res, &source, &contents) {
                         // Without them the receiver asks as usual, and then
                         // learns what is wrong.
                         let files = ops
