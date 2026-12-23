@@ -3254,6 +3254,46 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
     }
 }
 
+/// The first run creates the directories of the file, and the second finds
+/// them.
+#[test]
+fn s3_multipart_download_into_a_new_directory_goes_on_after_an_interruption() {
+    for target in ["new", "new/below"] {
+        let server = Server::start("prefix-recovery-all");
+        let temp = crate::test_support::tempdir().unwrap();
+        let args = [
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "data",
+            // The first run gets all of the object, but fails at the end.
+            "--integrity-checking=transfer=blake3",
+            "--into",
+            target,
+        ];
+        let first = server.cp(temp.path(), &args);
+        assert!(!first.status.success(), "{}", output_text(&first));
+        let directory = temp.path().join(target);
+        let names = || {
+            let names = std::fs::read_dir(&directory).unwrap();
+            let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            names.collect::<Vec<_>>()
+        };
+        let [partial] = &names()[..] else {
+            panic!("{:?}", names());
+        };
+        assert!(partial.ends_with(".partial"), "{partial}");
+        server.requests.store(0, Ordering::Relaxed);
+        let retry = server.cp(temp.path(), &args);
+        assert!(retry.status.success(), "{}", output_text(&retry));
+        assert_eq!(names(), ["file"], "nothing is left of the first run");
+        assert_eq!(
+            std::fs::read(directory.join("file")).unwrap(),
+            vec![b'x'; SIZE]
+        );
+    }
+}
+
 #[test]
 fn s3_multipart_download_keeps_verified_balanced_ranges_on_an_unbalanced_retry() {
     use std::os::unix::fs::FileExt;

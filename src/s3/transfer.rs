@@ -3687,9 +3687,9 @@ impl Engine {
         // Check recovery before fetching it, and keep this state for the normal
         // identity and range checks below so the record is opened only once.
         let recovery = if get_first && job.size > part_size {
-            let recovery = self.open_download_state(root, &job.key, &job.path)?;
-            get_first = recovery.1.is_none();
-            Some(recovery)
+            let recovery = self.open_download_state(root, &job.key, &path)?;
+            get_first = recovery.as_ref().is_none_or(|(_, saved)| saved.is_none());
+            recovery
         } else {
             None
         };
@@ -4079,7 +4079,9 @@ impl Engine {
         }
         let (state, mut saved) = match recovery {
             Some(recovery) => recovery,
-            None => self.open_download_state(root, &object.key, &job.path)?,
+            None => self
+                .open_download_state(root, &object.key, &path)?
+                .context("the directory of the S3 download is gone")?,
         };
         if let Some(old) = &saved {
             if old.schema != 1 && old.schema != 2 {
@@ -4715,20 +4717,28 @@ impl Engine {
         cleanup.disarm();
         Ok(Some(object.size))
     }
+    /// The record of a download, and what an earlier run left there. It goes by
+    /// the directory of the file, and there is none before that exists. The
+    /// earlier run had another root if it had to create that directory.
     fn open_download_state(
         &self,
         root: &Root,
         key: &str,
-        path: &str,
-    ) -> Result<(State, Option<DownloadState>)> {
-        let extra = format!(
-            "download:{}:{}:{path}",
-            root.identity().dev,
-            root.identity().ino,
-        );
+        path: &RelativePath,
+    ) -> Result<Option<(State, Option<DownloadState>)>> {
+        let (parent, name) = path.leaf()?;
+        let Some(directory) = pruning::metadata_optional(root, &RelativePath::new(parent)?)? else {
+            return Ok(None);
+        };
+        let (parent, name) = (std::str::from_utf8(parent)?, std::str::from_utf8(name)?);
+        let extra = format!("download:{}:{}:{name}", directory.dev, directory.ino);
         let state = State::open(&self.identity(key, &extra))?;
-        let saved = state.load()?;
-        Ok((state, saved))
+        let mut saved: Option<DownloadState> = state.load()?;
+        if let Some(DownloadState { partial, .. }) = &mut saved {
+            // It is beside the file, and its path began at the earlier root.
+            *partial = local::join(parent, partial.rsplit('/').next().unwrap_or_default());
+        }
+        Ok(Some((state, saved)))
     }
     fn new_download_state(
         &self,
