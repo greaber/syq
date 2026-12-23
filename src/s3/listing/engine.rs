@@ -1,5 +1,5 @@
 //! Prefix-directed discovery inspired by s3glob v0.4.17:
-//! https://github.com/quodlibetor/s3glob/blob/v0.4.17/src/glob_matcher.rs
+//! <https://github.com/quodlibetor/s3glob/blob/v0.4.17/src/glob_matcher.rs>
 //! This implementation uses bounded page-sized work and the listing command's
 //! own pattern semantics; no upstream source is copied.
 use super::pattern::Pattern;

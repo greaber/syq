@@ -226,7 +226,7 @@ jobs:
           if [[ "$FULL_SUITE" == true || " ${integration_targets[*]} " == *" all "* ]]; then
             cargo nextest run --locked --all-targets
           else
-            targets=(--workspace --lib --bin syq)
+            targets=(--workspace --lib)
             for target in "${integration_targets[@]}"; do
               targets+=(--test "$target")
             done
