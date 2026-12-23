@@ -977,7 +977,7 @@ tunnel._run(machine.Copy(machine.Build("x", "", Path("x")), situations.cases({"f
                 slow.parent.mkdir()
                 slow.write_text(f"""#!/bin/sh
 echo $$ > '{directory}/starting.new'; mv '{directory}/starting.new' '{directory}/starting'
-while [ ! -e '{go_on}' ]; do sleep 0.01; done
+while [ ! -e '{go_on}' ]; do sleep 0.01; [ -d '{directory}' ] || exit 1; done
 exec '{shutil.which("setpriv")}' "$@"
 """, encoding="utf-8")
                 slow.chmod(0o755)
