@@ -434,6 +434,7 @@ mod tests {
             for refusals in [5, 8, 4, 7] {
                 apart.push(refusals, refusals, now, 0, true, now);
             }
+            apart.push(80, 8, now, 0, true, now);
             // Those that rest do not get it, however often they were refused.
             apart.push(9, 9, now, 2, false, now);
             if left {
@@ -443,7 +444,7 @@ mod tests {
                 assert_eq!(apart.sent(OFTEN - 1, now), None);
             }
             let sent = send(&mut apart, now);
-            let mut order = vec![4, 5, 7, 8];
+            let mut order = vec![4, 5, 7, 8, 80];
             order.retain(|refusals| *refusals != first);
             order.insert(0, first);
             let went: Vec<_> = sent.iter().map(|one| one.request).collect();
@@ -477,6 +478,20 @@ mod tests {
         assert_eq!(apart.next(rested, |refused| refused > now), None);
         assert_eq!(apart.next(rested, |_| true), Some((2, true)));
         assert_eq!(apart.next(rested, |_| true), Some((3, true)));
+    }
+
+    #[test]
+    fn they_go_early_again_as_soon_as_a_pause_ends() {
+        let now = Instant::now();
+        let mut apart = waiting(0, now);
+        (0..3).for_each(|request| push(&mut apart, request, 0, now));
+        for one in send(&mut apart, now) {
+            answer(&mut apart, &one, true, now);
+        }
+        let end = apart.alarm(now).unwrap();
+        assert!(end < now + Duration::from_secs(1));
+        assert!(send(&mut apart, end - Duration::from_millis(1)).is_empty());
+        assert_eq!(send(&mut apart, end).len(), 1);
     }
 
     #[test]
@@ -530,7 +545,7 @@ mod tests {
             now += Duration::from_secs(2);
             let long = send_one(&mut apart, now).unwrap();
             let mut refused = 0;
-            for _ in 0..100 {
+            for _ in 0..200 {
                 now += Duration::from_secs(1);
                 apart.tick(now);
                 for one in send(&mut apart, now) {
@@ -616,6 +631,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_outage_or_a_few_answers_do_not_make_the_limit_hold() {
+        // So many first tries are accepted before, one in so many is refused
+        // then, and so many of these.
+        for (before, one_in, these) in [(100, 1, 100), (0, 3, 10)] {
+            let now = Instant::now();
+            let mut apart = waiting(100, now);
+            (0..before).for_each(|_| apart.first_try(false));
+            (0..60).for_each(|asked| apart.first_try(asked % one_in == 0));
+            let sent = send(&mut apart, now);
+            assert_eq!(sent.len(), 100);
+            for one in sent.into_iter().take(these) {
+                refuse(&mut apart, one, now);
+            }
+            (0..3).for_each(|asked| apart.first_try(asked % one_in == 0));
+            assert_eq!(send(&mut apart, now).len(), these, "{before} {one_in}");
+        }
+    }
+
     /// The service may take only some of a batch at once, or be down at first.
     #[test]
     fn those_that_waited_for_the_first_acceptance_go_together() {
@@ -653,9 +687,10 @@ mod tests {
             apart.tries.sent();
             apart.ended(Some(true), 4096, now);
         }
+        apart.more = true;
         apart.restart(30, now);
         assert_eq!((apart.first.refused, apart.accepts), (0.0, false));
-        assert!(apart.refused.is_none());
+        assert!(apart.refused.is_none() && !apart.more);
         // Those here stay, and the one in flight counts.
         assert_eq!(send(&mut apart, now).len(), 29);
         assert_eq!(apart.line.len(), 70);

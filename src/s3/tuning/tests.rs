@@ -524,6 +524,41 @@ async fn requests_refused_time_and_again_do_not_wait_for_long_ones_to_end() {
     assert!(last < Duration::from_secs(20), "{last:?}");
 }
 
+/// But they are in flight only once they have a place within a shared ceiling.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_wait_for_a_shared_ceiling_as_well() {
+    let shared = Arc::new(tokio::sync::Semaphore::new(8));
+    let (budget, other) = (new_budget(None, Some(8)), new_budget(None, Some(8)));
+    budget.share(shared.clone());
+    other.share(shared.clone());
+    let start = Instant::now();
+    let mut requests = tokio::task::JoinSet::new();
+    for request in often_refused(&budget, 6).await {
+        requests.spawn(async move {
+            // Refused together twice, they go one at a time.
+            for _ in 0..2 {
+                tokio::time::sleep(ROUND_TRIP).await;
+                answer(&request, 503);
+                request.back_off(Duration::from_secs(1)).await;
+            }
+            (start.elapsed().as_millis(), request)
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut others = Vec::new();
+    for _ in 0..8 {
+        others.push(other.acquire().await);
+    }
+    // The clock looks every second.
+    tokio::time::sleep_until(start + Duration::from_millis(4990)).await;
+    drop(others);
+    let (first, _request) = requests.join_next().await.unwrap().unwrap();
+    assert_eq!(first, 4990);
+    // Another follows once the first has been in flight for a second.
+    let (second, _request) = requests.join_next().await.unwrap().unwrap();
+    assert!((5990..7000).contains(&second), "{second}");
+}
+
 /// The limit can be back where it was long before a request has rested, and
 /// even before it backs off. Nothing else is in flight then.
 #[tokio::test(start_paused = true)]

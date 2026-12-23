@@ -36,7 +36,8 @@ use tokio::time::Instant;
 const FEW_REFUSED: f64 = 0.05;
 /// More than this share is not by chance.
 const MOST_REFUSED: f64 = 0.75;
-/// Answers that a round with refusals needs, so that one does not decide it.
+/// Answers that a round needs so that one does not decide whether the service
+/// refuses some requests anyway, fewer slots help, or it accepts all again.
 const LEAST_ANSWERS: usize = 4;
 /// The most rounds between two tries. There are more where rounds end without
 /// an answer, as each try costs one of the same few waiting requests a retry
@@ -314,6 +315,8 @@ impl Pressure {
         self.round.refused += usize::from(refused);
         let least = if self.round.refused > 0 {
             LEAST_ANSWERS
+        } else if self.before.is_some() || self.round.size == self.goal {
+            LEAST_ANSWERS.min(self.goal)
         } else {
             1
         };
@@ -536,6 +539,25 @@ mod tests {
             assert_eq!(client.answer(false, left), Change::None);
         }
         assert_eq!(client.answer(false, 0), Change::Round);
+    }
+
+    /// At the end of a copy, the last requests may be answered one by one.
+    #[test]
+    fn one_answer_does_not_show_that_the_service_accepts_everything_again() {
+        let mut client = Client::new(32, 32);
+        // It refuses every other request, however many go at once.
+        for _ in 0..4 {
+            client.round_with(|left| left % 2 == 0);
+        }
+        for _ in 0..50 {
+            assert_ne!(client.answer(false, 0), Change::Over);
+            client.answer(true, 0);
+        }
+        assert_eq!(client.pressure.limit(), 32);
+        for _ in 0..4 {
+            client.answer(false, 0);
+        }
+        assert_eq!(client.last, Change::Over);
     }
 
     #[test]
