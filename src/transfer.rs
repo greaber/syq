@@ -284,20 +284,13 @@ fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, bytes: u64) -
 /// Whether a source's filesystem may be a network one, where each file takes a
 /// while and several workers save time: with 5 ms for each operation, one
 /// took 18 s to update 128 files and eight 7 s. FUSE and some NFS mounts
-/// cannot be identified at all. macOS names a network filesystem's kind but
-/// does not mark it as one.
+/// cannot be identified at all.
 fn may_be_network(filesystem: Option<&FilesystemHint>) -> bool {
     #[cfg(debug_assertions)]
     if std::env::var_os("SYQ_TEST_NETWORK_SOURCE").is_some() {
         return true;
     }
-    filesystem.is_none_or(|filesystem| {
-        filesystem.network
-            || matches!(
-                filesystem.kind.as_str(),
-                "nfs" | "smbfs" | "afpfs" | "webdav" | "macfuse"
-            )
-    })
+    filesystem.is_none_or(|filesystem| filesystem.network)
 }
 
 // One already-open control channel and the two ordinary startup channels.
@@ -2125,6 +2118,7 @@ fn attempt_small_copy(
     // between.
     let described: u64 = [&request.directory, &request.request_prefix]
         .into_iter()
+        .chain(&request.identity.dst_leaf)
         .chain(request.files.iter().map(|file| &file.path))
         .map(|path| path.len() as u64 + OFFERED_FILE_BYTES)
         .sum();
@@ -2293,6 +2287,10 @@ fn attempt_small_copy(
             outcome: SmallCopyOutcome::StagingFailed(error),
             ..
         }) => {
+            // The engine's attempt is a retry of the one that ended here.
+            if let Some(began) = sent_since {
+                drop(progress.copying_interval_since(began));
+            }
             if debug() {
                 crate::output::diagnostic!(
                     "syq: small copy: staging failed ({}); using the ordinary engine on {}",

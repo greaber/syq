@@ -2363,7 +2363,8 @@ pub struct FilesystemHint {
     pub identity: String,
     pub kind: String,
     pub device: u64,
-    /// As in `DestinationFilesystemInfo`.
+    /// As in `DestinationFilesystemInfo`, and on macOS any mount that is not
+    /// local.
     pub network: bool,
 }
 

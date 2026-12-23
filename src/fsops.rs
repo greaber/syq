@@ -408,7 +408,7 @@ fn filesystem_hint(file: &File) -> Option<FilesystemHint> {
     #[cfg(target_os = "macos")]
     let (kind, network) = (
         String::from_utf8_lossy(file_system.kind()).into_owned(),
-        false,
+        file_system.is_network(),
     );
     let mut hasher = blake3::Hasher::new();
     hasher.update(kind.as_bytes());

@@ -6772,11 +6772,22 @@ fn files_sent_with_an_offer_that_fails_are_copied_again() {
         write(&t.path(&format!("src/{name}")), name.as_bytes());
     }
     fs::create_dir(t.path("dst")).unwrap();
-    let out = named_file_push(&t, &names)
+    let (ready, release) = (t.path("ready"), t.path("continue"));
+    let mut child = named_file_push(&t, &names)
+        .arg("--results")
+        .arg(t.path("results"))
         .env("SYQ_TEST_OFFERED_CONTENTS", t.path("offered"))
         .env("SYQ_TEST_FAIL_PUT_SMALL_BEFORE_RENAME", "/two")
-        .run()
+        .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
         .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the offer");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(23), "{out:?}");
     assert_eq!(fs::read_to_string(t.path("offered")).unwrap(), "3\n");
     let report = String::from_utf8_lossy(&out.stdout);
@@ -6784,6 +6795,12 @@ fn files_sent_with_an_offer_that_fails_are_copied_again() {
     assert_eq!(read(&t.path("dst/one")), b"one");
     assert_eq!(read(&t.path("dst/three")), b"three");
     assert!(!t.path("dst/two").exists());
+    // The failed attempt counts towards the time it took.
+    let results = fs::read_to_string(t.path("results")).unwrap();
+    let terminal: serde_json::Value =
+        serde_json::from_str(results.lines().last().unwrap()).unwrap();
+    let transfer = terminal["timings"]["transfer_ms"].as_u64().unwrap();
+    assert!(transfer >= 500, "{terminal}");
 }
 
 /// Contents that fit with the offer save the round trip that asks which
