@@ -1375,6 +1375,7 @@ fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, entry: &Found) -> bo
     let name = found_name(&contents.names, entry.name);
     let label = join_label(&job.label, name.to_bytes());
     let mut kind = entry.file_type.map(kind_of);
+    let mut copied = None;
     let mut stepped_out = false;
     loop {
         let metadata = match look_at(&job.directory, name) {
@@ -1393,9 +1394,16 @@ fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, entry: &Found) -> bo
         };
         let current = identity_from_root(metadata);
         kind = Some(current.kind());
-        if !job.copied(current, &label) {
-            worker.report_kept(job, label, current.kind());
-            break;
+        if job.shared.listed.is_some() && copied != Some(current) {
+            if !job.copied(current, &label) {
+                worker.report_kept(job, label, current.kind());
+                break;
+            }
+            // Finding that out takes a moment.
+            copied = Some(current);
+            #[cfg(test)]
+            tests::before_unlink(job.directory.as_raw_fd(), name);
+            continue;
         }
         if current.is_dir() {
             job.remaining.fetch_add(1, Ordering::SeqCst);

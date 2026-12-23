@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 
 type UnlinkHook = Arc<dyn Fn(&CStr) + Send + Sync>;
 
-/// Hooks that run between the identity re-check and `unlinkat`, keyed by
+/// Hooks that run between the identity re-check and `unlinkat`, and after a
+/// move has found out that it copied a file, keyed by
 /// the identity of the parent directory whose entry is about to be
 /// removed. Tests register a hook for their own temporary directory so
 /// concurrent tests never observe it, and the returned guard removes the
@@ -1318,6 +1319,33 @@ fn a_listed_removal_keeps_entries_replaced_while_it_removes_others() {
     }
     let paths: Vec<_> = replaced.iter().map(|name| format!("tree/{name}")).collect();
     assert_eq!(kept(&outcomes), paths);
+}
+
+/// To find out whether it has copied a file takes a move longer than to look at
+/// it. What takes the file's place meanwhile is noticed.
+#[test]
+fn a_move_looks_again_after_finding_out_that_it_copied_a_file() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let (tree, new) = (temp.path().join("tree"), temp.path().join("new"));
+    fs::create_dir(&tree).unwrap();
+    let file = tree.join("file");
+    fs::write(&file, b"copied").unwrap();
+    let mut during = None;
+    let outcomes = list_then_remove(
+        temp.path(),
+        &[selector(b"tree", NativeRemoveKind::Directory)],
+        || {
+            let (once, file) = (AtomicBool::new(false), file.clone());
+            during = Some(hook_unlinks_in(&tree, move |_| {
+                if !once.swap(true, Ordering::SeqCst) {
+                    fs::write(&new, b"not copied").unwrap();
+                    fs::rename(&new, &file).unwrap();
+                }
+            }));
+        },
+    );
+    assert_eq!(kept(&outcomes), ["tree/file"]);
+    assert_eq!(fs::read(&file).unwrap(), b"not copied");
 }
 
 /// Whoever does the last part of a directory's removal reports the directory.
