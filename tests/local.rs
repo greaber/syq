@@ -602,12 +602,6 @@ if [ "$1" = -V ]; then
     printf 'OpenSSH_%s, fake\n' "${FAKE_SSH_VERSION:-9.9p1}" >&2
     exit 0
 fi
-# Before a login syq asks how ssh would connect, and leaves the connection to
-# an ssh that does not say. An optional login's own question is answered.
-case "$*" in
-    "-G "*BatchMode=yes*) ;;
-    "-G "*" --server"*) exit 1 ;;
-esac
 printf '%s\n' "$*" >> "$FAKE_RSH_LOG"
 while [ "$#" -gt 0 ]; do
     case "$1" in

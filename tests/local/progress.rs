@@ -1046,7 +1046,6 @@ fn initial_ssh_failure_is_reported_once_with_debug_diagnostics() {
     executable(
         &ssh,
         br#"#!/bin/sh
-[ "$1" = -G ] && exit 1
 printf '%s\n' "$*" >> "$FAKE_RSH_LOG"
 printf 'ssh: test control socket could not be created\n' >&2
 exit 255

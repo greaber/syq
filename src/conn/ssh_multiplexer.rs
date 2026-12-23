@@ -383,16 +383,20 @@ pub(super) fn background_notice(
     format!("persistence keeps {these} running in the background: {list}. `{stop}` stops {them}.")
 }
 
+/// A directory for this run's SSH sockets.
+pub(crate) fn private_ssh_directory() -> Result<crate::private_broker::SignalCleanedDir> {
+    // An operation that cancels gracefully on a signal keeps it; its
+    // directory goes only if something else ends the process on one.
+    if crate::process::signals::operation_cancels_on_signals() {
+        crate::private_broker::SignalCleanedDir::when_signals_are_handled("syq-ssh-")
+    } else {
+        crate::private_broker::SignalCleanedDir::new("syq-ssh-")
+    }
+}
+
 impl SshMultiplexer {
     pub(crate) fn new() -> Result<Self> {
-        // An operation that cancels gracefully on a signal keeps it; its
-        // directory goes only if something else ends the process on one.
-        let directory = if crate::process::signals::operation_cancels_on_signals() {
-            crate::private_broker::SignalCleanedDir::when_signals_are_handled("syq-ssh-")
-        } else {
-            crate::private_broker::SignalCleanedDir::new("syq-ssh-")
-        }
-        .context("create private SSH control directory")?;
+        let directory = private_ssh_directory().context("create private SSH control directory")?;
         let path = directory.path().join("socket");
         crate::persistence::validate_openssh_socket_path(&path)?;
         Ok(Self {

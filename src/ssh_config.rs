@@ -52,16 +52,15 @@ impl SshConfig {
             command.args(["-p", &port.to_string()]);
         }
         command.args(["--", host]);
-        Self::for_command(&command, host, None, group, deadline, cancelled)
+        Self::for_command(&command, host, group, deadline, cancelled)
     }
 
     /// Include the remote command when checking a worker route. OpenSSH's
     /// Match sessiontype can choose a different proxy for command sessions.
-    /// `shell` is for `Match exec`, and None for the user's.
+    /// The lookup gets the environment variables set for `login`.
     pub(crate) fn for_command(
         login: &Command,
         host: &str,
-        shell: Option<&str>,
         group: Group,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
@@ -72,8 +71,11 @@ impl SshConfig {
             .args(login.get_args())
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
-        if let Some(shell) = shell {
-            command.env("SHELL", shell);
+        for (name, value) in login.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
         }
         // A timeout or cancellation names the lookup itself, and keeps its
         // kind for callers that tell a timeout apart.

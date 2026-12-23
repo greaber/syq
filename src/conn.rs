@@ -2239,7 +2239,7 @@ fn end_login(pid: libc::pid_t, group: bool) {
 }
 
 /// How long a finished copy waits for logins it no longer needs. A login
-/// takes about seventeen round trips and the server's own time, which can be
+/// takes about a dozen round trips and the server's own time, which can be
 /// seconds where it looks keys up elsewhere. One that is waiting for the
 /// user, or for a server that has stopped answering, gets no more.
 fn login_patience(round_trip: std::time::Duration) -> std::time::Duration {
@@ -2760,8 +2760,15 @@ impl RemoteSpec {
     fn login_command(&self, remote_command: &str) -> Command {
         let mut login = self.ssh_command(SshConnection::Independent, false);
         login.arg(remote_command);
-        self.connect_for(SshConnection::Independent, &login)
-            .unwrap_or(login)
+        // Nothing starts this one again if its ssh cannot use the connection.
+        let proven = |mux: &SshMultiplexer| mux.connections.proven();
+        if self.ssh_multiplexer.as_deref().is_some_and(proven) {
+            if let Some((connected, _)) = self.connect_for(SshConnection::Independent, &login, None)
+            {
+                return connected;
+            }
+        }
+        login
     }
 
     fn ssh_command(&self, connection: SshConnection, verbose: bool) -> Command {
@@ -2854,10 +2861,15 @@ impl RemoteSpec {
         cmd
     }
 
-    /// Connect for `login`, a complete command for a login, and return the
-    /// command to start at once instead (`ssh_connect`). None if ssh is to
+    /// Connect for `login`, a complete command for a login (`ssh_connect`).
+    /// The command returned is to start at once instead. None if ssh is to
     /// connect, or needs no connection.
-    fn connect_for(&self, connection: SshConnection, login: &Command) -> Option<Command> {
+    fn connect_for(
+        &self,
+        connection: SshConnection,
+        login: &Command,
+        setups: Option<&std::sync::Arc<WorkerSetups>>,
+    ) -> Option<(Command, crate::ssh_connect::Offer)> {
         let mux = self.ssh_multiplexer.as_ref()?;
         let applies = self.rsh[0].ends_with("ssh")
             && self.receiver_host.is_none()
@@ -2869,7 +2881,11 @@ impl RemoteSpec {
                 SshConnection::Worker | SshConnection::OptionalChannel => false,
             };
         applies
-            .then(|| mux.connections.connect_for(login, &self.host))
+            .then(|| {
+                mux.connections.connect_for(login, &self.host, &|| {
+                    setups.is_some_and(|setups| setups.cancelled())
+                })
+            })
             .flatten()
     }
 
@@ -3266,6 +3282,37 @@ impl RemoteSpec {
         classify_ssh_failure: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<RemoteConn> {
+        let connect = |role, offered: &mut Option<crate::ssh_connect::Offer>| {
+            self.connect_offering(
+                compress,
+                ssh_connection,
+                role,
+                classify_ssh_failure,
+                setups,
+                offered,
+            )
+        };
+        let mut offered = None;
+        let result = connect(role.clone(), &mut offered);
+        let unused = offered
+            .zip(self.ssh_multiplexer.as_ref())
+            .is_some_and(|(offer, mux)| mux.connections.unused(&offer, result.is_err()));
+        if unused {
+            return connect(role, &mut None);
+        }
+        result
+    }
+
+    /// `offered` gets the connection made for the login, if any.
+    fn connect_offering(
+        &self,
+        compress: bool,
+        ssh_connection: SshConnection,
+        role: ConnectionRole,
+        classify_ssh_failure: bool,
+        setups: Option<&std::sync::Arc<WorkerSetups>>,
+        offered: &mut Option<crate::ssh_connect::Offer>,
+    ) -> Result<RemoteConn> {
         if setups.is_some_and(|setups| setups.cancelled()) {
             return Err(SetupCancelled.into());
         }
@@ -3410,8 +3457,11 @@ impl RemoteSpec {
         let worker_setup = setups.map(|setups| setups.begin()).transpose()?;
         if !self.local_process && login.is_none() {
             // Nothing keeps ssh from starting now.
-            if let Some(connected) = self.connect_for(ssh_connection, &cmd) {
+            if let Some((connected, offer)) = self.connect_for(ssh_connection, &cmd, setups) {
                 cmd = connected;
+                *offered = Some(offer);
+            } else if setups.is_some_and(|setups| setups.cancelled()) {
+                return Err(SetupCancelled.into());
             }
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
@@ -4837,7 +4887,6 @@ impl Endpoint {
             crate::ssh_config::SshConfig::for_command(
                 &login,
                 &spec.host,
-                None,
                 crate::ssh_config::Group::Own,
                 std::time::Instant::now() + std::time::Duration::from_millis(250),
                 &|| setups.cancelled(),
