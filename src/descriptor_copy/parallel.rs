@@ -321,12 +321,15 @@ impl Workers {
         let ticket = self.ticket.clone();
         let (made, mut login) = tokio::sync::oneshot::channel();
         // It holds nothing that has to be closed before syq ends.
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(format!("stream-login-{id}"))
             .spawn(move || {
                 let _ = made.send(logins.connect(compress, ticket, settings));
-            })
-            .context("start stream login")?;
+            });
+        if let Err(error) = thread {
+            without_worker(id, &error.into());
+            return Ok(Login::Failed);
+        }
         loop {
             tokio::select! {
                 login = &mut login => {

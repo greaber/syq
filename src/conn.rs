@@ -3073,6 +3073,10 @@ impl RemoteSpec {
             cmd.args(["-q", "-o", "ProxyCommand=false"]);
         }
         cmd.args(&self.rsh[1..]);
+        if connection == SshConnection::Separate {
+            // `-A` there takes precedence over what comes before it.
+            cmd.arg("-a");
+        }
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
             // A persistent master keeps verbose stderr open after detaching;

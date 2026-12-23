@@ -81,7 +81,8 @@ fn command(t: &Tmp, arguments: &[&str]) -> Command {
         .args(["sh", env!("CARGO_BIN_EXE_syq")])
         .args(["cp", "--no-tcp", "--no-progress", "--syq-path"])
         .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
-        .arg(ssh(t))
+        // Asks for something that must not outlast the copy.
+        .arg(format!("{} -A", ssh(t).display()))
         .args(arguments)
         .env("HOME", t.path(""))
         .env("XDG_CONFIG_HOME", t.path("config"))
@@ -328,6 +329,8 @@ fn a_copy_does_not_wait_for_a_login_it_does_not_need() {
         "ConnectTimeout=10",
         "ForwardAgent=no",
         "ClearAllForwardings=yes",
+        // After the one that asks for it.
+        "-A -a ",
     ] {
         assert!(login.contains(option), "{login}");
     }
