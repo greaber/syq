@@ -548,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_fails_leaves_nothing_in_the_way_of_the_others() {
+    fn files_that_fail_leave_nothing_in_the_way_of_the_others() {
         let tree = crate::test_support::tempdir().unwrap();
         let (mut ops, root) = receiver(tree.path());
         CREATED.set(0);
@@ -557,11 +557,14 @@ mod tests {
         let algorithm = crate::hashing::HashAlgorithm::Sha256;
         let wrong = Digest::from_hash(algorithm, &algorithm.hash(b"something else"));
         puts[3].expected_hash = Some(crate::hashing::ExpectedHashes::Single(wrong));
+        // No file can have this time.
+        puts[6].meta.mtime_nsec = 2_000_000_000;
         let results = write(&mut ops, puts);
-        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
-        assert!(results[3].is_err());
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(result.is_err(), [3, 6].contains(&index), "{result:?}");
+        }
         let mut others = names(10);
-        others.remove(3);
+        others.retain(|name| !["13", "16"].contains(&name.as_str()));
         assert_eq!(published(tree.path()), (others, 1));
     }
 
