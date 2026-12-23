@@ -396,8 +396,8 @@ pub(super) fn starting_count(
                     workers: row.get::<_, u32>(2)? as usize,
                     seconds: row.get(3)?,
                     rate: row.get(4)?,
-                    usable: matches!(stored_use, 1 | COMPLETE),
-                    complete: stored_use >= COMPLETE,
+                    usable: stored_use != 0,
+                    complete: stored_use == COMPLETE,
                 });
             }
             evidence.finish_segment();
@@ -407,10 +407,10 @@ pub(super) fn starting_count(
                 if profile == crate::TransportProfile::Local {
                     local.push((run, evidence.clone()));
                 }
-                let found_limit = evidence.searches.found_limit();
+                let alone = found_limit(&evidence.searches.scores);
                 pooled.push_run(run, decay, evidence);
                 // Older runs would still ask for more than storage serves now.
-                if found_limit || pooled.runs.len() == 32 {
+                if alone || pooled.runs.len() == 32 {
                     break;
                 }
             }
@@ -524,17 +524,12 @@ pub(super) struct Observation {
     pub complete: bool,
 }
 
-/// How the `usable` column marks a complete observation, and one that was far
-/// too low to be believed. Older builds read both as usable, and too short to
-/// count.
+/// How the `usable` column marks a complete observation. Older builds read
+/// one as usable, and too short to count.
 const COMPLETE: i64 = 2;
-const DOUBTED: i64 = 3;
 /// The seconds that a complete observation counts for. An ordinary score takes
 /// at least 2.5.
 const COMPLETE_SECONDS: f64 = 0.5;
-/// Storage changed or paused if a count is so many times as fast or as slow
-/// when it is scored again.
-const CHANGED: f64 = 2.0;
 
 impl Observation {
     pub(super) fn from_event(event: &Value) -> Option<Self> {
@@ -560,8 +555,7 @@ impl Observation {
 
     pub(super) fn stored_use(&self) -> i64 {
         match (self.usable, self.complete) {
-            (false, false) => 0,
-            (false, true) => DOUBTED,
+            (false, _) => 0,
             (true, false) => 1,
             (true, true) => COMPLETE,
         }
@@ -587,40 +581,33 @@ struct Segment {
 }
 
 /// What the quick searches of a run found: the newest score of every count.
-/// Storage that pauses or changes spoils scores. That shows once a count is
-/// scored again and differs a lot. Then only the current search still counts.
-/// After a doubt, a score has to confirm what was found before it.
+/// Storage can pause or change, and a search that found a limit knows best
+/// what it serves now. Older scores do not count then.
 #[derive(Clone, Default)]
 struct Searches {
     scores: BTreeMap<usize, f64>,
-    /// The counts of the current search, which scores each once.
+    /// The counts of the current search, which ends with an ordinary interval.
     current: BTreeSet<usize>,
-    doubted: bool,
 }
 
 impl Searches {
     fn push(&mut self, workers: usize, rate: f64) {
-        if self.current.contains(&workers) {
-            self.current.clear();
-        }
-        let same = (self.scores.get(&workers))
-            .map(|&before| rate.max(before) <= CHANGED * rate.min(before));
-        if !same.unwrap_or(!self.doubted) {
-            (self.scores).retain(|workers, _| self.current.contains(workers));
-        }
-        self.doubted = false;
         self.current.insert(workers);
         self.scores.insert(workers, rate);
+        let mut scores = self.scores.clone();
+        scores.retain(|workers, _| self.current.contains(workers));
+        if found_limit(&scores) {
+            self.scores = scores;
+        }
     }
+}
 
-    /// Whether more workers than the best count were slower.
-    fn found_limit(&self) -> bool {
-        let best = self.scores.iter().max_by(|a, b| a.1.total_cmp(b.1));
-        best.is_some_and(|(&workers, &rate)| {
-            let more = self.scores.range(workers + 1..).next();
-            more.is_some_and(|(_, &more)| more < rate * (1.0 - crate::NEAR_BEST_TOLERANCE))
-        })
-    }
+/// Whether more workers did not pay: the most that were tried are not clearly
+/// faster than fewer.
+fn found_limit(scores: &BTreeMap<usize, f64>) -> bool {
+    let mut scores = scores.values().rev();
+    let most = scores.next().copied().unwrap_or_default();
+    scores.any(|fewer| most < crate::first_files::GAIN * fewer)
 }
 
 #[derive(Clone, Default)]
@@ -700,16 +687,6 @@ impl RunEvidence {
     }
 
     fn push(&mut self, observation: Observation) {
-        if !observation.complete || !observation.usable {
-            // Another search follows.
-            self.searches.current.clear();
-        }
-        if observation.complete && !observation.usable {
-            self.finish_segment();
-            self.current = None;
-            self.searches.doubted = true;
-            return;
-        }
         if observation.complete && observation.valid() && observation.rate > 0.0 {
             self.finish_segment();
             self.current = None;
@@ -724,6 +701,7 @@ impl RunEvidence {
             self.spans.push((self.sequence, self.sequence));
             return;
         }
+        self.searches.current.clear();
         let current = (observation.segment, observation.workers);
         if self.current != Some(current) {
             self.finish_segment();
@@ -1748,6 +1726,9 @@ mod tests {
         let tight = search(&[(32, 4.), (64, 3.), (16, 6.), (8, 9.), (4, 6.)]);
         let changed = [good.clone(), dropped.clone(), tight.clone(), long(8, 9.)];
         assert_eq!(hint(&changed), Some(8));
+        // It serves only a few at once now, and those as fast as before.
+        let few = search(&[(32, 100.), (64, 170.), (128, 180.), (48, 140.)]);
+        assert_eq!(hint(&[good.clone(), dropped.clone(), few]), Some(64));
         // The same in a copy that started with a count from before.
         assert_eq!(hint(&[dropped.clone(), tight]), Some(8));
         // It changed during a search, just after a good score. The next counts

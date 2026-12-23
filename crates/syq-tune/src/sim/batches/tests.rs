@@ -433,7 +433,7 @@ fn a_first_copy_gives_up_a_count_from_better_times() {
     let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
     let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
     let start = next.path[0].1 as i64;
-    assert_eq!(scores, [(3, start), (3, start), (2, 32)]);
+    assert_eq!(scores, [(0, start), (0, start), (2, 32)]);
 }
 
 #[test]
@@ -633,6 +633,7 @@ fn a_pause_or_a_change_during_a_copy_teaches_the_right_count() {
         (paused(11500, long(2.65, 2.)), 256),
         // Storage serves fewer at once from then on.
         (changed(60000, 5_000_000, 128), 128),
+        (changed(40000, 2_500_000, 88), 64),
         (changed(40000, 2_500_000, 32), 32),
         (changed(20000, 2_500_000, 8), 8),
     ] {
