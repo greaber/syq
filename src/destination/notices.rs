@@ -262,7 +262,6 @@ fn credentials(spec: &crate::conn::RemoteSpec) -> Credentials {
     let Ok(config) = spec.ssh_config(
         crate::ssh_config::Group::Own,
         Instant::now() + Duration::from_secs(5),
-        &|| false,
     ) else {
         return Credentials::Present;
     };

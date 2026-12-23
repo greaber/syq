@@ -6099,7 +6099,10 @@ fn run_transfer(
                 .bytes_total
                 .load(Relaxed)
                 .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
-            planned > control_copy_bytes(opts.src_remote, true) || sched.outgrew_control()
+            planned > control_copy_bytes(opts.src_remote, true)
+                || sched.outgrew_control()
+                // Known by now: workers can warm while a long plan goes on.
+                || !route_unanswered()
         };
         if small_before_route
             && transport_setup.get().is_none()

@@ -2486,34 +2486,17 @@ pub(crate) struct PendingTcpSetup {
 
 /// The part of a route probe that a copy must not leave behind: it runs
 /// `ssh -G`, and its endpoint keeps the copy's private SSH directory. A copy
-/// that ends without the answer cuts the lookup short and waits for that,
-/// but not for addresses that do not answer.
+/// that ends without the answer waits for the lookup, as the login that has
+/// read the same configuration did, but not for addresses that may never
+/// answer.
 struct RouteLookup {
     abandoned: std::sync::Arc<AtomicBool>,
     over: std::sync::mpsc::Receiver<()>,
 }
 
-impl RouteLookup {
-    /// With the flag that the lookup watches and the sender it drops at its
-    /// end.
-    fn new() -> (
-        Self,
-        std::sync::Arc<AtomicBool>,
-        std::sync::mpsc::Sender<()>,
-    ) {
-        let (looking, over) = std::sync::mpsc::channel();
-        let abandoned = std::sync::Arc::new(AtomicBool::new(false));
-        let lookup = Self {
-            abandoned: abandoned.clone(),
-            over,
-        };
-        (lookup, abandoned, looking)
-    }
-}
-
 impl Drop for RouteLookup {
     fn drop(&mut self) {
-        self.abandoned.store(true, Ordering::Relaxed);
+        self.abandoned.store(true, Ordering::SeqCst);
         let _ = self.over.recv();
     }
 }
@@ -3700,15 +3683,22 @@ impl RemoteSpec {
         };
         validate_advertised_tcp_port(port, ports)?;
         let spec = self.clone();
-        let (lookup, abandoned, looking) = RouteLookup::new();
+        let (looking, over) = std::sync::mpsc::channel::<()>();
+        let abandoned = std::sync::Arc::new(AtomicBool::new(false));
+        let lookup = RouteLookup {
+            abandoned: abandoned.clone(),
+            over,
+        };
         let probe = std::thread::Builder::new()
             .spawn(move || {
                 let start = std::time::Instant::now();
                 let diagnostics = spec.diagnostics.clone();
-                let candidates =
-                    spec.route_candidates(advertised, &|| abandoned.load(Ordering::Relaxed));
-                // Nothing after this outlasts the copy but this thread.
+                let candidates = spec.route_candidates(advertised);
+                // Only this thread can outlast the copy from here on.
                 drop((spec, looking));
+                if abandoned.load(Ordering::SeqCst) {
+                    bail!("the copy needs no data route");
+                }
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(
                     "SYQ_TEST_ROUTE_PROBE_READY_FILE",
@@ -3750,21 +3740,17 @@ impl RemoteSpec {
         port: u16,
         wait: std::time::Duration,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised, &|| false)?, port, wait)
+        probe_candidates(self.route_candidates(advertised)?, port, wait)
     }
 
     /// The addresses to probe, best first.
-    fn route_candidates(
-        &self,
-        advertised: Vec<(String, u32)>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Vec<TcpCandidate>> {
+    fn route_candidates(&self, advertised: Vec<(String, u32)>) -> Result<Vec<TcpCandidate>> {
         if advertised.len() > MAX_ADVERTISED_TCP_ADDRESSES {
             bail!(
                 "TCP listener advertised too many addresses (limit {MAX_ADVERTISED_TCP_ADDRESSES})"
             );
         }
-        let ssh_target = self.ssh_destination(cancelled);
+        let ssh_target = self.ssh_destination();
         let reached_locally = ssh_target
             .as_ref()
             .is_some_and(|target| target.direct && names_this_machine(&target.hostname));
@@ -3867,7 +3853,7 @@ impl RemoteSpec {
 
     /// Where SSH reaches the host: its real name behind an ssh config alias,
     /// and whether this machine connects to that name itself.
-    fn ssh_destination(&self, cancelled: &dyn Fn() -> bool) -> Option<SshDestination> {
+    fn ssh_destination(&self) -> Option<SshDestination> {
         if let Some(receiver) = &self.receiver_host {
             return Some(SshDestination {
                 hostname: receiver.hostname.clone(),
@@ -3887,7 +3873,6 @@ impl RemoteSpec {
         let config = match self.ssh_config(
             crate::ssh_config::Group::Callers,
             std::time::Instant::now() + SSH_DESTINATION_LOOKUP,
-            cancelled,
         ) {
             Ok(config) => config,
             Err(error) => {
@@ -3906,7 +3891,6 @@ impl RemoteSpec {
         &self,
         group: crate::ssh_config::Group,
         deadline: std::time::Instant,
-        cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::ssh_config::SshConfig> {
         crate::ssh_config::SshConfig::query(
             &self.rsh[0],
@@ -3916,7 +3900,7 @@ impl RemoteSpec {
             &self.host,
             group,
             deadline,
-            cancelled,
+            &|| false,
         )
     }
 

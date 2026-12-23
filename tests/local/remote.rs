@@ -1704,6 +1704,18 @@ fn existing_destination_tree(t: &Tmp, changed: bool) {
     }
 }
 
+/// A leaked directory stays; a helper's own cleanup may trail its exit.
+#[cfg(debug_assertions)]
+fn assert_nothing_left(temporary: &Path, context: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut left = private_temporary_leftovers(temporary);
+    while !left.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        left = private_temporary_leftovers(temporary);
+    }
+    assert!(left.is_empty(), "{context}: left {left:?}");
+}
+
 /// For an existing destination, the worker that connects during planning
 /// waits until planning queues a file to send, so an unchanged copy opens no
 /// worker connection. No copy leaves private temporary directories behind.
@@ -1732,15 +1744,7 @@ fn an_early_worker_connects_only_for_a_file_to_send() {
             .count();
         assert_eq!(started.exists(), changed, "{case}: {out:?}");
         assert_eq!(connected > 0, changed, "{case}: {out:?}");
-        // A leaked directory stays; a helper's own cleanup may trail its exit.
-        let leftovers = || private_temporary_leftovers(&temporary);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut left = leftovers();
-        while !left.is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            left = leftovers();
-        }
-        assert!(left.is_empty(), "{case}: left {left:?}: {out:?}");
+        assert_nothing_left(&temporary, &format!("{case}: {out:?}"));
     }
 }
 
@@ -1763,6 +1767,9 @@ fn an_early_worker_connects_before_planning_finishes() {
             .env("SYQ_TEST_QUICK_META_READY_FILE", &held)
             .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &release)
             .env("SYQ_TEST_WORKER_EVENTS", &events)
+            // Settle the route before planning, which a plan this small
+            // would otherwise start without.
+            .envs(tcp.then_some(("SYQ_TEST_REQUIRE_TCP", "1")))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2853,7 +2860,8 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
             for i in 0..2 {
                 write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
             }
-            fs::create_dir(t.path("tmp")).unwrap();
+            let temporary = t.runtime();
+            fs::create_dir(&temporary).unwrap();
             let copy = |remote: &str| {
                 let (src, dst) = if pull { (remote, "") } else { ("", remote) };
                 let mut command = compat_command();
@@ -2870,7 +2878,9 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
                     .env("XDG_CONFIG_HOME", t.path("config"))
                     .env("XDG_CACHE_HOME", t.path("cache"))
                     .env("SYQ_TUNING_CACHE", "")
-                    .env("TMPDIR", t.path("tmp"));
+                    .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+                    .env("XDG_RUNTIME_DIR", &temporary)
+                    .env("TMPDIR", &temporary);
                 command
             };
             if size == 0 {
@@ -2914,7 +2924,7 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
                 // A new tree over TCP starts them all, as if never delayed.
                 assert!(stdout.contains("settled at 16 "), "{context}: {stdout}");
             }
-            assert_eq!(listing(&t.path("tmp")), [""; 0], "{context}");
+            assert_nothing_left(&temporary, &context);
         }
     }
 }
@@ -2957,7 +2967,8 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
     }
 }
 
-/// `ssh -G` runs `Match exec` commands, which can get stuck.
+/// `ssh -G` runs `Match exec` commands, which can take a while. A copy that
+/// needs no data route still waits for them, and then connects nowhere.
 #[cfg(debug_assertions)]
 #[test]
 fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
@@ -2965,12 +2976,14 @@ fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
     let ssh = fake_ssh(&t);
     let script = fs::read_to_string(&ssh).unwrap();
     let lookup = format!(
-        "#!/bin/sh\nfor argument; do\n    [ \"$argument\" = -G ] && {{ echo $$ > '{}'; exec sleep 60; }}\ndone\n",
-        t.s("lookup")
+        "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = -G ]; then\n        : > '{}'\n        /bin/sh -c 'sleep 1; : > \"$1\"' exec '{}'\n        exit 0\n    fi\ndone\n",
+        t.s("started"),
+        t.s("finished")
     );
     executable(&ssh, script.replacen("#!/bin/sh\n", &lookup, 1).as_bytes());
     write(&t.path("src/file"), b"contents");
-    fs::create_dir(t.path("tmp")).unwrap();
+    let temporary = t.runtime();
+    fs::create_dir(&temporary).unwrap();
     // The copy ends only once the lookup runs.
     let (planned, proceed) = (t.path("planned"), t.path("proceed"));
     let mut child = compat_command()
@@ -2985,28 +2998,26 @@ fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
-        .env("TMPDIR", t.path("tmp"))
+        .env("XDG_RUNTIME_DIR", &temporary)
+        .env("TMPDIR", &temporary)
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &planned)
         .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", &proceed)
+        .env("SYQ_TEST_ROUTE_PROBE_READY_FILE", t.path("connecting"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .start()
         .unwrap();
     wait_for_confinement_marker(&mut child, &planned, "the planned copy");
-    let mut lookup = 0;
-    wait_for("the lookup", std::time::Duration::from_secs(4), || {
-        let pid = fs::read_to_string(t.path("lookup")).unwrap_or_default();
-        lookup = pid.trim().parse::<libc::pid_t>().unwrap_or_default();
-        lookup > 0
+    wait_for("the lookup", std::time::Duration::from_secs(5), || {
+        t.path("started").exists()
     });
     release_confinement_barrier(&proceed);
-    // Less than the lookup's own limit.
-    let out = wait_for_child_output(child, std::time::Duration::from_secs(4));
+    let out = wait_for_child_output(child, std::time::Duration::from_secs(10));
     assert_output_ok(&out);
     assert_eq!(read(&t.path("dst/file")), b"contents");
-    // SAFETY: signal 0 only asks whether the process exists.
-    assert_eq!(unsafe { libc::kill(lookup, 0) }, -1, "{lookup} is left");
-    assert_eq!(listing(&t.path("tmp")), [""; 0]);
+    assert!(t.path("finished").exists(), "the lookup outlived the copy");
+    assert!(!t.path("connecting").exists(), "{out:?}");
+    assert_nothing_left(&temporary, "after the lookup");
 }
 
 /// Planning can start workers for a network filesystem before it is over.
