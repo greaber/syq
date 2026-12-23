@@ -278,7 +278,8 @@ fn a_stream_that_becomes_long_gets_the_workers_that_were_refused() {
     write(&t.path("refuses"), b"");
     write(&t.path("refuses-sessions"), b"");
     let data = prng(5 << 20, 12);
-    let (input, log, refuses) = (data.clone(), t.path("log"), t.path("refuses"));
+    let (input, log) = (data.clone(), t.path("log"));
+    let (refuses, hangs) = (t.path("refuses"), t.path("hangs"));
     // The second worker also asks for a session before it logs in itself.
     let go = go_at(&t, 12);
     let small = ["--performance-tuning", "request-size=32K"];
@@ -287,9 +288,12 @@ fn a_stream_that_becomes_long_gets_the_workers_that_were_refused() {
         wait_until("the refusals", || {
             fs::read_to_string(&log).is_ok_and(|log| log.lines().count() == 4)
         });
+        // Or some would be done before the last one starts.
+        write(&hangs, b"");
         fs::remove_file(refuses).unwrap();
         let written = std::thread::spawn(move || pipe.write_all(&input[1..]).unwrap());
         go();
+        fs::remove_file(hangs).unwrap();
         written.join().unwrap();
     });
     assert_eq!(read(&t.path("target")), data);
