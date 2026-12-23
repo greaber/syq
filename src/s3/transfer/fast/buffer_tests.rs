@@ -140,9 +140,10 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!([200, 5000].map(upload), [(32, 32); 2]);
     // One larger file hardly changes how a batch of others is copied. They are
     // read ahead of their requests only as far as memory is set aside for it.
-    let mut mixed = [5 * MIB; 400];
-    mixed[7] = 20 * MIB;
-    assert_eq!(objects(Route::Upload, &mixed), (255, 64));
+    let mut files = [5 * MIB; 400];
+    assert_eq!(objects(Route::Upload, &files), (256, 51));
+    files[7] = 20 * MIB;
+    assert_eq!(objects(Route::Upload, &files), (255, 51));
     // The usual part of a download is 8 MiB.
     assert_eq!(objects(Route::Download, &[17 * MIB; 1000]), (85, 85));
     let copy = Route::ServerCopy {

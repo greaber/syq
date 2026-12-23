@@ -307,6 +307,7 @@ impl Engine {
         let average = bytes / count;
         let tiny = average < 1024 * 1024;
         let route = &self.options.route;
+        let counted = matches!(route, Route::Upload | Route::Download);
         let single_request = largest
             <= if route.is_server_copy() {
                 self.copy_request_limit(largest)
@@ -377,7 +378,7 @@ impl Engine {
         } else if tiny {
             // Mostly small objects, with a few in parts.
             256
-        } else if matches!(route, Route::Upload | Route::Download) {
+        } else if counted {
             // Each may need a few open files beside its requests.
             let objects = (PARTS_IN_PROGRESS as u64 * count / requests) as usize;
             objects.min(small_capacity(0)?).max(MULTIPART_OBJECTS)
@@ -406,8 +407,9 @@ impl Engine {
             }
             capacity.min(requests)
         };
-        let (initial, gradual) =
-            self.initial_requests(tiny, small_upload, single_request, capacity);
+        // A few objects in parts do not make a batch start with more requests.
+        let mostly_single = single_request || counted && requests < 2 * count;
+        let (initial, gradual) = self.initial_requests(tiny, small_upload, mostly_single, capacity);
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
         if let (divided @ 1.., bytes) = divided {
