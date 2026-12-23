@@ -764,6 +764,7 @@ impl Engine {
             let args = self.args.clone();
             let local::UploadPlan {
                 sources: mut plan,
+                found,
                 mut prune,
                 ignored,
                 excluded,
@@ -773,6 +774,7 @@ impl Engine {
             self.progress.files_excluded.fetch_add(excluded, Relaxed);
             super::diagnostics::elapsed(scanning, "source_plan", plan.len() as u64);
             if let Some(results) = self.progress.results_writer() {
+                results.emit_sources(found.into_iter());
                 results.mapping_metadata(
                     plan.iter()
                         .filter_map(|s| s.metadata.map(|m| (s.key.as_bytes().to_vec(), m))),
@@ -3253,6 +3255,8 @@ impl Engine {
             .source_bucket()
             .unwrap_or(&self.options.bucket);
         let mut out = Vec::new();
+        let mut found = Vec::new();
+        let tells_sources = crate::results::tells_sources(&self.args);
         let mut undecided_where = Vec::new();
         let mut selected_paths = Vec::new();
         let track_empty_markers = self.options.route.between_buckets()
@@ -3474,6 +3478,9 @@ impl Engine {
             }
             let objects: Box<dyn Iterator<Item = Result<_>> + Send + '_> =
                 if let Some(exact) = exact {
+                    if tells_sources {
+                        found.push(crate::native_rm::object_key(&exact.key));
+                    }
                     let kind = exact.kind();
                     let directory = client::is_directory_marker(&exact.key, exact.size);
                     Box::new(std::iter::once(Ok((
@@ -3513,8 +3520,12 @@ impl Engine {
                     if self.args.delete {
                         prune.scope(path.as_bytes());
                     }
+                    let found = &mut found;
                     Box::new(listed.into_entries().filter_map(
                         move |(object, size, service_time)| {
+                            if tells_sources {
+                                found.push(crate::native_rm::object_key(&object));
+                            }
                             (|| {
                                 let suffix = object.strip_prefix(&prefix).context(
                                     "S3 listing returned a key outside the requested prefix",
@@ -3668,6 +3679,7 @@ impl Engine {
             );
         }
         if let Some(results) = self.progress.results_writer() {
+            results.emit_sources(found.into_iter());
             results.mapping_metadata(
                 out.iter()
                     .filter_map(|j| j.metadata().map(|m| (j.path.as_bytes().to_vec(), m))),

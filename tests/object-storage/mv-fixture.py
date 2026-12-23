@@ -35,6 +35,10 @@ UPLOADS = {}
 # A key whose first download changes an object: (key, data), or None as data
 # to delete it.
 ON_GET = {}
+# A prefix whose first listing is the last to show an object: its key.
+AFTER_LIST = {}
+# A key whose first upload calls a function.
+ON_PUT = {}
 # The keys of every deletion.
 DELETED = []
 # How often each key's metadata was asked for.
@@ -161,6 +165,8 @@ class Handler(fake_s3.Handler):
                 continue
             with LOCK:
                 data = OBJECTS[key]
+                if AFTER_LIST.get(prefix) == key:
+                    del OBJECTS[AFTER_LIST.pop(prefix)]
             contents.append(f'<Contents><Key>{escape(key)}</Key><Size>{len(data)}</Size>'
                             f'<ETag>{escape(etag(data))}</ETag>'
                             '<LastModified>2020-09-13T12:26:40.000Z</LastModified></Contents>')
@@ -183,6 +189,9 @@ class Handler(fake_s3.Handler):
             self.copy(key)
             return
         with LOCK:
+            uploaded = ON_PUT.pop(key, None)
+            if uploaded:
+                uploaded()
             if self.headers.get('If-None-Match') == '*' and key in OBJECTS:
                 self.reply(412, b'<Error><Code>PreconditionFailed</Code></Error>')
                 return
@@ -272,7 +281,7 @@ def connection(port):
     return ['--s3-endpoint', f'http://127.0.0.1:{port}', '--s3-region', 'us-east-1', '--s3-retries=1']
 
 
-def changed_during_comparison(s3):
+def stand_in_for_ssh():
     # The remote half runs the same executable without storage credentials.
     # The ssh command ends in the shell command for the server.
     ssh = Path(TEMP, 'ssh')
@@ -285,6 +294,10 @@ exec /bin/sh -c "$arg"
 """)
     ssh.chmod(0o700)
     ENV['PATH'] = TEMP + os.pathsep + ENV['PATH']
+
+
+def changed_during_comparison(s3):
+    stand_in_for_ssh()
     key = 'moving/source'
     target = Path(TEMP, 'target')
     for destination in ([], ['--to', 'server', '--syq-path', SYQ]):
@@ -311,6 +324,19 @@ def mv_case(s3):
     run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'moved/outgoing', '--into', 'back'])
     assert Path(TEMP, 'back', 'outgoing', 'sub', 'two').read_bytes() == b'second'
     assert not any(key.startswith('moved/outgoing/') for key in OBJECTS), OBJECTS.keys()
+    # Between a server and the bucket, where the copy runs on the server.
+    stand_in_for_ssh()
+    (tree / 'sub').mkdir(parents=True)
+    (tree / 'sub' / 'two').write_bytes(b'second')
+    server = ['--syq-path', SYQ]
+    run(['mv', '--from', 'server', *server, '--src-dir', 'outgoing', '--to', 's3://bucket', *s3,
+         '--into', 'there'])
+    assert not tree.exists()
+    assert OBJECTS['there/outgoing/sub/two'] == b'second'
+    run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'there/outgoing',
+         '--to', 'server', *server, '--into', 'here'])
+    assert Path(TEMP, 'here', 'outgoing', 'sub', 'two').read_bytes() == b'second'
+    assert not any(key.startswith('there/') for key in OBJECTS), OBJECTS.keys()
     # A key added under the sources once the copy is downloading stays: the
     # move lists its sources before the copy and removes only those.
     OBJECTS['growing/one'] = b'one'
@@ -320,8 +346,44 @@ def mv_case(s3):
     assert 'growing/one' not in OBJECTS, OBJECTS.keys()
     assert OBJECTS['growing/added'] == b'added', OBJECTS.keys()
     assert not Path(TEMP, 'grown', 'growing', 'added').exists()
-    assert b'kept 1 entry added or replaced in the sources during the move' in result.stderr, result.stderr
+    assert b'kept 1 entry added, replaced or moved in the sources during the move' in result.stderr, result.stderr
     assert b'growing/added' in result.stderr, result.stderr
+    # What is away while the copy looks is not copied, and stays if it is back
+    # when the sources are removed: an object that its listing leaves out, and
+    # a file.
+    OBJECTS.update({'away/one': b'one', 'away/other': b'other'})
+    AFTER_LIST['away/'] = 'away/other'
+    ON_GET['away/one'] = ('away/other', b'other')
+    result = run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'away', '--into', 'home'])
+    assert not AFTER_LIST and not ON_GET, (AFTER_LIST, ON_GET)
+    assert os.listdir(Path(TEMP, 'home', 'away')) == ['one']
+    assert [key for key in OBJECTS if key.startswith('away/')] == ['away/other'], OBJECTS.keys()
+    assert b'away/other' in result.stderr, result.stderr
+    away, aside = Path(TEMP, 'away'), Path(TEMP, 'aside')
+    away.mkdir()
+    (away / 'one').write_bytes(b'one')
+    (away / 'other').write_bytes(b'other')
+    listed, go_on = Path(TEMP, 'listed'), Path(TEMP, 'go-on')
+    hold = {'SYQ_TEST_HOLD_MOVE_REMOVAL': 'listing',
+            'SYQ_TEST_MOVE_REMOVAL_READY_FILE': str(listed),
+            'SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE': str(go_on)}
+
+    def leave():
+        while not listed.exists():
+            time.sleep(0.01)
+        (away / 'other').rename(aside)
+        go_on.touch()
+
+    threading.Thread(target=leave, daemon=True).start()
+    ON_PUT['moved/away/one'] = lambda: aside.rename(away / 'other')
+    ENV.update(hold)
+    result = run(['mv', '--src-dir', 'away', '--to', 's3://bucket', *s3, '--into', 'moved'])
+    for name in hold:
+        del ENV[name]
+    assert OBJECTS['moved/away/one'] == b'one'
+    assert 'moved/away/other' not in OBJECTS, OBJECTS.keys()
+    assert os.listdir(away) == ['other'] and (away / 'other').read_bytes() == b'other'
+    assert b'away/other' in result.stderr, result.stderr
     # The removal looks a named key up again after the copy. What was created
     # beneath it since was not selected, and stays. One that someone else has
     # deleted is not deleted again.

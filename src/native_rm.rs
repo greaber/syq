@@ -73,13 +73,40 @@ const REPORT_DELAY: Duration = Duration::from_millis(10);
 /// since and is kept, and so is every directory that then still holds
 /// something. Each entry is the `listed_key` a dry run reported for it.
 #[derive(Debug, Default)]
-pub(crate) struct Listed(std::collections::HashSet<[u8; 16]>);
+pub(crate) struct Listed(std::collections::HashSet<EntryKey>);
+
+pub(crate) type EntryKey = [u8; 16];
+
+/// The `listed_key` of what a copy found at `relative` beneath the source it
+/// was given as `source`, to tell which of the listed entries it has seen.
+pub(crate) fn source_key(
+    source: &[u8],
+    relative: &[u8],
+    (dev, ino, mode): (u64, u64, u32),
+) -> EntryKey {
+    let identity = Identity {
+        dev,
+        ino,
+        file_type: mode & MODE_TYPE_MASK,
+    };
+    if relative.is_empty() {
+        return listed_key(identity, source);
+    }
+    listed_key(identity, &join_label(source, relative))
+}
+
+/// The key of an object in a bucket, which has no other identity.
+pub(crate) fn object_key(key: &str) -> EntryKey {
+    let mut hashed = [0; 16];
+    hashed.copy_from_slice(&blake3::hash(key.as_bytes()).as_bytes()[..16]);
+    hashed
+}
 
 /// An entry's key in a `Listed`: a hash of its path, as removal outcomes
 /// spell it, and of the device, inode and file type it had. A file edited
 /// in place keeps its key; an entry replaced by another, such as a symlink
 /// by a file or a directory by a new directory, counts as new.
-fn listed_key(identity: Identity, path: &[u8]) -> [u8; 16] {
+fn listed_key(identity: Identity, path: &[u8]) -> EntryKey {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&identity.dev.to_le_bytes());
     hasher.update(&identity.ino.to_le_bytes());
@@ -91,16 +118,25 @@ fn listed_key(identity: Identity, path: &[u8]) -> [u8; 16] {
 }
 
 impl Listed {
-    pub(crate) fn insert(&mut self, key: [u8; 16]) {
+    pub(crate) fn insert(&mut self, key: EntryKey) {
         self.0.insert(key);
     }
 
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8; 16]> {
+    /// Leave an entry out, and tell whether it was there.
+    pub(crate) fn take(&mut self, key: &EntryKey) -> bool {
+        self.0.remove(key)
+    }
+
+    pub(crate) fn contains(&self, key: &EntryKey) -> bool {
+        self.0.contains(key)
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &EntryKey> {
         self.0.iter()
     }
 
     fn holds(&self, identity: Identity, path: &[u8]) -> bool {
-        self.0.contains(&listed_key(identity, path))
+        self.contains(&listed_key(identity, path))
     }
 }
 

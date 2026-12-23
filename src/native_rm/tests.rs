@@ -1287,6 +1287,49 @@ fn a_busy_worker_leaves_what_it_set_aside_to_idle_ones() {
     }
 }
 
+/// A move's copy tells what it finds, and the removal goes by that. So both have
+/// to call an entry the same, however the source was named.
+#[test]
+fn a_copy_calls_what_it_finds_what_a_listing_calls_it() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let tree = temp.path().join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(tree.join("sub/file"), b"x").unwrap();
+    symlink("file", tree.join("sub/link")).unwrap();
+    for source in ["tree", "tree/", "./tree", "tree/../tree"] {
+        for kind in [NativeRemoveKind::Directory, NativeRemoveKind::Contents] {
+            let mut listed = Vec::new();
+            remove(
+                Some(temp.path().as_os_str().as_bytes()),
+                None,
+                &[selector(source.as_bytes(), kind)],
+                false,
+                true,
+                2,
+                &mut |_| Ok(()),
+                &mut |batch| {
+                    listed.extend(batch.into_iter().filter_map(|outcome| outcome.listed_key));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let mut found = Vec::new();
+            for relative in ["", "sub", "sub/file", "sub/link"] {
+                if relative.is_empty() && kind == NativeRemoveKind::Contents {
+                    continue;
+                }
+                let metadata = fs::symlink_metadata(tree.join(relative)).unwrap();
+                let identity = (metadata.dev(), metadata.ino(), metadata.mode());
+                let (source, relative) = (source.as_bytes(), relative.as_bytes());
+                found.push(source_key(source, relative, identity));
+            }
+            listed.sort();
+            found.sort();
+            assert_eq!(listed, found, "{source} {kind:?}");
+        }
+    }
+}
+
 /// A move removes only what it copied. What replaced it during the removal is
 /// kept, as what replaced it before is.
 #[test]

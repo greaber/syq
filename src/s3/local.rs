@@ -263,6 +263,9 @@ pub(super) fn filter_directory_markers<T>(
 
 pub(super) struct UploadPlan {
     pub sources: Vec<Source>,
+    /// What a move's copy tells of all that it found, also what it needs no
+    /// object for (`ResultsWriter::emit_sources`).
+    pub found: Vec<crate::native_rm::EntryKey>,
     pub prune: super::prune::Plan,
     pub ignored: u64,
     pub excluded: u64,
@@ -333,6 +336,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         }
     }
     let mut out = Vec::new();
+    let mut found = Vec::new();
     let mut claims = BTreeMap::new();
     // Resolve and check every selector before walking any tree, so a bad
     // selector fails at once. Named symlinks are reported together.
@@ -460,6 +464,10 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         }
         let mut stack = vec![(source, selection == SourceSelection::Contents, true)];
         while let Some((mut source, contents, selected_root)) = stack.pop() {
+            if crate::results::tells_sources(args) {
+                let identity = (source.meta.dev, source.meta.ino, source.meta.mode);
+                found.push(crate::native_rm::source_key(&source.label, b"", identity));
+            }
             // Directory roots restart anchoring; explicit leaves match their
             // source basename, independently of destination placement.
             let ignored = if selected_root {
@@ -574,6 +582,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     );
     Ok(UploadPlan {
         sources: out,
+        found,
         prune,
         ignored: ignored_count,
         excluded,

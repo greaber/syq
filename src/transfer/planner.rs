@@ -1295,6 +1295,12 @@ impl Planner<'_> {
                     }
                 }
                 pl.progress.scanned.fetch_add(batch.len() as u64, Relaxed);
+                if let Some(results) = pl.progress.results_writer() {
+                    results.emit_sources(batch.iter().map(|entry| {
+                        let identity = (entry.dev, entry.ino, entry.mode);
+                        crate::native_rm::source_key(src_root, &entry.path, identity)
+                    }));
+                }
                 pl.handle_scanned_batch(batch, src_root, &sub, dst_root, shown)
             },
         )?;

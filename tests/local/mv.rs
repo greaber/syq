@@ -694,9 +694,87 @@ fn mv_keeps_entries_added_to_the_sources_during_the_copy() {
         assert_eq!(read(&source("tree/later/added")), b"added");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("kept 2 entries added or replaced in the sources during the move")
+            stderr
+                .contains("kept 2 entries added, replaced or moved in the sources during the move")
                 && stderr.contains("tree/added")
                 && stderr.contains("tree/later/added"),
+            "remote={remote}: {stderr}"
+        );
+    }
+}
+
+/// What is away while the copy looks for its sources is not copied. It stays if
+/// it is back when they are removed, although it was there when the move began.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_entries_that_were_away_when_the_copy_looked() {
+    for remote in [false, true] {
+        let t = Tmp::new();
+        let home = t.s("remote-home");
+        let source = |path: &str| {
+            if remote {
+                t.path(&format!("remote-home/{path}"))
+            } else {
+                t.path(path)
+            }
+        };
+        for file in ["a", "later/stays", "later/file", "later/directory/inside"] {
+            write(&source(&format!("tree/{file}")), file.as_bytes());
+        }
+        // A destination that exists makes even a local move copy.
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let mut args = vec!["mv"];
+        if remote {
+            args.extend(["--from", "fake", "-C", &home]);
+        }
+        let dest = t.s("dest");
+        args.extend(["--src-dir", "tree", "--into", &dest]);
+        let mut command = if remote {
+            remote_verb(&t, &args)
+        } else {
+            verb(&t, &args)
+        };
+        let scan = (t.path("scan-ready"), t.path("scan-continue"));
+        let removal = (t.path("removal-ready"), t.path("removal-continue"));
+        let mut child = command
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &scan.0)
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &scan.1)
+            .env("SYQ_TEST_HOLD_MOVE_REMOVAL", "removal")
+            .env("SYQ_TEST_MOVE_REMOVAL_READY_FILE", &removal.0)
+            .env("SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE", &removal.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The move has listed everything, and the copy waits before it reads
+        // `tree/later`.
+        wait_for_confinement_marker(&mut child, &scan.0, "source scan of later");
+        for name in ["file", "directory"] {
+            fs::rename(source(&format!("tree/later/{name}")), source(name)).unwrap();
+        }
+        release_confinement_barrier(&scan.1);
+        wait_for_confinement_marker(&mut child, &removal.0, "removal");
+        for name in ["file", "directory"] {
+            fs::rename(source(name), source(&format!("tree/later/{name}"))).unwrap();
+        }
+        release_confinement_barrier(&removal.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+
+        assert_eq!(read(&t.path("dest/tree/later/stays")), b"later/stays");
+        assert!(!t.path("dest/tree/later/file").exists());
+        assert!(!t.path("dest/tree/later/directory").exists());
+        assert!(!source("tree/a").exists());
+        assert!(!source("tree/later/stays").exists());
+        for file in ["later/file", "later/directory/inside"] {
+            assert_eq!(read(&source(&format!("tree/{file}"))), file.as_bytes());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("kept 2 entries")
+                && stderr.contains("tree/later/file")
+                && stderr.contains("tree/later/directory"),
             "remote={remote}: {stderr}"
         );
     }

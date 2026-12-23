@@ -53,11 +53,21 @@ pub(crate) enum ReceiverListing {
     Explained,
 }
 
+/// The type of the records that only `syq mv` reads (`emit_sources`).
+pub(crate) const SOURCES: &str = "move_sources";
+
+/// Whether this is the copy of a move, which removes only what it finds.
+pub(crate) fn tells_sources(args: &Args) -> bool {
+    args.copy_policy.moving && !args.dry_run
+}
+
 pub struct ResultsWriter {
     schema_version: u64,
     /// A restricted destination reports the changes it settled itself, and
     /// the failures it saw, so this coordinator leaves those records to it.
     destination_reports: bool,
+    /// This is a move's copy, which tells what sources it finds (`emit_sources`).
+    tells_sources: bool,
     parent: Option<Arc<ResultsWriter>>,
     phase_result: Mutex<Option<serde_json::Value>>,
     mapping_metadata: std::sync::OnceLock<
@@ -627,6 +637,7 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
     }
     writer.destination_reports =
         args.output.relay_results && crate::destination::reports_results(args);
+    writer.tells_sources = tells_sources(args);
     let writer = Arc::new(writer);
     let run_id = {
         let mut bytes = [0u8; 16];
@@ -725,6 +736,7 @@ impl ResultsWriter {
         ResultsWriter {
             schema_version: SCHEMA_VERSION,
             destination_reports: false,
+            tells_sources: false,
             parent: None,
             phase_result: Mutex::new(None),
             mapping_metadata: Default::default(),
@@ -772,6 +784,24 @@ impl ResultsWriter {
             "kind": kind,
             "class": "safety_limit",
         }));
+    }
+
+    /// For `syq mv`, whose copy this is: what it finds of its sources, by their
+    /// keys (`native_rm::source_key` or `object_key`). The move removes no
+    /// others. Nothing for any other copy.
+    pub(crate) fn emit_sources(&self, keys: impl Iterator<Item = crate::native_rm::EntryKey>) {
+        if !self.tells_sources {
+            return;
+        }
+        let keys: Vec<u8> = keys.flatten().collect();
+        // One line can be passed on from a server, which limits its length.
+        for keys in keys.chunks(4096 * std::mem::size_of::<crate::native_rm::EntryKey>()) {
+            use base64::Engine as _;
+            self.write(serde_json::json!({
+                "type": SOURCES,
+                "keys": base64::engine::general_purpose::STANDARD_NO_PAD.encode(keys),
+            }));
+        }
     }
 
     pub fn emit_selection_result(&self, selection: &SelectionResultRecord) {
