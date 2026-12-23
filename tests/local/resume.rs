@@ -32,11 +32,12 @@ fn measured_history_seeds_auto_tuning() {
             .run()
             .unwrap()
     };
-    write(&t.path("src"), b"remembered start");
+    // Too large for one worker on the control connection, like the others.
+    write(&t.path("src"), &prng(300 << 10, 1));
 
     // The worker-path history records a two-file copy even on a fast link.
-    write(&t.path("seed-src/one"), b"one");
-    write(&t.path("seed-src/two"), b"two");
+    write(&t.path("seed-src/one"), &prng(200 << 10, 2));
+    write(&t.path("seed-src/two"), &prng(200 << 10, 3));
     assert_output_ok(&run("seed-src/", "seed", None, false));
     tuning::seed_start_from_last_run(&cache, 1);
     let automatic = run("src", "auto", None, false);

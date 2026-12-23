@@ -2052,3 +2052,23 @@ fn an_idle_hello_expires_but_completed_transfers_have_no_hello_deadline() {
     input.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"data");
 }
+
+#[test]
+fn input_must_repeat_the_hello_of_the_command_line() {
+    let skip = |input: &'static [u8]| {
+        let mut rest = Vec::new();
+        super::SkipRepeated {
+            inner: input,
+            repeated: b"hello".to_vec(),
+        }
+        .read_to_end(&mut rest)
+        .map(|_| rest)
+    };
+    assert_eq!(skip(b"hellorequest").unwrap(), b"request");
+    assert_eq!(skip(b"hello").unwrap(), b"");
+    assert_eq!(
+        skip(b"other request").unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(skip(b"hel").unwrap_err().kind(), ErrorKind::UnexpectedEof);
+}

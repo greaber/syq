@@ -399,9 +399,15 @@ fn filesystem_hint(file: &File) -> Option<FilesystemHint> {
         return None;
     }
     #[cfg(target_os = "linux")]
-    let kind = file_system.facts().kind.to_string();
+    let (kind, network) = {
+        let facts = file_system.facts();
+        (facts.kind.to_string(), facts.network)
+    };
     #[cfg(target_os = "macos")]
-    let kind = String::from_utf8_lossy(file_system.kind()).into_owned();
+    let (kind, network) = (
+        String::from_utf8_lossy(file_system.kind()).into_owned(),
+        false,
+    );
     let mut hasher = blake3::Hasher::new();
     hasher.update(kind.as_bytes());
     hasher.update(fsid);
@@ -409,6 +415,7 @@ fn filesystem_hint(file: &File) -> Option<FilesystemHint> {
         identity: hasher.finalize().to_hex().to_string(),
         kind,
         device: file.metadata().ok()?.dev(),
+        network,
     })
 }
 
@@ -1236,8 +1243,7 @@ impl FsOps {
 
     fn anchor_destination(
         &mut self,
-        expected_dev: u64,
-        expected_ino: u64,
+        expected: Option<(u64, u64)>,
         request_prefix: &[u8],
     ) -> Result<DescriptorTicket> {
         let selection = self
@@ -1247,13 +1253,15 @@ impl FsOps {
         if !selection.missing.is_empty() {
             bail!("destination directory has not been created");
         }
-        let anchor = selection.anchor()?;
-        if (anchor.dev, anchor.ino) != (expected_dev, expected_ino) {
-            bail!(
-                "destination root changed identity (expected {expected_dev}:{expected_ino}, found {}:{})",
-                anchor.dev,
-                anchor.ino
-            );
+        if let Some((dev, ino)) = expected {
+            let anchor = selection.anchor()?;
+            if (anchor.dev, anchor.ino) != (dev, ino) {
+                bail!(
+                    "destination root changed identity (expected {dev}:{ino}, found {}:{})",
+                    anchor.dev,
+                    anchor.ino
+                );
+            }
         }
         let ticket = self.descriptor_session.register(selection.directory)?;
         let directory = self.descriptor_session.acquire(&ticket)?;

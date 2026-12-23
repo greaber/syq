@@ -986,6 +986,33 @@ impl Drop for DonorReservation {
     }
 }
 
+/// When workers that wait for planning to find file work may connect.
+enum EarlyConnection {
+    /// As soon as there is some.
+    Open,
+    /// After `patience`, or once there is more than these files and bytes.
+    Hold {
+        patience: Duration,
+        files: usize,
+        bytes: u64,
+    },
+    /// The whole plan goes over the control connection.
+    Control,
+}
+
+impl EarlyConnection {
+    /// Let workers connect if a held plan has no room for this much more.
+    /// Returns whether it did.
+    fn outgrown_by(&mut self, more_files: usize, more_bytes: u64) -> bool {
+        let outgrown = matches!(self, Self::Hold { files, bytes, .. }
+            if more_files > *files || more_bytes > *bytes);
+        if outgrown {
+            *self = Self::Open;
+        }
+        outgrown
+    }
+}
+
 struct Inner {
     snapshot_donors: HashSet<(u64, u64)>,
     /// Workers that can still use a job index between queue operations.
@@ -1023,6 +1050,7 @@ struct Inner {
     /// empty destination, a selected source file before destination
     /// namespace checks and directory creation make it runnable.
     file_work_anticipated: bool,
+    early_connection: EarlyConnection,
     scan_done: bool,
     /// Source-wide preflights passed; more validated jobs may still arrive.
     work_released: bool,
@@ -1326,6 +1354,7 @@ impl Sched {
                 fast_batches: 0,
                 fast_groups: Vec::new(),
                 file_work_anticipated: false,
+                early_connection: EarlyConnection::Open,
                 scan_done: false,
                 work_released: false,
                 trickle_batch: None,
@@ -1421,7 +1450,12 @@ impl Sched {
             (idx, inner)
         });
         inner.files.push((size, Reverse(FileOrder::new(idx))));
-        if !std::mem::replace(&mut inner.file_work_anticipated, true) {
+        let outgrew = inner.early_connection.outgrown_by(1, size);
+        if let EarlyConnection::Hold { files, bytes, .. } = &mut inner.early_connection {
+            *files -= 1;
+            *bytes -= size;
+        }
+        if !std::mem::replace(&mut inner.file_work_anticipated, true) || outgrew {
             // Also wake the workers waiting to learn whether there is file work.
             self.file_work_cv.notify_all();
         }
@@ -1669,28 +1703,76 @@ impl Sched {
     /// namespace and directory work for a batch whose regular files are all
     /// work, as for an empty destination. Otherwise the first queued file
     /// signals file work.
-    pub fn anticipate_file_work(&self) {
+    pub fn anticipate_file_work(&self, files: usize, bytes: u64) {
         let mut inner = self.inner.lock().unwrap();
+        let outgrew = inner.early_connection.outgrown_by(files, bytes);
         let first = !inner.file_work_anticipated;
         inner.file_work_anticipated = true;
         drop(inner);
-        if first {
+        if first || outgrew {
             self.file_work_cv.notify_all();
         }
+    }
+
+    /// Have workers that wait for file work connect only once planning has
+    /// taken `patience` longer or found more than this. A plan complete
+    /// before then can do without them (`plan_fits_control`).
+    pub fn hold_early_connections(&self, patience: Duration, files: usize, bytes: u64) {
+        self.inner.lock().unwrap().early_connection = EarlyConnection::Hold {
+            patience,
+            files,
+            bytes,
+        };
+    }
+
+    /// Workers are about to start whatever the plan's size.
+    pub fn open_early_connections(&self) {
+        self.inner.lock().unwrap().early_connection = EarlyConnection::Open;
+        self.file_work_cv.notify_all();
+    }
+
+    /// The plan is complete. Whether it is small enough for the control
+    /// connection, and no worker has begun to connect for it. The workers
+    /// held back then wait for `scan_done`.
+    pub fn plan_fits_control(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let fits = matches!(inner.early_connection, EarlyConnection::Hold { .. });
+        if fits {
+            inner.early_connection = EarlyConnection::Control;
+        }
+        fits
     }
 
     /// Wait to learn whether planning found file work. False means the scan
     /// ended or aborted without any, so an eager worker need not connect.
     pub fn wait_for_anticipated_file_work(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
+        let mut held = None;
         loop {
-            if inner.file_work_anticipated {
-                return true;
+            let settled = inner.scan_done || inner.abort;
+            if !inner.file_work_anticipated {
+                if settled {
+                    return false;
+                }
+                inner = self.file_work_cv.wait(inner).unwrap();
+                continue;
             }
-            if inner.scan_done || inner.abort {
-                return false;
+            match inner.early_connection {
+                EarlyConnection::Hold { patience, .. } if !settled => {
+                    let since = *held.get_or_insert_with(Instant::now);
+                    let left = patience.saturating_sub(since.elapsed());
+                    if left.is_zero() {
+                        inner.early_connection = EarlyConnection::Open;
+                        self.file_work_cv.notify_all();
+                        return true;
+                    }
+                    inner = self.file_work_cv.wait_timeout(inner, left).unwrap().0;
+                }
+                EarlyConnection::Control if !settled => {
+                    inner = self.file_work_cv.wait(inner).unwrap();
+                }
+                _ => return true,
             }
-            inner = self.file_work_cv.wait(inner).unwrap();
         }
     }
 

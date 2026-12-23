@@ -1,20 +1,21 @@
 use super::*;
 
-/// The planner alone uses the destination during the scan and finalization.
-/// Between those phases a worker may own it, after all lookups have settled.
-pub(super) struct DestinationControl<'a>(pub(super) &'a mut Option<Box<dyn Conn>>);
+/// A control connection. The planner alone uses it during the scan and
+/// finalization. Between those phases a worker may own it, after all lookups
+/// have settled.
+pub(super) struct PlannerControl<'a>(pub(super) &'a mut Option<Box<dyn Conn>>);
 
-impl std::ops::Deref for DestinationControl<'_> {
+impl std::ops::Deref for PlannerControl<'_> {
     type Target = dyn Conn;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_deref().expect("planner owns the destination")
+        self.0.as_deref().expect("planning owns the control")
     }
 }
 
-impl std::ops::DerefMut for DestinationControl<'_> {
+impl std::ops::DerefMut for PlannerControl<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_deref_mut().expect("planner owns the destination")
+        self.0.as_deref_mut().expect("planning owns the control")
     }
 }
 
@@ -22,7 +23,7 @@ pub(super) struct Planner<'a> {
     /// Bounded parent cache, only for newly created rsync leaves without -p.
     pub(super) directory_expression_sources: std::collections::HashMap<PathBytes, PathBytes>,
     pub(super) unselected_dirs: std::collections::HashSet<PathBytes>,
-    pub(super) dst: DestinationControl<'a>,
+    pub(super) dst: PlannerControl<'a>,
     pub(super) sched: &'a Sched,
     pub(super) progress: &'a Progress,
     pub(super) opts: &'a Opts,
@@ -137,6 +138,9 @@ pub(super) struct Planner<'a> {
     pub(super) selected_root_metadata: bool,
     pub(super) exact_condition: TargetCondition,
     pub(super) mutation_root_condition: TargetCondition,
+    /// The new destination directory, if the receiver holds it open and
+    /// resolves every path beneath it: no other can take its place.
+    pub(super) held_root: Option<Entry>,
     /// A missing retained operator directory: (request prefix, creation
     /// condition, whether it is the destination root). Create it only after
     /// final-destination conflict checks. Restricted transfers use the
@@ -699,19 +703,42 @@ impl Planner<'_> {
         }
         let control = self.dst.0.take().expect("planning owns the control");
         opts.ssh_channels
-            .upload_control
-            .set(Mutex::new(Some(control)))
-            .unwrap_or_else(|_| unreachable!("one upload plan"));
+            .lend_control(CONTROL_WORKER, false, control);
         Some(idx)
+    }
+
+    /// Called after planning a small copy with one remote side, whose files
+    /// each fit in a batch: let worker zero copy them over the connection
+    /// that planned them. False means that workers need their own, as when
+    /// one has begun to connect.
+    pub(super) fn lend_small_copy_control(&mut self, source: &mut PlannerControl) -> bool {
+        // As for a single upload, directory modes must not depend on it.
+        if !self.directory_restorations.is_empty() || !self.sched.plan_fits_control() {
+            return false;
+        }
+        let opts = self.opts;
+        let control = if opts.src_remote {
+            &mut *source.0
+        } else {
+            &mut *self.dst.0
+        };
+        let control = control.take().expect("planning owns the control");
+        opts.ssh_channels.lend_control(0, opts.src_remote, control);
+        true
     }
 
     /// All workers have joined. Only a clean return permits finalization.
     /// A failed worker may have left unread replies. Its error has already
     /// been reported and no directory modes need restoring in this case.
-    pub(super) fn recover_upload_control(&mut self) {
-        if let Some(control) = self.opts.ssh_channels.upload_control.get() {
-            *self.dst.0 = control.lock().unwrap().take();
-            if self.dst.0.is_none() {
+    pub(super) fn recover_control(&mut self, source: &mut PlannerControl) {
+        if let Some(lent) = self.opts.ssh_channels.lent_control.get() {
+            let control = if lent.source {
+                &mut *source.0
+            } else {
+                &mut *self.dst.0
+            };
+            *control = lent.conn.lock().unwrap().take();
+            if control.is_none() {
                 self.sched.abort();
             }
         }
@@ -854,6 +881,9 @@ impl Planner<'_> {
     }
 
     pub(super) fn assert_mutation_root(&mut self) -> Result<Option<Entry>> {
+        if self.held_root.is_some() {
+            return Ok(self.held_root.clone());
+        }
         let (dev, ino) = match self.mutation_root_condition {
             TargetCondition::Matches { dev, ino }
             | TargetCondition::MatchesFingerprint { dev, ino, .. } => (dev, ino),
@@ -2010,12 +2040,16 @@ impl Planner<'_> {
         // Every selected regular file is work for an empty destination. An
         // existing one may hold it unchanged; its first queued file is the
         // signal instead.
-        if self.destination_children_known_missing
-            && batch
+        if self.destination_children_known_missing {
+            let (files, bytes) = batch
                 .iter()
-                .any(|entry| entry.kind == Kind::File && self.entry_is_payload(entry))
-        {
-            self.sched.anticipate_file_work();
+                .filter(|entry| entry.kind == Kind::File && self.entry_is_payload(entry))
+                .fold((0, 0u64), |(files, bytes), entry| {
+                    (files + 1, bytes.saturating_add(entry.size))
+                });
+            if files > 0 {
+                self.sched.anticipate_file_work(files, bytes);
+            }
         }
         let mut mapped = self.map_batch(batch, src_root, sub, dst_root)?;
         if self.collision {
