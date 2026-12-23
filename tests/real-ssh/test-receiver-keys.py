@@ -89,7 +89,8 @@ def enrollment():
     """The enrolling machine's record for syq@destination, if any."""
     records = [(path.parent, json.loads(path.read_bytes()))
                for path in STATE.glob('*/enrollment.json')]
-    matches = [(directory, record) for directory, record in records if record['host'] == 'destination']
+    matches = [(directory, record) for directory, record in records
+               if (record['target_login'], record['host']) == ('syq', 'destination')]
     assert len(matches) <= 1, matches
     return matches[0] if matches else (None, None)
 

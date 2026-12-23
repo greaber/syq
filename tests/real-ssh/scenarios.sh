@@ -289,15 +289,59 @@ receive_on_laptop() {
     ssh source 'syq persist destinations wait laptop --timeout 30'
 }
 
+# continue_after_forward_copies
+# Unless this lab did so before: what the forward copies leave for the cases
+# after them. This machine receives as above, without notifications. The source
+# trusts the destination's host key, this machine has an enrollment on the
+# destination and keeps a connection to it open, and return-source holds a file
+# that takes several requests.
+continue_after_forward_copies() {
+    if [ -n "${forward_copies_done:-}" ]; then return; fi
+    forward_copies_done=yes
+    receive_on_laptop
+    syq persist receive on --notify off
+    syq persist receive wait source --timeout 30
+    ssh-keygen -F destination -f "$known_hosts" | ssh source 'umask 077; cat >>~/.ssh/known_hosts'
+    ssh source 'head -c 16777216 /dev/urandom >/tmp/syq-real-ssh/return-source/forward-resume.bin'
+    syq receiver enroll destination
+    syq cp "$config" --to destination --as /tmp/syq-real-ssh/connected
+    # The completion cases expect to complete only what they used themselves.
+    syq completion cache clear >/dev/null
+}
+
 # receive_unattended
 # The same, with copies below $receive_root approved automatically from the
 # first call on.
 receive_unattended() {
     if [ -n "${receives_unattended:-}" ]; then return; fi
     receives_unattended=yes
-    receive_on_laptop
+    continue_after_forward_copies
     syq persist receive on --auto-approve-root "$receive_root"
     syq persist receive wait source --timeout 30
+}
+
+# continue_after_receiving
+# Unless this lab did so before: what the cases about receiving, completion and
+# small pushes leave for every case after them. They end with receiving and persistence off, except that the
+# profile with one session per connection skips the ones that turn those off,
+# so there every later case runs with connections kept open.
+continue_after_receiving() {
+    if [ -n "${receiving_done:-}" ]; then return; fi
+    receiving_done=yes
+    receive_unattended
+    if [ "${SYQ_REAL_SSH_PROFILE:-default}" = default ]; then
+        syq persist off
+        syq persist receive off
+        laptop_receives=
+    fi
+}
+
+# revoke_destination
+# Revoke this machine's enrollment on the destination, if it has one.
+revoke_destination() {
+    for enrollment in $(syq receiver list | awk -F '\t' '$2 == "active" && $3 == "syq@destination" { print $1 }'); do
+        syq receiver revoke "$enrollment"
+    done
 }
 
 printf 'real-SSH environment: profile %s; %s; %s\n' \
@@ -993,23 +1037,24 @@ ssh source 'python3 /usr/local/libexec/syq-test-handoff-timing.py syq-other-buil
 printf 'case: forward copies authorized through the return connection\n'
 receive_on_laptop
 python3 /usr/local/libexec/syq-test-forward-copy.py
+forward_copies_done=yes
 
 # The cases from here on run in another lab.
 printf 'case: remote commands run through the return connection\n'
-receive_on_laptop
+continue_after_forward_copies
 python3 /usr/local/libexec/syq-test-return-exec.py
 
 printf 'case: downloads from another server read through its enrolled receiver\n'
-receive_on_laptop
+continue_after_forward_copies
 python3 /usr/local/libexec/syq-test-pull-copy.py
 
 # The cases from here on run in another lab.
 printf 'case: servers copy files from the laptop it approves\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-send-copy.py
 
 printf 'case: direct SSH sessions authorized through the return connection\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-return-ssh.py
 
 # The cases from here on run in another lab.
@@ -1030,7 +1075,6 @@ printf 'case: copies between two other servers run on the enrolled source\n'
 receive_unattended
 python3 /usr/local/libexec/syq-test-between-servers.py
 
-# The cases from here on run in another lab.
 printf 'case: an SSH provider approves copies between two other servers\n'
 receive_unattended
 python3 /usr/local/libexec/syq-test-provider-between-servers.py
@@ -1039,7 +1083,7 @@ python3 /usr/local/libexec/syq-test-provider-between-servers.py
 printf 'case: storage authorization through the return connection\n'
 receive_unattended
 python3 /usr/local/libexec/syq-test-storage-authorization.py
-receives_unattended=  # it ends with receiving off
+receives_unattended=  # it ends with another automatic approval root
 
 # The cases from here on run in another lab.
 printf 'case: copies between a server and a bucket signed by the invoking machine\n'
@@ -1048,7 +1092,7 @@ python3 /usr/local/libexec/syq-test-server-storage.py
 receives_unattended=  # it ends with receiving off
 
 printf 'case: explicit automatic approval supports unattended copies\n'
-receive_on_laptop
+continue_after_forward_copies
 syq persist receive on --auto-approve-root "$receive_root"
 syq persist receive wait source --timeout 30
 receives_unattended=yes
@@ -1689,9 +1733,11 @@ done
 
 # The cases from here on run in another lab.
 printf 'case: restricted copies refuse an SSH control-plane destination\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/protected-source protected
 # The first round would enroll the destination, and the second finds it enrolled
 # by the copy between them.
+revoke_destination
 for enrolled in no yes; do
     if [ "$enrolled" = yes ]; then
         syq cp --no-progress --from source --srcs-in /tmp/syq-real-ssh/protected-source \
@@ -1736,6 +1782,7 @@ ssh destination '
 python3 /usr/local/libexec/syq-test-restricted-mapping.py
 
 printf 'case: small server-to-server copy to a restricted destination takes one turn\n'
+continue_after_receiving
 # A restricted receiver serves the one-turn path too: a new file, an
 # unchanged one and an updated one, with the receiver's results.
 restricted_small=/tmp/syq-real-ssh/restricted-small-destination
@@ -1771,6 +1818,7 @@ for small_case in new unchanged updated; do
 done
 
 printf 'case: a capped small copy to a restricted destination takes one turn within the cap\n'
+continue_after_receiving
 # The sender paces the one-turn payload: 256 KiB at 320 KiB/s takes 0.8 s.
 # The shortcut takes payloads of up to a second at the cap.
 restricted_capped=/tmp/syq-real-ssh/restricted-small-capped.bin
@@ -1795,6 +1843,7 @@ sys.exit(json.load(sys.stdin)["timings"]["transfer_ms"] < 700)
 fi
 
 printf 'case: a copy between two servers started here takes 1,024 named sources\n'
+continue_after_receiving
 # Short paths fit the source's command line; 1,024 of about 175 bytes need
 # twice its 128 KiB, so they go to the source over the connection instead.
 many=/tmp/syq-real-ssh/many-sources
@@ -1853,6 +1902,7 @@ esac
 set --
 
 printf 'case: --follow-dst copies into the directory a restricted destination link leads to\n'
+continue_after_receiving
 # The receiver resolves the link, wherever it leads as the account would
 # follow it, and writes into the directory it leads to; the link stays a link.
 make_tree source /tmp/syq-real-ssh/follow-source follow
@@ -1901,6 +1951,7 @@ esac
 test "$(ssh destination 'ls -a ~/.ssh')" = "$ssh_before"
 
 printf 'case: a restricted copy sends unencrypted TCP data only when its command asks\n'
+continue_after_receiving
 # The coordinator on source asks the destination's receiver for a listener
 # without encryption, which the receiver allows because the signed command
 # passes --no-tcp-encryption.
@@ -1920,6 +1971,7 @@ assert_same_tree source /tmp/syq-real-ssh/plain-source \
     destination /tmp/syq-real-ssh/plain-destination plain
 
 printf 'case: a symlink named as a source needs --follow-src or --src-non-dir\n'
+continue_after_receiving
 # The coordinator runs on the source server here, so its refusal must reach
 # the runner before anything is created on the destination.
 ssh source 'rm -rf /tmp/syq-real-ssh/named-link-source &&
@@ -1950,6 +2002,7 @@ ssh destination 'test -d /tmp/syq-real-ssh/named-link/followed/link &&
     test "$(readlink /tmp/syq-real-ssh/named-link/linked/link)" = real'
 
 printf 'case: a restricted destination reports a missing --into parent once\n'
+continue_after_receiving
 # The coordinator runs on the source server; the receiver refuses to create
 # the missing parent, and the runner should see that one reason.
 ssh source 'mkdir -p /tmp/syq-real-ssh && printf "x\n" >/tmp/syq-real-ssh/missing-parent.txt'
@@ -1980,6 +2033,7 @@ esac
 ssh destination 'test ! -e /tmp/syq-real-ssh/missing-parent'
 
 printf 'case: restricted copies accept --pscope\n'
+continue_after_receiving
 # --pscope selects which local connections are kept; the receiver's own
 # connection stays private to the copy.
 make_tree source /tmp/syq-real-ssh/pscope-source pscope
@@ -1993,10 +2047,13 @@ assert_same_tree source /tmp/syq-real-ssh/pscope-source \
 
 # The cases from here on run in another lab.
 printf 'case: login keys sign restricted copies\n'
+continue_after_receiving
 python3 /usr/local/libexec/syq-test-receiver-keys.py
 
 # The cases from here on run in another lab.
 printf 'case: a copy refused by a receiver of another build updates it on the next copy\n'
+continue_after_receiving
+revoke_destination
 # The laptop's record says the destination's receiver runs this build, as
 # after restoring the laptop's state from a backup, but the lab's second
 # build has updated the receiver since. The receiver refuses the copy for
@@ -2132,16 +2189,21 @@ until assert_same_tree source /tmp/syq-real-ssh/rebuild-source \
 done
 
 printf 'case: enrollment revocation stops active restricted receivers\n'
+continue_after_receiving
 python3 /usr/local/libexec/syq-test-receiver-revoke.py
 
 printf 'case: ending the requesting syq stops its server-to-server copy\n'
+continue_after_receiving
+revoke_destination
 python3 /usr/local/libexec/syq-test-requester-loss.py
 
 printf 'case: a detached restricted copy outlives the command that started it\n'
+continue_after_receiving
 python3 /usr/local/libexec/syq-test-requester-loss.py detached
 
 # The cases from here on run in another lab.
 printf 'case: source coordinator with constrained agent and restricted destination\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/direct-source direct
 # Exercise explicit congestion selection without requiring the CI kernel to
 # permit cubic. Both endpoints run as an unprivileged user.
@@ -2168,6 +2230,7 @@ assert_same_tree \
     direct
 
 printf 'case: a killed copy leaves a restricted receiver only partials worth resuming\n'
+continue_after_receiving
 # Partials written in ranges at a low capped rate stay on the receiver, and
 # unfinished, for tens of seconds. Killing the source coordinator, the
 # newest syq on the source, ends the command-restricted receiver's control
@@ -2212,6 +2275,7 @@ for name in short long; do
 done
 
 printf 'case: native remote removal follows parents but preserves final link identity\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/rm-policy/real; printf keep > /tmp/syq-real-ssh/rm-policy/real/file; ln -s real /tmp/syq-real-ssh/rm-policy/link'
 syq rm --on source --root /tmp/syq-real-ssh/rm-policy --follow-src --src-non-dir link
 ssh source 'test ! -L /tmp/syq-real-ssh/rm-policy/link; test "$(cat /tmp/syq-real-ssh/rm-policy/real/file)" = keep; ln -s real /tmp/syq-real-ssh/rm-policy/link'
@@ -2223,6 +2287,7 @@ syq rm --on source --root /tmp/syq-real-ssh/rm-policy --follow-src link/file
 ssh source 'test -L /tmp/syq-real-ssh/rm-policy/link; test ! -e /tmp/syq-real-ssh/rm-policy/real/file'
 
 printf 'case: native remote removal requires explicit tree selection\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/rm-policy/tree/nested; printf keep > /tmp/syq-real-ssh/rm-policy/tree/nested/child; printf keep > /tmp/syq-real-ssh/rm-policy/victim'
 policy_status=0
 syq rm --on source --root /tmp/syq-real-ssh/rm-policy victim tree || policy_status=$?
@@ -2234,6 +2299,7 @@ syq rm --on source --root /tmp/syq-real-ssh/rm-policy --src-dir tree
 ssh source 'test ! -e /tmp/syq-real-ssh/rm-policy/tree'
 
 printf 'case: comparison results and restricted receiver overwrite policies\n'
+continue_after_receiving
 syq cp --dry-run --compare hash --no-progress --performance-tuning workers=2 \
     --from source --srcs-in /tmp/syq-real-ssh/direct-source \
     --to destination --into /tmp/syq-real-ssh/direct-destination --coordinate-at local \
@@ -2268,9 +2334,11 @@ syq cp --if-exists=update-if-older --no-progress --performance-tuning workers=2 
 ssh destination 'test "$(cat /tmp/syq-real-ssh/direct-destination/policy-file)" = newer; test -e /tmp/syq-real-ssh/direct-destination/policy-new'
 
 printf 'case: results of server-to-server copies on every route\n'
+continue_after_receiving
 python3 /usr/local/libexec/syq-test-results-stream.py
 
 printf 'case: restricted receiver prunes without a stated deletion limit\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/prune-source && printf kept > /tmp/syq-real-ssh/prune-source/kept'
 ssh destination 'mkdir -p /tmp/syq-real-ssh/prune-destination && printf extra > /tmp/syq-real-ssh/prune-destination/extra && printf extra > /tmp/syq-real-ssh/prune-destination/other'
 syq cp --prune --no-progress --performance-tuning workers=2 \
@@ -2280,6 +2348,7 @@ ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e extra && te
 
 # The cases from here on run in another lab.
 printf 'case: restricted receiver stages an --as-new file under --in-place=new\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/inplace-policy-source && printf new > /tmp/syq-real-ssh/inplace-policy-source/b'
 ssh destination 'mkdir -p /tmp/syq-real-ssh/inplace-policy'
 syq cp --in-place=new --no-progress --from source --src /tmp/syq-real-ssh/inplace-policy-source/b \
@@ -2295,6 +2364,7 @@ fi
 ssh destination 'test "$(cat /tmp/syq-real-ssh/inplace-policy/taken)" = theirs'
 
 printf 'case: restricted receiver replaces each name of a linked destination\n'
+continue_after_receiving
 # Eight names of one destination file. The odd names' sources changed in
 # their second block; the even names' did not, but their times differ. The
 # receiver changes nothing in a file with other names, so each name is
@@ -2389,6 +2459,7 @@ PY_LINKED_CHECK
 done
 
 printf 'case: ordinary and restricted receivers choose the same modes\n'
+continue_after_receiving
 # The same tree on the runner and on the source: the runner copies it through
 # an ordinary SSH helper, with its own umask narrower than the destination's,
 # and the source through the destination's restricted receiver.
@@ -2481,6 +2552,7 @@ for mode_receiver in ordinary restricted; do
 done
 
 printf 'case: a keep grant fails only the changes inside directories it may not widen\n'
+continue_after_receiving
 # Two read-only directories at the destination, one holding a file; the
 # source has that file, a new one in each, and more beside them.
 # --if-exists=keep lets a restricted receiver change no existing directory's
@@ -2586,6 +2658,7 @@ fi
 ssh destination 'test "$(stat -c %a /tmp/syq-real-ssh/keep-as)" = 600 && chmod 755 /tmp/syq-real-ssh/keep-as'
 
 printf 'case: ordinary and restricted receivers update the same files in place\n'
+continue_after_receiving
 # Under --in-place=update both receivers write a file of their own with one
 # name where it is, and replace one with another name and one more widely
 # readable than the copy leaves it; each copy says so.
@@ -2654,6 +2727,7 @@ PY_UPDATE_CHECK
 done
 
 printf 'case: expression selection on source, destination, and local coordinators\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/expressions/sub; printf selected > /tmp/syq-real-ssh/expressions/sub/keep; printf x > /tmp/syq-real-ssh/expressions/sub/tiny'
 for coordinator in src dst local; do
     set --
@@ -2669,6 +2743,7 @@ for coordinator in src dst local; do
 done
 
 printf 'case: explicit file ignores on source, destination, and local coordinators\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/ignore-source; printf selected > /tmp/syq-real-ssh/ignore-source/report.txt'
 for coordinator in src dst local; do
     set --
@@ -2687,6 +2762,7 @@ for coordinator in src dst local; do
 done
 
 printf 'case: restricted expressions preserve container permissions and inheritance\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/expression-modes/new /tmp/syq-real-ssh/expression-modes/old; printf selected > /tmp/syq-real-ssh/expression-modes/new/keep; printf selected > /tmp/syq-real-ssh/expression-modes/old/keep; chmod 710 /tmp/syq-real-ssh/expression-modes/new'
 for preservation in default permissions; do
     destination=/tmp/syq-real-ssh/expression-modes-$preservation
@@ -2704,6 +2780,7 @@ for preservation in default permissions; do
 done
 
 printf 'case: destination firewall triggers automatic TCP fallback to SSH\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/firewall-source firewall
 syq cp --no-progress --performance-tuning workers=2 --copy-metadata=permissions \
     --tcp-ports "$blocked_tcp_port-$blocked_tcp_port" \
@@ -2721,6 +2798,7 @@ assert_same_tree \
     firewall
 
 printf 'case: source coordinator with constrained agent and SSH data channels\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/ssh-source ssh
 syq cp --no-progress --no-tcp --performance-tuning workers=2 --copy-metadata=permissions \
     --from source --srcs-in /tmp/syq-real-ssh/ssh-source \
@@ -2731,6 +2809,7 @@ assert_same_tree \
     ssh
 
 printf 'case: an unavailable direct SSH data route fails without relaying through the runner\n'
+continue_after_receiving
 ssh source 'dd if=/dev/zero of=/tmp/syq-real-ssh/no-route-source bs=1048576 count=2 status=none; touch /tmp/syq-real-ssh-block-restricted-workers'
 route_status=0
 syq cp --no-progress --no-tcp --performance-tuning workers=1 \
@@ -2742,6 +2821,7 @@ ssh destination 'test ! -e /tmp/syq-real-ssh/no-route-destination'
 
 # The cases from here on run in another lab.
 printf 'case: destination coordinator with the reversed constrained-agent edge\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/pull-source pull
 syq cp --no-progress --no-tcp --performance-tuning workers=2 --copy-metadata=permissions \
     --peer-auth broker --coordinate-at dst \
@@ -2753,15 +2833,27 @@ assert_same_tree \
     pull
 
 printf 'case: local coordinator relaying between two SSH endpoints\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/relay-source relay
 trace=/tmp/syq-real-ssh-ssh.trace
+relay_debug=/tmp/syq-real-ssh-relay.debug
+# A copy's workers try its own connection first only where none is kept open.
+syq persist off
 rm -f "$trace"
-syq cp --no-progress --no-tcp --performance-tuning workers=2 --copy-metadata=permissions \
+SYQ_DEBUG=1 syq cp --no-progress --no-tcp --performance-tuning workers=2 --copy-metadata=permissions \
     --coordinate-at local \
     --from source --srcs-in /tmp/syq-real-ssh/relay-source \
-    --to destination --into /tmp/syq-real-ssh/relay-destination
+    --to destination --into /tmp/syq-real-ssh/relay-destination 2>"$relay_debug" || {
+    cat "$relay_debug" >&2
+    exit 1
+}
 
 if [ "${SYQ_REAL_SSH_PROFILE:-default}" = max-sessions-1 ]; then
+    if ! grep -q 'multiplexed SSH worker rejected; using independent SSH connections' "$relay_debug"; then
+        echo 'the copy did not fall back from its shared connection:' >&2
+        cat "$relay_debug" >&2
+        exit 1
+    fi
     test -s "$trace"
     rejected_multiplexed_attempts=$(awk -F '\t' '
         $1 == "phase=end" &&
@@ -2796,12 +2888,18 @@ assert_same_tree \
     source /tmp/syq-real-ssh/relay-source \
     destination /tmp/syq-real-ssh/relay-destination \
     relay
+if [ -n "${laptop_receives:-}" ]; then
+    syq persist connect source
+    syq persist receive wait source --timeout 30
+fi
 
 printf 'case: tuning overrides for range uploads, downloads, direct copies, and relay\n'
+continue_after_receiving
 dd if=/dev/urandom of=/tmp/syq-real-ssh-tuning.bin bs=1M count=9 status=none
 exercise_tuning tuning 1 copy-path=ranges,request-size=2M,pipeline-depth=64,split-min-size=8M 120s
 
 printf 'case: restricted authorization accepts 128 workers\n'
+continue_after_receiving
 syq cp --from source /tmp/syq-real-ssh/tuning-tcp --to destination \
     --as /tmp/syq-real-ssh/workers-128 --coordinate-at src \
     --performance-tuning workers=128 --no-progress
@@ -2809,6 +2907,7 @@ ssh destination cat /tmp/syq-real-ssh/workers-128 > /tmp/syq-real-ssh-workers-ch
 cmp /tmp/syq-real-ssh-tuning.bin /tmp/syq-real-ssh-workers-check
 
 printf 'case: adaptive worker ceilings through each remote coordinator\n'
+continue_after_receiving
 for transport in tcp ssh; do
     for coordinator in src dst local; do
         if [ "$transport" = ssh ]; then set -- --no-tcp; else set --; fi
@@ -2824,9 +2923,11 @@ for transport in tcp ssh; do
 done
 
 printf 'case: experimental streaming over TCP/SSH and each coordinator\n'
+continue_after_receiving
 exercise_tuning streaming 2 copy-path=streaming,request-size=128K,split-min-size=1M 25s
 
 printf 'case: batch overrides through a command-restricted receiver\n'
+continue_after_receiving
 ssh source 'mkdir /tmp/syq-real-ssh/tuning-batches; for n in 1 2 3 4 5 6 7; do dd if=/dev/urandom of=/tmp/syq-real-ssh/tuning-batches/$n bs=1024 count=600 status=none; done'
 syq cp --from source --srcs-in /tmp/syq-real-ssh/tuning-batches \
     --to destination --into /tmp/syq-real-ssh/tuning-batches --performance-tuning workers=1 --no-progress \
@@ -2835,6 +2936,7 @@ assert_same_tree source /tmp/syq-real-ssh/tuning-batches \
     destination /tmp/syq-real-ssh/tuning-batches tuning-batches
 
 printf 'case: grouped comparison through a command-restricted receiver\n'
+continue_after_receiving
 ssh source sh -s <<'EOF'
 set -eu
 root=/tmp/syq-real-ssh/grouped-source
@@ -2925,6 +3027,7 @@ assert_same_tree source /tmp/syq-real-ssh/streamed-source \
     destination /tmp/syq-real-ssh/streamed-destination streamed
 
 printf 'case: in-place copies of small files through a command-restricted receiver\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/inplace-small; for n in 1 2 3; do printf "small $n" >/tmp/syq-real-ssh/inplace-small/$n; done'
 syq cp --in-place=new --no-progress --from source --srcs-in /tmp/syq-real-ssh/inplace-small \
     --to destination --into /tmp/syq-real-ssh/inplace-small

@@ -547,6 +547,7 @@ impl Signer {
             retries: 1,
             automatic_concurrency: false,
             automatic_part_size: false,
+            short_of_memory: false,
             directory_markers: super::DirectoryMarkers::default(),
             extra_destination_paths: Vec::new(),
             prefix: super::prefix::DEFAULT.into(),

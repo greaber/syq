@@ -47,11 +47,45 @@ use std::{
 use tokio::net::TcpStream;
 use tower_service::Service;
 
+#[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {
-    with_trust(crate::tls::client_config())
+    http_client_for(false)
 }
 
-fn with_trust(mut config: rustls::ClientConfig) -> SharedHttpClient {
+pub(in crate::s3) fn http_client_for(short_of_memory: bool) -> SharedHttpClient {
+    client(crate::tls::client_config(), short_of_memory)
+}
+
+/// What the kernel takes of an upload before it can send it, where memory is
+/// short. It would otherwise keep several megabytes for each connection, of parts
+/// that are in memory already. What is on its way comes on top, so this does not
+/// limit the speed of a long path.
+#[cfg(target_os = "linux")]
+static UNSENT: libc::c_int = 1 << 20;
+
+fn keep_little_unsent(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        // Without it, the copy takes more memory, and still works.
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            std::ptr::from_ref(&UNSENT).cast(),
+            size_of_val(&UNSENT) as libc::socklen_t,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+}
+
+#[cfg(test)]
+fn with_trust(config: rustls::ClientConfig) -> SharedHttpClient {
+    client(config, false)
+}
+
+fn client(mut config: rustls::ClientConfig, short_of_memory: bool) -> SharedHttpClient {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
     tcp.set_nodelay(true);
@@ -59,7 +93,10 @@ fn with_trust(mut config: rustls::ClientConfig) -> SharedHttpClient {
     tcp.enforce_http(false);
     let client = legacy::Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
-        .build(Connect(HttpsConnector::from((tcp, config))));
+        .build(Connect {
+            connector: HttpsConnector::from((tcp, config)),
+            short_of_memory,
+        });
     SharedHttpClient::new(Transport(client))
 }
 
@@ -153,18 +190,31 @@ impl Error for ConnectTimedOut {}
 
 /// Connects within `CONNECT_TIMEOUT`, TLS included.
 #[derive(Clone, Debug)]
-struct Connect(HttpsConnector<TcpConnector<Names>>);
+struct Connect {
+    connector: HttpsConnector<TcpConnector<Names>>,
+    short_of_memory: bool,
+}
 type Connecting<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 impl Service<http::Uri> for Connect {
     type Response = MaybeHttpsStream<TokioIo<TcpStream>>;
     type Error = BoxError;
     type Future = Connecting<Self::Response, Self::Error>;
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.0.poll_ready(cx)
+        self.connector.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let connected = tokio::time::timeout(CONNECT_TIMEOUT, self.0.call(uri));
-        Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
+        let connected = tokio::time::timeout(CONNECT_TIMEOUT, self.connector.call(uri));
+        let short_of_memory = self.short_of_memory;
+        Box::pin(async move {
+            let stream = connected.await.map_err(|_| ConnectTimedOut)??;
+            if short_of_memory {
+                keep_little_unsent(match &stream {
+                    MaybeHttpsStream::Http(tcp) => tcp.inner(),
+                    MaybeHttpsStream::Https(tls) => tls.inner().get_ref().0.inner().inner(),
+                });
+            }
+            Ok(stream)
+        })
     }
 }
 

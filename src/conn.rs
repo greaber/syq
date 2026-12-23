@@ -27,6 +27,7 @@ mod replies;
 mod reverse_tcp;
 pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
+mod blocked_port;
 mod kept_login;
 pub(crate) use kept_login::end as end_open_login;
 mod ssh_multiplexer;
@@ -2624,6 +2625,10 @@ pub(crate) struct PendingTcpSetup {
     congestion_control: Option<String>,
     remote_congestion_control: Option<String>,
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
+    /// Told what the probes found.
+    blocked: blocked_port::BlockedPort,
+    /// How long they would wait if it knew nothing.
+    usual_wait: std::time::Duration,
     /// Dropped with a setup that is not finished.
     _lookup: Option<RouteLookup>,
 }
@@ -3987,7 +3992,6 @@ impl RemoteSpec {
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
         let round_trip = arrived.saturating_duration_since(sent);
-        let wait = self.route_probe_wait(Some(round_trip));
         // Its reply follows at once, whatever this one says.
         let udp = match udp {
             Some(udp) => self.udp_listener(ctl, udp, round_trip)?,
@@ -4005,6 +4009,14 @@ impl RemoteSpec {
             },
         };
         validate_advertised_tcp_port(port, ports)?;
+        let blocked = if self.local_process {
+            Default::default()
+        } else {
+            let addresses = advertised.iter().map(|(address, _)| address.as_str());
+            blocked_port::BlockedPort::look_up(&self.host, self.port, ports, addresses)
+        };
+        let usual_wait = self.route_probe_wait(Some(round_trip));
+        let wait = blocked.wait(Some(round_trip), usual_wait);
         let spec = self.clone();
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
@@ -4045,6 +4057,8 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            blocked,
+            usual_wait,
             _lookup: Some(lookup),
         })
     }
@@ -4128,6 +4142,8 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            blocked,
+            usual_wait,
             _lookup,
         } = pending;
         let ProbedRoutes {
@@ -4150,8 +4166,17 @@ impl RemoteSpec {
             .map(|candidate| candidate.address.clone())
             .collect();
         if addrs.is_empty() {
+            // A refusal comes back at once and costs a copy no time.
+            match unanswered_after {
+                Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
+                Some(waited) if waited < usual_wait => {
+                    await_late_answer(blocked, candidates, port, usual_wait);
+                }
+                _ => {}
+            }
             return Err(NoTcpRoute { unanswered_after }.into());
         }
+        blocked.answered();
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",
@@ -4560,6 +4585,31 @@ fn probe_candidates(
         unanswered_after: unanswered.then_some(wait),
         udp,
     })
+}
+
+/// This copy sends its data over SSH, after a short wait. Find out meanwhile
+/// whether an address only answers later than that, as one behind a relay may,
+/// so that the next copy waits for it. More than that copy's `usual` wait would
+/// be of no use.
+fn await_late_answer(
+    blocked: blocked_port::BlockedPort,
+    candidates: Vec<TcpCandidate>,
+    port: u16,
+    usual: std::time::Duration,
+) {
+    // Each on its own, since the copy may end before the last one. That leaves
+    // nothing behind.
+    for candidate in candidates {
+        let blocked = blocked.clone();
+        let _ = std::thread::Builder::new()
+            .name("syq-late-answer".into())
+            .spawn(move || {
+                let answers = probe_candidates(vec![candidate], port, usual, None);
+                if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
+                    blocked.answered();
+                }
+            });
+    }
 }
 
 /// Whether this machine dials an address the remote host advertised for its
