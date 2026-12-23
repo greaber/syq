@@ -93,6 +93,9 @@ struct Faults {
     /// Listing pages asked for with a continuation token wait, to answer or
     /// to fail, until this is set.
     hold_continued_listing: Option<Arc<AtomicBool>>,
+    /// Pages past the first 2,000 keys of a listing wait until this many
+    /// ranges of the bucket have been asked for with `start-after`.
+    ranges_before_third_page: usize,
     /// AbortMultipartUpload is refused, as by a policy that does not allow
     /// it.
     refuse_abort: bool,
@@ -316,6 +319,25 @@ fn hold_continued_listing(faults: &Mutex<Faults>) {
     }
 }
 
+/// Wait until the client has started as many ranges as the test wants. If it
+/// never does, no page waits again, and the test can say so.
+fn wait_for_ranges(state: &Mutex<State>, faults: &Mutex<Faults>) {
+    let started = || {
+        let state = state.lock().unwrap();
+        let ranges = state.log.iter();
+        ranges
+            .filter(|request| request.query.contains_key("start-after"))
+            .count()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while started() < faults.lock().unwrap().ranges_before_third_page {
+        if std::time::Instant::now() > deadline {
+            faults.lock().unwrap().ranges_before_third_page = 0;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn serve_store(
     mut socket: TcpStream,
     access_key: &str,
@@ -496,6 +518,9 @@ fn serve_store(
                 token.is_none() || !query.contains_key("start-after"),
                 "a page continues or starts, never both"
             );
+            if token.as_ref().is_some_and(|(start, _)| *start >= 2000) {
+                wait_for_ranges(state, faults);
+            }
             let start_after = match &token {
                 Some((_, after)) => after.clone(),
                 None => query.get("start-after").cloned().unwrap_or_default(),

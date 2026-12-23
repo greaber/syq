@@ -318,7 +318,14 @@ fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping() {
     ] {
         for include in [&[][..], &["--include", "size,s3_last_modified"][..]] {
             let ends = Ends::new(Route::Relay, temp.path(), &seeds(&objects), &[]);
-            ends.source.faults.lock().unwrap().page_size = page;
+            // Two ranges start only if the directories' names arrive while
+            // most of the listing is still ahead, so hold back its pages.
+            let long = objects.len() == 12_000;
+            {
+                let mut faults = ends.source.faults.lock().unwrap();
+                faults.page_size = page;
+                faults.ranges_before_third_page = if long { 2 } else { 0 };
+            }
             let arguments = [selector, include].concat();
             let ordered = ends.map(&arguments);
             assert!(ordered.status.success(), "{}", output_text(&ordered));
@@ -328,6 +335,7 @@ fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping() {
                 .filter_map(|request| request.query.get("start-after").cloned())
                 .collect();
             ends.clear_logs();
+            ends.source.faults.lock().unwrap().ranges_before_third_page = 0;
             // Without the documented order, one page after another.
             let paged = ends
                 .command()
@@ -355,7 +363,7 @@ fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping() {
                 starts.iter().all(|start| start.ends_with('/')),
                 "{starts:?}"
             );
-            if objects.len() == 12_000 {
+            if long {
                 assert!(starts.len() >= 2, "{starts:?}");
             }
         }
