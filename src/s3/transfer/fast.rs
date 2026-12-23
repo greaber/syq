@@ -4,9 +4,13 @@ use crate::s3::{admission::Concurrency, tuning, writer};
 
 /// Maximum file size for the small-upload worker calculation.
 const SMALL_UPLOAD: u64 = 1 << 20;
-/// Objects in progress at most when each object takes several requests: its
-/// parts already keep the request limit busy.
+/// The objects in progress when each of them has many parts, which already
+/// keep the request limit busy.
 const MULTIPART_OBJECTS: usize = 32;
+/// The parts that the objects in progress have together where they have few
+/// each. That is several times the requests that a batch starts with, as an
+/// object sends no parts while it is started or completed.
+const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
@@ -105,6 +109,8 @@ impl RangeRamp {
 pub(super) enum DownloadSink<'a> {
     Writer(&'a writer::Writer),
     Memory(&'a mut Vec<bytes::Bytes>),
+    /// Only the hash is wanted, to compare the object. Nothing is copied.
+    Nowhere,
 }
 
 impl DownloadSink<'_> {
@@ -118,6 +124,7 @@ impl DownloadSink<'_> {
                 chunks.push(bytes);
                 Ok(())
             }
+            Self::Nowhere => Ok(()),
         }
     }
     async fn write_batch(&mut self, batch: Vec<bytes::Bytes>, offset: u64) -> Result<()> {
@@ -127,12 +134,13 @@ impl DownloadSink<'_> {
                 chunks.extend(batch);
                 Ok(())
             }
+            Self::Nowhere => Ok(()),
         }
     }
     async fn flush(&self) -> Result<()> {
         match self {
             Self::Writer(writer) => writer.flush().await,
-            Self::Memory(_) => Ok(()),
+            Self::Memory(_) | Self::Nowhere => Ok(()),
         }
     }
     fn reset(&mut self) {
@@ -244,15 +252,27 @@ impl Engine {
         let limited = budget < tuning::UPLOAD_BUFFER_BYTES
             && self.authorization.is_none()
             && !self.args.dry_run;
-        let hold_limit = limited.then(|| HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT)));
+        let kept_limit = HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT));
+        let hold_limit = limited.then_some(kept_limit);
         let mut held = 0u64;
+        // The memory for files that are kept there until they are sent.
+        let mut kept = 0u64;
+        // The requests that move data, at least one for each object.
+        let mut requests = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         // Objects moved in several parts, and the bytes they hold.
         let mut divided = (0usize, 0u64);
         self.tuning.usual_parts();
         for (i, size) in sizes.enumerate() {
-            if size > self.part_size(size) && !self.options.route.between_buckets() {
+            let part = self.part_size(size);
+            if size > part && !self.options.route.between_buckets() {
                 divided = (divided.0 + 1, divided.1.saturating_add(size));
+                requests += size.div_ceil(part);
+            } else {
+                requests += 1;
+            }
+            if size <= kept_limit {
+                kept = kept.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
             }
             if let Some(max) = hold_limit {
                 // A matching size often needs just a HEAD. Use the listing
@@ -297,6 +317,19 @@ impl Engine {
             } else {
                 self.part_size(largest)
             };
+        // More objects in progress take more open files and memory, and reserve
+        // disk space for downloads from the start. They only pay where objects
+        // wait for the endpoint, not where it is nearby.
+        let more_objects = !single_request
+            && !tiny
+            && !self.tuning.local()
+            && match route {
+                Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
+                Route::Download => true,
+                Route::ServerCopy { .. } | Route::Relay { .. } => false,
+            }
+            && tuning::small_object_capacity_reserving(0, reserve)
+                .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);
         let fixed_workers = self
             .args
             .transfer
@@ -361,6 +394,8 @@ impl Engine {
         } else if tiny {
             // Mostly small objects, with a few in parts.
             256
+        } else if more_objects {
+            MULTIPART_OBJECTS.max((PARTS_IN_PROGRESS as u64 * count / requests) as usize)
         } else {
             MULTIPART_OBJECTS
         });
@@ -388,6 +423,19 @@ impl Engine {
         };
         let (initial, gradual) =
             self.initial_requests(tiny, small_upload, single_request, capacity);
+        let initial = if more_objects {
+            // Objects of one request fill a path with fewer. There can be one
+            // more for each part that the others can be divided into, the
+            // short last ones included.
+            let least = match route {
+                Route::Download => tuning::MIN_DOWNLOAD_PART,
+                _ => tuning::MIN_UPLOAD_PART,
+            };
+            let parts = divided.0 + (divided.1 / least) as usize;
+            initial.min(tuning::INITIAL_REQUESTS + parts)
+        } else {
+            initial
+        };
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
         if let (divided @ 1.., bytes) = divided {
@@ -400,12 +448,8 @@ impl Engine {
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
         // and are read again to send anyway.
-        let ready = if *route == Route::Upload
-            && single_request
-            && self.authorization.is_none()
-            && average <= HELD_UPLOAD_LIMIT
-        {
-            (tuning::UPLOAD_BUFFER_BYTES / average.max(1)) as usize
+        let ready = if *route == Route::Upload && self.authorization.is_none() {
+            (tuning::UPLOAD_BUFFER_BYTES.saturating_mul(count) / kept.max(1)) as usize
         } else {
             usize::MAX
         };
@@ -418,6 +462,21 @@ impl Engine {
         };
         self.tuning.report(concurrency.limit());
         Ok(concurrency)
+    }
+
+    /// Wait for a turn to read a whole file, as an upload does that needs its
+    /// hash before sending any part. More files read at once would share the
+    /// speed of their storage, and sending would only start later. Where the
+    /// user set the number of objects in progress, all of them can be read.
+    pub(super) async fn turn_to_read_first(
+        &self,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'static>>> {
+        static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MULTIPART_OBJECTS);
+        let options = self.args.transfer.tuning_options;
+        if options.is_some_and(|options| options.s3_object_workers.is_some()) {
+            return Ok(None);
+        }
+        Ok(Some(self.unless_cancelled(TURNS.acquire()).await??))
     }
 
     /// Requests in flight when a batch starts, and whether they grow from
@@ -652,7 +711,7 @@ impl Engine {
         let mut batch_size = 0;
         let batch_limit = match &output {
             DownloadSink::Writer(writer) => writer.batch_size(),
-            DownloadSink::Memory(_) => writer::BUFFERED_CHUNK,
+            DownloadSink::Memory(_) | DownloadSink::Nowhere => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
         // Settled for all attempts. Direct writes need an alignment that an
@@ -671,7 +730,14 @@ impl Engine {
             let mut next_check = Duration::from_secs(1);
             let attempt_offset = offset + done;
             let attempt_length = length - done;
-            let following = slot.attempt(false, length, done);
+            // How fast a comparison reads says nothing about the requests of the
+            // copy, which may be uploads.
+            let following = match &output {
+                DownloadSink::Nowhere => tuning::Attempt::default(),
+                DownloadSink::Writer(_) | DownloadSink::Memory(_) => {
+                    slot.attempt(false, length, done)
+                }
+            };
             // Whether this attempt's GET succeeded. A body or local write that
             // fails afterwards is not a sign that the service is down.
             let mut answered = initial.is_some();
@@ -841,7 +907,9 @@ impl Engine {
                 }
                 let writer = match &output {
                     DownloadSink::Writer(writer) => *writer,
-                    DownloadSink::Memory(_) => unreachable!("memory sink is never direct"),
+                    DownloadSink::Memory(_) | DownloadSink::Nowhere => {
+                        unreachable!("only a file is written directly")
+                    }
                 };
                 let _range = writer.range();
                 let mut body = body.into_async_read();
@@ -898,7 +966,9 @@ impl Engine {
                     );
                     crate::s3::diagnostics::elapsed(started, "download_range", attempt_length);
                     slot.completed(length);
-                    self.progress.add_bytes(length);
+                    if !matches!(output, DownloadSink::Nowhere) {
+                        self.progress.add_bytes(length);
+                    }
                     self.outage.responded();
                     return Ok(hash.map(RangeHasher::finish).unwrap_or_default());
                 }
