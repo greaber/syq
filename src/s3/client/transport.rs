@@ -96,7 +96,7 @@ impl HttpConnector for Transport {
         let connector = &self.connect.connector;
         self.connect.ahead.asked(request.uri(), || {
             let (connector, uri) = (connector.clone(), request.uri().clone());
-            Box::new(move || open(connector.clone(), uri.clone()))
+            Box::new(move || within_time(connector.clone().call(uri.clone())))
         });
         let response = self.client.request(request);
         HttpConnectorFuture::new(async move {
@@ -173,8 +173,10 @@ struct Connect {
     connector: HttpsConnector<Tcp>,
     ahead: Arc<Ahead>,
 }
-fn open(mut connector: HttpsConnector<Tcp>, uri: http::Uri) -> Connecting<Stream> {
-    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connector.call(uri));
+fn within_time(
+    connect: impl Future<Output = Result<Stream, BoxError>> + Send + 'static,
+) -> Connecting<Stream> {
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect);
     Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
 }
 impl Service<http::Uri> for Connect {
@@ -185,17 +187,20 @@ impl Service<http::Uri> for Connect {
         self.connector.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let (ahead, connector) = (self.ahead.take(&uri), self.connector.clone());
-        Box::pin(async move {
+        let (ahead, kept) = (self.ahead.take(&uri), self.ahead.kept);
+        let mut connector = self.connector.clone();
+        let connect = async move {
             if let Some(ahead) = ahead {
-                if let Ok(Ok(mut stream)) = ahead.await {
+                // If it was lost, there is time left for another.
+                if let Ok(Ok(Ok(mut stream))) = tokio::time::timeout(kept, ahead).await {
                     if is_open(&mut stream) {
                         return Ok(stream);
                     }
                 }
             }
-            open(connector, uri).await
-        })
+            connector.call(uri).await
+        };
+        within_time(connect)
     }
 }
 /// Whether the service has kept its end of a `stream` open that was not used yet. It

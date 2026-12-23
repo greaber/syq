@@ -19,7 +19,7 @@ use super::super::{
     local::{self, Source},
     report::{MatchBasis, Outcome},
     seen::{Seen, FEW},
-    Route,
+    tuning, Route,
 };
 use super::{discovery::predecessor, fast, Download, Engine, Object, ObjectKind};
 use crate::cli::{CopyCompare, IfExists, Location};
@@ -43,6 +43,9 @@ const ROOM: usize = 20;
 const DENSE: usize = 8;
 /// The files of a plan to look at for how many are sent at once.
 const FIRST: usize = 4096;
+/// Connections are only opened ahead if the open-file limit leaves room for so many more
+/// files at once than the user asked for.
+const ROOM_TO_SPARE: usize = 512;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
@@ -145,21 +148,27 @@ impl Engine {
     /// Have connections opened for the files of `plan` that will be sent at once. Those
     /// that need nothing according to the records will not.
     fn expect_uploads(&self, plan: &[Source]) {
-        if self.args.dry_run {
+        // A copy that keeps what is there has mostly been made before.
+        if self.args.dry_run || self.args.ignore_existing {
             return;
         }
-        // The start of a long plan has enough of them.
-        let first = || plan.iter().take(FIRST);
-        let largest = first().map(|source| source.meta.len).max().unwrap_or(0);
-        let room = self.tuning.object_capacity(largest.min(1 << 20), 0);
-        let most = fast::uploads_at_once(largest, self.tuning.tigris())
-            .min(self.object_limit().unwrap_or(usize::MAX))
-            .min(room.unwrap_or(0));
+        // The connections must not take descriptors that the files need.
+        let limit = self.object_limit();
+        let room = tuning::small_object_capacity(0).unwrap_or(0);
+        if room < limit.unwrap_or(0) + ROOM_TO_SPARE {
+            return;
+        }
+        // The start of a long plan has enough of the files.
+        let first = &plan[..plan.len().min(FIRST)];
+        let bytes: u64 = first.iter().map(|source| source.meta.len).sum();
+        let average = bytes / first.len().max(1) as u64;
+        let most = fast::uploads_at_once(average, self.tuning.tigris());
         let seen = self.seen.get().filter(|seen| !seen.is_empty());
         let sent = |source: &&Source| {
             !seen.is_some_and(|seen| self.upload_matches(source, |key, m| seen.object(key, m)))
         };
-        self.tuning.expect(first().filter(sent).take(most).count());
+        let sent = first.iter().filter(sent).take(most).count();
+        self.tuning.expect(sent.min(limit.unwrap_or(sent)));
     }
     /// Whether the object that `find` gives for `source` needs nothing from it.
     fn upload_matches(

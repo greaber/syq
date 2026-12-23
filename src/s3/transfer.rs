@@ -5999,6 +5999,8 @@ mod tests {
             ("--resource-limits=s3-objects=40", 40),
             // These start with fewer requests.
             ("--s3-endpoint=https://t3.storage.dev", 64),
+            // Most files may be there already, and need no request then.
+            ("--if-exists=keep", 0),
         ] {
             assert_eq!(expected(extra).await.0, connections, "{extra}");
         }
@@ -6013,8 +6015,11 @@ mod tests {
         assert_eq!(expected("--prune").await.0, 20);
         std::fs::remove_dir_all(records).unwrap();
 
-        // Fewer larger files are in progress at once.
+        // A few large files among them change nothing. Without small ones, fewer are
+        // in progress at once.
         add(300..301, 20 << 20);
+        assert_eq!(expected("--no-progress").await.0, 256);
+        add(0..300, 2 << 20);
         assert_eq!(expected("--no-progress").await.0, 32);
     }
 

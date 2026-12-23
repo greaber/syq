@@ -18,10 +18,10 @@ const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 /// upload starts on a far endpoint.
 const FAR_SMALL_REQUESTS: usize = 256;
 
-/// About how many files are sent at once at first if the service is some way off and
-/// they have up to `largest` bytes.
-pub(super) fn uploads_at_once(largest: u64, tigris: bool) -> usize {
-    match largest <= SMALL_UPLOAD {
+/// About how many files of `average` size are sent at once at first if the service is
+/// some way off.
+pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
+    match average < SMALL_UPLOAD {
         true if tigris => MULTIPART_REQUESTS,
         true => FAR_SMALL_REQUESTS,
         false => tuning::INITIAL_REQUESTS,
@@ -240,7 +240,7 @@ impl Engine {
         } else {
             return Ok(None);
         };
-        if largest <= SMALL_UPLOAD && workers > self.tuning.object_capacity(largest, 0)? {
+        if largest <= SMALL_UPLOAD && workers > tuning::small_object_capacity(largest)? {
             return self
                 .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
                 .map(Some);
@@ -338,9 +338,7 @@ impl Engine {
                 Route::Download => true,
                 Route::ServerCopy { .. } | Route::Relay { .. } => false,
             }
-            && self
-                .tuning
-                .object_capacity(0, reserve)
+            && tuning::small_object_capacity_reserving(0, reserve)
                 .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);
         let fixed_workers = self
             .args
@@ -361,7 +359,7 @@ impl Engine {
         // small upload needs room for its files; anything else keeps the
         // usual ceiling where the open-file limit leaves little room.
         let small_capacity = |largest| {
-            let capacity = self.tuning.object_capacity(largest, reserve);
+            let capacity = tuning::small_object_capacity_reserving(largest, reserve);
             if small_upload {
                 capacity
             } else {

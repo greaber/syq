@@ -1,7 +1,19 @@
-use super::super::{super::super::dns::CoalescingDns, http_client, tests::get, Tcp};
+use super::super::{
+    super::super::dns::CoalescingDns,
+    http_client,
+    tests::{certified, get, request},
+    with_trust, Tcp,
+};
 use super::*;
 use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, SharedDnsResolver};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::{
+    io::Write,
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Condvar,
+    },
+    thread,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -71,8 +83,11 @@ impl Service {
     }
 }
 fn ahead(far: Duration) -> Arc<Ahead> {
-    let state = Mutex::default();
-    Arc::new(Ahead { far, state })
+    let usual = Ahead::default();
+    Arc::new(Ahead { far, ..usual })
+}
+fn unused(ahead: &Ahead) -> usize {
+    ahead.state.lock().unwrap().unused.len()
 }
 const ANY: Duration = Duration::ZERO;
 
@@ -87,14 +102,14 @@ async fn requests_take_connections_that_were_opened_ahead() {
         let first = get(&client, &service.url);
         let (first, ()) = tokio::join!(first, service.answer(1, connections));
         first.unwrap();
-        assert_eq!(ahead.unused(), connections - 1);
+        assert_eq!(unused(&ahead), connections - 1);
 
         // There turn out to be more.
         ahead.expect(6);
         let others = futures_util::future::join_all((0..6).map(|_| get(&client, &service.url)));
         let (others, ()) = tokio::join!(others, service.answer(6, 6));
         assert!(others.into_iter().all(|other| other.is_ok()));
-        assert_eq!(ahead.unused(), 0);
+        assert_eq!(unused(&ahead), 0);
     }
 }
 
@@ -108,7 +123,7 @@ async fn connections_lead_to_where_the_last_request_went() {
     for service in [&service, &other] {
         let first = get(&client, &service.url);
         tokio::join!(first, service.answer(1, 3)).0.unwrap();
-        assert_eq!(ahead.unused(), 2);
+        assert_eq!(unused(&ahead), 2);
     }
     // The client keeps the one that is of use.
     Service::settle(&service.open, 1).await;
@@ -118,11 +133,16 @@ async fn connections_lead_to_where_the_last_request_went() {
     Service::settle(&other.open, 0).await;
 }
 
-/// A request opens its own if the one that was opened ahead failed, or if the service
-/// has closed it since.
+/// A request opens its own if the one that was opened ahead failed, or does not get
+/// ready, or if the service has closed it since.
 #[tokio::test]
 async fn connections_that_are_of_no_use_are_not_taken() {
-    let (service, ahead) = (Service::start().await, ahead(ANY));
+    let service = Service::start().await;
+    let ahead = Arc::new(Ahead {
+        far: ANY,
+        kept: Duration::from_secs(1),
+        ..Ahead::default()
+    });
     let client = http_client(ahead.clone());
     ahead.expect(3);
     let first = get(&client, &service.url);
@@ -130,12 +150,58 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     service.close.send(()).unwrap();
     Service::settle(&service.open, 0).await;
     let failed = tokio::spawn(async { Err("no connection".into()) });
-    let unused = |ahead: &Ahead, one| ahead.state.lock().unwrap().unused.push_back(one);
-    unused(&ahead, (Instant::now(), failed));
-    let others = futures_util::future::join_all((0..3).map(|_| get(&client, &service.url)));
-    let (others, ()) = tokio::join!(others, service.answer(3, 6));
+    let stalled = tokio::spawn(std::future::pending());
+    for one in [failed, stalled] {
+        let unused = &mut ahead.state.lock().unwrap().unused;
+        unused.push_back((Instant::now(), one));
+    }
+    let others = futures_util::future::join_all((0..4).map(|_| get(&client, &service.url)));
+    let (others, ()) = tokio::join!(others, service.answer(4, 7));
     assert!(others.into_iter().all(|other| other.is_ok()));
-    assert_eq!(ahead.unused(), 0);
+    assert_eq!(unused(&ahead), 0);
+}
+
+/// Over HTTPS, a service may send session tickets before it gets a request.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_opened_ahead_have_finished_the_tls_handshake() {
+    const CONNECTIONS: usize = 4;
+    let (config, trust) = certified();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let ready = Arc::new((Mutex::new(0), Condvar::new()));
+    let (count, config) = (ready.clone(), Arc::new(config));
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let (config, count) = (config.clone(), count.clone());
+            thread::spawn(move || {
+                let mut session = rustls::ServerConnection::new(config).unwrap();
+                let mut socket = socket.unwrap();
+                while session.is_handshaking() || session.wants_write() {
+                    session.complete_io(&mut socket).unwrap();
+                }
+                *count.0.lock().unwrap() += 1;
+                count.1.notify_all();
+                let mut connection = rustls::StreamOwned::new(session, socket);
+                while request(&mut connection).is_some() {
+                    // The first is not answered before all are ready.
+                    let missing = |ready: &mut usize| *ready < CONNECTIONS;
+                    let (ready, limit) = (count.0.lock().unwrap(), Duration::from_secs(20));
+                    drop(count.1.wait_timeout_while(ready, limit, missing));
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    connection.write_all(answer).unwrap();
+                }
+            });
+        }
+    });
+    let ahead = ahead(ANY);
+    let client = with_trust(trust, ahead.clone());
+    ahead.expect(CONNECTIONS);
+    get(&client, &url).await.unwrap();
+    let others = (0..CONNECTIONS).map(|_| get(&client, &url));
+    let others = futures_util::future::join_all(others).await;
+    assert!(others.into_iter().all(|other| other.is_ok()));
+    // The first connection may still be on its way back when the others start.
+    assert!(*ready.0.lock().unwrap() <= CONNECTIONS + 1);
 }
 
 /// The connections that `ahead` opens to `uri` while requests go there. They never get
@@ -170,7 +236,7 @@ async fn the_first_connection_tells_how_far_away_the_service_is() {
         ahead.expect(6);
         asked(&ahead, &uri);
         assert_eq!(
-            (opened.load(Relaxed), ahead.unused()),
+            (opened.load(Relaxed), unused(&ahead)),
             (connections, connections)
         );
     }
@@ -209,13 +275,13 @@ async fn unused_connections_close_after_a_while() {
     ahead.expect(4);
     asked(&ahead, &uri);
     ahead.connected(&uri, FAR);
-    assert_eq!(ahead.unused(), 4);
+    assert_eq!(unused(&ahead), 4);
     tokio::time::sleep(KEPT - Duration::from_millis(1)).await;
-    assert_eq!(ahead.unused(), 4);
+    assert_eq!(unused(&ahead), 4);
     tokio::time::sleep(Duration::from_millis(2)).await;
-    assert_eq!(ahead.unused(), 0);
+    assert_eq!(unused(&ahead), 0);
     // No others take their place.
     asked(&ahead, &uri);
-    assert_eq!(ahead.unused(), 0);
+    assert_eq!(unused(&ahead), 0);
     assert!(ahead.take(&uri).is_none());
 }

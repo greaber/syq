@@ -10,7 +10,7 @@ use std::{
 };
 
 /// Read a request without a body, unless the client is gone.
-fn request(connection: &mut impl Read) -> Option<String> {
+pub(super) fn request(connection: &mut impl Read) -> Option<String> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -37,12 +37,8 @@ pub(super) async fn get(
     connector(client).call(request).await
 }
 
-/// Many services offer HTTP/2 and prefer it. A request must get a connection of
-/// its own all the same, and leave it to a later one.
-#[tokio::test(flavor = "multi_thread")]
-async fn each_request_in_flight_has_a_connection_of_its_own() {
-    const REQUESTS: usize = 3;
-    const LATER: usize = 5;
+/// A service at 127.0.0.1, and a client that trusts it.
+pub(super) fn certified() -> (ServerConfig, rustls::ClientConfig) {
     let certified = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
     let certificate = certified.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into();
@@ -61,6 +57,16 @@ async fn each_request_in_flight_has_a_connection_of_its_own() {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    (config, trust)
+}
+
+/// Many services offer HTTP/2 and prefer it. A request must get a connection of
+/// its own all the same, and leave it to a later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_request_in_flight_has_a_connection_of_its_own() {
+    const REQUESTS: usize = 3;
+    const LATER: usize = 5;
+    let (config, trust) = certified();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("https://{}/bucket/object", listener.local_addr().unwrap());

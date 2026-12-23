@@ -18,18 +18,20 @@ use tokio::{task::JoinHandle, time::Instant};
 
 /// A round trip from which it is worth it.
 const FAR: Duration = Duration::from_millis(5);
-/// How long an unused connection may wait. The service would close it sooner or
-/// later.
+/// How long an unused connection may wait for a request, or a request for one that is
+/// still being opened. The service would close it sooner or later.
 const KEPT: Duration = Duration::from_secs(5);
 
 pub(in crate::s3) struct Ahead {
     far: Duration,
+    pub(super) kept: Duration,
     state: Mutex<State>,
 }
 impl Default for Ahead {
     fn default() -> Self {
         Self {
             far: FAR,
+            kept: KEPT,
             state: Mutex::default(),
         }
     }
@@ -64,17 +66,6 @@ impl Ahead {
     #[cfg(test)]
     pub fn expected(&self) -> usize {
         self.state.lock().unwrap().wanted
-    }
-    /// Add as many `connections`, which never get ready.
-    #[cfg(test)]
-    pub fn wait(&self, connections: usize) {
-        let opening = || tokio::spawn(std::future::pending());
-        let added = (0..connections).map(|_| (Instant::now(), opening()));
-        self.state.lock().unwrap().unused.extend(added);
-    }
-    /// The connections that no request has taken yet.
-    pub fn unused(&self) -> usize {
-        self.state.lock().unwrap().unused.len()
     }
     /// A request goes to `to`. `open` gives a way to open more connections there.
     pub(super) fn asked(self: &Arc<Self>, to: &http::Uri, open: impl FnOnce() -> Open) {
@@ -113,12 +104,12 @@ impl Ahead {
         state.unused.extend(opening);
         state.opened = state.opened.max(state.wanted);
         // The copy may turn out not to need them.
-        let ahead = Arc::downgrade(self);
+        let (ahead, kept) = (Arc::downgrade(self), self.kept);
         tokio::spawn(async move {
-            tokio::time::sleep(KEPT).await;
+            tokio::time::sleep(kept).await;
             if let Some(ahead) = ahead.upgrade() {
                 let unused = &mut ahead.state.lock().unwrap().unused;
-                unused.retain(|(since, _)| since.elapsed() < KEPT);
+                unused.retain(|(since, _)| since.elapsed() < kept);
             }
         });
     }
