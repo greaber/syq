@@ -36,11 +36,15 @@ OWN = tuner_cases.simulated({})
 SMALL, SETUP = 500, 250_000
 # Cases that belong with the known situations. In order: a count remembered from
 # faster storage, and back on that storage; one from slower storage, and the
-# copy after that; slow writes; capacity that opens up or stops late, or that
-# goes away for good. None is from the suite that `tuner_cases` holds out for
-# independent checks. Its own `stale-high` is missing because it is unsteady:
-# the same build takes up to twice as long by chance.
+# copy after that; one from a small first copy, also on storage that serves few
+# requests at once and of larger files, from one that storage interrupted, and
+# from one on storage that served more; slow writes; capacity that opens up or
+# stops late, or that goes away for good. None is from the suite that
+# `tuner_cases` holds out for independent checks. Its own `stale-high` is missing
+# because it is unsteady: the same build takes up to twice as long by chance.
 KNOWN = ("random-468,random-410", "random-468,random-410,random-468", "stale-low/2", "stale-low/3",
+         "first-small-then-update", "first-few-then-update", "first-large-then-update",
+         "first-paused-then-update", "first-stale-high",
          "balanced-short", "both-slow", "random-4375", "random-4617", "random-5015", "random-4840")
 
 
@@ -136,7 +140,7 @@ def case(spec, seed, workers, version):
         # The guest takes the sizes in turn. The groups are for our own sums.
         "files": {"in_turn": sizes, "count": spec["files"], "seed": seed,
                   "groups": [[count, size] for size, count in counts.items()]},
-        "update": True, "source": source, "destination": destination, "link": None,
+        "update": not spec.get("new"), "source": source, "destination": destination, "link": None,
         "cpus": situations.CALM["cpus"], "memory_gb": situations.CALM["memory_gb"],
         "limit_s": situations.LIMIT_S,
     }
@@ -149,7 +153,8 @@ def words(spec):
     size = size_words(sizes[0] / 1024)
     if len(sizes) > 1:
         size += f" to {size_words(sizes[-1] / 1024)}"
-    text = [f"Update {number(spec['files'])} files of {size}"]
+    does = "Copy" if spec.get("new") else "Update"
+    text = [f"{does} {number(spec['files'])} files of {size}"]
 
     vary = f", give or take {costs['jitter_pct']}%" if "jitter_pct" in costs else ""
 

@@ -21,7 +21,8 @@ use std::sync::Arc;
 use crate::cli::{native_basename, Args, SourceSelection};
 use crate::fsops::{PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, SourceLeafIdentity, SourceRootBase};
-use crate::rooted::{PinnedPath, RelativePath, Root, OPERATOR_SYMLINK_FOLLOW_ADVICE};
+use crate::rooted::{PinnedPath, Root, OPERATOR_SYMLINK_FOLLOW_ADVICE};
+use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading};
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
@@ -166,10 +167,12 @@ struct MapSelection {
     emitted_source: Vec<u8>,
 }
 
-struct PendingMapEntry {
-    root_relative: Vec<u8>,
-    entry: Entry,
-    metadata: crate::rooted::RootMetadata,
+/// What is left of a walk, the next last.
+enum Work {
+    /// An entry, with its directory if it is one.
+    Entry(Entry, Option<Arc<Directory>>),
+    /// A directory to read.
+    Directory(Arc<Directory>),
 }
 
 pub fn run(args: &Args) -> Result<i32> {
@@ -354,8 +357,7 @@ fn emit_selection(
         return Ok(());
     }
     walk_directory(
-        &selection.root,
-        &selection.relative,
+        (selection.root, selection.relative),
         metadata,
         &selection.emitted_source,
         destination_prefix,
@@ -364,93 +366,67 @@ fn emit_selection(
     )
 }
 
-/// Emit a descriptor-relative, byte-sorted depth-first walk. Pending entries
-/// carry strict root-relative names and observed identities, never open parent
-/// descriptors, so deep trees do not consume one fd per component. Each
-/// directory is reopened beneath the retained root without following links
-/// and checked against the identity observed by its opened parent.
+/// Emit a descriptor-relative, byte-sorted depth-first walk of the directory at
+/// a path beneath a root, whose directories are read ahead as `syq find` does.
+/// Pending entries hold no descriptor, so deep trees do not consume one for
+/// each component, and each directory must still be the one that was seen in
+/// its parent when it is opened.
 fn walk_directory(
-    root: &Root,
-    scan_root: &[u8],
-    scan_root_metadata: crate::rooted::RootMetadata,
+    base: (Arc<Root>, Vec<u8>),
+    metadata: crate::rooted::RootMetadata,
     source_prefix: &[u8],
     destination_prefix: &[u8],
     contents: bool,
     out: &mut Emitter<'_, impl Write>,
 ) -> Result<()> {
-    let mut pending = Vec::new();
-    let read_symlink_target = out.policy.selection.is_some();
-    push_directory_children(
-        root,
-        scan_root,
-        b"",
-        scan_root_metadata,
-        read_symlink_target,
-        &mut pending,
-    )?;
-    while let Some(PendingMapEntry {
-        root_relative,
-        entry,
-        metadata,
-    }) = pending.pop()
-    {
-        let relative = &entry.path;
-        if contents {
-            emit(out, relative, relative, &entry)?;
-        } else {
-            let source = join_rel(source_prefix, relative);
-            let destination = join_rel(destination_prefix, relative);
-            emit(out, &source, &destination, &entry)?;
-        }
-        if entry.kind == Kind::Dir {
-            push_directory_children(
-                root,
-                &root_relative,
-                relative,
-                metadata,
-                read_symlink_target,
-                &mut pending,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn push_directory_children(
-    root: &Root,
-    root_relative: &[u8],
-    output_relative: &[u8],
-    expected: crate::rooted::RootMetadata,
-    read_symlink_target: bool,
-    pending: &mut Vec<PendingMapEntry>,
-) -> Result<()> {
-    let directory_relative = RelativePath::new(root_relative)?;
-    let directory = root.open_directory_verified(&directory_relative, expected)?;
-    let mut entries = root.read_open_directory_entries(&directory)?;
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    let start = pending.len();
-    pending.reserve(entries.len());
-    // Inspect a bounded chunk at a time, so a wide directory holds one
-    // chunk's results beside its pending entries rather than a second copy.
-    for chunk in entries.chunks(crate::scan::FIRST_BATCH) {
-        let inspected = crate::scan::inspect_descriptor_entries(
-            root,
-            &directory,
-            output_relative,
-            chunk,
-            true,
-            read_symlink_target,
-        );
-        for (dir_entry, (_, inspected)) in chunk.iter().zip(inspected) {
-            let (entry, metadata) = inspected?;
-            pending.push(PendingMapEntry {
-                root_relative: join_rel(root_relative, &dir_entry.name),
-                entry,
-                metadata,
-            });
+    let mut reader = Reader::new(Reading {
+        bases: vec![base],
+        ignore: None,
+        report_ignored: false,
+        link_targets: out.policy.selection.is_some(),
+        depth: None,
+        selects: None,
+        order: Order::Nested,
+        hold: None,
+    });
+    let mut pending = vec![Work::Directory(reader.start(b"", metadata))];
+    while let Some(work) = pending.pop() {
+        match work {
+            Work::Entry(entry, directory) => {
+                let relative = &entry.path;
+                if contents {
+                    emit(out, relative, relative, &entry)?;
+                } else {
+                    let source = join_rel(source_prefix, relative);
+                    let destination = join_rel(destination_prefix, relative);
+                    emit(out, &source, &destination, &entry)?;
+                }
+                pending.extend(directory.map(Work::Directory));
+            }
+            Work::Directory(directory) => {
+                // Take all that is in a directory before printing any of it,
+                // also where that comes in parts, so that an entry that cannot
+                // be read leaves out its siblings too.
+                let start = pending.len();
+                let mut wide = None;
+                let mut found = Some(reader.take(&directory));
+                while let Some(contents) = found {
+                    match contents {
+                        Contents::Listed { entries, .. } => {
+                            for found in entries.into_iter().flatten() {
+                                let (entry, directory, _) = found.map_err(|(_, error)| error)?;
+                                pending.push(Work::Entry(entry, directory));
+                            }
+                        }
+                        Contents::Wide(found) => wide = Some(found),
+                        Contents::Failed(error) => return Err(error),
+                    }
+                    found = wide.as_mut().and_then(|wide| reader.take_part(wide));
+                }
+                pending[start..].reverse();
+            }
         }
     }
-    pending[start..].reverse();
     Ok(())
 }
 
@@ -527,6 +503,58 @@ fn display(path: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everything in a directory has been read before any of it is printed, also
+    /// in one that is read in parts, so an entry that goes missing meanwhile
+    /// cannot leave a mapping with some of its siblings.
+    #[test]
+    fn a_wide_directory_is_read_whole_before_any_of_it_is_printed() {
+        /// Removes a file once output starts.
+        struct Removing(Vec<u8>, Option<std::path::PathBuf>);
+        impl Write for Removing {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(path) = self.1.take() {
+                    std::fs::remove_file(path)?;
+                }
+                self.0.write(data)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let temp = crate::test_support::tempdir().unwrap();
+        let names = (0..6000).map(|index| format!("f{index:04}"));
+        let names: Vec<_> = names.collect();
+        for name in &names {
+            std::fs::write(temp.path().join(name), "").unwrap();
+        }
+        let options = Options {
+            cwd: None,
+            root: None,
+            target: None,
+            sources: vec![Source {
+                path: temp.path().as_os_str().as_bytes().to_vec(),
+                selection: SourceSelection::Contents,
+            }],
+            follow: false,
+            include: Vec::new(),
+            where_expression: None,
+            expression_now: 0,
+        };
+        let last = temp.path().join(names.last().unwrap());
+        let mut out = Removing(Vec::new(), Some(last.clone()));
+        write_local(&options, &mut out).unwrap();
+        assert!(!last.exists());
+        let lines = out
+            .0
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty());
+        let printed = lines.map(|line| {
+            let line: serde_json::Value = serde_json::from_slice(line).unwrap();
+            line["dst"]["value"].as_str().unwrap().to_owned()
+        });
+        assert_eq!(printed.collect::<Vec<_>>(), names);
+    }
 
     /// A helper receives map options over the wire, so it checks selectors
     /// itself, as source registration does, instead of relying on the

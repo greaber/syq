@@ -2367,6 +2367,66 @@ fn tuning_history_infers_start_from_measurements_and_honors_explicit_controls() 
 
 #[cfg(debug_assertions)]
 #[test]
+fn a_small_copy_starts_only_the_learned_workers_that_it_has_files_for() {
+    // An update, and named files for a new directory, whose workers start from
+    // another plan if one file is too large for a batch. Outside Linux that is
+    // one over 4 MiB.
+    for named in [false, true] {
+        let t = Tmp::new();
+        let source = |n: u64| format!("source/file-{n}");
+        let write_all = |seed: u64| {
+            for n in 0..100 {
+                let len = if n == 0 { 5 << 20 } else { 4096 };
+                write(&t.path(&source(n)), &prng(len, seed + n));
+            }
+        };
+        let copy = |named: bool| {
+            let mut command = history_command(&t);
+            command.arg("cp");
+            if named {
+                command.args((0..100).map(|n| t.s(&source(n))));
+                command.args(["--into", &t.s("new")]);
+            } else {
+                command.args(["--srcs-in", &t.s("source"), "--into", &t.s("copy")]);
+            }
+            // However little memory this machine has.
+            command.env("SYQ_TEST_FULL_SSH_CAPACITY", "1");
+            assert_output_ok(&command.arg("--no-progress").run().unwrap());
+        };
+        write_all(0);
+        copy(false);
+        let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
+        db.execute("DELETE FROM measurements", []).unwrap();
+        db.execute("UPDATE runs SET eligible=4", []).unwrap();
+        // This copy taught 256 workers.
+        for (sequence, workers, rate) in [
+            (1, 128, 50.0),
+            (2, 128, 50.0),
+            (3, 256, 100.0),
+            (4, 256, 100.0),
+        ] {
+            db.execute(
+                "INSERT INTO measurements VALUES(1,?1,?2,0,?3,2.5,?4,1)",
+                rusqlite::params![sequence, sequence * 2_500_000, workers, rate],
+            )
+            .unwrap();
+        }
+        write_all(1000);
+        copy(named);
+        let workers = |kind: &str| -> i64 {
+            let query = format!(
+                "SELECT json_extract(data,'$.data.workers') FROM events
+                 WHERE run=2 AND json_extract(data,'$.kind')='{kind}'"
+            );
+            db.query_row(&query, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(workers("starting_count"), 256, "named: {named}");
+        assert_eq!(workers("workers_start"), 100, "named: {named}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn tuning_history_records_tcp_preflight_for_push_and_pull() {
     for (pull, descriptor) in [(false, false), (true, false), (false, true), (true, true)] {
         let t = Tmp::new();
@@ -3135,16 +3195,7 @@ fn copy_with_slow_reads(
     );
     assert!(reading, "syq never read a file: {output:?}");
     assert_output_ok(&output);
-    for source in sources {
-        for directory in 0..8 {
-            let directory = format!("{source}{directory}");
-            let copied = t.path(destination).join(&directory);
-            for file in fs::read_dir(t.path(source).join(&directory)).unwrap() {
-                let file = file.unwrap();
-                assert_eq!(read(&file.path()), read(&copied.join(file.file_name())));
-            }
-        }
-    }
+    assert_small_trees_copied(t, sources, destination);
     let count = |kind: &str| {
         recorded(&format!("SELECT json_extract(data,'$.data.workers') FROM events WHERE json_extract(data,'$.kind')='{kind}'"))
             .unwrap()
@@ -3154,6 +3205,75 @@ fn copy_with_slow_reads(
         started: count("workers_start"),
         raised: raised(),
         considered: samples("AND json_extract(data,'$.data.work.parallel')") >= 2,
+    }
+}
+
+/// Copy with a delay for every small file, as from distant storage. Returns
+/// the limit for a start, the start, what it was raised to, and what the tuner
+/// first decided about a count by its first files.
+#[cfg(debug_assertions)]
+fn copy_with_delayed_reads(
+    t: &Tmp,
+    sources: &[&str],
+    destination: &str,
+    controls: &[&str],
+) -> (i64, i64, Option<i64>, Option<String>) {
+    // Two copies can have the same destination.
+    let history = t.path(&format!("{}-to-{destination}.sqlite", sources.join("-")));
+    assert!(!history.exists());
+    let mut command = history_command(t);
+    command.arg("cp");
+    for source in sources {
+        command.args(["--srcs-in", &t.s(source)]);
+    }
+    let output = command
+        .args(["--into", &t.s(destination), "--no-progress"])
+        .args(controls)
+        .env("SYQ_TUNING_HISTORY", &history)
+        .env("SYQ_TEST_SMALL_READ_MS", "40")
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_small_trees_copied(t, sources, destination);
+    let db = rusqlite::Connection::open(history).unwrap();
+    fn first<T: rusqlite::types::FromSql>(
+        db: &rusqlite::Connection,
+        what: &str,
+        condition: &str,
+    ) -> Option<T> {
+        let query = format!(
+            "SELECT json_extract(data,'$.data.{what}') FROM events
+             WHERE json_extract(data,'$.kind')={condition} ORDER BY sequence LIMIT 1"
+        );
+        rusqlite::OptionalExtension::optional(db.query_row(&query, [], |row| row.get(0))).unwrap()
+    }
+    (
+        first(&db, "workers", "'starting_count'").unwrap(),
+        first(&db, "workers", "'workers_start'").unwrap(),
+        first(
+            &db,
+            "active",
+            "'transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'",
+        ),
+        first(
+            &db,
+            "reason",
+            "'decision' AND json_extract(data,'$.data.trigger')='first_files'",
+        ),
+    )
+}
+
+#[cfg(debug_assertions)]
+fn assert_small_trees_copied(t: &Tmp, sources: &[&str], destination: &str) {
+    for source in sources {
+        for directory in 0..8 {
+            let directory = format!("{source}{directory}");
+            let copied = t.path(destination).join(&directory);
+            for file in fs::read_dir(t.path(source).join(&directory)).unwrap() {
+                let file = file.unwrap();
+                assert_eq!(read(&file.path()), read(&copied.join(file.file_name())));
+            }
+        }
     }
 }
 
@@ -3172,7 +3292,6 @@ fn small_tree(t: &Tmp, root: &str, tree: &str, count: usize, seed: u64) {
 #[test]
 fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
     let t = Tmp::new();
-    // Four workers or more, so that one may be late when the tuner looks.
     small_tree(&t, "few", "few", 500, 0);
     small_tree(&t, "other", "other", 500, 1000);
     // Enough that workers start while planning continues.
@@ -3191,14 +3310,21 @@ fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
         (&["few", "other"], "used-by-both", &[]),
         (&["many"], "new-limited", &eight),
     ] {
-        let copy = copy_with_slow_reads(&t, sources, destination, controls, None);
-        let most = copy.limit.min(16);
-        assert_eq!(
-            copy.raised,
-            (most > copy.started).then_some(most),
-            "{sources:?} into {destination}: {copy:?}"
+        let (limit, started, raised, judged) =
+            copy_with_delayed_reads(&t, sources, destination, controls);
+        // Fewer than 16 if much is copied already when planning ends.
+        let most = limit.min(16);
+        let more = raised.map_or(most == started, |count| started < count && count <= most);
+        // A start with at least twice as many is a trial.
+        let trial = raised.is_some_and(|count| count >= 2 * started);
+        let reasons = ["probe_accepted", "probe_rejected"];
+        let expected =
+            (judged.as_deref()).is_some_and(|reason| !trial || reasons.contains(&reason));
+        assert!(
+            more && expected,
+            "{sources:?} into {destination} from {started} of {limit} to {raised:?}: {judged:?}"
         );
-        assert!(controls.is_empty() || copy.limit <= 8, "{copy:?}");
+        assert!(controls.is_empty() || limit <= 8, "{limit}");
     }
 }
 
@@ -3219,8 +3345,13 @@ fn slow_reads_leave_other_copies_as_they_were() {
 
     // Files to replace get the usual local start back, not sixteen.
     for file in 0..600 {
-        write(&t.path(&format!("copy/many{}/f{file}", file % 8)), b"old");
+        for destination in ["copy", "delayed"] {
+            let path = format!("{destination}/many{}/f{file}", file % 8);
+            write(&t.path(&path), b"old");
+        }
     }
+    let (.., judged) = copy_with_delayed_reads(&t, &["many"], "delayed", &[]);
+    assert_eq!(judged, None, "an update took scores from its first files");
     let copy = copy_with_slow_reads(&t, &["many"], "copy", &[], None);
     assert_eq!(
         copy.raised,

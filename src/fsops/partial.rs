@@ -2669,26 +2669,38 @@ impl FsOps {
         reads: &[R],
         mut convert: impl FnMut(&Self, &R, Vec<u8>, ContentDigest) -> T,
     ) -> Result<Vec<std::result::Result<T, WireError>>> {
+        let limit = (self.small_read_limit.take()).map(|limit| (std::time::Instant::now(), limit));
         let total: u64 = reads.iter().map(|read| u64::from(read.len())).sum();
         if total > MAX_READ_BYTES {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
         }
-        let mut blocks: Vec<_> = reads
-            .iter()
-            .map(|read| {
-                // Metadata is enough for an empty file, even with mode 000.
-                let result = if read.len() == 0 {
-                    self.source_content_target(read.source())
-                        .map(|_| (Vec::new(), self.observed_payload_hash(&[])))
-                } else {
-                    self.read_small_source(read.path(), read.source(), read.attempt(), read.len())
-                };
+        let mut blocks = Vec::with_capacity(reads.len());
+        for read in reads {
+            // Tests give each file the delay of distant storage.
+            #[cfg(debug_assertions)]
+            if let Some(delay) = std::env::var("SYQ_TEST_SMALL_READ_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            // Metadata is enough for an empty file, even with mode 000.
+            let result = if read.len() == 0 {
+                self.source_content_target(read.source())
+                    .map(|_| (Vec::new(), self.observed_payload_hash(&[])))
+            } else {
+                self.read_small_source(read.path(), read.source(), read.attempt(), read.len())
+            };
+            blocks.push(
                 result
                     .map(|(data, hash)| convert(self, read, data, hash))
-                    .map_err(|error| wire_error(&error))
-            })
-            .collect();
-        self.recheck_small_sources(reads, &mut blocks)?;
+                    .map_err(|error| wire_error(&error)),
+            );
+            if limit.is_some_and(|(started, limit)| started.elapsed() >= limit) {
+                break;
+            }
+        }
+        self.recheck_small_sources(&reads[..blocks.len()], &mut blocks)?;
         Ok(blocks)
     }
 
@@ -5358,6 +5370,14 @@ impl<'a> SeedAccess<'a> {
 pub(super) fn preallocate_new_file_on(file: &File, dev: u64, size: u64) -> Result<()> {
     let traits = file_system_traits(file, file_system_key(file, dev));
     preallocate_new_file(file, size, traits)
+}
+
+/// Reserve space for a new file whose parts arrive in any order.
+pub(crate) fn preallocate_download(file: &File, size: u64) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return preallocate_new_file_on(file, file.metadata()?.dev(), size);
+    #[cfg(not(target_os = "linux"))]
+    preallocate_new_file(file, size)
 }
 
 #[cfg(target_os = "linux")]
