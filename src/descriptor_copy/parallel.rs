@@ -225,7 +225,7 @@ struct Workers {
     runtime: tokio::runtime::Handle,
     logins: FirstAttempt,
     channels: FirstAttempt,
-    /// The queue has been full, so the stream is long.
+    /// The reader had to wait for the workers, so the stream is long.
     full: Arc<AtomicBool>,
 }
 /// How a worker that joins the first one gets its connection.
@@ -811,6 +811,10 @@ pub(crate) async fn execute(
                 // One worker is at it, and may get others.
                 let mut alone = alone;
                 loop {
+                    let needed = controls.settings.request_size.div_ceil(GRANULE);
+                    if jobs_tx.capacity() == 0 || budget.available_permits() < needed {
+                        full.store(true, Relaxed);
+                    }
                     // Reserve one request, not request-size times depth. Only
                     // bytes actually read become initialized buffer contents.
                     let permit = runtime.block_on(credit(
@@ -844,9 +848,6 @@ pub(crate) async fn execute(
                     if alone && unsent(len) > one_login {
                         alone = false;
                         first_is_behind.notify_one();
-                    }
-                    if jobs_tx.capacity() == 0 {
-                        full.store(true, Relaxed);
                     }
                     check.add(&data)?;
                     jobs_tx
