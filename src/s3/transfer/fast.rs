@@ -108,8 +108,8 @@ pub(super) enum DownloadSink<'a> {
 }
 
 impl DownloadSink<'_> {
-    fn direct(&self, left: u64) -> bool {
-        matches!(self, Self::Writer(writer) if writer.direct(left))
+    fn direct(&self) -> bool {
+        matches!(self, Self::Writer(writer) if writer.direct())
     }
     async fn write(&mut self, bytes: bytes::Bytes, offset: u64) -> Result<()> {
         match self {
@@ -655,9 +655,6 @@ impl Engine {
             DownloadSink::Memory(_) => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
-        // Settled for all attempts. Direct writes need an alignment that an
-        // interrupted buffered attempt can leave.
-        let direct = output.direct(self.progress.bytes_left());
         loop {
             self.check_cancelled()?;
             let unsent = attempt == 0 && initial.is_none();
@@ -767,7 +764,7 @@ impl Engine {
                         }
                     }
                 };
-                if !direct {
+                if !output.direct() {
                     let mut body = body;
                     loop {
                         let next = following.read(body.next());
@@ -843,7 +840,7 @@ impl Engine {
                     DownloadSink::Writer(writer) => *writer,
                     DownloadSink::Memory(_) => unreachable!("memory sink is never direct"),
                 };
-                let _range = writer.range();
+                let mut blocks = writer.blocks();
                 let mut body = body.into_async_read();
                 let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
@@ -875,7 +872,7 @@ impl Engine {
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
                     let left = self.progress.bytes_left();
-                    let write = writer.write_block(buffer, offset + done, padded, left);
+                    let write = blocks.write(buffer, offset + done, padded, left);
                     buffer = following.aside(write).await?;
                     done += want as u64;
                     observe(done, waited);

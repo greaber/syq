@@ -1324,7 +1324,7 @@ async fn an_overdue_range_goes_on_where_it_was() {
         file.set_len(size as u64).unwrap();
         let output = writer::Writer::with_readback(file.clone(), size as u64, false).unwrap();
         // On a slow disk, this can change under way.
-        let direct = output.direct(0);
+        let direct = output.direct();
         let bytes = bytes::Bytes::from(data_sized(size));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let connector = SlowRange {
