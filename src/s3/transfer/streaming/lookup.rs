@@ -167,7 +167,7 @@ impl Lookup {
     /// The whole destination, where the store's order is not documented:
     /// only a complete listing shows a key absent there. A destination that
     /// cannot be listed fails the copy here, from one short request, which
-    /// also lists a destination of at most one object completely. A larger
+    /// also lists a destination of at most two objects completely. A larger
     /// one is listed only for a plan worth it, and only if a few requests
     /// reach its end.
     async fn whole(&self, planned: usize) -> Result<State> {
@@ -182,10 +182,10 @@ impl Lookup {
             );
             Ok(())
         };
-        let first = Page::shown(store.first_key(prefix).await)?;
+        let first = Page::shown(store.first_keys(prefix).await)?;
         beneath(&first)?;
         // A service that returns more than asked for settles nothing.
-        if first.complete && first.entries.len() <= 1 {
+        if first.complete && first.entries.len() <= listing::FIRST_KEYS {
             return Ok(State::Complete(
                 first.entries.into_iter().map(found).collect(),
             ));

@@ -110,7 +110,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                     |root| matches!(root, Root::Directory { display, .. } if display.is_empty()),
                 )
             {
-                store.first_key(&directory_prefix(&base)).await?;
+                store.first_keys(&directory_prefix(&base)).await?;
             }
             let finder = Finder {
                 store: &store,
@@ -221,7 +221,7 @@ pub(super) async fn resolve(store: &listing::S3, base: &str, path: &[u8]) -> Res
 
 /// Whether any key starts with `prefix`, which ends with `/`.
 pub(super) async fn holds_keys(store: &listing::S3, prefix: &str) -> Result<bool> {
-    let mut page = store.first_key(prefix).await?;
+    let mut page = store.first_keys(prefix).await?;
     while page.entries.is_empty() {
         let Some(token) = page.next.take() else {
             return Ok(false);

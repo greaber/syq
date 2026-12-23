@@ -270,6 +270,10 @@ fn respond(
                 let at = order.iter().position(|first| first == key);
                 at.unwrap_or(order.len())
             });
+            // As MinIO does: the marker of the directory listed is all it finds.
+            if most == 1 && objects.contains_key(&prefix) {
+                keys.retain(|key| **key == prefix);
+            }
             let from: usize = text("continuation-token").parse().unwrap_or(0);
             after.clear();
             let page = keys.iter().skip(from).take(most);
@@ -1699,6 +1703,24 @@ fn a_rerun_filters_by_the_time_of_the_object() {
     assert!(asked(&again, "HEAD") <= 1, "{again:?}");
     let said = store.said.lock().unwrap();
     assert!(said.contains("100 matched"), "{said}");
+}
+
+/// MinIO answers a request for one key of a directory with its marker, and says
+/// that nothing follows.
+#[test]
+fn a_directory_marker_does_not_hide_the_files_beside_it() {
+    let store = Store::new();
+    store.files(100);
+    let upload = |options: &[&str]| {
+        let args = ["tree", "--to", "s3://bucket", "--as", "backup"];
+        store.cp(&[&args[..], options].concat())
+    };
+    assert_eq!(asked(&upload(&[]), "PUT"), 101);
+    for i in 0..100 {
+        std::fs::write(store.path(&format!("tree/{i:05}")), format!("other {i}")).unwrap();
+    }
+    let again = upload(&["--only-existing"]);
+    assert_eq!(asked(&again, "PUT"), 100, "{again:?}");
 }
 
 /// The listings of both sides show which objects are copies of their sources.
