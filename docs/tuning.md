@@ -46,6 +46,11 @@ A [bandwidth limit](resource-limits.md#bandwidth) can reduce `request-size`
 for local copies and filesystem descriptor copies. It caps the setting at
 one eighth of the per-second rate, with a minimum of 512 bytes.
 
+Syq adds workers while that makes a copy clearly faster. When it copies
+new small files from slow storage, such as a network mount, to a disk of
+the same machine, it can go from a few workers to 256 within a second or
+two.
+
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow
 receivers, use `--resource-limits workers=N`. Manual transfer settings
