@@ -28,6 +28,13 @@ enum Mode {
     Follow,
 }
 
+/// An object's size, and what else a listing shows of it.
+type Found = (u64, Option<Shown>);
+fn found(entry: listing::engine::Entry) -> (String, Found) {
+    let shown = Shown::new(&entry);
+    (entry.key, (entry.size, shown))
+}
+
 enum State {
     /// The first jobs have yet to show how large the plan is.
     Waiting,
@@ -36,7 +43,7 @@ enum State {
     /// The destination held nothing when the copy started.
     Empty,
     /// Everything the destination holds.
-    Complete(HashMap<String, u64>),
+    Complete(HashMap<String, Found>),
     Following(Box<Follower>),
 }
 
@@ -180,17 +187,13 @@ impl Lookup {
         // A service that returns more than asked for settles nothing.
         if first.complete && first.entries.len() <= 1 {
             return Ok(State::Complete(
-                first
-                    .entries
-                    .into_iter()
-                    .map(|entry| (entry.key, entry.size))
-                    .collect(),
+                first.entries.into_iter().map(found).collect(),
             ));
         }
         if planned < discovery::BACKGROUND_KEYS {
             return Ok(State::Unknown);
         }
-        let mut found = HashMap::new();
+        let mut shown = HashMap::new();
         let mut token: Option<String> = None;
         for _ in 0..discovery::PAGES_BEFORE_COPY {
             let page = store.page(prefix, false, token.as_deref(), None).await;
@@ -209,13 +212,9 @@ impl Lookup {
                     return Ok(State::Unknown);
                 }
             };
-            found.extend(
-                page.entries
-                    .into_iter()
-                    .map(|entry| (entry.key, entry.size)),
-            );
+            shown.extend(page.entries.into_iter().map(found));
             if page.complete {
-                return Ok(State::Complete(found));
+                return Ok(State::Complete(shown));
             }
             if page.next.is_none() {
                 return Ok(State::Unknown);
@@ -243,22 +242,35 @@ impl Lookup {
     pub(super) async fn known(
         &mut self,
         job: &Download,
+        source: Option<Shown>,
         remaining: Option<usize>,
     ) -> Result<Option<Listed>> {
         if !self.begun() {
             return Ok(None);
         }
-        self.listed(job, remaining).await.map(Some)
+        self.listed(job, source, remaining).await.map(Some)
     }
 
-    /// What the copy relies on about the job's destination key. `remaining`
-    /// is the number of source keys still to come, where the listing shows
-    /// that.
+    /// What the copy relies on about the job's destination key, whose source
+    /// the source's listing shows as `source`. `remaining` is the number of
+    /// source keys still to come, where the listing shows that.
     pub(super) async fn listed(
         &mut self,
         job: &Download,
+        source: Option<Shown>,
         remaining: Option<usize>,
     ) -> Result<Listed> {
+        let listed = self.found(job, remaining).await?;
+        let key = server_copy::copy_destination_key(job);
+        let shown = match &self.state {
+            State::Complete(found) => found.get(key.as_ref()).and_then(|found| found.1),
+            State::Following(follower) => follower.shown(&key),
+            _ => None,
+        };
+        Ok(self.engine.compare_listed(listed, shown, source))
+    }
+
+    async fn found(&mut self, job: &Download, remaining: Option<usize>) -> Result<Listed> {
         let key = server_copy::copy_destination_key(job);
         let key = key.as_ref();
         let args = &self.engine.args;
@@ -279,7 +291,7 @@ impl Lookup {
                 }
             }
             State::Complete(found) => match found.get(key) {
-                Some(size) => Listed::Present(*size),
+                Some((size, _)) => Listed::Present(*size),
                 None if beneath && trusted => Listed::Absent,
                 None => Listed::Unknown,
             },
@@ -338,7 +350,7 @@ pub(super) enum Stopped {
 pub(super) struct Follower {
     prefix: String,
     /// The page in hand: its keys, in order, and their sizes.
-    entries: Vec<(String, u64)>,
+    entries: Vec<(String, Found)>,
     /// The page shows the keys after `floor`, up to `passed` or, when
     /// `complete`, to the end of the prefix. `None` before the first page
     /// of a stretch.
@@ -379,6 +391,14 @@ impl Follower {
     pub(super) fn in_any_order(mut self) -> Self {
         self.any_order = true;
         self
+    }
+
+    /// What the page in hand shows of the object at `key`.
+    fn shown(&self, key: &str) -> Option<Shown> {
+        let found = self
+            .entries
+            .binary_search_by(|(listed, _)| listed.as_str().cmp(key));
+        self.entries[found.ok()?].1 .1
     }
 
     pub(super) fn restart(&mut self) {
@@ -433,7 +453,7 @@ impl Follower {
                         .entries
                         .binary_search_by(|(listed, _)| listed.as_str().cmp(key));
                     return Ok(match found {
-                        Ok(at) => Listed::Present(self.entries[at].1),
+                        Ok(at) => Listed::Present(self.entries[at].1 .0),
                         Err(_) => Listed::Absent,
                     });
                 }
@@ -508,11 +528,7 @@ impl Follower {
                 .last()
                 .map_or_else(|| after.clone(), |entry| entry.key.clone());
             self.floor = Some(after);
-            self.entries = page
-                .entries
-                .into_iter()
-                .map(|entry| (entry.key, entry.size))
-                .collect();
+            self.entries = page.entries.into_iter().map(found).collect();
         }
     }
 }
