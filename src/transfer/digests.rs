@@ -323,11 +323,10 @@ impl Worker {
             // Their metadata is in place: only this check is left. Each file
             // is checked on its own, so that one that cannot be fails alone.
             Err(error) => {
-                let dead = self.transport_dead();
                 for (i, outcome) in kept {
                     self.sched.requeue_finish(files[i], Some(outcome));
                 }
-                if dead || crate::conn::is_deferred_request_error(&error) {
+                if self.transport_dead() || crate::conn::is_deferred_request_error(&error) {
                     return Err(error);
                 }
                 return Ok(());

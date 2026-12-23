@@ -3903,16 +3903,29 @@ fn shared_ssh_upload_retries_a_lost_companion_batch_reply() {
     assert_eq!(read(&t.path("dst/note")), b"small");
 }
 
-/// The receiver can still be busy with a request when its connection fails. By
-/// the time that takes effect, the file has been sent again.
+/// The receiver can still be busy with a request when its connection fails, or
+/// that to the source. By the time the request takes effect, the files have
+/// been sent again.
 #[cfg(debug_assertions)]
 #[test]
 fn a_request_of_a_lost_connection_leaves_the_finished_file_alone() {
-    for (request, size) in [("write", 5 << 20), ("put-small-batch", 30_000)] {
+    // The request that the receiver holds, the size of each of two files, how
+    // the copy gets one worker, and whether it is a download that loses its
+    // source. Only automatic tuning streams a file.
+    for (request, size, one_worker, download) in [
+        ("write", 5 << 20, "--performance-tuning=workers=1", false),
+        (
+            "put-small-batch",
+            30_000,
+            "--performance-tuning=workers=1",
+            false,
+        ),
+        ("patch-end", 3 << 20, "--resource-limits=workers=1", true),
+    ] {
         let t = Tmp::new();
         let rsh = t.path("rsh");
         // The second login is the worker's. It goes through two processes that
-        // the test can end.
+        // the test can end. A source falls silent in its second file.
         executable(
             &rsh,
             br#"#!/bin/sh
@@ -3921,27 +3934,41 @@ echo >> "$LOGINS"
 [ "$(wc -l < "$LOGINS")" -eq 2 ] || exec /bin/sh -c "$1"
 mkfifo "$LOGINS.in" "$LOGINS.out"
 /bin/sh -c "$1" < "$LOGINS.in" > "$LOGINS.out" &
-cat < "$LOGINS.out" &
+if [ "$DOWNLOAD" = true ]; then
+    dd bs=1024 count=4000 2> /dev/null
+    exec sleep 600
+else
+    exec cat
+fi < "$LOGINS.out" &
 echo $! $$ > "$LOGINS.relay"
 exec cat > "$LOGINS.in"
 "#,
         );
-        let source = t.path("src/file");
-        write(&source, &prng(size, 1));
-        set_mtime(&source, 1_000_000_000);
+        let contents = |version: u64, file: u64| prng(size, 10 * version + file);
+        let write_sources = |version: u64| {
+            for file in [0, 1] {
+                let source = t.path(&format!("src/{file}"));
+                write(&source, &contents(version, file));
+                set_mtime(&source, 1_000_000_000 + version as i64);
+            }
+        };
+        write_sources(1);
         fs::create_dir(t.path("dst")).unwrap();
         let (held, go_on) = (t.path("held"), t.path("go-on"));
+        let (mut from, mut to) = (t.s("src/"), t.s("dst/"));
+        let remote = if download { &mut from } else { &mut to };
+        remote.insert_str(0, "127.0.0.1:");
         let mut child = compat_command()
             .arg("-e")
             .arg(&rsh)
             .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
-            .args(["-a", "--no-progress", "--syq-no-tcp"])
-            .args(["--performance-tuning", "workers=1"])
-            .arg(&source)
-            .arg(format!("127.0.0.1:{}/", t.s("dst")))
+            .args(["-a", "--no-progress", "--syq-no-tcp", one_worker])
+            .args([from, to])
             .env("LOGINS", t.path("logins"))
+            .env("DOWNLOAD", download.to_string())
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_HANDED_WORKER_EVENTS", t.path("events"))
             .env("SYQ_TEST_HOLD_REQUEST", request)
             .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
             .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
@@ -3950,28 +3977,41 @@ exec cat > "$LOGINS.in"
             .start()
             .unwrap();
         wait_for_confinement_marker(&mut child, &held, "the request");
+        write_sources(2);
         let relay = fs::read_to_string(t.path("logins.relay")).unwrap();
         let ended = Command::new("kill").args(relay.split_whitespace()).status();
         assert!(ended.unwrap().success(), "{relay}");
-        let changed = prng(size, 2);
-        write(&source, &changed);
-        set_mtime(&source, 1_100_000_000);
-        while fs::read(t.path("logins")).unwrap().len() < 3 {
-            assert!(child.try_wait().unwrap().is_none(), "{request}");
+
+        let copies = [0, 1].map(|file| t.path(&format!("dst/{file}")));
+        let none_finished = || {
+            let finished = copies.iter().find(|copy| copy.exists());
+            assert_eq!(finished, None, "finished before the held {request}");
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            none_finished();
+            let events = fs::read_to_string(t.path("events")).unwrap_or_default();
+            if events.contains("gave up") {
+                break;
+            }
+            assert!(child.try_wait().unwrap().is_none(), "{events}");
+            assert!(std::time::Instant::now() < deadline, "{events}");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        // More than it takes to send the file again.
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let finished = t.path("dst/file");
-        assert!(!finished.exists(), "{request}: finished too early");
+        // If the copy went on now, it would hardly take longer than this.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        none_finished();
         release_confinement_barrier(&go_on);
         let out = wait_for_child_output(child, std::time::Duration::from_secs(30));
         assert_output_ok(&out);
         let stderr = stderr_of(&out);
         assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
-        assert!(read(&finished) == changed, "{request}: an old version");
-        let time = fs::metadata(&finished).unwrap().mtime();
-        assert_eq!(time, 1_100_000_000, "{request}");
+        for (file, copy) in copies.iter().enumerate() {
+            let right = read(copy) == contents(2, file as u64);
+            assert!(right, "{request}: an old version of {file}");
+            let time = fs::metadata(copy).unwrap().mtime();
+            assert_eq!(time, 1_000_000_002, "{request}: {file}");
+        }
     }
 }
 

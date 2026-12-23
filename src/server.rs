@@ -1280,13 +1280,15 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     }
     let sweep_on_loss = owns_process.then(|| SweepOnLoss::new(is_control));
     let _sweep = sweep_on_loss.clone();
+    // Until `ops` has ended, others may have to wait for it.
+    let worker;
     let mut ops = FsOps::with_descriptor_session(descriptor_session.clone());
     let mut automatic_local_scan = false;
     if let Some(authority) = &authority {
         authority.configure_session(&mut ops);
     }
-    let worker = matches!(&role, ConnectionRole::DestinationWorker { .. })
-        .then(|| given_up::Worker::new(ops.stage_scope(), ops.stage_connection()));
+    worker = matches!(&role, ConnectionRole::DestinationWorker { .. })
+        .then(|| given_up::Worker::new(&ops));
     // The files a copy is writing are let go when its control ends; a
     // receiver that serves many copies would otherwise keep those that never
     // reached Finalize.
@@ -1604,7 +1606,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         let turn = match worker.as_ref().map(given_up::Worker::turn) {
             // Another worker does this again.
             Some(None) => break,
-            turn => turn.flatten().filter(|_| !req.only_hashes()),
+            turn => turn.flatten(),
         };
         let mut settlement = match &mut stream_gate {
             Some(gate) => match gate.authorize(&mut req, over_ssh) {
@@ -1621,6 +1623,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         }
                         _ => {}
                     }
+                    // A reply can wait for a client that is gone.
+                    drop(turn);
                     w.write_msg(&Response::Err(error))?;
                     continue;
                 }
@@ -2136,6 +2140,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 }
             }
             Request::TransportStats => {
+                drop(turn);
                 #[cfg(debug_assertions)]
                 if let Some(mode) = std::env::var_os("SYQ_TEST_REJECT_TELEMETRY") {
                     if mode == "disconnect" {
@@ -2199,7 +2204,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     }
                 } else {
                     let mut execute = |ops: &mut FsOps| {
+                        let stop = ops.stop();
                         ops.handle_with_copy_progress(&mut other, &mut |bytes| {
+                            stop.check()?;
                             w.write_msg(&Response::CopyLocalProgress(bytes))?;
                             Ok(())
                         })
@@ -2251,7 +2258,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 if drop_after_handling_for_test(&other) {
                     return Ok(());
                 }
-                // A reply can wait for a client that is gone.
                 drop(turn);
                 w.write_reply(resp)?;
             }
@@ -2664,6 +2670,8 @@ fn is_kind_for_test(variable: &str, request: &Request) -> bool {
         "file-hash" => matches!(request, Request::FileHash { .. }),
         "finalize" => matches!(request, Request::Finalize { .. }),
         "patch-data" => matches!(request, Request::PatchData { .. }),
+        "patch-end" => matches!(request, Request::PatchEnd { .. }),
+        "hash-and-hold" => matches!(request, Request::HashAndHold { .. }),
         _ => false,
     }
 }

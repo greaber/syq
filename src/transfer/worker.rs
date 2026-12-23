@@ -346,14 +346,14 @@ impl Worker {
         }
     }
 
-    /// Whether a connection failed. Ask before handing work back for that: the
-    /// receiver must not go on with it while others do it again.
+    /// Pair the connections, whenever one of them is new. If the source's fails,
+    /// others do again what this worker has asked the receiver for.
+    pub(super) fn pair_connections(&mut self) {
+        self.src.set_partner(self.dst.replaced());
+    }
+
     pub(super) fn transport_dead(&self) -> bool {
-        let dead = self.src.is_dead() || self.dst.is_dead();
-        if dead {
-            self.dst.give_up();
-        }
-        dead
+        self.src.is_dead() || self.dst.is_dead()
     }
 
     fn replaceable(&self) -> impl Iterator<Item = &crate::conn::Replaceable> {
@@ -631,6 +631,7 @@ impl Worker {
                 std::mem::replace(old, new).detach();
             }
         }
+        self.pair_connections();
         // A session that closed before its setup reply was read gives no
         // round trip. The allowance then starts from the other side's alone
         // and is checked again like any that proves too small.

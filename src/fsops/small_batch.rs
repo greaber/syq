@@ -1266,7 +1266,8 @@ impl FsOps {
                 if let Some(expected) = &patch.expected_hash {
                     // The source has these contents too, so copying it again
                     // could not give the expected ones.
-                    Self::verify_expected_file(file, expected).map_err(failed(true, false))?;
+                    Self::verify_expected_file(&self.stop, file, expected)
+                        .map_err(failed(true, false))?;
                 }
                 let kept = self
                     .keep_open_small(
@@ -1679,6 +1680,7 @@ impl FsOps {
                     &stage.file,
                     len,
                     target.is_some(),
+                    None,
                     || {
                         let old = source.old.metadata()?;
                         if old.blocks().saturating_mul(512) >= old.len() {
@@ -2394,7 +2396,7 @@ impl FsOps {
         }
         if let Some(expected) = &put.expected_hash {
             let (root, partial) = (&stage.target.root, &stage.partial);
-            Self::verify_expected_held(root, partial, &stage.file, expected)
+            Self::verify_expected_held(&self.stop, root, partial, &stage.file, expected)
                 // No retry could use the file: its contents are complete.
                 .inspect_err(|_| stream::discard_stage(stage))?;
         }
@@ -5621,7 +5623,7 @@ mod tests {
             pieces.extend([first.to_vec(), second.to_vec()]);
         };
         type Change = fn(&mut Vec<Vec<u8>>);
-        let cases: [(&str, Option<Change>, bool, bool, bool); 8] = [
+        let cases: [(&str, Option<Change>, bool, bool, bool); 9] = [
             // Name, how its pieces change, whether it commits, whether its
             // stage is seeded, and whether the file changes once begun.
             ("abandoned", None, false, true, false),
@@ -5631,6 +5633,7 @@ mod tests {
             ("split", Some(split), true, false, false),
             ("changed", None, true, false, true),
             ("dropped", None, true, true, false),
+            ("given up", None, true, true, false),
             ("seeded-changed", None, true, true, true),
         ];
         for (name, change, commit, seeds, changes) in cases {
@@ -5694,10 +5697,15 @@ mod tests {
                     failed = true;
                 }
             }
-            if name == "dropped" {
-                // A connection that closes with the patch open drops it.
+            let given_up = name == "given up";
+            if name == "dropped" || given_up {
+                // A connection that closes with the patch open drops it. Once
+                // it was given up, a retry can have the stage's name already.
+                if given_up {
+                    ops.stop().set();
+                }
                 drop(ops);
-                assert!(sidecars(directory).is_empty(), "{name}");
+                assert_eq!(sidecars(directory).is_empty(), !given_up, "{name}");
                 assert_eq!(fs::read(directory.join("file")).unwrap(), old, "{name}");
                 continue;
             }

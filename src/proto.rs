@@ -2212,17 +2212,6 @@ impl Request {
         )
     }
 
-    /// Requests that change nothing, and can take long on a large file.
-    pub(crate) fn only_hashes(&self) -> bool {
-        matches!(
-            self,
-            Request::HashBlocks { .. }
-                | Request::HashAndHold { .. }
-                | Request::FileHash { .. }
-                | Request::FileHashBatch(_)
-        )
-    }
-
     /// Requests only a control connection may execute: they create or use
     /// session capabilities, select operator paths, or list directories.
     /// Shared by remote dispatch and the in-process adapter.

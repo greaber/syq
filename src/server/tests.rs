@@ -260,6 +260,7 @@ fn read_stream_shrinks_before_the_next_read_and_fences_late_updates() {
 
 use super::*;
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
@@ -368,24 +369,41 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
     assert!(!target.exists(), "revoked writes must not publish the file");
 }
 
-/// What arrived on it before is done again over another connection.
-#[cfg(debug_assertions)]
-#[test]
-fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
-    let root = crate::test_support::tempdir().unwrap();
-    let markers = crate::test_support::tempdir().unwrap();
-    let (ready, go_on) = (markers.path().join("ready"), markers.path().join("go-on"));
-    std::env::set_var("SYQ_TEST_HOLD_REQUEST", "write");
-    std::env::set_var("SYQ_TEST_HOLD_REQUEST_READY_FILE", &ready);
-    std::env::set_var("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on);
-    let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
-    let connect = || {
+/// What a server writes waits while `shut` is locked.
+#[derive(Default)]
+struct Gate {
+    shut: std::sync::Mutex<()>,
+    reached: AtomicBool,
+}
+
+struct Gated(TcpStream, Arc<Gate>);
+
+impl Write for Gated {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.1.reached.store(true, Ordering::SeqCst);
+        drop(self.1.shut.lock());
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+struct TestWorker {
+    reader: FrameReader<TcpStream>,
+    writer: FrameWriter<TcpStream>,
+    number: u64,
+    server: std::thread::JoinHandle<anyhow::Result<()>>,
+}
+
+impl TestWorker {
+    fn new(authority: &Arc<crate::restricted::RestrictedAuthority>, gate: &Arc<Gate>) -> Self {
         let (socket, served) = tcp_test_pair();
-        let authority = authority.clone();
+        let (authority, gate) = (authority.clone(), gate.clone());
         let server = std::thread::spawn(move || {
             serve(
                 served.try_clone().unwrap(),
-                served.try_clone().unwrap(),
+                Gated(served.try_clone().unwrap(), gate),
                 ServeSession {
                     data_socket: Some(served.into()),
                     checker: Some(Checker::Destination(authority)),
@@ -400,8 +418,34 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
         let Response::HelloOk { number, .. } = hello else {
             panic!("{hello:?}");
         };
-        (reader, writer, number.unwrap(), server)
-    };
+        Self {
+            reader,
+            writer,
+            number: number.unwrap(),
+            server,
+        }
+    }
+
+    fn wait_until(&self, what: impl Fn() -> bool) {
+        while !what() {
+            assert!(!self.server.is_finished());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// What arrived on it before is done again over another connection.
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
+    let root = crate::test_support::tempdir().unwrap();
+    let markers = crate::test_support::tempdir().unwrap();
+    let (ready, go_on) = (markers.path().join("ready"), markers.path().join("go-on"));
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST", "write");
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST_READY_FILE", &ready);
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on);
+    let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
+    let connect = || TestWorker::new(&authority, &Arc::default());
     let target = root.path().join("target");
     let path = target.as_os_str().as_bytes().to_vec();
     let copy_id = CopyId::default();
@@ -415,8 +459,8 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
         data: data.to_vec().into(),
     };
 
-    let (mut reader, mut writer, number, slow) = connect();
-    writer
+    let mut slow = connect();
+    slow.writer
         .write_msg(&Request::Prepare {
             path: path.clone(),
             size: 8,
@@ -432,27 +476,59 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
             update: None,
         })
         .unwrap();
-    let prepared = reader.read_msg::<Response>().unwrap();
+    let prepared = slow.reader.read_msg::<Response>().unwrap();
     assert!(matches!(prepared, Response::Prepared(_)), "{prepared:?}");
-    writer.write_msg(&write(0, b"old!")).unwrap();
-    writer.write_msg(&write(4, b"old!")).unwrap();
-    while !ready.exists() {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    slow.writer.write_msg(&write(0, b"old!")).unwrap();
+    slow.writer.write_msg(&write(4, b"old!")).unwrap();
+    slow.wait_until(|| ready.exists());
 
-    let (mut reader, mut writer, _, _server) = connect();
-    writer.write_msg(&Request::GaveUp(vec![number])).unwrap();
-    writer.write_msg(&write(0, b"new!")).unwrap();
-    while !given_up::is_given_up(number) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let mut other = connect();
+    let gave_up = Request::GaveUp(vec![slow.number]);
+    other.writer.write_msg(&gave_up).unwrap();
+    other.writer.write_msg(&write(0, b"new!")).unwrap();
+    other.wait_until(|| given_up::is_given_up(slow.number));
     let partial = fsops::partial_path(&target, &copy_id).unwrap();
     assert_eq!(std::fs::read(&partial).unwrap(), [0; 8]);
     std::fs::write(&go_on, b"").unwrap();
-    let written = reader.read_msg::<Response>().unwrap();
+    let written = other.reader.read_msg::<Response>().unwrap();
     assert!(matches!(written, Response::Ok), "{written:?}");
-    slow.join().unwrap().unwrap();
+    slow.server.join().unwrap().unwrap();
     assert_eq!(std::fs::read(&partial).unwrap(), b"new!\0\0\0\0");
+}
+
+/// A client that is gone may never take its reply.
+#[test]
+fn a_worker_that_waits_to_reply_holds_nobody_up() {
+    let root = crate::test_support::tempdir().unwrap();
+    let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
+    let probe = |name: &str| Request::ProbePartial {
+        path: root.path().join(name).as_os_str().as_bytes().to_vec(),
+        copy_id: CopyId::default(),
+    };
+    let mut other = TestWorker::new(&authority, &Arc::default());
+    // The authority is for the target alone.
+    let (carried_out, refused) = (probe("target"), probe("other"));
+    for request in [&carried_out, &refused, &Request::TransportStats] {
+        let gate = Arc::<Gate>::default();
+        let mut lost = TestWorker::new(&authority, &gate);
+        let shut = gate.shut.lock().unwrap();
+        gate.reached.store(false, Ordering::SeqCst);
+        lost.writer.write_msg(request).unwrap();
+        lost.wait_until(|| gate.reached.load(Ordering::SeqCst));
+
+        let gave_up = Request::GaveUp(vec![lost.number]);
+        other.writer.write_msg(&gave_up).unwrap();
+        other.writer.write_msg(&carried_out).unwrap();
+        let reply = other.reader.read_msg::<Response>();
+        let answered = matches!(&reply, Ok(reply) if !matches!(reply, Response::Err(_)));
+        assert!(answered, "{request:?}: {reply:?}");
+        drop(shut);
+        let reply = lost.reader.read_msg::<Response>().unwrap();
+        let was_refused = matches!(reply, Response::Err(_));
+        assert_eq!(was_refused, std::ptr::eq(request, &refused), "{reply:?}");
+        drop((lost.reader, lost.writer));
+        lost.server.join().unwrap().unwrap();
+    }
 }
 
 #[test]

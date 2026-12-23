@@ -23,6 +23,7 @@ pub(crate) use batch_progress::BatchReceipts;
 mod bootstrap;
 mod data_socket;
 mod given_up;
+pub(crate) use given_up::Replaced;
 mod local;
 mod replies;
 mod reverse_tcp;
@@ -220,9 +221,12 @@ pub trait Conn: Send {
     fn is_dead(&self) -> bool {
         false
     }
-    /// Others are about to do again what this connection has not answered. From
-    /// their next request on, the receiver changes nothing more for this one.
-    fn give_up(&self) {}
+    /// This connection, if it goes to a receiver and others can do its work.
+    fn replaced(&self) -> Option<Replaced> {
+        None
+    }
+    /// If this one fails, others do again what `partner` was asked for.
+    fn set_partner(&mut self, _partner: Option<Replaced>) {}
     /// Close without waiting for the peer to exit. Every reply has been
     /// consumed, so waiting would only delay the caller by a round trip.
     fn detach(&mut self) {}
@@ -1355,10 +1359,10 @@ impl RemoteConn {
         }
     }
 
-    /// Nothing more goes over this connection. Its peer may not know yet.
+    /// This connection failed. Its peer may not know yet.
     fn die(&mut self) {
         self.dead = true;
-        self.given_up.give_up();
+        self.given_up.failed();
     }
 
     /// Note that `error` ended this connection.
@@ -1920,8 +1924,11 @@ impl Conn for RemoteConn {
     fn is_dead(&self) -> bool {
         self.dead
     }
-    fn give_up(&self) {
-        self.given_up.give_up();
+    fn replaced(&self) -> Option<Replaced> {
+        self.given_up.itself()
+    }
+    fn set_partner(&mut self, partner: Option<Replaced>) {
+        self.given_up.set_partner(partner);
     }
     fn reply_queue(&self) -> Option<usize> {
         Some(self.replies)
@@ -1939,7 +1946,7 @@ impl Conn for RemoteConn {
         self.udp.as_ref()
     }
     fn end_early(&mut self) {
-        self.die();
+        self.dead = true;
         if let Some(socket) = &self.data_socket {
             socket.abort();
         }

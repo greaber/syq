@@ -12289,3 +12289,70 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
     );
     assert!(ops.destination_root.is_none());
 }
+
+/// Others wait for their end, and nobody needs what they find out.
+#[test]
+fn a_connection_that_was_given_up_ends_its_long_requests() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| path_bytes(&directory.path().join(name));
+    let block = crate::proto::MIN_HASH_BLOCK_BYTES;
+    let bytes = vec![7; 3 * block as usize];
+    fs::write(directory.path().join("file"), &bytes).unwrap();
+    let mut ops = destination_ops(directory.path());
+    let algorithm = ops.hash_policy.algorithm;
+    let digest = crate::hashing::Digest::hash_bytes(algorithm, &bytes);
+    let len = bytes.len() as u64;
+    let requests = |copy: u8| {
+        let copy_id = [copy; 16];
+        [
+            Request::FileHash {
+                path: path("file"),
+                source: None,
+            },
+            Request::HashBlocks {
+                off: 0,
+                path: path("file"),
+                source: None,
+                which: Which::Final,
+                copy_id,
+                block,
+                len,
+                attempt: 0,
+            },
+            Request::HashAndHold {
+                off: 0,
+                path: path("file"),
+                copy_id,
+                block,
+                len,
+                condition: TargetCondition::Any,
+                update: None,
+            },
+            Request::ValidateDigest {
+                path: path("file"),
+                expected: digest.clone().into(),
+            },
+            Request::SeedBasis {
+                path: path("file"),
+                copy_id,
+                len,
+                final_ranges: Some(vec![(0, len)]),
+                block,
+                attempt: 0,
+                clone_final: false,
+            },
+        ]
+    };
+    for request in requests(1) {
+        let response = ops.handle(&request);
+        let failed = matches!(response, Response::Err(_) | Response::EndpointError(_));
+        assert!(!failed, "{request:?}: {response:?}");
+    }
+    ops.stop().set();
+    for request in requests(2) {
+        let response = ops.handle(&request);
+        let ended = matches!(&response, Response::EndpointError(error)
+            if error.message.contains("this connection was given up"));
+        assert!(ended, "{request:?}: {response:?}");
+    }
+}

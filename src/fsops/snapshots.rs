@@ -490,10 +490,11 @@ impl FsOps {
                 "SYQ_TEST_SNAPSHOT_READS",
                 format_args!("{}", String::from_utf8_lossy(target.relative.as_bytes())),
             )?;
-            let Some(mut contents) = open_held_donor(root, name, file, identity) else {
+            let Some(contents) = open_held_donor(root, name, file, identity) else {
                 return Ok(None);
             };
             crate::inode_metadata::prepare_read(&contents, self.inode_preservation.open_noatime);
+            let mut contents = self.stop.reading(contents);
             if hash.verify_reader(&mut contents).is_err() {
                 return Ok(None);
             }

@@ -3740,13 +3740,21 @@ fn a_connection_names_those_that_were_given_up_before_its_next_request() {
     let (mut other, mut from_other) = connect(Some(6));
     assert!(named_before_next(&mut other, &mut from_other).is_empty());
     lost.lost(&anyhow!("no route"));
-    lost.give_up();
     assert_eq!(named_before_next(&mut other, &mut from_other), [[5]]);
     assert!(named_before_next(&mut other, &mut from_other).is_empty());
-    // The copy ends with its control, so nobody takes over from it.
-    control.give_up();
-    other.give_up();
-    assert_eq!(named_before_next(&mut control, &mut from_control), [[5, 6]]);
+    assert_eq!(named_before_next(&mut control, &mut from_control), [[5]]);
+
+    // A worker needs both of its connections. One that it closes itself has
+    // left nothing undone.
+    let mut source = connection_replaying(&[]);
+    source.set_partner(other.replaced());
+    source.end_early();
+    assert!(named_before_next(&mut control, &mut from_control).is_empty());
+    source.lost(&anyhow!("no route"));
+    source.lost(&anyhow!("no route"));
+    assert_eq!(named_before_next(&mut control, &mut from_control), [[6]]);
+    // The copy ends with its control, so nobody takes over from that.
+    assert!(control.replaced().is_none());
 }
 
 /// Scans of named sources of this machine come from what was looked up when
