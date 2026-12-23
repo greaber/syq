@@ -390,12 +390,14 @@ pub(super) fn starting_count(
             let mut rows = measurements.query([run])?;
             while let Some(row) = rows.next()? {
                 evidence.sequence = row.get(0)?;
+                let stored_use: i64 = row.get(5)?;
                 evidence.push(Observation {
                     segment: row.get(1)?,
                     workers: row.get::<_, u32>(2)? as usize,
                     seconds: row.get(3)?,
                     rate: row.get(4)?,
-                    usable: row.get(5)?,
+                    usable: stored_use != 0,
+                    complete: stored_use == COMPLETE,
                 });
             }
             evidence.finish_segment();
@@ -516,7 +518,13 @@ pub(super) struct Observation {
     pub seconds: f64,
     pub rate: f64,
     pub usable: bool,
+    /// A score of its own, however short.
+    pub complete: bool,
 }
+
+/// How the `usable` column marks a complete observation. Older builds read
+/// one as usable, and too short to count.
+const COMPLETE: i64 = 2;
 
 impl Observation {
     pub(super) fn from_event(event: &Value) -> Option<Self> {
@@ -536,7 +544,16 @@ impl Observation {
                 .filter(|r| r.is_finite())
                 .unwrap_or(-1.0),
             usable: data["usable"] == true,
+            complete: data["complete"] == true,
         })
+    }
+
+    pub(super) fn stored_use(&self) -> i64 {
+        match (self.usable, self.complete) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => COMPLETE,
+        }
     }
 
     fn valid(&self) -> bool {
@@ -615,6 +632,15 @@ impl RunEvidence {
     }
 
     fn push(&mut self, observation: Observation) {
+        if observation.complete && observation.valid() && observation.rate > 0.0 {
+            self.finish_segment();
+            self.current = None;
+            self.current_rate = Some(observation.rate);
+            self.segments
+                .push((observation.workers, observation.seconds, observation.rate));
+            self.spans.push((self.sequence, self.sequence));
+            return;
+        }
         let current = (observation.segment, observation.workers);
         if self.current != Some(current) {
             self.finish_segment();
@@ -1417,6 +1443,7 @@ mod tests {
                         seconds: 2.5,
                         rate,
                         usable: true,
+                        complete: false,
                     });
                 }
             }
@@ -1512,6 +1539,51 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute("DROP TABLE events", []).unwrap();
         assert_eq!(hint(&slow, &key, Local), (5, 16, None));
+    }
+
+    #[test]
+    fn a_complete_observation_counts_however_short_it_is() {
+        for (complete, expected) in [(true, Some(64)), (false, None)] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let path = temp.path().join("history.sqlite");
+            let key = super::super::tests::key("a");
+            let writer = super::super::tests::recorder(&path);
+            writer.context(&key);
+            writer.event("start", json!({"automatic":true}));
+            writer.event("learning_context", context()["data"].clone());
+            // 128 workers did no better than 64, and 64 went on for longer.
+            for (workers, seconds, rate) in [
+                (16, 0.2, 100.0),
+                (32, 0.2, 190.0),
+                (64, 0.3, 350.0),
+                (128, 0.4, 360.0),
+            ] {
+                let mut data = observation(workers, rate, true)["data"].clone();
+                data["seconds"] = json!(seconds);
+                data["complete"] = json!(complete);
+                (data["files"], data["bytes"]) = (json!(10), json!(1000));
+                writer.event("observation", data);
+            }
+            for _ in 0..6 {
+                writer.event("observation", observation(64, 340.0, true)["data"].clone());
+            }
+            writer.complete(true, json!({}));
+            let hint = writer.starting_count(&key, false, 32, crate::TransportProfile::Local);
+            assert_eq!(hint.as_ref().map(|hint| hint.workers), expected);
+            // Its speed is known too.
+            assert_eq!(hint.is_some_and(|hint| hint.speed.is_some()), complete);
+            // To older builds it is just a usable observation.
+            let stored: Vec<i64> = Connection::open(&path)
+                .unwrap()
+                .prepare("SELECT usable FROM measurements ORDER BY sequence")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let first = if complete { COMPLETE } else { 1 };
+            assert_eq!(stored, [vec![first; 4], vec![1; 6]].concat());
+        }
     }
 
     #[test]
@@ -1795,6 +1867,7 @@ mod tests {
                             seconds: 0.5,
                             rate: n as f64,
                             usable: true,
+                            complete: false,
                         });
                     }
                 }

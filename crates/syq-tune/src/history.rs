@@ -733,7 +733,7 @@ impl Writer {
                             o.workers as i64,
                             o.seconds,
                             o.rate,
-                            o.usable
+                            o.stored_use()
                         ])?;
                     }
                     insert.execute(params![id, sequence, elapsed_us, data])?;

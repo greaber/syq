@@ -3,7 +3,9 @@
 //! Startup settings are inferred from recorded measurements when a transfer
 //! begins. Progress observations every 500 ms support sequential comparisons:
 //! one time-weighted window supplies the baseline and scores each probe.
-//! Sustained throughput collapse can end a probe early.
+//! Sustained throughput collapse can end a probe early. New small files from
+//! slow storage show within a few of them how fast a count is, so that the
+//! first search takes about a second (`first_files`).
 //! A fresh start doubles; strong gains restore doubling after a historical
 //! plateau proves obsolete. A large loss on the first local doubling starts
 //! a search below the original count. Failed probes retain their baseline.
@@ -30,6 +32,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_macros))]
 
 mod evidence;
+mod first_files;
 pub mod history;
 mod network;
 #[cfg(test)]
@@ -37,6 +40,7 @@ mod test_support;
 pub mod trace;
 
 use anyhow::{bail, Result};
+use first_files::FirstFiles;
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Arguments;
@@ -138,8 +142,21 @@ pub trait WorkSource: Send + Sync {
     fn take_batch_start(&self, _active: usize) -> usize {
         0
     }
+    /// Slow reads of small files, once the plan is complete. While reads are
+    /// slow, workers deliver a few files at a time.
+    fn slow_reads(&self) -> Option<SlowReads> {
+        None
+    }
     fn needs_worker_capacity(&self) -> bool;
     fn abort(&self);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlowReads {
+    /// When the first one began.
+    pub since: Instant,
+    /// When the latest one ended.
+    pub until: Instant,
 }
 
 /// Parse a byte size with optional K/M/G/T binary suffix.
@@ -197,7 +214,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 18;
+pub const POLICY_VERSION: u32 = 19;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -637,6 +654,8 @@ pub struct Policy {
     /// Only SSH transfers starting with coarse search qualify for a faster ramp.
     ssh_discovery: bool,
     require_gain: bool,
+    /// Scores come from the first files only (`first_files`).
+    first_files: bool,
     state: State,
     points: BTreeMap<usize, Point>,
     /// Consecutive failed probes up / down.
@@ -692,6 +711,7 @@ impl Policy {
             local_discovery: false,
             ssh_discovery: false,
             require_gain: false,
+            first_files: false,
             state: State::Initial,
             points: BTreeMap::new(),
             fails: [0, 0],
@@ -764,6 +784,25 @@ impl Policy {
             self.remembered = Some(remembered);
         }
         None
+    }
+
+    /// Treat the active count as a trial against an earlier one.
+    fn compare_with(&mut self, from: usize, base: f64) {
+        self.state = State::Explore {
+            from,
+            base,
+            base_congestion: None,
+            direction: Direction::Up,
+        };
+    }
+
+    /// Start over from the active count, by doubling or halving it.
+    fn search_again(&mut self) {
+        self.state = State::Initial;
+        self.startup_doubling = true;
+        self.local_discovery = true;
+        self.points.clear();
+        self.fails = [0; 2];
     }
 
     pub fn refine(start: usize, min: usize, max: usize) -> Self {
@@ -1353,6 +1392,7 @@ impl Policy {
                     // Judge a gain against this probe's recent baseline. Older
                     // high-water scores can describe conditions that no longer
                     // apply, even when revisiting them refreshes their age.
+                    Direction::Up if self.first_files => score >= base * first_files::GAIN,
                     Direction::Up => base < score * (1.0 - NEAR_BEST_TOLERANCE),
                     Direction::Down => score * (1.0 - NEAR_BEST_TOLERANCE) > base,
                 };
@@ -1368,6 +1408,7 @@ impl Policy {
                 let idx = direction.index();
                 let inverse = direction.opposite().index();
                 if !self.require_gain
+                    && !self.first_files
                     && direction == Direction::Up
                     && !keep
                     && base > 0.0
@@ -2073,12 +2114,19 @@ pub fn run_with_interval<S: WorkSource>(
     // A shortened baseline can use ready workers but cannot justify
     // opening the next set of connections before measuring the gain.
     let mut short_ssh_probe = false;
+    // A quick search, while small files are read slowly.
+    let mut first_files = None;
+    let mut next_search = Some(Duration::ZERO);
+    let delivered = || (meter.bytes(), meter.files());
     loop {
         // A decision to grow can leave the next workers parked for a
         // whole poll. Recheck admission immediately, once per decision.
         let immediate = std::mem::take(&mut ready_growth);
         if !immediate {
-            sched.wait_for_tuning(poll);
+            sched.wait_for_tuning(match first_files {
+                Some(_) => first_files::POLL.min(poll),
+                None => poll,
+            });
         }
         policy.advance_time(gate.since(policy_start), sample);
         if sched.is_aborted() || sched.finished() {
@@ -2086,6 +2134,8 @@ pub fn run_with_interval<S: WorkSource>(
         }
         if gate.resource_limit() < policy.max {
             short_ssh_probe = false;
+            first_files = None;
+            next_search = None;
             active = gate.active().min(gate.resource_limit());
             policy = Policy {
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
@@ -2097,12 +2147,40 @@ pub fn run_with_interval<S: WorkSource>(
             trace.transition(&policy, "resource_limit");
         }
 
+        let due = next_search.is_some_and(|at| gate.since(policy_start) >= at);
+        if let Some(slow) = sched.slow_reads().filter(|_| due) {
+            if matches!(policy.state, State::Initial) {
+                first_files = Some(FirstFiles::new(
+                    slow.since.max(observations.start),
+                    observations.last,
+                ));
+            } else if matches!(policy.state, State::Hold)
+                && gate.measurement_ready(active)
+                && first_files::still_slow(gate.now(), slow)
+            {
+                policy.search_again();
+                first_files = Some(FirstFiles::new(gate.now(), delivered()));
+            }
+            if first_files.is_some() {
+                policy.first_files = true;
+                next_search = None;
+            }
+        }
+
         // A same-machine single-file copy starts with one cheap kernel copy
         // probe. If the receiver reports a partial or unsupported kernel
         // offload, skip the measurement ramp and restore the ordinary local
         // starting count before userspace ranges become the bottleneck.
         let requested = sched.take_worker_count_request().min(policy.max);
-        let batch_start = if observations.supplied && gate.since(policy_start) >= poll {
+        let can_restore = match &first_files {
+            // A file from every worker shows what to compare with.
+            Some(first) => {
+                gate.measurement_ready(active)
+                    && first.so_far(gate.now(), delivered()).files >= active as u64
+            }
+            None => observations.supplied && gate.since(policy_start) >= poll,
+        };
+        let batch_start = if can_restore {
             sched.take_batch_start(active).min(policy.max)
         } else {
             0
@@ -2120,8 +2198,18 @@ pub fn run_with_interval<S: WorkSource>(
                 ssh_discovery: policy.ssh_discovery,
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
                 remembered: policy.remembered,
+                first_files: policy.first_files,
                 ..Policy::new(requested, policy.min, policy.max)
             };
+            if let Some(first) = &mut first_files {
+                if restore_batch {
+                    let score = first.so_far(gate.now(), delivered());
+                    first.rated(active, &score);
+                    trace.first_files(active, &score);
+                    policy.compare_with(active, score.rate);
+                }
+                first.restart(gate.now(), delivered());
+            }
             let reason = if restore_batch {
                 policy.history.insert(0, active);
                 "local_batch_backlog"
@@ -2152,11 +2240,14 @@ pub fn run_with_interval<S: WorkSource>(
         // A proposed candidate is part of plan.connect, even if it wasn't
         // prepared. Check the tail before opening connections for it. A
         // rollback (Hold) always bypasses probe admission.
-        let required = policy.probe_activity(
-            observations.last_rate,
-            sample,
-            immediate && gate.ready_through(policy.n),
-        );
+        let required = match &first_files {
+            Some(first) => first.work_left(),
+            None => policy.probe_activity(
+                observations.last_rate,
+                sample,
+                immediate && gate.ready_through(policy.n),
+            ),
+        };
         if policy.n != active
             && matches!(policy.state, State::Explore { .. })
             && !trace.enough_work_for(sched.as_ref(), policy.n, required)
@@ -2251,12 +2342,39 @@ pub fn run_with_interval<S: WorkSource>(
                 meter.set_active(active);
                 trace.transition(&policy, reason);
                 observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
+                if let Some(first) = &mut first_files {
+                    first.restart(gate.now(), delivered());
+                }
                 continue;
             }
             trace.waiting("candidate_connecting", &policy);
         } else if gate.permanent_failure_through(active) {
             sched.abort();
             break;
+        }
+        if let Some(first) = &mut first_files {
+            let mut too_little_left = false;
+            if !gate.measurement_ready(active) {
+                // Parked workers finish their reads and still slow down others.
+                first.restart(gate.now(), delivered());
+            } else if active == policy.n {
+                let base = policy.probe_base();
+                too_little_left = !sched.tuning_work(active, 0, FILE_CREDIT).parallel;
+                let score = (!too_little_left)
+                    .then(|| first.score(gate.now(), delivered(), active, base))
+                    .flatten();
+                if let Some(score) = score {
+                    trace.first_files(active, &score);
+                    trace.observe(&mut policy, score.rate, "first_files");
+                }
+            }
+            if too_little_left || matches!(policy.state, State::Hold) {
+                first_files = None;
+                policy.first_files = false;
+                next_search = Some(first_files::next_search(gate.since(policy_start)));
+                observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
+            }
+            continue;
         }
         if let Some((score, congestion)) = observations.measure(
             meter.as_ref(),

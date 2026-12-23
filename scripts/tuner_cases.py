@@ -42,6 +42,8 @@ def suite(name, samples, first_seed):
     bottleneck = local(read_slots=32, read_us=125_000, jitter_pct=10,
                        setup_us=80_000, contention_pct=50)
     interrupted = local(read_us=130_000, jitter_pct=10)
+    # Nothing at the destination yet.
+    first = local(4096, read_us=60_000, new=True)
     recovery = {
         "limited": [bottleneck],
         "reopened": [bottleneck | {"change": [4_500_000, 128]}],
@@ -77,6 +79,10 @@ def suite(name, samples, first_seed):
             "loss": [local(change=[1_400_000, 12], contention_pct=25)],
             "lift": [local(read_slots=36, change=[4_000_000, 192])],
             "intermittent": [local(stalls=[[i, i + 400_000] for i in range(900_000, 16_000_000, 2_200_000)])],
+            "first-copy": [first],
+            "first-crowded": [first | {"read_slots": 8, "contention_pct": 60}],
+            "first-few": [first | {"files": 300, "read_slots": 2, "contention_pct": 60}],
+            "first-then-update": [first, first | {"new": False}],
             "repeat": [fast, fast],
             "stale-high": [fast, constrained, constrained],
             "stale-low": [constrained, fast, fast],

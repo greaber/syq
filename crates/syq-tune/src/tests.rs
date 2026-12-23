@@ -2191,3 +2191,147 @@ fn trace_records_congestion_rejection_reason_and_evidence() {
     assert_eq!(decision["data"]["baseline_congestion"]["rtt_us"], 20_000);
     assert_eq!(decision["data"]["requested"], 16);
 }
+
+#[test]
+fn first_files_score_a_count_once_they_tell_enough() {
+    let start = Instant::now();
+    let after = |seconds: f64| start + Duration::from_secs_f64(seconds);
+    let credit = FILE_CREDIT as f64;
+    // Files of 1,000 bytes. 10 were there before.
+    let delivered = |files: u64| (1000 * (files + 10), files + 10);
+    let rate = |files_per_second: f64| files_per_second * (1000.0 + credit);
+    let mut first = FirstFiles::new(start, delivered(0));
+    assert_eq!(first.work_left(), 0);
+    // Two files for each worker, and at least 32.
+    assert!(first.score(after(0.5), delivered(31), 4, None).is_none());
+    assert!(first.score(after(0.5), delivered(99), 50, None).is_none());
+    let score = first.score(after(0.5), delivered(100), 50, None).unwrap();
+    assert!((score.rate - rate(200.0)).abs() < 1.0, "{score:?}");
+    assert_eq!((score.bytes, score.files), (100_000, 100));
+    let half_a_second = rate(200.0) / 2.0;
+    assert!((first.work_left() as f64 - half_a_second).abs() < 2.0);
+
+    // Each worker took a quarter of a second for a file. A trial that is
+    // clearly slower ends after three times as long.
+    let base = Some(rate(200.0));
+    let trial = |first: &mut FirstFiles, at: f64, files: u64| {
+        first.score(after(at), delivered(100 + files), 100, base)
+    };
+    assert!(trial(&mut first, 0.5 + 0.7, 90).is_none());
+    assert!(trial(&mut first, 0.5 + 0.8, 120).is_none());
+    let score = trial(&mut first, 0.5 + 0.8, 100).unwrap();
+    assert!((score.rate - rate(125.0)).abs() < 1.0, "{score:?}");
+    // The next window starts there.
+    let next = first.so_far(after(1.8), delivered(250));
+    assert_eq!(next.files, 50);
+    assert!((next.seconds - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn first_files_have_to_show_a_clear_gain() {
+    for (gain, workers) in [(1.21, 64), (1.19, 16), (0.85, 16), (0.7, 8)] {
+        let mut policy = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+        policy.first_files = true;
+        measure(&mut policy, 100.0);
+        assert_eq!(policy.active(), 32);
+        measure(&mut policy, 100.0 * gain);
+        assert_eq!(policy.active(), workers, "{gain}");
+    }
+    // An ordinary score that is a little better keeps the larger count.
+    let mut policy = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+    measure(&mut policy, 100.0);
+    measure(&mut policy, 100.0);
+    assert_eq!(policy.active(), 32);
+}
+
+#[test]
+fn a_restored_start_is_a_trial_against_the_count_before() {
+    for (score, workers) in [(400.0, 32), (110.0, 4)] {
+        let mut policy = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+        policy.first_files = true;
+        policy.compare_with(4, 100.0);
+        measure(&mut policy, score);
+        assert_eq!(policy.active(), workers, "{score}");
+    }
+}
+
+#[test]
+fn the_first_search_ends_when_nothing_is_left_to_judge() {
+    // Slow reads that never deliver anything. It lists how long the driver
+    // waits each time, and can lose half of its workers.
+    struct Stuck {
+        gate: Arc<Gate>,
+        parallel: bool,
+        limited: bool,
+        since: Instant,
+        waits: Mutex<Vec<Duration>>,
+    }
+    impl WorkSource for Stuck {
+        fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: self.parallel,
+                ..Sched::default().tuning_work(workers, minimum_activity, credit)
+            }
+        }
+        fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+            self.parallel
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            let mut waits = self.waits.lock().unwrap();
+            waits.push(timeout);
+            if self.limited && waits.len() == 3 {
+                self.gate.limit_resources(2);
+            }
+        }
+        fn is_aborted(&self) -> bool {
+            false
+        }
+        fn finished(&self) -> bool {
+            self.waits.lock().unwrap().len() == 6
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn slow_reads(&self) -> Option<SlowReads> {
+            Some(SlowReads {
+                since: self.since,
+                until: self.since,
+            })
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            false
+        }
+        fn abort(&self) {}
+    }
+    struct Nothing;
+    impl Meter for Nothing {
+        fn bytes(&self) -> u64 {
+            0
+        }
+        fn files(&self) -> u64 {
+            0
+        }
+        fn set_active(&self, _: usize) {}
+    }
+    let usual = tuning_poll(SAMPLE);
+    let often = first_files::POLL;
+    for (parallel, limited, waits) in [
+        (true, false, [usual, often, often, often, often, often]),
+        (true, true, [usual, often, often, usual, usual, usual]),
+        (false, false, [usual; 6]),
+    ] {
+        let gate = Gate::new(4);
+        (0..4).for_each(|id| gate.mark_ready(id));
+        let source = Arc::new(Stuck {
+            gate: gate.clone(),
+            parallel,
+            limited,
+            since: Instant::now(),
+            waits: Mutex::default(),
+        });
+        let policy = Policy::new(4, 1, 16).with_transport(TransportProfile::Local);
+        let policy = run(policy, gate, source.clone(), Arc::new(Nothing), |_| {});
+        assert_eq!(*source.waits.lock().unwrap(), waits, "{parallel} {limited}");
+        assert_eq!(policy.first_files, parallel && !limited);
+    }
+}

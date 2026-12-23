@@ -63,6 +63,17 @@ impl Trace {
         }
     }
 
+    /// A score from the first files of a count, as one observation.
+    pub(super) fn first_files(&mut self, active: usize, score: &first_files::Delivered) {
+        self.observation += 1;
+        self.event(
+            "observation",
+            json!({"observation":self.observation,"active":active,"seconds":score.seconds,
+            "bytes":score.bytes,"files":score.files,"rate":score.rate,
+            "usable":true,"complete":true,"disposition":"first_files"}),
+        );
+    }
+
     // Keep the observed counters, elapsed time, policy and gate at the call site.
     #[allow(clippy::too_many_arguments)]
     pub fn sample(
@@ -158,10 +169,11 @@ impl Trace {
             "hold"
         };
         self.waiting = None;
+        let observed = matches!(trigger, "sequential_evidence" | "first_files");
         let mut payload = json!({
             "reason":reason,"trigger":trigger,"score":score,
-            "ending_observation":(trigger == "sequential_evidence").then_some(self.observation),
-            "sample_ids":if trigger == "sequential_evidence" { Vec::new() } else {self.recent_samples.iter().copied().collect::<Vec<_>>()},
+            "ending_observation":observed.then_some(self.observation),
+            "sample_ids":if observed { Vec::new() } else {self.recent_samples.iter().copied().collect::<Vec<_>>()},
             "before":before,"after":snapshot(policy),
             "active":policy.active(),"requested":policy.n
         });

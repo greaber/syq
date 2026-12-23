@@ -136,7 +136,7 @@ def case(spec, seed, workers, version):
         # The guest takes the sizes in turn. The groups are for our own sums.
         "files": {"in_turn": sizes, "count": spec["files"], "seed": seed,
                   "groups": [[count, size] for size, count in counts.items()]},
-        "update": True, "source": source, "destination": destination, "link": None,
+        "update": not spec.get("new"), "source": source, "destination": destination, "link": None,
         "cpus": situations.CALM["cpus"], "memory_gb": situations.CALM["memory_gb"],
         "limit_s": situations.LIMIT_S,
     }
@@ -149,7 +149,8 @@ def words(spec):
     size = size_words(sizes[0] / 1024)
     if len(sizes) > 1:
         size += f" to {size_words(sizes[-1] / 1024)}"
-    text = [f"Update {number(spec['files'])} files of {size}"]
+    does = "Copy" if spec.get("new") else "Update"
+    text = [f"{does} {number(spec['files'])} files of {size}"]
 
     vary = f", give or take {costs['jitter_pct']}%" if "jitter_pct" in costs else ""
 

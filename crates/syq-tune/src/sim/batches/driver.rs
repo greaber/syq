@@ -41,9 +41,12 @@ impl WorkSource for Copy {
     fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
         let s = self.state.lock().unwrap();
         let scan_done = s.visible == s.spec.files;
-        let queued_files = if scan_done { s.visible - s.claimed } else { 0 };
+        let queued_files = if scan_done { s.queued } else { 0 };
         let remaining_bytes = if scan_done {
-            s.spec.bytes(s.visible) - s.spec.bytes(s.claimed)
+            (s.queue
+                .iter()
+                .map(|r| s.spec.bytes(r.end) - s.spec.bytes(r.start)))
+            .sum()
         } else {
             0
         };
@@ -86,18 +89,31 @@ impl WorkSource for Copy {
     }
     fn take_batch_start(&self, active: usize) -> usize {
         let mut s = self.state.lock().unwrap();
-        if s.visible != s.spec.files
-            || !std::mem::take(&mut s.batch_start)
-            || s.workers.iter().filter(|w| w.reading.is_some()).count() <= active / 2
+        if s.visible != s.spec.files {
+            return 0;
+        }
+        let target = std::mem::take(&mut s.batch_start);
+        if target == 0
+            || s.slow_portion.is_none()
+                && s.workers.iter().filter(|w| w.reading.is_some()).count() <= active / 2
         {
             return 0;
         }
         s.slow_since = Some(s.now);
-        s.target.min((s.visible - s.claimed) / 8)
+        target.min(s.queued / 8)
+    }
+    fn slow_reads(&self) -> Option<SlowReads> {
+        let s = self.state.lock().unwrap();
+        let (since, until) = s.slow_portion.filter(|_| s.visible == s.spec.files)?;
+        let at = |now| s.epoch + Duration::from_micros(now);
+        Some(SlowReads {
+            since: at(since),
+            until: at(until),
+        })
     }
     fn needs_worker_capacity(&self) -> bool {
         let s = self.state.lock().unwrap();
-        s.claimed < s.visible
+        s.queued > 0
     }
     fn abort(&self) {
         panic!("unexpected abort")
