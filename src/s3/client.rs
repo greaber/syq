@@ -1778,7 +1778,12 @@ pub(super) async fn list_limited(
                     .map(|()| None),
                 None => {
                     ahead = false;
-                    engine::split::list_ahead(&store, prefix, requests, &mut emit).await
+                    let told = |place| {
+                        if let Some(seen) = seen {
+                            seen.expect(place);
+                        }
+                    };
+                    engine::split::list_ahead(&store, prefix, requests, told, &mut emit).await
                 }
             };
             match listed {

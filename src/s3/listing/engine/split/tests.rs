@@ -1502,7 +1502,7 @@ async fn a_listing_ahead_is_complete_or_leaves_the_first_page() {
                     listed.push(entry.key);
                     Ok(())
                 };
-                let page = list_ahead(&store, "", concurrency, &mut emit).await;
+                let page = list_ahead(&store, "", concurrency, |_| (), &mut emit).await;
                 match page.unwrap() {
                     None => {
                         complete += 1;
@@ -1532,7 +1532,7 @@ async fn a_listing_ahead_is_complete_or_leaves_the_first_page() {
         count += 1;
         Ok(())
     };
-    assert!(list_ahead(&store, "", 32, &mut emit)
+    assert!(list_ahead(&store, "", 32, |_| (), &mut emit)
         .await
         .unwrap()
         .is_none());
@@ -1542,16 +1542,16 @@ async fn a_listing_ahead_is_complete_or_leaves_the_first_page() {
     store.rewrite = Some(Box::new(|_, page| {
         page.prefixes.retain(|name| name != "d0/")
     }));
-    let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;
+    let page = list_ahead(&store, "", 32, |_| (), &mut |_| panic!("emitted")).await;
     assert_eq!(page.unwrap().unwrap().entries.len(), PAGE);
     // Where its own requests fail, the first page is still good.
     let mut store = Fake::new(tree(4, 500), Order::R2);
     store.only = Some(String::new());
-    let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;
+    let page = list_ahead(&store, "", 32, |_| (), &mut |_| panic!("emitted")).await;
     assert_eq!(page.unwrap().unwrap().entries.len(), PAGE);
     // A few keys are on the page that comes with it.
     let store = Fake::new(keys[..400].iter().cloned(), Order::R2);
-    let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;
+    let page = list_ahead(&store, "", 32, |_| (), &mut |_| panic!("emitted")).await;
     assert_eq!(page.unwrap().unwrap().entries.len(), 400);
     assert!(store.calls.borrow().len() <= 4);
 }

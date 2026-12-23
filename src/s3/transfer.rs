@@ -3200,9 +3200,10 @@ impl Engine {
                     .map(Arc::as_ref),
                     // With records but no note, there were not several. What
                     // decides about deletions takes no shortcut without one.
-                    again: here
-                        && !self.args.delete
-                        && self.seen.get().is_some_and(|seen| seen.is_empty()),
+                    again: (locations.len() == 1 && self.shared_listings().is_some())
+                        || (here
+                            && !self.args.delete
+                            && self.seen.get().is_some_and(|seen| seen.is_empty())),
                 },
             )
             .await

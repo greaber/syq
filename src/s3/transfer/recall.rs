@@ -440,10 +440,7 @@ impl Engine {
             &self.options.bucket,
             names,
         );
-        // Several sources are not where their copies are.
-        if native.locations.len() == 2 {
-            copies.expect_copies(&self.copies_prefix()?, &sources);
-        }
+        self.expect_copies(&sources, &copies)?;
         let _ = (self.sources.set(sources), self.seen.set(copies));
         // Beside these, one request asks about the source's name.
         let requests = self.tuning.request_limit() - 1;
@@ -451,6 +448,13 @@ impl Engine {
             let _ = self.listings.set(Semaphore::new(requests));
         }
         Ok(())
+    }
+    /// Expect the copies where a listing found the sources, or is about to.
+    /// Returns whether that is known. Several sources are not where their
+    /// copies are.
+    fn expect_copies(&self, sources: &Seen, copies: &Seen) -> Result<bool> {
+        let one = self.args.native.locations.len() == 2;
+        Ok(one && copies.expect_copies(&self.copies_prefix()?, sources))
     }
     /// The requests that both listings of a copy between buckets share, if they
     /// run at the same time.
@@ -506,7 +510,9 @@ impl Engine {
                 seen.listed(entry);
             });
             *self.sampled.lock().unwrap() = Some((prefix.clone(), page));
-            while sources.shown() < discovery::BACKGROUND_KEYS {
+            while sources.shown() < discovery::BACKGROUND_KEYS
+                && !self.expect_copies(sources, seen)?
+            {
                 if planned.load(Relaxed) {
                     return Ok(());
                 }

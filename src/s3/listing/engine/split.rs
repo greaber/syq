@@ -645,6 +645,7 @@ pub(in crate::s3) async fn list_ahead(
     store: &impl Store,
     prefix: &str,
     concurrency: usize,
+    told: impl Fn(Expected),
     emit: &mut impl FnMut(Entry) -> Result<()>,
 ) -> Result<Option<Page>> {
     use futures_util::future::{select, Either};
@@ -664,6 +665,11 @@ pub(in crate::s3) async fn list_ahead(
         let Some(groups) = group(&names, &none, prefix.len(), target, most) else {
             return Ok(None);
         };
+        told(Expected {
+            levels: vec![prefix.to_owned()],
+            children: names,
+            keys: target * EXPECTED_KEYS,
+        });
         let pages = first_pages(store, &groups).await?;
         Ok(Some((level, (groups, pages))))
     };

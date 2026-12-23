@@ -1562,6 +1562,32 @@ fn a_first_rerun_between_buckets_needs_only_the_listings() {
     }
 }
 
+/// The directories of the source tell where the copies are.
+#[test]
+fn a_first_rerun_between_buckets_lists_both_by_directory() {
+    let store = Store::new();
+    for i in 0..1200 {
+        let directory = store.path(&format!("tree/{}", i % 3));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    store.between(&["--srcs-in", "backup/tree"]);
+    store.forget();
+    let again = store.between(&["--srcs-in", "backup/tree"]);
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
+    // The first page of all and what is in there, for both, and one page for
+    // each directory.
+    assert!(asked(&again, "LIST") <= 10, "{again:?}");
+    let log = store.state.log.lock().unwrap().join("\n");
+    for side in ["backup/tree", "copy"] {
+        for i in 0..3 {
+            assert!(log.contains(&format!("{side}/{i}/")), "{log}");
+        }
+    }
+}
+
 /// Objects named one by one can be many more than those that a directory
 /// beside them lists.
 #[test]

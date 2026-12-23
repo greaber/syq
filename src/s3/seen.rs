@@ -565,11 +565,21 @@ impl Seen {
         !self.places.is_empty()
     }
     /// Expect the objects under `prefix` where the copies of those of `other`
-    /// would be, if no listing found them yet.
-    pub fn expect_copies(&self, prefix: &str, other: &Self) {
-        if let [place] = &other.places[..] {
-            let _ = self.likely.set(place.moved(prefix));
+    /// would be, if no listing found them yet. Returns whether these are known.
+    pub fn expect_copies(&self, prefix: &str, other: &Self) -> bool {
+        let place = match &other.places[..] {
+            [] => other.likely.get(),
+            [place] => Some(place),
+            _ => None,
+        };
+        if let Some(place) = place {
+            self.expect(place.moved(prefix));
         }
+        place.is_some()
+    }
+    /// Expect objects at `place`, if no listing found any yet.
+    pub fn expect(&self, place: Expected) {
+        let _ = self.likely.set(place);
     }
     /// Note where a listing found the objects under `prefix`.
     pub fn found(&self, prefix: &str, places: Option<Expected>) {

@@ -324,7 +324,8 @@ with one HEAD request for the bucket itself.
   objects or more asks for its directories' listings at the same time. It
   sends up to one LIST request for each 250 objects, or two where the
   directories' names have little in common, instead of one for each 1,000.
-  The first repeat of a download on another machine can send up to 30 more.
+  The first repeat of a download on another machine can send up to 30 more, and
+  so can the first copies between two directories of one service.
 
   Since it goes by the listing, a repeated copy doesn't notice an object that
   someone else replaces after syq has listed it, or that the listing doesn't
