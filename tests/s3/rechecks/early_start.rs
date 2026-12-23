@@ -201,7 +201,7 @@ fn a_listing_that_fails_ends_a_download_that_has_begun() {
     store.put("d/q/", b"", &PRIVATE);
     let first = store.path("out/p/f");
     store.hold(move |_, _| first.exists());
-    store.state.refuses.store(true, Ordering::Relaxed);
+    store.state.refused.store(2, Ordering::Relaxed);
     let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
     let text = output_text(&output);
     assert!(!output.status.success(), "{text}");
@@ -214,7 +214,7 @@ fn a_listing_that_fails_ends_a_download_that_has_begun() {
         assert_eq!(mode("out/q"), 0o700);
     }
     // The rest follows once that works.
-    store.state.refuses.store(false, Ordering::Relaxed);
+    store.state.refused.store(usize::MAX, Ordering::Relaxed);
     store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
     store.holds("out", &["d/p/f", "d/q/f", "d/r/f", "d/s/f"]);
 }
@@ -230,15 +230,11 @@ const PRIVATE: [(&str, &str); 7] = [
     ("mtime-nsec", "0"),
 ];
 
-/// A directory whose marker comes on a later page is private from the start.
-#[test]
-fn a_directory_is_never_more_open_than_its_marker_on_a_later_page() {
-    let store = listed(&["d/a", "d/b", "d/c", "d/p/", "d/p/f", "d/p/g", "d/p/h"], 2);
-    store.put("d/p/", b"", &PRIVATE);
-    store.hold(read);
-    let directory = store.path("out/p");
-    let seen = std::thread::scope(|scope| {
-        let copy = scope.spawn(|| store.cp(&["--from", "s3://bucket", "d", "--as", "out"]));
+/// Run a copy, and see which modes the directory `name` has meanwhile.
+fn modes(store: &Store, name: &str, args: &[&str]) -> (Output, Vec<u32>) {
+    let directory = store.path(name);
+    std::thread::scope(|scope| {
+        let copy = scope.spawn(|| store.run(args));
         let mut seen = std::collections::BTreeSet::new();
         while !copy.is_finished() {
             if let Ok(found) = std::fs::metadata(&directory) {
@@ -246,33 +242,135 @@ fn a_directory_is_never_more_open_than_its_marker_on_a_later_page() {
             }
             thread::sleep(Duration::from_micros(200));
         }
-        copy.join().unwrap();
-        seen
-    });
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0o700]);
+        (copy.join().unwrap(), seen.into_iter().collect())
+    })
+}
+
+/// A directory whose marker comes on a later page is private from the start.
+#[test]
+fn a_directory_is_never_more_open_than_its_marker_on_a_later_page() {
+    let store = listed(&["d/a", "d/b", "d/c", "d/p/", "d/p/f", "d/p/g", "d/p/h"], 2);
+    store.put("d/p/", b"", &PRIVATE);
+    store.hold(read);
+    let args = ["--from", "s3://bucket", "d", "--as", "out"];
+    let (output, seen) = modes(&store, "out/p", &args);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(seen, [0o700]);
     store.holds("out", &["d/a", "d/b", "d/c", "d/p/f", "d/p/g", "d/p/h"]);
+}
+
+/// The same where the marker is listed beside the directories that an earlier
+/// copy found. Those are copied while a new one is still being listed, whether
+/// that works out or not.
+#[test]
+fn a_directory_is_never_more_open_than_its_marker_beside_known_directories() {
+    let files = |d: &'static str, count| (0..count).map(move |f| format!("d/{d}/{f:03}"));
+    let known: Vec<_> = ["e0", "e1", "e2"]
+        .into_iter()
+        .flat_map(|d| files(d, 200))
+        .collect();
+    let known: Vec<_> = known.iter().map(String::as_str).collect();
+    for fails in [false, true] {
+        let store = listed(&known, 500);
+        store.put("d/", b"", &PRIVATE);
+        let copy = |out| {
+            let some = "--where=src.path glob '**/[0-6]00'";
+            modes(
+                &store,
+                out,
+                &["--from", "s3://bucket", "d", some, "--as", out],
+            )
+        };
+        assert!(copy("one").0.status.success());
+        for file in files("new", 700) {
+            store.put(&file, file.as_bytes(), &[]);
+        }
+        store.state.log.lock().unwrap().clear();
+        // The new directory has two pages. Six files in the others are copied, and
+        // five on its first page.
+        store.hold_all(|state, request, from| {
+            let log = state.log.lock().unwrap();
+            let reads = log.iter().filter(|entry| entry.starts_with("GET")).count();
+            !request.starts_with("LIST d/n") || reads >= from.map_or(6, |_| 11)
+        });
+        if fails {
+            store.state.refused.store(500, Ordering::Relaxed);
+        }
+        let (output, seen) = copy("two");
+        let (text, log) = (output_text(&output), store.log());
+        // A refusal can be meant for such listings only.
+        assert_eq!(log.contains(&"LIST d/*".to_owned()), fails, "{log:?}");
+        assert_eq!(output.status.success(), !fails, "{text}");
+        assert_eq!(seen, [0o700], "{fails}");
+        assert_eq!(text.contains("AccessDenied"), fails, "{text}");
+        assert!(store.path("two/e0/000").exists());
+        assert!(store.path("two/new/400").exists());
+    }
+}
+
+/// A store that lists these in this order, among them the marker of the private
+/// directory `d/p`. The other pages come once what is on the first is copied.
+fn late(order: &[&'static str], page: usize) -> Store {
+    let store = listed(order, page);
+    let marker = order.iter().find(|key| key.ends_with('/')).unwrap();
+    store.put(marker, b"", &PRIVATE);
+    *store.state.order.lock().unwrap() = order.to_vec();
+    let (out, first) = (store.path("out"), order[..page].to_vec());
+    store.hold(move |_, _| first.iter().all(|key| out.join(&key[2..]).exists()));
+    store
 }
 
 /// A marker can still come after what is in its directory: from a store that only
 /// sorts within a page, or if its name ends in more than one slash. Then its
-/// directory gets what the marker asks for as well, and is private from then on.
+/// directory gets what the marker asks for as well, and keeps what it inherited.
 #[test]
 fn a_marker_that_comes_late_still_counts() {
     for (order, page) in [
         (&["d/a", "d/p/f", "d/p/", "d/z"][..], 2),
         (&["d/p/!f", "d/p//", "d/p/g"], 1),
     ] {
-        let store = listed(order, page);
-        let marker = order.iter().find(|key| key.ends_with('/')).unwrap();
-        store.put(marker, b"", &PRIVATE);
-        *store.state.order.lock().unwrap() = order.to_vec();
-        store.hold(read);
+        let store = late(order, page);
+        // Not every system passes this on, nor lets every user set it.
+        let _ = std::fs::set_permissions(store.path(""), std::fs::Permissions::from_mode(0o2755));
+        std::fs::create_dir(store.path("probe")).unwrap();
+        let mode = |name| std::fs::metadata(store.path(name)).unwrap().mode() & 0o7777;
         store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
-        let found = std::fs::metadata(store.path("out/p")).unwrap();
-        assert_eq!(found.mode() & 0o777, 0o700, "{order:?}");
-        assert_eq!(found.mtime(), 1_700_000_000, "{order:?}");
+        assert_eq!(mode("out/p"), mode("probe") & 0o7000 | 0o700, "{order:?}");
+        assert_eq!(time(&store.path("out/p")), 1_700_000_000, "{order:?}");
         let files = order.iter().filter(|key| !key.ends_with('/'));
         store.holds("out", &files.copied().collect::<Vec<_>>());
+    }
+}
+
+/// From when it is listed, that directory is private, also if the copy then ends
+/// at once.
+#[test]
+fn a_marker_that_comes_late_counts_even_if_the_listing_fails_then() {
+    for (order, page, refused, problem) in [
+        // The third page fails, or a name on the second.
+        (
+            &["d/a", "d/p/f", "d/p/", "d/y", "d/z"][..],
+            2,
+            4,
+            "AccessDenied",
+        ),
+        (
+            &["d/p/!e", "d/p/!f", "d/p//", "d/p//g"],
+            2,
+            usize::MAX,
+            "nonempty components",
+        ),
+    ] {
+        let store = late(order, page);
+        store.state.refused.store(refused, Ordering::Relaxed);
+        let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
+        let text = output_text(&output);
+        assert!(!output.status.success() && text.contains(problem), "{text}");
+        let found = std::fs::metadata(store.path("out/p")).unwrap();
+        assert_eq!(found.mode() & 0o777, 0o700, "{order:?}");
+        // What else the marker asks for may have been applied by then.
+        let applied = found.mtime() == 1_700_000_000;
+        assert!(applied || text.contains("p stays private"), "{text}");
     }
 }
 
@@ -371,26 +469,45 @@ fn a_download_that_knows_its_directories_begins_before_they_are_listed() {
     store.holds("two", &copied);
 }
 
+/// What is wrong with a name there is wrong however it is listed. So the listing
+/// does not start over, and the reason is the same as in any other copy.
+#[test]
+fn a_name_that_collides_in_a_known_directory_ends_the_copy() {
+    let files = (0..3).flat_map(|d| (0..200).map(move |f| format!("d/e{d}/{f:03}")));
+    let keys: Vec<_> = files.collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 150);
+    let some = "--where=src.path glob '**/005*'";
+    let args = |out| ["--from", "s3://bucket", "d", some, "--as", out];
+    store.cp(&args("one"));
+    store.put("d/e1/005/x", b"", &[]);
+    store.state.log.lock().unwrap().clear();
+    let output = store.run(&args("two"));
+    let (text, log) = (output_text(&output), store.log());
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("file/directory collision"), "{text}");
+    assert!(!log.contains(&"LIST d/*".to_owned()), "{log:?}");
+}
+
 /// Pages after the first count against a limit that the user sets.
 #[test]
 fn a_request_limit_holds_for_a_listing_beside_copies() {
     let store = listed(&KEYS, 2);
     store.state.slow.store(20, Ordering::Relaxed);
+    // The last page comes once something was copied.
+    store.hold(|state, from| from < 6 || read(state, 1));
     let limit = "--resource-limits=s3-requests=2";
     let args = ["--from", "s3://bucket", "--srcs-in", ".", "--into", "out"];
     store.cp(&[&args[..], &[limit]].concat());
     assert_eq!(store.state.most.load(Ordering::Relaxed), 2);
-    let log = store.log();
-    let first = log.iter().position(|entry| entry.starts_with("GET"));
-    let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
-    assert!(first < last, "{log:?}");
 }
 
 /// Pruning needs the whole plan, several sources are all looked up first, and a
-/// preview begins nothing.
+/// preview begins nothing. A condition can ask for the time of a directory, which
+/// changes with what is copied into it.
 #[test]
 fn other_downloads_list_everything_first() {
-    for options in [&["--prune"][..], &["other"], &["--dry-run"]] {
+    let newer = "--copy-if=not dst.exists or src.mtime > dst.mtime";
+    for options in [&["--prune"][..], &["other"], &["--dry-run"], &[newer]] {
         let store = listed(&[&KEYS[..], &["other/k"]].concat(), 3);
         let args = [
             &["--from", "s3://bucket", "d"][..],

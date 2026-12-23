@@ -104,11 +104,12 @@ struct Directories {
     metadata: Mutex<Vec<MarkerMetadata>>,
     /// Planned directory markers. A marker's metadata reaches its directory
     /// only at the end, so whichever job creates that directory creates it
-    /// private until then.
+    /// private until then. That holds this lock, so it happens either before
+    /// the marker is known or after.
     markers: RwLock<HashSet<Vec<u8>>>,
     /// Marker directories this download created, recorded before creating
     /// them so a marker job never mistakes one for an existing directory. Lock
-    /// before `markers`.
+    /// after `markers`.
     created: std::sync::Mutex<HashSet<Vec<u8>>>,
     /// The others it created, where markers can still turn up.
     unmarked: Option<std::sync::Mutex<HashSet<Vec<u8>>>>,
@@ -117,30 +118,29 @@ struct Directories {
 }
 
 impl Directories {
-    /// For a `whole` plan, or for one of which more is to come (`expect`).
-    fn new(plan: &[Download], whole: bool, args: &Args, report: bool) -> Result<Self> {
-        let directories = Self {
+    /// Before anything is planned (`expect`). With `early`, the copy may begin
+    /// before everything is.
+    fn new(args: &Args, report: bool, early: bool) -> Self {
+        Self {
             original_times: Default::default(),
             reports_times: report && !args.dry_run,
             pruned_times: OnceLock::new(),
             metadata: Mutex::new(Vec::new()),
             markers: Default::default(),
             created: Default::default(),
-            unmarked: (!whole).then(Default::default),
+            unmarked: early.then(Default::default),
             settled: Default::default(),
-        };
-        for job in plan {
-            directories.expect(job, args)?;
         }
-        Ok(directories)
     }
 
     /// Note a planned `job`, before anything that is planned later is copied.
-    /// Returns the directory of a marker if this download has created it without
-    /// knowing of the marker. That is new to its marker like others.
-    fn expect(&self, job: &Download, args: &Args) -> Result<Option<RelativePath>> {
+    /// A marker can come after what is in its directory, if that is not listed
+    /// in byte order or the marker's key ends in several slashes. If this
+    /// download has already created the directory then, it is private from here
+    /// on, and new to its marker like others.
+    fn expect(&self, root: &Root, job: &Download, args: &Args) -> Result<()> {
         if job.kind != ObjectKind::Dir {
-            return Ok(None);
+            return Ok(());
         }
         if self.reports_times
             && (args.copy_policy.copy_mtime_metadata
@@ -150,28 +150,21 @@ impl Directories {
             times.entry(job.path.as_bytes().to_vec()).or_default();
         }
         if job.path.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let path = RelativePath::new(job.path.as_bytes())?;
         let key = directory_key(&path);
-        let mut created = self.created.lock().unwrap();
-        self.markers.write().unwrap().insert(key.clone());
+        let mut markers = self.markers.write().unwrap();
+        markers.insert(key.clone());
         let unmarked = self.unmarked.as_ref();
-        let late = unmarked.is_some_and(|unmarked| unmarked.lock().unwrap().remove(&key));
-        if late {
-            created.insert(key);
-        }
-        Ok(late.then_some(path))
-    }
-
-    /// [`Self::expect`] a job that turns up while others are copied. If it is a
-    /// marker that comes after what is in its directory, that is private from
-    /// here on.
-    fn meet(&self, root: &Root, job: &Download, args: &Args) -> Result<()> {
-        if let Some(late) = self.expect(job, args)? {
-            // It may be about to be created. It gets its own mode in the end.
-            if let Ok(directory) = root.open_directory(&late) {
-                crate::fsops::set_mode_handle(&directory, 0o700)?;
+        if unmarked.is_some_and(|unmarked| unmarked.lock().unwrap().remove(&key)) {
+            self.created.lock().unwrap().insert(key);
+            // Creating it may have failed.
+            if pruning::metadata_optional(root, &path)?.is_some_and(|m| m.is_dir()) {
+                let directory = root.open_directory(&path)?;
+                // It keeps what it has inherited.
+                let inherited = directory.metadata()?.mode() & 0o7000;
+                crate::fsops::set_mode_handle(&directory, inherited | 0o700)?;
             }
         }
         Ok(())
@@ -228,11 +221,11 @@ impl Directories {
         }
     }
 
-    /// The creation mode for a missing directory at `path`.
-    fn creation_mode(&self, path: &[u8]) -> u32 {
-        let mut created = self.created.lock().unwrap();
-        if self.has_marker(path) {
-            created.insert(path.to_vec());
+    /// The creation mode for a missing directory at `path`, by the `markers`
+    /// that are known.
+    fn creation_mode(&self, markers: &HashSet<Vec<u8>>, path: &[u8]) -> u32 {
+        if markers.contains(path) {
+            self.created.lock().unwrap().insert(path.to_vec());
             return 0o700;
         }
         if let Some(unmarked) = &self.unmarked {
@@ -255,15 +248,17 @@ impl Directories {
     /// ask for others, and those that stay private, since their markers have
     /// not been read and may ask for that.
     fn by_marker(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let markers = self.markers.read().unwrap();
         let settled = self.settled.lock().unwrap();
         let created = self.created.lock().unwrap();
-        let known = |path: &Vec<u8>| !self.has_marker(path) || settled.contains(path);
+        let known = |path: &Vec<u8>| !markers.contains(path) || settled.contains(path);
         created.iter().cloned().partition(known)
     }
 
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
         self.before_write(root, path);
-        root.create_missing_parents_with(path, &mut |parent| self.creation_mode(parent))
+        let markers = self.markers.read().unwrap();
+        root.create_missing_parents_with(path, &mut |parent| self.creation_mode(&markers, parent))
     }
 }
 
@@ -1042,7 +1037,12 @@ impl Engine {
             }
             let destination = Arc::new(Destination::open(&self.args)?);
             let _ = self.display().local_prefix.set(destination.prefix.clone());
-            let (start, mut arriving) = self.start_early().unzip();
+            let report = !self.args.quiet || self.progress.results_writer().is_some();
+            let early = self.may_begin_early();
+            let directories = Arc::new(Directories::new(&self.args, report, early));
+            let (start, mut arriving) = early
+                .then(|| EarlyStart::new(&destination, &directories))
+                .unzip();
             // A plan in the making takes much state.
             let planning = self.download_plan(&destination.prefix, Some(&destination), start);
             let mut planning = Box::pin(planning);
@@ -1060,8 +1060,9 @@ impl Engine {
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(whole, Relaxed);
-            let report = !self.args.quiet || self.progress.results_writer().is_some();
-            let directories = Arc::new(Directories::new(&plan, whole, &self.args, report)?);
+            for job in &plan {
+                directories.expect(&destination.root, job, &self.args)?;
+            }
             let overlaps = self.copies_during_lookups();
             if self.authorization.is_some() {
                 // Each object is looked up first, and shows its time itself.
@@ -1114,10 +1115,6 @@ impl Engine {
                     // needs no lock shared by the running file transfers.
                     let prepared = self
                         .check_cancelled()
-                        .and_then(|()| match whole {
-                            true => Ok(()),
-                            false => dirs.meet(&dst.root, &job, &engine.args),
-                        })
                         .and_then(|()| directory_access.prepare(&dst, std::slice::from_ref(&job)));
                     async move {
                         engine.check_cancelled()?;
@@ -4223,7 +4220,9 @@ impl Engine {
                     // Private until finish_directories applies the marker's
                     // metadata, which it always does for a new directory.
                     directories.create_missing_parents(root, &path)?;
-                    let mode = directories.creation_mode(&directory_key(&path));
+                    let key = directory_key(&path);
+                    let mode =
+                        directories.creation_mode(&directories.markers.read().unwrap(), &key);
                     match root.create_directory(&path, mode) {
                         Ok(()) => {
                             self.progress.directories_created.fetch_add(1, Relaxed);

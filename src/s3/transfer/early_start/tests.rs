@@ -24,6 +24,18 @@ fn job(size: u64) -> Planned {
     (job, None)
 }
 
+/// The start of a copy to a directory of its own.
+fn start(engine: &Engine) -> (EarlyStart, Arriving, tempfile::TempDir) {
+    let directory = crate::test_support::tempdir().unwrap();
+    let destination = Arc::new(Destination {
+        root: Arc::new(Root::open(directory.path()).unwrap()),
+        prefix: String::new(),
+    });
+    let directories = Arc::new(Directories::new(&engine.args, false, true));
+    let (start, arriving) = EarlyStart::new(&destination, &directories);
+    (start, arriving, directory)
+}
+
 /// What the first page shows says little about the others. As they arrive, a
 /// download gets the limits that it would have had with all of them known, and
 /// keeps what it has measured.
@@ -72,7 +84,7 @@ fn limits_follow_what_is_listed() {
             let planned = known.object_workers(all.iter().copied()).unwrap();
 
             let follows = download(options);
-            let (mut start, mut arriving) = EarlyStart::new();
+            let (mut start, mut arriving, _directory) = start(&follows);
             for size in &pages[0] {
                 start.send(&follows, job(*size)).unwrap();
             }
@@ -122,7 +134,7 @@ fn a_copy_begins_with_what_is_planned_once_its_source_is_confirmed() {
         // The plan goes on, or is whole, or is for an object.
         for (ends, prefix) in [(false, true), (true, true), (true, false)] {
             let case = format!("{confirmed} {ends} {prefix}");
-            let (mut start, arriving) = EarlyStart::new();
+            let (mut start, arriving, _directory) = start(&engine);
             let mut arriving = Some(arriving);
             let confirm = start.confirmation();
             start.send(&engine, job(1)).unwrap();
@@ -172,7 +184,37 @@ fn a_copy_that_ends_first_says_why() {
 
     // The plan learns that by its next object.
     let engine = download(&[]);
-    let (mut start, arriving) = EarlyStart::new();
+    let (mut start, arriving, _directory) = start(&engine);
     drop(arriving);
     assert!(start.send(&engine, job(1)).unwrap_err().is::<Ended>());
+}
+
+/// A directory can be created just when its marker is listed. It is private either
+/// way.
+#[test]
+fn a_directory_is_private_from_when_its_marker_is_listed() {
+    let engine = download(&[]);
+    let (mut start, _arriving, directory) = start(&engine);
+    let (directories, root) = (start.directories.clone(), start.destination.root.clone());
+    let names: Vec<_> = (0..500).map(|i| i.to_string()).collect();
+    let together = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for name in &names {
+                let path = RelativePath::new(format!("{name}/file").as_bytes()).unwrap();
+                together.wait();
+                directories.create_missing_parents(&root, &path).unwrap();
+            }
+        });
+        for name in &names {
+            let (mut marker, _) = job(0);
+            (marker.kind, marker.path) = (ObjectKind::Dir, name.clone());
+            together.wait();
+            start.send(&engine, (marker, None)).unwrap();
+        }
+    });
+    for name in &names {
+        let found = std::fs::metadata(directory.path().join(name)).unwrap();
+        assert_eq!(found.mode() & 0o777, 0o700, "{name}");
+    }
 }

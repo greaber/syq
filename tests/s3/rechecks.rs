@@ -60,10 +60,10 @@ struct State {
     then: Mutex<Option<Change>>,
     /// The keys on a page, unless it is 0. It names all directories.
     page: AtomicUsize,
-    /// When the answer to a request may come, and whether later pages are
+    /// When the answer to a request may come, and after how many keys pages are
     /// refused then.
     held: Mutex<Option<Arc<Held>>>,
-    refuses: AtomicBool,
+    refused: AtomicUsize,
     /// Refuse to list a narrower prefix than this, but not to name what is
     /// directly in it.
     only: Mutex<Option<&'static str>>,
@@ -205,8 +205,8 @@ fn respond(
             thread::sleep(Duration::from_millis(2));
         }
         state.active.fetch_sub(1, Ordering::Relaxed);
-        let refuses = from.is_some() && state.refuses.load(Ordering::Relaxed);
-        if refuses || !held(state, &request, from) {
+        let refused = from.is_some_and(|from| from >= state.refused.load(Ordering::Relaxed));
+        if refused || !held(state, &request, from) {
             let text = b"<Error><Code>AccessDenied</Code></Error>";
             return reply(socket, 403, &[date], text, method == "HEAD");
         }
@@ -403,7 +403,7 @@ impl Store {
             then: Mutex::default(),
             page: AtomicUsize::new(0),
             held: Mutex::default(),
-            refuses: AtomicBool::new(false),
+            refused: AtomicUsize::new(usize::MAX),
             only: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));

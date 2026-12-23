@@ -1640,7 +1640,7 @@ pub(super) struct ListOptions<'a> {
     ///
     /// A directory's marker comes before anything in the directory. So this gets
     /// nothing from a store whose listings are divided otherwise than by
-    /// directory, nor anything more once a page is out of order.
+    /// directory. Once a page is out of order, it only gets more markers.
     pub each: Option<&'a mut Each<'a>>,
     /// The request limit that all pages but the first count against, as copies
     /// can run beside them.
@@ -1652,7 +1652,11 @@ pub(super) type Each<'a> = dyn FnMut(&super::listing::engine::Entry) -> Result<(
 /// What a listing gives to `each`, and the keys that it has given.
 struct Given<'a, 'b> {
     each: Option<&'a mut Each<'b>>,
+    /// Whether it has got anything, and whether it has failed.
     any: bool,
+    failed: bool,
+    /// Whether the listing has kept anything back since it started.
+    kept: bool,
     keys: Vec<String>,
     /// Those from before the listing started over, sorted. It shows them again.
     before: Vec<String>,
@@ -1661,7 +1665,9 @@ struct Given<'a, 'b> {
     forgotten: bool,
 }
 impl Given<'_, '_> {
-    /// Give `entry` to `each` if the listing `offers` it, or return it.
+    /// Give `entry` to `each` if the listing `offers` it, or return it. What was
+    /// returned can include the marker of a directory. So from then on this only
+    /// gives other markers, which the copies that have begun need at once.
     fn offer(
         &mut self,
         entry: super::listing::engine::Entry,
@@ -1671,11 +1677,15 @@ impl Given<'_, '_> {
         if self.before.binary_search(&entry.key).is_ok() {
             return Ok(None);
         }
+        let offers =
+            (offers && !self.kept) || (self.any && is_directory_marker(&entry.key, entry.size));
         let Some(each) = self.each.as_mut().filter(|_| offers) else {
+            self.kept = true;
             return Ok(Some(entry));
         };
+        self.failed = true;
         each(&entry)?;
-        self.any = true;
+        (self.any, self.failed) = (true, false);
         // A prefix with more objects directly in it than a page shows is not
         // listed by directory, now or later. So it will not start over, and
         // where these are is of no use.
@@ -1689,6 +1699,7 @@ impl Given<'_, '_> {
         Ok(None)
     }
     fn start_over(&mut self) {
+        self.kept = false;
         self.before.append(&mut self.keys);
         self.before.sort_unstable();
     }
@@ -1759,17 +1770,19 @@ pub(super) async fn list_limited(
         beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         decided: bool,
         /// Whether a page has shown that more follow, and whether one was out of
-        /// order. For that, the last key of each listing that goes on.
+        /// order. For that, the last key of each listing that goes on, if anything
+        /// takes its objects as they arrive.
         goes_on: AtomicBool,
         disordered: AtomicBool,
-        last: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        last: Option<std::sync::Mutex<std::collections::HashMap<String, String>>>,
         /// Whether copies can have begun.
         began: AtomicBool,
     }
     impl Checked<'_> {
         /// Note a page of everything under `prefix`, and whether it is the first.
         fn note(&self, page: &Page, prefix: &str, first: bool) {
-            let mut last = self.last.lock().unwrap();
+            let Some(last) = &self.last else { return };
+            let mut last = last.lock().unwrap();
             let before = last.remove(prefix).filter(|_| !first);
             let follows =
                 |entry: &engine::Entry| before.as_ref().is_none_or(|key| *key < entry.key);
@@ -1875,12 +1888,14 @@ pub(super) async fn list_limited(
         decided,
         goes_on: AtomicBool::new(false),
         disordered: AtomicBool::new(false),
-        last: Default::default(),
+        last: each.is_some().then(Default::default),
         began: AtomicBool::new(false),
     };
     let mut given = Given {
         each,
         any: false,
+        failed: false,
+        kept: false,
         keys: Vec::new(),
         before: Vec::new(),
         direct: 0,
@@ -1921,6 +1936,8 @@ pub(super) async fn list_limited(
         let mut objects = ListingObjects::new(retain_times);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
+                // This takes several pages.
+                store.goes_on.store(true, Relaxed);
                 if let Some(seen) = seen {
                     seen.listed(&entry);
                 }
@@ -1959,6 +1976,8 @@ pub(super) async fn list_limited(
                         excluded: 0,
                     });
                 }
+                // An object that cannot be copied cannot be in any other listing.
+                Err(error) if given.failed => return Err(error),
                 // Without a note, this was only one of two ways to list.
                 Err(error) if noted && unanswered(&error) => return Err(error),
                 // The ordinary listing can still find out what is there. A
@@ -2017,8 +2036,10 @@ pub(super) async fn list_limited(
                 // Keep planning and claim order independent of the order in
                 // which concurrent subtrees complete.
                 objects.sort();
-                if let Some(seen) = places.filter(|_| !given.forgotten) {
-                    let places = objects.places(given.all(), &store, prefix);
+                if let Some(seen) = places {
+                    let places = (!given.forgotten)
+                        .then(|| objects.places(given.all(), &store, prefix))
+                        .flatten();
                     // Where a policy refuses such requests, they are no use.
                     let refused = store.discovery_denied.load(Relaxed);
                     seen.found(prefix, places.filter(|_| !refused));
@@ -2559,6 +2580,67 @@ mod tests {
             ),
             Some(Exclusion::File)
         );
+    }
+
+    /// Whoever gets a file early has got every marker that was listed by then. So
+    /// nothing overtakes what a listing has kept back, unless it is a marker that
+    /// can be of use.
+    #[test]
+    fn a_listing_gives_no_object_before_a_marker_that_it_has_shown() {
+        use super::{super::listing::engine::Entry, Given};
+        let mut got = Vec::new();
+        let mut each = |entry: &Entry| {
+            got.push(entry.key.clone());
+            anyhow::ensure!(entry.key != "bad", "refused");
+            Ok(())
+        };
+        let mut given = Given {
+            each: Some(&mut each),
+            any: false,
+            failed: false,
+            kept: false,
+            keys: Vec::new(),
+            before: Vec::new(),
+            direct: 0,
+            forgotten: false,
+        };
+        let offer = |given: &mut Given, key: &str, offers| {
+            let entry = Entry {
+                key: key.into(),
+                size: 0,
+                last_modified: None,
+                etag: None,
+                storage_class: None,
+            };
+            given.offer(entry, "", offers).map(|left| left.is_none())
+        };
+        for (key, offers, taken) in [
+            ("p/", false, false),
+            ("p/a", true, false),
+            ("q/", true, false),
+        ] {
+            assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
+        }
+        given.start_over();
+        for (key, offers, taken) in [
+            ("p/", true, true),
+            ("p/a", true, true),
+            ("p/b", false, false),
+            ("p/c", true, false),
+            ("q/", false, true),
+            ("q/a", true, false),
+        ] {
+            assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
+        }
+        // It shows the same again, and the rest.
+        given.start_over();
+        for (key, taken) in [("p/", true), ("p/a", true), ("p/b", true), ("q/", true)] {
+            assert_eq!(offer(&mut given, key, true).unwrap(), taken, "{key}");
+        }
+        assert!(!given.failed);
+        assert!(offer(&mut given, "bad", true).is_err());
+        assert!(given.failed);
+        assert_eq!(got, ["p/", "p/a", "q/", "p/b", "bad"]);
     }
 
     #[test]

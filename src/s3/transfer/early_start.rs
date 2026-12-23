@@ -10,10 +10,15 @@
 //! key that cannot be a path, or one that names a file where another needs a
 //! directory, ends the copy then, as does a listing that fails.
 //!
+//! A directory whose marker is known is private until that has been read. So
+//! markers are noted as they are listed, before anything that follows them is
+//! copied ([`Directories::expect`]).
+//!
 //! Only a download of one prefix begins so. Of several sources, one that is
 //! missing ends the copy before it has begun. Pruning needs the whole plan, and
 //! so does signing the requests for another machine. A preview has nothing to
-//! begin.
+//! begin. A condition on the time of a directory needs the one from before
+//! anything was copied into it.
 use super::{fast::Mix, *};
 use crate::s3::{client::is_directory_marker, listing::engine::Entry};
 use std::future::Future;
@@ -28,6 +33,8 @@ const OFTEN: u64 = 1000;
 /// Sends the objects of a plan to be copied before all of it is made.
 pub(super) struct EarlyStart {
     jobs: mpsc::Sender<Planned>,
+    destination: Arc<Destination>,
+    directories: Arc<Directories>,
     /// Told once the source is known to be a prefix. The copy can begin then.
     confirmed: Option<oneshot::Sender<()>>,
     /// The paths that these objects take, and how many others are left out.
@@ -93,12 +100,14 @@ impl<'a> Contents<'a> {
 }
 
 impl EarlyStart {
-    fn new() -> (Self, Arriving) {
+    pub fn new(destination: &Arc<Destination>, directories: &Arc<Directories>) -> (Self, Arriving) {
         // The plan never waits for the copy.
         let (jobs, planned) = mpsc::channel(Semaphore::MAX_PERMITS);
         let (confirm, confirmed) = oneshot::channel();
         let early = Self {
             jobs,
+            destination: destination.clone(),
+            directories: directories.clone(),
             confirmed: Some(confirm),
             claims: BTreeMap::new(),
             excluded: 0,
@@ -177,6 +186,8 @@ impl EarlyStart {
     }
     /// Have `planned` copied, within limits that suit all that is planned so far.
     pub fn send(&mut self, engine: &Engine, planned: Planned) -> Result<()> {
+        let root = &self.destination.root;
+        self.directories.expect(root, &planned.0, &engine.args)?;
         let size = planned.0.size;
         let largest = size > self.mix.largest;
         engine.count(&mut self.mix, size);
@@ -226,17 +237,16 @@ impl Arriving {
 }
 
 impl Engine {
-    /// The two ends of a plan that is copied while it is made, if this download
-    /// may begin so.
-    pub(super) fn start_early(&self) -> Option<(EarlyStart, Arriving)> {
-        let begins = self.options.route == Route::Download
+    /// Whether this download may begin while its plan is made.
+    pub(super) fn may_begin_early(&self) -> bool {
+        self.options.route == Route::Download
             // One source.
             && self.args.native.locations.len() == 2
             && self.args.mapping.input.is_none()
             && self.authorization.is_none()
             && !self.args.delete
-            && !self.args.dry_run;
-        begins.then(EarlyStart::new)
+            && !self.args.dry_run
+            && !self.args.selection.expressions.uses_destination_mtime()
     }
 
     /// Wait until the copy can begin: for the whole plan, or for its first
