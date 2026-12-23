@@ -993,7 +993,10 @@ receive_unattended
 python3 /usr/local/libexec/syq-test-server-storage.py
 
 printf 'case: explicit automatic approval supports unattended copies\n'
-receive_unattended
+receive_on_laptop
+syq persist receive on --auto-approve-root "$receive_root"
+syq persist receive wait source --timeout 30
+receives_unattended=yes
 ssh source 'test -z "${SSH_AUTH_SOCK:-}"; SYQ_TEST_REQUIRE_TCP=1 syq cp --performance-tuning workers=2 --copy-metadata permissions --srcs-in /tmp/syq-real-ssh/return-source --to @laptop --into first'
 remote_manifest source /tmp/syq-real-ssh/return-source /tmp/syq-return-source.manifest
 local_manifest "$receive_root/first" > /tmp/syq-return-local.manifest
