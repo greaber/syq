@@ -13,21 +13,21 @@
 //! through another view of the same storage (`same_file`).
 //!
 //! Where that takes a while, several threads do it, and what became of each
-//! file is still reported in the order of their paths. A thread keeps the
-//! directory it found one file in open for the next ones there.
+//! file is still reported in the order of their paths.
 
 use super::Opts;
 use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
 use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
-use crate::rooted::{RelativePath, Root, RootMetadata};
+use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
+use std::ffi::CString;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// How many files are removed before what became of them is reported. A
-/// directory's descriptor is not kept for longer than that either.
+/// How many files are removed before what became of them is reported.
 const ROUND: usize = 4096;
 
 /// The source files a copy settled, and the source directories to remove
@@ -177,26 +177,35 @@ impl Opts {
 /// became of each, in order. If two of them are one entry, by paths spelled
 /// differently, either can be the one that is no longer there.
 fn remove_all(roots: &[PinnedRoot], files: &[Settled]) -> Vec<Result<(), Refusal>> {
-    let remove = |batch: &mut DirectoryBatch, file: &Settled| {
-        if file.same_file {
-            return Err(Refusal::SameFile);
-        }
-        match roots.iter().find(|root| root.id == file.source.root()) {
-            Some(pinned) => remove(batch, &pinned.root, file),
-            None => Err(Refusal::Io(io::Error::other(
-                "its source directory was not pinned",
-            ))),
-        }
-    };
-    let mut results = crate::fsops::look_up_each_with(files, DirectoryBatch::default, remove);
+    let mut results =
+        crate::fsops::look_up_each_with(files, DirectoryBatch::default, |turns, file| {
+            remove_from(roots, turns, file)
+        });
     for (file, result) in files.iter().zip(&mut results) {
         // Each thread holds a directory, so together they can need more
         // descriptors than there are.
         if matches!(result, Err(Refusal::Io(error)) if crate::resources::is_shortage(error)) {
-            *result = remove(&mut DirectoryBatch::default(), file);
+            crate::fsops::wait_for_metadata_pool();
+            *result = remove_from(roots, &mut DirectoryBatch::default(), file);
         }
     }
     results
+}
+
+fn remove_from(
+    roots: &[PinnedRoot],
+    turns: &mut DirectoryBatch,
+    file: &Settled,
+) -> Result<(), Refusal> {
+    if file.same_file {
+        return Err(Refusal::SameFile);
+    }
+    match roots.iter().find(|root| root.id == file.source.root()) {
+        Some(pinned) => remove(turns, &pinned.root, file),
+        None => Err(Refusal::Io(io::Error::other(
+            "its source directory was not pinned",
+        ))),
+    }
 }
 
 /// Whether `destination`, as the destination's scan found it, is the
@@ -232,32 +241,59 @@ enum Refusal {
     Io(io::Error),
 }
 
-fn remove(batch: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Result<(), Refusal> {
-    let relative = RelativePath::new(file.source.relative())
-        .map_err(|_| Refusal::Io(io::ErrorKind::InvalidInput.into()))?;
-    let unchanged = |found: RootMetadata| {
-        found.is_file()
-            && (found.dev, found.ino, found.len) == (file.dev, file.ino, file.size)
-            && (found.mtime, found.mtime_nsec) == file.mtime
-    };
-    match batch.remove_if(root, &relative, file.size, unchanged) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Refusal::Changed),
-        Err(error) => Err(
-            match error
-                .root_cause()
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::raw_os_error)
-            {
-                // The directory the file is in is found beneath the pinned
-                // source directory and without following a symlink: one
-                // replaced by a symlink since the copy read it is a change.
-                Some(libc::ELOOP | libc::ENOTDIR) => Refusal::Changed,
-                Some(code) => Refusal::Io(io::Error::from_raw_os_error(code)),
-                None => Refusal::Io(io::Error::other(format!("{error:#}"))),
-            },
-        ),
+impl From<io::Error> for Refusal {
+    fn from(error: io::Error) -> Self {
+        Refusal::Io(error)
     }
+}
+
+/// Remove `file`. `turns` limits how many threads remove small files in one
+/// directory at a time.
+fn remove(turns: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Result<(), Refusal> {
+    let invalid = |_| io::Error::from(io::ErrorKind::InvalidInput);
+    let relative = RelativePath::new(file.source.relative()).map_err(invalid)?;
+    let (_, name) = relative.leaf().map_err(invalid)?;
+    let name = CString::new(name).map_err(io::Error::from)?;
+    // This can wait for other threads, so it comes before every check.
+    turns
+        .before_unlink(root, &relative, file.size)
+        .map_err(invalid)?;
+    // The directory the file is in, beneath the pinned source directory and
+    // without following a symlink: a directory replaced by a symlink since
+    // the copy read it is a change.
+    let directory = root.parent_directory(&relative).map_err(|error| {
+        match error
+            .root_cause()
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+        {
+            Some(libc::ELOOP | libc::ENOTDIR) => Refusal::Changed,
+            Some(code) => Refusal::Io(io::Error::from_raw_os_error(code)),
+            None => Refusal::Io(io::Error::other(format!("{error:#}"))),
+        }
+    })?;
+    // Check and remove the entry through the same directory descriptor, so
+    // only a rename within that directory can come between them.
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    crate::sys::retry_zero(|| unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    let stat = unsafe { stat.assume_init() };
+    let unchanged = stat.st_mode & libc::S_IFMT == libc::S_IFREG
+        && crate::sys::stat_dev(&stat) == file.dev
+        && stat.st_ino == file.ino
+        && stat.st_size as u64 == file.size
+        && (stat.st_mtime, stat.st_mtime_nsec as u32) == file.mtime;
+    if !unchanged {
+        return Err(Refusal::Changed);
+    }
+    crate::sys::retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -377,10 +413,25 @@ mod tests {
         }
     }
 
-    /// Files are removed by several threads, each still only as the copy read
-    /// it, and what became of them is told in their order.
+    /// Files are each removed only as the copy read them, and what became of
+    /// them is told in their order.
     #[test]
     fn files_removed_together_are_each_checked_and_told_in_order() {
+        check_removals(remove_all);
+    }
+
+    /// The same where every file goes to another thread than the one before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_removed_by_many_threads_are_each_checked() {
+        check_removals(|roots, files| {
+            crate::fsops::on_metadata_pool_for_test(files, |file| {
+                remove_from(roots, &mut DirectoryBatch::default(), file)
+            })
+        });
+    }
+
+    fn check_removals(remove_all: impl Fn(&[PinnedRoot], &[Settled]) -> Vec<Result<(), Refusal>>) {
         use std::os::unix::fs::{symlink, MetadataExt};
         let temp = crate::test_support::tempdir().unwrap();
         let base = temp.path();

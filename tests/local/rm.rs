@@ -500,27 +500,38 @@ fn native_rm_overlapping_pinned_selections_are_idempotent() {
     assert!(!t.path("tree").exists());
 }
 
-/// Every named entry is held open until all have been found, but a directory
-/// that many are in only a few times, however many threads look them up.
+/// Names looked up together need no more descriptors than one after another:
+/// two for each that is there, and one for each level above the deepest.
 #[test]
-fn native_rm_of_many_names_needs_one_descriptor_for_each() {
+fn native_rm_finds_names_together_with_as_few_descriptors_as_one_by_one() {
     let t = Tmp::new();
-    let mut names = Vec::new();
-    for index in 0..180 {
-        let directory = match index % 3 {
-            0 => format!("many/a/b/c{index}"),
-            _ => "one/a/b".to_owned(),
-        };
-        names.push(format!("{directory}/f{index}"));
-        write(&t.path(names.last().unwrap()), b"data");
-    }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-    command.arg("rm").args(&names).current_dir(t.path(""));
-    // 60 names have a directory of their own, and 120 are in one.
-    set_child_nofile_limit(&mut command, 2 * 60 + 120 + 30);
-    assert_output_ok(&command.run().unwrap());
-    for name in &names {
-        assert!(!t.path(name).exists(), "{name}");
+    let deep = [format!("{}file", "d/".repeat(40))];
+    let missing = (0..16).flat_map(|index| [format!("m{index}/a"), format!("m{index}/b")]);
+    let missing: Vec<_> = missing.collect();
+    let apart: Vec<_> = (0..20).map(|index| format!("s{index}/file")).collect();
+    let many = (0..180).map(|index| match index % 3 {
+        0 => format!("many/a/b/c{index}/file"),
+        _ => format!("one/a/b/{index}-file"),
+    });
+    let many: Vec<_> = many.collect();
+    for (names, limit) in [
+        ([&missing[..], &deep].concat(), 64),
+        ([&deep[..], &apart].concat(), 64),
+        (many, 2 * 180 + 20),
+    ] {
+        for index in 0..16 {
+            fs::create_dir_all(t.path(&format!("m{index}"))).unwrap();
+        }
+        for name in names.iter().filter(|name| name.ends_with("file")) {
+            write(&t.path(name), b"data");
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.arg("rm").args(&names).current_dir(t.path(""));
+        set_child_nofile_limit(&mut command, limit);
+        assert_output_ok(&command.run().unwrap());
+        for name in &names {
+            assert!(!t.path(name).exists(), "{name}");
+        }
     }
 }
 

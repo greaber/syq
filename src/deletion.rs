@@ -1,7 +1,7 @@
 //! Deletion admission is measured separately from payload transfers.
 pub(crate) mod workers;
 
-use crate::rooted::{RelativePath, Root, RootMetadata};
+use crate::rooted::{RelativePath, Root};
 use crate::tune::{Policy, Sampler};
 use anyhow::{bail, Context};
 use std::ffi::CString;
@@ -171,8 +171,26 @@ impl DirectoryBatch {
         directory: bool,
         size: Option<u64>,
     ) -> anyhow::Result<()> {
-        self.hold_parent(root, path)?;
-        let (_, leaf) = path.leaf()?;
+        let (parents, leaf) = path.leaf()?;
+        let reuse = self
+            .parent
+            .as_ref()
+            .is_some_and(|parent| Arc::ptr_eq(&parent.root, root) && parent.parents == parents);
+        if !reuse {
+            // Release the previous directory before resolving or waiting on
+            // another one. Root object identity also separates mount views.
+            #[cfg(target_os = "linux")]
+            {
+                self.held = None;
+            }
+            self.parent = None;
+            let directory = root.resolve_parent(path)?.into_owned_directory();
+            self.parent = Some(RemovalParent {
+                root: root.clone(),
+                parents: parents.to_vec(),
+                directory,
+            });
+        }
         let name = CString::new(leaf).expect("RelativePath excludes NUL");
         let len = if let Some(size) = size {
             size
@@ -198,54 +216,6 @@ impl DirectoryBatch {
         root.removal_entry(self.parent.as_ref().unwrap().directory.as_ref(), &name)
             .and_then(|entry| entry.unlink(directory))
             .with_context(|| format!("remove {}", label.display()))
-    }
-
-    /// Remove a file that held `size` bytes if what its name shows now is
-    /// `unchanged`, and say whether it was. Only a rename within its directory
-    /// can come between that check and the removal.
-    pub(crate) fn remove_if(
-        &mut self,
-        root: &Arc<Root>,
-        path: &RelativePath,
-        size: u64,
-        unchanged: impl FnOnce(RootMetadata) -> bool,
-    ) -> anyhow::Result<bool> {
-        self.hold_parent(root, path)?;
-        // This may wait for others, so it comes before the check.
-        self.before_unlink(root, path, size)?;
-        let (_, leaf) = path.leaf()?;
-        let name = CString::new(leaf).expect("RelativePath excludes NUL");
-        let parent = self.parent.as_ref().unwrap().directory.as_ref();
-        let entry = root.removal_entry(parent, &name)?;
-        if !unchanged(entry.metadata()?) {
-            return Ok(false);
-        }
-        entry.unlink(false)?;
-        Ok(true)
-    }
-
-    fn hold_parent(&mut self, root: &Arc<Root>, path: &RelativePath) -> anyhow::Result<()> {
-        let (parents, _) = path.leaf()?;
-        let reuse = self
-            .parent
-            .as_ref()
-            .is_some_and(|parent| Arc::ptr_eq(&parent.root, root) && parent.parents == parents);
-        if !reuse {
-            // Release the previous directory before resolving or waiting on
-            // another one. Root object identity also separates mount views.
-            #[cfg(target_os = "linux")]
-            {
-                self.held = None;
-            }
-            self.parent = None;
-            let directory = root.resolve_parent(path)?.into_owned_directory();
-            self.parent = Some(RemovalParent {
-                root: root.clone(),
-                parents: parents.to_vec(),
-                directory,
-            });
-        }
-        Ok(())
     }
 
     pub(crate) fn before_unlink(

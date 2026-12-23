@@ -3904,6 +3904,15 @@ fn metadata_pool() -> Option<&'static rayon::ThreadPool> {
         .as_ref()
 }
 
+/// Wait until the threads of the metadata pool, if that was started, are ready.
+/// Each opens a file for a moment before (glibc reads the number of processors
+/// when a thread first allocates memory), which can take the last descriptors.
+pub(crate) fn wait_for_metadata_pool() {
+    if let Some(Some(pool)) = METADATA_POOL.get() {
+        pool.broadcast(|_| ());
+    }
+}
+
 /// Whether this process has started the `syq-metadata` pool.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn metadata_pool_started_for_test() -> bool {

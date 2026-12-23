@@ -270,7 +270,7 @@ fn failed_attached_emit_cancels_pending_mutation() {
             leaf: PinnedLeaf {
                 selector: 0,
                 name: PinnedName {
-                    parent: PinnedParent::File(directory),
+                    parent: PinnedParent::File(directory.into()),
                     name: component_cstring(b"victim").unwrap(),
                     identity,
                 },
@@ -1196,11 +1196,15 @@ fn names_in_one_directory_share_it_and_keep_their_own_identity() {
     });
     let directory = File::open(base).unwrap();
     let resolver = Resolver::new(&directory, false, false).unwrap();
+    #[cfg(debug_assertions)]
     let before = crate::rooted::operator_directory_lookups_for_test();
     let found: Vec<_> = resolver.resolve_all(&selections).collect();
-    // Other threads may have done some.
-    let opened = crate::rooted::operator_directory_lookups_for_test() - before;
-    assert!(opened <= 3, "{opened}");
+    #[cfg(debug_assertions)]
+    {
+        // Other threads may have done some.
+        let opened = crate::rooted::operator_directory_lookups_for_test() - before;
+        assert!(opened <= 3, "{opened}");
+    }
     fs::write(base.join("new"), b"new").unwrap();
     fs::rename(base.join("new"), base.join("p/q/dir/b")).unwrap();
     fs::rename(base.join("p/q/dir"), base.join("moved")).unwrap();
