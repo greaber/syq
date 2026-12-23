@@ -14,7 +14,7 @@ use super::super::{
     client,
     listing::{
         self,
-        engine::{split::Expected, Page, Store},
+        engine::{Page, Store},
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
@@ -23,7 +23,6 @@ use super::super::{
 };
 use super::{discovery::predecessor, Download, Engine, Object, ObjectKind};
 use crate::cli::{CopyCompare, IfExists, Location};
-use crate::rooted::{RelativePath, Root};
 use anyhow::{ensure, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::sync::{
@@ -42,10 +41,6 @@ const ROOM: usize = 20;
 /// The part of a page's keys that must be expected ones for the page after it
 /// to be worth waiting for: one in so many. The copy starts only when these pages have been read.
 const DENSE: usize = 8;
-/// Objects that are worth listing in several places at once.
-const MANY: usize = 500;
-/// How far to follow directories that hold a single one.
-const LEVELS: usize = 4;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
@@ -106,11 +101,11 @@ impl Engine {
             return Ok(false);
         }
         // Of a changed file, that its object is still there tells as much.
+        let find = |key: &str, metadata| seen.object(key, metadata);
         let mut keys: Vec<&str> = plan
             .iter()
             .filter(|source| {
-                let metadata = self.matches_metadata(source.metadata);
-                seen.object(&source.key, metadata).is_some()
+                self.upload_matches(source, find) || self.compared_upload(source, find).is_some()
             })
             .map(|source| source.key.as_str())
             .collect();
@@ -189,20 +184,33 @@ impl Engine {
         fixed.into_iter().chain(most).min()
     }
     /// The object that a listing has just shown at `source`'s key, if what is
-    /// remembered of it tells whether the file replaces it: they differ in
-    /// kind or size, or its hash can be compared. An object that only needs
-    /// other metadata is asked for, since changing it takes all it has.
+    /// remembered of it tells whether the file replaces it.
     pub(super) fn remembered_upload(&self, source: &Source) -> Option<Object> {
+        let seen = self.seen.get()?;
+        self.compared_upload(source, |key, metadata| seen.current(key, metadata))
+    }
+    /// The object that `find` gives for `source`, if it differs in size or its
+    /// hash can be compared. One that only needs other metadata is asked for,
+    /// since changing that takes all it has.
+    fn compared_upload(
+        &self,
+        source: &Source,
+        find: impl Fn(&str, bool) -> Option<Object>,
+    ) -> Option<Object> {
+        if source.kind() == ObjectKind::Dir || source.expected_hash.is_some() {
+            return None;
+        }
         let metadata = self.matches_metadata(source.metadata);
-        let object = self.seen.get()?.current(&source.key, metadata)?;
+        let object = find(&source.key, metadata)?;
         let size = source.object_size();
-        let differs = object.kind() != source.kind() || object.size != size;
+        if object.size != size {
+            return Some(object);
+        }
+        if metadata {
+            return None;
+        }
         let hashed = object.metadata.as_ref().is_some_and(|m| m.hash.is_some());
-        let settles = source.kind() != ObjectKind::Dir
-            && source.expected_hash.is_none()
-            && !self.upload_contents_match(source, size, &object)
-            && (differs || (hashed && !metadata));
-        settles.then_some(object)
+        (hashed && !self.upload_contents_match(source, size, &object)).then_some(object)
     }
     pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
         let objects = self.object_limit().map_or(CHECKS, |most| most.min(CHECKS));
@@ -255,53 +263,6 @@ impl Engine {
         locations.len() == 1
             && self.tuning.request_limit() > 1
             && self.seen.get().is_some_and(|seen| !seen.is_empty())
-    }
-    /// Where the objects under `prefix` probably are, going by what is at
-    /// `path`, where an earlier download put them.
-    pub(super) fn expected_objects(
-        &self,
-        prefix: &str,
-        path: &str,
-        destination: Option<&Root>,
-    ) -> Option<Expected> {
-        let (root, keys) = (destination?, self.seen.get()?.known());
-        if keys < MANY || self.tuning.request_limit() < LEVELS + 2 {
-            return None;
-        }
-        let mut levels = vec![prefix.to_owned()];
-        let mut path = path.to_owned();
-        loop {
-            let names = root.read_directory(&RelativePath::new(path.as_bytes()).ok()?);
-            let mut children = Vec::new();
-            // A page has to name them all.
-            for name in names.ok().filter(|names| names.len() <= PAGE)? {
-                let below = local::join(&path, std::str::from_utf8(&name).ok()?);
-                let found = root.metadata_optional(&RelativePath::new(below.as_bytes()).ok()?);
-                if found.ok()?.is_some_and(|found| found.is_dir()) {
-                    children.push((below, String::from_utf8(name).ok()?));
-                }
-            }
-            let level = levels.last()?;
-            match &mut children[..] {
-                [] => return None,
-                [(below, name)] => {
-                    if levels.len() == LEVELS {
-                        return None;
-                    }
-                    path = std::mem::take(below);
-                    levels.push(format!("{level}{name}/"));
-                }
-                _ => {
-                    let child = |(_, name)| format!("{level}{name}/");
-                    let children = children.into_iter().map(child).collect();
-                    return Some(Expected {
-                        levels,
-                        children,
-                        keys,
-                    });
-                }
-            }
-        }
     }
     /// The listed object of `job`, from what is remembered about it, if the
     /// existing file or directory at its path needs no contents from it.

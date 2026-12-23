@@ -727,7 +727,11 @@ impl Engine {
             // The listing that follows the plan first makes sure that there is
             // something to list. After the one above, a few files are sooner
             // asked about at once.
-            if !listed || plan.len() >= discovery::BACKGROUND_KEYS {
+            let unknown = plan
+                .iter()
+                .filter(|source| self.remembered_upload(source).is_none());
+            let many = discovery::BACKGROUND_KEYS;
+            if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
                     source.key.as_str().into()
                 })
@@ -919,9 +923,7 @@ impl Engine {
                 mut prune,
                 service_times,
                 single_object: _,
-            } = self
-                .download_plan(&destination.prefix, Some(&destination.root))
-                .await?;
+            } = self.download_plan(&destination.prefix).await?;
             self.authorize_downloads(&mut plan).await?;
             self.finish_authorization().await?;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
@@ -1887,7 +1889,14 @@ impl Engine {
         let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
         // reports a key absent (`discovery::listed`).
-        let remembered = self.remembered_upload(&source);
+        let remembered = self
+            .remembered_upload(&source)
+            .filter(|object| match listed {
+                Listed::Unknown => true,
+                // A later listing knows better.
+                Listed::Absent => false,
+                Listed::Present(size) => size == object.size,
+            });
         let head = if listed == Listed::Absent || remembered.is_some() {
             None
         } else {
@@ -2174,6 +2183,23 @@ impl Engine {
                     },
                 };
                 same_contents = source_hash.eq_ignore_ascii_case(&destination_hash);
+                // Right after this machine uploaded the object, another client
+                // could have stored the same bytes as something else, such as
+                // the target of a symlink.
+                let seen = || self.seen.get()?.current(&source.key, true);
+                if same_contents && head.is_none() && seen().is_none() {
+                    clock = self.tuning.service_clock();
+                    let head = self.upload_head(&source.key, false, None).await?;
+                    let object = head
+                        .map(|head| client::from_head(&source.key, &head))
+                        .transpose()?
+                        .inspect(|object| self.learn(object, clock));
+                    same_contents = object.is_some_and(|object| {
+                        let hash = self.stored_comparison_hash(&object);
+                        (object.kind(), object.size) == (source.kind(), size)
+                            && hash.is_some_and(|(_, hash)| hash.eq_ignore_ascii_case(&source_hash))
+                    });
+                }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
         }
@@ -2886,13 +2912,7 @@ impl Engine {
         })
     }
 
-    /// Plan a copy from the objects it names. A download gives its
-    /// `destination`, which shows where to look for them again.
-    async fn download_plan(
-        &self,
-        destination_prefix: &str,
-        destination: Option<&Root>,
-    ) -> Result<DownloadPlan> {
+    async fn download_plan(&self, destination_prefix: &str) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
         let count = self.args.native.locations.len() - 1;
         let base = local::key_path(
@@ -3047,25 +3067,24 @@ impl Engine {
         if locations.len() == 1 {
             self.recall_downloads(&base, locations);
         }
-        let list = async |prefix: &str, path: &str, first: Option<_>| {
+        let list = async |prefix: &str, first: Option<_>| {
             self.recall_downloads(&base, locations);
-            let expected = match first {
-                None => self.expected_objects(prefix, path, destination),
-                Some(_) => None,
-            };
+            // Then a request about the name itself runs beside the listing.
+            let beside = usize::from(first.is_none() && self.expects_directory(locations));
             client::list_limited(
                 self.source_client(),
                 self.source_endpoint(),
                 source_bucket,
                 prefix,
-                self.source_listing_concurrency(),
+                self.source_listing_concurrency()
+                    .min(self.tuning.request_limit().saturating_sub(beside))
+                    .max(1),
                 client::ListOptions {
                     matcher: matcher.as_ref(),
                     retain_times: self.args.selection.expressions.uses_source_s3_time(),
                     slots: None,
                     first,
                     seen: self.seen.get(),
-                    expected,
                 },
             )
             .await
@@ -3077,6 +3096,11 @@ impl Engine {
             let prefix = self.args.mapping.input.is_none() && directory(selector.2);
             if let Some(store) = ahead {
                 let path = prefix_for(&selector.0);
+                if self.expects_directory(locations) {
+                    let ((), listed) =
+                        tokio::try_join!(check_prefix(&selector.0), list(&path, None))?;
+                    return Ok((selector, None, None, Some(Early::Whole(listed))));
+                }
                 let ((), first) = tokio::try_join!(
                     check_prefix(&selector.0),
                     super::listing::engine::read(store, &path, false, None)
@@ -3085,7 +3109,7 @@ impl Engine {
             }
             let mut copy_source = None;
             let mut exact = None;
-            let mut listed = None;
+            let mut early = None;
             if !selector.0.is_empty() && !prefix {
                 // A download compares the exact source with an existing
                 // file; a server copy reads its checksums later if needed.
@@ -3097,23 +3121,21 @@ impl Engine {
                     selector.2 != SourceSelection::File && self.expects_directory(locations);
                 let listing = async {
                     match expected {
-                        true => list(&path, &selector.1, None).await.ok(),
+                        true => Some(list(&path, None).await),
                         false => None,
                     }
                 };
-                let mut source = match select(pin!(head), pin!(listing)).await {
-                    Either::Left((source, listing)) => {
-                        // An object, or a failure, decides by itself.
-                        if matches!(source, Ok(None)) {
-                            listed = listing.await;
-                        }
-                        source?
-                    }
-                    Either::Right((listing, head)) => {
-                        listed = listing;
-                        head.await?
-                    }
+                let (mut source, listed) = match select(pin!(head), pin!(listing)).await {
+                    // An object, or a failure, decides by itself.
+                    Either::Left((source, listing)) => match source? {
+                        None => (None, listing.await),
+                        found => (found, None),
+                    },
+                    Either::Right((listed, head)) => (head.await?, listed),
                 };
+                if source.is_none() {
+                    early = listed.transpose()?.map(Early::Whole);
+                }
                 if source.is_none() && self.args.mapping.input.is_some() {
                     source = self.source_head(&format!("{}/", selector.0), false).await?;
                 }
@@ -3124,7 +3146,7 @@ impl Engine {
                     exact = source.map(|(object, _)| object);
                 }
             }
-            Ok::<_, anyhow::Error>((selector, exact, copy_source, listed.map(Early::Whole)))
+            Ok::<_, anyhow::Error>((selector, exact, copy_source, early))
         });
         let selectors = if ahead.is_some() {
             directory_checks(checks, pairs).left_stream()
@@ -3154,11 +3176,10 @@ impl Engine {
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
                 if let Some(first) = first {
-                    Some(list(&prefix, &path, Some(first)).await?)
+                    Some(list(&prefix, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
-                    let ((), listed) =
-                        tokio::try_join!(check_prefix(&key), list(&prefix, &path, None))?;
+                    let ((), listed) = tokio::try_join!(check_prefix(&key), list(&prefix, None))?;
                     Some(listed)
                 }
             } else {
@@ -3224,7 +3245,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, &path, None).await?,
+                        None => list(&prefix, None).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");

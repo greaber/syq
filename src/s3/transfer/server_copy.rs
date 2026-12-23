@@ -339,7 +339,7 @@ impl Engine {
             mut prune,
             single_object,
             ..
-        } = self.download_plan(&target, None).await?;
+        } = self.download_plan(&target).await?;
         self.check_upload_placement(single_object).await?;
         if self.destination_unordered.load(Relaxed)
             && !self.args.delete
