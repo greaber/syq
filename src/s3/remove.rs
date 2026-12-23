@@ -242,8 +242,6 @@ struct Lookup<'a> {
     /// The bucket key that selectors are relative to.
     base: String,
     requests: Arc<tuning::Budget>,
-    /// What the selectors of a move selected before its copy.
-    listed: Option<&'a HashSet<String>>,
 }
 
 /// What one selector selects.
@@ -254,12 +252,7 @@ struct Resolved {
 }
 
 impl<'a> Lookup<'a> {
-    fn new(
-        args: &'a Args,
-        client: &'a Client,
-        endpoint: Option<&'a str>,
-        listed: Option<&'a HashSet<String>>,
-    ) -> Result<Self> {
+    fn new(args: &'a Args, client: &'a Client, endpoint: Option<&'a str>) -> Result<Self> {
         let base = local::key_path(
             args.native
                 .rm_root
@@ -282,7 +275,6 @@ impl<'a> Lookup<'a> {
             endpoint,
             base,
             requests: Arc::new(requests),
-            listed,
         })
     }
 
@@ -312,10 +304,6 @@ impl<'a> Lookup<'a> {
                 listed.iter().any(|e| {
                     e.key == key && exact_version.is_none_or(|id| e.version.as_deref() == Some(id))
                 })
-            } else if self.listed.is_some_and(|listed| listed.contains(&key)) {
-                // The object existed before the move's copy, so it is what
-                // the selector names, whatever its key is a prefix of now.
-                true
             } else {
                 let slot = self.requests.acquire().await;
                 slot.run(present(client, bucket, &key)).await?
@@ -550,7 +538,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
             errors: 0,
             elapsed_ms: 0,
         };
-        let lookup = Lookup::new(args, &client, options.endpoint.as_deref(), None)?;
+        let lookup = Lookup::new(args, &client, options.endpoint.as_deref())?;
         let entries = plan(&lookup, &progress, &mut summary).await?;
         if let Some(authorization) = &authorization {
             authorization.finish().await?;
@@ -634,8 +622,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
             if let Some(note) = note.filter(|_| args.verbose > 0 && !args.quiet) {
                 progress.println(&note);
             }
-            let endpoint = options.endpoint.as_deref();
-            let lookup = Lookup::new(&args, &client, endpoint, listed.as_ref())?;
+            let lookup = Lookup::new(&args, &client, options.endpoint.as_deref())?;
             let mut entries = plan(&lookup, &progress, &mut summary).await?;
             if let Some(listed) = &listed {
                 let (remove, new) = split_listed(entries, listed);

@@ -236,10 +236,6 @@ impl Bucket {
             ..Default::default()
         }
     }
-    fn count(&self, kind: &str) -> usize {
-        let log = self.log.lock().unwrap();
-        log.iter().filter(|r| r.starts_with(kind)).count()
-    }
     fn answer(&self, method: &str, uri: &str) -> (u16, String) {
         let url = url::Url::parse(uri).unwrap();
         let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
@@ -303,7 +299,6 @@ impl HttpConnector for Serve {
 async fn planned(
     bucket: &Arc<Bucket>,
     selectors: &[&str],
-    listed: Option<&HashSet<String>>,
     adjust: impl FnOnce(&mut Args),
 ) -> (Result<Vec<(String, u64)>>, Vec<serde_json::Value>) {
     let endpoint = "https://storage.example";
@@ -343,7 +338,7 @@ async fn planned(
             }))
             .build(),
     );
-    let lookup = Lookup::new(&args, &client, Some(endpoint), listed).unwrap();
+    let lookup = Lookup::new(&args, &client, Some(endpoint)).unwrap();
     let entries = plan(&lookup, &progress, &mut summary).await;
     let records = std::fs::read_to_string(results).unwrap();
     (
@@ -379,7 +374,7 @@ async fn selectors_are_looked_up_side_by_side_within_the_request_limit() {
     ] {
         let bucket = bucket();
         let started = tokio::time::Instant::now();
-        let (entries, records) = planned(&bucket, &selectors, None, |args| {
+        let (entries, records) = planned(&bucket, &selectors, |args| {
             args.storage.remove.s3_all_versions = all_versions;
             if let Some(limit) = limit {
                 limit(args);
@@ -409,7 +404,7 @@ async fn the_first_selector_that_fails_gives_the_error_however_late() {
         ..Bucket::holding(["a", "b"].map(String::from))
     });
     let selectors = ["a", "missing", "late", "early", "--src-dir=tree", "b"];
-    let (result, records) = planned(&bucket, &selectors, None, |_| ()).await;
+    let (result, records) = planned(&bucket, &selectors, |_| ()).await;
     let error = format!("{:#}", result.unwrap_err());
     assert!(error.contains("403"), "{error}");
     let recorded: Vec<_> = records
@@ -417,35 +412,4 @@ async fn the_first_selector_that_fails_gives_the_error_however_late() {
         .map(|record| record["status"].as_str().unwrap())
         .collect();
     assert_eq!(recorded, ["resolved", "missing"]);
-}
-
-/// The copy of a move may take hours. What it leaves to look up again is what
-/// may hold something new.
-#[tokio::test(start_paused = true)]
-async fn a_move_looks_up_only_what_its_copy_could_add_to() {
-    let listed = ["named", "tree/", "tree/a"].map(String::from);
-    let bucket = Arc::new(Bucket::holding(listed.clone()));
-    let selectors = ["named", "absent", "--src-dir=tree"];
-    let (before, _) = planned(&bucket, &selectors, None, |_| ()).await;
-    let listed: HashSet<_> = listed.into();
-    let selected = before.unwrap().into_iter().map(|(key, _)| key);
-    assert_eq!(selected.collect::<HashSet<_>>(), listed);
-
-    let added = ["named/beneath", "absent", "tree/new"].map(String::from);
-    bucket.keys.lock().unwrap().extend(added);
-    bucket.log.lock().unwrap().clear();
-    let (after, _) = planned(&bucket, &selectors, Some(&listed), |_| ()).await;
-    assert_eq!(bucket.count("HEAD named"), 0);
-    assert_eq!(bucket.count("HEAD absent"), 1);
-    assert_eq!(bucket.count("GET tree/"), 1);
-    let entries = after.unwrap().into_iter().map(|(key, selector)| Entry {
-        key,
-        version: None,
-        marker: false,
-        selector,
-    });
-    let (remove, new) = split_listed(entries.collect(), &listed);
-    let remove: Vec<_> = remove.into_iter().map(|entry| entry.key).collect();
-    assert_eq!(remove, ["named", "tree/a"]);
-    assert_eq!(new, ["absent", "tree/new"]);
 }

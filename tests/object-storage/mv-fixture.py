@@ -31,8 +31,11 @@ OBJECTS = {}
 # Each object's x-amz-meta-* headers, as stored.
 META = {}
 UPLOADS = {}
-# A key whose first download adds another object: (key, data).
+# A key whose first download changes an object: (key, data), or None as data
+# to delete it.
 ON_GET = {}
+# The keys of every deletion.
+DELETED = []
 # How often each key's metadata was asked for.
 HEADS = collections.Counter()
 # Metadata requests being answered, and how many the service takes at once.
@@ -41,6 +44,10 @@ HEADS = collections.Counter()
 ACTIVE = {'now': 0, 'most': None, 'refused': 0}
 HAS_REFUSED = threading.Event()
 LOCK = threading.Lock()
+
+
+class Unreadable(bytes):
+    """An object that may be deleted, but not looked at."""
 
 
 def etag(data):
@@ -89,6 +96,9 @@ class Handler(fake_s3.Handler):
         if data is None:
             self.reply(404)
             return
+        if isinstance(data, Unreadable):
+            self.reply(403)
+            return
         self.reply(200, headers=headers, length=len(data))
 
     def do_GET(self):
@@ -100,8 +110,11 @@ class Handler(fake_s3.Handler):
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
             if key in ON_GET:
-                added, contents = ON_GET.pop(key)
-                OBJECTS[added] = contents
+                changed, contents = ON_GET.pop(key)
+                if contents is None:
+                    del OBJECTS[changed]
+                else:
+                    OBJECTS[changed] = contents
         if data is None:
             self.reply(404, b'<Error><Code>NoSuchKey</Code></Error>')
             return
@@ -202,6 +215,7 @@ class Handler(fake_s3.Handler):
             names = [element.text or '' for element in ET.fromstring(data).iter()
                      if element.tag.endswith('Key')]
             with LOCK:
+                DELETED.extend(names)
                 for name in names:
                     OBJECTS.pop(name, None)
                     META.pop(name, None)
@@ -289,16 +303,30 @@ def mv_case(s3):
     assert not Path(TEMP, 'grown', 'growing', 'added').exists()
     assert b'kept 1 entry added to the sources during the copy' in result.stderr, result.stderr
     assert b'growing/added' in result.stderr, result.stderr
-    # A named key is asked for once by the removal and once by the copy. What
-    # was created beneath it since was not selected, and stays.
+    # The removal looks a named key up again after the copy. What was created
+    # beneath it since was not selected, and stays. One that someone else has
+    # deleted is not deleted again.
     HEADS.clear()
+    DELETED.clear()
     names = [f'named/{i}' for i in range(40)]
     OBJECTS.update({name: name.encode() for name in names})
     ON_GET['named/0'] = ('named/0/beneath', b'beneath')
+    ON_GET['named/1'] = ('named/1', None)
     run(['mv', '--from', 's3://bucket', *s3, '--src-non-dirs', *names, '--into', 'named'])
     assert all(Path(TEMP, name).read_bytes() == name.encode() for name in names)
     assert [key for key in OBJECTS if key.startswith('named/')] == ['named/0/beneath'], OBJECTS.keys()
-    assert HEADS == {name: 2 for name in names}, HEADS
+    assert sorted(DELETED) == sorted(set(names) - {'named/1'}), DELETED
+    assert HEADS == {name: 3 for name in names}, HEADS
+    # A source that cannot be looked up any more ends the removal before it
+    # deletes anything.
+    DELETED.clear()
+    names = [f'replaced/{i}' for i in range(40)]
+    OBJECTS.update({name: name.encode() for name in names})
+    ON_GET['replaced/1'] = ('replaced/1', Unreadable(b'newer'))
+    run(['mv', '--from', 's3://bucket', *s3, '--src-non-dirs', *names, '--into', 'replaced'], success=False)
+    assert not DELETED, DELETED
+    assert OBJECTS['replaced/1'] == b'newer'
+    assert all(name in OBJECTS for name in names), OBJECTS.keys()
     # The removal's lookups slow down when the service refuses them. Only the
     # copy, which reports for itself, reads objects.
     names = [f'refused/{i}' for i in range(60)]
