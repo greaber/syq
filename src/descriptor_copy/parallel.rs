@@ -35,6 +35,9 @@ struct Job {
 /// there already before others log in. For less, a login takes longer than it
 /// saves, also on a path that loses packets.
 const ONE_LOGIN: u64 = 4 << 20;
+/// How long the producer may take before the others log in meanwhile. It may
+/// be about to write much.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 /// How many jobs can wait for a worker.
 const QUEUE: usize = 64;
 
@@ -156,9 +159,8 @@ fn prepare(
     let first = if args.transfer.connections_default
         && plan.source.is_some()
         && over_ssh
-        // Where the first worker has to log in, too, the others of a mapping's
-        // entry would do so one login later.
-        && (single || endpoint.first_worker_needs_no_login())
+        // The entries of a mapping together can need more than one login.
+        && single
         // With a set depth, a worker waits for replies.
         && args.transfer.tuning_options.is_none_or(|tuning| tuning.pipeline_depth.is_none())
         && length.is_none_or(|length| length <= ONE_LOGIN)
@@ -624,7 +626,6 @@ pub(crate) async fn execute(
     let alone = prepared.first < prepared.workers;
     // The queue may hold less, if the requests are small.
     let one_login = ONE_LOGIN.min((QUEUE / 2 * controls.settings.request_size) as u64);
-    let reads_ahead = alone && single;
     let behind = Arc::new(tokio::sync::Notify::new());
     let first_is_behind = behind.clone();
     let mut policy = tune::Policy::new(prepared.first, 1, prepared.worker_limit);
@@ -642,7 +643,7 @@ pub(crate) async fn execute(
         // queued entries must not starve the entries holding the connections.
         // A single stream has no others. How much of it there is decides how
         // many workers it needs, so find that out meanwhile.
-        if !reads_ahead {
+        if !alone {
             ready.notified().await;
         }
         let size = if let Some(mut input) = input {
@@ -771,15 +772,16 @@ pub(crate) async fn execute(
     let mut transfer = Box::pin(transfer);
     let result = async {
         let mut others_start = !alone;
+        let mut one_is_enough = std::pin::pin!(tokio::time::timeout(PATIENCE, behind.notified()));
         let size = loop {
             tokio::select! {
                 biased;
-                _ = behind.notified(), if !others_start => {
+                _ = &mut one_is_enough, if !others_start => {
                     others_start = true;
                     say_workers(args, prepared.workers);
                     policy = tune::Policy::new(prepared.workers, 1, prepared.worker_limit);
                     gate.set_active(policy.n);
-                    trace.transition(&policy, "one_worker_is_behind");
+                    trace.transition(&policy, "one_worker_is_not_enough");
                     last = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     for id in gate.begin_warming(policy.n) { spawn(&mut tasks, id); }
                 }

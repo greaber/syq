@@ -167,10 +167,10 @@ fn a_short_stream_needs_no_login_of_its_own() {
     assert!(log[1..].iter().all(|line| line == "session"), "{log:?}");
 }
 
-/// However long it is.
 #[test]
 fn a_stream_that_one_worker_keeps_up_with_needs_no_other() {
     let t = Tmp::new();
+    let start = Instant::now();
     write(&t.path("go"), b"");
     fs::create_dir(t.path("into")).unwrap();
     let data = prng(6 << 20, 5);
@@ -184,7 +184,25 @@ fn a_stream_that_one_worker_keeps_up_with_needs_no_other() {
         }
     });
     assert_eq!(read(&t.path("into/target")), data);
-    assert_eq!(log, ["login", "session"]);
+    // After a second, others start in any case.
+    assert!(
+        log == ["login", "session"] || start.elapsed() > Duration::from_secs(1),
+        "{log:?}"
+    );
+}
+
+/// In case the producer is about to write much.
+#[test]
+fn others_log_in_while_the_producer_takes_its_time() {
+    let t = Tmp::new();
+    let go = go_at(&t, 9);
+    let mut log = upload(&t, &[], "target", move |mut pipe| {
+        pipe.write_all(b"data").unwrap();
+        go();
+    });
+    assert_eq!(read(&t.path("target")), b"data");
+    log.sort();
+    assert_eq!(log, all_workers());
 }
 
 #[test]
@@ -261,18 +279,17 @@ fn a_set_number_of_workers_or_requests_starts_all_at_once() {
 #[test]
 fn no_ssh_inherits_the_input() {
     let t = Tmp::new();
-    write(&t.path("go"), b"");
     let target = t.s("target");
-    for size in [5, 12 << 20] {
+    for (size, lines) in [(5, 2), (12 << 20, 3)] {
         let data = prng(size, 8);
-        write(&t.path("source"), &data);
+        let go = go_at(&t, lines);
         let place = ["--src-fd", "7", "--to", "server", "--as", &target];
-        let output = command(&t, &place)
-            .env("SEVEN", "yes")
-            .stdin(fs::File::open(t.path("source")).unwrap())
-            .start()
-            .and_then(|child| child.wait_with_output())
-            .unwrap();
+        let mut child = command(&t, &place).env("SEVEN", "yes").start().unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&data).unwrap();
+        drop(pipe);
+        go();
+        let output = child.wait_with_output().unwrap();
         assert_output_ok(&output);
         assert_eq!(read(&t.path("target")), data);
         let log = logged(&t);
