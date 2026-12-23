@@ -3749,7 +3749,21 @@ impl RemoteSpec {
         // Initial control failures should surface after one SSH invocation.
         // Backoff serves concurrent worker admission (sshd MaxStartups), not
         // repeated authentication or deterministic local configuration errors.
-        let attempts = if limited { 6 } else { 1 };
+        // On an approved login there is no other one to turn to, and the server
+        // may allow it one session: that of the command before can still be
+        // ending, as no command waits for that.
+        let approved = (self.ssh_multiplexer.as_ref()).filter(|mux| mux.existing_only);
+        let attempts = match (limited, approved) {
+            (true, _) => 6,
+            (false, Some(_)) => 5,
+            (false, None) => 1,
+        };
+        let refused = |error: &anyhow::Error| {
+            let live = |mux: &std::sync::Arc<SshMultiplexer>| {
+                crate::persistence::socket_is_ready(&mux.path).unwrap_or(false)
+            };
+            is_ssh_connect_error(error) && approved.is_some_and(live)
+        };
         for attempt in 0..attempts {
             let _slot = limited.then(|| connect_slot(setups)).transpose()?;
             let ssh_connection = self.ssh_connection(limited, first_worker);
@@ -3792,6 +3806,7 @@ impl RemoteSpec {
                 Err(e) if attempt + 1 == attempts || is_non_retryable_connect_error(&e) => {
                     return Err(e);
                 }
+                Err(e) if !limited && !refused(&e) => return Err(e),
                 Err(e) => {
                     let limit = if limited {
                         Some(tighten_connect_limit())
