@@ -765,11 +765,17 @@ impl Policy {
     fn is_hopeless(&self, score: &first_files::Delivered) -> bool {
         match self.state {
             State::Explore { base, .. } => score.rate < first_files::LOSS * base,
-            State::Initial => (self.remembered.as_ref())
-                .filter(|known| self.active > known.usual)
-                .is_some_and(|known| known.is_outdated(self.active, &score.speed())),
+            State::Initial => self.doubts(score),
             State::Hold => false,
         }
+    }
+
+    /// Whether first files are far too low for a remembered count.
+    fn doubts(&self, score: &first_files::Delivered) -> bool {
+        matches!(self.state, State::Initial)
+            && (self.remembered.as_ref()).is_some_and(|known| {
+                self.active > known.usual && known.is_outdated(self.active, &score.speed())
+            })
     }
 
     /// The score to go on with, unless the first ones at a remembered count are
@@ -2449,7 +2455,7 @@ pub fn run_with_interval<S: WorkSource>(
                     })
                     .flatten();
                 if let Some(score) = score {
-                    trace.first_files(active, &score, matches!(policy.state, State::Initial));
+                    trace.first_files(active, &score, !policy.doubts(&score));
                     if let Some(rate) =
                         trace.check_remembered(&mut policy, score.rate, score.speed())
                     {

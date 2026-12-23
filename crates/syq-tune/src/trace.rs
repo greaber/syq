@@ -63,20 +63,20 @@ impl Trace {
         }
     }
 
-    /// A score from the first files of a count, as one observation. The first
-    /// one of a search is what its trials are compared with.
+    /// A score from the first files of a count, as one observation. One that is
+    /// far too low says that storage changed, but not how fast the count is.
     pub(super) fn first_files(
         &mut self,
         active: usize,
         score: &first_files::Delivered,
-        first: bool,
+        usable: bool,
     ) {
         self.observation += 1;
         self.event(
             "observation",
             json!({"observation":self.observation,"active":active,"seconds":score.seconds,
             "bytes":score.bytes,"files":score.files,"rate":score.rate,
-            "usable":true,"complete":true,"first":first,"disposition":"first_files"}),
+            "usable":usable,"complete":true,"disposition":"first_files"}),
         );
     }
 

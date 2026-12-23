@@ -425,6 +425,15 @@ fn a_first_copy_gives_up_a_count_from_better_times() {
     assert!(next.path[0].1 > 64, "{next:?}");
     let ratio = next.elapsed_us as f64 / alone.elapsed_us as f64;
     assert!(ratio < 1.3, "{ratio}: {:?}, {:?}", next.path, alone.path);
+    // The two scores that dropped the count are no evidence of its speed.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut scores = db
+        .prepare("SELECT usable, workers FROM measurements WHERE run=2 ORDER BY sequence LIMIT 3")
+        .unwrap();
+    let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
+    let start = next.path[0].1 as i64;
+    assert_eq!(scores, [(3, start), (3, start), (2, 32)]);
 }
 
 #[test]
@@ -574,41 +583,47 @@ fn a_first_copy_soon_gives_up_workers_when_storage_serves_far_less() {
 }
 
 #[test]
-fn storage_that_paused_does_not_teach_fewer_workers() {
-    let update = Spec {
-        new: false,
-        ..first_copy(20000)
+fn a_pause_or_a_change_during_a_copy_teaches_the_right_count() {
+    let long = |from: f64, seconds: f64| {
+        let at = |time: f64| (time * 1e6) as u64;
+        vec![(at(from), at(from + seconds))]
     };
-    // The search repeats after 2.7 seconds.
-    for (files, stalls) in [
-        (4000, vec![(200_000, 700_000)]),
-        (80000, vec![(2_700_000, 3_300_000)]),
-        (60000, vec![(3_000_000, 6_000_000)]),
+    let paused = |files, stalls| Spec {
+        stalls,
+        ..first_copy(files)
+    };
+    let changed = |files, at, slots| Spec {
+        contention_pct: 60,
+        change: Some((at, slots)),
+        ..first_copy(files)
+    };
+    for (first, workers) in [
+        // A pause during the trial with 256 workers, or with 128.
+        (paused(60000, long(0.45, 0.5)), 256),
+        (paused(60000, long(0.3, 2.)), 256),
+        // During the first repeated search, and between two.
+        (paused(80000, long(2.7, 0.6)), 256),
+        (paused(60000, long(3., 3.)), 256),
+        // Two pauses, of which the second drops the count.
+        (paused(60000, [long(3., 2.5), long(5.7, 1.)].concat()), 256),
+        // The copy ends soon after it.
+        (paused(11500, long(2.65, 2.)), 256),
+        // Storage serves fewer at once from then on.
+        (changed(60000, 5_000_000, 128), 128),
+        (changed(40000, 2_500_000, 32), 32),
+        (changed(20000, 2_500_000, 8), 8),
     ] {
         let tmp = crate::test_support::tempdir().unwrap();
         let path = tmp.path().join("history.sqlite");
-        let paused = Spec {
-            stalls,
-            ..first_copy(files)
+        let copy = run(&first, 1, 0, 256, Some(&path));
+        let update = Spec {
+            read_slots: first.change.map_or(0, |(_, slots)| slots),
+            contention_pct: first.contention_pct,
+            new: false,
+            ..first_copy(2000)
         };
-        let first = run(&paused, 1, 0, 256, Some(&path));
-        let next = run(&update, 1, 0, 256, Some(&path));
-        assert!(
-            next.learned.is_none_or(|workers| workers >= 32),
-            "{:?}: {:?}, {:?}",
-            paused.stalls,
-            first.path,
-            next.learned
-        );
-        if files > 4000 {
-            assert_eq!(
-                next.learned,
-                Some(256),
-                "{:?}: {:?}",
-                paused.stalls,
-                first.path
-            );
-        }
+        let learned = run(&update, 1, 0, 256, Some(&path)).learned;
+        assert_eq!(learned, Some(workers), "{first:?}: {:?}", copy.path);
     }
 }
 
@@ -618,14 +633,14 @@ fn first_files_teach_the_next_copy() {
     let path = tmp.path().join("history.sqlite");
     let first = run(&first_copy(4000), 1, 0, 256, Some(&path));
     assert!(first.elapsed_us < 2_500_000, "{first:?}");
-    // One search, and which score opened it.
+    // Its history has the scores of the search.
     let db = rusqlite::Connection::open(&path).unwrap();
     let mut scores = db
         .prepare("SELECT usable, workers FROM measurements WHERE usable>1 ORDER BY sequence")
         .unwrap();
     let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
     let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
-    assert_eq!(scores, [(3, 32), (2, 64), (2, 128), (2, 256)]);
+    assert_eq!(scores, [(2, 32), (2, 64), (2, 128), (2, 256)]);
     let update = Spec {
         new: false,
         ..first_copy(4000)
