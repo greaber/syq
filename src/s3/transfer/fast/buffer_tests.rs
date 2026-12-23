@@ -1265,3 +1265,22 @@ async fn a_refusal_lowers_the_copy_request_limit_as_it_arrives() {
     refuse_one(&fixed).await;
     assert_eq!(fixed.tuning.request_limit(), 6);
 }
+
+/// Connections that deletions leave open must not make a count fail that
+/// was fine before them.
+#[test]
+fn a_fixed_count_of_small_uploads_is_settled_before_pruning() {
+    let sizes = || [10, 20].into_iter();
+    let planned = |options: &[&str], largest| {
+        let argv = ["cp", "source", "--to", "s3://bucket", "--into", "backup"];
+        let argv = [&argv[..], &["--prune-before"], options].concat();
+        let engine = super::super::tests::engine(&argv);
+        let workers = engine.workers_before_pruning(largest, sizes(), 32).unwrap();
+        workers.map(|workers| workers.objects)
+    };
+    let fixed = ["--performance-tuning", "s3-objects=3"];
+    assert_eq!(planned(&fixed, 20), Some(3));
+    // Preparation left only the small files of a larger batch.
+    assert_eq!(planned(&fixed, SMALL_UPLOAD + 1), Some(3));
+    assert_eq!(planned(&[], 20), None);
+}

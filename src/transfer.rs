@@ -826,6 +826,12 @@ impl Opts {
             && self.max_size.is_none()
     }
 
+    /// Whether a preview reports what it cannot look up. Previews never change
+    /// permissions, so a denied lookup is no missing file.
+    fn strict_preview(&self) -> bool {
+        self.dry_run && (self.restricted_receiver || self.rsync_creation)
+    }
+
     /// One file left after scanning an existing tree. Below two minimum
     /// shares, another login cannot steal work. The first two workers
     /// can normally share the control login, so give both a share of a
@@ -1333,6 +1339,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                     && !args.no_bootstrap,
                 restricted_grant,
                 ssh_multiplexer,
+                connections: Default::default(),
                 no_udp_option: (!args.no_udp)
                     .then(|| interface_option(args, "--no-udp", "--syq-no-udp")),
                 quiet: args.quiet,

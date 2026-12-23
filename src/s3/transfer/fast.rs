@@ -230,10 +230,18 @@ impl Engine {
         self.plan_batch(sizes, listed, 0)
     }
 
-    /// If either small batch needs the whole-batch allowance, plan its
-    /// workers before deleting and reserve room for the DELETE connections.
-    /// Check against the descriptors open now, including the ones held by
-    /// preparation. A count that already fails must not trigger deletions.
+    /// Plan the workers of a small batch with a fixed count before deleting. A
+    /// count that fails must not trigger deletions, nor may one fail afterwards
+    /// because their connections are still open. Check against the descriptors
+    /// open now, including the ones held by preparation.
+    ///
+    /// If either small batch needs the whole-batch allowance, also reserve room
+    /// for the DELETE connections. Otherwise there is room for them beside the
+    /// workers' three other descriptors each, as long as they take no more than
+    /// a quarter of the free ones. Deletions keep to that, or to the ten they may
+    /// always have, unless the user fixed the number of requests. Then reserve
+    /// room for those connections that are more than the workers can take over.
+    ///
     /// Other batches keep the usual check after pruning.
     pub(super) fn workers_before_pruning(
         &self,
@@ -257,12 +265,19 @@ impl Engine {
         } else {
             return Ok(None);
         };
-        if largest <= SMALL_UPLOAD && workers > tuning::small_object_capacity(largest)? {
-            return self
-                .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
-                .map(Some);
+        if largest > SMALL_UPLOAD {
+            return Ok(None);
         }
-        Ok(None)
+        let limit = crate::deletion::Concurrency::s3(&self.args);
+        let reserve = if workers > tuning::small_object_capacity(largest)? {
+            deletes
+        } else if limit.automatic {
+            0
+        } else {
+            deletes.min(limit.maximum).saturating_sub(workers)
+        };
+        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve)
+            .map(Some)
     }
 
     fn plan_batch(
