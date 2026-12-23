@@ -26,6 +26,8 @@ class Case:
         self.content, self.version, self.pace, self.ranges, self.down = CONTENT, '"one"', PACE, True, False
         # The query of the place that it redirects to, if it does.
         self.leads_to = None
+        # Ranges are announced, but refused.
+        self.refuses = False
         # All of it, and what was asked for in ranges.
         self.sent, self.ranged, self.requests = 0, 0, []
 
@@ -51,10 +53,12 @@ class Source(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         data, status = case.content, 200
-        headers = {'ETag': case.version, 'Last-Modified': OLD}
+        headers = {'Last-Modified': OLD, **({'ETag': case.version} if case.version else {})}
         if case.ranges:
             headers['Accept-Ranges'] = 'bytes'
-            if asked and self.headers['If-Range'] == case.version:
+            if asked and case.refuses:
+                data, status = b'', 403
+            elif asked and self.headers['If-Range'] == (case.version or OLD):
                 first, last = map(int, asked.removeprefix('bytes=').split('-'))
                 data, status = data[first:last + 1], 206
                 headers['Content-Range'] = f'bytes {first}-{last}/{len(case.content)}'
@@ -156,6 +160,8 @@ def interrupted(download):
     [partial] = download.partials()
     assert partial.stat().st_mode & 0o777 == 0o600 and len(download.records()) == 1
     before = kept(output)
+    # The room for the rest is free again.
+    assert partial.stat().st_blocks * 512 < before + 4 * MIB, (partial.stat(), before)
     _, output = download.finish()
     assert 'Resuming' in output, output
     only_the_rest(download, before)
@@ -237,8 +243,10 @@ def replaced(download):
     """Another file has the name now, which stays."""
     download.stop()
     [partial] = download.partials()
-    partial.unlink()
-    partial.write_bytes(CONTENT)
+    # Made while the first one is there, so that it has another inode number.
+    other = download.directory / 'other'
+    other.write_bytes(CONTENT)
+    other.replace(partial)
     download.case.pace = 64 * MIB
     process = download.start()
     assert process.wait(60) == 0, process.communicate()
@@ -250,6 +258,57 @@ def whole(download):
     download.stop()
     download.case.ranges = False
     download.finish()
+
+
+def dated(download):
+    """Only the date tells versions apart."""
+    download.case.version = None
+    before = kept(download.stop())
+    download.finish()
+    only_the_rest(download, before)
+
+
+def refused(download):
+    """What is missing cannot be had in parts, so all of it comes once more."""
+    download.stop()
+    download.case.refuses = True
+    _, output = download.finish()
+    assert 'Resuming' in output and download.case.requests.count(None) == 2, output
+
+
+def held(download, process, ready):
+    """Interrupt `process` where it waits, and then let it go on."""
+    wait(lambda: ready.exists() or process.poll() is not None, 'the process to get there')
+    assert process.poll() is None, process.communicate()
+    process.send_signal(signal.SIGINT)
+    ready.with_name('continue').touch()
+    output = process.communicate(timeout=60)[1]
+    assert process.returncode != 0 and 'cancelled' in output, output
+    return output
+
+
+def flushed(download):
+    """A signal comes when all is there, but not on the disk yet."""
+    ready = download.directory / 'ready'
+    download.case.pace = 8 * MIB
+    process = download.start(keep=50, SYQ_TEST_HTTP_FLUSHED_READY_FILE=str(ready),
+                             SYQ_TEST_HTTP_FLUSHED_CONTINUE_FILE=str(ready.with_name('continue')))
+    assert kept(held(download, process, ready)) > SIZE - MIB
+    download.finish()
+    assert download.case.ranged == 0, download.case.requests
+
+
+def resuming(download):
+    """A signal comes while what is there goes into the new partial file."""
+    before = kept(download.stop())
+    partials, records = download.partials(), download.records()
+    ready = download.directory / 'ready'
+    process = download.start(SYQ_TEST_DOWNLOAD_SEED_READY_FILE=str(ready),
+                             SYQ_TEST_DOWNLOAD_SEED_CONTINUE_FILE=str(ready.with_name('continue')))
+    assert kept(held(download, process, ready)) == before
+    assert (download.partials(), download.records()) == (partials, records)
+    download.finish()
+    only_the_rest(download, before)
 
 
 def full(download):
@@ -356,10 +415,10 @@ def together(download):
 
 def check(binary, directory, server):
     cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, removed, replaced, whole,
-             full, unreadable, broken, unrecorded, cleaned, protected, small, quick, together]
+             dated, refused, flushed, resuming, full, unreadable, broken, unrecorded, cleaned, protected, small, quick, together]
     if 'release' in binary.parts:
         # Only a debug build records sooner than after ten seconds, or fails on demand.
-        cases = [case for case in cases if case not in (killed, together, full, unreadable)]
+        cases = [case for case in cases if case not in (killed, together, flushed, resuming, full, unreadable)]
     with ThreadPoolExecutor(len(cases)) as pool:
         running = {case.__name__: pool.submit(case, Download(binary, directory, server, case.__name__)) for case in cases}
         failed = {name: run.exception() for name, run in running.items() if run.exception()}

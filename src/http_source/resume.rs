@@ -25,7 +25,10 @@ use std::{
     fs::File,
     ops::Range,
     os::unix::fs::{FileExt, MetadataExt},
-    sync::{Condvar, Mutex, PoisonError},
+    sync::{
+        mpsc::{channel, RecvTimeoutError, TryRecvError},
+        Mutex,
+    },
     time::Duration,
 };
 use url::Url;
@@ -37,7 +40,7 @@ const BLOCKS: u64 = 16384;
 /// How long a download goes on before there is a record of it, and until more
 /// is added. One that fails or is interrupted keeps what is finished all the
 /// same. If syq is killed, what is not recorded is downloaded again.
-fn worth_keeping() -> Duration {
+pub(super) fn worth_keeping() -> Duration {
     // Tests do not wait that long.
     #[cfg(debug_assertions)]
     if let Ok(after) = std::env::var("SYQ_TEST_HTTP_KEEP_AFTER_MS") {
@@ -143,6 +146,11 @@ impl Record {
         (metadata.dev(), metadata.ino()) == (self.dev, self.ino)
             && metadata.is_file()
             && metadata.nlink() == 1
+            && metadata.uid() == unsafe { libc::geteuid() }
+    }
+    fn bytes(&self) -> u64 {
+        let ranges = self.blocks.keys().map(|block| self.range(*block));
+        ranges.map(|range| range.end - range.start).sum()
     }
 }
 
@@ -246,14 +254,25 @@ impl Recovery {
     }
 
     /// Copy what `donor` has into the new `stage`, and return what that is.
-    pub fn seed(&mut self, stage: &File, donor: Donor) -> Result<Written> {
+    /// If `check` fails, all stays as it was.
+    pub fn seed(
+        &mut self,
+        stage: &File,
+        donor: Donor,
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<Written> {
         let mut written = Written::default();
         let Donor { file, record: old } = donor;
         let checks = (old.check(), old.check());
-        match seed_download_parts(&file, stage, (old.size, old.block), &old.blocks, checks) {
+        let sizes = (old.size, old.block);
+        match seed_download_parts(&file, stage, sizes, &old.blocks, checks, check) {
             Ok(blocks) => {
                 (self.record.block, self.record.key) = (old.block, old.key);
                 self.record.blocks = blocks.into_iter().collect();
+            }
+            Err(error) if check().is_err() => {
+                self.earlier = Some(old);
+                return Err(error);
             }
             // The earlier file and its record stay for a run that has the room.
             Err(error) if out_of_space(&error) => {
@@ -342,52 +361,62 @@ impl Recovery {
     }
 
     /// Record what is finished now and then while `download` runs, and at last
-    /// if it does not complete the file. Returns how much is kept then.
+    /// if it does not complete the file.
     pub fn during<T>(
         &mut self,
         stage: &File,
         written: &Mutex<Written>,
         download: impl FnOnce() -> T,
         complete: impl Fn(&T) -> bool,
-    ) -> (T, u64) {
-        let (done, changed) = (Mutex::new(false), Condvar::new());
+    ) -> T {
+        let recovery = &mut *self;
         let result = std::thread::scope(|scope| {
-            scope.spawn(|| loop {
-                let ended = changed
-                    .wait_timeout_while(lock(&done), worth_keeping(), |done| !*done)
-                    .unwrap_or_else(PoisonError::into_inner);
-                if *ended.0 {
-                    return;
-                }
-                drop(ended);
-                let written = lock(written).clone();
-                if self.save(stage, &written, || *lock(&done)).is_err() {
-                    return;
+            // Dropped at the end, also by a panic.
+            let (_running, ended) = channel::<()>();
+            scope.spawn(move || {
+                while ended.recv_timeout(worth_keeping()) == Err(RecvTimeoutError::Timeout) {
+                    let written = lock(written).clone();
+                    let stop = || ended.try_recv() == Err(TryRecvError::Disconnected);
+                    if recovery.save(stage, &written, stop).is_err() {
+                        return;
+                    }
                 }
             });
-            let result = download();
-            *lock(&done) = true;
-            changed.notify_all();
-            result
+            download()
         });
-        if complete(&result) {
-            return (result, 0);
+        if !complete(&result) {
+            let written = lock(written).clone();
+            // What was recorded before an error is kept too.
+            let _ = self.save(stage, &written, || false);
         }
-        let written = lock(written).clone();
-        let saved = self.save(stage, &written, || false).is_ok();
-        (result, if saved { self.kept() } else { 0 })
+        result
     }
 
-    /// How much of the stage a later run can use.
+    /// How much a later run can use, of the stage or of what an earlier run left.
     pub fn kept(&self) -> u64 {
-        if self.earlier.is_some() || !self.state.has_record() {
-            return 0;
+        match &self.earlier {
+            _ if !self.state.has_record() => 0,
+            Some(old) => old.bytes(),
+            None => self.record.bytes(),
         }
-        let blocks = self.record.blocks.keys();
-        blocks
-            .map(|block| self.record.range(*block))
-            .map(|range| range.end - range.start)
-            .sum()
+    }
+    /// Whether the record names the stage.
+    pub fn keeps_stage(&self) -> bool {
+        self.earlier.is_none() && self.kept() > 0
+    }
+    /// Give back the room that was reserved in the stage for the rest. Where
+    /// that cannot be done, it stays until the partial file is removed.
+    pub fn trim(&self, stage: &File) {
+        let mut kept = Written::default();
+        for block in self.record.blocks.keys() {
+            kept.add(self.record.range(*block));
+        }
+        for (start, end) in kept.missing(self.record.size) {
+            let mut writer = crate::sparse::HoleWrite::Punch.writer(stage);
+            if writer.gap(start, end - start).is_err() {
+                return;
+            }
+        }
     }
 
     /// The file is published, or its stage is gone.

@@ -333,6 +333,7 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                 return copy_whole(&agent, &url, response, length, stage, &cancelled);
             };
             let size = source.size();
+            let check = || check_cancelled(&cancelled);
             let (first, body) = response.into_parts();
             let mut body = Some(body);
             let mut before = resume::Written::default();
@@ -340,9 +341,10 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                 if let Some(donor) = recovery.donor(stage) {
                     // It would bring the whole file once more.
                     body = None;
-                    before = recovery.seed(stage, donor)?;
+                    let seeded = recovery.seed(stage, donor, &check);
                     kept = recovery.kept();
-                    place.keep.set(kept > 0);
+                    place.keep.set(recovery.keeps_stage());
+                    before = seeded?;
                 }
             }
             if before.bytes() > 0 && !args.quiet {
@@ -354,29 +356,56 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                 );
             }
             crate::fsops::preallocate_download(stage, size)?;
-            let check = || check_cancelled(&cancelled);
+            let (began, resumed) = (Instant::now(), before.bytes() > 0);
             let written = Arc::new(Mutex::new(before));
-            let fetch = || parts::download(source, body, stage, &written, check);
+            // Writing it all to the disk can take long. A signal during that ends
+            // the download too, and then what took long to get here is kept.
+            let flush = |stage: &std::fs::File| {
+                if resumed || began.elapsed() >= resume::worth_keeping() {
+                    stage.sync_all()?;
+                    #[cfg(debug_assertions)]
+                    crate::fsops::test_race_barrier(
+                        "SYQ_TEST_HTTP_FLUSHED_READY_FILE",
+                        "SYQ_TEST_HTTP_FLUSHED_CONTINUE_FILE",
+                        "HTTP download flush",
+                    )?;
+                }
+                check()
+            };
+            let fetch = || {
+                let failed = parts::download(source, body, stage, &written, check)?;
+                if failed.is_none() {
+                    flush(stage)?;
+                }
+                Ok(failed)
+            };
             let result = match &mut recovery {
                 Some(recovery) => {
                     let complete = |result: &Result<_>| matches!(result, Ok(None));
-                    let (result, saved) = recovery.during(stage, &written, fetch, complete);
-                    kept = saved;
-                    place.keep.set(saved > 0);
+                    let result = recovery.during(stage, &written, fetch, complete);
+                    kept = recovery.kept();
+                    place.keep.set(recovery.keeps_stage());
+                    if result.is_err() {
+                        recovery.trim(stage);
+                    }
                     result
                 }
                 None => fetch(),
             };
             let Some(error) = result? else {
+                kept = 0;
                 return Ok(size);
             };
-            let whole = begin_anew(&agent, &plan.url, (&first.headers, size), stage, &cancelled);
-            check_cancelled(&cancelled)?;
+            let whole = begin_anew(&agent, &plan.url, (&first.headers, size), stage, &cancelled)
+                .and_then(|bytes| flush(stage).map(|()| bytes));
             if whole.as_ref().is_err_and(|error| error.is::<Changed>()) {
                 // Nothing can complete what is there any more.
                 kept = 0;
                 place.keep.set(false);
+            } else if let (Err(_), Some(recovery)) = (&whole, &recovery) {
+                recovery.trim(stage);
             }
+            check()?;
             let whole = whole.with_context(|| {
                 format!("HTTP download did not complete ({error:#}), nor did another attempt")
             })?;

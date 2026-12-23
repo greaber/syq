@@ -4592,7 +4592,9 @@ impl Engine {
             let downloaded = recorded_bytes(&parts, size, part_size);
             let output = file.try_clone()?;
             let copied = tokio::task::spawn_blocking(move || {
-                seed_download_parts(&donor, &output, (size, part_size), &parts, checks)
+                seed_download_parts(&donor, &output, (size, part_size), &parts, checks, &|| {
+                    Ok(())
+                })
             })
             .await
             .map_err(anyhow::Error::from)
@@ -5968,13 +5970,15 @@ const SEED_THREADS: usize = 4;
 /// record is not kept, so that a download overwrites it. The donor is cloned
 /// where the filesystem can, and its parts are otherwise copied in the
 /// kernel or through a bounded buffer. A few threads share the parts, as
-/// the parallel downloads that checked them in place used to.
+/// the parallel downloads that checked them in place used to. It ends early
+/// when `check` fails.
 pub(crate) fn seed_download_parts(
     donor: &File,
     output: &File,
     (size, part_size): (u64, u64),
     parts: &BTreeMap<u64, String>,
     (recorded, new): (PartCheck, PartCheck),
+    check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(u64, String)>> {
     #[cfg(debug_assertions)]
     if let Some(fault) = std::env::var_os("SYQ_TEST_FAIL_DOWNLOAD_SEED") {
@@ -5983,6 +5987,12 @@ pub(crate) fn seed_download_parts(
         }
         bail!("injected download seeding failure");
     }
+    #[cfg(debug_assertions)]
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_DOWNLOAD_SEED_READY_FILE",
+        "SYQ_TEST_DOWNLOAD_SEED_CONTINUE_FILE",
+        "download seeding",
+    )?;
     let cloned = crate::fsops::clone_donor(donor, output, size.min(donor.metadata()?.len()));
     let parts: Vec<(u64, &String)> = parts
         .iter()
@@ -6028,6 +6038,7 @@ pub(crate) fn seed_download_parts(
                     let buffer = &mut scratch[..length];
                     let mut kept = Vec::new();
                     while let Some(&(index, hash)) = parts.get(next.fetch_add(1, Relaxed)) {
+                        check()?;
                         if let Some(hash) = seed_part(buffer, index, hash)? {
                             kept.push((index, hash));
                         }
@@ -6616,7 +6627,7 @@ mod tests {
             let output = tempfile::tempfile().unwrap();
             output.set_len(data.len() as u64).unwrap();
             let sizes = (data.len() as u64, PART as u64);
-            seed_download_parts(&donor, &output, sizes, &parts, (old, new)).unwrap()
+            seed_download_parts(&donor, &output, sizes, &parts, (old, new), &|| Ok(())).unwrap()
         };
         assert_eq!(seed(old), [(0, keyed.clone()), (1, hash.clone())]);
         for key in [key, None] {
