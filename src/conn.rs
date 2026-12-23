@@ -2490,6 +2490,32 @@ pub(crate) struct PendingTcpSetup {
     congestion_control: Option<String>,
     remote_congestion_control: Option<String>,
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
+    /// Dropped with a setup that is not finished.
+    _lookup: Option<RouteLookup>,
+}
+
+/// The part of a route probe that a copy must not leave behind: it runs
+/// `ssh -G`, and its endpoint keeps the copy's private SSH directory. A copy
+/// that ends without the answer waits for the lookup, as the login that has
+/// read the same configuration did, but not for addresses that may never
+/// answer.
+struct RouteLookup {
+    abandoned: std::sync::Arc<AtomicBool>,
+    over: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for RouteLookup {
+    fn drop(&mut self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+        let _ = self.over.recv();
+    }
+}
+
+impl PendingTcpSetup {
+    /// Whether `finish_tcp_setup` would return without waiting for answers.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.probe.is_finished()
+    }
 }
 
 /// What the route probes found.
@@ -3667,11 +3693,31 @@ impl RemoteSpec {
         };
         validate_advertised_tcp_port(port, ports)?;
         let spec = self.clone();
+        let (looking, over) = std::sync::mpsc::channel::<()>();
+        let abandoned = std::sync::Arc::new(AtomicBool::new(false));
+        let lookup = RouteLookup {
+            abandoned: abandoned.clone(),
+            over,
+        };
         let probe = std::thread::Builder::new()
             .spawn(move || {
                 let start = std::time::Instant::now();
-                let result = spec.probe_tcp_addresses(advertised, port, wait);
-                spec.diagnostics.lock().unwrap().tcp_probe_time =
+                let diagnostics = spec.diagnostics.clone();
+                let candidates = spec.route_candidates(advertised);
+                // Only this thread can outlast the copy from here on.
+                drop((spec, looking));
+                if abandoned.load(Ordering::SeqCst) {
+                    bail!("the copy needs no data route");
+                }
+                #[cfg(debug_assertions)]
+                crate::fsops::test_race_barrier(
+                    "SYQ_TEST_ROUTE_PROBE_READY_FILE",
+                    "SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE",
+                    "route probe",
+                )?;
+                let result =
+                    candidates.and_then(|candidates| probe_candidates(candidates, port, wait));
+                diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
                 result
             })
@@ -3686,6 +3732,7 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            _lookup: Some(lookup),
         })
     }
 
@@ -3703,6 +3750,11 @@ impl RemoteSpec {
         port: u16,
         wait: std::time::Duration,
     ) -> Result<ProbedRoutes> {
+        probe_candidates(self.route_candidates(advertised)?, port, wait)
+    }
+
+    /// The addresses to probe, best first.
+    fn route_candidates(&self, advertised: Vec<(String, u32)>) -> Result<Vec<TcpCandidate>> {
         if advertised.len() > MAX_ADVERTISED_TCP_ADDRESSES {
             bail!(
                 "TCP listener advertised too many addresses (limit {MAX_ADVERTISED_TCP_ADDRESSES})"
@@ -3750,11 +3802,7 @@ impl RemoteSpec {
                 );
             }
         }
-        let unanswered = probe_reachable(&mut candidates, port, wait)?;
-        Ok(ProbedRoutes {
-            candidates,
-            unanswered_after: unanswered.then_some(wait),
-        })
+        Ok(candidates)
     }
 
     fn finish_tcp_setup_inner(&self, pending: PendingTcpSetup) -> Result<()> {
@@ -3767,6 +3815,7 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            _lookup,
         } = pending;
         let ProbedRoutes {
             candidates,
@@ -4133,6 +4182,19 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 }
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
+
+/// Whether each of these addresses answers on `port` within `wait`.
+fn probe_candidates(
+    mut candidates: Vec<TcpCandidate>,
+    port: u16,
+    wait: std::time::Duration,
+) -> Result<ProbedRoutes> {
+    let unanswered = probe_reachable(&mut candidates, port, wait)?;
+    Ok(ProbedRoutes {
+        candidates,
+        unanswered_after: unanswered.then_some(wait),
+    })
+}
 
 /// Whether this machine dials an address the remote host advertised for its
 /// data listener. Servers advertise IP literals; a name is not looked up on

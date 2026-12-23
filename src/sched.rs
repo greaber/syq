@@ -1731,6 +1731,15 @@ impl Sched {
         self.file_work_cv.notify_all();
     }
 
+    /// Whether the plan is too large for the control connection already, or
+    /// a worker has begun to connect for it.
+    pub fn outgrew_control(&self) -> bool {
+        matches!(
+            self.inner.lock().unwrap().early_connection,
+            EarlyConnection::Open
+        )
+    }
+
     /// The plan is complete. Whether it is small enough for the control
     /// connection, and no worker has begun to connect for it. The workers
     /// held back then wait for `scan_done`.

@@ -707,13 +707,18 @@ impl Planner<'_> {
         Some(idx)
     }
 
+    /// As for a single upload, directory modes must not depend on the control
+    /// connection a worker uses.
+    pub(super) fn can_lend_small_copy_control(&self) -> bool {
+        self.directory_restorations.is_empty() && !self.sched.outgrew_control()
+    }
+
     /// Called after planning a small copy with one remote side, whose files
     /// each fit in a batch: let worker zero copy them over the connection
     /// that planned them. False means that workers need their own, as when
     /// one has begun to connect.
     pub(super) fn lend_small_copy_control(&mut self, source: &mut PlannerControl) -> bool {
-        // As for a single upload, directory modes must not depend on it.
-        if !self.directory_restorations.is_empty() || !self.sched.plan_fits_control() {
+        if !self.can_lend_small_copy_control() || !self.sched.plan_fits_control() {
             return false;
         }
         let opts = self.opts;
