@@ -3075,13 +3075,11 @@ impl RemoteSpec {
         if let Some(peer) = &conn.peer {
             let mut diagnostics = self.diagnostics.lock().unwrap();
             let mut peer = peer.clone();
-            // Worker Hello has no admission ticket. Keep the control's ticket
-            // for subsequent workers and retries within this same live copy.
-            if peer.ssh_worker_ticket.is_none() {
-                peer.ssh_worker_ticket = diagnostics
-                    .peer
-                    .as_ref()
-                    .and_then(|p| p.ssh_worker_ticket.clone());
+            // Worker Hello has no admission ticket and no open-file limit. Keep
+            // the control's for what comes later within this same live copy.
+            if let Some(before) = diagnostics.peer.take() {
+                peer.ssh_worker_ticket = peer.ssh_worker_ticket.or(before.ssh_worker_ticket);
+                peer.descriptors = peer.descriptors.or(before.descriptors);
             }
             diagnostics.peer = Some(peer);
         }
@@ -5490,13 +5488,16 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
 pub(crate) struct SeparateLogins(RemoteSpec);
 
 impl SeparateLogins {
+    /// It may have to wait until others are through, and then not be `needed`.
     pub(crate) fn connect(
         &self,
         compress: bool,
         ticket: crate::descriptor_broker::DescriptorTicket,
         settings: crate::descriptor_copy::Settings,
+        needed: impl Fn() -> bool,
     ) -> Result<Box<dyn Conn>> {
         let _slot = connect_slot(None)?;
+        anyhow::ensure!(needed(), "the login is no longer needed");
         let role = ConnectionRole::StreamWorker { ticket, settings };
         let login = SshConnection::Separate;
         let mut conn = self.0.connect_once(compress, login, role, false, None)?;

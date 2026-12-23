@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 /// Stands in for OpenSSH: logs each login and each session on one. A session
 /// waits for the file `go`. As with `ControlPersist=no`, a login ends only
 /// after its sessions. The remote command runs here. It waits for nothing longer
-/// than half a minute, in case its test was killed. The files `refuses`, `hangs`
-/// and `fails-once` are for every login, or only for those after as many logged
-/// lines as they say.
+/// than half a minute, in case its test was killed. The files `refuses`, `hangs`,
+/// `fails-once` and `dies` are for every login, or only for those after as many
+/// logged lines as they say. The first login that finds `dies` works for a second.
 fn ssh(t: &Tmp) -> PathBuf {
     let ssh = t.path("bin/ssh");
     let script = r#"#!/bin/sh
 root=ROOT
+# How many files the other end can open.
+[ -z "$FAR_FILES" ] || ulimit -n $FAR_FILES
 later() {
     waited=$((${waited:-0} + 1))
     [ $waited -lt 1500 ] && sleep 0.02
@@ -69,6 +71,16 @@ else
     if [ "$refused" ]; then
         # The first worker is always long there.
         while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
+        exit 255
+    fi
+    if is_for_this dies; then
+        rm $root/dies
+        # In the background, it would have no input otherwise.
+        exec 3<&0
+        $3 <&3 &
+        sleep 1
+        kill -9 $!
+        echo died >> $root/log
         exit 255
     fi
     while is_for_this hangs && later; do :; done
@@ -150,6 +162,13 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Asks a tuning history for a number.
+#[cfg(debug_assertions)]
+fn history_of(path: &Path) -> impl Fn(&str) -> i64 {
+    let history = rusqlite::Connection::open(path).unwrap();
+    move |query| history.query_row(query, [], |row| row.get(0)).unwrap()
 }
 
 /// Waits until the copy has written so much to its partial file.
@@ -575,84 +594,81 @@ fn the_tuning_history_has_the_workers_there_are() {
 }
 
 /// If the tuner wants to see whether more workers are faster, they stay. A
-/// server may drop one of so many logins.
+/// server may drop one of so many logins, or one before.
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_can_get_more_workers_than_it_starts_with() {
-    let t = Tmp::new();
-    write(&t.path("go"), b"");
-    let (history, log) = (t.path("history.sqlite"), t.path("log"));
     let first = all_workers().len();
-    let after_one_more = format!("{}\n", first + 1);
-    write(&t.path("fails-once"), after_one_more.as_bytes());
-    let target = t.s("target");
-    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
-    let steady = ["--resource-limits", "bandwidth=30M"];
-    let mut child = command(&t, &[&steady[..], &place].concat())
-        .env("SYQ_TUNING_HISTORY", &history)
-        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
-        .start()
-        .unwrap();
-    let mut pipe = child.stdin.take().unwrap();
-    let start = Instant::now();
-    let mut enough = None;
-    while enough.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(1)) {
-        assert!(start.elapsed() < Duration::from_secs(20), "no more workers");
-        pipe.write_all(&[7; 1 << 20]).unwrap();
-        let logged = fs::read_to_string(&log).map_or(0, |log| log.lines().count());
-        // Eight more, one of which has failed before.
-        if logged > first + 8 {
-            enough.get_or_insert_with(Instant::now);
+    for good in [2, first + 1] {
+        let t = Tmp::new();
+        write(&t.path("go"), b"");
+        write(&t.path("fails-once"), format!("{good}\n").as_bytes());
+        let (history, log) = (t.path("history.sqlite"), t.path("log"));
+        let target = t.s("target");
+        let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+        let steady = ["--resource-limits", "bandwidth=30M"];
+        let mut child = command(&t, &[&steady[..], &place].concat())
+            .env("SYQ_TUNING_HISTORY", &history)
+            .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+            .start()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let start = Instant::now();
+        let mut enough = None;
+        while enough.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(1)) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no more workers");
+            pipe.write_all(&[7; 1 << 20]).unwrap();
+            let logged = fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+            // Eight more, and one that failed.
+            if logged > first + 8 {
+                enough.get_or_insert_with(Instant::now);
+            }
         }
+        drop(pipe);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert!(logged(&t).contains(&"failed".into()));
+        let one = history_of(&history);
+        let most = one("SELECT max(json_extract(data, '$.data.active')) FROM events");
+        assert!(most > 8, "{most}");
+        let given_up = "
+            SELECT count(*) FROM events
+            WHERE json_extract(data, '$.data.reason') = 'candidate_setup_failed'";
+        assert_eq!(one(given_up), 0);
     }
-    drop(pipe);
-    assert_output_ok(&child.wait_with_output().unwrap());
-    let most = "SELECT max(json_extract(data, '$.data.active')) FROM events";
-    let history = rusqlite::Connection::open(history).unwrap();
-    let most: i64 = history.query_row(most, [], |row| row.get(0)).unwrap();
-    assert!(most > 8, "{most}");
-    assert!(logged(&t).contains(&"failed".into()));
-    let given_up = "
-        SELECT count(*) FROM events
-        WHERE json_extract(data, '$.data.reason') = 'candidate_setup_failed'";
-    let given_up: i64 = history.query_row(given_up, [], |row| row.get(0)).unwrap();
-    assert_eq!(given_up, 0);
 }
 
-/// As other copies, it leaves some open files for everything else.
+/// As other copies, it leaves some open files for everything else at both ends.
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_gets_no_more_workers_than_there_is_room_for() {
-    let t = Tmp::new();
-    write(&t.path("go"), b"");
-    let history = t.path("history.sqlite");
-    let target = t.s("target");
-    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
-    let steady = ["--resource-limits", "bandwidth=30M"];
-    let mut child = command(&t, &[&steady[..], &place].concat())
-        .env("FILES", "400")
-        .env("SYQ_TUNING_HISTORY", &history)
-        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
-        .start()
-        .unwrap();
-    let mut pipe = child.stdin.take().unwrap();
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
-        pipe.write_all(&[7; 1 << 20]).unwrap();
+    for limit in ["FILES", "FAR_FILES"] {
+        let t = Tmp::new();
+        write(&t.path("go"), b"");
+        let history = t.path("history.sqlite");
+        let target = t.s("target");
+        let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+        let steady = ["--resource-limits", "bandwidth=30M"];
+        let mut child = command(&t, &[&steady[..], &place].concat())
+            .env(limit, "400")
+            .env("SYQ_TUNING_HISTORY", &history)
+            .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+            .start()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            pipe.write_all(&[7; 1 << 20]).unwrap();
+        }
+        drop(pipe);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        let told = String::from_utf8_lossy(&output.stderr);
+        let times = told.matches("open-file limits restrict").count();
+        assert_eq!(times, 1, "{limit}: {told}");
+        let most =
+            history_of(&history)("SELECT max(json_extract(data, '$.data.active')) FROM events");
+        assert!((8..16).contains(&most), "{limit}: {most}");
     }
-    drop(pipe);
-    let output = child.wait_with_output().unwrap();
-    assert_output_ok(&output);
-    let told = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        told.matches("open-file limits restrict").count(),
-        1,
-        "{told}"
-    );
-    let most = "SELECT max(json_extract(data, '$.data.active')) FROM events";
-    let history = rusqlite::Connection::open(history).unwrap();
-    let most: i64 = history.query_row(most, [], |row| row.get(0)).unwrap();
-    assert!((8..16).contains(&most), "{most}");
 }
 
 /// The server may allow no more. Then the tuner goes on with those there are. It
@@ -684,7 +700,7 @@ fn a_stream_does_without_the_workers_that_the_tuner_only_tries() {
             if logged() >= first + 2 {
                 fs::remove_file(t.path("refuses")).unwrap();
             }
-        } else if logged() >= first + 2 + 8 {
+        } else if logged() > first + 2 {
             enough.get_or_insert_with(Instant::now);
         }
     }
@@ -702,43 +718,120 @@ fn a_stream_does_without_the_workers_that_the_tuner_only_tries() {
     assert!(failed >= 2 && failed < trials.len(), "{trials:?}");
 }
 
-/// The end of a stream does not wait for a worker that the tuner tries.
+/// The end of a stream does not wait for a worker that the tuner tries, and none
+/// begins again meanwhile, even if the consumer takes its time.
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_ends_while_the_tuner_waits_for_a_login() {
     let t = Tmp::new();
     write(&t.path("go"), b"");
+    // Few enough requests to wait for the consumer.
     write(&t.path("source"), &vec![7; 60 << 20]);
     let (source, target, log) = (t.s("source"), t.s("target"), t.path("log"));
-    // Small requests arrive steadily.
     let steady = ["--resource-limits", "bandwidth=30M"];
+    let single = ["--performance-tuning", "request-size=1M,pipeline-depth=1"];
+    let upload = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let download = ["--from", "server", &source, "--as-fd", "1"];
+    let first = all_workers().len();
+    for (place, history) in [(&upload[..], "up"), (&download, "down")] {
+        write(&t.path("hangs"), format!("{first}\n").as_bytes());
+        let mut child = command(&t, &[&steady[..], &single, place].concat())
+            .env("SYQ_TUNING_HISTORY", t.path(history))
+            .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+            .start()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let start = Instant::now();
+        let mut piece = vec![7; 1 << 20];
+        let logged = || fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+        while logged() <= first {
+            assert!(start.elapsed() < Duration::from_secs(20), "no trial");
+            if place == upload {
+                pipe.write_all(&piece).unwrap();
+            } else {
+                output.read_exact(&mut piece).unwrap();
+            }
+        }
+        drop(pipe);
+        if place == download {
+            // By then, everything else waits for this.
+            std::thread::sleep(Duration::from_millis(2500));
+        }
+        let end = Instant::now();
+        std::io::copy(&mut output, &mut std::io::sink()).unwrap();
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert_eq!(logged(), first + 1);
+        // Half a minute, if it waited for the login.
+        assert!(end.elapsed() < Duration::from_secs(20));
+        assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
+        fs::remove_file(t.path("hangs")).unwrap();
+        let begun = "
+            SELECT max(times) FROM (
+                SELECT count(*) AS times FROM events
+                WHERE json_extract(data, '$.data.state') = 'ready'
+                GROUP BY json_extract(data, '$.data.worker')
+            )";
+        assert_eq!(history_of(&t.path(history))(begun), 1);
+    }
+}
+
+/// A worker that the tuner tries may lose its connection while it waits for the
+/// others. Nothing depends on it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_that_had_nothing_to_do_can_lose_its_connection() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    write(&t.path("source"), &vec![7; 60 << 20]);
+    let (source, target, log) = (t.s("source"), t.s("target"), t.path("log"));
+    let steady = ["--resource-limits", "bandwidth=15M"];
     let small = ["--performance-tuning", "request-size=256K"];
     let upload = ["--src-fd", "0", "--to", "server", "--as", &target];
     let download = ["--from", "server", &source, "--as-fd", "1"];
     let first = all_workers().len();
     for place in [&upload[..], &download] {
-        write(&t.path("hangs"), format!("{first}\n").as_bytes());
+        write(&t.path("dies"), format!("{first}\n").as_bytes());
+        write(&t.path("hangs"), format!("{}\n", first + 1).as_bytes());
         let mut child = command(&t, &[&steady[..], &small, place].concat())
             .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
             .start()
             .unwrap();
         let mut pipe = child.stdin.take().unwrap();
         let start = Instant::now();
-        let logged = || fs::read_to_string(&log).map_or(0, |log| log.lines().count());
-        while place == upload && logged() <= first {
+        let died = || fs::read_to_string(&log).is_ok_and(|log| log.contains("died"));
+        while place == upload && !died() {
             assert!(start.elapsed() < Duration::from_secs(20), "no trial");
             pipe.write_all(&[7; 1 << 20]).unwrap();
         }
         drop(pipe);
-        let end = Instant::now();
         let output = child.wait_with_output().unwrap();
+        assert!(died(), "{output:?}");
         assert_output_ok(&output);
-        assert_eq!(logged(), first + 1);
-        // Half a minute, if it waited for the login.
-        assert!(end.elapsed() < Duration::from_secs(20));
-        assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
+        if place == download {
+            assert_eq!(output.stdout.len(), 60 << 20);
+        }
         fs::remove_file(t.path("hangs")).unwrap();
     }
+}
+
+/// There is memory for fewer requests than there are workers, so none may keep
+/// any while it waits for the next one.
+#[test]
+fn a_stream_can_have_fewer_requests_than_workers() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    let size = 320 << 20;
+    let large = ["--performance-tuning", "request-size=32M"];
+    let log = upload(&t, &large, "target", move |mut pipe| {
+        std::io::copy(&mut std::io::repeat(7).take(size), &mut pipe).unwrap();
+    });
+    assert_eq!(fs::metadata(t.path("target")).unwrap().len(), size);
+    assert_eq!(log.len(), all_workers().len());
+    let (source, large) = (t.s("target"), large);
+    let download = ["--from", "server", &source, "--as-fd", "1"];
+    let (data, _) = copy(&t, &[&large[..], &download].concat(), drop);
+    assert_eq!(data.len() as u64, size);
 }
 
 /// More workers would not make the producer or the consumer any faster.

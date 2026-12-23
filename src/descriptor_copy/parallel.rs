@@ -3,20 +3,24 @@ use super::{
     controls::Controls,
     fd,
     session::{Connection, Entry, Session},
-    Operation, Plan, GRANULE,
+    Operation, Plan, BUFFER_BYTES, GRANULE,
 };
 use crate::{
     cli::Args,
     conn::{self, Conn, Endpoint},
     descriptor_broker::DescriptorTicket,
     proto::{Request, Response},
+    resources::Descriptors,
     tune,
 };
 use anyhow::{bail, Context, Result};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{
+            AtomicBool,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         Arc,
     },
     time::Instant,
@@ -40,6 +44,9 @@ const ONE_LOGIN: u64 = 4 << 20;
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 /// If so much waits, the stream is long enough to wait for all logins.
 const LONG: u64 = 32 << 20;
+/// The tuner tries no more workers after so many trials in a row in which one
+/// got no connection. A server may block an address after too many failed logins.
+const FAILED_TRIALS: usize = 3;
 /// How many jobs can wait for a worker, or for the consumer.
 const QUEUE: usize = 64;
 
@@ -207,16 +214,15 @@ fn prepare(
 }
 
 /// How many workers both ends have room for, by the estimates that other copies
-/// use. A stream asks only once it wants more than it starts with.
-#[derive(Clone, Copy)]
+/// use.
 struct Room {
     memory: usize,
     files: usize,
 }
 impl Room {
-    fn of(session: &Session, upload: bool) -> Self {
+    /// `local` is from before any worker started.
+    fn of(session: &Session, local: Option<Descriptors>, upload: bool) -> Self {
         let mut memory = crate::resources::Capacity::current();
-        let local = crate::resources::Descriptors::current();
         let mut files = local.map_or(usize::MAX, |files| files.source_workers(0));
         if let Endpoint::Remote(spec) = &session.endpoint {
             let ask = Request::ConfigureTransferHashing(session.args.hashing);
@@ -224,18 +230,19 @@ impl Room {
                 memory = memory.combine(there);
             }
             let there = spec.diagnostics().peer.and_then(|peer| peer.descriptors);
-            files = files.min(there.map_or(usize::MAX, |files| match upload {
-                true => files.receiver_workers(1),
-                false => files.source_workers(1),
-            }));
+            files = files.min(match there {
+                Some(there) if upload => there.receiver_workers(1),
+                // Over SSH, each worker that reads is a process of its own.
+                Some(there) if spec.data_transport() != conn::DataTransport::Ssh => {
+                    there.source_workers(1)
+                }
+                _ => usize::MAX,
+            });
         }
         Self {
             memory: memory.workers(),
             files,
         }
-    }
-    fn workers(self) -> usize {
-        self.memory.min(self.files)
     }
 }
 
@@ -270,6 +277,9 @@ struct Workers {
     gate: Arc<tune::Gate>,
     cancelled: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
+    /// There will be no more jobs than those that wait.
+    fed: Arc<AtomicBool>,
+    all_taken: Arc<AtomicBool>,
     ready: Arc<tokio::sync::Notify>,
     upload: bool,
     runtime: tokio::runtime::Handle,
@@ -337,9 +347,6 @@ impl Workers {
         }
         if self.session.endpoint.separate_logins().is_none() {
             return Ok(Joining::Connects);
-        }
-        if (self.logins.try_lock()).is_ok_and(|worked| *worked == Some(false)) {
-            return Ok(Joining::Refused);
         }
         let first = self.trial.lock().unwrap().clone();
         let turn = tokio::select! {
@@ -440,13 +447,15 @@ impl Workers {
             return Ok(Login::Failed);
         };
         let (compress, settings) = (self.args.compress, self.controls.settings);
-        let ticket = self.ticket.clone();
+        let (ticket, gate) = (self.ticket.clone(), self.gate.clone());
         let (made, login) = tokio::sync::oneshot::channel();
         // It holds nothing that has to be closed before syq ends.
         let thread = std::thread::Builder::new()
             .name(format!("stream-login-{id}"))
             .spawn(move || {
-                let _ = made.send(logins.connect(compress, ticket, settings));
+                let needed = || !made.is_closed() && gate.connection_needed(id);
+                let login = logins.connect(compress, ticket, settings, needed);
+                let _ = made.send(login);
             });
         if let Err(error) = thread {
             without_worker(id, &error.into());
@@ -472,26 +481,32 @@ impl Workers {
     fn none_left(&self) -> bool {
         // A worker that waits for a job holds the lock.
         let taken = || self.jobs.try_lock().is_ok_and(|jobs| jobs.is_empty());
-        self.cancelled.load(Relaxed) || (self.draining.load(Relaxed) && taken())
+        if self.fed.load(Acquire) && taken() {
+            self.all_taken.store(true, Relaxed);
+        }
+        self.cancelled.load(Relaxed) || self.all_taken.load(Relaxed)
     }
     /// Whether the tuner only wants to see if this worker makes the stream
     /// faster.
     fn is_trial(&self, id: usize) -> bool {
         id >= self.gate.active()
     }
-    /// Whether the tuner cannot use this worker any more. It is done once
-    /// everything has been read, even if some still has to be sent.
+    /// Whether the tuner cannot use this worker any more.
     fn trial_is_over(&self, id: usize) -> bool {
-        self.draining.load(Relaxed) || !self.gate.connection_needed(id)
+        self.none_left() || !self.gate.connection_needed(id)
     }
     /// Whether the stream goes only as fast as its producer or consumer, so that
     /// its speed says nothing about the number of workers.
     fn is_held_up(&self) -> bool {
+        let request = self.controls.settings.request_size;
         if self.upload {
-            // A worker that waits for a job holds the lock.
+            // A worker that waits for a job holds the lock. With many workers,
+            // it can also be that all the memory is under way.
             self.jobs.try_lock().is_err()
+                && self.session.budget.available_permits() >= request.div_ceil(GRANULE)
         } else {
-            self.results.max_capacity() - self.results.capacity() > QUEUE / 4
+            let waiting = self.results.max_capacity() - self.results.capacity();
+            waiting > (QUEUE / 4).min(BUFFER_BYTES / 4 / request)
         }
     }
     /// `joined` is the connection of a worker that joins others. False if the
@@ -536,12 +551,16 @@ impl Workers {
             };
             crate::output::diagnostic!("stream data worker {id} ready ({transport})");
         }
-        let result = if self.upload {
-            self.write(worker.connection(), id)
-        } else {
-            self.read(worker.connection(), id)
+        let Some(first) = self.next(id)? else {
+            // Nothing depends on this connection, even if it is broken.
+            let _ = worker.completed();
+            return Ok(true);
         };
-        result?;
+        if self.upload {
+            self.write(worker.connection(), id, first)?;
+        } else {
+            self.read(worker.connection(), id, first)?;
+        }
         worker.completed()?;
         Ok(true)
     }
@@ -568,7 +587,7 @@ impl Workers {
             }
         })
     }
-    fn write(&self, connection: &mut dyn Conn, id: usize) -> Result<()> {
+    fn write(&self, connection: &mut dyn Conn, id: usize, first: Job) -> Result<()> {
         let streaming = self
             .args
             .transfer
@@ -582,8 +601,14 @@ impl Workers {
         let mut sent = 0;
         let mut bytes = 0;
         let mut pending = 0;
+        let mut first = Some(first);
         let result = (|| {
-            while let Some(job) = self.next(id)? {
+            // Each job has to be gone before the wait for the next one, which may
+            // need its share of the memory.
+            while let Some(job) = match first.take() {
+                None => self.next(id)?,
+                first => first,
+            } {
                 self.session.pace(job.len as u64);
                 if streaming {
                     connection.check_streaming_writes()?;
@@ -626,7 +651,8 @@ impl Workers {
             result.and(finish)
         }
     }
-    fn read(&self, connection: &mut dyn Conn, id: usize) -> Result<()> {
+    fn read(&self, connection: &mut dyn Conn, id: usize, first: Job) -> Result<()> {
+        let mut first = Some(first);
         let mut pending = VecDeque::new();
         let mut bytes = 0u64;
         let window = if connection.supports_request_pipelining() {
@@ -637,7 +663,9 @@ impl Workers {
         let mut ended = false;
         loop {
             while !ended && pending.len() < window {
-                let job = if pending.is_empty() {
+                let job = if first.is_some() {
+                    first.take()
+                } else if pending.is_empty() {
                     self.next(id)?
                 } else if !self.gate.allowed(id) {
                     break;
@@ -835,6 +863,13 @@ pub(crate) async fn execute(
         .map(fd::Descriptor::metadata_file)
         .transpose()?
         .flatten();
+    // The entries of a mapping share their workers. One that took more than it
+    // starts with could leave none to another.
+    let (mut most, mut knows_most) = match single {
+        true => (prepared.worker_limit, false),
+        false => (prepared.workers, true),
+    };
+    let files = if single { Descriptors::current() } else { None };
     let budget = session.budget.clone();
     let (jobs_tx, jobs_rx) = mpsc::channel(QUEUE);
     let (results_tx, mut results_rx) = mpsc::channel(QUEUE);
@@ -874,6 +909,8 @@ pub(crate) async fn execute(
         gate: gate.clone(),
         cancelled: cancelled.clone(),
         draining: draining.clone(),
+        fed: Arc::default(),
+        all_taken: Arc::default(),
         ready: ready.clone(),
         upload: input.is_some(),
         runtime: tokio::runtime::Handle::current(),
@@ -951,14 +988,8 @@ pub(crate) async fn execute(
     let one_login = ONE_LOGIN.min((QUEUE / 2 * controls.settings.request_size) as u64);
     let behind = Arc::new(tokio::sync::Notify::new());
     let first_is_behind = behind.clone();
-    // The entries of a mapping share their workers. One that took more than it
-    // starts with could leave none to another.
-    let mut most = if single {
-        prepared.worker_limit
-    } else {
-        prepared.workers
-    };
-    let mut policy = tune::Policy::new(prepared.first, 1, most);
+    let tuner = |workers, most| tune::Policy::new(workers, 1, most).require_gain();
+    let mut policy = tuner(prepared.first, most);
     let sample = tune::sample_interval();
     let mut trace = tune::trace::Trace::new(
         controls.progress.tuning_history.get().cloned(),
@@ -988,6 +1019,7 @@ pub(crate) async fn execute(
             );
             let runtime = tokio::runtime::Handle::current();
             let long = workers.long.clone();
+            let fed = workers.fed.clone();
             let size = tokio::task::spawn_blocking(move || -> Result<u64> {
                 let mut off = 0u64;
                 let mut check = controls.expected.start();
@@ -1052,6 +1084,7 @@ pub(crate) async fn execute(
                         .checked_add(len as u64)
                         .context("stream length overflow")?;
                 }
+                fed.store(true, Release);
                 check.finish()
             })
             .await??;
@@ -1079,6 +1112,7 @@ pub(crate) async fn execute(
                         .map_err(|_| anyhow::anyhow!("stream workers stopped"))?;
                     off += len as u64;
                 }
+                workers.fed.store(true, Release);
                 drop(jobs_tx);
                 Ok::<_, anyhow::Error>(())
             };
@@ -1115,7 +1149,8 @@ pub(crate) async fn execute(
     let mut transfer = Box::pin(transfer);
     let result = async {
         let mut others_start = !alone;
-        let mut asked = false;
+        let mut room = None;
+        let mut failed_trials = 0;
         let mut one_is_enough = std::pin::pin!(tokio::time::timeout(PATIENCE, behind.notified()));
         let size = loop {
             tokio::select! {
@@ -1125,7 +1160,7 @@ pub(crate) async fn execute(
                 _ = &mut one_is_enough, if !others_start && !tasks.is_empty() => {
                     others_start = true;
                     say_workers(args, prepared.workers);
-                    policy = tune::Policy::new(prepared.workers, 1, most);
+                    policy = tuner(prepared.workers, most);
                     gate.set_active(policy.n);
                     trace.transition(&policy, "one_worker_is_not_enough");
                     last = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
@@ -1139,15 +1174,18 @@ pub(crate) async fn execute(
                         if gate.permanent_failure_through(policy.n) {
                             trace.cancel(&mut policy, "candidate_setup_failed", None, sample);
                             let active = gate.active();
-                            if policy.n != active {
-                                // It wanted to go back up after a trial with fewer.
-                                policy = tune::Policy::new(active, 1, most);
-                            }
+                            failed_trials += 1;
+                            if failed_trials == FAILED_TRIALS { most = active; }
+                            // It may have wanted to go back up after a trial with fewer.
+                            if policy.n != active || most == active { policy = tuner(active, most); }
                             gate.set_connect_target(active.max(2));
                             sampler.reset(); last = now; continue;
                         }
-                        // One that was still leaving when the trial began.
-                        for id in gate.begin_warming(policy.n) { spawn(&mut tasks, id); }
+                        // One that was still leaving when the trial began. Any
+                        // other has left since there is nothing more to do.
+                        for id in gate.begin_warming(policy.n) {
+                            if workers.is_trial(id) { spawn(&mut tasks, id); } else { gate.mark_absent(id); }
+                        }
                     }
                     if !gate.ready_through(policy.n) {
                         trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,"workers_connecting",None);
@@ -1157,10 +1195,35 @@ pub(crate) async fn execute(
                     if gate.active() != policy.n {
                         trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,"partial_before_activation",None);
                         gate.set_active(policy.n); policy.activated();
-                        trace.transition(&policy,"candidate_ready");
+                        trace.transition(&policy,"candidate_ready"); failed_trials = 0;
                         sampler.reset(); last = (Instant::now(), controls.progress.bytes_done.load(Relaxed)); continue;
                     }
                     if elapsed < sample.as_secs_f64() / 2.0 { continue; }
+                    if !knows_most {
+                        // The copy goes on meanwhile.
+                        let asked = room.get_or_insert_with(|| {
+                            let (session, upload) = (session.clone(), workers.upload);
+                            tokio::task::spawn_blocking(move || Room::of(&session, files, upload))
+                        });
+                        if asked.is_finished() {
+                            let room = asked.await?;
+                            knows_most = true;
+                            // It has as many as it starts with.
+                            let there_is = room.memory.min(room.files).max(prepared.workers);
+                            if there_is < most {
+                                most = there_is;
+                                policy = tuner(gate.active(), most);
+                                if room.files < room.memory {
+                                    let quiet = args.quiet;
+                                    gate.limit_descriptors(there_is, move || if !quiet {
+                                        crate::output::diagnostic!(
+                                            "syq: open-file limits restrict this copy to {there_is} workers; increasing the endpoint limits may improve performance"
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    }
                     if workers.is_held_up() {
                         trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,"work_limited",None);
                         sampler.reset(); last = now; continue;
@@ -1169,7 +1232,7 @@ pub(crate) async fn execute(
                     let score = sampler.push(rate);
                     trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,sampler.last_status,score);
                     last = now;
-                    if let Some(score) = score {
+                    if let Some(score) = score.filter(|_| knows_most) {
                         trace.observe(&mut policy,score,sampler.last_status);
                         let target = policy.n;
                         if target != gate.active() {
@@ -1177,23 +1240,6 @@ pub(crate) async fn execute(
                                 gate.set_active(target); gate.set_connect_target(target.max(2)); policy.activated();
                                 trace.transition(&policy,"decrease_activated");
                             } else {
-                                if !asked {
-                                    asked = true;
-                                    let (session, upload) = (session.clone(), workers.upload);
-                                    let room = tokio::task::spawn_blocking(move || Room::of(&session, upload)).await?;
-                                    // It may go back to where it started.
-                                    let there_is = room.workers().max(prepared.workers);
-                                    if target > there_is && room.files < room.memory && !args.quiet {
-                                        crate::output::diagnostic!(
-                                            "syq: open-file limits restrict this copy to {there_is} workers; increasing the endpoint limits may improve performance"
-                                        );
-                                    }
-                                    most = most.min(there_is);
-                                }
-                                if target > most {
-                                    policy = tune::Policy::new(gate.active(), 1, most);
-                                    sampler.reset(); continue;
-                                }
                                 // Also of workers that failed after their trial.
                                 gate.clear_failed_from(gate.active());
                                 *workers.trial.lock().unwrap() = Default::default();

@@ -976,8 +976,9 @@ impl Policy {
     }
 
     /// Deletion can burn CPU spinning on filesystem locks without increasing
-    /// throughput. Retain a changed count only when it measurably improves
-    /// throughput; transfer policies keep their treatment of uncertain increases.
+    /// throughput, and a stream of many minutes would collect connections.
+    /// Retain a changed count only when it measurably improves throughput;
+    /// other transfers keep their treatment of uncertain increases.
     pub fn require_gain(mut self) -> Self {
         self.require_gain = true;
         self
