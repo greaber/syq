@@ -224,12 +224,12 @@ fn copy_whole(
 }
 
 /// Begin the download at `url` anew with a single response, after parts of it
-/// could not be had. Fails unless that is of the same time and size, which the
-/// destination was prepared for.
+/// could not be had. Fails unless that is of the version and `size` that the
+/// `first` response had.
 fn begin_anew(
     agent: &ureq::Agent,
     url: &Url,
-    (time, size): (Option<i64>, u64),
+    (first, size): (&http::HeaderMap, u64),
     stage: &mut std::fs::File,
     cancelled: &AtomicBool,
 ) -> Result<u64> {
@@ -243,13 +243,24 @@ fn begin_anew(
     };
     complete(response.status())?;
     let headers = response.headers();
+    let same = [header::ETAG, header::LAST_MODIFIED]
+        .iter()
+        .all(|name| headers.get(name) == first.get(name));
+    let length = content_length(headers)?;
     ensure!(
-        last_modified(headers) == time && content_length(headers)?.is_none_or(|new| new == size),
+        same && length.is_none_or(|length| length == size),
         "HTTP source changed during the download; retry the copy"
     );
     stage.set_len(0)?;
     stage.rewind()?;
-    copy_whole(agent, &url, response, Some(size), stage, cancelled)
+    // Without a length of its own, being as long as before does not show that
+    // it is complete.
+    let bytes = copy_whole(agent, &url, response, length, stage, cancelled)?;
+    ensure!(
+        bytes == size,
+        "HTTP source changed during the download; retry the copy"
+    );
+    Ok(bytes)
 }
 
 pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
@@ -315,12 +326,12 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
             };
             let size = source.size();
             crate::fsops::preallocate_download(stage, size)?;
-            let body = response.into_body();
+            let (first, body) = response.into_parts();
             let check = || check_cancelled(&cancelled);
             let Some(error) = parts::download(source, body, stage, check)? else {
                 return Ok(size);
             };
-            let whole = begin_anew(&agent, &plan.url, (time, size), stage, &cancelled);
+            let whole = begin_anew(&agent, &plan.url, (&first.headers, size), stage, &cancelled);
             check_cancelled(&cancelled)?;
             whole.with_context(|| {
                 format!("HTTP download did not complete ({error:#}), nor did another attempt")

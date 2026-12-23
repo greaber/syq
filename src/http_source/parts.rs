@@ -140,9 +140,7 @@ impl Source {
             return Err(match status {
                 StatusCode::OK if other => Refusal::Changed,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-                    let seconds = headers.get(header::RETRY_AFTER);
-                    let seconds = seconds.and_then(|value| value.to_str().ok()?.parse().ok());
-                    Refusal::Busy(status, Duration::from_secs(seconds.unwrap_or(0)))
+                    Refusal::Busy(status, retry_after(headers).unwrap_or_default())
                 }
                 _ => Refusal::Status(status),
             });
@@ -226,6 +224,17 @@ fn version(headers: &HeaderMap) -> Option<(HeaderName, HeaderValue)> {
     // A file can change twice within the second that a time names.
     let settled = http_date(headers.get(header::DATE)?)?.checked_sub(http_date(modified)?)?;
     (settled >= 60).then(|| (header::LAST_MODIFIED, modified.clone()))
+}
+
+/// How long the server wants to be left alone, which it gives in seconds or as
+/// a time.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?;
+    let seconds = value.to_str().ok()?.trim().parse().ok().or_else(|| {
+        let left = http_date(value)?.checked_sub(http_date(headers.get(header::DATE)?)?)?;
+        u64::try_from(left).ok()
+    })?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// The start, end and full size in `bytes 0-9/100`.
@@ -322,6 +331,8 @@ struct Plan {
     fatal: Option<Error>,
     /// No connection is opened before this.
     resume: Option<Instant>,
+    /// The server does not want to be asked for anything before this.
+    quiet: Option<Instant>,
     /// How long a new connection takes to be answered.
     setup: Duration,
     /// The download has ended. Nothing may be written any more.
@@ -348,6 +359,7 @@ impl Plan {
             patient: None,
             fatal: None,
             resume: None,
+            quiet: None,
             setup,
             ended: false,
         }
@@ -574,9 +586,9 @@ impl Plan {
     /// request brought anything.
     fn failed(&mut self, error: Error, delivered: bool, now: Instant) {
         self.running -= 1;
-        let mut wait = Duration::ZERO;
         if let Some(Refusal::Busy(_, asked)) = error.downcast_ref() {
-            wait = (*asked).min(LONGEST);
+            let wait = (*asked).min(LONGEST);
+            self.quiet = self.quiet.max(Some(now + wait));
             self.patient.get_or_insert(now + PATIENCE + wait * 2);
         }
         if !delivered {
@@ -593,9 +605,9 @@ impl Plan {
         if self.running == 0 {
             self.failures += 1;
             if self.failures > 1 {
-                wait = wait.max(Duration::from_millis(250) * (1 << (self.failures - 2).min(4)));
+                let backoff = Duration::from_millis(250) * (1 << (self.failures - 2).min(4));
+                self.resume = Some(now + backoff);
             }
-            self.resume = Some(now + wait);
         }
         self.error = Some(error);
     }
@@ -612,12 +624,19 @@ impl Plan {
     /// Whether no attempt is left.
     fn given_up(&self, now: Instant) -> bool {
         let patient = self.patient.is_some_and(|until| now < until);
-        self.running == 0 && self.failures >= ATTEMPTS && !patient
+        self.running == 0 && self.failures >= ATTEMPTS && !patient && !self.quiet(now)
+    }
+
+    /// Whether the server wants to be left alone for now. Responses that have
+    /// begun go on.
+    fn quiet(&self, now: Instant) -> bool {
+        self.quiet.is_some_and(|until| now < until)
     }
 
     /// Whether a further connection would find something to do.
     fn wanted(&self, now: Instant) -> bool {
-        self.running < self.limit && self.resume.is_none_or(|resume| now >= resume)
+        let resumed = self.resume.is_none_or(|resume| now >= resume);
+        self.running < self.limit && resumed && !self.quiet(now)
     }
 }
 
@@ -827,8 +846,11 @@ impl Download {
                 plan.running -= 1;
                 return None;
             }
-            if let Some(taken) = plan.take(known, Instant::now()) {
-                return Some(taken);
+            let now = Instant::now();
+            if !plan.quiet(now) {
+                if let Some(taken) = plan.take(known, now) {
+                    return Some(taken);
+                }
             }
             plan = self
                 .work

@@ -351,8 +351,42 @@ fn a_busy_server_is_given_time() {
         assert!(plan.wanted(now + LONGEST));
     }
     // One that is not busy is given up after a few attempts.
-    plan.patient = None;
+    (plan.patient, plan.quiet) = (None, None);
     assert!(plan.given_up(now));
+}
+
+/// Not only the connection that it told so.
+#[test]
+fn a_server_that_wants_quiet_is_not_asked_by_others() {
+    let (mut plan, now) = plan(8 * MIB, 4);
+    let second = Duration::from_secs(1);
+    plan.running = 4;
+    let busy = |seconds| Refusal::Busy(StatusCode::TOO_MANY_REQUESTS, second * seconds);
+    plan.failed(busy(30).into(), false, now);
+    // A shorter time that another one is told does not count.
+    plan.failed(busy(1).into(), false, now);
+    assert!(plan.quiet(now + second * 29) && !plan.quiet(now + second * 30));
+    plan.running = 0;
+    assert!(!plan.wanted(now + second * 29) && plan.wanted(now + second * 30));
+    // It is not given up in the meantime either, so the whole file is not
+    // asked for.
+    (plan.failures, plan.patient) = (ATTEMPTS, None);
+    assert!(!plan.given_up(now + second * 29) && plan.given_up(now + second * 30));
+}
+
+#[test]
+fn a_time_to_wait_can_be_a_date() {
+    let wait = |pairs: &[(&'static str, &str)]| retry_after(&headers(pairs)).map(|w| w.as_secs());
+    let (now, later) = (
+        ("date", "Sun, 13 Sep 2020 12:26:40 GMT"),
+        ("retry-after", "Sun, 13 Sep 2020 12:27:10 GMT"),
+    );
+    assert_eq!(wait(&[("retry-after", "120")]), Some(120));
+    assert_eq!(wait(&[now, later]), Some(30));
+    let past = ("retry-after", "Sun, 13 Sep 2020 12:26:00 GMT");
+    for without in [&[][..], &[now, past], &[("retry-after", "soon")], &[later]] {
+        assert_eq!(wait(without), None, "{without:?}");
+    }
 }
 
 #[test]

@@ -34,6 +34,13 @@ class Source(BaseHTTPRequestHandler):
     def name(self):
         return self.path.split('/')[1].partition('?')[0]
 
+    def do_HEAD(self):
+        assert self.name() == 'regrown', self.path
+        self.send_response(200)
+        self.send_header('ETag', '"one"')
+        self.send_header('Content-Length', str(SIZE + 100))
+        self.end_headers()
+
     def do_GET(self):
         name = self.name()
         server, asked = self.server, self.headers['Range']
@@ -83,11 +90,21 @@ class Source(BaseHTTPRequestHandler):
         if name == 'unannounced':
             del headers['Accept-Ranges']
         if name == 'replaced' and number > 1:
-            headers = {**headers, 'ETag': '"two"', 'Last-Modified': 'Sun, 13 Sep 2020 12:26:50 GMT'}
-            return self.send(200, headers, CONTENT[::-1])
+            # Whoever put the new file there kept the time.
+            return self.send(200, {**headers, 'ETag': '"two"'}, CONTENT[::-1])
+        if name == 'regrown' and number > 1:
+            if asked:
+                return self.send(403)
+            # It breaks where the file ended before, which does not show.
+            self.close_connection = True
+            self.send_response(200)
+            for key, value in {**headers, 'Connection': 'close'}.items():
+                self.send_header(key, value)
+            self.end_headers()
+            return self.wfile.write(CONTENT)
         if asked is None or name == 'ignores':
             # The first response breaks. A later one does so only where ranges work.
-            breaks = name == 'broken' or (name in ('replaced', 'turned', 'dropped', 'busy') and number == 1)
+            breaks = name == 'broken' or (name in ('replaced', 'regrown', 'turned', 'dropped', 'busy') and number == 1)
             length = 5 * MIB if breaks and asked is None else None
             return self.send(200, headers, CONTENT, length)
         condition = self.headers['If-Range']
@@ -191,12 +208,14 @@ def check(binary, directory, server):
     names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong',
              'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled', 'weak', 'unversioned',
              'fresh', 'unannounced']
-    with ThreadPoolExecutor(len(names) + 2) as pool:
+    with ThreadPoolExecutor(len(names) + 3) as pool:
+        regrown = pool.submit(download, binary, directory, server, 'regrown', 'length differs')
         conflicting = pool.submit(download, binary, directory, server, 'conflicting', 'length differs')
         replaced = pool.submit(download, binary, directory, server, 'replaced', 'changed during the download')
         results = dict(zip(names, pool.map(lambda name: download(binary, directory, server, name), names)))
         replaced.result()
         conflicting.result()
+        regrown.result()
     for name in ('plain', 'dated'):
         whole, ranged, _ = results[name]
         assert len(whole) == 1 and len(ranged) >= 2, (name, whole, ranged)
