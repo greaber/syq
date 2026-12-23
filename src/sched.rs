@@ -917,16 +917,24 @@ impl FileOrder {
 }
 
 /// The place of a directory in the queue: workers take files from the one
-/// with the greatest. Without a `Spread` its largest file alone decides.
-/// With one, files too large for a batch go first. The others go by how few
-/// workers their directory has, and then by how many files it has left, as
-/// the one with the most takes longest.
+/// with the greatest rank, and among equals from the one with the largest
+/// file.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Place {
-    large: u64,
-    workers: Reverse<usize>,
-    left: usize,
+    rank: u64,
     head: (u64, Reverse<FileOrder>),
+}
+
+impl Place {
+    /// Files too large for a batch go before all others.
+    const LARGE: u64 = u64::MAX;
+
+    /// Small files go by how few workers their directory has, and then by how
+    /// many files it has left, as the one with the most takes longest.
+    fn small(workers: usize, left: usize) -> u64 {
+        let fewest = (1 << 31) - workers as u64;
+        fewest << 32 | (left as u64).min(u64::from(u32::MAX))
+    }
 }
 
 /// How workers share the directories of a destination where every change
@@ -1023,21 +1031,16 @@ impl FileQueue {
 
     fn place(&self, group: usize) -> Option<Place> {
         let files = &self.groups[group];
-        let mut place = Place {
-            large: 0,
-            workers: Reverse(0),
-            left: 0,
-            head: *files.peek()?,
-        };
-        if let Some(spread) = &self.spread {
-            if place.head.0 > spread.batched {
-                place.large = place.head.0;
+        let head = *files.peek()?;
+        // Without a `Spread` all are equal.
+        let rank = self.spread.as_ref().map_or(0, |spread| {
+            if head.0 > spread.batched {
+                Place::LARGE
             } else {
-                place.workers = Reverse(spread.workers_in(group));
-                place.left = files.len();
+                Place::small(spread.workers_in(group), files.len())
             }
-        }
-        Some(place)
+        });
+        Some(Place { rank, head })
     }
 
     /// Change what decides the place of one directory in the queue.
@@ -1114,7 +1117,7 @@ impl FileQueue {
     /// is full.
     fn next_group(&self) -> Option<usize> {
         let &(place, group) = self.places.last()?;
-        (place.large > 0 || !self.is_full(group)).then_some(group)
+        (place.rank == Place::LARGE || !self.is_full(group)).then_some(group)
     }
 
     fn pop(&mut self) -> Option<(u64, Reverse<FileOrder>)> {
