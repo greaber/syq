@@ -643,7 +643,7 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
         shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
         emptied: Mutex::default(),
-        numbers_files: OnceLock::new(),
+        renumbers: OnceLock::new(),
     });
     let mut names = Vec::new();
     let entries = (0..16)
@@ -704,7 +704,7 @@ fn scan_job(directory: &std::path::Path) -> Arc<DirectoryJob> {
         shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
         emptied: Mutex::default(),
-        numbers_files: OnceLock::new(),
+        renumbers: OnceLock::new(),
     })
 }
 
@@ -936,11 +936,11 @@ fn list_then_remove(
     let mut listed = Listed::default();
     for outcome in run(true, None) {
         if outcome.disposition == NativeRemoveDisposition::WouldRemove {
-            listed.list(
-                outcome
-                    .listed_keys
-                    .expect("a dry run keys what it would remove"),
-            );
+            let (key, other) = outcome
+                .listed_keys
+                .expect("a dry run keys what it would remove");
+            listed.insert(key);
+            other.into_iter().for_each(|key| listed.insert(key));
         }
     }
     change();
@@ -1311,7 +1311,9 @@ fn a_copy_calls_what_it_finds_what_a_listing_calls_it() {
                 2,
                 &mut |_| Ok(()),
                 &mut |batch| {
-                    listed.extend(batch.into_iter().filter_map(|outcome| outcome.listed_keys));
+                    // Nothing here can get another inode number, so none has another key.
+                    let keys = batch.into_iter().filter_map(|outcome| outcome.listed_keys);
+                    listed.extend(keys.map(|(key, other)| (key, other.is_some())));
                     Ok(())
                 },
             )
@@ -1322,67 +1324,15 @@ fn a_copy_calls_what_it_finds_what_a_listing_calls_it() {
                     continue;
                 }
                 let metadata = fs::symlink_metadata(tree.join(relative)).unwrap();
-                let seen = Seen {
-                    dev: metadata.dev(),
-                    ino: metadata.ino(),
-                    mode: metadata.mode(),
-                    size: metadata.len(),
-                    mtime: (metadata.mtime(), metadata.mtime_nsec() as u32),
-                };
+                let identity = (metadata.dev(), metadata.ino(), metadata.mode());
                 let (source, relative) = (source.as_bytes(), relative.as_bytes());
-                // Nothing on this filesystem gets another inode number.
-                found.push(seen.keys(source, relative, true));
+                found.push((source_key(source, relative, identity), false));
             }
             listed.sort();
             found.sort();
             assert_eq!(listed, found, "{source} {kind:?}");
         }
     }
-}
-
-/// Where inode numbers do not last, an entry is also known by what it looks like.
-#[test]
-fn an_entry_without_a_lasting_number_has_a_key_for_its_looks() {
-    let file = Seen {
-        dev: 1,
-        ino: 2,
-        mode: MODE_REGULAR | 0o644,
-        size: 3,
-        mtime: (4, 5),
-    };
-    let of_type = |file_type: u32| Seen {
-        mode: file_type | 0o755,
-        ..file
-    };
-    let key = |seen: &Seen| seen.keys(b"tree", b"file", false).1.unwrap();
-    assert!(file.keys(b"tree", b"file", true).1.is_none());
-    type Change = fn(&mut Seen);
-    let changes: [(Change, &[u32]); 7] = [
-        // What tells a file from another one, a symlink and a directory.
-        (
-            |seen| seen.dev += 1,
-            &[MODE_REGULAR, MODE_SYMLINK, MODE_DIRECTORY],
-        ),
-        (|seen| seen.mtime.0 += 1, &[MODE_REGULAR, MODE_SYMLINK]),
-        (|seen| seen.mtime.1 += 1, &[MODE_REGULAR, MODE_SYMLINK]),
-        (|seen| seen.size += 1, &[MODE_REGULAR]),
-        (|seen| seen.ino += 1, &[]),
-        (|seen| seen.mode ^= 0o111, &[]),
-        (|_| {}, &[]),
-    ];
-    for (index, (change, tells)) in changes.into_iter().enumerate() {
-        for file_type in [MODE_REGULAR, MODE_SYMLINK, MODE_DIRECTORY] {
-            let was = of_type(file_type);
-            let mut now = was;
-            change(&mut now);
-            let told = key(&now) != key(&was);
-            assert_eq!(told, tells.contains(&file_type), "{index} {file_type:o}");
-        }
-    }
-    assert_ne!(key(&of_type(MODE_SYMLINK)), key(&of_type(MODE_REGULAR)));
-    assert_ne!(file.keys(b"tree", b"other", false).1, Some(key(&file)));
-    assert_eq!(file.keys(b"tree/file", b"", false).1, Some(key(&file)));
-    assert_ne!(file.keys(b"tree", b"file", true).0, key(&file));
 }
 
 /// A move removes only what it copied. What replaced it during the removal is

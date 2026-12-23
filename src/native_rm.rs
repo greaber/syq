@@ -23,6 +23,7 @@ use crate::sys::{
     open_at, visit_directory_entries, MODE_DIRECTORY, MODE_REGULAR, MODE_SYMLINK, MODE_TYPE_MASK,
 };
 use anyhow::{bail, Context, Result};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
@@ -73,7 +74,7 @@ const REPORT_DELAY: Duration = Duration::from_millis(10);
 /// `syq mv`, before its copy, which also has to have copied them): any other
 /// entry was created or replaced since, or not copied, and is kept. So is
 /// every directory that then still holds something. Each entry has the keys
-/// that a dry run reported for it (`EntryKeys`), of which one is enough.
+/// that a dry run reported for it, of which one is enough.
 ///
 /// The value tells whether the copy of a move has copied the entry so far.
 #[derive(Debug, Default)]
@@ -81,95 +82,41 @@ pub(crate) struct Listed(HashMap<EntryKey, bool>);
 
 pub(crate) type EntryKey = [u8; 16];
 
-/// An entry's keys: `listed_key`, which goes by its inode number, and
-/// `lookalike_key` where it can get another number (`fs_caps::numbers_files`).
-pub(crate) type EntryKeys = (EntryKey, Option<EntryKey>);
-
-/// A source as a copy found it, to tell which of the listed entries it copied.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Seen {
-    pub dev: u64,
-    pub ino: u64,
-    pub mode: u32,
-    pub size: u64,
-    /// In seconds and nanoseconds.
-    pub mtime: (i64, u32),
+/// The `listed_key` of what a copy found at `relative` beneath the source it
+/// was given as `source`, to tell which of the listed entries it copied.
+pub(crate) fn source_key(
+    source: &[u8],
+    relative: &[u8],
+    (dev, ino, mode): (u64, u64, u32),
+) -> EntryKey {
+    let identity = Identity {
+        dev,
+        ino,
+        file_type: mode & MODE_TYPE_MASK,
+    };
+    listed_key(identity, &source_label(source, relative))
 }
 
-impl From<&crate::proto::Entry> for Seen {
-    fn from(entry: &crate::proto::Entry) -> Self {
-        Self {
-            dev: entry.dev,
-            ino: entry.ino,
-            mode: entry.mode,
-            size: entry.size,
-            mtime: (entry.mtime, entry.mtime_nsec),
-        }
-    }
+/// The `lookalike_key` of the same.
+pub(crate) fn source_lookalike_key(
+    source: &[u8],
+    relative: &[u8],
+    (dev, ino, mode): (u64, u64, u32),
+    looks: Looks,
+) -> Option<EntryKey> {
+    let identity = Identity {
+        dev,
+        ino,
+        file_type: mode & MODE_TYPE_MASK,
+    };
+    lookalike_key(identity, looks, &source_label(source, relative))
 }
 
-impl From<&RootMetadata> for Seen {
-    fn from(metadata: &RootMetadata) -> Self {
-        Self {
-            dev: metadata.dev,
-            ino: metadata.ino,
-            mode: metadata.mode,
-            size: metadata.len,
-            mtime: (metadata.mtime, metadata.mtime_nsec),
-        }
+fn source_label<'a>(source: &'a [u8], relative: &[u8]) -> Cow<'a, [u8]> {
+    if relative.is_empty() {
+        return source.into();
     }
-}
-
-impl From<crate::rooted::FollowedLink> for Seen {
-    fn from(link: crate::rooted::FollowedLink) -> Self {
-        Self {
-            dev: link.dev,
-            ino: link.ino,
-            mode: MODE_SYMLINK,
-            size: 0,
-            mtime: link.mtime,
-        }
-    }
-}
-
-impl Seen {
-    pub(crate) fn file(file: &impl crate::sched::ScannedFile) -> Self {
-        let (dev, ino, ..) = file.identity();
-        Self {
-            dev,
-            ino,
-            mode: MODE_REGULAR,
-            size: file.size(),
-            mtime: file.mtime(),
-        }
-    }
-
-    /// The keys of what was found at `relative` beneath the source that the copy
-    /// was given as `source`. If it is not known to be `numbered` for good, they
-    /// are both.
-    pub(crate) fn keys(&self, source: &[u8], relative: &[u8], numbered: bool) -> EntryKeys {
-        let identity = Identity {
-            dev: self.dev,
-            ino: self.ino,
-            file_type: self.mode & MODE_TYPE_MASK,
-        };
-        let looks = Looks {
-            size: self.size,
-            mtime: self.mtime,
-        };
-        let looks = (!numbered).then_some(looks);
-        if relative.is_empty() {
-            return entry_keys(identity, looks, source);
-        }
-        entry_keys(identity, looks, &join_label(source, relative))
-    }
-}
-
-/// What else tells an entry from another one with its name.
-#[derive(Clone, Copy, Debug, Default)]
-struct Looks {
-    size: u64,
-    mtime: (i64, u32),
+    join_label(source, relative).into()
 }
 
 /// The key of an object in a bucket, which has no other identity.
@@ -194,15 +141,20 @@ fn listed_key(identity: Identity, path: &[u8]) -> EntryKey {
     key
 }
 
-/// The same without the inode number, which a file on a memory card can lose when
-/// nobody has it open: a hash of its path, device and type, of the size and
-/// modification time of a file, and of the time of a symlink. That of a
-/// directory changes with what it holds.
-fn lookalike_key(identity: Identity, looks: Looks, path: &[u8]) -> EntryKey {
+/// What else tells a file from another one: its size, and its modification time in
+/// seconds and nanoseconds.
+pub(crate) type Looks = (u64, (i64, u32));
+
+/// The key of a file or directory that can get another inode number while nobody
+/// has it open, as on a memory card (`fs_caps::renumbers_files`). It goes by what a
+/// file looks like instead. A directory has only its name, since its time changes
+/// with what it holds. Nothing else has such a key: a memory card holds nothing
+/// else, and another symlink of the same age can lead anywhere.
+fn lookalike_key(identity: Identity, looks: Looks, path: &[u8]) -> Option<EntryKey> {
     let (size, (seconds, nanoseconds)) = match identity.file_type {
-        MODE_REGULAR => (looks.size, looks.mtime),
-        MODE_SYMLINK => (0, looks.mtime),
-        _ => Default::default(),
+        MODE_REGULAR => looks,
+        MODE_DIRECTORY => Looks::default(),
+        _ => return None,
     };
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"looks\0");
@@ -214,23 +166,12 @@ fn lookalike_key(identity: Identity, looks: Looks, path: &[u8]) -> EntryKey {
     hasher.update(path);
     let mut key = [0; 16];
     key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-    key
-}
-
-fn entry_keys(identity: Identity, looks: Option<Looks>, path: &[u8]) -> EntryKeys {
-    let other = looks.map(|looks| lookalike_key(identity, looks, path));
-    (listed_key(identity, path), other)
+    Some(key)
 }
 
 impl Listed {
     pub(crate) fn insert(&mut self, key: EntryKey) {
         self.0.insert(key, false);
-    }
-
-    /// Add an entry that a dry run reported.
-    pub(crate) fn list(&mut self, (key, other): EntryKeys) {
-        self.insert(key);
-        other.into_iter().for_each(|key| self.insert(key));
     }
 
     /// Take note that an entry was copied, if it was listed.
@@ -255,7 +196,7 @@ impl Listed {
 
     fn holds(&self, identity: Identity, looks: Looks, path: &[u8]) -> bool {
         self.contains(&listed_key(identity, path))
-            || self.contains(&lookalike_key(identity, looks, path))
+            || lookalike_key(identity, looks, path).is_some_and(|key| self.contains(&key))
     }
 }
 
@@ -618,10 +559,7 @@ fn identity_from_root(metadata: RootMetadata) -> Identity {
 }
 
 fn looks_from_root(metadata: RootMetadata) -> Looks {
-    Looks {
-        size: metadata.len,
-        mtime: (metadata.mtime, metadata.mtime_nsec),
-    }
+    (metadata.len, (metadata.mtime, metadata.mtime_nsec))
 }
 
 use crate::cli::validate_native_source_selector as validate_selector;
@@ -744,8 +682,8 @@ struct DirectoryJob {
     /// Something beneath it is kept, so it stays too.
     descendant_kept: AtomicBool,
     emptied: Mutex<Emptied>,
-    /// `fs_caps::numbers_files`, for a dry run.
-    numbers_files: OnceLock<bool>,
+    /// `fs_caps::renumbers_files`, for a dry run.
+    renumbers: OnceLock<bool>,
 }
 
 impl Drop for DirectoryJob {
@@ -778,11 +716,16 @@ impl DirectoryJob {
         listed.is_none_or(|listed| listed.holds(identity, looks, label))
     }
 
-    /// What a dry run tells of the looks of an entry: something only if it can
-    /// get another inode number.
-    fn telling(&self, looks: Looks) -> Option<Looks> {
-        let numbers_files = || syq_rooted::fs_caps::numbers_files(&self.directory);
-        (!self.numbers_files.get_or_init(numbers_files)).then_some(looks)
+    /// `would_remove` for something in this directory, or for the directory itself.
+    fn would_remove(
+        &self,
+        label: PathBytes,
+        identity: Identity,
+        looks: Looks,
+    ) -> NativeRemoveOutcome {
+        let renumbers = || syq_rooted::fs_caps::renumbers_files(&self.directory);
+        let looks = self.renumbers.get_or_init(renumbers).then_some(looks);
+        would_remove(self.selector, label, identity, looks)
     }
 }
 
@@ -1124,14 +1067,16 @@ fn removal_outcome(
 }
 
 /// A dry run's outcome for `identity` at `path`, with the keys that limit a
-/// later removal to that same entry.
+/// later removal to that same entry: also by its `looks`, if it can get another
+/// inode number.
 fn would_remove(
     selector: u64,
     path: PathBytes,
     identity: Identity,
     looks: Option<Looks>,
 ) -> NativeRemoveOutcome {
-    let listed_keys = Some(entry_keys(identity, looks, &path));
+    let other = looks.and_then(|looks| lookalike_key(identity, looks, &path));
+    let listed_keys = Some((listed_key(identity, &path), other));
     NativeRemoveOutcome {
         listed_keys,
         ..removal_outcome(
@@ -1297,7 +1242,7 @@ pub(crate) fn remove_listed(
             retries: AtomicUsize::new(0),
             descendant_failed: AtomicBool::new(false),
             emptied: Mutex::default(),
-            numbers_files: OnceLock::new(),
+            renumbers: OnceLock::new(),
         })),
     });
 
@@ -1338,8 +1283,8 @@ fn do_task(worker: &mut Worker, task: Task) {
         }) => {
             let kind = name.identity.kind();
             worker.report(if pool.dry_run {
-                let numbered = syq_rooted::fs_caps::numbers_files(name.parent.file());
-                let looks = (!numbered).then_some(name.looks);
+                let renumbers = syq_rooted::fs_caps::renumbers_files(name.parent.file());
+                let looks = renumbers.then_some(name.looks);
                 would_remove(selector, label, name.identity, looks)
             } else {
                 match unlink_pinned(&name, false) {
@@ -1439,8 +1384,7 @@ fn remove_entry(
 ) {
     let current = identity_from_root(metadata);
     if worker.pool.dry_run {
-        let looks = job.telling(looks_from_root(metadata));
-        return worker.report(would_remove(job.selector, label, current, looks));
+        return worker.report(job.would_remove(label, current, looks_from_root(metadata)));
     }
     let kind = current.kind();
     match unlink(&job.directory, name, false) {
@@ -1512,7 +1456,7 @@ fn open_found(
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         emptied: Mutex::default(),
-        numbers_files: OnceLock::new(),
+        renumbers: OnceLock::new(),
     })))
 }
 
@@ -1729,10 +1673,7 @@ fn finish_directory(worker: &mut Worker, job: Arc<DirectoryJob>) -> bool {
             Some(remove_directory(removal, &job.directory))
         };
         worker.report(match removed {
-            None => {
-                let looks = job.telling(removal.looks);
-                would_remove(job.selector, label, removal.identity, looks)
-            }
+            None => job.would_remove(label, removal.identity, removal.looks),
             Some(Ok(removed)) => removal_outcome(
                 job.selector,
                 label,

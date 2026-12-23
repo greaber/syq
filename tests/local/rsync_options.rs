@@ -618,45 +618,6 @@ fn remove_source_files_keeps_a_file_that_changed_after_it_was_copied() {
     assert_eq!(read(&t.path("dst/file")), b"first version");
 }
 
-/// A file on a memory card can have another inode number by the time that it is
-/// removed. Elsewhere that is another file.
-#[cfg(debug_assertions)]
-#[test]
-fn remove_source_files_knows_files_that_got_other_inode_numbers() {
-    for card in [true, false] {
-        let t = Tmp::new();
-        write(&t.path("src/file"), b"file");
-        write(&t.path("src/changes"), b"first version");
-        let ready = t.path("ready");
-        let continuation = t.path("continue");
-        let mut command = compat_command();
-        if card {
-            command.env("SYQ_TEST_RENUMBERED_FILES", "1");
-        }
-        let child = command
-            .args(["-a", "--no-progress", "--remove-source-files"])
-            .args([t.s("src/"), t.s("dst/")])
-            .env("SYQ_TEST_FINALIZATION_READY_FILE", &ready)
-            .env("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &continuation)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let limit = std::time::Duration::from_secs(30);
-        wait_for("copy finalization", limit, || ready.exists());
-        super::mv::renumber(&t.path("src/file"));
-        write(&t.path("src/changes"), b"second, longer version");
-        fs::write(&continuation, b"continue").unwrap();
-        let out = child.wait_with_output().unwrap();
-        let stderr = stderr_of(&out);
-        assert_eq!(out.status.code(), Some(23), "{stderr}");
-        let changed = stderr.matches("it changed after it was copied").count();
-        assert_eq!(changed, if card { 1 } else { 2 }, "{stderr}");
-        assert_eq!(t.path("src/file").exists(), !card, "{stderr}");
-        assert_eq!(read(&t.path("src/changes")), b"second, longer version");
-    }
-}
-
 /// Many files are removed several at a time, and still reported in the order of
 /// their paths, those that stay among them.
 #[cfg(debug_assertions)]

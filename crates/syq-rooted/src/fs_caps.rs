@@ -1035,41 +1035,52 @@ pub fn kind_sets_symlink_times(kind: &str) -> bool {
 /// relied on, but for FAT and exFAT, which can give a file a new one when nobody
 /// has it open.
 pub fn kind_numbers_files(kind: &str) -> bool {
-    // Tests have another filesystem stand in for one that does not.
-    #[cfg(debug_assertions)]
-    if std::env::var_os("SYQ_TEST_RENUMBERED_FILES").is_some() {
-        return false;
-    }
-    matches!(
-        kind,
-        "ext"
-            | "xfs"
-            | "tmpfs"
-            | "btrfs"
-            | "overlay"
-            | "zfs"
-            | "f2fs"
-            | "ntfs3"
-            | "ceph"
-            | "nfs"
-            | "apfs"
-            | "hfs"
-    )
+    !renumbered_in_this_test()
+        && matches!(
+            kind,
+            "ext"
+                | "xfs"
+                | "tmpfs"
+                | "btrfs"
+                | "overlay"
+                | "zfs"
+                | "f2fs"
+                | "ntfs3"
+                | "ceph"
+                | "nfs"
+                | "apfs"
+                | "hfs"
+        )
 }
 
-/// `kind_numbers_files` for the filesystem that `file` is on.
-pub fn numbers_files(file: &File) -> bool {
+/// Whether the filesystem that `file` is on is known to give a file another inode
+/// number once nobody has it open. FAT and exFAT have none, so Linux makes one up
+/// whenever it reads a file's entry, and macOS does for an empty file. FUSE numbers
+/// what is in use for filesystems that don't do it themselves, such as SSHFS. On
+/// other filesystems, that is not `kind_numbers_files` or is not known.
+pub fn renumbers_files(file: &File) -> bool {
+    if renumbered_in_this_test() {
+        return true;
+    }
     #[cfg(target_os = "linux")]
-    return crate::fs_traits::opened_file_system(file)
-        .is_ok_and(|(_, traits)| kind_numbers_files(type_facts(traits.file_system_type).kind));
+    return crate::fs_traits::opened_file_system(file).is_ok_and(|(_, traits)| {
+        let facts = type_facts(traits.file_system_type);
+        facts.links == Links::OneNameEach || facts.magic == FUSE_SUPER_MAGIC
+    });
     #[cfg(target_os = "macos")]
-    return file_system_of(file)
-        .is_ok_and(|system| kind_numbers_files(&String::from_utf8_lossy(system.kind())));
+    return file_system_of(file).is_ok_and(|system| {
+        matches!(system.kind(), b"msdos" | b"exfat" | b"macfuse" | b"osxfuse")
+    });
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = file;
         false
     }
+}
+
+/// Tests have another filesystem stand in for one that numbers its files anew.
+fn renumbered_in_this_test() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_RENUMBERED_FILES").is_some()
 }
 
 /// The filesystem kind a Linux receiver reports for FAT (vfat or msdos).

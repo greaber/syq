@@ -201,15 +201,16 @@ pub(crate) struct PinnedSource {
     /// Canonical components from the source base, or `None` when the
     /// selection resolved outside it.
     pub(crate) resolved_relative: Option<Vec<u8>>,
-    /// The symlink that the selection named, if that was followed.
-    pub(crate) followed_link: Option<crate::native_rm::Seen>,
+    /// The device and inode of the symlink that the selection named, if that was
+    /// followed.
+    pub(crate) followed_link: Option<(u64, u64)>,
 }
 
 impl PinnedSource {
     /// `record_symlink_atime` keeps a selected symlink's access time from
     /// before its target was snapshotted, for callers that report or restore it.
     pub(crate) fn new(pinned: PinnedPath, record_symlink_atime: bool) -> Result<Self> {
-        let followed_link = pinned.followed_link().map(Into::into);
+        let followed_link = pinned.followed_link().map(|link| (link.dev, link.ino));
         match pinned {
             PinnedPath::Directory(directory) => {
                 let resolved_relative = directory.resolved_relative().map(<[u8]>::to_vec);

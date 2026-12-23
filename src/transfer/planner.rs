@@ -1303,9 +1303,17 @@ impl Planner<'_> {
                     let copied = |entry: &&Entry| {
                         entry.kind != Kind::File && !(contents && entry.path.is_empty())
                     };
-                    results.emit_sources(batch.iter().filter(copied).map(|entry| {
-                        let numbered = pl.opts.numbers_files(entry.dev);
-                        crate::native_rm::Seen::from(entry).keys(src_root, &entry.path, numbered)
+                    let key = |entry: &Entry| {
+                        let identity = (entry.dev, entry.ino, entry.mode);
+                        crate::native_rm::source_key(src_root, &entry.path, identity)
+                    };
+                    results.emit_sources(batch.iter().filter(copied).map(key));
+                    let renumbered = |entry: &&Entry| !pl.opts.numbers_files(entry.dev);
+                    let others = batch.iter().filter(copied).filter(renumbered);
+                    results.emit_sources(others.filter_map(|entry| {
+                        let identity = (entry.dev, entry.ino, entry.mode);
+                        let (path, looks) = (&entry.path, Default::default());
+                        crate::native_rm::source_lookalike_key(src_root, path, identity, looks)
                     }));
                 }
                 pl.handle_scanned_batch(batch, src_root, &sub, dst_root, shown)

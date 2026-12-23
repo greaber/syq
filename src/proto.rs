@@ -322,9 +322,9 @@ pub(crate) struct NativeRemoveOutcome {
     pub attempts: Option<u64>,
     pub failure: Option<NativeRemoveFailure>,
     /// A dry run's `WouldRemove` entry as the endpoint saw it, by
-    /// `native_rm::EntryKeys`, for limiting a later `NativeRemoveListed` to
-    /// that same entry.
-    pub listed_keys: Option<crate::native_rm::EntryKeys>,
+    /// `native_rm::listed_key`, for limiting a later `NativeRemoveListed` to
+    /// that same entry, and by `native_rm::lookalike_key` where it needs one.
+    pub listed_keys: Option<([u8; 16], Option<[u8; 16]>)>,
 }
 
 impl NativeRemoveOutcome {
@@ -1016,9 +1016,9 @@ pub(crate) struct RegisteredSourceRoot {
     /// coordinator that creates a destination for its contents needs no
     /// lookup of its own. None for an exact leaf.
     pub directory_mode: Option<u32>,
-    /// The symlink that the source path named, if that was followed. A move
-    /// removes it, and not what it leads to.
-    pub followed_link: Option<crate::native_rm::Seen>,
+    /// The device and inode of the symlink that the source path named, if that
+    /// was followed. A move removes it, and not what it leads to.
+    pub followed_link: Option<(u64, u64)>,
 }
 
 impl RegisteredSourceRoot {

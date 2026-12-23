@@ -1,7 +1,7 @@
 use super::client::{Metadata, ObjectKind};
 use crate::{
     cli::{Args, Existence, Placement, SourceSelection},
-    native_rm::Seen,
+    native_rm::{source_key, source_lookalike_key},
     proto::OperatorSymlinkPolicy,
     rooted::{
         root_metadata_from_std, OperatorFinalComponent, OperatorResolver, PinnedPath, RelativePath,
@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use syq_rooted::fs_caps::numbers_files;
+use syq_rooted::fs_caps::renumbers_files;
 
 /// The file at a source's path is no longer the one selected for the copy.
 #[derive(Debug)]
@@ -83,28 +83,28 @@ impl Source {
     }
     pub fn check(&self, file: &File) -> Result<()> {
         let now = root_metadata_from_std(&file.metadata()?)?;
-        if !self.is_still(now, || numbers_files(file)) {
+        if !self.is_still(now, || renumbers_files(file)) {
             return Err(self.changed());
         }
         Ok(())
     }
-    /// Whether what is there `now` is still the selected file or symlink. Where
-    /// files don't keep their inode numbers, as on a memory card, another number
-    /// says nothing. On exFAT, the change time says nothing then either: that keeps
-    /// none, and gives a file with another number its modification time instead.
-    fn is_still(&self, now: RootMetadata, numbers_files: impl FnOnce() -> bool) -> bool {
+    /// Whether what is there `now` is still the selected file or symlink. If its
+    /// filesystem `renumbers` files, as on a memory card, another inode number says
+    /// nothing. On exFAT, the change time says nothing then either: that keeps none,
+    /// and gives a file with another number its modification time instead.
+    fn is_still(&self, now: RootMetadata, renumbers: impl FnOnce() -> bool) -> bool {
         let before = self.meta;
         let changed_at = |file: RootMetadata| (file.ctime, file.ctime_nsec);
         let modified_at = |file: RootMetadata| (file.mtime, file.mtime_nsec);
-        let renumbered = now.ino != before.ino;
-        let made_up = renumbered && changed_at(now) == modified_at(now);
+        let same_number = now.ino == before.ino;
+        let made_up = !same_number && changed_at(now) == modified_at(now);
         let looks = |file: RootMetadata| (file.dev, file.file_type(), file.len, modified_at(file));
         looks(now) == looks(before)
             && (changed_at(now) == changed_at(before) || made_up)
             // Some filesystems, such as ZFS, keep the change time when the
             // last name of a file is removed.
             && (now.nlink > 0 || before.nlink == 0)
-            && !(renumbered && numbers_files())
+            && (same_number || renumbers())
     }
     /// The error for a source that no longer matches its selected file.
     pub fn changed(&self) -> anyhow::Error {
@@ -131,12 +131,12 @@ impl Source {
             return Ok(Vec::new());
         }
         let path = RelativePath::new(&self.path)?;
-        let numbered = || {
+        let renumbers = || {
             let directory = self.root.parent_directory(&path);
-            directory.map_or(true, |it| numbers_files(&it))
+            directory.is_ok_and(|it| renumbers_files(&it))
         };
         let unchanged =
-            || -> Result<bool> { Ok(self.is_still(self.root.metadata(&path)?, numbered)) };
+            || -> Result<bool> { Ok(self.is_still(self.root.metadata(&path)?, renumbers)) };
         if !unchanged()? {
             bail!("symlink changed during S3 copy");
         }
@@ -268,7 +268,7 @@ pub(super) struct UploadPlan {
     /// What a move's copy tells of all that it found, also what it needs no
     /// object for (`ResultsWriter::emit_sources`). It then uploads nothing else
     /// in the place of any of them (`Source::check`).
-    pub found: Vec<crate::native_rm::EntryKeys>,
+    pub found: Vec<crate::native_rm::EntryKey>,
     pub prune: super::prune::Plan,
     pub ignored: u64,
     pub excluded: u64,
@@ -340,11 +340,11 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     }
     let mut out = Vec::new();
     let mut found = Vec::new();
-    let mut find = |label: &[u8], seen: Seen| {
+    let mut find = |label: &[u8], identity, looks| {
         if crate::results::tells_sources(args) {
-            // What is not looked up, whether inode numbers last here, only costs
-            // the other key.
-            found.push(seen.keys(label, b"", false));
+            found.push(source_key(label, b"", identity));
+            // Whether inode numbers last here is not worth asking for this.
+            found.extend(source_lookalike_key(label, b"", identity, looks));
         }
     };
     let mut claims = BTreeMap::new();
@@ -384,7 +384,8 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             format!("{}: {shown}", context())
         })?;
         if let Some(link) = pinned.followed_link() {
-            find(&path, link.into());
+            let identity = (link.dev, link.ino, crate::sys::MODE_SYMLINK);
+            find(&path, identity, Default::default());
         }
         let source = match pinned {
             PinnedPath::Directory(d) => {
@@ -499,7 +500,9 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             }
             // As in `Planner::scan_source`.
             if !contents {
-                find(&source.label, (&source.meta).into());
+                let meta = &source.meta;
+                let looks = (meta.len, (meta.mtime, meta.mtime_nsec));
+                find(&source.label, (meta.dev, meta.ino, meta.mode), looks);
             }
             if source.kind() == ObjectKind::File && !source.meta.is_file() {
                 bail!(
@@ -1141,8 +1144,8 @@ mod tests {
             for (index, (change, same)) in changes.into_iter().enumerate() {
                 let mut now = planned.meta;
                 change(&mut now);
-                let still = |numbered| planned.is_still(now, || numbered);
-                assert_eq!((still(true), still(false)), (index == 0, same), "{index}");
+                let still = |renumbers| planned.is_still(now, || renumbers);
+                assert_eq!((still(false), still(true)), (index == 0, same), "{index}");
             }
             // Both ways to look at one ask about the place where it is.
             let mut planned = source;
@@ -1188,7 +1191,7 @@ mod tests {
             );
             upload_plan(&args.unwrap()).unwrap().found
         };
-        let key = |relative: &str| {
+        let keys = |relative: &str| {
             let path = Path::new(tree).join(relative);
             let label = if relative.is_empty() {
                 tree
@@ -1196,20 +1199,22 @@ mod tests {
                 path.to_str().unwrap()
             };
             let meta = std::fs::symlink_metadata(label).unwrap();
-            let seen = Seen {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                mode: meta.mode(),
-                size: meta.len(),
-                mtime: (meta.mtime(), meta.mtime_nsec() as u32),
-            };
-            seen.keys(label.as_bytes(), b"", false)
+            let identity = (meta.dev(), meta.ino(), meta.mode());
+            let looks = (meta.len(), (meta.mtime(), meta.mtime_nsec() as u32));
+            let key = source_key(label.as_bytes(), b"", identity);
+            // Only a file and a directory have the other one.
+            let other = source_lookalike_key(label.as_bytes(), b"", identity, looks);
+            assert_eq!(other.is_some(), relative != "link");
+            std::iter::once(key).chain(other)
         };
-        let within = ["sub", "sub/file", "link"].map(key);
+        let within: Vec<_> = ["sub", "sub/file", "link"]
+            .into_iter()
+            .flat_map(keys)
+            .collect();
         for (selector, with_root) in [("--src-dir", true), ("--srcs-in", false)] {
             let mut found = plan(&["--compare-contents", selector, tree]);
-            let mut expected = within.to_vec();
-            expected.extend(with_root.then(|| key("")));
+            let mut expected = within.clone();
+            expected.extend(with_root.then(|| keys("")).into_iter().flatten());
             found.sort();
             expected.sort();
             assert_eq!(found, expected, "{selector}");

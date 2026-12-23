@@ -1315,8 +1315,8 @@ struct Renamer {
     trusted: bool,
     /// Whether two names of one file show one inode number.
     numbered: bool,
-    /// Whether a file keeps its number while nobody has it open.
-    lasting: bool,
+    /// Whether a file can get another one while nobody has it open.
+    renumbered: bool,
     /// Whether no rename may replace an entry that was not planned for.
     strict: bool,
     /// Whether each planned replacement must still have one to replace.
@@ -1414,7 +1414,7 @@ impl Renamer {
             // Linux to files on a memory card. A new entry can get the number of
             // one just removed.
             let same = id(now) == id(rename.source)
-                || (!self.lasting && shows(now) == shows(rename.source));
+                || ((!self.numbered || self.renumbered) && shows(now) == shows(rename.source));
             if !same || now.file_type() != rename.source.file_type() {
                 return Err(io::Error::other("it changed after the move was planned"));
             }
@@ -1611,7 +1611,7 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
     let mut renamer = Renamer {
         trusted: profile.atomic_no_replace_rename,
         numbered: profile.link_counts_trusted,
-        lasting: syq_rooted::fs_caps::numbers_files(&directory),
+        renumbered: syq_rooted::fs_caps::renumbers_files(&directory),
         directory,
         no_replace: true,
         strict: plan.strict,

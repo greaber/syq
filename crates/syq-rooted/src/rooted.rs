@@ -1062,11 +1062,7 @@ impl Root {
         expected: RootMetadata,
     ) -> Result<File> {
         let directory = self.open_directory(path)?;
-        require_metadata_identity(
-            expected,
-            root_metadata_from_std(&directory.metadata()?)?,
-            "confined directory",
-        )?;
+        require_same_directory(&directory, expected, "confined directory")?;
         Ok(directory)
     }
 
@@ -1081,11 +1077,7 @@ impl Root {
     ) -> Result<File> {
         directory_entry_cstring(name)?;
         let directory = open_directory_at(parent, name).context("open confined child directory")?;
-        require_metadata_identity(
-            expected,
-            root_metadata_from_std(&directory.metadata()?)?,
-            "confined child directory",
-        )?;
+        require_same_directory(&directory, expected, "confined child directory")?;
         Ok(directory)
     }
 

@@ -7,8 +7,7 @@
 //! Each source's directory is the descriptor its registration holds, and
 //! each file is found beneath that directory without following a symlink. A
 //! file is removed only if it is still the file the copy read: the same
-//! device, inode, size and modification time, but for the inode where it does
-//! not last, as on a memory card. Otherwise it stays and the copy
+//! device, inode, size and modification time. Otherwise it stays and the copy
 //! reports an error, as rsync does for a file that changed. So does a file
 //! whose destination is the source file itself, reached by another name or
 //! through another view of the same storage (`same_file`).
@@ -22,7 +21,7 @@
 use super::Opts;
 use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
-use crate::native_rm::Seen;
+use crate::native_rm::{source_key, source_lookalike_key, Looks};
 use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
@@ -103,23 +102,18 @@ impl Opts {
         destination: Option<&impl ScannedFile>,
     ) {
         if self.moving {
-            self.moved_file(progress, &job.src(), Seen::file(&job.entry));
+            let source = &job.entry;
+            let (dev, ..) = source.identity();
+            // What was at the destination before can have been the source itself.
+            // If that got another inode number in between, only the number that it
+            // has when it is removed can still save it.
+            let another = destination.is_none_or(|found| found.identity().0 != dev);
+            let by_looks = another && !self.numbers_files(dev);
+            let looks = by_looks.then(|| (source.size(), source.mtime()));
+            moved_file(progress, &job.src(), source.identity(), looks);
         }
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
-        }
-    }
-
-    /// Tell `syq mv`, if this is its copy, that the file it was to copy from
-    /// `path` is at the destination.
-    pub(super) fn moved_file(
-        &self,
-        progress: &crate::progress::Progress,
-        path: &[u8],
-        source: Seen,
-    ) {
-        if let Some(results) = progress.results_writer() {
-            results.emit_source(|| source.keys(path, b"", self.numbers_files(source.dev)));
         }
     }
 
@@ -193,6 +187,23 @@ impl Opts {
                 }
             }
         }
+    }
+}
+
+/// Tell `syq mv`, if this is its copy, that the file it was to copy from `path`
+/// is at the destination. `source` is that file's device, inode and change time.
+/// The file is also known by its `looks`, if it can get another inode number.
+pub(super) fn moved_file(
+    progress: &crate::progress::Progress,
+    path: &[u8],
+    (dev, ino, ..): (u64, u64, i64, u32),
+    looks: Option<Looks>,
+) {
+    if let Some(results) = progress.results_writer() {
+        let identity = (dev, ino, crate::sys::MODE_REGULAR);
+        results.emit_source(|| source_key(path, b"", identity));
+        let other = looks.and_then(|looks| source_lookalike_key(path, b"", identity, looks));
+        results.emit_sources(other.into_iter());
     }
 }
 
@@ -350,10 +361,9 @@ fn remove(turns: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Resul
         )
     })?;
     let stat = unsafe { stat.assume_init() };
-    let same_number = || stat.st_ino == file.ino || !syq_rooted::fs_caps::numbers_files(&directory);
     let unchanged = stat.st_mode & libc::S_IFMT == libc::S_IFREG
         && crate::sys::stat_dev(&stat) == file.dev
-        && same_number()
+        && stat.st_ino == file.ino
         && stat.st_size as u64 == file.size
         && (stat.st_mtime, stat.st_mtime_nsec as u32) == file.mtime;
     if !unchanged {

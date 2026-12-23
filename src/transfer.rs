@@ -6874,10 +6874,10 @@ fn run_transfer(
         if let Some(results) = progress.results_writer() {
             // A move removes a link that led to this source, and not the source.
             let link = roots[source_index].followed_link;
-            let keys = |link: crate::native_rm::Seen| {
-                link.keys(&src_root, b"", opts.numbers_files(link.dev))
-            };
-            results.emit_sources(link.into_iter().map(keys));
+            results.emit_sources(link.into_iter().map(|(dev, ino)| {
+                let identity = (dev, ino, crate::sys::MODE_SYMLINK);
+                crate::native_rm::source_key(&src_root, b"", identity)
+            }));
         }
         let contents = src.copies_contents();
         let follow_root = src.follows_root(args.follows_native_source_paths());

@@ -3822,7 +3822,7 @@ impl Engine {
             );
         }
         if let Some(results) = self.progress.results_writer() {
-            results.emit_sources(found.into_iter().map(|key| (key, None)));
+            results.emit_sources(found.into_iter());
             results.mapping_metadata(
                 out.iter()
                     .filter_map(|j| j.metadata().map(|m| (j.path.as_bytes().to_vec(), m))),
