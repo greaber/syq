@@ -52,6 +52,9 @@ pub(super) const FEW: usize = 12;
 /// The largest file whose contents are compared with an ETag. Hashing a larger
 /// one takes more CPU time than a request about it.
 pub(super) const COMPARED: u64 = 128 << 10;
+/// A copy of fewer files than [`FEW`] remembers only those larger than this. It
+/// reads a smaller one again about as soon as the records.
+pub(super) const LARGE: u64 = 8 << 20;
 /// After so many files whose contents differ, and none whose do not, the ETags
 /// are taken to be something else than MD5s.
 const MISSES: usize = 16;
@@ -787,7 +790,7 @@ impl Seen {
         // But reading a large file again takes longer.
         let read = learned
             .iter()
-            .any(|record| record.file.is_some() && record.size > COMPARED);
+            .any(|record| record.file.is_some() && record.size > LARGE);
         let few = self.is_empty() && learned.len() < FEW && nowhere && !read;
         let nothing = few || (learned.is_empty() && !fading && !moved);
         let Some(place) = self.place.as_ref().filter(|_| !nothing) else {

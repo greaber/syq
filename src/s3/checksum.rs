@@ -20,18 +20,14 @@ fn decode_hex<const N: usize>(value: &str) -> Option<String> {
 pub(super) struct ProviderChecksums {
     pub sha256: Option<String>,
     pub crc64_nvme: Option<String>,
-    /// From an ETag of that form, unless the service says that it encrypted the
-    /// object in a way that makes it something else.
+    /// An ETag of that form, though it can be something else where the service
+    /// encrypted the object. Then no file matches it.
     pub md5: Option<String>,
 }
 
 impl ProviderChecksums {
     pub fn from_head(head: &aws_sdk_s3::operation::head_object::HeadObjectOutput) -> Self {
-        use aws_sdk_s3::types::{ChecksumType, ServerSideEncryption};
-        let keyed = match head.server_side_encryption() {
-            None | Some(ServerSideEncryption::Aes256) => head.sse_customer_algorithm().is_some(),
-            Some(_) => true,
-        };
+        use aws_sdk_s3::types::ChecksumType;
         let etag = head.e_tag().map(|etag| etag.trim_matches('"'));
         let whole = head.checksum_type() == Some(&ChecksumType::FullObject);
         Self {
@@ -44,7 +40,7 @@ impl ProviderChecksums {
                 .filter(|_| whole)
                 .and_then(decode_hex::<8>),
             md5: etag
-                .filter(|etag| !keyed && super::seen::can_be_md5(etag))
+                .filter(|etag| super::seen::can_be_md5(etag))
                 .map(str::to_ascii_lowercase),
         }
     }
@@ -273,24 +269,18 @@ pub(super) fn requires_checksum<E: aws_sdk_s3::error::ProvideErrorMetadata>(
 mod tests {
     use super::*;
     #[test]
-    fn an_etag_is_an_md5_unless_something_says_otherwise() {
+    fn an_etag_of_that_form_is_taken_for_an_md5() {
         use aws_sdk_s3::operation::head_object::HeadObjectOutput;
-        use aws_sdk_s3::types::ServerSideEncryption;
         let md5 = "0123456789abcdef0123456789abcdef";
-        let head = |etag: &str| HeadObjectOutput::builder().e_tag(etag);
-        let found = |head: &HeadObjectOutput| ProviderChecksums::from_head(head).md5;
+        let found = |etag: &str| {
+            let head = HeadObjectOutput::builder().e_tag(etag).build();
+            ProviderChecksums::from_head(&head).md5
+        };
         for etag in [md5, &format!("\"{md5}\""), &md5.to_uppercase()] {
-            assert_eq!(found(&head(etag).build()).as_deref(), Some(md5));
+            assert_eq!(found(etag).as_deref(), Some(md5));
         }
-        let plain = ServerSideEncryption::Aes256;
-        assert!(found(&head(md5).server_side_encryption(plain).build()).is_some());
-        for other in [
-            head(&format!("{md5}-2")),
-            head(md5).server_side_encryption(ServerSideEncryption::AwsKms),
-            head(md5).sse_customer_algorithm("AES256"),
-        ] {
-            assert_eq!(found(&other.build()), None);
-        }
+        assert_eq!(found(&format!("{md5}-2")), None);
+        assert_eq!(found("\"\""), None);
     }
     #[test]
     fn payload_hash_reuses_only_single_put_sha256() {

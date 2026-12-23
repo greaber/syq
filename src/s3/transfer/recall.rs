@@ -18,7 +18,7 @@ use super::super::{
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
-    seen::{Seen, Shown, COMPARED, FEW},
+    seen::{Seen, Shown, COMPARED, FEW, LARGE},
     Route,
 };
 use super::{discovery, discovery::predecessor, Download, Engine, Object, ObjectKind};
@@ -103,8 +103,7 @@ impl Engine {
     /// whether that listed the destination.
     pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
         let few = plan.len() < FEW;
-        if !self.remembers() || (few && plan.iter().all(|source| source.object_size() <= COMPARED))
-        {
+        if !self.remembers() || (few && plan.iter().all(|source| source.object_size() <= LARGE)) {
             return Ok(false);
         }
         let prefix = &self.destination_prefixes()?[0];

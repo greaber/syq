@@ -122,6 +122,8 @@ fn answer(mut socket: TcpStream, state: &State) {
             state.slow.load(Ordering::Relaxed) as u64
         ));
     }
+    // The next request can arrive as soon as the answer does.
+    state.active.fetch_sub(1, Ordering::Relaxed);
     respond(
         &mut socket,
         state,
@@ -131,7 +133,6 @@ fn answer(mut socket: TcpStream, state: &State) {
         key,
         body,
     );
-    state.active.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn respond(
@@ -856,6 +857,25 @@ fn a_comparison_is_remembered_for_the_file_it_was_about() {
         "{down:?}"
     );
     assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+}
+
+/// Builds and checkouts often write the same files again. What a request says
+/// about their objects then holds for all later copies.
+#[test]
+fn files_written_again_are_asked_about_once() {
+    let mut store = uploaded(20);
+    store.in_memory = "0";
+    store.wait(60);
+    for asks in [20, 0, 0] {
+        for i in 0..20 {
+            let path = store.path(&format!("tree/{i:05}"));
+            std::fs::write(&path, format!("contents {i}")).unwrap();
+        }
+        thread::sleep(SETTLES);
+        let again = store.upload(&[]);
+        let counts = (asked(&again, "HEAD"), asked(&again, "PUT"));
+        assert_eq!(counts, (asks, 0), "{again:?}");
+    }
 }
 
 /// What matched says nothing about other files of the same times and sizes.

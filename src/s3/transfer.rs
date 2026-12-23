@@ -3233,7 +3233,7 @@ impl Engine {
                     // Its file need not be read again if that was compared.
                     if exact
                         .as_ref()
-                        .is_some_and(|object| object.size > super::seen::COMPARED)
+                        .is_some_and(|object| object.size > super::seen::LARGE)
                     {
                         recall();
                     }
