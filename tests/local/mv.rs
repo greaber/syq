@@ -871,3 +871,47 @@ fn mv_passes_a_signal_on_and_reaps_every_child() {
         }
     }
 }
+
+/// A short move from a server logs in once to list and remove the sources
+/// and once to copy them. A removal that waits longer for the copy closes
+/// its connection and logs in again.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_from_a_server_keeps_its_connection_through_a_short_copy() {
+    for (long, logins) in [(false, 2), (true, 3)] {
+        let t = Tmp::new();
+        let home = t.s("remote-home");
+        write(&t.path("remote-home/tree/a"), b"a");
+        write(&t.path("remote-home/tree/later/b"), b"b");
+        let (ready, go) = (t.path("ready"), t.path("continue"));
+        let mut command = remote_verb(
+            &t,
+            &[
+                "mv", "--no-tcp", "--from", "fake", "-C", &home, "tree", "--into", "got",
+            ],
+        );
+        if long {
+            command
+                .env("SYQ_TEST_KEEP_MOVE_CONNECTION_MS", "1")
+                .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+                .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &ready)
+                .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &go);
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if long {
+            wait_for_confinement_marker(&mut child, &ready, "source scan of later");
+            release_confinement_barrier(&go);
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        assert_eq!(read(&t.path("got/tree/a")), b"a");
+        assert_eq!(read(&t.path("got/tree/later/b")), b"b");
+        assert!(!t.path("remote-home/tree").exists());
+        let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+        assert_eq!(log.lines().count(), logins, "{long}: {log}");
+    }
+}

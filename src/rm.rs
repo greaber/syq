@@ -6,6 +6,8 @@
 //! command-restricted receivers deliberately reject native remove.
 
 use crate::cli::{Args, SourceSelection};
+use crate::conn::Conn;
+use crate::native_rm::Listed;
 use crate::output::display_name;
 use crate::progress::{commas, Progress};
 use crate::proto::{
@@ -75,11 +77,28 @@ impl Kept {
     }
 }
 
+/// How long a removal keeps the connection it listed the sources through
+/// while the copy runs. A copy that ends sooner saves logging in again; a
+/// longer one can take hours, and does not notice the login.
+const KEEP_CONNECTION: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `KEEP_CONNECTION`, or what tests ask for instead.
+fn keep_connection() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Some(milliseconds) = std::env::var("SYQ_TEST_KEEP_MOVE_CONNECTION_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return std::time::Duration::from_millis(milliseconds);
+    }
+    KEEP_CONNECTION
+}
+
 /// `rm --move-fd`'s side of the exchange with `syq mv`: say that the
 /// listing is complete, then wait for word that the copy took everything.
 /// Returns whether to remove; a closed socket or anything other than `R`
-/// means no.
-pub(crate) fn listed_then_wait(fd: i32) -> Result<bool> {
+/// means no. Calls `long` once if that takes longer than `KEEP_CONNECTION`.
+pub(crate) fn listed_then_wait(fd: i32, long: impl FnOnce()) -> Result<bool> {
     use std::io::{Read, Write};
     use std::os::fd::FromRawFd;
     // SAFETY: `syq mv` passed this descriptor to this process for this
@@ -89,6 +108,8 @@ pub(crate) fn listed_then_wait(fd: i32) -> Result<bool> {
     socket
         .write_all(b"L")
         .context("tell syq mv the listing is done")?;
+    socket.set_read_timeout(Some(keep_connection()))?;
+    let mut long = Some(long);
     let mut answer = [0u8; 1];
     loop {
         match socket.read(&mut answer) {
@@ -98,6 +119,12 @@ pub(crate) fn listed_then_wait(fd: i32) -> Result<bool> {
             }
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(long) = long.take() {
+                    long();
+                }
+                socket.set_read_timeout(None)?;
+            }
             Err(error) => return Err(error).context("wait for syq mv's copy"),
         }
     }
@@ -123,12 +150,12 @@ fn hold_move_for_test(_phase: &str) -> Result<()> {
 }
 
 pub fn run(mut args: Args) -> Result<i32> {
-    let listed = match args.native.move_fd {
+    let (listed, connection) = match args.native.move_fd {
         Some(fd) => match list_for_move(&args, fd)? {
-            Some(listed) => Some(listed),
+            Some((listed, connection)) => (Some(listed), connection),
             None => return Ok(0),
         },
-        None => None,
+        None => (None, None),
     };
     let selectors_total = args.native.locations.len() as u64;
     let remote = args
@@ -157,6 +184,7 @@ pub fn run(mut args: Args) -> Result<i32> {
         results.as_deref(),
         &mut summary,
         listed,
+        connection,
     );
     progress.stop();
     if let Some(ticker) = ticker {
@@ -264,51 +292,55 @@ fn print_summary(args: &Args, progress: &Progress, summary: &RemovalSummary) {
     );
 }
 
+/// What a move's removal listed, and the connection it listed it through
+/// unless the copy took long.
+type ListedForMove = (Arc<Listed>, Option<Box<dyn Conn>>);
+
 /// For `rm --move-fd`: list what the selectors select now, as a dry run
 /// would remove it, then wait for `syq mv`'s copy. None when the move gave
 /// up, so nothing is to be removed. A part of the sources that cannot be
-/// listed fails the move before its copy starts.
-fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<crate::native_rm::Listed>>> {
-    let mut listed = crate::native_rm::Listed::default();
+/// listed fails the move before its copy starts. After a short copy the
+/// connection comes along, for the removal to use.
+fn list_for_move(args: &Args, fd: i32) -> Result<Option<ListedForMove>> {
+    let mut listed = Listed::default();
     let mut unlisted = 0u64;
-    {
-        let (endpoint, selections) = endpoint_and_selections(args)?;
-        let mut connection = connect_ctl(&endpoint, args)?;
-        connection.native_remove(
-            args.native.rm_cwd.as_deref(),
-            args.native.rm_root.as_deref(),
-            &selections,
-            args.follows_native_source_paths(),
-            true,
-            workers(args),
-            &mut |_| Ok(()),
-            &mut |outcomes| {
-                for outcome in outcomes {
-                    match (outcome.disposition, outcome.listed_key) {
-                        (NativeRemoveDisposition::WouldRemove, Some(key)) => listed.insert(key),
-                        (NativeRemoveDisposition::Failed, _) => {
-                            unlisted += 1;
-                            let message = outcome
-                                .failure
-                                .as_ref()
-                                .map_or("unknown error", |failure| &failure.error.message);
-                            crate::output::diagnostic!(
-                                "syq: list {:?}: {message}",
-                                String::from_utf8_lossy(&outcome.path)
-                            );
-                        }
-                        _ => {}
+    let (endpoint, selections) = endpoint_and_selections(args)?;
+    let mut connection = connect_ctl(&endpoint, args)?;
+    connection.native_remove(
+        args.native.rm_cwd.as_deref(),
+        args.native.rm_root.as_deref(),
+        &selections,
+        args.follows_native_source_paths(),
+        true,
+        workers(args),
+        &mut |_| Ok(()),
+        &mut |outcomes| {
+            for outcome in outcomes {
+                match (outcome.disposition, outcome.listed_key) {
+                    (NativeRemoveDisposition::WouldRemove, Some(key)) => listed.insert(key),
+                    (NativeRemoveDisposition::Failed, _) => {
+                        unlisted += 1;
+                        let message = outcome
+                            .failure
+                            .as_ref()
+                            .map_or("unknown error", |failure| &failure.error.message);
+                        crate::output::diagnostic!(
+                            "syq: list {:?}: {message}",
+                            String::from_utf8_lossy(&outcome.path)
+                        );
                     }
+                    _ => {}
                 }
-                Ok(())
-            },
-        )?;
-    }
+            }
+            Ok(())
+        },
+    )?;
     if unlisted > 0 {
         bail!("could not list {} of the sources", entry_count(unlisted));
     }
-    // The copy can take hours: wait without holding the connection.
-    Ok(listed_then_wait(fd)?.then(|| Arc::new(listed)))
+    let mut connection = Some(connection);
+    let remove = listed_then_wait(fd, || connection = None)?;
+    Ok(remove.then(|| (Arc::new(listed), connection)))
 }
 
 fn workers(args: &Args) -> usize {
@@ -356,10 +388,14 @@ fn run_remove(
     progress: &Arc<Progress>,
     results: Option<&ResultsWriter>,
     summary: &mut RemovalSummary,
-    listed: Option<Arc<crate::native_rm::Listed>>,
+    listed: Option<Arc<Listed>>,
+    connection: Option<Box<dyn Conn>>,
 ) -> Result<()> {
     let (endpoint, selections) = endpoint_and_selections(args)?;
-    let mut connection = connect_ctl(&endpoint, args)?;
+    let mut connection = match connection.filter(|connection| !connection.is_dead()) {
+        Some(connection) => connection,
+        None => connect_ctl(&endpoint, args)?,
+    };
     let verbose = !args.quiet && args.verbose > 0;
     let trace_resolution = !args.quiet && args.verbose > 1;
 

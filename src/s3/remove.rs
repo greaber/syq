@@ -473,7 +473,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
     })?;
     drop(runtime);
     // The copy can take hours: wait without holding connections.
-    Ok(crate::rm::listed_then_wait(fd)?.then_some(keys))
+    Ok(crate::rm::listed_then_wait(fd, || ())?.then_some(keys))
 }
 
 /// For `rm --move-fd`: split planned entries into those to remove, which
