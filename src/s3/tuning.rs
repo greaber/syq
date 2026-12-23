@@ -146,6 +146,10 @@ pub(super) const OBJECT_PARTS: usize = 64;
 /// request, and the smallest part S3 accepts.
 pub(super) const UPLOAD_PART: u64 = 16 << 20;
 pub(super) const MIN_UPLOAD_PART: u64 = 5 << 20;
+/// The usual part of a copy between two services, for objects over
+/// `UPLOAD_PART`. All parts in flight share the memory for them: smaller ones
+/// make up for slow connections with more of them.
+pub(super) const RELAY_PART: u64 = 8 << 20;
 /// The least memory for more objects at once in a copy between two services.
 /// Their contents pass through memory, up to 1 GiB at a time.
 const RELAY_MEMORY: u64 = 4 << 30;

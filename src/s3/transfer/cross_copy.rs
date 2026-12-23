@@ -1172,6 +1172,9 @@ impl Engine {
         let mut unhashed = std::collections::VecDeque::<Arriving>::new();
         let mut hashing: Option<BoxFuture<'_, Option<crate::hashing::Hasher>>> = None;
         let workers = self.part_workers().max(1);
+        // Parts after a slow one stay in memory until they can be hashed. That
+        // leaves room for other objects.
+        let ahead = (BUFFER_BYTES / 2 / part_size).max(1) as usize;
         // Parts take their room in memory one at a time and in order, so
         // the earliest part an object waits for never waits behind its later
         // ones. Each is written while it is read, and gives up its room as soon
@@ -1224,9 +1227,7 @@ impl Engine {
                 parts.push(done);
                 next += 1;
             }
-            // Parts after a slow one stay in memory until they can be hashed,
-            // which has to leave room for other objects.
-            let admits = copying.len() < workers && unhashed.len() < workers.div_ceil(2);
+            let admits = copying.len() < workers && unhashed.len() < ahead;
             if room.is_none() && failure.is_none() && next < count && admits {
                 let index = next;
                 next += 1;

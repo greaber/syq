@@ -550,10 +550,11 @@ impl Engine {
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
                 // Nearby, no connection's rate is limited: more would only cost
                 // more to open.
-                Route::Upload | Route::Relay { .. }
-                    if size > tuning::UPLOAD_PART && !self.nearby() =>
-                {
+                Route::Upload if size > tuning::UPLOAD_PART && !self.nearby() => {
                     self.tuning.upload_part()
+                }
+                Route::Relay { .. } if size > tuning::UPLOAD_PART && !self.nearby() => {
+                    self.tuning.upload_part().min(tuning::RELAY_PART)
                 }
                 Route::Upload | Route::Relay { .. } => tuning::UPLOAD_PART,
                 // A few large ranges fill a nearby endpoint's path, and each
@@ -639,11 +640,9 @@ impl Engine {
             self.options.concurrency
         } else {
             match self.options.route {
-                // Every part still acquires a permit from the shared budget.
-                Route::ServerCopy { .. } => self.tuning.request_capacity(),
-                // The relay's buffer budget bounds the parts in memory. Each is
-                // read and written at once.
-                Route::Relay { .. } => tuning::OBJECT_PARTS,
+                // Every part still acquires a permit from the shared budget. The
+                // relay's buffer budget bounds its parts in memory as well.
+                Route::ServerCopy { .. } | Route::Relay { .. } => self.tuning.request_capacity(),
                 Route::Download if self.tuning.local() => LOCAL_WORKERS,
                 // Counts measured there; they do not grow for a lone object.
                 Route::Upload if self.tuning.tigris() => 32,

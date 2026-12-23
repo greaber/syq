@@ -170,11 +170,11 @@ fn objects_in_progress_have_enough_parts_together() {
 
     // Between two services, each part passes through memory.
     let relay = relay_engine(u64::MAX);
-    assert_eq!(plan(&relay, &[17 * MIB; 1000]), (128, 64, 128));
-    assert_eq!(relay.part_size(17 * MIB), 16 * MIB);
+    assert_eq!(plan(&relay, &[17 * MIB; 1000]), (85, 64, 85));
+    assert_eq!(relay.part_size(17 * MIB), 8 * MIB);
     let mut files = [5 * MIB; 400];
     files[7] = 20 * MIB;
-    assert_eq!(plan(&relay, &files), (74, 37, 255));
+    assert_eq!(plan(&relay, &files), (74, 37, 254));
     assert_eq!(relay.part_size(20 * MIB), 5 * MIB);
     assert_eq!(relay.part_size(16 * MIB), 16 * MIB);
 
@@ -232,7 +232,7 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
     assert_eq!(objects(&upload), MULTIPART_OBJECTS);
 
-    for (memory, expected) in [(4 << 30, 128), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
+    for (memory, expected) in [(4 << 30, 85), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
         assert_eq!(objects(&relay_engine(memory)), expected);
     }
 
