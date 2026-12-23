@@ -16,7 +16,7 @@ use crate::sys::MODE_DIRECTORY;
 use anyhow::Result;
 use ignore::gitignore::Gitignore;
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::ops::Range;
@@ -88,9 +88,9 @@ const SAMPLE: usize = 4;
 /// What a walk wants to know of each directory.
 #[derive(Clone)]
 pub(crate) struct Reading {
-    pub root: Arc<Root>,
-    /// The directory the walk starts from, beneath `root`.
-    pub base: PathBytes,
+    /// Where each start is found: beneath a directory in a root. There is one
+    /// for every start, or one for all.
+    pub bases: Vec<(Arc<Root>, PathBytes)>,
     pub ignore: Option<Arc<Gitignore>>,
     /// Give the paths of ignored entries, not only their number.
     pub report_ignored: bool,
@@ -278,7 +278,7 @@ struct Names {
 }
 
 impl Reading {
-    /// The start with that number, at `path` beneath `base`.
+    /// The start with that number, at `path` beneath its base.
     pub fn start(&self, number: u32, path: &[u8], seen: RootMetadata) -> Arc<Directory> {
         Arc::new(Directory {
             place: self.order.place(&number.to_be_bytes(), path),
@@ -288,36 +288,53 @@ impl Reading {
         })
     }
 
-    /// The path of a directory beneath `base`.
+    /// The path of a directory beneath the base of its start.
     pub fn path(&self, directory: &Directory) -> PathBytes {
         self.order.path(&directory.place)
+    }
+
+    fn base(&self, directory: &Directory) -> &(Arc<Root>, PathBytes) {
+        let mut number = [0; START];
+        number.copy_from_slice(&directory.place[..START]);
+        let number = u32::from_be_bytes(number) as usize;
+        self.bases.get(number).unwrap_or(&self.bases[0])
+    }
+
+    pub fn root(&self, directory: &Directory) -> &Root {
+        &self.base(directory).0
     }
 
     /// Open a directory, which must be the one that was seen.
     pub fn open(&self, directory: &Directory) -> Result<Arc<File>> {
         let path = self.path(directory);
+        let (root, base) = self.base(directory);
         if let Some(parent) = directory.parent.upgrade() {
             let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(&path);
             let seen = directory.seen;
             // If this fails, opening it by its path says why, in words that do
             // not depend on what happens to be open.
-            if let Ok(file) = self.root.open_child_directory_verified(&parent, name, seen) {
+            if let Ok(file) = root.open_child_directory_verified(&parent, name, seen) {
                 return Ok(Arc::new(file));
             }
         }
-        let path = RelativePath::new(&join(&self.base, &path))?;
-        let file = self.root.open_directory_verified(&path, directory.seen)?;
+        let path = RelativePath::new(&join(base, &path))?;
+        let file = root.open_directory_verified(&path, directory.seen)?;
         Ok(Arc::new(file))
     }
 
+    /// Whether any start is on network storage. Those on one device are asked
+    /// about once.
     fn starts_on_network(&self) -> bool {
-        if self.base.is_empty() {
-            return self.root.on_network_file_system();
-        }
-        let start = RelativePath::new(&self.base).and_then(|path| self.root.open_directory(&path));
-        start.is_ok_and(|start| {
-            let device = start.metadata().map_or(0, |metadata| metadata.dev());
-            crate::fsops::on_network_file_system(&start, device)
+        let mut devices = HashSet::new();
+        self.bases.iter().any(|(root, base)| {
+            if base.is_empty() {
+                return devices.insert(root.identity().dev) && root.on_network_file_system();
+            }
+            let start = RelativePath::new(base).and_then(|path| root.open_directory(&path));
+            start.is_ok_and(|start| {
+                let device = start.metadata().map_or(0, |metadata| metadata.dev());
+                devices.insert(device) && crate::fsops::on_network_file_system(&start, device)
+            })
         })
     }
 
@@ -332,7 +349,8 @@ impl Reading {
         let start = &directory.place[..START];
         let level = directory.level + 1;
         let enters = self.depth.is_none_or(|most| level < most);
-        inspect_descriptor_entries(&self.root, file, path, names, parallel, self.link_targets)
+        let root = self.root(directory);
+        inspect_descriptor_entries(root, file, path, names, parallel, self.link_targets)
             .into_iter()
             .map(|(path, found)| match found {
                 Ok((entry, seen)) => {
@@ -699,7 +717,7 @@ impl Reader {
             if let Contents::Wide(wide) = &mut contents {
                 if let Some(listing) = wide.listing.take() {
                     let started = Instant::now();
-                    let names = ahead.reading.root.finish_listing(listing)?;
+                    let names = ahead.reading.root(directory).finish_listing(listing)?;
                     wide.set_names(sorted_directory_entries(names));
                     reader.patience = reader.patience.saturating_sub(started.elapsed());
                 }
@@ -732,7 +750,7 @@ impl Reader {
     pub(super) fn take_names(&self, names: Vec<RootDirectoryEntry>) -> Contents {
         let reading = &self.ahead.reading;
         let path = RelativePath::new(b"").unwrap();
-        let start = reading.start(0, b"", reading.root.metadata(&path).unwrap());
+        let start = reading.start(0, b"", reading.bases[0].0.metadata(&path).unwrap());
         let file = reading.open(&start).unwrap();
         let names = reading.sift(b"", names);
         let Done::Contents(_, contents, _) = self.ahead.share_out(start, false, file, names) else {
@@ -1180,7 +1198,7 @@ impl Ahead {
         let open = crate::fsops::listed_open_descriptor_count(limit).or_else(|| {
             // Without a list, take the lowest free one as their number.
             let start = RelativePath::new(b"").ok()?;
-            let next = self.reading.root.open_directory(&start).ok()?;
+            let next = self.reading.bases[0].0.open_directory(&start).ok()?;
             usize::try_from(next.as_raw_fd()).ok()
         });
         open.map_or(0, |open| limit.saturating_sub(open as u64))
@@ -1208,7 +1226,7 @@ impl Ahead {
     /// Read a directory. What the walk needs `now` does not come whole if it
     /// has more names than two parts, so that the first are there soon.
     fn read(&self, directory: Arc<Directory>, now: bool) -> Result<Done> {
-        let root = &self.reading.root;
+        let root = self.reading.root(&directory);
         let path = self.reading.path(&directory);
         if let Some(source) = self.reading.hold {
             super::hold_descriptor_directory_for_test(&path, source)?;
@@ -1408,8 +1426,7 @@ mod tests {
 
     fn reading(root: &Path) -> Reading {
         Reading {
-            root: Arc::new(Root::open(root).unwrap()),
-            base: Vec::new(),
+            bases: vec![(Arc::new(Root::open(root).unwrap()), Vec::new())],
             ignore: None,
             report_ignored: false,
             link_targets: true,
@@ -1423,7 +1440,7 @@ mod tests {
         /// A walk's start at `path`, as that is now.
         fn start_at(&mut self, path: &str) -> Arc<Directory> {
             let seen = RelativePath::new(path.as_bytes()).unwrap();
-            let seen = self.ahead.reading.root.metadata(&seen).unwrap();
+            let seen = self.ahead.reading.bases[0].0.metadata(&seen).unwrap();
             self.start(path.as_bytes(), seen)
         }
 
@@ -1591,6 +1608,34 @@ mod tests {
             assert!(sorted.map(|path| place(0, path)).is_sorted());
             assert!(place(255, "") < place(255, "z"));
             assert!(place(255, "z") < place(256, ""));
+        }
+    }
+
+    /// Each start is found beneath a base of its own, in whichever root.
+    #[test]
+    fn starts_can_lie_in_different_roots() {
+        let directory = crate::test_support::tempdir().unwrap();
+        for path in ["x/one/in/file", "y/two/in/other"] {
+            fs::create_dir_all(directory.path().join(path)).unwrap();
+        }
+        let root = |path: &str| Arc::new(Root::open(&directory.path().join(path)).unwrap());
+        let reading = Reading {
+            bases: vec![(root("x"), b"one".to_vec()), (root("y/two"), Vec::new())],
+            ..reading(directory.path())
+        };
+        for threads in [0, 2] {
+            let mut reader = reader(reading.clone(), threads, Duration::ZERO);
+            let starts = reading.bases.iter().map(|(root, base)| {
+                let base = RelativePath::new(base).unwrap();
+                reader.start(b"", root.metadata(&base).unwrap())
+            });
+            let starts: Vec<_> = starts.collect();
+            for (start, path) in starts.iter().zip(["in/file", "in/other"]) {
+                let [inner] = below(reader.entries(start)).try_into().ok().unwrap();
+                let [last] = below(reader.entries(&inner)).try_into().ok().unwrap();
+                assert_eq!(reader.path(&last), path.as_bytes());
+                assert!(reader.entries(&last).is_empty());
+            }
         }
     }
 
@@ -2064,7 +2109,7 @@ mod tests {
             (Batching::Minimal, 0),
         ] {
             let reading = reading(directory.path());
-            reading.root.assume_network_file_system_for_test();
+            reading.bases[0].0.assume_network_file_system_for_test();
             let mut reader = Reader::for_scan(reading, batches, PART);
             reader.patience = Duration::ZERO;
             reader.ahead.job_pace.store(1 << 40, Relaxed);
@@ -2080,6 +2125,33 @@ mod tests {
         }
     }
 
+    /// So it does if only a later start is there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn any_start_on_network_storage_counts() {
+        let here = crate::test_support::tempdir().unwrap();
+        let Ok(other) = tempfile::Builder::new().tempdir_in("/dev/shm") else {
+            return;
+        };
+        let device = |path: &Path| fs::metadata(path).unwrap().dev();
+        if device(here.path()) == device(other.path()) {
+            return;
+        }
+        let base = |path: &Path| (Arc::new(Root::open(path).unwrap()), Vec::new());
+        for network in [None, Some(here.path()), Some(other.path())] {
+            let bases = [here.path(), here.path(), other.path(), other.path()].map(base);
+            let on_it = |root: &Root| Some(root.identity().dev) == network.map(device);
+            for (root, _) in bases.iter().filter(|(root, _)| on_it(root)) {
+                root.assume_network_file_system_for_test();
+            }
+            let reading = Reading {
+                bases: bases.into(),
+                ..reading(here.path())
+            };
+            assert_eq!(reading.starts_on_network(), network.is_some());
+        }
+    }
+
     /// A scan of large directories that waits each time it has sent `part`
     /// entries, until they are taken.
     struct HeldScan {
@@ -2092,7 +2164,8 @@ mod tests {
     impl HeldScan {
         fn start(root: &Path, part: usize, held: usize) -> Self {
             let reading = reading(root);
-            let seen = RelativePath::new(b"").and_then(|path| reading.root.metadata(&path));
+            let root = reading.bases[0].0.clone();
+            let seen = RelativePath::new(b"").and_then(|path| root.metadata(&path));
             let mut reader = Reader::for_scan(reading, Batching::Normal, part);
             reader.patience = Duration::ZERO;
             reader.ahead.job_pace.store(1 << 40, Relaxed);
@@ -2102,17 +2175,16 @@ mod tests {
                 reader,
                 batches: Batching::Normal,
                 together: 8,
-                starts: vec![(Vec::new(), seen.unwrap())],
+                scans: vec![vec![(Vec::new(), seen.unwrap())]],
             };
             let (tx, rx) = std::sync::mpsc::sync_channel(0);
             std::thread::spawn(move || {
                 // It stops when the test does.
-                let mut events = super::super::Events {
+                let _ = scan.walk(&mut super::super::Events {
                     tx,
                     chunk: Vec::new(),
                     size: part,
-                };
-                let _ = scan.walk(&mut events, &mut 0);
+                });
             });
             Self {
                 ahead,
@@ -2403,7 +2475,7 @@ mod tests {
         let mut starting = reader_with(reading.clone(), 16, Duration::ZERO, extent);
         let start = starting.start_at("");
         // With so few, there are to be few threads or none.
-        reading.root.assume_network_file_system_for_test();
+        reading.bases[0].0.assume_network_file_system_for_test();
         for (free, most) in [(400, LOCAL_THREADS), (150, 0)] {
             let mut limits = crate::fsops::nofile_limits().unwrap();
             let open = crate::fsops::listed_open_descriptor_count(limits.rlim_cur);

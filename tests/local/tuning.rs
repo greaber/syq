@@ -497,7 +497,7 @@ fn source_fd_preflight_rejects_shared_worker_boundary_before_destination_creatio
     ]);
     // Local and remote-TCP sources feed the same shared-worker count into FD
     // admission. At 64 workers the conservative exact-leaf model plus the 64
-    // cross-session destination claims requires current_open + 1764 slots. Use
+    // cross-session destination claims requires current_open + 1636 slots. Use
     // a portable low limit here to verify that admission fails before
     // destination creation; the exact per-worker arithmetic, including the
     // uncached hash descriptor, is asserted in the FsOps unit test. The child
@@ -545,13 +545,13 @@ fn source_fd_preflight_rejects_shared_worker_boundary_before_destination_creatio
         .parse()
         .unwrap();
     // Conservatively budget every selector as parent + exact object for the
-    // registry, control, and all 64 shared workers, plus worker/cache reserve.
+    // registry and for all connections together, plus worker/cache reserve.
     // Linux still reserves its direct-copy claims. macOS disables optional
     // clone claims under descriptor pressure before ordinary admission fails.
     let copy_local_claims = if cfg!(target_os = "linux") { 64 * 3 } else { 0 };
     assert_eq!(
         required,
-        current_open + 1572 + copy_local_claims,
+        current_open + 1444 + copy_local_claims,
         "{stderr}"
     );
     assert!(

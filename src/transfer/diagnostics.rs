@@ -218,7 +218,12 @@ pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
     }
 }
 
-pub(super) fn print_transport_diagnostics(args: &Args, src: &Endpoint, dst: &Endpoint) {
+pub(super) fn print_transport_diagnostics(
+    args: &Args,
+    connections: usize,
+    src: &Endpoint,
+    dst: &Endpoint,
+) {
     if args.quiet || args.verbose < 2 {
         return;
     }
@@ -230,7 +235,7 @@ pub(super) fn print_transport_diagnostics(args: &Args, src: &Endpoint, dst: &End
         }
     }
     let remote = src.is_remote() || dst.is_remote();
-    let unit = match (remote, args.transfer.connections) {
+    let unit = match (remote, connections) {
         (true, 1) => "connection",
         (true, _) => "connections",
         (false, 1) => "worker",
@@ -257,17 +262,17 @@ pub(super) fn print_transport_diagnostics(args: &Args, src: &Endpoint, dst: &End
         };
         crate::output::diagnostic!(
             "syq: concurrency: target {} {unit} ({policy}){dry}",
-            args.transfer.connections
+            connections
         );
     } else if args.dry_run {
         crate::output::diagnostic!(
             "syq: concurrency: a real transfer would start with {} {unit} ({policy}); dry-run starts no workers",
-            args.transfer.connections
+            connections
         );
     } else {
         crate::output::diagnostic!(
             "syq: concurrency: starting with {} {unit} ({policy})",
-            args.transfer.connections
+            connections
         );
     }
 }

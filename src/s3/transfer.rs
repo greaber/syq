@@ -578,6 +578,14 @@ impl Engine {
             tuning.requests.share(shared.clone());
             source.tuning.requests.share(shared);
         }
+        // With a bandwidth limit, requests wait for each other.
+        if matches!(options.route, Route::Upload | Route::Download)
+            && options.retries > 0
+            && args.transfer.bwlimit_bytes == 0
+        {
+            let progress = progress.clone();
+            tuning.follow_requests(move || progress.bytes_left());
+        }
         super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Arc::new(Self {
@@ -998,6 +1006,9 @@ impl Engine {
                             }
                             error
                         });
+                        if matches!(result, Ok(Outcome::Skipped(_))) {
+                            engine.progress.bytes_skipped.fetch_add(job.size, Relaxed);
+                        }
                         engine.settle(
                             job.key.as_bytes(),
                             &job.path,
@@ -2276,32 +2287,37 @@ impl Engine {
                         let body = request_payload(payload.as_ref(), &source).await?;
                         content_md5(&body, 0, size, self.go_on(None)).await
                     },
-                    |content_md5| {
+                    |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        async move {
-                            self.check_cancelled()?;
-                            // A streamed PUT must still name the selected file on every attempt.
-                            let payload = request_payload(payload.as_ref(), source).await?;
-                            let body = upload_body(&payload, 0, size, None);
-                            self.pace(size).await?;
-                            let result = self
-                                .client
-                                .put_object()
-                                .bucket(&self.options.bucket)
-                                .key(&source.key)
-                                .body(body)
-                                .content_length(size as i64)
-                                .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
-                                .set_content_md5(content_md5)
-                                .set_metadata(Some(metadata.encode()))
-                                .set_if_none_match(must_be_new.then(|| "*".into()))
-                                .customize()
-                                .config_override(super::client::upload_config())
-                                .disable_payload_signing()
-                                .send()
-                                .await;
-                            Ok(result)
-                        }
+                        slot.upload(size, None, move |report| {
+                            let content_md5 = content_md5.clone();
+                            async move {
+                                self.check_cancelled()?;
+                                // A streamed PUT must still name the selected file on every attempt.
+                                let payload = request_payload(payload.as_ref(), source).await?;
+                                let body = report.on(upload_body(&payload, 0, size, None));
+                                self.pace(size).await?;
+                                let result = self
+                                    .client
+                                    .put_object()
+                                    .bucket(&self.options.bucket)
+                                    .key(&source.key)
+                                    .body(body)
+                                    .content_length(size as i64)
+                                    .set_checksum_sha256(
+                                        algorithm.header(Algorithm::Sha256, checksum),
+                                    )
+                                    .set_content_md5(content_md5)
+                                    .set_metadata(Some(metadata.encode()))
+                                    .set_if_none_match(must_be_new.then(|| "*".into()))
+                                    .customize()
+                                    .config_override(super::client::upload_config())
+                                    .disable_payload_signing()
+                                    .send()
+                                    .await;
+                                Ok(result)
+                            }
+                        })
                     },
                 )
                 .await?
@@ -2434,7 +2450,7 @@ impl Engine {
                         let slot = self.tuning.requests.acquire();
                         let mut slot = self.unless_failed(failed, slot).await?;
                         let payload = request_payload(payload.as_ref(), source).await?;
-                        let payload = &payload;
+                        let (payload, held) = (&payload, &slot);
                         // The body would start with this chunk anyway.
                         let first = length.min(super::file_body::CHUNK as u64);
                         let started = std::time::Instant::now();
@@ -2455,38 +2471,50 @@ impl Engine {
                         let (output, sent) = request
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
-                                |content_md5| async move {
-                                    // Another part may have failed since the last attempt.
-                                    self.go_on(Some(failed))()?;
-                                    if read_first.load(Relaxed) {
-                                        self.read_part_ahead(payload, (offset, length), failed)
-                                            .await?;
-                                    }
-                                    let sent = unread.then(super::file_body::SentHash::default);
-                                    let body = upload_body(payload, offset, length, sent.clone());
-                                    self.pace(length).await?;
-                                    let started = std::time::Instant::now();
-                                    let result = self
-                                        .client
-                                        .upload_part()
-                                        .bucket(&self.options.bucket)
-                                        .key(&source.key)
-                                        .upload_id(&upload.upload_id)
-                                        .part_number(number)
-                                        .body(body)
-                                        .content_length(length as i64)
-                                        .set_checksum_sha256(
-                                            algorithm.header(Algorithm::Sha256, checksum),
-                                        )
-                                        .set_content_md5(content_md5)
-                                        .customize()
-                                        .config_override(super::client::upload_config())
-                                        .disable_payload_signing()
-                                        .send()
-                                        .await;
-                                    // If it failed, that may be why.
-                                    read_first.store(slow(started.elapsed()), Relaxed);
-                                    Ok(result.map(|output| (output, sent)))
+                                |content_md5: Option<String>| {
+                                    held.upload(length, Some(failed), move |report| {
+                                        let content_md5 = content_md5.clone();
+                                        async move {
+                                            // Another part may have failed since the last attempt.
+                                            self.go_on(Some(failed))()?;
+                                            if read_first.load(Relaxed) {
+                                                self.read_part_ahead(
+                                                    payload,
+                                                    (offset, length),
+                                                    failed,
+                                                )
+                                                .await?;
+                                            }
+                                            let sent =
+                                                unread.then(super::file_body::SentHash::default);
+                                            let body =
+                                                upload_body(payload, offset, length, sent.clone());
+                                            let body = report.on(body);
+                                            self.pace(length).await?;
+                                            let started = std::time::Instant::now();
+                                            let result = self
+                                                .client
+                                                .upload_part()
+                                                .bucket(&self.options.bucket)
+                                                .key(&source.key)
+                                                .upload_id(&upload.upload_id)
+                                                .part_number(number)
+                                                .body(body)
+                                                .content_length(length as i64)
+                                                .set_checksum_sha256(
+                                                    algorithm.header(Algorithm::Sha256, checksum),
+                                                )
+                                                .set_content_md5(content_md5)
+                                                .customize()
+                                                .config_override(super::client::upload_config())
+                                                .disable_payload_signing()
+                                                .send()
+                                                .await;
+                                            // If it failed, that may be why.
+                                            read_first.store(slow(started.elapsed()), Relaxed);
+                                            Ok(result.map(|output| (output, sent)))
+                                        }
+                                    })
                                 },
                             )
                             .await?
@@ -4174,9 +4202,10 @@ impl Engine {
                 .iter()
                 .any(|digest| digest.algorithm == HashAlgorithm::Blake3);
         let workers = self.part_workers();
-        let output = match super::writer::Writer::with_readback(
+        let output = match self.download_writer(
             file.clone(),
             object.size,
+            Some(part_size),
             !part_size.is_multiple_of(4096)
                 || digests
                     .iter()
@@ -4260,6 +4289,7 @@ impl Engine {
                             )
                             .await?;
                         output.flush().await?;
+                        output.write_back(offset, length);
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
                     let result = if parallel {
@@ -4385,6 +4415,24 @@ impl Engine {
         }
         state.clear()?;
         Ok(downloaded(object.size))
+    }
+    fn download_writer(
+        &self,
+        file: Arc<std::fs::File>,
+        size: u64,
+        part_size: Option<u64>,
+        readback: bool,
+    ) -> Result<super::writer::Writer> {
+        let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        // Ranges that are written in different ways may not share a page.
+        let shared = part_size.is_some_and(|size| !size.is_multiple_of(super::writer::page()));
+        // A move removes the source next. Do not leave more of what is then
+        // the only copy unwritten than necessary.
+        Ok(if shared || self.args.copy_policy.moving {
+            writer.without_page_cache()
+        } else {
+            writer
+        })
     }
     fn download_digests(&self, metadata: &Metadata, expected: Option<&Digest>) -> Vec<Digest> {
         let mut digests = expected.cloned().into_iter().collect::<Vec<_>>();
@@ -4585,8 +4633,7 @@ impl Engine {
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
         let mut cleanup = PartialCleanup::new(root, partial.clone(), identity);
-        let output =
-            super::writer::Writer::with_readback(file.clone(), object.size, digests.len() > 1)?;
+        let output = self.download_writer(file.clone(), object.size, None, digests.len() > 1)?;
         let copied = self
             .download_fast_range(
                 object,
