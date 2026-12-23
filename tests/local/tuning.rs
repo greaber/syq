@@ -2299,13 +2299,14 @@ fn tuning_history_infers_start_from_measurements_and_honors_explicit_controls() 
 #[test]
 fn a_small_copy_starts_only_the_learned_workers_that_it_has_files_for() {
     // An update, and named files for a new directory, whose workers start from
-    // another plan if one file is too large for a batch.
+    // another plan if one file is too large for a batch. Outside Linux that is
+    // one over 4 MiB.
     for named in [false, true] {
         let t = Tmp::new();
         let source = |n: u64| format!("source/file-{n}");
         let write_all = |seed: u64| {
             for n in 0..100 {
-                let len = if n == 0 { 100 << 10 } else { 4096 };
+                let len = if n == 0 { 5 << 20 } else { 4096 };
                 write(&t.path(&source(n)), &prng(len, seed + n));
             }
         };
