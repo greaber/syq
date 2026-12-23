@@ -1527,18 +1527,18 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&Response::Err("invalid scan batch".into()))?;
                 continue;
             }
-            let batches = scan_batches(ordinary && roots[0].1.is_some(), capacity);
-            let left_out = (&*ignore, report_ignored);
-            let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches));
-            // What fails here fails again for the root it concerns.
-            let named = named.and_then(Result::ok);
-            // The patterns are kept, and copied for each scan.
-            let patterns = 2 * ignore.iter().map(String::len).sum::<usize>();
+            // The patterns are kept twice, and copied for each scan.
+            let patterns = 3 * ignore.iter().map(String::len).sum::<usize>();
             let grown = request_hold.as_mut().map(|hold| hold.grow(patterns));
             if let Some(Err(error)) = grown {
                 w.write_msg(&Response::Err(format!("{error:#}")))?;
                 continue;
             }
+            let batches = scan_batches(ordinary && roots[0].1.is_some(), capacity);
+            let left_out = (&*ignore, report_ignored);
+            let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches));
+            // What fails here fails again for the root it concerns.
+            let named = named.and_then(Result::ok);
             scans = Some(PendingScans {
                 roots: roots.into(),
                 ignore,
