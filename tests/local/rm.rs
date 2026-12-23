@@ -1007,6 +1007,7 @@ fn removing_a_deep_tree_takes_no_more_stack_than_a_flat_one() {
     for name in ["a", "b", "c", "d", "e", "f"] {
         deep_tree(&t.path(&format!("tree/{name}")), b"d", 3000, 1);
     }
+    deep_tree(&t.path("tree/g"), b"d", 10_000, 1);
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .args(["rm", "--performance-tuning", "workers=1"])

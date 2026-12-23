@@ -268,19 +268,6 @@ pub struct TypeFacts {
     /// process's atomic write and returns 0. Set it for each type by name,
     /// never through a shared base: overlayfs shares one with them.
     pub quiet_close: bool,
-    /// Listing a directory gives each entry the inode number that `stat`
-    /// reports for it, except at a mount point and for a Btrfs subvolume,
-    /// where it is another one. FUSE servers can make numbers up, SMB can stop
-    /// using the server's, NFS passes on what the server's own filesystem
-    /// lists, and overlayfs can list others when its layers are on different
-    /// filesystems.
-    pub listed_inodes: bool,
-    /// From this size on, many workers at once may remove files from one
-    /// directory: freeing what a file held takes time, but not the directory's
-    /// lock. On XFS, Btrfs and ZFS they wait for each other in that as well. A
-    /// few were up to a third faster there for files of 128 KiB to 8 MiB, with
-    /// 4 processors and, on XFS and ZFS, with 96.
-    pub large_to_remove: u64,
 }
 
 /// A filesystem type syq knows nothing about.
@@ -300,8 +287,6 @@ pub const UNKNOWN_TYPE: TypeFacts = TypeFacts {
     direct_io_tested: false,
     bounds_replacement: true,
     quiet_close: false,
-    listed_inodes: false,
-    large_to_remove: 128 << 10,
 };
 
 /// A filesystem whose rename handler refuses the flags it lacks, with
@@ -393,7 +378,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         measured_local_source: true,
         direct_io_tested: true,
         quiet_close: true,
-        listed_inodes: true,
         ..LOCAL_TYPE
     },
     // xfs_vn_rename. XFS frees inodes per allocation group and replaces
@@ -406,8 +390,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         direct_io_tested: true,
         bounds_replacement: false,
         quiet_close: true,
-        listed_inodes: true,
-        large_to_remove: 16 << 20,
         ..LOCAL_TYPE
     },
     // btrfs_rename2
@@ -415,8 +397,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         magic: BTRFS_SUPER_MAGIC,
         kind: "btrfs",
         quiet_close: true,
-        listed_inodes: true,
-        large_to_remove: 16 << 20,
         ..LOCAL_TYPE
     },
     // shmem_rename2
@@ -425,7 +405,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         kind: "tmpfs",
         local_userspace_copy: true,
         quiet_close: true,
-        listed_inodes: true,
         ..LOCAL_TYPE
     },
     // ovl_rename_start
@@ -441,8 +420,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         kind: "zfs",
         serialized_writes: false,
         quiet_close: true,
-        listed_inodes: true,
-        large_to_remove: 16 << 20,
         ..LOCAL_TYPE
     },
     TypeFacts {
@@ -450,7 +427,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         kind: "f2fs",
         leases_show_writers: false,
         quiet_close: true,
-        listed_inodes: true,
         ..LOCAL_TYPE
     },
     TypeFacts {
@@ -1653,26 +1629,6 @@ mod tests {
             _ => return false,
         };
         linux_profile(file_system_type, &file, FileSystemKey::Device(0)).symlink_times
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn facts_about_removals_hold_only_for_the_types_they_were_checked_on() {
-        let known_for = |fact: fn(&TypeFacts) -> bool| {
-            assert!(!fact(type_facts(0x1234_5678)));
-            let known = KNOWN_TYPES.iter().filter(|facts| fact(facts));
-            let mut kinds: Vec<_> = known.map(|facts| facts.kind).collect();
-            kinds.sort();
-            kinds
-        };
-        assert_eq!(
-            known_for(|facts| facts.listed_inodes),
-            ["btrfs", "ext", "f2fs", "tmpfs", "xfs", "zfs"]
-        );
-        assert_eq!(
-            known_for(|facts| facts.large_to_remove != UNKNOWN_TYPE.large_to_remove),
-            ["btrfs", "xfs", "zfs"]
-        );
     }
 
     #[cfg(target_os = "linux")]

@@ -225,6 +225,12 @@ type MountedCase<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
 /// mount in one, except on GitHub, whose workflows allow it.
 #[cfg(target_os = "linux")]
 pub(super) fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
+    run_with_mounts(t, mounts, &[&[env!("CARGO_BIN_EXE_syq")], args].concat())
+}
+
+/// The same with any command, which may change the mounts.
+#[cfg(target_os = "linux")]
+fn run_with_mounts(t: &Tmp, mounts: &[(&str, &str)], command: &[&str]) -> Option<Output> {
     let run = |mounts: &[(&str, &str)], command: &[&str]| {
         let mut unshare = Command::new("unshare");
         unshare
@@ -254,7 +260,7 @@ pub(super) fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -
     if !allowed {
         return None;
     }
-    Some(run(mounts, &[&[env!("CARGO_BIN_EXE_syq")], args].concat()).unwrap())
+    Some(run(mounts, command).unwrap())
 }
 
 /// A second mount gives a source directory a path in the destination that its
@@ -2896,5 +2902,73 @@ fn removal_and_moves_reach_below_mounts_inside_a_tree() {
                 assert_eq!(read(&copy), contents.as_bytes());
             }
         }
+    }
+}
+
+/// A move copies what is mounted over a file in the tree. If the mount is gone
+/// by the time it removes the sources, the file that was under it shows, which
+/// it has not copied.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_move_keeps_a_file_that_a_mount_covered_while_it_copied() {
+    let t = Tmp::new();
+    write(&t.path("tree/file"), b"under the mount");
+    write(&t.path("mounted"), b"mounted");
+    // Copying this takes a while.
+    write(&t.path("tree/large"), &vec![b'x'; 3 << 20]);
+    // A move to a name that exists copies and removes.
+    fs::create_dir_all(t.path("dst/tree")).unwrap();
+    let script = r#"
+        "$1" mv tree --into dst --resource-limits bandwidth=2M &
+        for i in $(seq 1000); do
+            [ "$(cat dst/tree/file 2>/dev/null)" = mounted ] && break
+            sleep 0.01
+        done
+        umount --lazy tree/file
+        [ ! -e dst/tree/large ] || echo "the copy was over already"
+        wait $!
+    "#;
+    let command = ["sh", "-euc", script, "sh", env!("CARGO_BIN_EXE_syq")];
+    let Some(output) = run_with_mounts(&t, &[("mounted", "tree/file")], &command) else {
+        return;
+    };
+    assert_output_ok(&output);
+    let late = String::from_utf8_lossy(&output.stdout).contains("the copy was over already");
+    assert!(!late, "{output:?}");
+    assert_eq!(read(&t.path("dst/tree/file")), b"mounted");
+    assert_eq!(read(&t.path("tree/file")), b"under the mount");
+    assert!(!t.path("tree/large").exists());
+    assert!(stderr_of(&output).contains("kept"), "{output:?}");
+}
+
+/// Only regular files are partial files. What counts is what is visible under
+/// such a name, not what a mount covers.
+#[cfg(target_os = "linux")]
+#[test]
+fn clean_partials_goes_by_what_is_mounted_over_a_name() {
+    let partial = ".file.syq-tmp.abcdefgh234567ab";
+    for (fifo_on_top, planned, code) in [(true, 0, 0), (false, 1, 23)] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("tree")).unwrap();
+        let (file, fifo) = if fifo_on_top {
+            (format!("tree/{partial}"), "mounted".to_owned())
+        } else {
+            ("mounted".to_owned(), format!("tree/{partial}"))
+        };
+        write(&t.path(&file), b"x");
+        mkfifo(&t.path(&fifo));
+        let place = format!("tree/{partial}");
+        let mounts = [("mounted", place.as_str())];
+        let preview = ["clean-partials", "--dry-run", "-v", "tree"];
+        let Some(output) = syq_with_mounts(&t, &mounts, &preview) else {
+            return;
+        };
+        assert_output_ok(&output);
+        let listed = [&output.stdout[..], &output.stderr[..]].concat();
+        let listed = String::from_utf8_lossy(&listed).matches(partial).count();
+        assert_eq!(listed, planned, "{output:?}");
+        let output = syq_with_mounts(&t, &mounts, &["clean-partials", "tree"]).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(t.path(&place).symlink_metadata().is_ok());
     }
 }

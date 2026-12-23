@@ -46,18 +46,18 @@ impl<T: Work> Pool<T> {
         self.queue(task, pending)
     }
 
-    /// Queue a task that this worker could do itself, unless the others have
-    /// enough to do. Returns whether it is queued.
-    pub(crate) fn offer(&self, task: T) -> bool {
+    /// Queue a task that this worker could do itself, or return it if the
+    /// others have enough to do.
+    pub(crate) fn offer(&self, task: T) -> Result<(), T> {
         let pending = {
             let mut pending = self.pending.lock().unwrap();
             if *pending >= self.enough() {
-                return false;
+                return Err(task);
             }
             *pending += 1;
             *pending
         };
-        self.queue(task, pending).is_ok()
+        self.queue(task, pending)
     }
 
     /// Queue a task that was counted as pending.
@@ -349,8 +349,8 @@ impl<T: Work> Executor<T> {
         let mut sampled = Instant::now();
         let mut completed = 0;
         loop {
-            // The coordinator never takes the workers' inline fallback: it
-            // must keep draining outcomes and detecting a disconnected client.
+            // The coordinator does no task itself: it must keep draining
+            // outcomes and detecting a disconnected client.
             while let Some(task) = next.take() {
                 *self.pool.pending.lock().unwrap() += 1;
                 let sent = self

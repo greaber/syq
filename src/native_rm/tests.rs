@@ -136,7 +136,7 @@ fn selector_grammar_distinguishes_unconfined_and_rooted_bases() {
 fn names_in(job: &DirectoryJob) -> Vec<Vec<u8>> {
     let listing = read_directory(job, false).unwrap();
     let name = |entry| found_name(&listing.names, entry).to_bytes().to_vec();
-    let entries = listing.found.iter().chain(&listing.unknown);
+    let entries = listing.files.iter().chain(&listing.unknown);
     entries.map(name).collect()
 }
 
@@ -592,7 +592,6 @@ fn parked_removal_workers_wake_for_growth_cancellation_and_released_capacity() {
 fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_accounting() {
     let temp = crate::test_support::tempdir().unwrap();
     let directory = File::open(temp.path()).unwrap();
-    let dev = identity_from_file(&directory).unwrap().dev;
     let parent = Arc::new(DirectoryJob {
         selector: 0,
         directory,
@@ -605,8 +604,6 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
         partials_only: false,
         shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
-        dev,
-        file_system: FileSystem::UNKNOWN,
         emptied: Mutex::default(),
     });
     let mut names = Vec::new();
@@ -658,7 +655,6 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
 
 fn scan_job(directory: &std::path::Path) -> Arc<DirectoryJob> {
     let directory = File::open(directory).unwrap();
-    let dev = identity_from_file(&directory).unwrap().dev;
     Arc::new(DirectoryJob {
         selector: 0,
         directory,
@@ -671,8 +667,6 @@ fn scan_job(directory: &std::path::Path) -> Arc<DirectoryJob> {
         partials_only: false,
         shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
-        dev,
-        file_system: FileSystem::UNKNOWN,
         emptied: Mutex::default(),
     })
 }
@@ -1139,6 +1133,11 @@ fn a_file_replaced_during_a_removal_goes_but_a_directory_in_its_place_stays() {
                 .all(|name| tree.join(name).join("inside").exists()));
             // Each of them, and the directory they are in.
             assert_eq!(failed.len(), replaced.len() + 1);
+            let conflicts = failed.iter().filter(|outcome| {
+                let failure = outcome.failure.as_ref().unwrap();
+                failure.class == NativeRemoveErrorClass::Conflict
+            });
+            assert_eq!(conflicts.count(), replaced.len());
         } else {
             assert!(failed.is_empty() && !tree.exists(), "{failed:?}");
         }
@@ -1354,7 +1353,7 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
 fn found_in(job: &Arc<DirectoryJob>) -> Arc<Contents> {
     let listing = read_directory(job, false).unwrap();
     let names = Arc::new(listing.names);
-    let entries = listing.unknown.iter().chain(&listing.found);
+    let entries = listing.unknown.iter().chain(&listing.files);
     let entries = entries.map(|entry| Found {
         name: entry.name,
         identity: metadata_at_cstring(
@@ -1373,11 +1372,10 @@ fn found_in(job: &Arc<DirectoryJob>) -> Arc<Contents> {
 fn a_few_workers_remove_small_files_while_any_number_free_large_ones() {
     const LARGE: usize = 8;
     let temp = crate::test_support::tempdir().unwrap();
-    let from = FileSystem::of(&File::open(temp.path()).unwrap()).large_file;
     let tree = temp.path().join("tree");
     fs::create_dir(&tree).unwrap();
     for i in 0..120 {
-        let (kind, size) = [("small", from - 1), ("large", from)][usize::from(i % 5 == 0)];
+        let (kind, size) = [("small", 1), ("large", LARGE_FILE)][usize::from(i % 5 == 0)];
         let file = File::create(tree.join(format!("{kind}{i}"))).unwrap();
         file.set_len(size).unwrap();
     }
@@ -1492,13 +1490,19 @@ fn workers_share_even_a_few_slow_entries() {
 #[test]
 fn a_large_file_is_checked_again_after_asking_others_to_join() {
     let temp = crate::test_support::tempdir().unwrap();
-    for (name, size) in [("large", FileSystem::UNKNOWN.large_file), ("small", 1)] {
+    for (name, size) in [("large", LARGE_FILE), ("small", 1)] {
         let file = File::create(temp.path().join(name)).unwrap();
         file.set_len(size).unwrap();
     }
     let mut job = scan_job(temp.path());
+    // A move has copied both.
+    let mut listed = Listed::default();
+    for name in [&b"large"[..], b"small"] {
+        let identity = metadata_at(job.directory.as_raw_fd(), name).unwrap();
+        listed.insert(listed_key(identity, name));
+    }
     Arc::get_mut(&mut job).unwrap().shared = Arc::new(Shared {
-        listed: Some(Arc::default()),
+        listed: Some(Arc::new(listed)),
         ..Shared::default()
     });
     let mut contents = found_in(&job);
@@ -1512,11 +1516,11 @@ fn a_large_file_is_checked_again_after_asking_others_to_join() {
         // To ask others, the worker needs this lock.
         let pending = pool.pending.lock().unwrap();
         let worker = scope.spawn(|| process_task(&pool, Task::Contents(contents.clone())));
-        // It leaves the small file to them once it has looked at the large one.
+        // It does so once it has looked at the large one. Then another part of
+        // the directory's removal is counted.
         let deadline = Instant::now() + Duration::from_secs(10);
-        let left = || -> usize { contents.left.lock().unwrap().iter().map(Range::len).sum() };
-        while left() != 1 {
-            assert!(Instant::now() < deadline, "the small file is not left");
+        while job.remaining.load(Ordering::SeqCst) != 2 {
+            assert!(Instant::now() < deadline, "it does not ask others");
             std::thread::sleep(Duration::from_millis(1));
         }
         fs::write(temp.path().join("new"), b"not copied").unwrap();
@@ -1537,7 +1541,7 @@ fn nothing_else_is_removed_between_checking_and_removing_a_large_file() {
     let temp = crate::test_support::tempdir().unwrap();
     for i in 0..5 {
         let file = File::create(temp.path().join(format!("f{i}"))).unwrap();
-        file.set_len(FileSystem::UNKNOWN.large_file).unwrap();
+        file.set_len(LARGE_FILE).unwrap();
     }
     // This queue is always full.
     let (pool, _queued, _sent) = pool_of(0, 4);
@@ -1580,21 +1584,31 @@ fn a_worker_that_was_paused_removes_nothing_after_a_cancellation() {
     assert_eq!(job.remaining.load(Ordering::SeqCst), 0);
 }
 
-/// Looking an entry up can take a round trip to a server. `clean-partials`
-/// does so only for what it may remove, and for directories.
+/// Looking an entry up can take a round trip to a server. An ordinary removal
+/// does so only for directories, and `clean-partials` for those and for what
+/// has the name of a partial file. What a listing says of an entry is not
+/// always what is there, so a dry run looks everything up.
 #[test]
-fn a_listing_for_partial_files_leaves_out_the_others() {
+fn only_what_a_listing_does_not_decide_is_looked_up() {
     let temp = crate::test_support::tempdir().unwrap();
     let partial = ".file.syq-tmp.abcdefgh234567ab";
+    let link = partial.replace("file", "link");
     assert!(is_cleanable_partial(partial.as_bytes()));
     for name in ["file", partial, "file.syq-tmp"] {
         fs::write(temp.path().join(name), b"x").unwrap();
     }
     fs::create_dir(temp.path().join("directory")).unwrap();
-    symlink("file", temp.path().join(partial.replace("file", "link"))).unwrap();
+    symlink("file", temp.path().join(&link)).unwrap();
     let mut job = scan_job(temp.path());
-    Arc::get_mut(&mut job).unwrap().partials_only = true;
-    for dry_run in [false, true] {
+    let files = [partial, &link, "file", "file.syq-tmp"];
+    let all = [partial, &link, "directory", "file", "file.syq-tmp"];
+    for (partials_only, dry_run, by_name, looked_up) in [
+        (false, false, &files[..], &["directory"][..]),
+        (false, true, &[], &all),
+        (true, false, &[], &[partial, &link, "directory"]),
+        (true, true, &[], &[partial, &link, "directory"]),
+    ] {
+        Arc::get_mut(&mut job).unwrap().partials_only = partials_only;
         let listing = read_directory(&job, dry_run).unwrap();
         let named = |entries: &[Found]| -> Vec<_> {
             let names = entries
@@ -1604,14 +1618,146 @@ fn a_listing_for_partial_files_leaves_out_the_others() {
             names.sort();
             names
         };
-        // A dry run reports inode numbers, which this job's listing lacks.
-        let (known, unknown) = (named(&listing.found), named(&listing.unknown));
-        if dry_run {
-            assert!(known.is_empty());
-            assert_eq!(unknown, [partial, "directory"]);
-        } else {
-            assert_eq!((known, unknown), (vec![partial], vec!["directory"]));
+        assert_eq!(named(&listing.files), by_name);
+        assert_eq!(named(&listing.unknown), looked_up);
+    }
+}
+
+/// A worker that hands out the last of a directory leaves it to others to
+/// report the directory. So it first reports what it has found in there itself,
+/// such as an entry that it could not look up.
+#[test]
+fn a_worker_reports_what_it_found_before_others_get_the_rest_of_a_directory() {
+    let temp = crate::test_support::tempdir().unwrap();
+    fs::create_dir(temp.path().join("directory")).unwrap();
+    let job = scan_job(temp.path());
+    let (pool, queued, sent) = pool_of(1, 2);
+    let mut worker = Worker::new(&pool);
+    let error = anyhow::anyhow!("cannot be looked up");
+    worker.report(failed_outcome(0, b"broken".to_vec(), None, 1, error));
+    let listing = read_directory(&job, false).unwrap();
+    let directories = Directories {
+        parent: job,
+        names: Arc::new(listing.names),
+        found: listing.unknown.into_iter(),
+    };
+    do_task(&mut worker, Task::Directories(directories));
+    assert!(matches!(queued.try_recv(), Ok(Task::Directory { .. })));
+    let outcomes = sent.try_recv().expect("nothing was reported");
+    assert_eq!(outcomes.unwrap().unwrap()[0].path, b"broken");
+    assert!(worker.later.is_empty());
+}
+
+/// Looking up a directory can take long, where another disk is mounted for
+/// one. Files next to it need not wait for that if another worker is free.
+#[test]
+fn others_can_remove_many_files_while_directories_are_looked_up() {
+    for (files, handed_out) in [(MANY_FILES, true), (MANY_FILES - 1, false)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        fs::create_dir(temp.path().join("directory")).unwrap();
+        for i in 0..files {
+            fs::write(temp.path().join(format!("f{i}")), b"x").unwrap();
         }
+        let (pool, queued, _sent) = pool_of(8, 4);
+        process_task(&pool, Task::Scan(scan_job(temp.path())));
+        // What it hands out first it had before it looked up the directory.
+        let first = queued.try_recv().unwrap();
+        assert_eq!(matches!(first, Task::Contents(_)), handed_out);
+        let left = names_left(temp.path()).len();
+        assert_eq!(left, if handed_out { files + 1 } else { 1 });
+    }
+}
+
+/// Each directory of a deep tree is closed once it is removed. The kernel
+/// looks through all that are still open below the next one that goes.
+#[cfg(target_os = "linux")]
+#[test]
+fn directories_are_closed_as_a_deep_tree_goes() {
+    // The last one is emptied by what removes a file in it, or by what finds
+    // nothing in it.
+    for files in [1, 0] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let mut path = temp.path().join("tree");
+        for _ in 0..20 {
+            path.push("d");
+        }
+        fs::create_dir_all(&path).unwrap();
+        for i in 0..files {
+            fs::write(path.join(format!("f{i}")), b"x").unwrap();
+        }
+        let open = Arc::new(Mutex::new(None));
+        let (noted, inside) = (open.clone(), temp.path().to_path_buf());
+        let _hook = hook_unlinks_in(temp.path(), move |_| {
+            // The last directory of all is about to go.
+            let descriptors = fs::read_dir("/proc/self/fd").unwrap().flatten();
+            let targets = descriptors.filter_map(|entry| fs::read_link(entry.path()).ok());
+            let removed = |target: &std::path::PathBuf| {
+                target.starts_with(&inside) && target.to_string_lossy().ends_with(" (deleted)")
+            };
+            *noted.lock().unwrap() = Some(targets.filter(removed).count());
+        });
+        let outcomes = remove_selectors(
+            temp.path(),
+            &[selector(b"tree", NativeRemoveKind::Directory)],
+        );
+        assert_eq!(outcomes.len(), 1 + files + 20 + 1);
+        assert_eq!(*open.lock().unwrap(), Some(0));
+    }
+}
+
+/// The last worker to let go of a directory can also be the last to hold on to
+/// all those above it. They go one after the other, not nested.
+#[cfg(target_os = "linux")]
+#[test]
+fn letting_go_of_a_deep_directory_takes_little_stack() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut job = scan_job(temp.path());
+    for _ in 0..800 {
+        let mut below = scan_job(temp.path());
+        let inside = Arc::get_mut(&mut below).unwrap();
+        inside.removal = Some(PinnedName {
+            parent: PinnedParent::Directory(job.clone()),
+            name: component_cstring(b"d").unwrap(),
+            identity: Identity::of_type(MODE_DIRECTORY),
+        });
+        inside.parent = Some(job);
+        job = below;
+    }
+    let small = std::thread::Builder::new().stack_size(32 << 10);
+    small.spawn(move || drop(job)).unwrap().join().unwrap();
+}
+
+/// A removal whose results nobody takes any more ends, whatever its workers
+/// have set aside to do themselves.
+#[test]
+fn a_cancelled_removal_ends() {
+    for workers in [1, 4, 32] {
+        let temp = crate::test_support::tempdir().unwrap();
+        for i in 0..300 {
+            let directory = temp.path().join(format!("tree/{}/d{i}/sub", i % 3));
+            fs::create_dir_all(&directory).unwrap();
+            for j in 0..10 {
+                fs::write(directory.join(format!("f{j}")), b"x").unwrap();
+            }
+        }
+        let mut batches = 0;
+        let error = remove(
+            Some(temp.path().as_os_str().as_bytes()),
+            None,
+            &[selector(b"tree", NativeRemoveKind::Directory)],
+            false,
+            false,
+            workers,
+            &mut |_| Ok(()),
+            &mut |_| {
+                // The first one only says what is to be removed.
+                batches += 1;
+                anyhow::ensure!(batches < 2, "nobody takes the results");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("nobody takes the results"));
     }
 }
 
