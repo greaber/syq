@@ -233,6 +233,15 @@ fn rsa_login_keys_over_4096_bits_sign_and_verify_and_small_ones_are_refused() {
     );
     fs::write(&large, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
     fs::set_permissions(&large, fs::Permissions::from_mode(0o600)).unwrap();
+    // Re-encode with OpenSSH so the test still exercises reading a key file
+    // written by ssh-keygen itself.
+    run(
+        Command::new("ssh-keygen")
+            .args(["-q", "-p", "-P", "", "-N", "", "-f"])
+            .arg(&large),
+        "re-encode the 5,120-bit test login key with ssh-keygen",
+    );
+    fs::set_permissions(&large, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(
         large.with_extension("pub"),
         format!("{}\n", key.public_key().to_openssh().unwrap()),

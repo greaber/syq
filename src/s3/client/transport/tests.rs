@@ -156,7 +156,9 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
 /// Whether the SDK and syq try a request again depends on the kind of error.
 #[tokio::test(start_paused = true)]
 async fn errors_are_told_apart() {
-    let client = http_client();
+    // Pre-warm TLS before pausing-clock requests so `spawn_blocking` cannot
+    // race with virtual time auto-advance before the TCP/TLS handshake runs.
+    let client = http_client_with_tls(crate::tls::client_config(), false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
 
@@ -231,15 +233,20 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
     use crate::process::CommandExt as _;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     const CHILD: &str = "SYQ_TEST_LAZY_S3_TLS_CHILD";
     const HTTP_URL: &str = "SYQ_TEST_LAZY_S3_HTTP_URL";
     const HTTPS_TRUSTED_URL: &str = "SYQ_TEST_LAZY_S3_HTTPS_TRUSTED_URL";
+    const HTTPS_TRUSTED_DER: &str = "SYQ_TEST_LAZY_S3_HTTPS_TRUSTED_DER";
     const HTTPS_UNTRUSTED_URL: &str = "SYQ_TEST_LAZY_S3_HTTPS_UNTRUSTED_URL";
 
     if std::env::var_os(CHILD).is_some() {
         let http_url = std::env::var(HTTP_URL).unwrap();
         let trusted_url = std::env::var(HTTPS_TRUSTED_URL).unwrap();
+        let trusted_der = STANDARD
+            .decode(std::env::var(HTTPS_TRUSTED_DER).unwrap())
+            .unwrap();
         let untrusted_url = std::env::var(HTTPS_UNTRUSTED_URL).unwrap();
 
         assert!(!crate::tls::roots_loaded(), "TLS roots loaded before start");
@@ -272,16 +279,58 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
             connect.https.get().is_none(),
             "plain HTTP must not initialize the HTTPS connector"
         );
-        assert!(connect
+        let unsupported = connect
             .call(http::Uri::from_static("ftp://127.0.0.1/"))
             .await
-            .is_err());
+            .unwrap_err();
+        assert!(
+            unsupported.to_string().contains("unsupported scheme ftp"),
+            "{unsupported}"
+        );
+        assert!(
+            connect.https.get().is_none(),
+            "unsupported scheme must not initialize the HTTPS connector"
+        );
+        let missing = connect
+            .call(http::Uri::from_static("/path"))
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("missing scheme"), "{missing}");
+        assert!(
+            connect.https.get().is_none(),
+            "missing scheme must not initialize the HTTPS connector"
+        );
         assert!(
             !crate::tls::roots_loaded(),
-            "unsupported schemes must not load TLS roots"
+            "unsupported or missing schemes must not load TLS roots"
         );
 
-        // First HTTPS request lazily loads system roots and speaks HTTP/1.1.
+        // Explicit trust (`with_trust` / `http_client_with_tls`) must never
+        // load system roots.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(trusted_der))
+            .unwrap();
+        let explicit_trust = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let explicit_client = with_trust(explicit_trust);
+        let response = get(&explicit_client, &trusted_url).await.unwrap();
+        let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body())
+            .collect()
+            .await
+            .unwrap()
+            .to_vec();
+        assert_eq!(body, b"secure");
+        assert!(
+            !crate::tls::roots_loaded(),
+            "explicit TLS config must not load system TLS roots"
+        );
+
+        // First lazy HTTPS request loads system roots and speaks HTTP/1.1.
         let response = get(&client, &trusted_url).await.unwrap();
         let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body())
             .collect()
@@ -320,6 +369,7 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
         let certified = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
         let pem = certified.cert.pem();
         let certificate = certified.cert.der().clone();
+        let der_b64 = STANDARD.encode(certificate.as_ref());
         let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = ServerConfig::builder_with_provider(provider)
@@ -352,11 +402,12 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
                 });
             }
         });
-        (url, pem, protocols)
+        (url, pem, der_b64, protocols)
     };
 
-    let (trusted_url, trusted_pem, trusted_protocols) = start_https(b"secure");
-    let (untrusted_url, _untrusted_pem, untrusted_protocols) = start_https(b"wrong");
+    let (trusted_url, trusted_pem, trusted_der, trusted_protocols) = start_https(b"secure");
+    let (untrusted_url, _untrusted_pem, _untrusted_der, untrusted_protocols) =
+        start_https(b"wrong");
 
     let temp = crate::test_support::tempdir().unwrap();
     let ca = temp.path().join("ca.pem");
@@ -371,6 +422,7 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
         .env(CHILD, "1")
         .env(HTTP_URL, &http_url)
         .env(HTTPS_TRUSTED_URL, &trusted_url)
+        .env(HTTPS_TRUSTED_DER, &trusted_der)
         .env(HTTPS_UNTRUSTED_URL, &untrusted_url)
         .env("SSL_CERT_FILE", &ca)
         .env_remove("SSL_CERT_DIR")
@@ -384,7 +436,7 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
     );
     assert_eq!(
         *trusted_protocols.lock().unwrap(),
-        vec![Some(b"http/1.1".to_vec())]
+        vec![Some(b"http/1.1".to_vec()); 2]
     );
     assert!(
         untrusted_protocols.lock().unwrap().is_empty(),
