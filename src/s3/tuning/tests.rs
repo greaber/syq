@@ -1251,12 +1251,12 @@ async fn files_that_share_a_rate_keep_their_retries() {
 /// A copy that cannot succeed has to end, however late some refusals are.
 #[tokio::test(start_paused = true)]
 async fn files_refused_for_good_do_not_hold_a_copy_up() {
-    for late in [0, 2, 5, 20] {
+    for late in [0, 2, 5, 20, 70] {
         let took = Duration::from_millis(500);
         let copied = copy(3200, 64, took, Limit::PartNever(8, late)).await;
         assert_eq!(copied.failed, 400);
-        // Eight late refusals each, a minute, and the backoffs.
-        let most = 8.0 * late as f64 + 60.0 + 100.0;
+        // Eight late refusals each, two minutes, and the backoffs.
+        let most = 8.0 * late as f64 + 120.0 + 100.0;
         assert!(copied.seconds < most, "{copied:?}, {late} s late");
     }
 }

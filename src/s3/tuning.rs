@@ -926,7 +926,7 @@ impl State {
     fn hand_out(&mut self, now: Instant) {
         loop {
             let turn = match self.next(now) {
-                Next::Nobody => None,
+                Next::Nobody => self.apart.next_anyway(self.active, now),
                 Next::Due => self.due.pop_front().or_else(|| {
                     let next = self.apart.next(now, |_| false);
                     next.map(|(turn, _)| turn)
