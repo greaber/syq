@@ -189,10 +189,13 @@ impl Sides<'_> {
     /// Send on all that was asked and found so far. This comes before any wait,
     /// which could be for something that depends on it, or be in vain.
     fn flush(&mut self) -> Result<()> {
+        self.flush_askers();
+        self.found.flush()
+    }
+    fn flush_askers(&mut self) {
         for asker in &mut self.askers {
             asker.flush();
         }
-        self.found.flush()
     }
 
     fn next(&mut self, side: usize) -> Result<Option<Entry>> {
@@ -247,6 +250,11 @@ impl Sides<'_> {
 
     fn pair(&mut self, left: Entry, right: Entry, mode: Mode) -> Result<()> {
         let asks = [mode.asks(&left, &right), mode.asks(&right, &left)];
+        let wait = |asker: &Asker| matches!(asker, Asker::Objects(questions) if questions.wait());
+        if self.askers.iter().any(wait) {
+            // Files can be hashed meanwhile.
+            self.flush_askers();
+        }
         let mut left = Asked::new(left, asks[0], &mut self.askers[0])?;
         let mut right = Asked::new(right, asks[1], &mut self.askers[1])?;
         if left.answer.is_some() || right.answer.is_some() {
@@ -515,6 +523,51 @@ mod tests {
             let (count, changes) = compared.join().unwrap();
             assert_eq!(count, 1);
             assert_eq!(changes, [(Change::Hash, b"041000".to_vec())]);
+        });
+    }
+
+    /// Questions about objects can have to wait. The files that they are compared
+    /// with are asked for before that.
+    #[test]
+    fn files_are_hashed_while_questions_about_objects_wait() {
+        use super::super::{endpoint::LOCAL_WINDOW, reading::Requests, reading::Source, File};
+        use crate::s3::compare::{questions, Stored};
+        let tree = |object: bool| {
+            let (rows, receive) = tokio::sync::mpsc::channel(2);
+            let row = |index: usize| Entry {
+                path: format!("{index:04}").into_bytes(),
+                value: Value::File(File {
+                    size: 1,
+                    mtime: None,
+                    etag: None,
+                    digest: None,
+                }),
+                storage: object.then(|| Box::new(Stored::of_test())),
+            };
+            rows.blocking_send(Ok(Some((0..900).map(row).collect())))
+                .unwrap();
+            rows.blocking_send(Ok(None)).unwrap();
+            Entries::new(Source::Scan(receive, None))
+        };
+        let (want, wanted) = std::sync::mpsc::channel();
+        let (asks, asked) = questions();
+        let (found, _found) = batches::channel(AHEAD);
+        let mut sides = Sides {
+            entries: [tree(false), tree(true)],
+            askers: [
+                Asker::Files(Requests::new(want, LOCAL_WINDOW)),
+                Asker::Objects(asks),
+            ],
+            found,
+        };
+        std::thread::scope(|scope| {
+            let failed = OnceLock::new();
+            let merging = scope.spawn(move || sides.merge(Mode::Content, &failed).is_err());
+            // Nobody takes up a question before this.
+            let first = wanted.recv_timeout(std::time::Duration::from_secs(20));
+            assert!(first.is_ok_and(|first| first.len() >= 200));
+            drop(asked);
+            assert!(merging.join().unwrap());
         });
     }
 }
