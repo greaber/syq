@@ -423,11 +423,12 @@ printf '%s\n' "$SSH_CONNECTION" >> /tmp/syq-real-ssh/logins.log
 exec /usr/local/bin/syq "$@"
 EOF
 for copy in 1 2 3; do
+    printf 'copy %s\n' "$copy" >/tmp/syq-loop.txt
     # syq leaves the lab's own ssh, a script, to itself.
     syq cp --no-tcp --rsh /usr/bin/ssh --syq-path /tmp/syq-real-ssh/login-helper \
-        /tmp/dev-helper-upload.txt --to destination --as "/tmp/syq-real-ssh/loop-$copy"
+        /tmp/syq-loop.txt --to destination --as "/tmp/syq-real-ssh/loop-$copy"
     # shellcheck disable=SC2029
-    ssh destination "cmp /tmp/dev-helper-upload.txt /tmp/syq-real-ssh/loop-$copy"
+    ssh destination "cmp - /tmp/syq-real-ssh/loop-$copy" </tmp/syq-loop.txt
 done
 logins=$(ssh destination 'sort -u /tmp/syq-real-ssh/logins.log | wc -l' | tr -d '[:space:]')
 # With one session for each login, a command that starts before the last one's
