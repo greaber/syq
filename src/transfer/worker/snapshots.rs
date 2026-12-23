@@ -504,7 +504,7 @@ impl Worker {
             for ((file, job), found) in files.into_iter().zip(jobs).zip(found) {
                 match found {
                     // Copying it finds the change again, and retries.
-                    Ok(now) if source_changed(&job.entry, now.as_ref()) => {
+                    Ok(now) if self.opts.source_changed(&job.entry, now.as_ref()) => {
                         self.looked_up(file.idx);
                         file.probe = Probe::Copy;
                     }
