@@ -171,7 +171,7 @@ pub(super) struct Connection {
     delivered: Box<dyn Fn() -> Option<u64> + Send + Sync>,
     /// How many of them were counted.
     counted: AtomicU64,
-    /// For how many milliseconds it has been looked at.
+    /// For how many milliseconds its worker has had something to do.
     age: AtomicU64,
     /// Its worker has something to do.
     works: AtomicBool,
@@ -303,9 +303,12 @@ impl Comparison {
     /// How much this one has carried if it tries TCP, and so may have to be
     /// replaced soon.
     pub(super) fn carried_on_trial(&self, connection: &Connection) -> Option<u64> {
-        let trying = matches!(self.0.lock().unwrap().stage, Stage::Trying(_));
-        let tries = trying && connection.kind == Kind::Tcp;
-        tries.then(|| (connection.delivered)().unwrap_or(0))
+        if connection.kind == Kind::Udp {
+            // Copies that do not try TCP need no lock for every block.
+            return None;
+        }
+        self.trial(|_| ())?;
+        Some((connection.delivered)().unwrap_or(0))
     }
 
     pub(super) fn is_udp_ruled_out(&self) -> bool {
@@ -518,8 +521,9 @@ impl Comparison {
         for connection in there.iter().filter_map(Weak::upgrade) {
             let kind = connection.kind as usize;
             let done = &mut done[kind];
-            let passed_ms = passed.as_millis() as u64;
-            let age = connection.age.fetch_add(passed_ms, Ordering::Relaxed);
+            let works = connection.is_working();
+            let worked = if works { passed.as_millis() } else { 0 };
+            let age = connection.age.fetch_add(worked as u64, Ordering::Relaxed);
             match (connection.delivered)() {
                 Some(bytes) => {
                     let counted = connection.counted.swap(bytes, Ordering::Relaxed);
@@ -531,7 +535,7 @@ impl Comparison {
                 }
                 None => done.unknown = true,
             }
-            if connection.is_working() {
+            if works {
                 connection.idle.store(0, Ordering::Relaxed);
                 done.each += passed;
                 any[kind] = true;
@@ -1253,7 +1257,7 @@ mod tests {
     #[test]
     fn a_copy_uses_tcp_although_one_connection_fails() {
         let limits = Limits::new(10.0, NONE, 50.0, NONE);
-        for fails in 2..=16 {
+        for fails in 1..=16 {
             let comparison = Comparison::default();
             let mut copy = Copy::new(&comparison, limits, 16, &[ENDLESS; 100]);
             copy.tcp_fails = Some(fails);
