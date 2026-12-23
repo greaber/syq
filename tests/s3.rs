@@ -9040,6 +9040,8 @@ fn parallel_listing_failure_stops_copy_and_removal_before_mutation() {
         let mut process = server.command_for(temp.path(), command);
         process.args(["--s3-endpoint", &server.address]);
         if command == "cp" {
+            // A download to a new directory begins before everything is listed.
+            std::fs::create_dir(temp.path().join("out")).unwrap();
             process.args([
                 "--from",
                 "s3://bucket",
@@ -9047,8 +9049,6 @@ fn parallel_listing_failure_stops_copy_and_removal_before_mutation() {
                 "tree",
                 "--into",
                 "out",
-                // A download that deletes nothing begins before it is listed.
-                "--prune",
             ]);
         } else {
             process.args(["--on", "s3://bucket", "--srcs-in", "tree"]);

@@ -97,27 +97,31 @@ fn a_download_copies_each_page_before_the_next_one_comes() {
     }
 }
 
-/// So does one that goes on where an earlier one was interrupted.
+/// The same without directories, which are listed by themselves.
+const FLAT: [&str; 7] = ["d/a", "d/b", "d/c", "d/e", "d/g", "d/h", "d/j"];
+
+/// One that goes on where an earlier one was interrupted could replace files. So it
+/// waits for the whole listing, and copies nothing if that fails.
 #[test]
-fn a_download_that_goes_on_copies_what_is_missing_from_the_first_page() {
-    let store = listed(&KEYS, 3);
-    let copy = || store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
-    copy();
+fn a_download_that_could_replace_files_waits_for_the_whole_listing() {
+    let store = listed(&FLAT, 3);
+    let args = ["--from", "s3://bucket", "d", "--as", "out"];
+    store.cp(&args);
     for key in ["b", "c", "j"] {
         std::fs::remove_file(store.path("out").join(key)).unwrap();
     }
-    store.hold(|state, _| {
-        let log = state.log.lock().unwrap();
-        ["GET d/b", "GET d/c"]
-            .iter()
-            .all(|read| log.iter().any(|entry| entry == read))
-    });
-    assert_eq!(asked(&copy(), "GET"), 3);
-    store.holds("out", &KEYS);
+    store.hold(|_, _| true);
+    store.state.refused.store(6, Ordering::Relaxed);
+    assert!(!store.run(&args).status.success());
+    assert!(!store.path("out/b").exists());
+    store.state.refused.store(usize::MAX, Ordering::Relaxed);
+    assert_eq!(asked(&store.cp(&args), "GET"), 3);
+    let log = store.log();
+    let first = log.iter().position(|entry| entry.starts_with("GET"));
+    let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
+    assert!(last < first, "{log:?}");
+    store.holds("out", &FLAT);
 }
-
-/// The same without directories, which are listed by themselves.
-const FLAT: [&str; 7] = ["d/a", "d/b", "d/c", "d/e", "d/g", "d/h", "d/j"];
 
 /// Whether so many pages of objects have been asked for.
 fn pages(state: &State, count: usize) -> bool {
@@ -126,46 +130,38 @@ fn pages(state: &State, count: usize) -> bool {
     pages.filter(|entry| entry.ends_with('*')).count() >= count
 }
 
-/// Where a copy lists beside asking whether its source is an object, the answer to
-/// that can come last. Everything that was listed by then is copied.
+/// A copy that remembers objects from earlier ones lists them beside asking whether
+/// its source is an object. The answer to that can come last. Then everything that
+/// was listed is copied if it is none, and only the object otherwise.
 #[test]
-fn a_download_copies_everything_if_its_source_is_confirmed_last() {
-    for keys in [FLAT, KEYS] {
-        let store = listed(&keys, 3);
-        let copy = || store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
-        copy();
-        for key in &keys[1..] {
-            std::fs::remove_file(store.path("out").join(&key[2..])).unwrap();
+fn what_is_listed_is_copied_once_the_source_is_no_object() {
+    let keys = (0..3).flat_map(|d| (0..200).map(move |f| format!("d/e{d}/{f:03}")));
+    let keys: Vec<_> = keys.collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    let some = "--where=src.name = 'd' or src.path glob '**/[01]00'";
+    for (object, count) in [(false, 3), (true, 2), (true, 3)] {
+        let store = listed(&keys, 0);
+        let copy = |out| store.cp(&["--from", "s3://bucket", "d", some, "--as", out]);
+        copy("one");
+        store.wait(10);
+        copy("one");
+        if object {
+            store.put("d", b"an object", &[]);
         }
-        // Three pages show them all, however they are listed.
-        store.hold_all(|state, request, _| request != "HEAD d" || pages(state, 3));
-        assert_eq!(asked(&copy(), "GET"), keys.len() - 1);
+        // There are three pages of objects.
+        store.hold_all(move |state, request, _| request != "HEAD d" || pages(state, count));
+        let reads = asked(&copy("two"), "GET");
         let log = store.log();
         let asked = log.iter().position(|entry| entry == "HEAD d");
-        let listed = log.iter().rposition(|entry| entry.starts_with("LIST"));
+        let listed = log.iter().position(|entry| entry.starts_with("LIST"));
         assert!(listed < asked, "{log:?}");
-        store.holds("out", &keys);
-    }
-}
-
-/// A name turns out to be an object's while what lies beneath it is listed, as
-/// where the destination is a directory. None of that is copied.
-#[test]
-fn what_lies_beneath_an_object_that_is_copied_is_not() {
-    for (keys, count) in [(FLAT, 2), (FLAT, 3), (KEYS, 3)] {
-        let store = listed(&keys, 3);
-        store.put("d", b"an object", &[]);
-        std::fs::create_dir_all(store.path("out/d")).unwrap();
-        std::fs::write(store.path("out/d/old"), "").unwrap();
-        // The answer comes once so many pages are there.
-        store.hold_all(move |state, request, _| request != "HEAD d" || pages(state, count));
-        let output = store.run(&["--from", "s3://bucket", "d", "--into", "out"]);
-        let text = output_text(&output);
-        assert!(!output.status.success(), "{text}");
-        assert!(text.contains("refusing to replace a directory"), "{text}");
-        assert!(!store.log().iter().any(|entry| entry.starts_with("GET")));
-        let left = std::fs::read_dir(store.path("out/d")).unwrap();
-        assert_eq!(left.count(), 1);
+        if object {
+            assert_eq!(reads, 1, "{log:?}");
+            assert_eq!(std::fs::read(store.path("two")).unwrap(), b"an object");
+        } else {
+            let copied = keys.iter().filter(|key| key.ends_with("00")).copied();
+            store.holds("two", &copied.collect::<Vec<_>>());
+        }
     }
 }
 
@@ -501,13 +497,15 @@ fn a_request_limit_holds_for_a_listing_beside_copies() {
     assert_eq!(store.state.most.load(Ordering::Relaxed), 2);
 }
 
-/// Pruning needs the whole plan, several sources are all looked up first, and a
-/// preview begins nothing. A condition can ask for what copying into a directory
-/// changes.
+/// How a move runs its copy.
+const MOVES: &str = "--compare-contents";
+
+/// Pruning needs the whole plan, several sources are all looked up first, a preview
+/// begins nothing, and a move removes the sources that its copy has found.
 #[test]
 fn other_downloads_list_everything_first() {
-    let links = "--copy-if=not dst.exists or dst.nlink = 2";
-    for options in [&["--prune"][..], &["other"], &["--dry-run"], &[links]] {
+    let options = [&["--prune"][..], &["other"], &["--dry-run"], &[MOVES]];
+    for options in options {
         let store = listed(&[&KEYS[..], &["other/k"]].concat(), 3);
         let args = [
             &["--from", "s3://bucket", "d"][..],

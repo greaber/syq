@@ -148,12 +148,12 @@ bucket can [list while it copies](#large-prefixes). On large prefixes, syq may
 divide the work into parallel listings, trading extra list requests (typically
 up to about a quarter more on large trees) for lower latency.
 
-A download of one prefix starts with the first objects that the service lists,
-usually a thousand, while syq lists the rest. If the listing then fails, or
-shows a name that no file can have, the download stops with an error and keeps
-the files it has copied. Downloads from AWS buckets, those of several sources
-or with `--prune`, `--copy-if` or `--auth-from`, and `syq mv` list everything
-first.
+A download of one prefix to a directory that does not exist yet starts with the
+first objects that the service lists, usually a thousand, while syq lists the
+rest. If the listing then fails, or shows a name that no file can have, the
+download stops with an error and keeps the files it has copied. Other downloads
+list everything before they change anything, as do those from AWS buckets or
+with `--prune` or `--auth-from`, and `syq mv`.
 
 When a bucket policy allows listing only the requested prefix and denies
 narrower prefixes, copies and removals fall back to a sequential listing.

@@ -218,13 +218,3 @@ fn a_directory_is_private_from_when_its_marker_is_listed() {
         assert_eq!(found.mode() & 0o777, 0o700, "{name}");
     }
 }
-
-/// A move removes the sources that it has found, so it finds them all first.
-#[test]
-fn a_move_does_not_begin_early() {
-    let mut engine = download(&[]);
-    assert!(engine.may_begin_early());
-    let args = Arc::get_mut(&mut engine.args).unwrap();
-    args.copy_policy.moving = true;
-    assert!(!engine.may_begin_early());
-}

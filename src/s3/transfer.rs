@@ -3433,11 +3433,12 @@ impl Engine {
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
             let (destination, target) = (destination.cloned(), target.clone());
-            let mut start = early.take();
+            let start = early.take();
             async move {
                 engine.check_cancelled()?;
                 let selector = selector?;
                 let (key, selection) = (&selector.0, selector.2);
+                let mut start = start.filter(|start| start.replaces_nothing(&selector.1));
                 let bucket = engine.options.route.source_bucket();
                 let bucket = bucket.unwrap_or(&engine.options.bucket);
                 let path = prefix_for(key);

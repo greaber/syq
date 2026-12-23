@@ -8,7 +8,8 @@
 //!
 //! What the listing finds later can no longer stop those from being copied. A
 //! key that cannot be a path, or one that names a file where another needs a
-//! directory, ends the copy then, as does a listing that fails.
+//! directory, ends the copy then, as does a listing that fails. So a download
+//! only begins so where there is nothing yet that it could replace.
 //!
 //! A directory whose marker is known is private until that has been read. So
 //! markers are noted as they are listed, before anything that follows them is
@@ -17,9 +18,7 @@
 //! Only a download of one prefix begins so. Of several sources, one that is
 //! missing ends the copy before it has begun. Pruning needs the whole plan, and
 //! so does signing the requests for another machine. A preview has nothing to
-//! begin. A condition on the destination (`--copy-if`) can ask for what copying
-//! into a directory changes, such as its time. A move removes what it has found,
-//! so it finds everything first.
+//! begin. A move removes what it has found, so it finds everything first.
 use super::{fast::Mix, *};
 use crate::s3::{client::is_directory_marker, listing::engine::Entry};
 use std::future::Future;
@@ -121,6 +120,14 @@ impl EarlyStart {
             confirmed,
         };
         (early, arriving)
+    }
+    /// Whether there is nothing at `path`, where the source goes.
+    pub fn replaces_nothing(&self, path: &str) -> bool {
+        let there = |path: &str| {
+            let path = RelativePath::new(path.as_bytes())?;
+            pruning::metadata_optional(&self.destination.root, &path)
+        };
+        there(path).is_ok_and(|there| there.is_none())
     }
     /// What to call once the source is known to be a prefix.
     pub fn confirmation(&mut self) -> impl FnOnce() + use<> {
@@ -238,7 +245,8 @@ impl Arriving {
 }
 
 impl Engine {
-    /// Whether this download may begin while its plan is made.
+    /// Whether this download may begin while its plan is made, if nothing is there
+    /// yet ([`EarlyStart::replaces_nothing`]).
     pub(super) fn may_begin_early(&self) -> bool {
         self.options.route == Route::Download
             // One source.
@@ -248,7 +256,6 @@ impl Engine {
             && !self.args.delete
             && !self.args.copy_policy.moving
             && !self.args.dry_run
-            && self.args.selection.expressions.update.is_none()
     }
 
     /// Wait until the copy can begin: for the whole plan, or for its first
