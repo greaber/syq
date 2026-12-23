@@ -772,7 +772,8 @@ impl Pool {
         }
         let Some(program) = request.program else {
             let mut status = "none";
-            if self.login.is_some() && request.make_room {
+            if let Some(login) = self.login.as_mut().filter(|_| request.make_room) {
+                login.waits = None;
                 self.end_spares();
                 self.crowded = true;
                 #[cfg(debug_assertions)]
@@ -1240,6 +1241,45 @@ mod tests {
         assert_eq!(ask(&mut pool), linux.then_some(1));
         assert_eq!(pool.spares.len(), 1);
         pool.shutdown();
+    }
+
+    /// Also for one that never asked for a session.
+    #[test]
+    fn no_session_is_opened_beside_a_command_that_needs_the_room() {
+        let temporary = crate::test_support::short_tempdir().unwrap();
+        let name = temporary.path().join("00112233aabbccdd");
+        let lock = PoolLock::new(&name, lock_for_start(&name).unwrap().unwrap()).unwrap();
+        let mut pool = Pool {
+            login: Some(Login {
+                path: temporary.path().join("link"),
+                waits: Some(temporary.path().join("waits")),
+                sent: String::new(),
+            }),
+            in_loop: false,
+            crowded: false,
+            endpoint: PoolEndpoint {
+                user: None,
+                host: "host.invalid".into(),
+                port: None,
+                program: "syq".into(),
+                ignore_ssh_config: true,
+            },
+            control: name.clone(),
+            server: crate::service::Server::bind(&socket_path(&name)).unwrap(),
+            _lock: lock,
+            spares: Vec::new(),
+            handed: Vec::new(),
+            last_handoff: Instant::now(),
+            last_failure: None,
+            idle: IDLE,
+        };
+        assert_eq!(pool.depth(), DEPTH);
+        let asking = std::thread::spawn(move || make_room(&name));
+        assert!(pool.server.wait(Some(CLIENT_IO_TIMEOUT)).unwrap());
+        let stream = pool.server.accept().unwrap().unwrap();
+        assert!(matches!(pool.handle_client(stream), Verdict::Continue));
+        asking.join().unwrap();
+        assert_eq!(pool.depth(), 0);
     }
 
     #[test]
