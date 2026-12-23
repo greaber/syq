@@ -547,13 +547,11 @@ fn short_ssh_copies_prepare_their_first_doubling_only_while_it_can_pay_off() {
         work.activity = left;
         policy.short_ssh_setup(100.0, SAMPLE, &work)
     };
-    // Half a second to connect and two windows have to fit. With three
-    // windows left, the ordinary forecast prepares the workers.
+    // Half a second to connect and two windows have to fit.
     let policy = ssh(8);
     assert_eq!(prepares(&policy, work, 549), None);
     assert_eq!(prepares(&policy, work, 550), Some(16));
-    assert_eq!(prepares(&policy, work, 749), Some(16));
-    assert_eq!(prepares(&policy, work, 750), None);
+    assert_eq!(prepares(&policy, work, 5000), Some(16));
     assert_eq!(policy.short_ssh_setup(0.0, SAMPLE, &work), None);
 
     let mut few_bytes = work;

@@ -1047,22 +1047,19 @@ impl Policy {
         Some(next)
     }
 
-    /// If three windows no longer fit, the normal forecast won't prepare
-    /// the first doubling. Budget one reading for setup and two windows for
-    /// the probe. Require real bytes as well as file completion credit, so
-    /// a small queue on a slow link doesn't justify opening extra sessions.
+    /// The connections to open now, so that two steady readings can still use
+    /// them if a full measurement would leave too little work for a probe.
+    /// Budget one reading for setup and two windows for the probe. Require
+    /// real bytes as well as file completion credit, so a small queue on a
+    /// slow link doesn't justify opening extra sessions.
     fn short_ssh_setup(&self, rate: f64, sample: Duration, work: &TuningWork) -> Option<usize> {
         let next = self.first_ssh_doubling()?;
-        if self.remembered.is_some()
-            || !work.scan_done
-            || rate <= 0.0
-            || work.remaining_bytes < required_remaining_activity(None, next, sample)
-            || work.activity >= required_remaining_activity(Some(rate), next, sample)
-            || work.activity < (rate * (2 * sample + READING).as_secs_f64()).ceil() as u64
-        {
-            return None;
-        }
-        Some(next)
+        (self.remembered.is_none()
+            && work.scan_done
+            && rate > 0.0
+            && work.remaining_bytes >= required_remaining_activity(None, next, sample)
+            && work.activity as f64 >= rate * (2 * sample + READING).as_secs_f64())
+        .then_some(next)
     }
 
     /// Two steady readings can justify using workers that are ready now.
@@ -2108,6 +2105,7 @@ struct Observations {
     supplied: bool,
     last_rate: Option<f64>,
     evidence: evidence::Evidence,
+    /// Connections to have open before this measurement ends.
     prepare_ssh: Option<usize>,
 }
 
@@ -2180,8 +2178,9 @@ impl Observations {
                 });
             // A setup started in the second half of a sample can miss the
             // last chance to use a short score. Keep ordinary timing then.
-            if score.is_none()
-                && policy.ssh_discovery
+            if score.is_some() {
+                self.prepare_ssh = None;
+            } else if self.prepare_ssh.is_none()
                 && self.evidence.remaining(sample, Duration::ZERO) >= sample / 2
             {
                 self.prepare_ssh = policy.short_ssh_setup(rate, sample, &work).filter(|&n| {
@@ -2194,6 +2193,7 @@ impl Observations {
             score
         } else {
             self.evidence.clear();
+            self.prepare_ssh = None;
             meter.reset_congestion();
             None
         };
@@ -2284,10 +2284,7 @@ pub fn run_with_interval<S: WorkSource>(
         // whole poll, and one to shrink can leave too many active. Recheck
         // admission immediately, once per decision.
         let immediate = std::mem::take(&mut apply_now);
-        // Open the prospective connections before the next reading. The
-        // usual decision and remaining-work checks still control activation.
-        let prepare_ssh = observations.prepare_ssh.take();
-        if !immediate && prepare_ssh.is_none() {
+        if !immediate {
             sched.wait_for_tuning(match first_files {
                 Some(_) => first_files::POLL.min(poll),
                 None => poll,
@@ -2455,7 +2452,9 @@ pub fn run_with_interval<S: WorkSource>(
                 && gate.ready_through(active)
                 && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT),
         );
-        if prepare_ssh == Some(preparation_count) {
+        // Ask for them until the measurement ends, so that a failed login is
+        // tried again. The usual checks still decide whether to use them.
+        if observations.prepare_ssh == Some(preparation_count) {
             plan.connect = preparation_count;
         }
         gate.prepare(plan);
@@ -2573,6 +2572,7 @@ pub fn run_with_interval<S: WorkSource>(
             }
             continue;
         }
+        let preparing = observations.prepare_ssh.is_some();
         if let Some((score, congestion)) = observations.measure(
             meter.as_ref(),
             sched.as_ref(),
@@ -2647,6 +2647,9 @@ pub fn run_with_interval<S: WorkSource>(
             ) {
                 trace.refresh_baseline_with_congestion(&mut policy, score.rate, congestion);
             }
+        } else if !preparing && observations.prepare_ssh.is_some() {
+            // Start those connections without waiting for the next poll.
+            apply_now = true;
         }
     }
     trace.sample(

@@ -508,8 +508,7 @@ mod integration_tests {
             }
         }
 
-        // The rest takes 6.5 seconds at the initial rate, or 5.
-        let check = |mebibytes: u64, tcp: bool, opened: &[usize]| {
+        let check = |mebibytes: u64, tcp: bool, opened: &[usize], peak| {
             let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
             for i in 0..16 {
                 sched.push_file(crate::sched::tests::test_job(
@@ -536,17 +535,33 @@ mod integration_tests {
                 copy,
                 |id| {
                     connected.lock().unwrap().push(id);
-                    gate.mark_ready(id);
+                    gate.mark_warming(id);
+                    let gate = gate.clone();
+                    // A failed login is tried again only if it is still
+                    // needed after a poll or more.
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400));
+                        if gate.connection_needed(id) {
+                            gate.mark_ready(id);
+                        } else {
+                            gate.mark_absent(id);
+                        }
+                    });
                 },
                 SAMPLE,
             );
             assert_eq!(connected.into_inner().unwrap(), opened);
-            assert_eq!(policy.peak, 2 + opened.len());
+            assert_eq!(policy.peak, peak);
         };
         std::thread::scope(|scope| {
-            scope.spawn(|| check(416, false, &[2, 3]));
-            scope.spawn(|| check(320, false, &[]));
-            scope.spawn(|| check(416, true, &[]));
+            // At the initial rate, 6.5 or 8.5 seconds are left.
+            scope.spawn(|| check(416, false, &[2, 3], 4));
+            scope.spawn(|| check(544, false, &[2, 3], 4));
+            // Enough for a regular probe after a full measurement.
+            scope.spawn(|| check(800, false, &[2, 3], 2));
+            // Five seconds are too few, and TCP keeps the usual timing.
+            scope.spawn(|| check(320, false, &[], 2));
+            scope.spawn(|| check(416, true, &[], 2));
         });
     }
 
