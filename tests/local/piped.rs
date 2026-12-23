@@ -164,6 +164,16 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// For a speed that does not depend on the workers. Of small requests, there are
+/// enough in each of the tuner's short samples for a steady one.
+#[cfg(debug_assertions)]
+const STEADY: [&str; 4] = [
+    "--resource-limits",
+    "bandwidth=30M",
+    "--performance-tuning",
+    "request-size=64K",
+];
+
 /// Asks a tuning history for a number.
 #[cfg(debug_assertions)]
 fn history_of(path: &Path) -> impl Fn(&str) -> i64 {
@@ -606,8 +616,7 @@ fn a_stream_can_get_more_workers_than_it_starts_with() {
         let (history, log) = (t.path("history.sqlite"), t.path("log"));
         let target = t.s("target");
         let place = ["--src-fd", "0", "--to", "server", "--as", &target];
-        let steady = ["--resource-limits", "bandwidth=30M"];
-        let mut child = command(&t, &[&steady[..], &place].concat())
+        let mut child = command(&t, &[&STEADY[..], &place].concat())
             .env("SYQ_TUNING_HISTORY", &history)
             .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
             .start()
@@ -647,8 +656,7 @@ fn a_stream_gets_no_more_workers_than_there_is_room_for() {
         let history = t.path("history.sqlite");
         let target = t.s("target");
         let place = ["--src-fd", "0", "--to", "server", "--as", &target];
-        let steady = ["--resource-limits", "bandwidth=30M"];
-        let mut child = command(&t, &[&steady[..], &place].concat())
+        let mut child = command(&t, &[&STEADY[..], &place].concat())
             .env(limit, "400")
             .env("SYQ_TUNING_HISTORY", &history)
             .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
@@ -683,8 +691,7 @@ fn a_stream_does_without_the_workers_that_the_tuner_only_tries() {
     write(&t.path("refuses"), format!("{first}\n").as_bytes());
     let target = t.s("target");
     let place = ["--src-fd", "0", "--to", "server", "--as", &target];
-    let steady = ["--resource-limits", "bandwidth=30M"];
-    let mut child = command(&t, &[&steady[..], &place].concat())
+    let mut child = command(&t, &[&STEADY[..], &place].concat())
         .env("SYQ_TUNING_HISTORY", &history)
         .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
         .start()
@@ -728,18 +735,20 @@ fn a_stream_ends_while_the_tuner_waits_for_a_login() {
     // Few enough requests to wait for the consumer.
     write(&t.path("source"), &vec![7; 60 << 20]);
     let (source, target, log) = (t.s("source"), t.s("target"), t.path("log"));
-    let steady = ["--resource-limits", "bandwidth=30M"];
     let single = ["--performance-tuning", "request-size=1M,pipeline-depth=1"];
     let upload = ["--src-fd", "0", "--to", "server", "--as", &target];
     let download = ["--from", "server", &source, "--as-fd", "1"];
     let first = all_workers().len();
     for (place, history) in [(&upload[..], "up"), (&download, "down")] {
         write(&t.path("hangs"), format!("{first}\n").as_bytes());
-        let mut child = command(&t, &[&steady[..], &single, place].concat())
-            .env("SYQ_TUNING_HISTORY", t.path(history))
-            .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
-            .start()
-            .unwrap();
+        let mut child = command(
+            &t,
+            &[&["--resource-limits", "bandwidth=30M"][..], &single, place].concat(),
+        )
+        .env("SYQ_TUNING_HISTORY", t.path(history))
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+        .start()
+        .unwrap();
         let mut pipe = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
         let start = Instant::now();
