@@ -1264,12 +1264,15 @@ mod tests {
                         fail();
                     }
                 });
-                let uses_udp = |_| {
-                    std::thread::sleep(Duration::from_millis(1));
+                let uses_udp = || {
                     let stage = &comparison.state.lock().unwrap().stage;
                     matches!(stage, Stage::Settled(Kind::Udp))
                 };
-                assert!((0..20_000).any(uses_udp));
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !uses_udp() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 told.lock().unwrap().push("TCP");
             });
         });

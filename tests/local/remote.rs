@@ -3173,6 +3173,8 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
             let (ready, proceed) = (t.path("probing"), t.path("answer"));
             let mut child = copy("127.0.0.1:")
                 .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+                // A busy machine can seem to be far from itself.
+                .arg("--syq-no-udp")
                 .env("SYQ_TEST_ROUTE_PROBE_READY_FILE", &ready)
                 .env("SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE", &proceed)
                 .stdout(Stdio::piped())

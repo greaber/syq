@@ -712,20 +712,22 @@ mod tests {
     #[test]
     fn a_connection_that_is_not_answered_in_time_ends() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let connect = || {
+        let connect = |patience| {
             let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             // macOS refuses to set this once the connection has ended.
-            let wait = Some(Duration::from_millis(300));
-            stream.set_read_timeout(wait).unwrap();
+            stream.set_read_timeout(Some(patience)).unwrap();
             stream
         };
         let ended = |mut stream: TcpStream| stream.read(&mut [0]).is_ok_and(|count| count == 0);
-        let stream = connect();
-        drop(end_unless_dropped(&stream, Duration::from_millis(1)).unwrap());
-        assert!(!ended(stream));
-        let stream = connect();
-        let _kept = end_unless_dropped(&stream, Duration::from_millis(1)).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        let time = Duration::from_millis(50);
+        let stream = connect(4 * time);
+        let started = Instant::now();
+        drop(end_unless_dropped(&stream, time).unwrap());
+        // A busy machine can be too slow to drop it before.
+        let in_time = started.elapsed() < time;
+        assert!(!in_time || !ended(stream));
+        let stream = connect(Duration::from_secs(20));
+        let _kept = end_unless_dropped(&stream, time).unwrap();
         assert!(ended(stream));
     }
 

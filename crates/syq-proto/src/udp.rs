@@ -561,7 +561,8 @@ mod tests {
             // An end that hears nothing more gives up after some seconds.
             let confirmed = |end: &Stream| {
                 let state = end.0.state();
-                assert!(state.confirmed || state.failed.is_none(), "{attempt}");
+                let failed = state.failed.filter(|_| !state.confirmed);
+                assert_eq!(failed, None, "attempt {attempt}");
                 state.confirmed
             };
             while !(confirmed(&asking) && confirmed(&served)) {
