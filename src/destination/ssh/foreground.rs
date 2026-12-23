@@ -317,6 +317,7 @@ fn run_session(
             let command = master.as_ref().unwrap_or(command);
             connections.offer(command, &[], Some(directory.path()), &interrupted)
         });
+    let connects = offered.is_some();
     let mut child = connections
         .start(offered, command, &ended, |command| {
             // OpenSSH passes these descriptors to its persistent master. Keep a
@@ -341,24 +342,11 @@ fn run_session(
     } else {
         None
     };
-    let result = (|| loop {
-        if let (Some(pipe), Some(output)) = (&mut relay, &mut stderr) {
-            if pipe
-                .drain(*output, 16 * 1024)
-                .context("forward SSH stderr")?
-            {
-                relay = None;
-            }
-        }
-        if let Some(status) = child.poll().context("wait for SSH session")? {
-            return Ok(status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
-        }
+    let end = |child: &mut ForegroundChild| {
         let signal = signals.received.load(Ordering::Acquire) as i32;
         if signal != 0 {
             child.stop(signal).context("stop interrupted SSH session")?;
-            return Ok(128 + signal);
+            return Ok(Some(128 + signal));
         }
         if cancelled() {
             child
@@ -366,14 +354,42 @@ fn run_session(
                 .context("stop revoked SSH session")?;
             bail!("SSH authorization was revoked or its receiving connection ended");
         }
-        child
-            .follow_terminal_stop()
-            .context("follow SSH terminal suspension")?;
-        // SIGCHLD wakes completed commands immediately; only return-channel
-        // revocation relies on the bounded timeout.
-        signals
-            .wait_readable(POLL, relay.as_ref().map(|relay| relay.0.as_raw_fd()))
-            .context("wait for SSH session state")?;
+        Ok(None)
+    };
+    let result = (|| {
+        if connects {
+            // If this was before ssh had its connection, its status does not
+            // say so.
+            if let Some(code) = end(&mut child)? {
+                return Ok(code);
+            }
+        }
+        loop {
+            if let (Some(pipe), Some(output)) = (&mut relay, &mut stderr) {
+                if pipe
+                    .drain(*output, 16 * 1024)
+                    .context("forward SSH stderr")?
+                {
+                    relay = None;
+                }
+            }
+            if let Some(status) = child.poll().context("wait for SSH session")? {
+                return Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+            }
+            if let Some(code) = end(&mut child)? {
+                return Ok(code);
+            }
+            child
+                .follow_terminal_stop()
+                .context("follow SSH terminal suspension")?;
+            // SIGCHLD wakes completed commands immediately; only return-channel
+            // revocation relies on the bounded timeout.
+            signals
+                .wait_readable(POLL, relay.as_ref().map(|relay| relay.0.as_raw_fd()))
+                .context("wait for SSH session state")?;
+        }
     })();
     if let (Some(relay), Some(output)) = (&mut relay, &mut stderr) {
         relay.finish(*output).context("finish SSH stderr")?;
