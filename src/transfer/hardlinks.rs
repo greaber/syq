@@ -1056,14 +1056,15 @@ impl Planner<'_> {
                     Err(error) => failure = Some(error),
                 }
             }
-            if failure.is_some() || prepared.is_empty() && in_flight.len() < unanswered {
+            if failure.is_some() {
+                // The source may not answer any more, and is not needed.
+                asked.clear();
+            } else if prepared.is_empty() && in_flight.len() < unanswered {
                 if let Some((reply, batch)) = asked.pop_front() {
                     let found = source.take_reply(reply).and_then(stat_reply);
-                    if failure.is_none() {
-                        match found.and_then(|found| self.links_to_make(source, &batch, found)) {
-                            Ok(requests) => prepared.extend(requests),
-                            Err(error) => failure = Some(error),
-                        }
+                    match found.and_then(|found| self.links_to_make(source, &batch, found)) {
+                        Ok(requests) => prepared.extend(requests),
+                        Err(error) => failure = Some(error),
                     }
                     continue;
                 }
@@ -1086,14 +1087,13 @@ impl Planner<'_> {
 
     /// Whether `follower` is a name of the file `published` already, as the
     /// lookup of the destination found it. Like any unchanged file, it is
-    /// left alone then. Where the sources are removed after the copy, each is
-    /// still looked at once more.
+    /// left alone then. A move, which removes the sources afterwards, still
+    /// looks at each once more.
     fn is_linked(&self, follower: &Follower, published: Option<(u64, u64)>) -> bool {
         published.is_some_and(|(device, _)| self.numbered_device == Some(device))
             && follower.destination == published
             && !follower.compare_before_link
             && !self.opts.moving
-            && self.opts.source_removals.is_none()
     }
 
     fn check_hardlink_contents(
@@ -1366,15 +1366,15 @@ fn ask_about_links<'a>(
     links: &mut std::iter::Peekable<impl Iterator<Item = Link<'a>>>,
 ) -> (Request, Vec<Link<'a>>) {
     let (mut paths, mut sources, mut batch) = (Vec::new(), Vec::new(), Vec::new());
-    // About what the question and its reply hold, and the links it is for. Each
-    // of those names both files, however long the names are.
+    // About what the question and its reply hold, and at most what the reply to
+    // the links does (`metadata_requests`), so that those fit one request.
     let (mut asked, mut made, mut linked_to) = (0usize, 0usize, 0usize);
     let mut last = None;
     while let Some(&(group, follower)) = links.peek() {
         let mut names = Vec::with_capacity(2);
         if is_next_group(&mut last, group) {
             names.push((group.representative.src(), group.representative.source()));
-            linked_to = group.representative.dst().len();
+            linked_to = crate::proto::failed_path_hint(&group.representative.dst());
         }
         names.push((follower.src.clone(), follower.source.clone()));
         for (path, source) in &names {
@@ -1382,10 +1382,13 @@ fn ask_about_links<'a>(
                 .saturating_add(source_request_bytes(path, Some(source)))
                 .saturating_add(group.representative.reply_size());
         }
-        made = made.saturating_add(source_request_len(linked_to, follower.dst.len()));
-        if !batch.is_empty()
-            && (batch.len() >= LINKS_IN_REQUEST || asked.max(made) > SOURCE_BATCH_PATH_BYTES)
-        {
+        made = made
+            .saturating_add(linked_to)
+            .saturating_add(crate::proto::failed_path_hint(&follower.dst));
+        let full = batch.len() >= LINKS_IN_REQUEST
+            || asked > SOURCE_BATCH_PATH_BYTES
+            || made > crate::proto::METADATA_REPLY_BYTES;
+        if full && !batch.is_empty() {
             break;
         }
         for (path, source) in names {
