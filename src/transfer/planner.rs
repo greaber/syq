@@ -163,6 +163,9 @@ pub(super) struct Planner<'a> {
     pub(super) delete_roots: Vec<PathBytes>,
     /// Kept when this copy prunes on the machine it reads from.
     pub(super) source_directories: Option<SourceDirectories>,
+    /// The `--link-dest` directories, which are on this machine. Taken before
+    /// the copy, which can replace a symlink their paths follow.
+    pub(super) snapshot_directories: SourceDirectories,
     pub(super) deletes: Deletes,
     pub(super) dry_run_changes: DryRunChanges,
     /// Descriptor-session capability for the source currently feeding
@@ -425,14 +428,14 @@ impl<'a> DeleteWalk<'a> {
     }
 
     /// Take in what is beneath `base`, the root or a directory in it. Add the
-    /// directories that are among `source_directories` to `source_paths`, and
+    /// directories that are among `directories_read` to `source_paths`, and
     /// keep the times of those that the sources have too, if `times` are needed.
     fn scan(
         &mut self,
         dst: &mut dyn Conn,
         base: &PathBytes,
         ignore: &[String],
-        source_directories: Option<&SourceDirectories>,
+        directories_read: &SourceDirectories,
         source_paths: &mut std::collections::HashSet<PathBytes>,
         mut times: Option<&mut std::collections::HashMap<PathBytes, DirectoryTime>>,
     ) -> Result<()> {
@@ -462,8 +465,8 @@ impl<'a> DeleteWalk<'a> {
                         }
                         entry.path = join(&prefix, &entry.path);
                     }
-                    let read = |read: &SourceDirectories| read.contains(&(entry.dev, entry.ino));
-                    if entry.kind == Kind::Dir && source_directories.is_some_and(read) {
+                    if entry.kind == Kind::Dir && directories_read.contains(&(entry.dev, entry.ino))
+                    {
                         source_paths.insert(join(root, &entry.path));
                     }
                     if let Some(times) = times.as_mut().filter(|_| entry.kind == Kind::Dir) {
@@ -5682,8 +5685,9 @@ impl Planner<'_> {
     /// Refuse to prune a destination directory that holds a `--link-dest`
     /// directory: the copy would delete the snapshot it links from. Both
     /// are on this machine, as snapshot directories need a local
-    /// destination. Directories are compared by identity, so that a bind
-    /// mount does not hide one inside the other.
+    /// destination. Directories are compared by identity, but one mounted
+    /// inside the other has other parents: `plan_deletes` looks for that,
+    /// and finds the directory itself but not a mounted part of it.
     fn refuse_pruning_snapshots(&self, root: &[u8]) -> Result<()> {
         if !self.opts.delete || self.opts.snapshots.link_dest.is_empty() {
             return Ok(());
@@ -5932,7 +5936,8 @@ impl Planner<'_> {
             paths.sort_unstable();
             paths
         });
-        let source_directories = self.source_directories.take();
+        let mut directories_read = self.source_directories.take().unwrap_or_default();
+        directories_read.extend(std::mem::take(&mut self.snapshot_directories));
         // Destination paths of these directories.
         let mut source_paths = std::collections::HashSet::new();
         // Destination-only directories a removal may find without access.
@@ -5985,7 +5990,7 @@ impl Planner<'_> {
                         &mut *self.dst,
                         root,
                         &ignore,
-                        source_directories.as_ref(),
+                        &directories_read,
                         &mut source_paths,
                         times,
                     )?;
@@ -6059,7 +6064,7 @@ impl Planner<'_> {
                         &mut *self.dst,
                         &base,
                         &ignore,
-                        source_directories.as_ref(),
+                        &directories_read,
                         &mut source_paths,
                         times,
                     )?;

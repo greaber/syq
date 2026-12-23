@@ -27,7 +27,7 @@ use crate::tune::{self, Gate};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -3647,6 +3647,7 @@ fn run_transfer(
             interface_option(&args, "--tcp-congestion", "--syq-tcp-congestion")
         );
     }
+    let mut snapshot_directories = SourceDirectories::default();
     // Every destination worker runs in a receiver process. On Darwin this
     // also keeps foreign descriptor claims out of the spawning coordinator;
     // the receiver itself has no child-process launch paths on that platform.
@@ -3656,7 +3657,10 @@ fn run_transfer(
         receiver.snapshots.follow = args.follows_native_destination_paths();
         // The receiver opens these again; a missing one is reported here,
         // before the receiver starts.
-        receiver.snapshots.open_directories()?;
+        for directory in receiver.snapshots.open_directories()? {
+            let metadata = directory.metadata()?;
+            snapshot_directories.insert((metadata.dev(), metadata.ino()));
+        }
         receiver.read_ahead = args
             .transfer
             .tuning_options
@@ -6505,6 +6509,7 @@ fn run_transfer(
         keep_dirs: args.files_from.is_some() || args.mapping.input.is_some(),
         delete_roots: Vec::new(),
         source_directories,
+        snapshot_directories,
         deletes: Deletes::default(),
         dry_run_changes: {
             let mut changes = DryRunChanges::default();
