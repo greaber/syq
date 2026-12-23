@@ -304,10 +304,10 @@ impl<S: Tell> Listening<S> {
         }
         let (again, away) = self.works_again;
         let had_time = ago(again) >= away.min(LONGEST_PAUSE * look) + look;
-        let new = |(new, at)| at > before && ago(at) < 3 * look && (new != from || had_time);
-        let silence = SILENCE * look;
+        let new_works = known.made.is_some_and(|(_, at)| ago(at) < 3 * look);
         // Another one may have been heard a look later than this one.
-        if known.made.is_some_and(new) && ago(latest) >= silence && ago(moved) >= silence - look {
+        let silent = ago(latest) >= SILENCE * look && ago(moved) >= (SILENCE - 1) * look;
+        if silent && new_works && had_time {
             // The others may have been looked at later.
             let since = latest + look;
             let dead = known.dead.entry(from).or_insert((before, since));

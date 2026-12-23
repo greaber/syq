@@ -315,7 +315,11 @@ async fn only_connections_from_before_show_that_the_path_works() {
                     tokio::join!(ends, hears(&other, LONG)).0
                 }
             });
-            let ended = until_it_ends(connection, false).await;
+            let hears = async {
+                sleep(seconds(1)).await;
+                stream.hear();
+            };
+            let ended = tokio::join!(until_it_ends(connection, false), hears).0;
             let expected = if counts { LONG + made } else { Duration::ZERO };
             let ended = ended.checked_sub(expected);
             let later = MINUTE - 2 * LOOK..=MINUTE + 3 * LOOK;
