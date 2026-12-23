@@ -3115,6 +3115,45 @@ fn verbose_ssh_is_limited_to_nonpersistent_unrestricted_helpers() {
         .any(|arg| arg == "-v"));
 }
 
+/// A server may allow one session for each login. For a further session of
+/// the same copy, ssh then logs in itself, but not for the first session on
+/// another command's login, where syq does.
+#[test]
+fn only_a_session_on_another_commands_login_must_not_log_in() {
+    let directory = crate::test_support::short_tempdir().unwrap();
+    let kept = kept_login::KeptLogin::new(directory.path());
+    let multiplexer = SshMultiplexer::private(directory.path(), Some(kept)).unwrap();
+    let socket = multiplexer.path.clone();
+    multiplexer
+        .kept
+        .as_ref()
+        .unwrap()
+        .take(Some("key".into()), &socket);
+    let mut spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(multiplexer));
+    let has = |connection, option: &str| {
+        spec.ssh_command(connection, false)
+            .get_args()
+            .any(|argument| argument == option)
+    };
+    assert!(has(SshConnection::Control, "ControlMaster=yes"));
+    let _login = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    for (connection, strict) in [
+        (SshConnection::Control, false),
+        (SshConnection::Worker, false),
+        (SshConnection::TakenControl, true),
+    ] {
+        assert!(has(connection, "ControlMaster=no"), "{connection:?}");
+        assert!(has(connection, "ClearAllForwardings=yes"), "{connection:?}");
+        assert_eq!(
+            has(connection, "ProxyCommand=false"),
+            strict,
+            "{connection:?}"
+        );
+    }
+    assert!(socket.exists());
+}
+
 #[test]
 fn persistent_control_path_is_one_byte_exact_openssh_argument() {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};

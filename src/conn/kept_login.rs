@@ -313,17 +313,6 @@ pub(super) fn limit_answer(
     answered
 }
 
-/// The arguments with which ssh uses the login at the control socket that
-/// follows, and never makes one itself.
-pub(super) const JOIN: &[&str] = &[
-    "-q",
-    "-o",
-    "ControlMaster=no",
-    "-o",
-    "ProxyCommand=false",
-    "-S",
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;

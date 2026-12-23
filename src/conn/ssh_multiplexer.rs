@@ -432,7 +432,10 @@ impl SshMultiplexer {
         Self::private(&parent, Some(kept_login::KeptLogin::new(&parent)))
     }
 
-    fn private(parent: &std::path::Path, kept: Option<kept_login::KeptLogin>) -> Result<Self> {
+    pub(super) fn private(
+        parent: &std::path::Path,
+        kept: Option<kept_login::KeptLogin>,
+    ) -> Result<Self> {
         let directory =
             private_ssh_directory(parent).context("create private SSH control directory")?;
         let path = directory.path().join("socket");

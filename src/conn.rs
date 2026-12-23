@@ -2599,6 +2599,9 @@ enum SshConnection {
     /// back to a new login itself when the server refuses a channel.
     OptionalChannel,
     Control,
+    /// The first session on a login that the command before left. If it does
+    /// not work, ssh ends, and syq makes a login of its own.
+    TakenControl,
     Worker,
 }
 
@@ -2765,6 +2768,9 @@ impl RemoteSpec {
         ) {
             cmd.args(["-o", "BatchMode=yes"]);
         }
+        if connection == SshConnection::TakenControl {
+            cmd.args(["-q", "-o", "ProxyCommand=false"]);
+        }
         cmd.args(&self.rsh[1..]);
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
@@ -2781,18 +2787,17 @@ impl RemoteSpec {
                 cmd.arg("-v");
             }
             let multiplex = match (connection, &self.ssh_multiplexer) {
-                (SshConnection::Control, Some(multiplexer)) => Some((multiplexer, true)),
+                (SshConnection::Control | SshConnection::TakenControl, Some(multiplexer)) => {
+                    Some((multiplexer, true))
+                }
                 (SshConnection::Worker | SshConnection::OptionalChannel, Some(multiplexer)) => {
                     Some((multiplexer, false))
                 }
                 _ => None,
             };
             if let Some((multiplexer, master)) = multiplex {
-                if multiplexer.existing_only {
+                if multiplexer.existing_only || (master && multiplexer.login_is_open()) {
                     cmd.args(["-o", "ControlMaster=no", "-S"])
-                        .arg(crate::persistence::openssh_control_path(&multiplexer.path));
-                } else if master && multiplexer.login_is_open() {
-                    cmd.args(kept_login::JOIN)
                         .arg(crate::persistence::openssh_control_path(&multiplexer.path));
                 } else if master && multiplexer.persistent {
                     // Reuse across runs: become the master only if no live
@@ -2854,9 +2859,8 @@ impl RemoteSpec {
         cmd
     }
 
-    /// Take over the login that the command before left, if it is as good as
-    /// `login`, a complete command for this copy's own. `ssh_command` then
-    /// says how to use it.
+    /// Take over the login that the command before left, if this copy has none
+    /// yet and it is as good as `login`, a complete command for the copy's own.
     fn take_login(&self, login: &Command, setups: Option<&std::sync::Arc<WorkerSetups>>) -> bool {
         let Some(mux) = self.ssh_multiplexer.as_ref() else {
             return false;
@@ -2864,6 +2868,9 @@ impl RemoteSpec {
         let (Some(kept), Some(directory)) = (&mux.kept, &mux.directory) else {
             return false;
         };
+        if mux.login_is_open() {
+            return false;
+        }
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         let config = mux
             .connections
@@ -2887,9 +2894,12 @@ impl RemoteSpec {
             && !mux.existing_only
             && match connection {
                 SshConnection::Independent | SshConnection::OptionalUpload => true,
-                // It joins a persistent master that is there.
-                SshConnection::Control => !mux.persistent,
-                SshConnection::Worker | SshConnection::OptionalChannel => false,
+                // It joins a persistent master, or this copy's own login,
+                // that is there.
+                SshConnection::Control => !mux.persistent && !mux.login_is_open(),
+                SshConnection::TakenControl
+                | SshConnection::Worker
+                | SshConnection::OptionalChannel => false,
             };
         if !applies {
             return None;
@@ -3409,12 +3419,7 @@ impl RemoteSpec {
                 .map(|authorization| authorization.begin())
                 .transpose()?
         };
-        // Whether this is a further session on an open login of this copy.
-        let mut joined = ssh_connection == SshConnection::Control
-            && self
-                .ssh_multiplexer
-                .as_ref()
-                .is_some_and(|mux| mux.login_is_open());
+        // On the login of the command before: the time it has to answer.
         let mut answer = None;
         let mut cmd = if let Some(login) = &login {
             let mut command = login.command()?;
@@ -3451,16 +3456,12 @@ impl RemoteSpec {
                 self.session_command(&server_args)
             };
             command.arg(&remote_command);
-            if ssh_connection == SshConnection::Control
-                && !joined
-                && self.take_login(&command, setups)
-            {
-                joined = true;
+            if ssh_connection == SshConnection::Control && self.take_login(&command, setups) {
                 answer = self
                     .ssh_multiplexer
                     .as_ref()
                     .map(|mux| kept_login::limit_answer(mux, &self.rsh[0], &self.host));
-                command = self.ssh_command(ssh_connection, crate::output::debug());
+                command = self.ssh_command(SshConnection::TakenControl, false);
                 command.arg(&remote_command);
             }
             command
@@ -3472,7 +3473,7 @@ impl RemoteSpec {
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
         let mut offer = None;
-        if !self.local_process && login.is_none() && !joined {
+        if !self.local_process && login.is_none() && answer.is_none() {
             if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
                 cmd = command;
                 offer = Some(offered);
@@ -3580,7 +3581,7 @@ impl RemoteSpec {
             admission,
             ..Transport::new(output, input, self.label(), pacing)
         };
-        let new_login = joined.then(|| (role.clone(), setups));
+        let new_login = answer.is_some().then(|| (role.clone(), setups));
         let conn = self.open(transport, compress, role, |conn| {
             let mut conn = conn.map_err(|mut error| {
                 // Drain diagnostics before reporting any error, including helper
@@ -3637,7 +3638,7 @@ impl RemoteSpec {
         });
         drop(answer);
         let conn = match (conn, new_login) {
-            // The login is gone, or allows no further session.
+            // The other command's login is gone, or allows no further session.
             (Err(error), Some((role, setups))) if error.is::<SshConnectError>() => {
                 if let Some(mux) = &self.ssh_multiplexer {
                     mux.forget_login();
