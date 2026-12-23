@@ -4164,13 +4164,14 @@ impl FsOps {
                 .map(Response::DestinationRegistered),
             Request::PrepareDestination {
                 root,
-                directory,
+                within,
                 symlink_policy,
                 require_search,
+                create,
             } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
-                self.prepare_destination(root, directory, *symlink_policy, *require_search)
+                self.prepare_destination(root, within, *symlink_policy, *require_search, *create)
                     .map(|prepared| Response::DestinationPrepared(Box::new(prepared)))
             })(),
             Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
@@ -4703,6 +4704,7 @@ impl FsOps {
             | Request::FinishDestinationResults
             | Request::Shutdown
             | Request::TcpListen { .. }
+            | Request::UdpListen { .. }
             | Request::ReadStream(_)
             | Request::WriteStreamFence
             | Request::ShrinkReadStream { .. }

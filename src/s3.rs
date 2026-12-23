@@ -535,6 +535,7 @@ impl Options {
             "no_bootstrap",
             "no_tcp_encryption",
             "no_tcp",
+            "no_udp",
             "tcp_ports",
             "tcp_congestion",
             "detach",

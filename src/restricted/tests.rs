@@ -13849,6 +13849,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
         hash_policy: authority.hash_policy(),
         copy_if: None,
         directory: path_bytes(directory),
+        create_directory: None,
         symlink_policy: proto::OperatorSymlinkPolicy::Refuse,
         request_prefix: path_bytes(directory),
         identity: proto::SmallCopyIdentity {
@@ -13909,12 +13910,25 @@ fn small_copies_publish_through_a_restricted_receiver() {
     assert_eq!(in_flight(), 0);
     assert!(!target.join("one").exists());
 
+    // Nor may it create the directory.
+    let error = execute_on_connection(
+        &mut gate,
+        &mut ops,
+        Request::PrepareSmallFiles(proto::SmallCopyRequest {
+            create_directory: Some(0o777),
+            ..offer(&target)
+        }),
+    )
+    .unwrap_err();
+    assert!(error.contains("into an existing directory"), "{error}");
+    assert_eq!(in_flight(), 0);
+
     // A preparation waits for its payloads, which must be the ones it
     // asked for; refused payloads end it with nothing changed.
     let prepare = || Request::PrepareSmallFiles(offer(&target));
     assert!(matches!(
         execute_on_connection(&mut gate, &mut ops, prepare()),
-        Ok(proto::Response::SmallFilesPrepared(needed)) if needed == [true; 3]
+        Ok(proto::Response::SmallFilesPrepared { needed, .. }) if needed == [true; 3]
     ));
     assert_eq!(in_flight(), 1);
     let error = execute_on_connection(&mut gate, &mut ops, Request::CopySmallFiles(payloads(1)))
@@ -13929,7 +13943,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
     // So does the connection's next request.
     assert!(matches!(
         execute_on_connection(&mut gate, &mut ops, prepare()),
-        Ok(proto::Response::SmallFilesPrepared(_))
+        Ok(proto::Response::SmallFilesPrepared { .. })
     ));
     execute_on_connection(
         &mut gate,
@@ -13947,7 +13961,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
     // A telemetry sample in between does not.
     assert!(matches!(
         execute_on_connection(&mut gate, &mut ops, prepare()),
-        Ok(proto::Response::SmallFilesPrepared(_))
+        Ok(proto::Response::SmallFilesPrepared { .. })
     ));
     let sample = gate.authorize(&mut Request::TransportStats, false).unwrap();
     gate.settle(sample, &proto::Response::Ok, false);
@@ -13974,7 +13988,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
     );
     let results = finish_results(&authority, &mut reader);
     assert_eq!(results.totals.files_transferred, 3);
-    assert_eq!((results.totals.refused, results.totals.failed), (3, 0));
+    assert_eq!((results.totals.refused, results.totals.failed), (4, 0));
     for name in names {
         assert!(
             results.has("transfer_file", name.as_bytes(), "succeeded"),
@@ -14607,6 +14621,7 @@ fn a_small_copy_counts_its_files_when_prepared() {
         hash_policy: authority.hash_policy(),
         copy_if: None,
         directory: path_bytes(&target),
+        create_directory: None,
         symlink_policy: proto::OperatorSymlinkPolicy::Refuse,
         request_prefix: path_bytes(&target),
         identity: proto::SmallCopyIdentity {
@@ -14642,7 +14657,7 @@ fn a_small_copy_counts_its_files_when_prepared() {
         )
         .unwrap();
         assert!(
-            matches!(response, proto::Response::SmallFilesPrepared(_)),
+            matches!(response, proto::Response::SmallFilesPrepared { .. }),
             "{response:?}"
         );
     };
@@ -14723,6 +14738,7 @@ fn a_small_copy_without_payloads_counts_its_metadata_changes() {
             hash_policy: authority.hash_policy(),
             copy_if: None,
             directory: path_bytes(&target),
+            create_directory: None,
             symlink_policy: proto::OperatorSymlinkPolicy::Refuse,
             request_prefix: path_bytes(&target),
             identity: proto::SmallCopyIdentity {
