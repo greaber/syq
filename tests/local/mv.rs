@@ -965,7 +965,7 @@ fn mv_knows_files_that_got_other_inode_numbers() {
             renumber(&source(name));
         }
         // This one is another file, wherever it is. The one before it is only put
-        // aside, because ext4 gives a new file the number of one that is gone.
+        // aside, because ext4 can give a new file the number of one that is gone.
         fs::rename(source("tree/changes"), t.path("aside")).unwrap();
         write(&source("tree/changes"), b"something else");
         release_confinement_barrier(&removal.1);
