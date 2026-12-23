@@ -44,6 +44,7 @@ pub(super) struct Publication {
     matched: Option<MetadataOutcome>,
     earlier_partials: bool,
     stage: Stage,
+    _guard: crate::sched::PublicationGuard,
 }
 
 enum Stage {
@@ -83,6 +84,16 @@ impl Worker {
     /// an error returned means this worker's connection failed, and the
     /// file is queued to be published again.
     pub(super) fn publish(&mut self, idx: usize, matched: Option<MetadataOutcome>) -> Result<()> {
+        let guard = self.sched.begin_publication(idx);
+        self.publish_with(idx, matched, guard)
+    }
+
+    pub(super) fn publish_with(
+        &mut self,
+        idx: usize,
+        matched: Option<MetadataOutcome>,
+        guard: crate::sched::PublicationGuard,
+    ) -> Result<()> {
         let room = self.settle_publications(false).and_then(|()| {
             let limit = if matched.is_some()
                 && self.overlaps_source_hashes()
@@ -98,13 +109,20 @@ impl Worker {
             Ok(())
         });
         if let Err(error) = room {
-            return self.publication_failed(idx, matched, error);
+            let res = self.publication_failed(idx, matched, error);
+            drop(guard);
+            return res;
         }
-        self.begin_publication(idx, matched)
+        self.begin_publication_with(idx, matched, guard)
     }
 
     /// The caller has made room for this publication.
-    fn begin_publication(&mut self, idx: usize, matched: Option<MetadataOutcome>) -> Result<()> {
+    fn begin_publication_with(
+        &mut self,
+        idx: usize,
+        matched: Option<MetadataOutcome>,
+        guard: crate::sched::PublicationGuard,
+    ) -> Result<()> {
         let begun = self
             .publication_checks(idx, matched.is_some())
             .and_then(|checked| {
@@ -114,18 +132,23 @@ impl Worker {
                 let stat = self
                     .src
                     .send_pending(source_recheck_request(std::slice::from_ref(&job)))?;
-                Ok(Some(Publication {
-                    idx,
-                    job,
-                    matched,
-                    earlier_partials,
-                    stage: Stage::Rechecking(stat),
-                }))
+                Ok(Some((job, earlier_partials, stat)))
             });
         match begun {
-            Ok(Some(publication)) => self.publications.push_back(publication),
+            Ok(Some((job, earlier_partials, stat))) => self.publications.push_back(Publication {
+                idx,
+                job,
+                matched,
+                earlier_partials,
+                stage: Stage::Rechecking(stat),
+                _guard: guard,
+            }),
             Ok(None) => return Ok(()),
-            Err(error) => return self.publication_failed(idx, matched, error),
+            Err(error) => {
+                let res = self.publication_failed(idx, matched, error);
+                drop(guard);
+                return res;
+            }
         }
         // A local source has already answered: send Finalize now, so that
         // it shares its round trip with the next file's first request.
@@ -221,29 +244,46 @@ impl Worker {
 
     /// Take the oldest publication one step, waiting for its reply.
     fn settle_oldest_publication(&mut self) -> Result<()> {
-        let publication = self
-            .publications
-            .pop_front()
-            .expect("a publication in flight");
-        let (idx, matched) = (publication.idx, publication.matched);
-        match self.advance_publication(publication) {
-            Ok(Some(next)) => {
-                self.publications.push_front(next);
-                Ok(())
-            }
-            Ok(None) => Ok(()),
-            Err(error) => self.publication_failed(idx, matched, error),
-        }
-    }
-
-    fn advance_publication(&mut self, publication: Publication) -> Result<Option<Publication>> {
         let Publication {
             idx,
             job,
             matched,
             earlier_partials,
             stage,
-        } = publication;
+            _guard: guard,
+        } = self
+            .publications
+            .pop_front()
+            .expect("a publication in flight");
+        match self.advance_publication(idx, job, matched, earlier_partials, stage) {
+            Ok(Some((job, earlier_partials, stage))) => {
+                self.publications.push_front(Publication {
+                    idx,
+                    job,
+                    matched,
+                    earlier_partials,
+                    stage,
+                    _guard: guard,
+                });
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                let res = self.publication_failed(idx, matched, error);
+                drop(guard);
+                res
+            }
+        }
+    }
+
+    fn advance_publication(
+        &mut self,
+        idx: usize,
+        job: WorkerJob,
+        matched: Option<MetadataOutcome>,
+        earlier_partials: bool,
+        stage: Stage,
+    ) -> Result<Option<(WorkerJob, bool, Stage)>> {
         match stage {
             Stage::Rechecking(reply) => {
                 let response = self.src.take_reply(reply)?;
@@ -270,13 +310,7 @@ impl Worker {
                 let reply = self
                     .dst
                     .send_pending(self.finalize_request(&job, earlier_partials))?;
-                Ok(Some(Publication {
-                    idx,
-                    job,
-                    matched,
-                    earlier_partials,
-                    stage: Stage::Finalizing(reply),
-                }))
+                Ok(Some((job, earlier_partials, Stage::Finalizing(reply))))
             }
             Stage::Finalizing(reply) => {
                 let response = self.dst.take_reply(reply)?;

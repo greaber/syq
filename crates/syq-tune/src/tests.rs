@@ -2299,6 +2299,18 @@ fn first_files_score_a_count_once_they_tell_enough() {
     let next = first.so_far(after(1.8), delivered(250));
     assert_eq!(next.files, 50);
     assert!((next.seconds - 0.5).abs() < 1e-6);
+
+    // Final deliveries from parked workers that finish draining right as
+    // measurement_ready turns true are excluded by re-anchoring on the first
+    // settled tick.
+    first.draining(after(2.0), delivered(250));
+    assert!(!first.is_settled());
+    assert!(!first.ensure_settled(after(2.05), delivered(450)));
+    assert!(first.is_settled());
+    assert!(first.ensure_settled(after(2.1), delivered(460)));
+    let clean = first.so_far(after(2.1), delivered(460));
+    assert_eq!(clean.files, 10);
+    assert!((clean.seconds - 0.05).abs() < 1e-6);
 }
 
 #[test]
@@ -2391,7 +2403,8 @@ fn first_files_judge_large_steps() {
         measure(&mut policy, score);
         assert_eq!(policy.active(), workers);
     }
-    // The step to the maximum can be too small to show a gain.
+    // The step to the maximum can be too small to show a gain, but a small
+    // bisection step below the maximum still has to show a clear gain.
     for (start, score, workers) in [
         (219, 105.0, 256),
         (219, 60.0, 219),
@@ -2405,6 +2418,378 @@ fn first_files_judge_large_steps() {
         measure(&mut policy, score);
         assert_eq!(policy.settled(), workers);
     }
+    let mut bisected = Policy::new(32, 1, 256);
+    bisected.score_first_files();
+    bisected.record(48, 80.0);
+    measure(&mut bisected, 100.0);
+    assert_eq!(bisected.active(), 40);
+    measure(&mut bisected, 105.0);
+    assert_eq!(bisected.settled(), 32);
+}
+
+#[test]
+fn first_files_keep_local_discovery_on_winning_steps_until_search_ends() {
+    // Winning upward steps during first-files discovery keep local_discovery
+    // active so a severe collapse on the next doubling probes downward
+    // immediately (bisecting toward 16) rather than stalling in Hold.
+    let mut policy = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+    policy.score_first_files();
+    measure(&mut policy, 100.0);
+    assert_eq!(policy.active(), 32);
+    measure(&mut policy, 150.0);
+    assert_eq!(policy.active(), 64);
+    assert!(policy.local_discovery);
+    measure(&mut policy, 100.0);
+    assert_eq!(policy.active(), 24);
+    assert!(matches!(
+        policy.state,
+        State::Explore {
+            direction: Direction::Down,
+            ..
+        }
+    ));
+
+    // After discovery ends, a failed first-files upward recheck does not push
+    // back an already-scheduled downward probe in Hold.
+    let mut recheck = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+    recheck.score_first_files();
+    recheck.local_discovery = false;
+    recheck.due[Direction::Down.index()] = recheck.tick + 1;
+    let down_due = recheck.due[Direction::Down.index()];
+    measure(&mut recheck, 100.0);
+    assert_eq!(recheck.active(), 32);
+    measure(&mut recheck, 105.0);
+    assert_eq!(recheck.active(), 16);
+    assert_eq!(recheck.due[Direction::Down.index()], down_due);
+}
+
+#[test]
+fn draining_collapse_drops_without_waiting_and_first_files_exit_clears_local_discovery() {
+    let speed = |bytes, files| history::Speed { bytes, files };
+
+    // A settled high count whose parked workers stay draining for a full sample
+    // with zero completions after rollback drops immediately to START_LOCAL.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct DrainingCollapse {
+        now: Mutex<Instant>,
+        bytes: AtomicU64,
+        files: AtomicU64,
+        step: AtomicUsize,
+        since: Instant,
+        parallel: bool,
+        gate: Arc<Gate>,
+    }
+    impl WorkSource for DrainingCollapse {
+        fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: self.parallel,
+                sufficient: self.parallel,
+                scan_done: true,
+                ..Sched::default().tuning_work(workers, minimum_activity, credit)
+            }
+        }
+        fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+            true
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            self.step.fetch_add(1, Ordering::Relaxed);
+            let mut now = self.now.lock().unwrap();
+            *now += timeout;
+            *self.gate.simulated_now.lock().unwrap() = Some(*now);
+        }
+        fn is_aborted(&self) -> bool {
+            false
+        }
+        fn finished(&self) -> bool {
+            self.step.load(Ordering::Relaxed) >= 40 || self.gate.active() == START_LOCAL
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn slow_reads(&self) -> Option<SlowReads> {
+            // `until` stays fixed at `origin` to verify collapse detection fires
+            // even when zero reads complete after entering Hold.
+            Some(SlowReads {
+                since: self.since,
+                delivered: (0, 0),
+                until: self.since,
+            })
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            false
+        }
+        fn abort(&self) {}
+    }
+    impl Meter for DrainingCollapse {
+        fn bytes(&self) -> u64 {
+            self.bytes.load(Ordering::Relaxed)
+        }
+        fn files(&self) -> u64 {
+            self.files.load(Ordering::Relaxed)
+        }
+        fn set_active(&self, _: usize) {}
+    }
+
+    let origin = Instant::now();
+    let gate = Gate::new(128);
+    for id in gate.begin_warming(130) {
+        gate.mark_ready(id);
+    }
+    let _draining = gate.work(128);
+    gate.set_active(128);
+    assert!(gate.workers_draining(128));
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let source = Arc::new(DrainingCollapse {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        since: origin,
+        parallel: true,
+        gate: gate.clone(),
+    });
+    let mut policy = Policy::new(128, 1, 128).with_transport(TransportProfile::Local);
+    policy.settle(speed(4e6, 1000.0));
+    policy.state = State::Hold;
+    let policy = run_with_interval(
+        policy,
+        gate.clone(),
+        source.clone(),
+        source.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert_eq!(gate.active(), START_LOCAL, "policy={policy:?}");
+    assert_eq!(policy.active(), START_LOCAL);
+
+    // Exiting first_files clears local_discovery so ordinary Hold probes use
+    // fine steps instead of halving.
+    let origin = Instant::now();
+    let gate = Gate::new(64);
+    for id in 0..64 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let source = Arc::new(DrainingCollapse {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(38),
+        since: origin,
+        parallel: false,
+        gate: gate.clone(),
+    });
+    let mut settled = Policy::new(64, 1, 64).with_transport(TransportProfile::Local);
+    settled.score_first_files();
+    assert!(settled.local_discovery);
+    let settled = run_with_interval(
+        settled,
+        gate.clone(),
+        source.clone(),
+        source.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(!settled.first_files);
+    assert!(!settled.local_discovery);
+}
+
+#[test]
+fn interrupted_first_files_cleans_up_state_and_ordinary_tuning_clears_batch_start() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct DriverStub {
+        now: Mutex<Instant>,
+        bytes: AtomicU64,
+        files: AtomicU64,
+        step: AtomicUsize,
+        limit: usize,
+        since: Instant,
+        slow_reads_on: AtomicBool,
+        drop_slow_at: usize,
+        drop_when_active: usize,
+        batch_start: AtomicUsize,
+        cleared_batch_start: AtomicBool,
+        gate: Arc<Gate>,
+    }
+    impl WorkSource for DriverStub {
+        fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: true,
+                sufficient: true,
+                scan_done: true,
+                ..Sched::default().tuning_work(workers, minimum_activity, credit)
+            }
+        }
+        fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+            true
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            let step = self.step.fetch_add(1, Ordering::Relaxed) + 1;
+            if step == self.drop_slow_at
+                || (self.drop_when_active > 0 && self.gate.active() == self.drop_when_active)
+            {
+                self.slow_reads_on.store(false, Ordering::Relaxed);
+            }
+            let mut now = self.now.lock().unwrap();
+            *now += timeout;
+            *self.gate.simulated_now.lock().unwrap() = Some(*now);
+            self.bytes.fetch_add(1 << 20, Ordering::Relaxed);
+            self.files.fetch_add(16, Ordering::Relaxed);
+        }
+        fn is_aborted(&self) -> bool {
+            false
+        }
+        fn finished(&self) -> bool {
+            self.step.load(Ordering::Relaxed) >= self.limit
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn take_batch_start(&self, _active: usize) -> usize {
+            if self.slow_reads_on.load(Ordering::Relaxed) {
+                self.batch_start.swap(0, Ordering::Relaxed)
+            } else {
+                0
+            }
+        }
+        fn clear_batch_start(&self) {
+            self.batch_start.store(0, Ordering::Relaxed);
+            self.cleared_batch_start.store(true, Ordering::Relaxed);
+        }
+        fn slow_reads(&self) -> Option<SlowReads> {
+            self.slow_reads_on
+                .load(Ordering::Relaxed)
+                .then_some(SlowReads {
+                    since: self.since,
+                    delivered: (0, 0),
+                    until: *self.now.lock().unwrap(),
+                })
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            false
+        }
+        fn abort(&self) {}
+    }
+    impl Meter for DriverStub {
+        fn bytes(&self) -> u64 {
+            self.bytes.load(Ordering::Relaxed)
+        }
+        fn files(&self) -> u64 {
+            self.files.load(Ordering::Relaxed)
+        }
+        fn set_active(&self, _: usize) {}
+    }
+
+    // 1. Interruption while an active first_files Explore trial is in flight
+    // rolls back to `from` in Hold instead of leaving Explore for ordinary
+    // measurement.
+    let origin = Instant::now();
+    let gate = Gate::new(8);
+    for id in 0..32 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let stub = Arc::new(DriverStub {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        limit: 12,
+        since: origin,
+        slow_reads_on: AtomicBool::new(true),
+        drop_slow_at: usize::MAX,
+        drop_when_active: 16,
+        batch_start: AtomicUsize::new(0),
+        cleared_batch_start: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let exploring = Policy::new(8, 1, 32).with_transport(TransportProfile::Local);
+    let after = run_with_interval(
+        exploring,
+        gate.clone(),
+        stub.clone(),
+        stub.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(!after.first_files);
+    assert!(
+        matches!(after.state, State::Hold),
+        "state={:?}",
+        after.state
+    );
+    assert_eq!(after.active(), 8);
+    assert_eq!(gate.active(), 8);
+
+    // 2. Interruption while still in State::Initial preserves local_discovery
+    // so ordinary tuning can still use wide downward halving.
+    let origin = Instant::now();
+    let gate = Gate::new(32);
+    for id in 0..32 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let stub = Arc::new(DriverStub {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        limit: 3,
+        since: origin,
+        slow_reads_on: AtomicBool::new(true),
+        drop_slow_at: 2,
+        drop_when_active: 0,
+        batch_start: AtomicUsize::new(0),
+        cleared_batch_start: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let initial = Policy::new(32, 1, 32).with_transport(TransportProfile::Local);
+    let after = run_with_interval(
+        initial,
+        gate.clone(),
+        stub.clone(),
+        stub.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(!after.first_files);
+    assert!(matches!(after.state, State::Initial));
+    assert!(after.local_discovery);
+
+    // 3. Ordinary sequential evidence clears any pending batch_start so a
+    // later slowdown after downward tuning cannot restore the startup target.
+    let origin = Instant::now();
+    let gate = Gate::new(32);
+    for id in 0..32 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let stub = Arc::new(DriverStub {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        limit: 40,
+        since: origin,
+        slow_reads_on: AtomicBool::new(false),
+        drop_slow_at: usize::MAX,
+        drop_when_active: 0,
+        batch_start: AtomicUsize::new(32),
+        cleared_batch_start: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let ordinary = Policy::new(32, 1, 32).with_transport(TransportProfile::Local);
+    let _ = run_with_interval(
+        ordinary,
+        gate.clone(),
+        stub.clone(),
+        stub.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(stub.cleared_batch_start.load(Ordering::Relaxed));
+    assert_eq!(stub.batch_start.load(Ordering::Relaxed), 0);
 }
 
 #[test]
